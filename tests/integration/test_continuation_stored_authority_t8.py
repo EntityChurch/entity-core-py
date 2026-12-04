@@ -398,10 +398,14 @@ class TestTheStoredDispatchCapabilityIsVerified:
         assert adv.result["data"]["dispatch_status"] == 403, adv.result
 
     @pytest.mark.asyncio
-    async def test_a_leaf_granted_to_the_installer_is_refused(self):
-        """§4.2 (iii): the dispatch_capability's grantee is the host that
-        dispatches it. A leaf granted back to the installer names a wielder
-        that never authors the deferred EXECUTE."""
+    async def test_the_armers_own_leaf_installs_and_advances_at_a_local_target(self):
+        """Core §6.8 row 1: a dispatch_capability is *"a standing capability a
+        principal armed"*. At a local target the armer's own token is that
+        principal's capability, and it dispatches (arch `-25-k` §1).
+
+        ⛔ This row asserted the opposite until 2026-11-25: py read §4.2 (iii)
+        as binding a local target, and refused a leaf granted back to the
+        installer. (iii) is conditioned on a remote target."""
         peer, host = _peer()
         installer = Keypair.generate()
         root, root_sig, leaf, leaf_sig = _legit_chain(
@@ -412,8 +416,104 @@ class TestTheStoredDispatchCapabilityIsVerified:
             peer, installer, _installer_cap(host, installer), path, _forward(leaf.compute_hash()),
             _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
         )
+        assert res.status == 200, (res.status, res.code, res.error)
+
+        adv = await _advance(peer, _installer_cap(host, installer), path)
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+        assert adv.result["data"]["dispatch_status"] == 200, adv.result
+        assert _landed(peer), "the armer's own token did not dispatch"
+
+
+class TestAThirdPartysTokenIsNeverArmed:
+    """Core §6.8 row 1, arch A-25o-2: the leaf is granted to the armer, or to
+    this peer BY the armer. The §3.1a in-chain check does not say that — a
+    third party's token names the armer upstream whenever the armer delegated
+    to it, and tokens are readable by anyone. Refused at install, at every
+    target, `target_extract` included; the oracle is that nothing dispatches.
+
+    Wire row: `continuations.dispatch_capability_third_party_grantee_never_dispatches`."""
+
+    async def _refused(self, peer, installer: Keypair, cont: dict, included: dict) -> None:
+        host = peer.keypair
+        path = "system/continuation/t8/third-party"
+        res = await _install(peer, installer, _installer_cap(host, installer), path, cont, included)
         assert res.status == 403, (res.status, res.code, res.error)
         assert res.code == "capability_denied", res.code
+        assert not _bound(peer, path), "a refused install bound the continuation"
+        assert not _landed(peer)
+
+    def _armer_to_third_party(self, host: Keypair, installer: Keypair):
+        third = Keypair.generate()
+        grant = _tree_put_grant(host.peer_id)
+        root, root_sig = _cap(host, grantee=_id_hash(installer), grants=[grant])
+        leaf, leaf_sig = _cap(installer, grantee=_id_hash(third), grants=[grant],
+                              parent=root.compute_hash())
+        return leaf, _included(root, root_sig, leaf, leaf_sig,
+                               create_identity_entity(installer), create_identity_entity(third))
+
+    @pytest.mark.asyncio
+    async def test_granted_by_the_armer_to_a_third_party_at_a_fixed_local_target(self):
+        peer, host = _peer()
+        installer = Keypair.generate()
+        leaf, included = self._armer_to_third_party(host, installer)
+        await self._refused(peer, installer, _forward(leaf.compute_hash()), included)
+
+    @pytest.mark.asyncio
+    async def test_granted_by_the_armer_to_a_third_party_under_target_extract(self):
+        """The T8 static verify is skipped for a `target_extract`; this is not."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        leaf, included = self._armer_to_third_party(host, installer)
+        cont = _forward(leaf.compute_hash(), result_transform={"target_extract": "route.to"})
+        await self._refused(peer, installer, cont, included)
+
+    @pytest.mark.asyncio
+    async def test_granted_by_the_armer_to_a_third_party_at_a_remote_target(self):
+        peer, host = _peer()
+        installer = Keypair.generate()
+        leaf, included = self._armer_to_third_party(host, installer)
+        remote = Keypair.generate().peer_id
+        cont = _forward(leaf.compute_hash(), target=f"/{remote}/system/tree")
+        await self._refused(peer, installer, cont, included)
+
+    @pytest.mark.asyncio
+    async def test_granted_below_the_armer_to_a_third_party(self):
+        """The armer is in-chain (it granted the middle link), so §3.1a
+        passes; the leaf is a delegate's, to someone else."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        middle, third = Keypair.generate(), Keypair.generate()
+        grant = _tree_put_grant(host.peer_id)
+        root, root_sig = _cap(host, grantee=_id_hash(installer), grants=[grant])
+        mid, mid_sig = _cap(installer, grantee=_id_hash(middle), grants=[grant],
+                            parent=root.compute_hash())
+        leaf, leaf_sig = _cap(middle, grantee=_id_hash(third), grants=[grant],
+                              parent=mid.compute_hash())
+        await self._refused(peer, installer, _forward(leaf.compute_hash()), _included(
+            root, root_sig, mid, mid_sig, leaf, leaf_sig, create_identity_entity(installer),
+            create_identity_entity(middle), create_identity_entity(third),
+        ))
+
+    @pytest.mark.asyncio
+    async def test_granted_to_this_peer_by_a_delegate_of_the_armer(self):
+        """Case 3 names THE ARMER as the leaf's granter. A leaf granted to
+        this peer by someone the armer delegated to is that someone's."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        middle = Keypair.generate()
+        grant = _tree_put_grant(host.peer_id)
+        root, root_sig = _cap(host, grantee=_id_hash(installer), grants=[grant])
+        mid, mid_sig = _cap(installer, grantee=_id_hash(middle), grants=[grant],
+                            parent=root.compute_hash())
+        leaf, leaf_sig = _cap(middle, grantee=_id_hash(host), grants=[grant],
+                              parent=mid.compute_hash())
+        await self._refused(peer, installer, _forward(leaf.compute_hash()), _included(
+            root, root_sig, mid, mid_sig, leaf, leaf_sig, create_identity_entity(installer),
+            create_identity_entity(middle),
+        ))
+
+
+class TestTheStoredDispatchCapabilityIsVerifiedOnEveryPath:
 
     @pytest.mark.asyncio
     async def test_a_join_wielding_a_self_authored_root_does_not_dispatch(self):

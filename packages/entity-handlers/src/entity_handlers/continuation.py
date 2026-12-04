@@ -675,6 +675,19 @@ async def _handle_install(
             "Writer identity not in dispatch_capability authority chain",
         )
 
+    # A dispatch_capability is the authority of the principal who armed it
+    # (core §6.8 row 1: *"a standing capability a principal armed"*). Being a
+    # granter somewhere in its chain, above, is not that: a token granted to a
+    # third party is readable by anyone and names the armer upstream whenever
+    # the armer delegated to that party. So the leaf is the armer's own, or the
+    # armer granted it to this peer (§4.2 case 3) — at every target,
+    # `target_extract` included (arch A-25o-2, `-25-k` §1).
+    third_party = _refuse_third_party_dispatch_capability(
+        ctx, cap_entity, writer_identity_hash,
+    )
+    if third_party is not None:
+        return third_party
+
     # T8 class 3: §3.1a says only that the writer is a granter — NOT that
     # anything this peer conferred stands behind the chain. A target fixed at
     # install and ours is verified now, as its every advance will be (§3.6
@@ -1188,6 +1201,87 @@ def _suspend_chain_depth_exceeded(
     )
 
 
+async def _deliver_on_error(
+    ctx: HandlerContext,
+    original_request_id: str,
+    status: int,
+    result: Any,
+    on_error: DeliverySpec,
+    cont_data: dict[str, Any],
+) -> str | None:
+    """Deliver a failure to a step's `on_error`, best-effort (§3.4).
+
+    Returns ``None`` when the delivery landed, else what failed — the
+    exception text, the refusal code, or the sink's own code — for the A.1
+    marker's ``cause_detail``.
+
+    ⛔ **It runs under the step's `dispatch_capability`** — §3.4's error-path
+    comment, *"the same dispatch_capability"*, and the forward-failure
+    proposal §4: *"Nothing new is authorized."* It ran under
+    ``ctx.deliver_async``'s fallback, **the continuation handler's own
+    grant, which reaches every inbox on this peer**: an installer named any
+    local inbox as `on_error` and this peer's authority wrote a delivery
+    into it, which advances whatever continuation waits there. That is T8
+    class 4's hole (see `_mint_result_deliver_token`), closed for
+    `deliver_to` and left open here.
+
+    ⛔ **A delivery ANSWERED non-2xx is a failed delivery.** These sites
+    caught only an exception, so an `on_error` naming a sink that answers
+    `404` was neither delivered nor marked: §3.4's *"never by neither"*,
+    reached one dispatch further down. Rust's `deliver_forward_failure`
+    reads it the same way (`r.status < 400`).
+    """
+    from entity_core.protocol.delivery import InboxDelivery
+
+    dispatch_cap_hash = cont_data.get("dispatch_capability")
+    cap_entity = (
+        ctx.emit_pathway.content_store.get(dispatch_cap_hash)
+        if dispatch_cap_hash is not None else None
+    )
+    if cap_entity is None:
+        return "missing_dispatch_capability"
+
+    params = {
+        "type": InboxDelivery.TYPE,
+        "data": InboxDelivery(
+            original_request_id=original_request_id,
+            status=status,
+            result=result,
+        ).to_dict(),
+    }
+    # The forward dispatch's two arms, for the sink instead of the target.
+    if _remote_peer_of(ctx, on_error.uri) is not None:
+        sink_gate = ctx.handler_grant
+        authority: dict[str, Any] = {
+            "dispatch_capability_entity": cap_entity.to_dict(),
+            "dispatch_capability_chain": _dispatch_chain_bundle(ctx, cap_entity),
+        }
+    else:
+        refusal = _verify_stored_dispatch_capability(ctx, cap_entity, at_install=False)
+        if refusal is not None:
+            return refusal[0]
+        sink_gate = cap_entity.data
+        authority = _advance_authority(ctx, cap_entity)
+    try:
+        delivered = await ctx.execute_with_capability(
+            on_error.uri, on_error.operation or "receive", params,
+            capability_data=sink_gate,
+            resource_targets=[on_error.uri],
+            **authority,
+        )
+    except Exception as e:
+        logger.warning(f"Error routing to on_error: {e}")
+        return str(e)
+    delivered_status = getattr(delivered, "status", 200)
+    if isinstance(delivered_status, int) and delivered_status >= 400:
+        return (
+            getattr(delivered, "code", None)
+            or _extract_response_code(getattr(delivered, "result", None))
+            or str(delivered_status)
+        )
+    return None
+
+
 async def _advance_forward(
     cont_data: dict[str, Any],
     result: Any,
@@ -1246,15 +1340,14 @@ async def _advance_forward(
     # Per EXTENSION-CONTINUATION §3.4: Error path - route to on_error if status >= 400
     if effective_status >= 400 and on_error_data:
         on_error = DeliverySpec.from_dict(on_error_data)
-        try:
-            await ctx.deliver_async(
-                _synthesized_step_key("error", continuation_path),
-                effective_status,
-                result,
-                on_error,
-            )
-        except Exception as e:
-            logger.warning(f"Error routing to on_error: {e}")
+        if await _deliver_on_error(
+            ctx,
+            _synthesized_step_key("error", continuation_path),
+            effective_status,
+            result,
+            on_error,
+            cont_data,
+        ) is not None:
             # §3.10.2 + Appendix A: on_error dispatch itself failed — bind
             # the lost marker under the canonical engine code so the chain
             # has an observable surface. Observation only; no reactive
@@ -1488,16 +1581,15 @@ async def _advance_forward(
         # Route to on_error if configured.
         if on_error_data:
             on_error = DeliverySpec.from_dict(on_error_data)
-            try:
-                await ctx.deliver_async(
-                    _synthesized_step_key("error", continuation_path),
-                    transport_status,
-                    {"error": str(e), "continuation_path": continuation_path,
-                     "code": transport_code},
-                    on_error,
-                )
-            except Exception as e2:
-                logger.error(f"Error routing to on_error: {e2}")
+            if await _deliver_on_error(
+                ctx,
+                _synthesized_step_key("error", continuation_path),
+                transport_status,
+                {"error": str(e), "continuation_path": continuation_path,
+                 "code": transport_code},
+                on_error,
+                cont_data,
+            ) is not None:
                 # F1 ratification: {step_index} = original request_id.
                 request_id_for_marker = (
                     ctx.request_id
@@ -1573,11 +1665,51 @@ async def _advance_forward(
     # (the dispatch_result.error path). A *delivered* handler-level
     # non-2xx is a COMPLETED forward dispatch: forward dispatch is a
     # fire-and-forget closure invocation, not an RPC — the dispatched
-    # response is NOT threaded back (success path either). It MUST NOT be
-    # promoted to transient/permanent, retried, suspended, or routed to
-    # on_error on the basis of the downstream status. remaining_executions
+    # response is NOT returned to the continuation's caller. It MUST NOT be
+    # promoted to transient/permanent, retried or suspended. remaining_executions
     # was decremented above (it counts completed dispatch attempts, not
     # successful downstream outcomes); return {status: 200, advanced: true}.
+    #
+    # ⛔ **v1.33: a forward step's own non-2xx reaches its `on_error` [MUST]**,
+    # best-effort, carrying the target's status and result (the forward-failure
+    # proposal, DRAFT 1). This read v1.10 as *"not routed to on_error"*, and the
+    # v1.13 marker binds only with no `on_error`, so a step WITH one was told
+    # nothing and marked nothing — and §3.4's own fix for a retry loop (*"give
+    # the loop an `on_error` that re-arms it"*) could never fire. A forward
+    # failure is observed once: the delivery, or the marker below, or — when
+    # the delivery itself fails — A.1's marker. Never both, never neither.
+    if on_error_data is not None and dispatch_result.status >= 400:
+        on_error = DeliverySpec.from_dict(on_error_data)
+        request_id_for_marker = (
+            ctx.request_id
+            if getattr(ctx, "request_id", None)
+            else _synthesized_step_key("forward", continuation_path)
+        )
+        failure_result = dispatch_result.result
+        if failure_result is None:
+            failure_result = {
+                "type": "system/protocol/error",
+                "data": {
+                    "code": dispatch_result.code or TRANSPORT_CODE_PROTOCOL_ERROR,
+                    "message": dispatch_result.error or "",
+                },
+            }
+        failed = await _deliver_on_error(
+            ctx, request_id_for_marker, int(dispatch_result.status),
+            failure_result, on_error, cont_data,
+        )
+        if failed is not None:
+            _bind_lost_marker(
+                ctx,
+                code=ENGINE_CODE_ON_ERROR_DISPATCH_FAILED,
+                status=int(dispatch_result.status),
+                request_id=request_id_for_marker,
+                continuation_path=continuation_path,
+                on_error_uri=getattr(on_error, "uri", None),
+                target_uri=eff_target,
+                timestamp_ms=int(time.time() * 1000),
+                extra_body={"cause_detail": failed},
+            )
     #
     # v1.19 §3.10.5 (was v1.13 §3.4 I-8): when no `on_error` is configured
     # and the forward dispatch completed with status ≥ 400, bind a lost
@@ -2185,16 +2317,15 @@ async def _advance_join(
             origination_ms = int(time.time() * 1000)
             if on_error_data:
                 on_error = DeliverySpec.from_dict(on_error_data)
-                try:
-                    await ctx.deliver_async(
-                        _synthesized_step_key("error", continuation_path),
-                        transport_status,
-                        {"error": str(e), "continuation_path": continuation_path,
-                         "code": transport_code},
-                        on_error,
-                    )
-                except Exception as e2:
-                    logger.error(f"Error routing to on_error: {e2}")
+                if await _deliver_on_error(
+                    ctx,
+                    _synthesized_step_key("error", continuation_path),
+                    transport_status,
+                    {"error": str(e), "continuation_path": continuation_path,
+                     "code": transport_code},
+                    on_error,
+                    cont_data,
+                ) is not None:
                     _bind_lost_marker(
                         ctx,
                         code=ENGINE_CODE_ON_ERROR_DISPATCH_FAILED,
@@ -2767,8 +2898,6 @@ def _verify_stored_dispatch_capability(
     heals as the clock advances; an ended interval never does.
     """
     from entity_core.capability.standing import verify_standing_capability
-    from entity_core.crypto.identity import peer_id_from_identity_entity
-    from entity_core.utils.ecf import normalize_hash
 
     store = ctx.emit_pathway.content_store
     view: dict[bytes, dict[str, Any]] = (ctx.included or {}) if at_install else {}
@@ -2790,31 +2919,42 @@ def _verify_stored_dispatch_capability(
             message = f"dispatch_capability: {message}"
         return code, message
 
-    # §4.2 (iii): the dispatch_capability is granted to the peer that performs
-    # the deferred dispatch — this host, the author of the dispatched EXECUTE.
-    # verify_request's `grantee == author` is that check on the wire; an
-    # in-process dispatch has no wire to run it, so it runs here. A leaf
-    # granted back to the installer names a wielder that never dispatches.
-    grantee_hash = normalize_hash(cap_entity.data.get("grantee"))
-    grantee: dict[str, Any] | None = None
-    if grantee_hash:
-        grantee = view.get(bytes(grantee_hash))
-        if grantee is None:
-            stored = store.get(bytes(grantee_hash))
-            grantee = stored.to_dict() if stored is not None else None
-    grantee_peer = ""
-    if isinstance(grantee, dict) and grantee.get("type") == "system/peer":
-        try:
-            grantee_peer = peer_id_from_identity_entity(grantee) or ""
-        except Exception:  # noqa: BLE001 — an identity that does not derive names no one
-            grantee_peer = ""
-    if grantee_peer != ctx.local_peer_id:
-        return (
-            "capability_denied",
-            "dispatch_capability is not granted to this host peer, which "
-            "authors the deferred dispatch (§4.2 (iii))",
-        )
+    # ⛔ **No `grantee == this host` check here.** One stood, read from §4.2
+    # (iii), and refused the armer's own token at a local target. Arch
+    # `-25-k` §1: (iii) is conditioned on a REMOTE target (§8.1 restates it
+    # under case 3), where B's `grantee == author` refuses it on the wire. At
+    # a local target the armer's own token is admitted; the property (iii)
+    # was protecting — never arm someone else's token — is held at install by
+    # `_refuse_third_party_dispatch_capability`, at every target.
     return None
+
+
+def _refuse_third_party_dispatch_capability(
+    ctx: HandlerContext, cap_entity: Entity, armer_identity_hash: Any,
+) -> dict[str, Any] | None:
+    """`403 capability_denied` unless the leaf is granted to the armer, or
+    granted to this peer by the armer; ``None`` when it is either."""
+    from entity_core.protocol.auth import create_identity_entity
+    from entity_core.utils.ecf import normalize_hash
+
+    data = cap_entity.data or {}
+    grantee = normalize_hash(data.get("grantee"))
+    armer = normalize_hash(armer_identity_hash)
+    if grantee is not None and armer is not None:
+        if bytes(grantee) == bytes(armer):
+            return None
+        # A multi-granter (a map) is not the armer alone.
+        granter = normalize_hash(data.get("granter"))
+        if granter is not None and bytes(granter) == bytes(armer) and ctx.keypair is not None:
+            host = create_identity_entity(ctx.keypair).compute_hash()
+            if bytes(grantee) == bytes(host):
+                return None
+    return _error_response(
+        403,
+        CODE_CAPABILITY_DENIED,
+        "dispatch_capability is granted to neither the armer nor, by the "
+        "armer, this peer (core §6.8 row 1)",
+    )
 
 
 def _advance_authority(

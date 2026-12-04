@@ -64,6 +64,17 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
 
+**A forward step's own failure reaches its `on_error`, and `on_error` is delivered under the step's own authority (2026-11-25)**
+
+- **A forward continuation with `on_error` is told when its own dispatch is refused** (EXTENSION-CONTINUATION 1.33).
+  A target answering `403` used to produce neither an `on_error` delivery nor a lost-error marker. It now delivers one
+  `system/inbox/delivery` carrying the target's status and result, and the step is still counted and advanced.
+- **An `on_error` delivery runs under the continuation's `dispatch_capability`.** It used to run under the
+  continuation handler's own authority, which could write any inbox on the peer, so a continuation could name an
+  inbox its installer had no right to deliver to.
+- **An `on_error` delivery that is answered with an error binds the lost-error marker**, as one that fails to send
+  already did.
+
 **A synced file is written even when the incoming blob's chunk size cannot be computed, and a dialer grants the peer it dials (2026-11-25)**
 
 - **A local-files sync write is no longer dropped.** When the incoming blob declared a chunk size the file could not be

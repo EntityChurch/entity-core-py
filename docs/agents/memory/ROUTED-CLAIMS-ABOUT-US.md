@@ -14,6 +14,19 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⛔ **"FOR BUILD" IN A PACKET IS ARCH'S CLAIM ABOUT SCOPE, NOT THE OPERATOR'S. A REWORK THAT TOUCHES THE CORE WIRE
+  AND SEVERAL EXTENSIONS GOES TO THE OPERATOR BEFORE THE FIRST EDIT.**
+  *2026-11-25, `-H` DRAFT 7. Enforcement point: none mechanical. The check is one question asked before starting:
+  does this change the wire every peer sees (a floor, a removed operation, a type), or more than one extension? If
+  yes, ask the operator whether it is in scope for the current line of work.*
+  Arch sent `-H` DRAFT 7 *"for build"* (`-25-j`), go relayed it as *"buildable now"* (`-25-r` G-25r-2), and this
+  session accepted it in a packet and started H1, which removes a core operation and changes the token in every
+  authenticate response. The operator had told arch not to send it. The work in flight was file sync and isolated
+  fixes, and arch withdrew everything the same evening (`-25-m`). Two seats relaying the same scope claim did not
+  make it the operator's. The cost was small only because H1 was uncommitted: it went to `park/h-draft7-h1` and
+  nothing reached `dev`. **An in-progress line in a packet is a commitment the cohort plans around, so ask first,
+  then promise.**
+
 - ⭐⭐ **A RELAY'S PER-SEAT COLUMN IS A READING OF THE SEAT IT MEASURED. TWO OF CUT B'S WERE WRONG ABOUT US, IN THE
   FLATTERING DIRECTION.**
   *2026-11-07, cut B. Enforcement point: `tests/unit/test_cut_b_a_config_is_addressed_by_its_prefix.py` and

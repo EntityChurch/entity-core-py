@@ -153,63 +153,56 @@ class TestContinuationHandler:
         assert call["operation"] == "put"
         assert "entity" in call["params"]
 
-    @pytest.mark.asyncio
-    async def test_v110_delivered_non2xx_is_completed_forward_dispatch(
-        self, setup_context,
-    ):
-        """§3.4 forward-dispatch outcome classification (v1.10, normative).
-
-        A *delivered* dispatch whose downstream handler returns a non-2xx
-        (here 403) is a COMPLETED forward dispatch — fire-and-forget
-        closure invocation, the response is NOT threaded back. It MUST:
-          - return {status: 200, result.data.advanced: true}
-          - decrement remaining_executions (counts completed attempts)
-          - NOT be promoted to transient/permanent, retried, or suspended
-          - NOT be routed to on_error on the basis of the downstream status
-        The downstream status is surfaced only as observational
-        `dispatch_status`.
-        """
-        emit_pathway, ctx, keypair = setup_context
-
-        # Dispatcher DELIVERS (returns, does not raise) but the downstream
-        # handler verdict is 403.
-        async def deliver_then_403(*_a, **_k) -> ExecuteResult:
-            return ExecuteResult(status=403, result={"code": "denied"})
-
-        ctx._execute_dispatcher = deliver_then_403
-
-        # on_error is configured — it MUST NOT fire for a delivered
-        # downstream non-2xx (only for an inbound error or a dispatch
-        # delivery failure).
-        on_error_calls: list = []
-
-        async def _record_deliver(*a, **k):
-            on_error_calls.append((a, k))
-            return ExecuteResult(status=200, result={})
-
-        ctx.deliver_async = _record_deliver
-
-        continuation = Entity(
-            type=CONTINUATION_TYPE,
-            data={
-                "target": "system/tree",
-                "operation": "put",
-                "params": {"tree_id": "default"},
-                "result_field": "entity",
-                "remaining_executions": 2,
-                "on_error": {"uri": "system/inbox/errs", "operation": "receive"},
-                "dispatch_capability": ctx._dispatch_cap_hash,
-            },
-        )
-        cont_path = "system/inbox/v110-class"
+    @staticmethod
+    def _v133_forward_step(emit_pathway, ctx, keypair, *, remaining=2, on_error=True):
+        """A forward step at ``system/inbox/v133`` whose target answers 403."""
+        data = {
+            "target": "system/tree",
+            "operation": "put",
+            "params": {"tree_id": "default"},
+            "result_field": "entity",
+            "remaining_executions": remaining,
+            "dispatch_capability": ctx._dispatch_cap_hash,
+        }
+        if on_error:
+            data["on_error"] = {"uri": "system/inbox/errs", "operation": "receive"}
+        cont_path = "system/inbox/v133"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_pathway.emit(
-            full_uri, continuation, EmitContext.protocol(author=keypair.peer_id)
+            full_uri, Entity(type=CONTINUATION_TYPE, data=data),
+            EmitContext.protocol(author=keypair.peer_id),
+        )
+        return cont_path, full_uri
+
+    @staticmethod
+    def _v133_dispatcher(ctx, *, sink_status=200):
+        """The target refuses 403; the ``on_error`` sink answers ``sink_status``."""
+        calls: list[dict] = []
+
+        async def dispatch(uri, operation, params, capability, _bounds=None,
+                           _chain_id=None, resource_targets=None, **k):
+            calls.append({"uri": uri, "operation": operation, "params": params,
+                          "capability": capability,
+                          "resource_targets": resource_targets, **k})
+            if uri == "system/tree":
+                return ExecuteResult(
+                    status=403,
+                    result={"type": "system/protocol/error",
+                            "data": {"code": "capability_denied"}},
+                )
+            return ExecuteResult(status=sink_status, result={"data": {"code": "not_found"}})
+
+        ctx._execute_dispatcher = dispatch
+        return calls
+
+    @staticmethod
+    def _lost_markers(emit_pathway) -> list[str]:
+        return emit_pathway.entity_tree.list_prefix(
+            emit_pathway.entity_tree.normalize_uri("system/runtime/chain-errors/lost/")
         )
 
-        # Inbound status is success (200) — routes to the dispatch path,
-        # not the early inbound-error on_error path.
-        response = await continuation_handler(
+    async def _advance(self, cont_path, ctx):
+        return await continuation_handler(
             "system/continuation",
             "advance",
             {"data": {"continuation_path": cont_path,
@@ -217,40 +210,109 @@ class TestContinuationHandler:
             ctx,
         )
 
-        # Completed forward dispatch: advance succeeded, status 200.
+    @pytest.mark.asyncio
+    async def test_v133_forward_non2xx_reaches_on_error_once(self, setup_context):
+        """CONTINUATION 1.33 row 1: a step WITH `on_error` whose forward target
+        answers 403 delivers one `system/inbox/delivery` carrying the target's
+        status and result to `on_error`; binds no marker; and is still a
+        completed dispatch (v1.10: 200, advanced, decremented, not suspended).
+
+        Before 1.33 this asserted the opposite — *"downstream non-2xx must not
+        hit on_error"* — and with the v1.13 marker bound only when `on_error`
+        is absent, the failure reached nothing at all.
+        """
+        emit_pathway, ctx, keypair = setup_context
+        calls = self._v133_dispatcher(ctx)
+        cont_path, full_uri = self._v133_forward_step(emit_pathway, ctx, keypair)
+
+        response = await self._advance(cont_path, ctx)
+
         assert response["status"] == 200, response
         assert response["result"]["data"]["advanced"] is True
-        # Downstream verdict is observational only — NOT the advance status.
         assert response["result"]["data"]["dispatch_status"] == 403
-
-        # remaining_executions decremented (2 -> 1); entity not exhausted.
-        stored_hash = emit_pathway.entity_tree.get(full_uri)
-        assert stored_hash is not None, "continuation must not be deleted"
-        stored = emit_pathway.content_store.get(stored_hash)
+        stored = emit_pathway.content_store.get(emit_pathway.entity_tree.get(full_uri))
         assert stored.data["remaining_executions"] == 1
+        assert emit_pathway.entity_tree.get(
+            emit_pathway.entity_tree.normalize_uri("system/continuation/suspended")
+        ) is None
 
-        # NOT routed to on_error, NOT suspended, NOT marked.
-        # v1.20 §3.10.2: when on_error IS configured, the lost marker is
-        # NOT bound for delivered non-2xx (the on_error path is the
-        # observability surface); the v1.13 §3.4 I-8 lost-marker bind fires
-        # only when on_error is absent. Here on_error is wired, so no marker.
-        # Scan the full lost subtree (v1.20 paths terminate at /{marker_hash}
-        # — listing the prefix tells us whether ANY marker bound).
-        assert on_error_calls == [], "downstream non-2xx must not hit on_error"
-        suspended = emit_pathway.entity_tree.get(
-            emit_pathway.entity_tree.normalize_uri(
-                "system/continuation/suspended"
-            )
-        )
-        assert suspended is None
-        lost_prefix = emit_pathway.entity_tree.normalize_uri(
-            "system/runtime/chain-errors/lost/"
-        )
-        lost_matches = emit_pathway.entity_tree.list_prefix(lost_prefix)
-        assert lost_matches == [], (
-            "no lost marker bound for delivered non-2xx when on_error is "
-            "configured (v1.20 §3.10.2)"
-        )
+        deliveries = [c for c in calls if c["uri"] == "system/inbox/errs"]
+        assert len(deliveries) == 1, calls
+        delivery = deliveries[0]
+        assert delivery["operation"] == "receive"
+        assert delivery["resource_targets"] == ["system/inbox/errs"]
+        assert delivery["params"]["type"] == "system/inbox/delivery"
+        assert delivery["params"]["data"]["status"] == 403
+        assert delivery["params"]["data"]["result"]["data"]["code"] == "capability_denied"
+        assert self._lost_markers(emit_pathway) == [], "observed once: the delivery, no marker"
+
+    @pytest.mark.asyncio
+    async def test_v133_on_error_runs_under_the_dispatch_capability(self, setup_context):
+        """The `on_error` delivery is authorized by the step's
+        `dispatch_capability` (§3.4's error path; the proposal's §4, *"Nothing
+        new is authorized"*) — never by the continuation handler's own grant,
+        which reaches every inbox on this peer (T8 class 4's hole, on the
+        `on_error` road)."""
+        emit_pathway, ctx, keypair = setup_context
+        ctx.handler_grant = {"grants": [{"handlers": {"include": ["*"]},
+                                          "resources": {"include": ["*"]},
+                                          "operations": {"include": ["*"]}}]}
+        calls = self._v133_dispatcher(ctx)
+        cont_path, _ = self._v133_forward_step(emit_pathway, ctx, keypair)
+
+        await self._advance(cont_path, ctx)
+
+        delivery = next(c for c in calls if c["uri"] == "system/inbox/errs")
+        cap = emit_pathway.content_store.get(ctx._dispatch_cap_hash)
+        assert delivery["capability"] == cap.data
+        assert delivery["propagated_caller_capability"] == cap.data
+        assert delivery["capability"] != ctx.handler_grant
+
+    @pytest.mark.asyncio
+    async def test_v133_failed_on_error_delivery_binds_only_the_a1_marker(self, setup_context):
+        """Row 2: the `on_error` delivery itself is answered 404 — one A.1
+        marker (`on_error_dispatch_failed`) and no `capability_denied` marker.
+        A delivery ANSWERED non-2xx is a failed delivery, not only one that
+        raises."""
+        emit_pathway, ctx, keypair = setup_context
+        self._v133_dispatcher(ctx, sink_status=404)
+        cont_path, _ = self._v133_forward_step(emit_pathway, ctx, keypair)
+
+        response = await self._advance(cont_path, ctx)
+
+        assert response["status"] == 200
+        markers = self._lost_markers(emit_pathway)
+        assert len(markers) == 1, markers
+        assert "/on_error_dispatch_failed/" in markers[0]
+        assert not any("/capability_denied/" in m for m in markers)
+
+    @pytest.mark.asyncio
+    async def test_v133_a_retry_loop_with_on_error_is_told_every_time(self, setup_context):
+        """Row 3: against a target that refuses N times, N `on_error`
+        deliveries and zero markers — §3.4's handled-loop fix is satisfiable."""
+        emit_pathway, ctx, keypair = setup_context
+        calls = self._v133_dispatcher(ctx)
+        cont_path, _ = self._v133_forward_step(emit_pathway, ctx, keypair, remaining=4)
+
+        for _ in range(3):
+            await self._advance(cont_path, ctx)
+
+        assert len([c for c in calls if c["uri"] == "system/inbox/errs"]) == 3
+        assert self._lost_markers(emit_pathway) == []
+
+    @pytest.mark.asyncio
+    async def test_v133_control_no_on_error_binds_the_v113_marker(self, setup_context):
+        """Row 4 (control): no `on_error` — the v1.13 marker binds under
+        `result.data.code`, and nothing else is dispatched."""
+        emit_pathway, ctx, keypair = setup_context
+        calls = self._v133_dispatcher(ctx)
+        cont_path, _ = self._v133_forward_step(emit_pathway, ctx, keypair, on_error=False)
+
+        await self._advance(cont_path, ctx)
+
+        assert [c["uri"] for c in calls] == ["system/tree"]
+        markers = self._lost_markers(emit_pathway)
+        assert len(markers) == 1 and "/capability_denied/" in markers[0], markers
 
     @pytest.mark.asyncio
     async def test_advance_with_result_transform(self, setup_context):
@@ -1628,7 +1690,9 @@ class TestContinuationInstall:
         async def _boom(*a, **k):
             raise RuntimeError("inbox unreachable")
 
-        ctx.deliver_async = _boom  # force on_error delivery to fail
+        # force the on_error delivery to fail — it is a dispatch under the
+        # step's dispatch_capability, not a ctx.deliver_async (v1.33)
+        ctx._execute_dispatcher = _boom
 
         continuation = Entity(type=CONTINUATION_TYPE, data={
             "target": "system/tree",

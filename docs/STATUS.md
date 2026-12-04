@@ -50,6 +50,16 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
+## A forward step's refusal reaches its `on_error`, under the step's own authority (2026-11-25, latest)
+
+- A forward continuation whose target refuses it now tells its `on_error`, where it used to tell nothing at all.
+- That delivery runs under the continuation's own `dispatch_capability`, not under the continuation handler's
+  authority, which could reach any inbox on the peer.
+- An `on_error` delivery answered with an error is now recorded as a lost error.
+
+The containerized suite is green: 6803 passed, 81 expected skips. The capability-model rework proposed for the cohort is
+not being built before the release. Next: file sync only.
+
 ## A synced file is written even when its chunk size cannot be computed, and a dialer grants the peer it dials (2026-11-25, later)
 
 - A local-files sync write whose incoming blob declared an unusable chunk size was silently dropped. It is now written,

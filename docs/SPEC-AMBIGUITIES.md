@@ -31,9 +31,29 @@ deleting the thing.**
 
 ---
 
+## SA-PY-147 — CONTINUATION 1.33: a join's own terminal non-2xx reaches neither its `on_error` nor a marker
+
+**Status:** open, routed: `ROUTING-2026-11-25-c-entity-core-go-entity-system-architecture-py-builds-on-error-and-its-on-error-had-run-under-the-handler-s-own-grant` (P-25c-2). **Not for before the cut** (arch `-25-m` withdraws the join). Not built: py does what the text says.
+
+**The text.** The forward-failure proposal (CONTINUATION 1.32 → 1.33) amends *"§3.4's forward path"*: *"A forward
+step's own failure reaches its `on_error`"*, and *"A forward failure is observed once … never neither."* The v1.13
+marker it leans on is also scoped to *"a forward continuation with no `on_error`"*. A join's terminal dispatch
+(§3.5) is classified by the same v1.10 rule — a delivered non-2xx is a completed dispatch — and neither sentence names it.
+
+**What that leaves.** A join whose terminal target answers `403` has no observable surface at all, **with or without
+`on_error`**: no delivery, and no marker, because both marker rules say *forward*. That is the outcome the proposal's
+§1 calls *"the one outcome §3.4's markers exist to prevent."* py's join (`_advance_join`, the v1.10 block after the
+terminal dispatch) binds nothing there.
+
+**Proposed edit.** Say whether *forward* in v1.13 and v1.33 means *a forward continuation* or *a step's outbound
+dispatch* — and if the second, name §3.5's terminal dispatch in both rules. py builds whichever is ruled.
+
 ## SA-PY-146 — Core §4.4's dialer grant vs SIGNALING §6.5 (b)'s "Not generic back-direction dispatch"
 
-**Status:** open, not yet routed. Built 2026-11-25 to core, as go builds it.
+**Status:** **ruled**, arch `ROUTING-2026-11-25-i-entity-core-go-P-IS-FOLDED-AT-0-8-3-38-THE-DIALING-END-IS-BUILT-AT-THREE-AND-DRIVEN-AT-ONE-AND-A-SERVING-DIALER-WITH-NO-GRANT-GETS-A-ROW`
+§3: core §4 binds every serving dialer, SIGNALING §6.5 (b)'s premise is false since 0.8.3.26, and its text is the
+unfolded extension half of the NETWORK-as-policy proposal (N-5), arch's to fold. Our build stands as it is. Driven:
+go `-25-r` (dialing-end row PASS at py `e079b95`) and `-25-u` (`serving_dialer_sends_authenticate_grant` PASS).
 
 **The text.** Core §4.4 (0.8.3.26), *Both ends grant by one rule*: *"A serving peer that dials sends `grant` with at
 least its floor."* `EXTENSION-SIGNALING` §6.5 (b), *Symmetric origination authority*: the reciprocal grant *"is **not**

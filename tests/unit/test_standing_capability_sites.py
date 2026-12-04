@@ -33,9 +33,11 @@ LEDGER: dict[str, tuple[int, str]] = {
            "verify_request verified on this request (v3.9 E1 binding)",
     ),
     "entity-handlers/src/entity_handlers/continuation.py": (
-        4, "three advances under the stored dispatch_capability, verified by "
-           "_verify_stored_dispatch_capability; resume under the resumer's "
-           "presented capability (v1.27 §3.7, ruled to stay)",
+        5, "three advances under the stored dispatch_capability, verified by "
+           "_verify_stored_dispatch_capability; the on_error delivery under "
+           "the same, verified the same way on a local sink (v1.33); resume "
+           "under the resumer's presented capability (v1.27 §3.7, ruled to "
+           "stay)",
     ),
     "entity-handlers/src/entity_handlers/revision.py": (
         1, "the merge-handler dispatch under the caller's capability (REVISION "
@@ -70,4 +72,41 @@ def test_every_call_site_is_in_the_ledger_with_its_count() -> None:
         "and, if it is one the handler holds, verify it with "
         "verify_standing_capability first (§6.8 Capability validity). "
         f"measured={measured} ledger={expected}"
+    )
+
+
+DELIVER = re.compile(r"\bdeliver_async\(")
+
+
+def _call_text(src: str, start: int) -> str:
+    """The argument text of the call whose ``(`` ends at ``start``."""
+    depth, i = 1, start
+    while depth and i < len(src):
+        depth += {"(": 1, ")": -1}.get(src[i], 0)
+        i += 1
+    return src[start:i]
+
+
+def test_every_handler_deliver_async_names_its_authority() -> None:
+    """⛔ ``ctx.deliver_async`` with no ``delivery_capability`` falls back to
+    the trigger's deliver token, else **the serving handler's own grant** —
+    for ``system/continuation``, every inbox on this peer. Four `on_error`
+    sites delivered that way (CONTINUATION 1.33's fix, py `1c223cf`): an
+    installer named any local inbox as `on_error` and this peer wrote it.
+
+    So a handler that delivers names the authority it spends, or does not
+    call ``deliver_async`` at all (continuation's `on_error` dispatches under
+    its `dispatch_capability` through ``execute_with_capability``)."""
+    unnamed: list[str] = []
+    for path in (ROOT / "packages" / "entity-handlers").rglob("*.py"):
+        src = path.read_text(encoding="utf-8")
+        for m in DELIVER.finditer(src):
+            if src[: m.start()].rstrip().endswith("def"):
+                continue
+            if "delivery_capability=" not in _call_text(src, m.end()):
+                line = src.count("\n", 0, m.start()) + 1
+                unnamed.append(f"{path.relative_to(ROOT).as_posix()}:{line}")
+    assert unnamed == [], (
+        "deliver_async called without delivery_capability= — it would spend "
+        f"the handler's own grant: {unnamed}"
     )

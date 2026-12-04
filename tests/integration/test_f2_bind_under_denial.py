@@ -175,9 +175,14 @@ async def test_f2_bind_under_denial_marker_rides_handler_authority() -> None:
 
     # 3. Non-reactivity (§4): the marker bind triggered nothing — the only
     #    dispatch was the failed on_error delivery itself.
-    assert dispatches["deliver"] == 1, (
-        f"expected exactly 1 delivery attempt (the failed on_error), "
-        f"got {dispatches['deliver']}"
+    # The on_error delivery runs under the step's dispatch_capability
+    # (CONTINUATION 1.33's error path), and this one does not verify — a
+    # zero granter, unsigned — so it is refused before it dispatches. That
+    # is the F2 misconfiguration reached one check earlier; the marker
+    # landing anyway is what this test is for.
+    assert dispatches["deliver"] == 0, (
+        "the on_error delivery went through ctx.deliver_async — the "
+        "continuation handler's own grant — instead of the dispatch_capability"
     )
     assert dispatches["execute"] == 0, (
         f"marker MUST NOT trigger reactive behavior — saw "
