@@ -221,3 +221,45 @@ def test_is_revoked_chain_cycle_is_revoked() -> None:
     cap_dict["content_hash"] = self_h
     store.put(Entity.from_dict(cap_dict))
     assert is_revoked(cap_dict, ctx) is True
+
+
+# ---------------------------------------------------------------------------
+# One marker shape — the landed `system/capability/revocation`
+# ---------------------------------------------------------------------------
+
+
+def test_every_marker_has_the_landed_shape() -> None:
+    """Landed §3.6: `system/capability/revocation` is `{token, reason?,
+    revoked_at}`. `write_revocation_marker` — ROLE's sweeps and IDENTITY's
+    cascades — also wrote `revoked_by` and `expires_at`, both deleted from the
+    type (revisions 12 and 13), while `system/capability:revoke` wrote the
+    landed shape. One peer, two shapes of one type; the revoke handler now
+    calls this writer, so this row covers both roads."""
+    from entity_core.capability.revocation import write_revocation_marker
+    from entity_core.storage.emit import EmitContext, EmitPathway
+
+    tree, store, _ = _ctx()
+    ep = EmitPathway(store, tree)
+    token = _cap_token([{"handlers": {"include": ["*"]}}])
+    store.put(token)
+    h = token.compute_hash()
+
+    write_revocation_marker(ep, h, emit_ctx=EmitContext.bootstrap(),
+                            revoked_at=5, reason="why")
+
+    marker = store.get(tree.get(tree.normalize_uri(f"{REVOCATIONS_ROOT}/{h.hex()}")))
+    assert marker.type == "system/capability/revocation"
+    assert marker.data == {"token": h, "revoked_at": 5, "reason": "why"}
+
+
+def test_marker_exists_is_the_landed_pseudocode() -> None:
+    """Our `-13-a` §10 suspected `marker_exists` of accepting *any* entity at
+    the marker path. Landed §5.1 defines it as exactly that — *"return
+    ctx.entity_tree.get(… revocations/ || hex(h)) is not null"* — and it fails
+    closed: whatever is bound there revokes. Verdict: not a defect."""
+    from entity_core.capability.revocation import marker_exists
+
+    tree, store, _ = _ctx()
+    h = _cap_token([]).compute_hash()
+    tree.set(f"{REVOCATIONS_ROOT}/{h.hex()}", store.put(Entity(type="test/other", data={})))
+    assert marker_exists(tree, h)

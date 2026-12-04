@@ -251,16 +251,6 @@ _CODE_NOT_VERIFIED = "attestation_not_verified"
 # ---------------------------------------------------------------------------
 
 
-def _this_peer_hash(ctx: HandlerContext) -> bytes:
-    """This peer's own `system/peer` content hash, for `revoked_by` (R-h).
-
-    `EXTENSION-IDENTITY`'s cascade revokes on **this peer's** decision — a
-    controller's revocation cascading to the caps it granted — so there is
-    no caller to name and arch's ruling names the peer.
-    """
-    return create_identity_entity(ctx.keypair).compute_hash()
-
-
 def encode_hash_segment(h: bytes) -> str:
     return h.hex()
 
@@ -2922,15 +2912,7 @@ def _revoke_local_peer_to_controller_cap(
     if found and cap_hash is not None:
         pathway.delete(storage_path, emit_ctx)
         write_revocation_marker(
-            pathway,
-            cap_hash,
-            emit_ctx=emit_ctx,
-            revoked_at=_now_ms(),
-            content_store=pathway.content_store,
-            # S-7 rev 8 (R-h): the cascade is **this peer's own decision**,
-            # so this peer is the revoker. Required, with no default — see
-            # the note on `write_revocation_marker`.
-            revoked_by=_this_peer_hash(ctx),
+            pathway, cap_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
         )
     # Legacy v3.5 sibling cleanup (no-op if the sibling was never written).
     legacy_sig_path = f"{storage_path}/signature"
@@ -3050,7 +3032,6 @@ def _index_granted_cap(
 def _mark_granted(
     pathway: EmitPathway,
     emit_ctx: EmitContext,
-    revoked_by: bytes,
     select: Callable[[_GrantedCap], bool],
 ) -> list[bytes]:
     """Mark every indexed cap ``select`` picks, and unindex it.
@@ -3067,11 +3048,7 @@ def _mark_granted(
             if not select(g):
                 continue
             write_revocation_marker(
-                pathway, g.cap_hash,
-                emit_ctx=emit_ctx,
-                revoked_at=_now_ms(),
-                content_store=pathway.content_store,
-                revoked_by=revoked_by,
+                pathway, g.cap_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
             )
             marked.append(g.cap_hash)
         pathway.delete(g.path, emit_ctx)
@@ -3139,12 +3116,7 @@ def _cascade_revoke_caps_for_grantee(
             # is removed (S-10) — see `_revoke_local_peer_to_controller_cap`.
             pathway.delete(cap_storage_path, emit_ctx)
             write_revocation_marker(
-                pathway,
-                cap_hash,
-                emit_ctx=emit_ctx,
-                revoked_at=_now_ms(),
-                content_store=pathway.content_store,
-                revoked_by=_this_peer_hash(ctx),
+                pathway, cap_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
             )
             # Defensive legacy sweep — v3.5 sibling sigs.
             legacy_sig_path = f"{cap_storage_path}/signature"
@@ -3193,7 +3165,6 @@ def _mark_granted_to(
     return _mark_granted(
         ctx.emit_pathway,
         EmitContext.from_handler_grant(ctx, operation),
-        _this_peer_hash(ctx),
         lambda g: _normalize_hash(g.cap.data.get("grantee")) == grantee_hash,
     )
 
@@ -3202,7 +3173,7 @@ _OP_PEER_CONFIG_LINK_CASCADE = "peer_config_link_cascade"
 
 
 def _cascade_peer_config_link(
-    pathway: EmitPathway, keypair: Any, local_peer_id: str,
+    pathway: EmitPathway, local_peer_id: str,
 ) -> list[bytes]:
     """Repair set §7.6 item 4 as §7.9 rule 2 restates it `[MUST]` (cut E).
 
@@ -3233,7 +3204,6 @@ def _cascade_peer_config_link(
     from entity_core.capability.record_lifetime import policy_entry_is_live
 
     tree, store = pathway.entity_tree, pathway.content_store
-    me = create_identity_entity(keypair).compute_hash()
     emit_ctx = EmitContext.handler(
         author=local_peer_id,
         handler_pattern=IDENTITY_HANDLER_PATTERN,
@@ -3256,7 +3226,7 @@ def _cascade_peer_config_link(
             # a link, and the next pass reads it.
             dead: dict[bytes, bool] = {}
             marked = _mark_granted(
-                pathway, emit_ctx, me, lambda g, d=dead: _link_ended(g, d),
+                pathway, emit_ctx, lambda g, d=dead: _link_ended(g, d),
             )
             if not marked:
                 return revoked
@@ -3288,7 +3258,7 @@ class _PeerConfigLinkWatcher:
             return None
         try:
             _cascade_peer_config_link(
-                ext._pathway, ext._keypair, ext._local_peer_id,
+                ext._pathway, ext._local_peer_id,
             )
         except Exception:  # noqa: BLE001 — a hook must not halt the write
             logger.exception("identity: peer_config link cascade failed")

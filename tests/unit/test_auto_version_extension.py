@@ -577,3 +577,78 @@ class TestTheVersionRootIsExcludeFiltered:
             "the auto-version root and the commit root disagree over identical "
             "live state — the version DAG forks on arrival path, not content"
         )
+
+
+# ============================================================================
+# §6.1 Amendment 2 — a delete binds the canonical deletion marker
+# ============================================================================
+
+
+class TestAutoVersionMarksDelete:
+    """REVISION §6.1 Amendment 2: *"When auto-version (or explicit `commit`)
+    emits a new version, the new version's trie MUST include explicit entries
+    for every path that was bound in the parent version's trie"* — a path
+    unbound since the parent binds `CANONICAL_DELETION_MARKER_HASH`.
+
+    ⚠ `commit` augmented and auto-version did not, so an unbind under an
+    auto-versioned prefix produced a version expressing the delete by
+    ABSENCE, which §4.4.4 classifies as *no opinion*: a merge then restores
+    the deleted path from the other side. Go's `rev_commit_marks_delete`
+    drives both roads; only this one failed.
+    """
+
+    def _bindings(self, content_store, version_hash) -> dict:
+        from entity_core.storage.trie import collect_all_bindings
+
+        version = content_store.get(version_hash)
+        assert version is not None and version.type == VERSION_ENTRY_TYPE
+        return dict(collect_all_bindings(version.data["root"], "", content_store))
+
+    def test_an_unbind_binds_the_marker_in_the_next_version(
+        self, emit, keypair, content_store,
+    ):
+        from entity_core.types.deletion_marker import deletion_marker_hash
+
+        _put_tracking_config(emit, "project", "project/")
+        _put_revision_config(emit, "project/", auto_version=True)
+        _setup_peer(emit, keypair)
+
+        emit.emit("project/keep", Entity(type="test/blob", data={"k": "keep"}))
+        emit.emit("project/gone", Entity(type="test/blob", data={"k": "gone"}))
+        v_before = _read_head(emit, "project/")
+
+        emit.delete("project/gone")
+        v_after = _read_head(emit, "project/")
+
+        assert v_after != v_before, (
+            "a deletion-only change produced no new version — augmentation "
+            "must precede the dedup (§6.1, v3.3 D3)"
+        )
+        bindings = self._bindings(content_store, v_after)
+        assert bindings.get("gone") == deletion_marker_hash(), (
+            f"the delete is expressed by absence, not by the canonical "
+            f"marker: {sorted(bindings)}"
+        )
+        assert "keep" in bindings
+        assert content_store.get(v_after).data["parents"] == [v_before]
+
+    def test_the_marker_carries_forward_and_never_reaches_the_live_tree(
+        self, emit, keypair, content_store,
+    ):
+        """*Deletion-marker carry-forward*: a path marked deleted in the parent
+        stays marked in the next version — a later unrelated write must not
+        drop it back to absence by taking the live tracked root verbatim."""
+        from entity_core.types.deletion_marker import deletion_marker_hash
+
+        _put_tracking_config(emit, "project", "project/")
+        _put_revision_config(emit, "project/", auto_version=True)
+        _setup_peer(emit, keypair)
+
+        emit.emit("project/gone", Entity(type="test/blob", data={"v": 1}))
+        emit.delete("project/gone")
+        emit.emit("project/later", Entity(type="test/blob", data={"v": 2}))
+
+        bindings = self._bindings(content_store, _read_head(emit, "project/"))
+        assert bindings.get("gone") == deletion_marker_hash()
+        assert "later" in bindings
+        assert emit.entity_tree.get(emit.entity_tree.normalize_uri("project/gone")) is None

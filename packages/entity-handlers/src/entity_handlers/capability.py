@@ -6,9 +6,9 @@ Operations:
   - delegate   : self-attenuate from a parent the caller directly holds.
                  Parent is identified by ``params.data.parent`` (hash),
                  NOT by the resource target — delegate-request shape.
-  - revoke     : universal entry point. Unbinds the cap's tree path (when
-                 known via ``capability_path_for``) AND writes a revocation
-                 marker at ``system/capability/revocations/{cap_hash_hex}``.
+  - revoke     : universal entry point. Writes a revocation marker at
+                 ``system/capability/revocations/{cap_hash_hex}`` and unbinds
+                 nothing (landed §6.2).
                  Caller authorization is the standard dispatch check
                  (cap covering ``system/capability:revoke`` on the target);
                  no granter-identity carve-out.
@@ -46,6 +46,7 @@ from entity_core.capability.record_lifetime import (
     PolicyMatch,
     match_policy_entry,
 )
+from entity_core.capability.revocation import write_revocation_marker
 from entity_core.crypto.identity import is_canonical_peer_id
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
@@ -165,26 +166,6 @@ def _resolve_token_entity(
         except Exception:
             pass
     return ctx.emit_pathway.content_store.get(cap_hash)
-
-
-def _capability_path_for(
-    ctx: HandlerContext, cap_hash: bytes,
-) -> str | None:
-    """Return the canonical storage path for `cap_hash`, or None for wire-only caps.
-
-    Per V7 §5.1: handler grants are stored at ``system/capability/grants/{pattern}``.
-    Other cap-storage conventions (role-derived grants, app-issued caps) live
-    under deeper subtrees. We scan the binding map for any path bound to
-    ``cap_hash`` whose suffix matches a known cap-storage prefix. The tree's
-    bindings are stored normalized (peer-prefixed), so the suffix check
-    catches both ``system/...`` and ``/{peer_id}/system/...`` shapes.
-    """
-    tree = ctx.emit_pathway.entity_tree
-    needle = GRANTS_ROOT + "/"
-    for path in tree.paths_for_hash(cap_hash):
-        if needle in path:
-            return path
-    return None
 
 
 def _parse_grants_payload(
@@ -1015,10 +996,9 @@ async def _handle_revoke(
 ) -> dict[str, Any]:
     """V7 §6.2 (v7.62): universal revoke.
 
-    If the token has a known storage path (``capability_path_for``), unbind
-    the tree entry AND write the marker (defense in depth — both
-    ``is_revoked`` checks fire). For wire-only caps (no storage path),
-    write the marker only.
+    Writes the marker at ``system/capability/revocations/{hex(target)}``
+    and unbinds nothing (landed §6.2): the marker is the only revocation
+    authority, and a storage path is an index.
 
     Authorization is the standard dispatch check on
     ``system/capability:revoke`` — no granter-identity carve-out — **plus the
@@ -1058,26 +1038,36 @@ async def _handle_revoke(
     # the marker. Our own revoke rows all grant `revoke` with resources that
     # happen to cover `system/capability/*`, so every one of them passed
     # through a check that did not exist.
+    #
+    # ⛔ **And it ran only `if caller_cap is not None`**, so a context with no
+    # caller capability — an in-process caller that built its own — wrote the
+    # marker unchecked. §6.2: *"The caller MUST hold a cap covering
+    # `system/capability:revoke`"*; no capability covers nothing.
+    #
+    # ⚠ **Not `ctx.check_caller_permission`**, which would also apply §6.8
+    # row 1's ceiling: this handler declares an empty own grant and no
+    # `max_scope` (`builtin_scopes`), so its serve bound admits nothing and
+    # every revoke would refuse — `system/identity`'s companion item 45 in
+    # this handler. Declaring its serve bound is its own change.
+    from entity_core.capability.checking import check_path_permission
+
     marker_path = _revocation_path_for(token_hash)
     caller_cap = _caller_cap_data(ctx)
-    if caller_cap is not None:
-        from entity_core.capability.checking import check_path_permission
-
-        if not check_path_permission(
-            caller_cap,
-            operation="revoke",
-            path=marker_path,
-            local_peer_id=ctx.local_peer_id,
-            handler_pattern=CAPABILITY_HANDLER_PATTERN,
-            granter_peer_id=ctx.caller_capability_granter_peer_id,
-        ):
-            return _error(
-                403, "capability_denied",
-                f"the caller's capability does not cover {marker_path}, the "
-                "marker this revoke would write (S-7, K-23): a grant's "
-                "`resources` bound what it may revoke as they bound every "
-                "other write",
-            )
+    if caller_cap is None or not check_path_permission(
+        caller_cap,
+        operation="revoke",
+        path=marker_path,
+        local_peer_id=ctx.local_peer_id,
+        handler_pattern=CAPABILITY_HANDLER_PATTERN,
+        granter_peer_id=ctx.caller_capability_granter_peer_id,
+    ):
+        return _error(
+            403, "capability_denied",
+            f"the caller's capability does not cover {marker_path}, the "
+            "marker this revoke would write (S-7, K-23): a grant's "
+            "`resources` bound what it may revoke as they bound every "
+            "other write",
+        )
 
     # The target SHOULD resolve so we can produce a sensible marker, but a
     # wire-only target hash with no resolvable entity is still legitimate
@@ -1127,12 +1117,14 @@ async def _handle_revoke(
     if _bound_record(ctx, marker_path) is not None:
         return _revoked_status(token_hash)
 
-    # Universal revoke: unbind the cap's path (an INDEX — S-7 deletes the
-    # path check, so this no longer revokes anything by itself) and write the
-    # marker, which does.
-    storage_path = _capability_path_for(ctx, token_hash)
-    if storage_path is not None:
-        ep.entity_tree.remove(storage_path)
+    # ⛔ **Landed §6.2: "It unbinds nothing: a storage path is an index, and
+    # a missing or rebound path is evidence of nothing."** This removed the
+    # cap's storage path before writing the marker, "for defense in depth",
+    # long after S-7 made the path revoke nothing by itself. What it did do
+    # was destroy the index an operator lists to find what they issued, and
+    # leave a marker unbind (A-52) restoring a token whose entry was gone.
+    # Go `ROUTING-2026-11-14-d` item 1; no validator row witnesses it, so
+    # `test_revoke_writes_the_marker_and_unbinds_nothing` is the evidence.
 
     # ⚠ **No `revoked_by`** (revision 12). S-7 rev 8 (R-h) made it required —
     # *"this peer is the revoker of what it revokes on its own decision"* —
@@ -1141,12 +1133,10 @@ async def _handle_revoke(
     # the root's own operator. Case (b) is gone, so `revoke` is authorized by
     # a capability at this peer like any other write and the field answers a
     # question nobody can now ask.
-    marker_data: dict[str, Any] = {"token": token_hash, "revoked_at": now}
-    if isinstance(reason, str) and reason:
-        marker_data["reason"] = reason
-
-    marker_entity = Entity(type="system/capability/revocation", data=marker_data)
-    ep.emit(marker_path, marker_entity, emit_ctx)
+    write_revocation_marker(
+        ep, token_hash, emit_ctx=emit_ctx, revoked_at=now,
+        reason=reason if isinstance(reason, str) else None,
+    )
 
     return _revoked_status(token_hash)
 

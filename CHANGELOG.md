@@ -37,7 +37,8 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.32`** — `0.8.3.31`'s fold of the post-`0.8.3.30` B,
+_Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.33`**, whose delta over `0.8.3.32` is conformance
+rows and pointer re-pins and moves no rule — `0.8.3.31`'s fold of the post-`0.8.3.30` B,
 C and D lines and the eighteen extension revisions that carry the signature companion's items 1–60, among them
 ATTESTATION 1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30; then `0.8.3.32`'s fold of **`POST-0.8.3.31-A`** (X-12,
 X-2, X-10′, T-1b, and E7's ROLE code, with ROLE 2.6, ATTESTATION 1.7 and QUORUM 1.4) and **`POST-0.8.3.31-B`** (a path
@@ -46,12 +47,34 @@ set's §7.1–§7.9** (R-1 through R-6, §9.2's scoping, §7.6's stored `configu
 single chain walk with §9.2 as step 4a, §7.8's `create_quorum` and §7.9's controller-cap index), and that repair set's
 **§7.10–§7.15**, ruled and built ahead of their fold (cuts F, G and H; §7.10 and §7.11 as amended after cut F, §7.12
 as amended after cut G), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
-DRAFT 3** (H-1, H-2, H-5, H-6; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
+DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**Stabilizing on 0.8.3.33 — five landed-text defects:**
+
+- ⛔ **SECURITY (authority). A capability a handler held was spent without being verified.** A capability named by a
+  `compute/apply` expression, or passed as an override to the SDK dispatcher, reached a local sub-dispatch that checked
+  its scope and nothing else. A revoked capability, an expired one, or a record with a `grants` field that nobody
+  signed therefore authorized the dispatch, within the handler's own ceiling (core §6.8 *Capability validity*). Both
+  sites now verify the chain, every signature, expiry and revocation first, through the same function the
+  continuation extension already used for its stored `dispatch_capability`. A capability for a target on another peer
+  is still left to that peer to verify.
+- ⛔ **SECURITY (authority). `system/capability:revoke` called in-process with no caller capability wrote the marker
+  unchecked.** §6.2 requires the caller to hold a capability covering `revoke` on the marker path, and no capability
+  covers nothing. It is now refused with `403 capability_denied`.
+- **`revoke` no longer unbinds the revoked capability's storage path** (§6.2: *"It unbinds nothing"*). The path is an
+  index an operator lists to find what they issued, and removing it revoked nothing the marker did not already revoke.
+  The peer's internal revocation flows now write the same marker shape as `revoke` — `token`, `revoked_at` and an
+  optional `reason` — and no longer add `revoked_by` or `expires_at`.
+- **Deleting a configured auto-version path now records a deletion marker** in its revision history (REVISION
+  auto-version), as the text requires.
+- **`pull` now passes the caller's per-call merge rule to the merge it runs** (kept-version DRAFT 4 H-7). A per-call
+  `deletion_resolution` was dropped. A per-call `strategy` or `deletion_resolution` outside the allowed values is now
+  refused with `400 invalid_strategy` by both `merge` and `pull`, and `pull` refuses before it fetches anything.
 
 **Cut H — nothing revives, a synced revocation ends the capability, and a walk counts only what the verifier accepts (identity repair set §7.14, §7.15). Track T8:**
 

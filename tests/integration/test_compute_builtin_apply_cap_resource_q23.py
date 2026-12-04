@@ -61,6 +61,7 @@ from entity_handlers.compute import (
     is_error,
 )
 from tests.peer_ids import fixture_peer_id
+from tests.signed_capability import local_signed_capability
 
 # 46 Base58 characters — §5.4's minimum, and the alphabet excludes `0 O I l`,
 # which is why this reads `Bui1tin`/`App1y`/`PeerJd`. It was 44 characters and
@@ -236,7 +237,7 @@ class TestTheScopeIsExactlyBuiltinPaths:
             "path": "system/tree",
             "operation": "get",
             "args": {},
-            "capability": ctx.content_store.put(_cap_entity(WILDCARD_CAP)),
+            "capability": local_signed_capability(ctx, WILDCARD_CAP)[0],
             "resource": ctx.content_store.put(_lit({"targets": ["app/data/y"]})),
         })
 
@@ -378,7 +379,7 @@ class TestInstallTimeRejectsTheStaticLiteralBuiltinShape:
             "path": "system/tree",
             "operation": "get",
             "args": {},
-            "capability": ctx.content_store.put(_cap_entity(WILDCARD_CAP)),
+            "capability": local_signed_capability(ctx, WILDCARD_CAP)[0],
             "resource": ctx.content_store.put(_lit({"targets": ["app/data/y"]})),
         })
 
@@ -415,7 +416,7 @@ class TestInstallTimeRejectsTheStaticLiteralBuiltinShape:
             "path": "system/tree",
             "operation": "get",
             "args": {},
-            "capability": ctx.content_store.put(_cap_entity(WILDCARD_CAP)),
+            "capability": local_signed_capability(ctx, WILDCARD_CAP)[0],
         })
 
         result = audit_subgraph(expr, ctx)

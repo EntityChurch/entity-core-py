@@ -30,12 +30,16 @@ wider than asked."*
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
+from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from entity_core.utils.path import invariant_signature_path
 
 #: The ambient ceiling — deliberately wide, so the F2 half of the AND passes and
 #: whatever the assertions see is attributable to the *provided* capability.
@@ -85,13 +89,30 @@ def _build(peer, provided_resources: list[str]):
     store = peer.emit_pathway.content_store
     x_lit = store.put(Entity(type="compute/literal", data={"value": 41}))
 
-    cap_hash = store.put(Entity(type="system/capability/token", data={
+    # Signed by this peer, its signature at the invariant pointer: §6.8
+    # *Capability validity* verifies a provided capability before it is spent,
+    # so an unsigned record is refused before the narrowing is ever reached.
+    identity_hash = store.put(create_identity_entity(peer.keypair))
+    cap = Entity(type="system/capability/token", data={
         "grants": [{
             "handlers": {"include": ["*"]},
             "operations": {"include": ["*"]},
             "resources": {"include": provided_resources},
         }],
-    }))
+        "granter": identity_hash,
+        "grantee": identity_hash,
+        "created_at": int(time.time() * 1000) - 1000,
+    })
+    cap_hash = store.put(cap)
+    sig_hash = store.put(
+        create_signature_entity(peer.keypair, cap_hash, identity_hash),
+    )
+    peer.entity_tree.set(
+        peer.entity_tree.normalize_uri(
+            invariant_signature_path(peer.peer_id, cap_hash),
+        ),
+        sig_hash,
+    )
     res_hash = store.put(Entity(
         type="system/protocol/resource-target", data={"targets": [TARGET]},
     ))

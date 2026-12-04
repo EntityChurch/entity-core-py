@@ -1883,3 +1883,9 @@ in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.
   and buried the one line that mattered. `{"name": lambda: build()}` plus
   `@pytest.mark.parametrize("name", sorted(...))` costs one indirection and keeps the id a
   word.
+
+- **AN "EXPIRED" FIXTURE INSIDE THE 30 S SKEW ALLOWANCE IS A VALID CAPABILITY, AND THE ROW READS AS A LIVE DEFECT.**
+  *2026-11-15, item 5. Enforcement point: the fixture comment in `test_standing_capability_verified_item5.py`.*
+  `expires_at = now - 1_000` dispatched, and the first reading was "the verifier ignores expiry". Tracing it (A1)
+  found `DEFAULT_SKEW_MS = 30_000` in `capability/temporal.py`: §5.2 admits a link up to `S` past its end. An expiry
+  fixture has to sit outside the skew, and so does a `created_at` meant to be safely in the past.

@@ -821,3 +821,13 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   ⭐ We built it anyway (the row exists in the oracle, the cost was a day) and routed the
   discrepancy. **Building a withdrawn MUST is cheap; believing one is not** — the cohort has
   already lost a round to converging on an unruled reading that was deleted the next morning.
+
+- ⭐ **A DESIGN REVIEW THAT ONLY ATTACKS THE MECHANISM WILL REFINE A RULE THE LANDED TEXT ALREADY DECIDED AGAINST.**
+  *2026-11-15, arch `ROUTING-2026-11-14-b` R-1/R-2, answered in py `ROUTING-2026-11-15-a`. Enforcement point: **none
+  yet**. The candidate is a required table in every review packet: one row per rule the draft adds or deletes, with
+  the landed sentence it replaces, or "none".*
+  Our `-H` review (`-13-a`) did open landed §6.2 *Authorization on `revoke`*, and it said G-H-2 makes that sentence
+  false. It never opened *Writing policy entries* or *Mints at a caller's request*, and it never asked whether `-H`'s
+  mechanism was needed at all. Arch asked us to *"attack the design"*, and we did exactly that and nothing more.
+  **Before attacking a mechanism, quote the landed sentence each of its rules replaces.** A rule with no landed
+  sentence is an addition and has to argue for itself. A rule that replaces one is a reversal and has to say so.

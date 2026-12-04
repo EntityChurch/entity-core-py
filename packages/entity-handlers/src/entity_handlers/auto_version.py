@@ -35,7 +35,8 @@ from typing import TYPE_CHECKING
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
-from entity_core.storage.trie import build_trie
+from entity_core.storage.trie import build_trie, trie_diff, trie_put
+from entity_core.types.deletion_marker import deletion_marker_hash
 
 from entity_core.utils.ecf import compute_ecf_hash
 
@@ -463,7 +464,49 @@ class AutoVersionExtension(Extension):
         if head_hash is not None:
             current_head_entity = emit.content_store.get(head_hash)
 
+        # The head binding may wrap the version hash in a `system/hash`
+        # entity (see revision._update_head_and_branch). Resolve to the
+        # actual version entry hash.
+        parent_hash: bytes | None = None
+        if head_hash is not None:
+            parent_hash = _resolve_head_to_version_hash(emit, head_hash)
+        parent_entity = (
+            emit.content_store.get(parent_hash) if parent_hash is not None else None
+        )
+
+        # §6.1 Amendment 2: every path bound in the parent version's trie has
+        # an explicit entry in this one — the canonical deletion marker where
+        # the path is unbound now. `commit` did this and auto-version did
+        # not, so a delete under an auto-versioned prefix was expressed by
+        # absence, which §4.4.4 reads as *no opinion* and a merge restores.
+        # The trie diff's `removed` set is exactly the candidate set (the
+        # *Efficient diff path*); it also re-binds the parent's own markers,
+        # which is the carry-forward. v3.3 D3: this precedes the dedup, so a
+        # deletion-only change is a new version.
+        if (
+            parent_entity is not None
+            and parent_entity.type == VERSION_ENTRY_TYPE
+            and isinstance(parent_entity.data.get("root"), bytes)
+        ):
+            _, removed, _ = trie_diff(
+                parent_entity.data["root"], version_root, emit.content_store,
+            )
+            for key, _ in removed:
+                version_root = trie_put(
+                    version_root, key, deletion_marker_hash(), emit.content_store,
+                )
+
         # Dedup: suppress when the current head already describes this root.
+        #
+        # ⚠ **This compare never matches on a head this peer wrote**: the head
+        # binds a `system/hash` wrapper, not the version entry, so the type
+        # test fails. Resolving the wrapper (as the augmentation above does)
+        # makes it live and breaks §4.4.12: checkout moves head to the target
+        # first, so a one-binding checkout's only write reproduces the
+        # target's root and is suppressed, leaving head AT the target where
+        # *"the post-operation head is a NEW version descending from
+        # `target_version`"*. Left as it was; recorded in STATUS, not fixed in
+        # the 0.8.3.33 round.
         if (
             current_head_entity is not None
             and current_head_entity.type == VERSION_ENTRY_TYPE
@@ -473,13 +516,8 @@ class AutoVersionExtension(Extension):
 
         # Build parents list from current head (if any).
         parents: list[bytes] = []
-        if head_hash is not None:
-            # The head binding may wrap the version hash in a `system/hash`
-            # entity (see revision._update_head_and_branch). Resolve to the
-            # actual version entry hash.
-            parents_hash = _resolve_head_to_version_hash(emit, head_hash)
-            if parents_hash is not None:
-                parents.append(parents_hash)
+        if parent_hash is not None:
+            parents.append(parent_hash)
 
         # Create version entry (structural: root + sorted parents).
         version = Entity(

@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-13 · public: v0.8.0 (master)_
+_Updated: 2026-11-15 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-10 (cut H) at `6267 passed, 81 skipped in 170.81s`, exit 0.** The skips are
+measured 2026-11-15 (0.8.3.33) at `6293 passed, 81 skipped in 155.87s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,33 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Stabilized on 0.8.3.33: five landed-text defects fixed, and a capability a handler holds is verified before it is spent (2026-11-15)
+
+**This seat now targets the landed 0.8.3.33 text**, which moves no rule over 0.8.3.32. This round builds nothing from
+a post-0.8.3.33 proposal.
+
+| item | verdict here | state |
+|---|---|---|
+| 1: `revoke` | ⛔ unbound the target's storage path, and internal flows wrote a second marker shape | fixed: unbinds nothing; one marker writer |
+| 2: auto-version delete | ⛔ a config delete recorded no deletion marker | fixed |
+| 3: `pull`'s per-call rule | ⛔ dropped before `merge`; an invalid value was accepted | fixed: carried, and refused with `400 invalid_strategy` |
+| 5: held capabilities | ⛔ **compute's `apply.capability` and the SDK override were spent unverified**: revoked, expired or unsigned dispatched | fixed: one kernel verifier, also used by continuation |
+| 6: `marker_exists` | the landed pseudocode, and it fails closed | not a defect |
+| 6: `revoke` with no caller capability | ⛔ wrote the marker unchecked | fixed |
+| 4: the extension grant | half of the subscription change's Phase 2, which cannot land alone | **not built**, ruled out of the round |
+
+`resume` and the REVISION merge dispatch keep gating on the caller's capability. Both are landed MUSTs.
+
+**Measured:** `make test` at `e070800`: `6293 passed, 81 skipped in 155.87s`, exit 0. go's oracle has no row for items 1 or 5, so the evidence for
+both is in-repo tests, each mutation-checked. The rest waits on go's *after* run.
+
+**Owed:** a reading of `-H` DRAFT 6 against the landed text (arch's R-3), and verdicts on the 11 type-descriptor
+WARNs. tls13 stays unbuilt: it is optional, and pass 8 is published as not run.
+
+⭐ **The round's lesson: the local dispatcher checks a capability's scope and nothing else**, so every site that
+spends a capability it holds has to verify it first. This is the second instance (T8 was the first). It is now a
+ledger gate over every such call site.
 
 ## The `-H` review: the model holds, two of go's edits contradict each other, and the root list misses what the peer key signs (2026-11-13, core `-H` DRAFT 2)
 

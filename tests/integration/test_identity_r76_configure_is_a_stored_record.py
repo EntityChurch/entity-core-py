@@ -184,7 +184,6 @@ class TestADeadRecordMintsNothing:
         write_revocation_marker(
             ctx.pathway, token.compute_hash(),
             emit_ctx=EmitContext.bootstrap(), revoked_at=_now(),
-            revoked_by=token.data["granter"],
         )
         late, late_h = _controller(ctx, q, q_kp, q_h, 76_302)
         process(ctx, late)
@@ -326,7 +325,6 @@ class TestAWireCallersTokenIsKept:
         write_revocation_marker(
             ctx.pathway, token.compute_hash(),
             emit_ctx=EmitContext.bootstrap(), revoked_at=_now(),
-            revoked_by=token.data["granter"],
         )
         late, late_h = _controller(ctx, q, q_kp, q_h, 76_612)
         process(ctx, late)
@@ -388,7 +386,6 @@ class TestRevokingTheRecordsLinkRevokesItsControllerCaps:
         write_revocation_marker(
             ctx.pathway, token.compute_hash(),
             emit_ctx=EmitContext.bootstrap(), revoked_at=_now(),
-            revoked_by=token.data["granter"],
         )
 
     def _revoked(self, ctx, cap) -> bool:

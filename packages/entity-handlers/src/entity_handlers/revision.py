@@ -274,6 +274,32 @@ def validate_merge_config(config_data: dict[str, Any]) -> list[str]:
     return errors
 
 
+#: The per-call `strategy` values `merge` and `pull` accept (§2.3's table).
+MERGE_CALL_STRATEGIES = ("three-way", "source-wins", "target-wins", "manual", "keep-both")
+
+
+def _per_call_rule_error(params: dict[str, Any]) -> dict[str, Any] | None:
+    """H-7 (PROPOSAL-A-KEPT-VERSION-… §3c.3 item 4): a per-call `strategy` or
+    `deletion_resolution` outside §2.3's tables answers `400 invalid_strategy`
+    — the rejection §2.3 pins at config-write time, at the moment a per-call
+    value is written. One check for `merge` and `pull`, so `pull` refuses
+    before it fetches anything."""
+    strategy = params.get("strategy")
+    if strategy is not None and strategy not in MERGE_CALL_STRATEGIES:
+        return _error_response(
+            400, "invalid_strategy",
+            f"strategy must be one of: {MERGE_CALL_STRATEGIES}",
+        )
+    dr = params.get("deletion_resolution")
+    if dr is not None and dr not in DELETION_RESOLUTION_VALID:
+        return _error_response(
+            400, "invalid_strategy",
+            f"deletion_resolution {dr!r} is rejected; valid values: "
+            + ", ".join(DELETION_RESOLUTION_VALID),
+        )
+    return None
+
+
 def _effective_deletion_resolution(strategy: str | None) -> str:
     """Return the effective `deletion_resolution` value, defending against
     non-conforming entities at read time.
@@ -1213,8 +1239,12 @@ async def _merge_bindings(
     remote_bindings: dict[str, bytes],
     strategy: str,
     prefix: str = "",
+    deletion_resolution: str | None = None,
 ) -> tuple[dict[str, bytes], dict[str, dict[str, Any]], list[tuple[str, bytes]]]:
     """Three-way merge of flat binding sets (Phase 1: flatten-then-compare).
+
+    ``deletion_resolution`` is the per-call delete-against-edit rule (H-7);
+    when given it decides every such path above §5.1's cascade.
 
     Async because §5.3's `handler` strategy dispatches to another handler to
     resolve a path (`_dispatch_merge_handler`); every built-in strategy
@@ -1263,7 +1293,7 @@ async def _merge_bindings(
             remote_is_marker = is_deletion_marker(remote_h)
             both_non_none = local_h is not None and remote_h is not None
             if both_non_none and (local_is_marker ^ remote_is_marker):
-                dr = _find_deletion_resolution(ctx, prefix, path)
+                dr = deletion_resolution or _find_deletion_resolution(ctx, prefix, path)
                 if dr == "preserve-on-conflict":
                     # Entity supersedes the marker; delete is dropped.
                     entity_h = remote_h if local_is_marker else local_h
@@ -1860,14 +1890,15 @@ async def _handle_merge(
     ph = _compute_prefix_hash(ctx, prefix)
     source_ref = params.get("remote_version")
     strategy = params.get("strategy", "three-way")
+    # H-7: the per-call delete-against-edit half; absent → the cascade decides.
+    deletion_resolution = params.get("deletion_resolution")
     dry_run = params.get("dry_run", False)
 
     if not source_ref:
         return _error_response(400, "invalid_params", "remote_version required")
 
-    valid_strategies = ("three-way", "source-wins", "target-wins", "manual", "keep-both")
-    if strategy not in valid_strategies:
-        return _error_response(400, "invalid_strategy", f"Strategy must be one of: {valid_strategies}")
+    if (err := _per_call_rule_error(params)) is not None:
+        return err
 
     if not ctx.check_caller_permission("merge", prefix):
         return _error_response(403, "capability_denied", f"Capability doesn't grant merge on: {prefix}")
@@ -2040,7 +2071,7 @@ async def _handle_merge(
     # Three-way merge
     merged_bindings, conflicts, additional_bindings = await _merge_bindings(
         ctx, ancestor_bindings, local_bindings, remote_bindings, strategy,
-        prefix=prefix,
+        prefix=prefix, deletion_resolution=deletion_resolution,
     )
 
     for add_path, add_hash in additional_bindings:
@@ -3372,6 +3403,10 @@ async def _handle_pull(
         return _error_response(
             400, "invalid_params", "remote peer-id is required for pull",
         )
+    # H-7 §3c.3 item 4: a rejected per-call rule refuses before anything is
+    # fetched — a pull that fetched first would refuse after moving bytes.
+    if (err := _per_call_rule_error(params)) is not None:
+        return err
 
     if not ctx.check_caller_permission("pull", prefix):
         return _error_response(
@@ -3490,8 +3525,15 @@ async def _handle_pull(
             # forever against an inconsistent remote.
             break
 
-    # 4. Local merge against the freshly-fetched remote head.
-    return await _handle_merge({"prefix": prefix, "remote_version": head}, ctx)
+    # 4. Local merge against the freshly-fetched remote head. H-7 §3c.3 item
+    # 1: both halves of a per-call rule pass to the merge unchanged, and a
+    # value absent on `pull` is absent on the `merge`. This passed neither,
+    # so a caller could override a `merge`'s rule and never a `pull`'s.
+    merge_params: dict[str, Any] = {"prefix": prefix, "remote_version": head}
+    for field in ("strategy", "deletion_resolution"):
+        if params.get(field) is not None:
+            merge_params[field] = params[field]
+    return await _handle_merge(merge_params, ctx)
 
 
 async def _handle_push(

@@ -1757,3 +1757,19 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   **The shape that holds is a closed set of writers at the write itself** (rust's §2): no sub-dispatch writes the store
   at all. ⚠ **Our `EmitPathway.emit` authorizes nothing**, so in this tree a dispatch-time check cannot see any of
   these writes. That is rust's F6, and it is true here too.
+
+- ⭐ **A CAPABILITY A HANDLER HOLDS IS CHECKED FOR SCOPE ALONE AT THE LOCAL DISPATCHER. VERIFY IT WHERE YOU STILL HOLD
+  THE ENTITY.** *2026-11-15, go `ROUTING-2026-11-14-d` item 5. Enforcement point:
+  `tests/unit/test_standing_capability_sites.py` (a ledger of every `execute_with_capability` call site and the
+  authority it spends) and `tests/integration/test_standing_capability_verified_item5.py`.*
+  **Second instance, different shape** (T8's continuation `dispatch_capability` was the first), so by §3 this is a
+  discipline candidate with its gate already in place. compute's `apply.capability` and the SDK dispatcher override
+  both reached `execute_with_capability` unverified, and a revoked, expired, or unsigned `{"grants": …}` record
+  dispatched. One kernel verifier now serves all three sites: `entity_core.capability.standing`.
+  ⚠ **Verify at the site that still has the entity.** compute's dispatch bridge receives only `.data`, which has no
+  hash to check a signature over. The check sits at the apply, where the resolved `Entity` is in hand.
+  ⚠ **A record equal to `ctx.caller_capability` is not re-verified, by design.** That is compute's v3.9 E1 scope
+  binding, the capability `verify_request` already verified on this request. Refusing it broke a spec'd pattern
+  (`test_compute_apply_capability_field_overrides_dispatch_cap`). That is first-hop reasoning only. The sub-dispatch
+  reading is `-H`'s, and arch `-15-a` §2.1 says to build nothing for it this round.
+  ⚠ **A remote target's capability is not ours to verify**: it roots at that peer (`addresses_another_peer`).

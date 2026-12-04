@@ -122,6 +122,7 @@ _STATUS_PARAMS = "system/revision/status-params"
 _MERGE_PARAMS = "system/revision/merge-params"
 _RESOLVE_PARAMS = "system/revision/resolve-params"
 _FETCH_PARAMS = "system/revision/fetch-params"
+_PULL_PARAMS = "system/revision/pull-params"
 _FETCH_ENTITIES_PARAMS = "system/revision/fetch-entities-params"
 _FETCH_DIFF_PARAMS = "system/revision/fetch-diff-params"
 _PUSH_PARAMS = "system/revision/push-params"
@@ -729,6 +730,7 @@ class RevisionClient:
         remote_version: bytes | None = None,
         *,
         strategy: str | None = None,
+        deletion_resolution: str | None = None,
         dry_run: bool = False,
         **absorbed: Any,
     ) -> MergeResult:
@@ -737,6 +739,8 @@ class RevisionClient:
         Args:
             remote_version: The version to merge. §4 calls this ``theirs``;
                 that spelling is absorbed (SA-PY-5).
+            deletion_resolution: The delete-against-edit rule for this merge
+                only (H-7), beside ``strategy``; it outranks every config.
             dry_run: Preview only — returns ``would_merge`` / ``would_conflict``
                 and writes nothing.
 
@@ -761,6 +765,8 @@ class RevisionClient:
         data: dict[str, Any] = {"prefix": self._prefix, "remote_version": bytes(target)}
         if strategy is not None:
             data["strategy"] = strategy
+        if deletion_resolution is not None:
+            data["deletion_resolution"] = deletion_resolution
         if dry_run:
             data["dry_run"] = True
         body, _ = _unwrap(await self._execute("merge", _MERGE_PARAMS, data))
@@ -915,12 +921,17 @@ class RevisionClient:
         remote_prefix: str | None = None,
         since: bytes | None = None,
         depth: int | None = None,
+        strategy: str | None = None,
+        deletion_resolution: str | None = None,
     ) -> MergeResult:
         """Fetch from ``remote`` and merge its head — one handler dispatch.
 
         The peer runs fetch → incremental fetch-entities → merge internally
         (§4.4.8), so this is not the client-side orchestration §4 describes
         (SA-PY-6). The result is a merge result, including its conflict list.
+
+        ``strategy`` and ``deletion_resolution`` are a merge rule for this
+        pull only (H-7), passed to its merge unchanged and never written.
         """
         data: dict[str, Any] = {"prefix": self._prefix, "remote": remote}
         if remote_prefix is not None:
@@ -929,7 +940,11 @@ class RevisionClient:
             data["since"] = bytes(since)
         if depth is not None:
             data["depth"] = depth
-        body, _ = _unwrap(await self._execute("pull", _FETCH_PARAMS, data))
+        if strategy is not None:
+            data["strategy"] = strategy
+        if deletion_resolution is not None:
+            data["deletion_resolution"] = deletion_resolution
+        body, _ = _unwrap(await self._execute("pull", _PULL_PARAMS, data))
         return _merge_result_from(body)
 
     async def push(

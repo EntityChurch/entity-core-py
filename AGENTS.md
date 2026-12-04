@@ -47,9 +47,9 @@ document version and it is *not* our release version — this line read `entity-
 
 **This repo's release version is its own. The protocol version is a different number and
 they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
-**0.8.2**; `dev` has since absorbed **0.8.3** through the folded **`0.8.3.32`** (B, C, D, the
-companion, `-A` and `-B`), the identity
-repair set's **§7**, and the kept-version **DRAFT 3**, so the next release entry names 0.8.3 and the two numbers are three
+**0.8.2**; `dev` has since absorbed **0.8.3** through **`0.8.3.33`** (B, C, D, the
+companion, `-A` and `-B` folded at `.32`; `.33` moves no rule), the identity
+repair set's **§7**, and the kept-version **DRAFT 4**, so the next release entry names 0.8.3 and the two numbers are three
 release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
 at the top of `CHANGELOG.md` — that section is the canonical statement and this is the pointer
 to it.
@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**340 entries** (measured 2026-11-13, after the `-H` review; `INDEX.md` carries the per-file counts and the command that
+**343 entries** (measured 2026-11-15, after item 5; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-11-10 (cut H): `6267 passed, 81 skipped in 170.81s`,
-exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6286 passed`**.
+**Measured on a warm image, 2026-11-15 (0.8.3.33): `6293 passed, 81 skipped in 155.87s`,
+exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6311 passed`**.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING

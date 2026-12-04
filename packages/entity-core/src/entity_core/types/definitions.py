@@ -2993,6 +2993,9 @@ def type_system_revision_merge_params() -> Entity:
                 "remote_version": {"type_ref": "system/hash"},
                 "strategy": {"type_ref": "primitive/string", "optional": True},
                 "dry_run": {"type_ref": "primitive/bool", "optional": True},
+                # H-7 (PROPOSAL-A-KEPT-VERSION-… §3c.3 item 2): the per-call
+                # delete-against-edit half beside the per-call `strategy`.
+                "deletion_resolution": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )
@@ -3057,6 +3060,28 @@ def type_system_revision_fetch_params() -> Entity:
                 "remote": {"type_ref": "primitive/string", "optional": True},
                 "since": {"type_ref": "system/hash", "optional": True},
                 "depth": {"type_ref": "primitive/uint", "optional": True},
+            },
+        },
+    )
+
+
+def type_system_revision_pull_params() -> Entity:
+    """H-7 (PROPOSAL-A-KEPT-VERSION-… §3c.3 item 1): every field of
+    `fetch-params` with the same meaning, plus both halves of a per-call
+    merge rule. `pull` took `fetch-params`, which has no `strategy`, so the
+    `params.data.strategy` §4.4.8's pseudocode forwards had no field."""
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/revision/pull-params",
+            "fields": {
+                "prefix": {"type_ref": "system/tree/path"},
+                "remote_prefix": {"type_ref": "system/tree/path", "optional": True},
+                "remote": {"type_ref": "primitive/string", "optional": True},
+                "since": {"type_ref": "system/hash", "optional": True},
+                "depth": {"type_ref": "primitive/uint", "optional": True},
+                "strategy": {"type_ref": "primitive/string", "optional": True},
+                "deletion_resolution": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )
@@ -7834,6 +7859,7 @@ ALL_TYPE_DEFINITIONS = [
     type_system_revision_resolve_params,
     type_system_revision_resolve_result,
     type_system_revision_fetch_params,
+    type_system_revision_pull_params,
     type_system_revision_fetch_result,
     type_system_revision_fetch_entities_params,
     type_system_revision_fetch_entities_result,

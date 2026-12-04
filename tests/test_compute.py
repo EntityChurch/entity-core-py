@@ -47,6 +47,7 @@ from entity_handlers.compute import (
     walk_tree_lookups,
 )
 from tests.peer_ids import fixture_peer_id
+from tests.signed_capability import local_signed_capability
 
 # 46 Base58 characters — §5.4's minimum, and the alphabet excludes `0 O I l`
 # (hence `Bui1tin`-style spellings elsewhere). This was `"test-peer-id"`: 12
@@ -2066,7 +2067,7 @@ class TestApplyCapabilityDualCheck:
         ctx = _make_ctx(capability=handler_grant)
         seen = self._setup_dispatch(ctx)
 
-        cap_h = _store(ctx, _cap_entity(provided))
+        cap_h, cap, _ = local_signed_capability(ctx, provided)
         resource_h = _store(ctx, _lit({"targets": ["app/data/public/y"]}))
         expr = Entity(type="compute/apply", data={
             "path": "system/tree",
@@ -2076,8 +2077,8 @@ class TestApplyCapabilityDualCheck:
             "capability": cap_h,
         })
         result = evaluate(expr, Scope(), Budget(), ctx)
-        assert not is_error(result)
-        assert seen["dispatch_cap"] == provided
+        assert not is_error(result), result
+        assert seen["dispatch_cap"] == cap.data
         assert seen["resource_targets"] == ["app/data/public/y"]
 
     def test_handler_grant_does_not_cover_blocks_escape(self):

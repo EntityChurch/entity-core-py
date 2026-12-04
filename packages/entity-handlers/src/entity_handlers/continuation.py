@@ -2701,10 +2701,11 @@ def _dispatch_chain_bundle(
 # dispatch-layer verify_request"*; for an in-process dispatch here nothing ran
 # verify_request, so a revoked or ancestor-expired capability kept working too.
 #
-# ⚠ **The checks are the kernel's, not a second verifier.** Chain, every
-# link's signature, a root this peer recognizes, attenuation, and every link's
-# validity are `verify_capability_chain`; every link's revocation is
-# `is_revoked`. The order is verify_request's: chain → validity → revocation.
+# ⚠ **The checks are the kernel's, not a second verifier** — and since go
+# `ROUTING-2026-11-14-d` item 5 they are one kernel function,
+# `entity_core.capability.standing.verify_standing_capability`, which compute's
+# `apply.capability` and the SDK dispatcher override call too. Only §4.2
+# (iii)'s grantee rule is continuation's own, and it runs after.
 #
 # ⚠ **A remote target is B's to verify** (§4.2 (i)): its chain roots at B, so
 # verifying it here in our frame would refuse every correct cross-peer
@@ -2725,82 +2726,54 @@ def _verify_stored_dispatch_capability(
     ⚠ **Not-yet-valid refuses at an advance and not at install**, because it
     heals as the clock advances; an ended interval never does.
     """
-    from entity_core.capability.delegation import verify_capability_chain
-    from entity_core.capability.revocation import (
-        DefaultRevocationContext,
-        is_revoked,
-    )
+    from entity_core.capability.standing import verify_standing_capability
     from entity_core.crypto.identity import peer_id_from_identity_entity
-    from entity_core.protocol.signature_binding import (
-        pointer_candidate,
-        signatures_over,
-    )
     from entity_core.utils.ecf import normalize_hash
 
     store = ctx.emit_pathway.content_store
-    tree = ctx.emit_pathway.entity_tree
     view: dict[bytes, dict[str, Any]] = (ctx.included or {}) if at_install else {}
-
-    def _lookup(h: Any) -> dict[str, Any] | None:
-        key = normalize_hash(h)
-        if not key:
-            return None
-        carried = view.get(bytes(key))
-        if isinstance(carried, dict):
-            return carried
-        ent = store.get(bytes(key))
-        return ent.to_dict() if ent is not None else None
-
-    def _peer_of(identity: dict[str, Any] | None) -> str:
-        if not isinstance(identity, dict) or identity.get("type") != "system/peer":
-            return ""
-        try:
-            return peer_id_from_identity_entity(identity) or ""
-        except Exception:  # noqa: BLE001 — an identity that does not derive names no one
-            return ""
-
-    def _signatures(target: bytes, signer: bytes) -> list[dict[str, Any]]:
-        found = list(signatures_over(target, signer, view)) if view else []
-        signer_peer = _peer_of(_lookup(signer))
-        if signer_peer:
-            bound = pointer_candidate(target, signer_peer, tree, store)
-            if bound is not None:
-                found.append(bound)
-        return found
-
     leaf = cap_entity.to_dict()
-    chain = verify_capability_chain(
-        leaf, _lookup, _signatures, ctx.local_peer_id, defer_validity=True,
+
+    refusal = verify_standing_capability(
+        leaf,
+        content_store=store,
+        entity_tree=ctx.emit_pathway.entity_tree,
+        local_peer_id=ctx.local_peer_id,
+        view=view,
+        tolerate_not_yet_valid=at_install,
     )
-    if not chain.valid:
-        return (
-            "capability_denied",
-            f"dispatch_capability does not verify (§3.6 step 5, §4.2): {chain.error}",
-        )
+    if refusal is not None:
+        code, message = refusal
+        if code == "capability_denied":
+            message = f"dispatch_capability does not verify (§3.6 step 5, §4.2): {message}"
+        else:
+            message = f"dispatch_capability: {message}"
+        return code, message
 
     # §4.2 (iii): the dispatch_capability is granted to the peer that performs
     # the deferred dispatch — this host, the author of the dispatched EXECUTE.
     # verify_request's `grantee == author` is that check on the wire; an
     # in-process dispatch has no wire to run it, so it runs here. A leaf
     # granted back to the installer names a wielder that never dispatches.
-    if _peer_of(_lookup(cap_entity.data.get("grantee"))) != ctx.local_peer_id:
+    grantee_hash = normalize_hash(cap_entity.data.get("grantee"))
+    grantee: dict[str, Any] | None = None
+    if grantee_hash:
+        grantee = view.get(bytes(grantee_hash))
+        if grantee is None:
+            stored = store.get(bytes(grantee_hash))
+            grantee = stored.to_dict() if stored is not None else None
+    grantee_peer = ""
+    if isinstance(grantee, dict) and grantee.get("type") == "system/peer":
+        try:
+            grantee_peer = peer_id_from_identity_entity(grantee) or ""
+        except Exception:  # noqa: BLE001 — an identity that does not derive names no one
+            grantee_peer = ""
+    if grantee_peer != ctx.local_peer_id:
         return (
             "capability_denied",
             "dispatch_capability is not granted to this host peer, which "
             "authors the deferred dispatch (§4.2 (iii))",
         )
-
-    deferred = chain.deferred_error_code
-    if deferred is not None and (not at_install or deferred == "capability_expired"):
-        return deferred, f"dispatch_capability: {chain.deferred_error}"
-
-    if is_revoked(
-        leaf,
-        DefaultRevocationContext(
-            entity_tree=tree, content_store=store, included=view or None,
-        ),
-    ):
-        return "capability_revoked", "dispatch_capability is revoked (§5.1: any link)"
     return None
 
 

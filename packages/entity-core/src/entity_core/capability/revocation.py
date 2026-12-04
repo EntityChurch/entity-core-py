@@ -351,9 +351,7 @@ def write_revocation_marker(
     *,
     emit_ctx: Any,
     revoked_at: int,
-    revoked_by: bytes,
     reason: str | None = None,
-    content_store: ContentStore | None = None,
 ) -> bytes | None:
     """Write the marker that **is** the revocation. Returns the marker's hash.
 
@@ -370,54 +368,26 @@ def write_revocation_marker(
     same four flows were unbind-only here. **Grep for an unbind with no
     marker write** is the check that finds the next one.
 
-    ``expires_at`` is the chain's **earliest** (see
-    :func:`earliest_expires_at`), resolved through ``content_store`` when one
-    is given. With no content store the marker is written without it, which
-    makes it **permanent** — the safe direction, since a marker that outlives
-    its chain costs storage and one that dies early resurrects authority.
+    **The marker is the landed `system/capability/revocation`: `token`,
+    `revoked_at`, optional `reason`, and nothing else.** This wrote
+    `revoked_by` (revision 12 deleted it with case (b)) and `expires_at`
+    (revision 13 deleted it: *"a marker … is kept, as landed"*) for months
+    after `system/capability:revoke` stopped writing either, so one peer
+    stored two shapes of one type. Nothing read either field; they were
+    authored, not consumed. One writer now, the revoke handler included.
 
-    Idempotent: a marker already at the path is left alone, because the
-    grow-only reservation forbids overwriting it and a second revocation of
-    the same token is not an error.
+    Idempotent: a marker already at the path is left alone, and a second
+    revocation of the same token is not an error.
     """
     from entity_core.protocol.entity import Entity as _Entity
 
     path = f"{REVOCATIONS_ROOT}/{token_hash.hex()}"
-    tree = emit_pathway.entity_tree
-    if tree.get(path) is not None:
+    if emit_pathway.entity_tree.get(path) is not None:
         return None
 
-    marker_data: dict[str, Any] = {
-        "token": token_hash,
-        "revoked_at": revoked_at,
-        # S-7 rev 8 (R-h): **required, with no default.** A keyword with no
-        # default is the enforcement point: this seat's three internal
-        # revocation flows — `EXTENSION-ROLE`'s unassign and re-derive sweeps
-        # and `EXTENSION-IDENTITY`'s cascade — all wrote markers with the
-        # field absent, and nothing could tell that from a marker whose
-        # revoker was genuinely unknown. We argued the field should stay
-        # optional for exactly those flows; arch answered by naming the peer
-        # (*"this peer is the revoker of what it revokes on its own
-        # decision"*), which is the better answer, and making the parameter
-        # mandatory is how the next such flow is forced to answer too.
-        "revoked_by": revoked_by,
-    }
+    marker_data: dict[str, Any] = {"token": token_hash, "revoked_at": revoked_at}
     if reason:
         marker_data["reason"] = reason
-
-    if content_store is not None:
-        stored = content_store.get(token_hash)
-        if stored is not None:
-            links = chain_links(
-                stored.to_dict(),
-                DefaultRevocationContext(
-                    entity_tree=tree, content_store=content_store,
-                ),
-            )
-            if links is not None:
-                expires_at = earliest_expires_at(links)
-                if expires_at is not None:
-                    marker_data["expires_at"] = expires_at
 
     marker = _Entity(type="system/capability/revocation", data=marker_data)
     emit_pathway.emit(path, marker, emit_ctx)

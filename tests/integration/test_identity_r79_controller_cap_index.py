@@ -161,7 +161,6 @@ class _World:
         write_revocation_marker(
             self.ctx.pathway, entity.compute_hash(),
             emit_ctx=EmitContext.bootstrap(), revoked_at=_now(),
-            revoked_by=entity.data["granter"],
         )
 
     def refused(self, cap: Entity) -> bool:

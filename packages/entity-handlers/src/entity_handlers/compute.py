@@ -1438,6 +1438,49 @@ def _eval_apply_handler(
                 ERR_PERMISSION_DENIED,
                 f"Provided capability does not cover target: {path}.{operation} on {resource_targets}",
             )
+
+        # ⛔ **§6.8 Capability validity: the capability this apply dispatches
+        # under is verified before it is spent** — chain, signatures, expiry,
+        # revocation. It reached `execute_with_capability` with nothing having
+        # verified it, and the local dispatcher checks scope alone, so a
+        # revoked or expired capability — or a record an expression built
+        # with a `grants` field and no signature — authorized the dispatch
+        # within `ctx.capability`'s ceiling. Go `ROUTING-2026-11-14-d` item 5;
+        # a remote target's capability is that peer's to verify.
+        #
+        # ⚠ **A record equal to `ctx.caller_capability` is not re-verified**:
+        # that is the v3.9 E1 `caller_capability` scope binding, the
+        # capability `verify_request` verified on this request (§6.7), and
+        # acting under it is §6.8 row 1. Only its `data` reaches the scope, so
+        # there is nothing here to re-verify it with. Any other record —
+        # one an expression constructed — has no signature and is refused.
+        verified_on_this_request = (
+            not isinstance(cap_value, Entity)
+            and ctx.caller_capability is not None
+            and cap_value == ctx.caller_capability
+        )
+        from entity_core.capability.standing import (
+            addresses_another_peer,
+            verify_standing_capability,
+        )
+
+        if not verified_on_this_request and not addresses_another_peer(
+            path, ctx.local_peer_id,
+        ):
+            refusal = verify_standing_capability(
+                cap_value.to_dict() if isinstance(cap_value, Entity) else cap_value,
+                content_store=ctx.content_store,
+                entity_tree=ctx.entity_tree,
+                local_peer_id=ctx.local_peer_id,
+                view={h: e.to_dict() for h, e in ctx.included.items()},
+            )
+            if refusal is not None:
+                code, message = refusal
+                return make_error(
+                    ERR_PERMISSION_DENIED,
+                    f"compute/apply capability refused ({code}): {message}",
+                )
+
         dispatch_cap = cap_data
 
     if ctx._execute_fn is not None:

@@ -6,8 +6,8 @@ Pinned behaviors:
 - delegate is same-peer-only in v1 (V7 §6.2 v7.63 F1): remote callers get
   ``501 unsupported_operation``. Same-peer self-attenuation uses
   ``params.data.parent`` (hash), grantee = caller's authenticated identity.
-- revoke is the universal entry point: unbinds the tree path (when known
-  via ``capability_path_for``) AND writes a marker. Authorization is the
+- revoke is the universal entry point: it writes a marker and unbinds
+  nothing (landed §6.2 — a storage path is an index). Authorization is the
   standard dispatch check — no granter-only carve-out.
 - configure writes ``system/capability/policy/{peer_pattern}`` with
   ``peer_pattern`` exactly 66-hex OR the literal segment ``default`` (V7
@@ -481,8 +481,17 @@ async def test_revoke_writes_marker(peer) -> None:
 
 
 @pytest.mark.asyncio
-async def test_revoke_universal_unbinds_path_bound_cap(peer) -> None:
-    """Path-bound cap → unbind tree entry AND write marker (defense in depth)."""
+async def test_revoke_writes_the_marker_and_unbinds_nothing(peer) -> None:
+    """Landed §6.2: *"The handler writes a revocation marker … It unbinds
+    nothing: a storage path is an index, and a missing or rebound path is
+    evidence of nothing."*
+
+    ⚠ This test asserted the opposite until 0.8.3.33's stabilization round
+    (go `ROUTING-2026-11-14-d` item 1): the handler unbound the cap's storage
+    path *"for defense in depth"*, so a revoke destroyed the index entry an
+    operator lists to find what they issued, and a later unbind of the
+    marker (A-52) restored a token whose storage entry was gone.
+    """
     caller_kp = Keypair.generate()
     requested = [{
         "handlers": {"include": ["system/tree"]},
@@ -496,7 +505,7 @@ async def test_revoke_universal_unbinds_path_bound_cap(peer) -> None:
     token_hash = mint["result"]["data"]["token"]
     token_entity = Entity.from_dict(mint["envelope_included"][token_hash])
     peer.content_store.put(token_entity)
-    # Pin the cap to a storage path so capability_path_for returns it.
+    # Pin the cap to a storage path, the index revoke must leave alone.
     storage_path = f"{GRANTS_ROOT}/{token_hash.hex()}"
     peer.emit_pathway.emit(storage_path, token_entity, EmitContext.bootstrap())
     assert peer.entity_tree.get(peer.entity_tree.normalize_uri(storage_path)) is not None
@@ -508,9 +517,9 @@ async def test_revoke_universal_unbinds_path_bound_cap(peer) -> None:
     )
     assert result["status"] == 200
 
-    # Tree path is unbound...
-    assert peer.entity_tree.get(peer.entity_tree.normalize_uri(storage_path)) is None
-    # ...and the marker is present.
+    # The storage path is still bound — revoke unbinds nothing...
+    assert peer.entity_tree.get(peer.entity_tree.normalize_uri(storage_path)) is not None
+    # ...and the marker, the only revocation authority, is present.
     marker_uri = peer.entity_tree.normalize_uri(
         f"{REVOCATIONS_ROOT}/{token_hash.hex()}",
     )
@@ -854,3 +863,34 @@ async def test_unknown_operation_returns_501(peer) -> None:
         CAPABILITY_HANDLER_PATTERN, "bogus", {"data": {}}, ctx,
     )
     assert result["status"] == 501
+
+
+@pytest.mark.asyncio
+async def test_revoke_with_no_caller_capability_is_refused(peer) -> None:
+    """Landed §6.2: *"The caller MUST hold a cap covering
+    `system/capability:revoke` on the target token."* A context carrying no
+    caller capability holds none.
+
+    ⚠ This wrote the marker: the resource check sat behind
+    `if caller_cap is not None:`, so an in-process caller that built its own
+    context skipped it (our `-13-a` §10, go `ROUTING-2026-11-14-d` item 6). No
+    wire road reaches the arm — a sub-dispatch always seeds the child's
+    `caller_capability` — which is why only an in-process row can hold it.
+    """
+    token_hash = b"\x00" + b"\x11" * 32
+    ctx = HandlerContext(
+        local_peer_id=peer.keypair.peer_id,
+        remote_peer_id=peer.keypair.peer_id,
+        handler_grant=_full_access_cap(),
+        caller_capability=None,
+        emit_pathway=peer.emit_pathway,
+        keypair=peer.keypair,
+        handler_pattern=CAPABILITY_HANDLER_PATTERN,
+    )
+    result = await capability_handler(
+        CAPABILITY_HANDLER_PATTERN, "revoke", {"data": {"token": token_hash}}, ctx,
+    )
+    assert result["status"] == 403, result
+    assert result["result"]["data"]["code"] == "capability_denied"
+    marker_uri = peer.entity_tree.normalize_uri(f"{REVOCATIONS_ROOT}/{token_hash.hex()}")
+    assert peer.entity_tree.get(marker_uri) is None

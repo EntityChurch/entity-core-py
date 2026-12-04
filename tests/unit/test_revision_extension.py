@@ -2682,3 +2682,170 @@ class TestMergeConfigCascade:
         data = result["result"]["data"]
         assert data["status"] == "merged_with_conflicts"
         assert "data/shared.txt" in data.get("conflicts", [])
+
+
+# =============================================================================
+# H-7 — a merge rule for one call (PROPOSAL-A-KEPT-VERSION-… §3c.3)
+# =============================================================================
+
+
+class TestPerCallMergeRule:
+    """`merge` and `pull` take a per-call `deletion_resolution` beside the
+    per-call `strategy`; it outranks every step of §5.1's cascade for that
+    merge only, and a rejected value answers `400 invalid_strategy` before
+    anything is fetched or merged.
+
+    ⚠ `merge` read no `deletion_resolution` and `pull` forwarded neither half,
+    so go's `rev_per_call_deletion_resolution` and `rev_per_call_rejects`
+    failed here (go `ROUTING-2026-11-14-d` item 3).
+    """
+
+    def _match_all(self, ctx, dr):
+        from entity_core.storage.emit import EmitContext
+        ctx.emit_pathway.emit(
+            "system/revision/config/merge/path/validate-percall-all",
+            Entity(type="system/revision/merge-config",
+                   data={"pattern": "*", "deletion_resolution": dr}),
+            EmitContext.protocol(author="operator"),
+        )
+
+    async def _delete_against_edit(self, ctx) -> bytes:
+        """Local edits `data/f.txt`; the remote version deletes it (binds the
+        canonical marker) and adds a file, so the roots differ. Returns the
+        remote version hash."""
+        from entity_core.types.deletion_marker import deletion_marker_hash
+
+        cs = ctx.emit_pathway.content_store
+        ctx.emit_pathway.emit("data/f.txt", Entity(type="test/file", data={"c": "base"}))
+        v1 = (await revision_handler(
+            "system/revision", "commit", {"data": {"prefix": ""}}, ctx,
+        ))["result"]["data"]["version"]
+        base = dict(collect_all_bindings(cs.get(v1).data["root"], "", cs))
+
+        ctx.emit_pathway.emit("data/f.txt", Entity(type="test/file", data={"c": "edit"}))
+        await revision_handler("system/revision", "commit", {"data": {"prefix": ""}}, ctx)
+
+        remote = dict(base)
+        remote["data/f.txt"] = deletion_marker_hash()
+        remote["data/other.txt"] = cs.put(Entity(type="test/file", data={"c": "other"}))
+        return cs.put(Entity(
+            type=VERSION_ENTRY_TYPE,
+            data={"root": build_trie(sorted(remote.items()), cs),
+                  "parents": sorted_parents([v1])},
+        ))
+
+    def _bound(self, ctx, path) -> bool:
+        tree = ctx.emit_pathway.entity_tree
+        return tree.get(tree.normalize_uri(path)) is not None
+
+    @pytest.mark.asyncio
+    async def test_control_the_cascade_keeps_the_edit(self, handler_context):
+        self._match_all(handler_context, "preserve-on-conflict")
+        v_remote = await self._delete_against_edit(handler_context)
+        r = await revision_handler(
+            "system/revision", "merge",
+            {"data": {"prefix": "", "remote_version": v_remote}}, handler_context,
+        )
+        assert r["status"] == 200, r
+        assert self._bound(handler_context, "data/f.txt"), (
+            "CONTROL: preserve-on-conflict deleted the edit with no per-call "
+            "rule — the per-call row cannot be attributed to the per-call value"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_per_call_deletion_resolution_outranks_the_cascade(
+        self, handler_context,
+    ):
+        self._match_all(handler_context, "preserve-on-conflict")
+        v_remote = await self._delete_against_edit(handler_context)
+        r = await revision_handler(
+            "system/revision", "merge",
+            {"data": {"prefix": "", "remote_version": v_remote,
+                      "deletion_resolution": "deletion-wins"}},
+            handler_context,
+        )
+        assert r["status"] == 200, r
+        assert not self._bound(handler_context, "data/f.txt"), (
+            "a merge carrying deletion_resolution: deletion-wins kept the edit "
+            "— the per-call delete half did not outrank the cascade"
+        )
+        assert self._bound(handler_context, "data/other.txt")
+
+    @pytest.mark.parametrize("dr", ["keep-both", "lww", "no-such-rule"])
+    @pytest.mark.asyncio
+    async def test_merge_rejects_a_per_call_value_and_moves_no_head(
+        self, handler_context, dr,
+    ):
+        v_remote = await self._delete_against_edit(handler_context)
+        tree = handler_context.emit_pathway.entity_tree
+        head_uri = tree.normalize_uri(_head_path(_compute_prefix_hash(handler_context, "")))
+        before = tree.get(head_uri)
+        r = await revision_handler(
+            "system/revision", "merge",
+            {"data": {"prefix": "", "remote_version": v_remote,
+                      "deletion_resolution": dr}},
+            handler_context,
+        )
+        assert r["status"] == 400, r
+        assert r["result"]["data"]["code"] == "invalid_strategy"
+        assert tree.get(head_uri) == before
+
+    @pytest.mark.parametrize("field,value", [
+        ("deletion_resolution", "keep-both"),
+        ("deletion_resolution", "lww"),
+        ("strategy", "no-such-strategy"),
+    ])
+    @pytest.mark.asyncio
+    async def test_pull_rejects_before_anything_is_fetched(
+        self, handler_context, field, value,
+    ):
+        """No dispatcher is wired, so a pull that reached its fetch answers
+        `502 remote_fetch_failed`; the `400` proves the check ran first."""
+        r = await revision_handler(
+            "system/revision", "pull",
+            {"data": {"prefix": "", "remote": "peer-x", field: value}},
+            handler_context,
+        )
+        assert r["status"] == 400, r
+        assert r["result"]["data"]["code"] == "invalid_strategy"
+
+    @pytest.mark.parametrize("rule", [
+        {},
+        {"strategy": "source-wins"},
+        {"deletion_resolution": "deletion-wins"},
+        {"strategy": "target-wins", "deletion_resolution": "deterministic"},
+    ])
+    @pytest.mark.asyncio
+    async def test_pull_forwards_both_halves_unchanged(
+        self, handler_context, monkeypatch, rule,
+    ):
+        """§3c.3 item 1: *"`handle_pull` passes both to its `merge`,
+        unchanged. A value absent on `pull` is absent on the `merge`."*"""
+        import entity_handlers.revision as rev
+
+        cs = handler_context.emit_pathway.content_store
+        head = cs.put(Entity(type=VERSION_ENTRY_TYPE, data={
+            "root": build_trie([], cs), "parents": []}))
+
+        async def dispatcher(uri, op, params, cap, bounds, cid, rt=None, **kw):
+            return ExecuteResult(status=200, result={
+                "type": "system/envelope",
+                "data": {"root": {"type": "system/revision/fetch-result",
+                                  "data": {"head": head, "versions": [head]}},
+                         "included": {}},
+            })
+
+        handler_context._execute_dispatcher = dispatcher
+        seen: list[dict] = []
+
+        async def fake_merge(params, ctx):
+            seen.append(params)
+            return {"status": 200, "result": {}}
+
+        monkeypatch.setattr(rev, "_handle_merge", fake_merge)
+        r = await revision_handler(
+            "system/revision", "pull",
+            {"data": {"prefix": "", "remote": "peer-x", **rule}}, handler_context,
+        )
+        assert r["status"] == 200, r
+        assert seen == [{"prefix": "", "remote_version": head, **rule}]

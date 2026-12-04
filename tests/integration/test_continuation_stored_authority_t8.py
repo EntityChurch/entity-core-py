@@ -311,8 +311,7 @@ class TestTheStoredDispatchCapabilityIsVerified:
 
         write_revocation_marker(
             peer.emit_pathway, root.compute_hash(), emit_ctx=EmitContext.bootstrap(),
-            revoked_at=_now(), revoked_by=_id_hash(host),
-            content_store=peer.content_store,
+            revoked_at=_now(),
         )
         adv = await _advance(peer, presented, path)
         assert not _landed(peer), "a revoked dispatch_capability still dispatched"

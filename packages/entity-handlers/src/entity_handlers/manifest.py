@@ -396,10 +396,10 @@ REVISION_HANDLER_MANIFEST = build_handler_manifest(
             "output_type": "system/envelope",
         },
         # Cross-peer pull (REVISION §4.4.8): fetch + incremental
-        # fetch-entities trie walk + local merge, in one op. Input reuses
-        # fetch-params (the `remote` field names the peer to pull from).
+        # fetch-entities trie walk + local merge, in one op. Input is
+        # pull-params (H-7): fetch-params' fields plus the per-call rule.
         "pull": {
-            "input_type": "system/revision/fetch-params",
+            "input_type": "system/revision/pull-params",
             "output_type": "system/revision/merge-result",
         },
         "push": {

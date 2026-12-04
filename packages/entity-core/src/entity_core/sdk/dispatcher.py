@@ -108,6 +108,37 @@ class HandlerContextDispatcher:
 
     async def execute(self, request: ExecuteRequest) -> ExecuteResult:
         if request.capability is not None:
+            # ⛔ **§6.8 Capability validity: an override is verified before it
+            # is spent.** On a local target it reached the in-process
+            # dispatcher, which checks scope alone, so a revoked, expired or
+            # unsigned capability authorized the dispatch. Go
+            # `ROUTING-2026-11-14-d` item 5. A remote target's capability
+            # roots at that peer and is verified by the outbound gate in its
+            # frame and by the target on arrival, so it is not checked here.
+            from entity_core.capability.standing import (
+                addresses_another_peer,
+                verify_standing_capability,
+            )
+
+            if not addresses_another_peer(request.uri, self._ctx.local_peer_id):
+
+                view: dict[bytes, dict[str, Any]] = dict(self._ctx.included or {})
+                for ent in request.capability_chain or []:
+                    h = ent.get("content_hash") if isinstance(ent, dict) else None
+                    if isinstance(h, bytes):
+                        view.setdefault(h, ent)
+                refusal = verify_standing_capability(
+                    request.capability,
+                    content_store=self._ctx.emit_pathway.content_store,
+                    entity_tree=self._ctx.emit_pathway.entity_tree,
+                    local_peer_id=self._ctx.local_peer_id,
+                    view=view,
+                )
+                if refusal is not None:
+                    from entity_core.handlers.context import ExecuteResult
+
+                    code, message = refusal
+                    return ExecuteResult(status=403, error=message, code=code)
             return await self._ctx.execute_with_capability(
                 request.uri,
                 request.operation,
