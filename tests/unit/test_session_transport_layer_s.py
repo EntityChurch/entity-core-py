@@ -33,6 +33,7 @@ from entity_core.protocol.session_transport import (
     CLOSE,
     DATA,
     FrameStreamCursor,
+    PreEstablishmentBoundError,
     SessionStream,
     SessionTransportError,
     TruncatedSessionError,
@@ -361,6 +362,126 @@ async def test_both_ends_closing_is_fully_closed() -> None:
             await client.readexactly(1)
         assert client.fully_closed is True
         assert server.fully_closed is True
+    finally:
+        client.close()
+        server.close()
+
+
+# ---------------------------------------------------------------------------
+# §4.10 (g) through the first frame, and §4.2's drain (`-42-A` DRAFT 6)
+# ---------------------------------------------------------------------------
+
+#: One `ecs` transport message's bytes around its body: `len16`, the type
+#: byte and the 16-byte tag.
+_ECS_MESSAGE_OVERHEAD = 2 + 1 + 16
+
+
+def _frame(payload_len: int) -> bytes:
+    return payload_len.to_bytes(4, "big") + b"x" * payload_len
+
+
+@pytest.mark.asyncio
+async def test_g_counts_the_first_frames_message_through_its_tag() -> None:
+    """*"counting through the last byte of the session's first
+    `authenticate` and the protection that follows it in the unit its
+    binding reads whole"*: a message ending exactly at the bound passes,
+    one byte more is past it. The tag is protection, so it counts
+    (`-42-A` P4-c: the frame's last byte is inside (g), its message ends
+    outside it)."""
+    frame = _frame(100)
+    message = len(frame) + _ECS_MESSAGE_OVERHEAD
+    for budget, past in ((message, False), (message - 1, True)):
+        client, server = await _streams()
+        try:
+            server.arm_pre_establishment_bound(budget)
+            client.write(frame)
+            await client.drain()
+            assert await server.readexactly(len(frame)) == frame
+            assert server.first_frame_past_bound() is past
+            # Judged once: the session's first frame only.
+            assert server.first_frame_past_bound() is False
+        finally:
+            client.close()
+            server.close()
+
+
+@pytest.mark.asyncio
+async def test_g_counts_none_of_the_bytes_carried_after_the_first_frame() -> None:
+    """*"… and none of the bytes that unit carries after it"*: a frame
+    pipelined in the same message does not push the first one past (g)
+    (`-42-A` P4-a: an accepted `authenticate` with 192 KiB behind it is
+    answered)."""
+    first, behind = _frame(100), _frame(5000)
+    client, server = await _streams()
+    try:
+        server.arm_pre_establishment_bound(len(first) + _ECS_MESSAGE_OVERHEAD)
+        client.write(first + behind)
+        await client.drain()
+        await server.readexactly(len(first))
+        assert server.first_frame_past_bound() is False
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_g_reads_no_message_past_the_bound_while_the_frame_is_open() -> None:
+    """A first frame still incomplete once the input is past (g) is ended
+    before the next message is read, so the bound holds to (g) plus one
+    transport message whatever length the frame declares (keystone
+    K-02b-6: an `authenticate` carrying 96 KiB ends with no byte)."""
+    client, server = await _streams()
+    try:
+        server.arm_pre_establishment_bound(1000)
+        client.write(_frame(3 * LARGEST_DATA_BODY))
+        await client.drain()
+        with pytest.raises(PreEstablishmentBoundError):
+            await server.readexactly(4 + 3 * LARGEST_DATA_BODY)
+        assert server._raw_read <= 1000 + 2 + LARGEST_DATA_BODY + 1 + 16
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_drain_ends_at_the_initiators_close_assembling_no_frame() -> None:
+    """§4.2's drain discards each transport message and assembles no frame,
+    so a frame that declares 16 MiB and never finishes does not stop it;
+    the initiator's `CLOSE` does — even mid-frame, which would otherwise be
+    malformed (`-42-A` P4-b: the drain is not ended early)."""
+    client, server = await _streams()
+    try:
+        client.write(_frame(16 * 1024 * 1024)[:3 * LARGEST_DATA_BODY])
+        await client.drain()
+        client._writer.write(client._binding.protect(encode_message(CLOSE)))
+        await client._writer.drain()
+        ended = await asyncio.wait_for(server.discard_until_end(), 5)
+        assert ended == "the initiator's CLOSE"
+        assert server.close_received is True
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_the_drain_ends_at_the_transport_end_and_at_a_malformed_message() -> None:
+    client, server = await _streams()
+    try:
+        client.write(b"ab")
+        await client.drain()
+        client.close()
+        assert await server.discard_until_end() == "transport end"
+    finally:
+        server.close()
+
+    client, server = await _streams()
+    try:
+        client._writer.write(client._binding.protect(b"\x07"))
+        await client._writer.drain()
+        assert (
+            await asyncio.wait_for(server.discard_until_end(), 5)
+            == "a message §4.0 ends a session on"
+        )
     finally:
         client.close()
         server.close()

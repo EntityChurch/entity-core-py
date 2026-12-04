@@ -164,12 +164,6 @@ class ConnectState:
     """
 
     phase: str = "awaiting_authenticate"
-    #: §4.2: *"a refused `authenticate` is answered, then the responder
-    #: drains and closes; EXECUTEs pipelined behind it are discarded, never
-    #: admitted."* This is what tells a discarded pipelined frame from the
-    #: *"anything else"* that ends the session with no frame — two
-    #: dispositions for two inputs that look identical on the wire.
-    authenticate_refused: bool = False
     binding: bytes = b""
     channel: str = "ecs"
     remote_peer_id: str = ""

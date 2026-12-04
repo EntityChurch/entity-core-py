@@ -46,6 +46,8 @@ the same read, one paragraph wider, is where the unnamed arms are.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from entity_core.crypto.identity import Keypair
@@ -56,6 +58,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.protocol.session_proof import PROOF_TYPE, ROLE_INITIATOR
+from entity_core.protocol.session_transport import TruncatedSessionError
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     DEFAULT_ADVERTISED_KEY_TYPES,
@@ -188,6 +191,39 @@ async def _drive(*frames) -> ExecuteResponse:
             response = ExecuteResponse.from_entity((await session.recv()).root)
         assert response is not None
         return response
+    finally:
+        await session.aclose()
+
+
+async def _drive_established(*frames) -> ExecuteResponse:
+    """`_drive`, on a session an `authenticate` has established."""
+    session, _ = await open_established("127.0.0.1", PORT, Keypair.generate())
+    try:
+        response = None
+        for execute, included in frames:
+            await session.send(
+                Envelope(root=execute.to_entity(), included=included),
+            )
+            response = ExecuteResponse.from_entity((await session.recv()).root)
+        assert response is not None
+        return response
+    finally:
+        await session.aclose()
+
+
+async def _pre_establishment_ends_with_no_byte(execute: Execute) -> bool:
+    """§4.2: before establishment anything but an `authenticate` ends the
+    session with no byte, neither a frame nor a `CLOSE`."""
+    session = await open_channel("127.0.0.1", PORT)
+    try:
+        await session.send(Envelope(root=execute.to_entity()))
+        try:
+            await asyncio.wait_for(session.stream.readexactly(1), timeout=5.0)
+        except asyncio.IncompleteReadError:
+            return not session.stream.close_received
+        except TruncatedSessionError:
+            return True
+        return False
     finally:
         await session.aclose()
 
@@ -501,6 +537,14 @@ class TestRow10ConnectionSequenceError:
         state does not have that remedy. The connect handler IS registered at
         this path and does not implement the named operation, which is §3.3's
         501 row.
+
+        ⛔ **And it was driven BEFORE establishment**, where §4.7 step 2 has
+        said since 0.8.3.27 that *"no operation but `authenticate` is
+        answered"*. It passed because py judged `501` ahead of the
+        pre-establishment gate, the same misplacement that answered `-42-A`
+        P3-a's mistyped `renew` with a `400`. The `501` is an
+        established-session answer; before establishment the session ends
+        with no byte.
         """
         execute = Execute(
             request_id="row10-unknown-op",
@@ -508,7 +552,8 @@ class TestRow10ConnectionSequenceError:
             operation="not-a-connect-operation",
             params={},
         )
-        response = await _drive((execute, []))
+        response = await _drive_established((execute, []))
+        assert await _pre_establishment_ends_with_no_byte(execute)
         assert _pair(response) == (501, "unsupported_operation"), (
             f"an unimplemented connect operation answered {_pair(response)}; "
             f"the ruled pair is (501, 'unsupported_operation') (0.8.3.10) — "
@@ -529,7 +574,7 @@ class TestRow10ConnectionSequenceError:
         and fails this row.
         """
         unknown = _pair(
-            await _drive(
+            await _drive_established(
                 (
                     Execute(
                         request_id="row10-split",

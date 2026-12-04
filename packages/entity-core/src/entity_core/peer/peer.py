@@ -126,16 +126,31 @@ HANDSHAKES_PER_SECOND = 512
 HANDSHAKES_PER_SECOND_PER_SOURCE = 128
 
 #: §4.2's drain after a **refused** `authenticate`, and §4.0's *"a drain MAY
-#: be cut off after a declared deadline"*. Far below the 30 s §4.0
-#: recommends, because that recommendation is for a drain that still owes
-#: answers to admitted requests and this one owes none: the only thing it
-#: waits for is bytes already in flight behind the refusal.
+#: be cut off after a declared deadline"*. Below the 30 s §4.0 recommends,
+#: because that recommendation is for a drain that still owes answers to
+#: admitted requests and this one owes none: it waits for the initiator's
+#: `CLOSE` (`-42-A` DRAFT 6), which an honest initiator sends on reading ours.
+#:
+#: ⛔ **It was 0.25 s**, sized for bytes already in flight. DRAFT 6 ends the
+#: drain at the initiator's `CLOSE`, and go's P4-b writes 128 KiB more after
+#: reading our `CLOSE` and then sends its own: a drain that ends before that
+#: write lands closes with input unread, and the initiator reads a reset.
+#: 2 s matches go's declared drain.
 #:
 #: ⚠ **A drain whose length the refused caller chooses is a pre-authenticated
 #: session with no deadline**, which is what §4.10 (e) and (f) exist to stop —
 #: so it is declared here rather than left to *"until the peer stops
 #: sending"*.
-REFUSED_DRAIN_S = 0.25
+REFUSED_DRAIN_S = 2.0
+
+#: 0.8.4 §4.2 — *"the responder MUST end the refused session within a
+#: finite time it declares, the refusal's write and the `CLOSE`'s included;
+#: its value, and where it is counted from, no later than the responder's
+#: decision on the `authenticate`, are the responder's"*. **Declared: 12 s,
+#: counted from accept**, which precedes the decision. (f) bounds both
+#: writes, then the drain gets `REFUSED_DRAIN_S`; see
+#: `Peer._close_refused_authenticate`.
+REFUSED_SESSION_BOUND_S = PRE_AUTHENTICATION_DEADLINE_S + REFUSED_DRAIN_S
 
 
 def _handshake_source(observed_address: str | None) -> str:
@@ -3838,9 +3853,13 @@ class Peer:
 
         if bytes(prefix) == PLAIN_MAGIC:
             # `plain`: one more byte of version, then `r_i`.
-            return await self._establish_plain(
+            stream = await self._establish_plain(
                 reader, writer, conn_state, _take,
             )
+            # (g) continues through the session's first frame, on what the
+            # handshake left (`SessionStream.first_frame_past_bound`).
+            stream.arm_pre_establishment_bound(budget)
+            return stream
 
         # `"ECS" 0x01 ‖ n`, then `n` length-prefixed names. The count has to
         # be read before the names can be, which is why the offer is parsed
@@ -3897,7 +3916,13 @@ class Peer:
 
         conn_state.connect.binding = handshake.binding
         conn_state.connect.channel = DEFAULT_CHANNEL
-        return SessionStream(reader, writer, handshake)
+        stream = SessionStream(reader, writer, handshake)
+        # ⛔ **(g) stopped at the handshake**: `_take` was its only charge,
+        # so the `authenticate` was never counted and one carrying 96 KiB
+        # was answered `200` (go `ROUTING-2026-12-02-d-…` P-02d-1). The
+        # stream counts on from what the handshake left.
+        stream.arm_pre_establishment_bound(budget)
+        return stream
 
     async def _establish_plain(
         self,
@@ -3977,36 +4002,69 @@ class Peer:
         except ValueError:
             pass
 
-    async def _drain_refused_authenticate(self, reader: Any, who: str) -> None:
-        """§4.2's drain: read and discard what was pipelined, then return.
+    @staticmethod
+    def _first_frame_past_bound(reader: Any) -> bool:
+        """§4.10 (g) on the session's first frame; ``False`` once judged."""
+        return isinstance(reader, SessionStream) and reader.first_frame_past_bound()
 
-        > *"A refused `authenticate` is answered, then the responder drains
-        > and closes; EXECUTEs pipelined behind it are discarded, never
-        > admitted."*
+    async def _close_refused_authenticate(
+        self, stream: Any, deadline_task: asyncio.Future | None,
+    ) -> None:
+        """§4.2's close after a refused `authenticate`, already answered.
 
-        ⚠ **Bounded, and the bound is declared** (`REFUSED_DRAIN_S`): a
-        drain a refused stranger controls the length of is a pre-auth
-        session with no deadline, which is the thing §4.10 (e)/(f) exist to
-        stop. §4.0 allows a drain to be *"cut off after a declared
-        deadline"*, and this one is much shorter than the 30 s it
-        recommends because nothing here is admitted — the only thing being
-        waited for is bytes already on the wire.
+        > *"The `authenticate` the responder refuses — for any §4.7 or §4.11
+        > cause — is answered with §4.7's coded refusal, and the responder
+        > then closes as §4.0 closes a session: it sends `CLOSE`, then
+        > drains, discarding each transport message as it reads it and
+        > assembling no frame."* — `-42-A` DRAFT 6 §4.2
+
+        ⛔ **No `CLOSE` was sent**: teardown sends one only on an
+        established session, so every refused `authenticate` ended as a
+        truncation — 16 of go's rows (`ROUTING-2026-12-02-f-…` P-02f-1). And
+        the drain assembled frames with `recv_envelope`, so it ended at
+        whatever frame failed to decode rather than at the initiator's
+        `CLOSE`.
+
+        **0.8.4 §4.2 — the refused session MUST end within a declared time,
+        *"the refusal's write and the `CLOSE`'s included"*.** Ours is
+        `REFUSED_SESSION_BOUND_S` from accept: **(f) stays armed through
+        both writes**, and is cancelled only once the `CLOSE` is out; the
+        drain then gets `REFUSED_DRAIN_S`, and the transport is ended with
+        `end_now()`, which resets it if anything is still unsent.
+
+        ⛔ **(f) was cancelled first, so neither write had a timer**, and
+        (f)'s own end was a flushing `close()` that could not have ended
+        one anyway: an initiator that sent a refused `authenticate` and
+        never read held the session open for as long as it liked (go
+        `ROUTING-2026-12-03-a-…` P-03a-1). (e) still holds the session until
+        teardown, and an eviction ends the transport under the drain.
         """
-        deadline = time.monotonic() + REFUSED_DRAIN_S
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            try:
-                await asyncio.wait_for(recv_envelope(reader), timeout=remaining)
-            except Exception:
-                # End of stream, a timeout, or anything unreadable: the
-                # drain is over either way, and **none of it is answered**.
-                return
-            logger.debug(
-                "[conn-rx] peer=%s discarding a frame pipelined behind a "
-                "refused `authenticate` (§4.2)", who,
+        if not isinstance(stream, SessionStream):
+            if deadline_task is not None and not deadline_task.done():
+                deadline_task.cancel()
+            return
+        try:
+            await stream.send_close()
+        except Exception as exc:  # noqa: BLE001 — the transport is gone
+            logger.debug("[conn-close] refused: no `CLOSE` sent (%s)", exc)
+            stream.end_now()
+            return
+        finally:
+            if deadline_task is not None and not deadline_task.done():
+                deadline_task.cancel()
+        try:
+            ended = await asyncio.wait_for(
+                stream.discard_until_end(), timeout=REFUSED_DRAIN_S,
             )
+        except TimeoutError:
+            ended = "the drain deadline"
+        except Exception as exc:  # noqa: BLE001 — a reset, or (e)
+            ended = f"{type(exc).__name__}"
+        stream.end_now()
+        logger.info(
+            "[conn-close] peer=<refused> the refused `authenticate`'s drain "
+            "ended at %s (§4.2)", ended,
+        )
 
     def _handshake_rate_admit(self, source: str) -> bool:
         """§4.10 (h) — is one more handshake admissible from ``source`` now?
@@ -4147,8 +4205,13 @@ class Peer:
                     UNAUTHENTICATED_SESSION_BOUND,
                     victim.connect.is_complete,
                 )
+                # Mid-handshake the victim's writer is still the raw
+                # `StreamWriter`; only a `SessionStream` has `end_now`.
                 try:
-                    victim_writer.close()
+                    if isinstance(victim_writer, SessionStream):
+                        victim_writer.end_now()
+                    else:
+                        victim_writer.close()
                 except Exception:  # noqa: BLE001 — teardown races a reset
                     pass
 
@@ -4222,7 +4285,7 @@ class Peer:
                     PRE_AUTHENTICATION_DEADLINE_S,
                 )
                 try:
-                    session_stream.close()
+                    session_stream.end_now()
                 except Exception:  # noqa: BLE001 — teardown races a reset
                     pass
 
@@ -4357,10 +4420,18 @@ class Peer:
                         # every other frame ends with no byte. A frame refused
                         # for its size or depth is judged before its `uri`
                         # can be read (`recv_envelope` never tags it), so it
-                        # is never answered (DRAFT 6).
+                        # is never answered (DRAFT 6) — and so is one past
+                        # (g), *"whatever the frame"* (`-42-A` DRAFT 6 §4.2).
                         # ⛔ This answered none of them (go `-30-d` G1-c: EOF).
-                        if getattr(e, "names_authenticate", False):
+                        if (
+                            getattr(e, "names_authenticate", False)
+                            and not self._first_frame_past_bound(reader)
+                        ):
                             await self._emit_decode_refusal(writer, conn_state, e)
+                            await self._close_refused_authenticate(
+                                writer, deadline_task,
+                            )
+                            break
                         logger.info(
                             "[conn-close] peer=%s reason=pre_admission_before_"
                             "establishment — G1: no further byte", who,
@@ -4435,6 +4506,19 @@ class Peer:
                             "§4.11 arm (f))", who,
                         )
                         continue
+                    break
+
+                # §4.10 (g), judged on the session's first frame as soon as
+                # it is whole and before anything acts on it: past the bound,
+                # the session ends with no byte, an honest `authenticate`
+                # included (keystone K-02b-6, `-42-A` P4-c).
+                if self._first_frame_past_bound(reader):
+                    logger.info(
+                        "[conn-close] peer=<pre-auth> reason=pre_establishment_"
+                        "bytes — §4.10 (g): the first frame ends past the "
+                        "bound, no byte is sent",
+                    )
+                    conn_state.end_without_byte = True
                     break
 
                 # Per-request processing. A single bad request — malformed
@@ -4626,7 +4710,7 @@ class Peer:
                                 self._drop_unauthenticated(conn_state)
                                 if not deadline_task.done():
                                     deadline_task.cancel()
-                            elif conn_state.connect.authenticate_refused:
+                            else:
                                 # ⭐ **§4.2's second half, which was built as
                                 # a half: *"a refused `authenticate` is
                                 # answered, THEN THE RESPONDER DRAINS AND
@@ -4650,8 +4734,16 @@ class Peer:
                                 # with unread bytes, which on this platform
                                 # can discard the coded refusal we just
                                 # wrote. Nothing read here is admitted.
-                                await self._drain_refused_authenticate(
-                                    reader, "<refused>",
+                                #
+                                # ⚠ **Every return that is not an
+                                # establishment is a refusal**, not only a
+                                # `ConnectError`: `_handle_connect` answers
+                                # nothing but an `authenticate` now, and its
+                                # step 1a and step 4 refusals returned with
+                                # the session still reading — so a second
+                                # `authenticate` behind them was answered.
+                                await self._close_refused_authenticate(
+                                    writer, deadline_task,
                                 )
                                 break
                         elif (
@@ -4709,7 +4801,7 @@ class Peer:
                             # correctly and then **waited for the next one
                             # forever**, so the refused session stayed open.
                             # The discard now runs inside
-                            # `_drain_refused_authenticate`, which is bounded
+                            # `_close_refused_authenticate`, which is bounded
                             # and ends in the close §4.2 asks for; the loop
                             # never reaches this point with a refusal
                             # outstanding.
@@ -4842,6 +4934,14 @@ class Peer:
                     await self._reject_request_with_error(
                         writer, conn_state, envelope, e,
                     )
+                    if not conn_state.connect.is_complete:
+                        # Before establishment the only frame that reaches
+                        # here is the first `authenticate`, and it was just
+                        # answered with a refusal.
+                        await self._close_refused_authenticate(
+                            writer, deadline_task,
+                        )
+                        break
                     continue
 
         except Exception as e:
@@ -5380,6 +5480,29 @@ class Peer:
         # shim to tolerate both forms.
         params = data.get("params", {})
 
+        # ⭐ **§4.2: before establishment the responder answers ONE frame,
+        # the session's first `authenticate`; anything else ends the session
+        # with no frame** — and that is decided by `uri` and `operation`
+        # alone, BEFORE step 1a. §4.7: *"Before establishment, a frame is an
+        # `authenticate` when its `uri` and `operation` say so; every other
+        # member is judged by member types"* — so member types are judged
+        # only on a frame that IS one.
+        #
+        # ⛔ **This sat in the last `else` of the operation dispatch**, below
+        # step 1a, `501` and step 4, so a pre-establishment `renew` whose
+        # `expires_at` was text was answered `400 invalid_request` (762
+        # bytes) instead of ending with no byte (`-42-A` P3-a, go
+        # `ROUTING-2026-12-02-d-…` P-02d-2), and an unimplemented operation
+        # was answered `501`. It replaced `409 connection_sequence_error`,
+        # retired at 0.8.3.26.
+        if not conn_state.connect.is_complete and operation != "authenticate":
+            logger.info(
+                "[conn-close] peer=<pre-auth> reason=%s_before_"
+                "establishment — §4.2: the session ends with no frame",
+                operation,
+            )
+            raise _EndSessionWithNoFrame(operation)
+
         # ------------------------------------------------------------------
         # ⭐ **§4.7 STEP 1a — MEMBER TYPES, ON THE CONNECT PATH TOO**
         # (0.8.3.29 D-1), and it precedes steps 2, 3 and 4.
@@ -5869,33 +5992,6 @@ class Peer:
                     f"Connect complete with {conn_state.session.remote_peer_id[:8]}..."
                 )
 
-            else:
-                # ⛔ **§4.2 replaced this arm, and `connection_sequence_error`
-                # is retired with it** (0.8.3.26).
-                #
-                # It answered `409 connection_sequence_error` to an operation
-                # this responder implements arriving in a forbidden
-                # pre-establishment state — a pre-handshake `ping`, or
-                # `renew`. §4.2 now says of every such frame: *"before
-                # establishment the responder accepts only `authenticate`
-                # and what is pipelined behind it. **Anything else ends the
-                # session with no frame.**"* And §4.11 scopes its own
-                # coded-frame obligation to match, because before the
-                # responder's first frame nothing can be authenticated.
-                #
-                # ⚠ **The finding this arm carried is still live and is why
-                # the classification stays on the SET**: the two wire
-                # boundaries read *"does this responder implement the
-                # operation"* two different ways, so one input got two codes
-                # depending on which boundary saw it. What changed is the
-                # answer on this side, not the predicate.
-                logger.info(
-                    "[conn-close] peer=<pre-auth> reason=%s_before_"
-                    "establishment — §4.2: the session ends with no frame",
-                    operation,
-                )
-                raise _EndSessionWithNoFrame(operation)
-
         except ConnectError as e:
             logger.warning(f"Connect error: {e}")
             # V7 §4.7 — emit the canonical wire (status, code) PAIR. The code
@@ -5913,13 +6009,6 @@ class Peer:
             # known — deriving it here from the code would put the §4.7 table
             # in two places.
             #
-            # §4.2: *"a refused `authenticate` is answered, then the
-            # responder drains and closes; EXECUTEs pipelined behind it are
-            # discarded, never admitted."* The flag is what makes the drain
-            # distinguishable from the *"anything else"* arm that closes
-            # with no frame — see the pre-establishment branch in the
-            # message loop.
-            conn_state.connect.authenticate_refused = True
             code = getattr(e, "code", "invalid_request")
             status = getattr(e, "status", None) or 400
             if status == 401:

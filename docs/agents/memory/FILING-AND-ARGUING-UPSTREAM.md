@@ -831,3 +831,9 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   mechanism was needed at all. Arch asked us to *"attack the design"*, and we did exactly that and nothing more.
   **Before attacking a mechanism, quote the landed sentence each of its rules replaces.** A rule with no landed
   sentence is an addition and has to argue for itself. A rule that replaces one is a reversal and has to say so.
+
+- **WHEN YOU REPORT A BOUND, SAY WHAT IT COVERS AND WHERE IT STARTS, NOT ONLY ITS VALUE.** *2026-12-03, arch `-02-l`'s
+  table: "py: 2 s declared; start point not reported". Enforcement point: the README's declared-bounds table, held to
+  the constants by `tests/unit/test_readme_declares_session_bounds.py`.* We reported "the refused drain is 2 s", and
+  that was true. Go then told arch "every seat already has the bound". Arch read our source and found that the 2 s
+  covered only the drain, not the refusal's write or the `CLOSE`'s. A value without its span reads as the whole bound.

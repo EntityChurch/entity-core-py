@@ -261,6 +261,20 @@ Client                              Server
   │<─────────────── EXECUTE_RESPONSE ──┤
 ```
 
+### Declared session bounds
+
+The protocol leaves these values to each peer, and requires each peer to declare them. These are this peer's
+defaults:
+
+| Bound | Value |
+|-------|-------|
+| Bytes accepted before a session is established | 64 KiB |
+| Time from accepting a connection to a verified `authenticate` | 10 s |
+| Sessions not yet authenticated, held at once | 64; the oldest is dropped past it |
+| Handshakes begun per second | 512 in total, 128 per source address |
+| Drain after a refused `authenticate` | 2 s |
+| A session whose `authenticate` is refused ends within | 12 s of the connection being accepted |
+
 ## Working on this repo
 
 | you want | read |

@@ -10,6 +10,17 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⛔ **"IS THIS FRAME AN `authenticate`?" WAS DECIDED LAST IN `_handle_connect`, SO EVERY EARLIER CHECK ANSWERED A
+  FRAME §4.2 SAYS GETS NO BYTE, AND TWO ROWS ASSERTED THE WRONG ANSWER.**
+  *2026-12-02, `-42-A` P3-a (go `-02-d` P-02d-2). Enforcement point:
+  `test_a_renew_with_a_mistyped_member_ends_with_no_byte` and `TestRow10ConnectionSequenceError`'s no-byte assertion.*
+  The pre-establishment gate was the last `else` of the operation dispatch, below step 1a, `501` and step 4. So a
+  `renew` with a mistyped member was answered `400` and an unimplemented operation `501`. Two `TestRow10` rows drove
+  that `501` on a channel with no `authenticate` and asserted it, against §4.7 step 2's *"before establishment no
+  operation but `authenticate` is answered"* (0.8.3.27). **A rule that says which frames are answered at all goes
+  before every rule about how a frame is answered.** The same session found the other half of this shape. Teardown
+  sent `CLOSE` only `if connect.is_complete`, so when DRAFT 6 put a `CLOSE` on a pre-establishment path, the guard
+  written to keep one off took it away.
 - ⛔ **LIVE, NOT FIXED: `EntityTree.normalize_uri` SNIFFS A PEER ID, AND §5.4 `canonicalize` DOES NOT.**
   *2026-11-07, found building cut B. No enforcement point yet, and the sweep is owed.*
   §5.4: a path without a leading `/` is peer-relative, **whatever its first segment looks like**. The storage tree's

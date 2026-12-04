@@ -48,6 +48,7 @@ __all__ = [
     "CLOSE",
     "DATA",
     "FrameStreamCursor",
+    "PreEstablishmentBoundError",
     "SessionStream",
     "SessionTransportError",
     "TruncatedSessionError",
@@ -84,6 +85,15 @@ class TruncatedSessionError(SessionTransportError):
     `503 session_closing` or from being outstanding at a received `CLOSE`,
     both of which mean *not admitted*. A caller that collapses the two
     resends a request whose first attempt may have run.
+    """
+
+
+class PreEstablishmentBoundError(SessionTransportError):
+    """§4.10 (g): the session's first frame is still incomplete and the
+    input is already past the bytes allowed before establishment.
+
+    A :class:`SessionTransportError`, because the disposition is the same:
+    the session ends with no byte.
     """
 
 
@@ -219,6 +229,12 @@ class SessionStream:
         self._close_sent = False
         self._eof = False
         self._write_lock = asyncio.Lock()
+        #: Transport bytes this stream has read: each message's `len16` and
+        #: its protected body. §4.10 (g)'s accountant past the handshake.
+        self._raw_read = 0
+        #: What is left of (g) once the channel's handshake is spent, while
+        #: the session's first frame is being read; ``None`` otherwise.
+        self._pre_establishment_budget: int | None = None
 
     # -- state -------------------------------------------------------------
 
@@ -234,6 +250,36 @@ class SessionStream:
     def fully_closed(self) -> bool:
         """*"The transport ends after a peer has sent and received `CLOSE`."*"""
         return self._close_sent and self._close_received
+
+    # -- §4.10 (g) ---------------------------------------------------------
+
+    def arm_pre_establishment_bound(self, remaining: int) -> None:
+        """Count the session's first frame toward §4.10 (g).
+
+        ``remaining`` is the bound less the channel handshake's bytes, which
+        the handshake reader has already charged.
+        """
+        self._pre_establishment_budget = remaining
+
+    def first_frame_past_bound(self) -> bool:
+        """Judge (g) on the first frame just read, and stop counting.
+
+        > *"counting through the last byte of the session's first
+        > `authenticate` and the protection that follows it in the unit its
+        > binding reads whole (§4.0), and none of the bytes that unit carries
+        > after it"* — core §4.10 (g), `-42-A` DRAFT 6.
+
+        The unit here is the transport message (`ecs`: `len16`, ciphertext
+        and tag; `plain`: `len16` and message). Every transport byte read so
+        far, less the plaintext still buffered past the frame, is exactly
+        that count: the frame's own message is read whole and nothing past
+        it is, because :meth:`_fill` reads one message at a time and only
+        while the frame is incomplete.
+        """
+        budget, self._pre_establishment_budget = self._pre_establishment_budget, None
+        if budget is None:
+            return False
+        return self._raw_read - len(self._buffer) > budget
 
     def get_extra_info(self, name: str, default=None):
         """Pass-through, so a caller can still read the peer's address.
@@ -362,6 +408,18 @@ class SessionStream:
         while True:
             if self._close_received:
                 return False
+            if (
+                self._pre_establishment_budget is not None
+                and self._raw_read > self._pre_establishment_budget
+            ):
+                # The first frame needs another message, so its last byte
+                # lies past everything read so far — already past (g).
+                # Raised BEFORE the read, so the bound holds to (g) plus
+                # one transport message.
+                raise PreEstablishmentBoundError(
+                    "the session's first frame runs past the bytes allowed "
+                    "before establishment (§4.10 (g)); closing with no byte",
+                )
             try:
                 header = await self._reader.readexactly(2)
             except asyncio.IncompleteReadError as exc:
@@ -386,6 +444,7 @@ class SessionStream:
                     f"the transport ended {length - len(exc.partial)} bytes "
                     f"into a transport message",
                 ) from exc
+            self._raw_read += 2 + length
 
             plaintext = self._binding.unprotect(ciphertext)
             message_type, body = decode_message(plaintext)
@@ -408,6 +467,41 @@ class SessionStream:
             # which is the only behaviour that cannot be used as a
             # readexactly-returns-nothing surprise.
 
+    async def discard_until_end(self) -> str:
+        """§4.2's drain after a refused `authenticate`; returns why it ended.
+
+        > *"it sends `CLOSE`, then drains, discarding each transport message
+        > as it reads it and assembling no frame. … it ends at the
+        > initiator's `CLOSE`, at the transport's end, at a message §4.0
+        > ends a session on, at the drain deadline (§4.0), or when §4.10(e)
+        > drops the session, and at nothing else."* — `-42-A` DRAFT 6 §4.2
+
+        The deadline and (e) are the caller's (a cancellation). No frame is
+        assembled, so neither (g) nor the frame-size bound ends it, and a
+        `CLOSE` ends it whether or not it sits on a frame boundary: both
+        readings are an end here.
+        """
+        self._buffer.clear()
+        self._pre_establishment_budget = None
+        while not self._close_received:
+            try:
+                header = await self._reader.readexactly(2)
+                ciphertext = await self._reader.readexactly(
+                    int.from_bytes(header, "big"),
+                )
+            except asyncio.IncompleteReadError:
+                self._eof = True
+                return "transport end"
+            try:
+                message_type, _ = decode_message(
+                    self._binding.unprotect(ciphertext),
+                )
+            except Exception:  # noqa: BLE001 — undecryptable or malformed
+                return "a message §4.0 ends a session on"
+            if message_type == CLOSE:
+                self._close_received = True
+        return "the initiator's CLOSE"
+
     # -- shutdown ----------------------------------------------------------
 
     def is_closing(self) -> bool:
@@ -424,6 +518,22 @@ class SessionStream:
 
     def close(self) -> None:
         self._writer.close()
+
+    def end_now(self) -> None:
+        """End the transport now, whether or not the far end reads.
+
+        ⛔ **`close()` cannot end a session whose counterparty stops
+        reading.** asyncio's close FLUSHES: with bytes still unsent it waits
+        for them, so a `drain()` blocked on an initiator that never reads
+        stays blocked, and the deadline that called `close()` ended nothing
+        (go `ROUTING-2026-12-03-a-…` P-03a-1). So: close, and abort if
+        anything is still unsent — an orderly end when the bytes are out, a
+        reset when they never will be.
+        """
+        self._writer.close()
+        transport = self._writer.transport
+        if transport is not None and transport.get_write_buffer_size():
+            transport.abort()
 
     async def wait_closed(self) -> None:
         try:

@@ -10,6 +10,14 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **A ROW THAT EDITS A FRAME'S ROOT AND DROPS ITS `content_hash` MEASURES THE DECODE BOUNDARY, NOT ITS RULE.**
+  *2026-12-02, `-42-A` DRAFT 6 (go `-02-f`). Enforcement point: `_rehashed` in
+  `tests/integration/test_before_establishment_42a.py`, whose P3-a and step 1a rows each go red with their fix put
+  back.* To mistype one member, two new rows copied the root, set the member and popped `content_hash`. The peer then
+  refused the frame at decode for the missing hash, and before establishment that is a close with no byte, so the P3-a
+  row ("ends with no byte") passed with the P3-a fix removed. The step 1a row passed for the same reason through the
+  decode arm. **Re-hash the edited root (`Entity(...).to_dict()`), and run the mutation before you trust the row.**
+  Here the mutation found it. A green row was not enough.
 - ⭐ **`read_raw_frame` CANNOT SEE A `CLOSE`, SO A "NO BYTE" ROW BUILT ON IT PASSES A PEER THAT SENDS ONE.**
   *2026-12-01, conformance `-28-f` (`CORE-CLOSE-FRAME-BOUNDARY-1`, `CORE-TRANSPORT-MALFORMED-1`). Enforcement point:
   the two rows in `test_preadmission_refusal_4_11.py` now read `session.stream._reader.read()` to EOF and assert
@@ -2004,3 +2012,16 @@ in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.
   longer existed. Every row went red, controls included, which proves nothing. Revert the one behavioural change
   (`reverse.py` alone: CS-3 and CS-6 red, controls green) and read the controls. A mutation run where a control fails
   has broken the build, not exposed the defect.
+
+- ⭐ **ON LOOPBACK A SMALL WRITE NEVER BLOCKS, SO A ROW ABOUT A COUNTERPARTY THAT STOPS READING PASSES WITH THE DEFECT
+  IN PLACE.** *2026-12-03, go `ROUTING-2026-12-03-a-…` P-03a-1. Enforcement point:
+  `tests/integration/test_before_establishment_42a.py::test_a_refused_session_ends_when_the_initiator_never_reads`.*
+  A refusal and a `CLOSE` are a few hundred bytes, and the kernel takes them whether or not the far end reads. The row
+  replaces the responder transport's socket with one whose `send` always raises `BlockingIOError`, and leaves the
+  rest real. That is the asyncio analogue of go's `net.Pipe`. It is parametrized with the buffer limit at 0, where
+  the write blocks, and at the default, where the write is buffered and teardown's `wait_closed()` hangs. ⚠ **A
+  hanging row is not a failing row.** The first version timed out client-side and then hung in `peer.stop()`, waiting
+  on the stuck handler. The row now aborts the transport in its `finally`, so the regression shows up as a red row.
+  ⛔ **The defect itself: asyncio's `close()` FLUSHES.** With bytes unsent, it waits for them. So a deadline that
+  calls `close()` cannot end a write the counterparty never reads. Use `SessionStream.end_now()`, which closes and
+  then aborts if anything is still buffered.

@@ -47,9 +47,9 @@ document version and it is *not* our release version — this line read `entity-
 
 **This repo's release version is its own. The protocol version is a different number and
 they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
-**0.8.2**; `dev` has since absorbed **0.8.3** through **`0.8.3.41`**, the identity repair
-set's **§7**, kept-version **DRAFT 4** and the post-`.41` drafts, so the next release entry
-names 0.8.3 and the two numbers are three release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
+**0.8.2**; `dev` has since absorbed **0.8.3** through **0.8.4** as released (`-42-A` folded), the
+identity repair set's **§7** and kept-version **DRAFT 4**, so the next release entry
+names 0.8.4 and the two numbers are three release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
 at the top of `CHANGELOG.md` — that section is the canonical statement and this is the pointer
 to it.
 
@@ -134,8 +134,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured with a fresh image, 2026-12-01 (py `5a0dc3c`): `6928 passed, 81 skipped in
-212.73s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` read **`6946 passed`** at `6cac8fa`.
+**Measured with a fresh image, 2026-12-03 (py `e1e61a3`): `6941 passed, 81 skipped in
+214.15s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` read **`6959 passed`** there, before its one README row.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING

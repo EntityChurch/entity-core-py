@@ -51,7 +51,7 @@ DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's
 proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (issuance records; the record checked after
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
-**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built), **`0.8.3.41`** (its folded items were already built here), and four drafts built ahead of their fold: **`POST-0.8.3.41-A`** DRAFT 5 (the zero hash has one spelling; a present `expected_hash` never writes unconditionally; a zero value is a value; a value outside an enumerated set is not a default), **`POST-0.8.3.41-B`** DRAFT 10 (G1, G2, G4 and G7; G14, one 10 s bound over the whole establishment; R28; G6 waits), **`POST-0.8.3.41-C`** DRAFT 7 (F1, F2, F8, F9, G9 to G12), **`PROPOSAL-CONCURRENT-MAINTAIN-PEER-CALLS-ANSWER-AS-ONE-AT-A-TIME-AND-A-RELATIONSHIP-BEGINS-WHEN-IT-IS-ESTABLISHED`** DRAFT 1 (M1–M3), and **`PROPOSAL-AN-EMBEDDED-CAPABILITY-IS-WHAT-THE-REQUEST-CARRIES-AND-CREATOR-AUTHORITY-READS-NO-STORE`** DRAFT 1,
+**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built), **`0.8.3.41`** (its folded items were already built here), and four drafts built ahead of their fold: **`POST-0.8.3.41-A`** DRAFT 5 (the zero hash has one spelling; a present `expected_hash` never writes unconditionally; a zero value is a value; a value outside an enumerated set is not a default), **`POST-0.8.3.41-B`** DRAFT 10 (G1, G2, G4 and G7; G14, one 10 s bound over the whole establishment; R28; G6 waits), **`POST-0.8.3.41-C`** DRAFT 7 (F1, F2, F8, F9, G9 to G12), **`PROPOSAL-CONCURRENT-MAINTAIN-PEER-CALLS-ANSWER-AS-ONE-AT-A-TIME-AND-A-RELATIONSHIP-BEGINS-WHEN-IT-IS-ESTABLISHED`** DRAFT 1 (M1–M3), and **`PROPOSAL-AN-EMBEDDED-CAPABILITY-IS-WHAT-THE-REQUEST-CARRIES-AND-CREATOR-AUTHORITY-READS-NO-STORE`** DRAFT 1, then **`0.8.4`** as released (`0.8.3.42` with **`PROPOSAL-POST-0.8.3.42-A-BEFORE-ESTABLISHMENT-ONLY-AN-AUTHENTICATE-THE-RESPONDER-CAN-READ-IS-ANSWERED`** folded, DRAFT 9: a refused session must end within a declared time),
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
 chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 3 (D-1 through D-5, callers and responders), the type-block proposal DRAFT 1's `authorized_data_hashes` rule, the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
@@ -65,6 +65,35 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A refused session ends within 12 s even if the other end stops reading (2026-12-03)**
+
+- **A session whose `authenticate` is refused now ends within 12 s of the connection being accepted**, as 0.8.4
+  requires. The refusal and the `CLOSE` were written with no time limit, so an initiator that sent a refused
+  `authenticate` and then stopped reading could hold the session open indefinitely. Both writes now fall under the
+  10 s pre-authentication deadline, and the drain after them under its 2 s.
+- **A deadline that ends a session ends its transport even when unsent bytes remain.** The 10 s pre-authentication
+  deadline and the unauthenticated-session bound used to close the transport in a way that waits for unsent bytes
+  to be read, so neither could end a session whose other end had stopped reading. The transport is now reset in
+  that case. When everything has been sent, it still closes normally.
+- **The README now declares the session bounds** this peer enforces before and around authentication.
+
+**Before a session is established, only the first `authenticate` is answered, and a refused one closes cleanly (2026-12-02)**
+
+- **A refused `authenticate` is answered, and then the peer sends `CLOSE`.** The transport used to end with no
+  `CLOSE`, which the initiator reads as a truncation. After its `CLOSE` the peer discards what the initiator sent
+  behind the `authenticate`, one transport message at a time, until the initiator's `CLOSE`, the end of the
+  transport, a malformed message, or 2 s.
+- **Every refusal of the first `authenticate` closes the session.** One refused for a mistyped member or for a
+  member a connect request may not carry used to leave the session open, and a second `authenticate` behind it was
+  answered.
+- **The bytes allowed before establishment (64 KiB) count the first `authenticate`.** They counted only the
+  channel's own handshake, so an `authenticate` of any size within the frame bound was answered. The count runs
+  through the end of the transport message carrying the `authenticate`'s last byte. Past it, the session ends with
+  no byte sent.
+- **Before establishment, a connect request that is not `authenticate` ends the session with no byte sent**, whatever
+  else is wrong with it. A `renew` with a mistyped member was answered `400`, and an operation the connect handler
+  does not implement was answered `501`. Both are still the answers on an established session.
 
 **A hash read returns the hash itself, overlapping `maintain-peer` calls agree, and three handshake defects are fixed (2026-12-01)**
 
