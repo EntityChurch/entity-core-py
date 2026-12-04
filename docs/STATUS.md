@@ -50,6 +50,23 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
+## A SHA-384 peer speaks the connection's format: its authenticated requests verify again (2026-11-22, last)
+
+The cohort's check set added a pass that runs this peer at a SHA-384 home against a SHA-256 client, so the
+connection's negotiated format differs from the peer's own. Every other pass runs one format everywhere, where the
+two are the same byte. It found four defects here, all fixed, and the frozen check set now passes at both formats
+with no failures except the two rows that need carried admission.
+
+| area | what changed here |
+|---|---|
+| **authenticated requests** | A SHA-384 peer signed each request's root re-hashed under its own format, so every authenticated request it sent on a SHA-256 connection was refused `401`. It now signs the root's own hash |
+| **responses** | Responses and their signatures are authored under the connection's format, not the peer's |
+| **`authenticate`** | Sent at the SHA-256 floor, its root included. A supported non-floor `authenticate` is refused `400 invalid_request` |
+| **`capability:request`** | The token minted for a remote caller is authored under the caller's connection format |
+
+**Still open:** a continuation's cross-peer result-delivery token is minted under the peer's own format; which format
+it should use alongside the servicing peer's dispatch capability is being asked of the other implementations.
+
 ## Measured at both hash formats: a reference write stops disclosing the head, and SHA-384 sessions and reads are fixed (2026-11-22, later)
 
 Measured against the cohort's frozen conformance check set at **both** content-hash formats. Every pass that runs here

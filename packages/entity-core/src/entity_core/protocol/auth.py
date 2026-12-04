@@ -315,8 +315,19 @@ def create_authenticated_request(
     # here would notice. One line, and it makes the rule
     # `test_s11_no_signing_oracle.py` enforces true at every site rather than
     # true at every site but one.
+    #
+    # ⛔ **Under the root's OWN format, which `from_dict` drops.** It
+    # recomputed under the home, so a SHA-384 home on a SHA-256 connection
+    # sent a `0x00` root carrying a signature over its `0x01` hash, and
+    # every authenticated request it sent was `401` (found at G-22d-3 by a
+    # spy, not by reading). The format byte locates the digest function;
+    # the digest is still recomputed, never read.
     execute_hash = _normalize_hash(
-        Entity.from_dict(execute_wire).compute_hash(),
+        Entity(
+            type=execute_wire["type"],
+            data=execute_wire["data"],
+            hash_algorithm=execute_wire["content_hash"][0],
+        ).compute_hash(),
     )
 
     # Create signature entity - signs hash bytes per V4

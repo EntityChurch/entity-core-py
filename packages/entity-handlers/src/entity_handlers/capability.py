@@ -356,8 +356,14 @@ def _mint_token(
     parent: bytes | None,
     expires_at: int | None,
     now: int,
+    algorithm: int | None,
 ) -> tuple[Entity, Entity]:
-    """Build and sign a capability token. Returns (token_entity, signature_entity)."""
+    """Build and sign a capability token. Returns (token_entity, signature_entity).
+
+    ``algorithm`` is the format the token and its signature are authored
+    under (§4.5a item 1): the caller's connection for a root, the parent's
+    for a link (§5.5: a chain is one format). ``None`` is the home.
+    """
     cap_data: dict[str, Any] = {
         "grants": grants,
         "granter": granter_hash,
@@ -372,11 +378,14 @@ def _mint_token(
     if parent is not None:
         cap_data["parent"] = parent
 
-    token_entity = Entity(type="system/capability/token", data=cap_data)
+    token_entity = Entity(
+        type="system/capability/token", data=cap_data, hash_algorithm=algorithm,
+    )
     sig_entity = create_signature_entity(
         keypair,
         target_hash=token_entity.compute_hash(),
         signer_identity_hash=granter_hash,
+        algorithm=algorithm,
     )
     return token_entity, sig_entity
 
@@ -883,6 +892,8 @@ async def _handle_request(
         parent=None,
         expires_at=expires_at,
         now=now,
+        # A root rides back to the caller: the connection's format.
+        algorithm=ctx.active_hash_format,
     )
     # -K §6.2 `request` step 4: *"The handler writes the token's issuance
     # record (§5.1) before it returns it."* A failed write delivers nothing.
@@ -998,6 +1009,10 @@ async def _handle_delegate(
         parent=parent_hash,
         expires_at=expires_at,
         now=now,
+        # A link takes its parent's format, so the chain stays one (§5.5).
+        # A parent outside the connection's format is §4.5a item 5's case,
+        # which this does not decide (G-22d-3, routed).
+        algorithm=bytes(parent_hash)[0],
     )
     return _build_grant_result(
         ctx, token, signature, identity_entity, bundle_chain=True,

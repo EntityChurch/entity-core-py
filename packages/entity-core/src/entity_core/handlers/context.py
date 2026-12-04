@@ -328,6 +328,13 @@ class HandlerContext:
     # cannot access it.
     keypair: Keypair | None = None
 
+    #: §4.5a item 1 — the active `content_hash_format` of the connection this
+    #: request arrived on, for a handler minting a capability or signature
+    #: that rides back in the response. ``None`` is a local request with no
+    #: connection: the home. ⛔ Absent until G-22d-3, so `capability:request`
+    #: minted under the home and answered it at `0x01` on a `0x00` connection.
+    active_hash_format: int | None = None
+
     async def execute(
         self,
         uri: str,

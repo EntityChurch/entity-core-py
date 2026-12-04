@@ -15,7 +15,7 @@ Architecture:
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Forward declaration for type hints
 from typing import TYPE_CHECKING, Any
@@ -577,6 +577,12 @@ class Execute:
     deliver_to: DeliverySpec | None = None  # Where to deliver async results
     deliver_token: Hash | None = None  # Capability authorizing inbox delivery
 
+    #: §4.5a item 1b — a format this request is PINNED to, whatever the
+    #: caller passes `to_entity`. Set only on `authenticate`, which crosses
+    #: before a format is negotiated and is always the floor. Not a wire
+    #: member, so not compared.
+    hash_algorithm: int | None = field(default=None, compare=False, repr=False)
+
     TYPE = "system/protocol/execute"
 
     @classmethod
@@ -660,6 +666,8 @@ class Execute:
             data["deliver_to"] = self.deliver_to.to_dict()
         if self.deliver_token is not None:
             data["deliver_token"] = self.deliver_token
+        if self.hash_algorithm is not None:
+            algorithm = self.hash_algorithm
         h = compute_content_hash(self.TYPE, data, algorithm)
         return {
             "type": self.TYPE,
@@ -973,8 +981,13 @@ class ExecuteResponse:
             result=result,
         )
 
-    def to_entity(self) -> dict[str, Any]:
+    def to_entity(self, algorithm: int | None = None) -> dict[str, Any]:
         """Convert to entity dictionary for wire transmission.
+
+        ``algorithm`` is the connection's active format (§4.5a item 1);
+        ``None`` is the process default. A response written through the
+        peer's ``_send_locked`` is re-encoded there under the active format
+        anyway; a writer that bypasses it must pass one.
 
         V4 §3.3: EXECUTE_RESPONSE has exactly 3 fields.
         Per §3.4, ``result`` is entity-typed on the wire.
@@ -1013,7 +1026,7 @@ class ExecuteResponse:
         # here means *one of those two*, never *nobody set it*.
         if self.request is not None:
             data["request"] = bytes(self.request)
-        h = compute_content_hash(self.TYPE, data)
+        h = compute_content_hash(self.TYPE, data, algorithm)
         return {
             "type": self.TYPE,
             "data": data,

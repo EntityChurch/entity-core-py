@@ -5174,11 +5174,16 @@ class Peer:
         ):
             from entity_core.protocol.signed_response import sign_response_envelope
 
+            # §4.5a item 1: framing follows the CONNECTION's format, never the
+            # home. Before `authenticate` negotiates it this is the floor
+            # default, which is item 1b's format for a pre-establishment
+            # refusal.
             envelope = sign_response_envelope(
                 self.keypair,
                 self._get_local_identity_hash(),
                 envelope,
                 request_hash,
+                algorithm=conn_state.connect.active_hash_format,
             )
         async with conn_state.get_write_lock():
             await send_envelope(writer, envelope)
@@ -5943,7 +5948,9 @@ class Peer:
         conn_state.pending_reentry[request_id] = future
         try:
             await self._send_locked(
-                writer, conn_state, Envelope(root=execute.to_entity()),
+                writer, conn_state, Envelope(
+                    root=execute.to_entity(conn_state.connect.active_hash_format),
+                ),
             )
             response_env = await asyncio.wait_for(future, timeout=timeout_s)
         finally:
@@ -9431,6 +9438,7 @@ class Peer:
             caller_capability_granter_peer_id=granter_frame,  # V7 §PR-8
             remote_identity_hash=conn_state.session.remote_identity_hash,
             author_identity_hash=verified_author_hash,
+            active_hash_format=conn_state.connect.active_hash_format,
             handler_grant_hash=handler_grant_hash,
             deliver_to=deliver_to,  # V7.8: pass to handler
             deliver_token=deliver_token,  # V7.8: pass to handler
@@ -10089,6 +10097,10 @@ class Peer:
             keypair=self.keypair,
             included=sub_included,
             relay_send=self._relay_deliver_inner,
+            # A sub-dispatch of a wire request answers on the same connection.
+            active_hash_format=(
+                reentry.active_hash_format if reentry is not None else None
+            ),
         )
 
         try:

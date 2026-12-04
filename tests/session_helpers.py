@@ -258,7 +258,10 @@ async def declare_over_the_wire(
                 uri=CONNECT_URI,
                 operation="authenticate",
                 params=authenticate.to_dict(),
-            ).to_entity(),
+            # The ROOT at the floor too (§4.5a item 1b): under a non-floor
+            # test default a bare `to_entity()` is a 0x01 authenticate, and
+            # every row would measure §4.7 step 4's refusal, not its own.
+            ).to_entity(ALG_ECFV1_SHA256),
             included=[
                 identity.to_dict(), proof.to_dict(), signature.to_dict(),
             ],

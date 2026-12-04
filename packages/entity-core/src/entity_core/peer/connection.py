@@ -487,7 +487,11 @@ class Connection:
 
             wire_envelope = envelope
         else:
-            wire_envelope = Envelope(root=execute.to_entity())
+            # §4.5a item 1: framing under the connection's active format,
+            # not the home. (`authenticate` pins its own floor.)
+            wire_envelope = Envelope(
+                root=execute.to_entity(self.active_hash_format),
+            )
             if included:
                 wire_envelope.included.extend(included)
 
@@ -674,7 +678,9 @@ class Connection:
         # while `execute` writers may be mid-frame on the same wire, which is
         # the interleaving the lock exists for.
         try:
-            envelope = Envelope(root=response.to_entity())
+            envelope = Envelope(
+                root=response.to_entity(self.active_hash_format),
+            )
             if self._write_lock is not None:
                 async with self._write_lock:
                     await send_envelope(self.writer, envelope)

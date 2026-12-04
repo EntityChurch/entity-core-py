@@ -995,6 +995,34 @@ def handle_connect_authenticate(
             code="connection_already_established",
             status=409,
         )
+    # §4.7 step 4 — *"an `authenticate` authored under a supported format
+    # other than the floor (§4.5a item 1b)"* is `400 invalid_request`. The
+    # format judged is the EXECUTE root's: it crosses before anything is
+    # negotiated. An unsupported format never reaches here (step 1's
+    # `unsupported_content_hash_format`, at ingress). After the 409 above,
+    # because step 3 comes first.
+    #
+    # ⛔ Absent until go `6bd9be7f`'s PASS 9: a `0x01` authenticate was
+    # answered 200, invisibly, because a single-format run cannot send one
+    # to a peer that supports `0x01` without the floor also being `0x01`'s
+    # peer's home.
+    _auth_root_hash = (
+        envelope.root.get("content_hash")
+        if isinstance(envelope.root, dict) else None
+    )
+    if isinstance(_auth_root_hash, (bytes, bytearray)) and len(_auth_root_hash) >= 1:
+        _auth_format = _auth_root_hash[0]
+        if (
+            _auth_format in SUPPORTED_CONTENT_HASH_FORMATS
+            and _auth_format != ALG_ECFV1_SHA256
+        ):
+            raise ConnectError(
+                f"authenticate is authored under content_hash_format "
+                f"{_auth_format:#x} ({hash_format_name(_auth_format)}); it "
+                "crosses before a format is negotiated and MUST be authored "
+                "at the floor 0x00 (§4.5a item 1b, §4.7 step 4)",
+                code="invalid_request",
+            )
     if not state.binding:
         # Unreachable over the wire: the channel is established before the
         # responder's first frame is sent, so every admitted `authenticate`
@@ -1635,6 +1663,11 @@ def create_connect_authenticate_execute(
         operation="authenticate",
         params=authenticate_entity.to_dict(),
     )
+    # ⛔ The params entity above was floor-authored and the ROOT was not: a
+    # caller's `execute.to_entity()` hashed it under the home, so a SHA-384
+    # py's authenticate reached go `6bd9be7f` at 0x01 and was refused at step
+    # 4. The floor is pinned on the Execute, so no caller can forget it.
+    execute.hash_algorithm = ALG_ECFV1_SHA256
     return execute, proof.included()
 
 

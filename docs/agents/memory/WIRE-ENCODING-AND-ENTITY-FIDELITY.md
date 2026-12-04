@@ -10,6 +10,25 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⭐⭐⭐ **`Entity.from_dict(x).compute_hash()` IS A RECOMPUTE UNDER THE HOME, NOT UNDER `x`'S FORMAT — AND AT A
+  SHA-384 HOME ON A SHA-256 CONNECTION IT MADE EVERY AUTHENTICATED REQUEST WE SENT A `401`.**
+  *2026-11-22, answering go's G-22d-3 at go `6bd9be7f`. Fixed `271431c` at `create_authenticated_request`. Rows:
+  `tests/integration/test_capability_mints_follow_the_connection_g22d3.py::test_the_peer_hands_the_handler_its_connections_format`,
+  `tests/integration/test_the_wire_surface_follows_the_active_format_g22d.py`. Enforcement point for the class: **none
+  yet** — the candidate is a gate test that bans `from_dict(...).compute_hash()` in `packages/` and forces a format.*
+  `from_dict` keeps `{type, data}` and drops `content_hash` and the format, so `compute_hash()` falls to the process
+  default. S-11's *"recompute, never read the field"* was applied with it, so the root went out at the active `0x00`
+  and its signature covered the `0x01` hash. **Found by a spy on the receiver's `signature_verifies`**, which showed the
+  target it verified and the targets in `included` differing in the first byte; the obvious reading was that the
+  probe was wrong, and a parametrized home (SHA-256 green, SHA-384 red) is what made it a finding.
+  ⚠ **Seven more sites recompute a possibly non-home cap or link this way, unaudited:** `capability/delegation.py`
+  (×3), `capability/revocation.py`, `capability/multi_granter.py`, `entity_handlers/subscription.py` (×2),
+  `entity_handlers/attestation.py`. Each is right exactly when the entity is in the home format.
+  ⚠ **The same round's other three** (response framing, the authenticate root, `capability:request`'s token) are one
+  shape: a value authored with no format is authored under the home, and **every single-format run has home = active
+  = floor**, so nothing short of go's PASS 9 (target at SHA-384, validator at the floor) can see any of them. Run
+  PASS 9 when citing a number; `validate-complete.sh` now does.
+
 - ⭐⭐⭐ **A CONSTANT IS INDISTINGUISHABLE FROM A CORRECT VALUE UNTIL A SECOND VALUE EXISTS —
   WHICH IS WHY A SECOND CHANNEL BINDING FOUND TWO DEFECTS ON ITS FIRST CONNECTION.**
   *2026-10-18, building `plain` (`ENTITY-CHANNEL-PLAIN` 1.1). Enforcement point:

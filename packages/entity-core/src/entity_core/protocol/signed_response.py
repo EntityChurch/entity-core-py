@@ -102,8 +102,17 @@ def sign_response_envelope(
     identity_hash: bytes,
     envelope: Envelope,
     request_hash: bytes | None,
+    *,
+    algorithm: int | None = None,
 ) -> Envelope:
     """Set `request` on an EXECUTE_RESPONSE root and sign it (§3a).
+
+    ``algorithm`` is the connection's **active** format (§4.5a item 1): the
+    root and the signature over it are wire surface, so both are authored
+    under it. ⛔ **``None`` is the process default — the HOME**, which is what
+    every response carried at go `6bd9be7f`'s PASS 9: a SHA-384 home answering
+    on a SHA-256 connection framed its responses at `0x01`. Every
+    single-format run has home = active, so no other row could see it.
 
     Returns a **new** envelope: the root is re-encoded (its content hash
     changes when `request` is added, and the signature targets the final
@@ -145,9 +154,12 @@ def sign_response_envelope(
     # decodes it, **recomputes its content hash**, checks its type, and decides
     # from the decoded fields."* The entity is built here and hashed here, in
     # one expression, so there is no second value that could be the one signed.
-    response_entity = Entity(type=ExecuteResponse.TYPE, data=out_data)
+    response_entity = Entity(
+        type=ExecuteResponse.TYPE, data=out_data, hash_algorithm=algorithm,
+    )
     signature = create_signature_entity(
         keypair, response_entity.compute_hash(), identity_hash,
+        algorithm=algorithm,
     )
     return Envelope(
         root=response_entity.to_dict(include_hash=True),

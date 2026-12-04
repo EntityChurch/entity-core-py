@@ -61,6 +61,19 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
 
+**A peer whose home format is not SHA-256 now speaks the connection's format, not its own (§4.5a):**
+
+- **Every authenticated request such a peer sent on a SHA-256 connection was refused `401 authentication_failed`.**
+  The request root went out under the connection's format, but its signature covered the root re-hashed under the
+  peer's home format, so no receiver could verify it. The signature now covers the root's own hash.
+- **Responses and their signatures are authored under the connection's active format** (§4.5a item 1); they were
+  authored under the home. So are outbound EXECUTE framing, keepalive replies, and a token `capability:request` mints
+  for a remote caller. `capability:delegate` mints under its parent's format, so a chain stays in one format.
+- **`authenticate` is authored at the SHA-256 floor, its EXECUTE root included** (§4.5a item 1b); only its params
+  were. A peer with a SHA-384 home was refused by any peer enforcing §4.7 step 4.
+- **An `authenticate` authored under a supported format other than the floor is refused `400 invalid_request`**
+  (§4.7 step 4), after step 3's `409`. It was accepted.
+
 **A grant is read one way: four confidentiality holes close, and a stored subscription is never its own authority:**
 
 - ⛔ **SECURITY. A planted subscription record was re-armed at restart at the level it claimed.** Loading checked a
