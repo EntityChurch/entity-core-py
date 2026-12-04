@@ -421,7 +421,7 @@ def sanitize_path_segment(segment: str | None, sentinel: str) -> str:
 def invariant_signature_path(signer_peer_id: str, target_hash: bytes) -> str:
     """The V7 §3.5 invariant pointer path for a signature.
 
-    `{signer_peer_id}/system/signature/{target_hash_hex}` — the single,
+    `/{signer_peer_id}/system/signature/{target_hash_hex}` — the single,
     peer-agnostic, V7-general constructable `(signer, target)`→signature
     location (v7.45 "Discovery locality" strategy (B)). This is the ONLY
     path the general chain machinery constructs and consults:
@@ -438,8 +438,14 @@ def invariant_signature_path(signer_peer_id: str, target_hash: bytes) -> str:
 
     `target_hash` is the content hash bytes of the signed entity;
     hex is lowercase and includes the format-code prefix.
+
+    ⛔ **Returned ABSOLUTE, with its leading ``/``.** It was spelled
+    ``{signer}/system/…`` and worked only because ``normalize_uri`` decoded a
+    peer-id-shaped first segment as a namespace — the guess cut D item D-5
+    removes (a path is absolute iff it begins with ``/``). Without the slash
+    every pointer lands under the local namespace.
     """
-    return f"{signer_peer_id}/system/signature/{target_hash.hex()}"
+    return f"/{signer_peer_id}/system/signature/{target_hash.hex()}"
 
 
 #: The segment that makes a path an invariant signature pointer. Keyed by

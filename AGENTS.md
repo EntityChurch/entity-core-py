@@ -48,7 +48,7 @@ document version and it is *not* our release version — this line read `entity-
 **This repo's release version is its own. The protocol version is a different number and
 they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
 **0.8.2**; `dev` has since absorbed **0.8.3** through the folded **`0.8.3.31`** (B, C, D and
-the companion, in eighteen extensions), `POST-0.8.3.31-A` **DRAFT 2**, the identity
+the companion, in eighteen extensions), `POST-0.8.3.31-A` **DRAFT 3**, the identity
 repair set's **§7**, and the kept-version **DRAFT 3**, so the next release entry names 0.8.3 and the two numbers are three
 release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
 at the top of `CHANGELOG.md` — that section is the canonical statement and this is the pointer
@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**334 entries** (measured 2026-11-07; `INDEX.md` carries the per-file counts and the command that
+**335 entries** (measured 2026-11-09; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-11-07 (cut B): `6181 passed, 81 skipped in 151.33s`,
-exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6200 passed`**.
+**Measured on a warm image, 2026-11-09 (cut D): `6205 passed, 81 skipped in 157.29s`,
+exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6224 passed`**.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING
@@ -407,7 +407,7 @@ claim cannot be re-derived is an opinion**:
 
 **Receiving is a watermark, not a grep.** Each `docs/status/TRACKER-<counterpart>.md` carries
 one line: *last read their outbox through `<date>`, at `<branch>` @ `<sha>`*. To check
-inbound: **fetch their repo first**, list `docs/outbox/` for a filename dated after your
+inbound: **fetch their repo first**, list `docs/outbox/` for a filename dated on or after your
 watermark, read the header, act or ignore, then move the line and record the tip you scanned
 at. Going by file mtime instead of the filename date advances your watermark past packets you
 never saw, and that miss is permanent.

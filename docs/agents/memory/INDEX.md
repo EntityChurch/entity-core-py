@@ -12,14 +12,14 @@ index, on demand.
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 26 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 32 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 45 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 91 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 92 |
 | [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 70 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 22 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 13 |
 | [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 22 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 13 |
 
-⚠ **Measured, 2026-11-07 after cut B** (**334** total, +5 — one routed-claims, three testing,
+⚠ **Measured, 2026-11-09 after cut D** (**335** total, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,
 one spec-reading; after T8's cut: 329, +3 — authorization, testing, build; 2026-11-05: 326, +8 — two spec-reading, two testing, two routed-claims, two validator; none could go to `AGENTS.md`, which is at its 30 KiB cap), one
 count per top-level entry and reproducible in one command — **and the command has to exclude
 this file**:
@@ -35,6 +35,13 @@ covered. *A reproducible number still needs its domain written down*, and a tota
 disagrees with its own breakdown is the cheapest possible tell. **Re-run it when you add an
 entry** — these counts were once stale by roughly a factor of two, written at the 2026-10-12
 move and never moved again while the files grew.
+
+⭐ **2026-11-09 (cut D): D-5's lesson became a check, not an entry.** *Removing a classification guess breaks
+everything written against it* — the §3.5 pointer builder, the inbox resolver, ROLE's parser and 22 fixtures all spelled
+an absolute path as `{peer}/…` — is now
+[`tests/unit/test_no_path_is_spelled_peer_first_without_its_slash.py`](../../../tests/unit/test_no_path_is_spelled_peer_first_without_its_slash.py),
+an AST gate with a two-way ledger. **Its first run flagged a site three greps had not**, and it was a false positive
+(`PEER_STATUS_PATH_PREFIX`, a relative path constant); the gate was narrowed to values that name a peer.
 
 ⭐ **2026-11-07 (T8): X-12's lesson became a check, not an entry.** *Six mint sites each chose a
 frame by omitting two arguments that defaulted to local* is now

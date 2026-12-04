@@ -15,7 +15,6 @@ V4 Changes:
 from __future__ import annotations
 
 from entity_core.utils.ecf import Hash
-from entity_core.utils.identity import is_peer_id
 
 
 class EntityTree:
@@ -36,11 +35,18 @@ class EntityTree:
     def normalize_uri(self, path: str) -> str:
         """Normalize path to absolute form.
 
-        Per spec v7.18 R5:
         - entity:// URI -> strip scheme, prepend / -> /{peer_id}/rest
         - Already absolute (starts with /) -> pass through
-        - Peer ID first segment -> prepend / -> /{peer_id}/rest
-        - Peer-relative path -> /{local_peer_id}/path
+        - Anything else is peer-relative -> /{local_peer_id}/path
+
+        ⛔ **Classification is syntactic: a path is absolute iff it begins
+        with ``/``, and no segment is decoded to decide** (arch
+        ``ROUTING-2026-11-09-a-…`` §2.7, backlog X-13; cut D item D-5). This
+        qualified ``{X}/a`` to ``/{X}/a`` whenever ``X`` passed ``is_peer_id``,
+        while the capability checker qualifies by the leading ``/`` alone — so
+        a permission checked at ``/{local}/{X}/a`` wrote at ``/{X}/a``, this
+        reader's cached view of X's namespace. Core §1.4's *"and no peer_id as
+        its first segment"* invites it, and that clause is to be deleted.
 
         All paths in the location index are stored as absolute paths.
 
@@ -56,12 +62,7 @@ class EntityTree:
         # Already absolute
         if path.startswith("/"):
             return path
-        # Check if first segment is already a peer ID
-        slash = path.find("/")
-        first_segment = path if slash < 0 else path[:slash]
-        if is_peer_id(first_segment):
-            return f"/{path}"
-        # Short-form path: prepend local peer ID
+        # Peer-relative: prepend the local peer ID
         return f"/{self.local_peer_id}/{path}"
 
     def set(self, uri: str, h: Hash) -> None:

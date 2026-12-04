@@ -121,18 +121,21 @@ def _resolve_inbox_target(path: str, ctx: HandlerContext) -> str:
     Reference: the inbox-path-from-resource-target regression;
     GoValidator continuations/transform_ops_apply.
     """
-    if ctx.resource_targets:
-        target = ctx.resource_targets[0]
-        full_target_uri = ctx.emit_pathway.entity_tree.normalize_uri(target)
-        local_prefix = f"/{ctx.local_peer_id}/"
-        if full_target_uri.startswith(local_prefix):
-            bare = full_target_uri[len(local_prefix):]
-        else:
-            bare = target.lstrip("/")
+    # ⛔ **Normalize once, and keep a path outside this namespace ABSOLUTE.**
+    # This stripped the leading `/` (`/{X}/…` → `{X}/…`, and the handler path
+    # `/{self}/system/inbox/…` → `{self}/system/inbox/…`) and leaned on
+    # `normalize_uri` decoding a peer-id-shaped first segment back into a
+    # namespace. Cut D item D-5 removes that guess (a path is absolute iff it
+    # begins with `/`), and the stripped forms then land under
+    # `/{self}/{X}/…` and `/{self}/{self}/…` — not where the dispatcher
+    # authorized the write.
+    uri = ctx.resource_targets[0] if ctx.resource_targets else path
+    full = ctx.emit_pathway.entity_tree.normalize_uri(uri)
+    local_prefix = f"/{ctx.local_peer_id}/"
+    if full.startswith(local_prefix):
+        bare = full[len(local_prefix):].strip("/")
     else:
-        bare = path.lstrip("/")
-
-    bare = bare.strip("/")
+        bare = full.rstrip("/")
     # Preserve the legacy default-mailbox mapping: a bare `system/inbox`
     # (no subpath) historically stored under `system/inbox/default`.
     if bare in ("", "system/inbox"):

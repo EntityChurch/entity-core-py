@@ -106,7 +106,7 @@ def _sign(
 ) -> bytes:
     sig = create_signature_entity(kp, target_hash, signer_hash)
     _bootstrap(
-        pathway, f"{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
+        pathway, f"/{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
     )
     return sig.compute_hash()
 
@@ -402,7 +402,7 @@ class TestAKeeperDoesNotDependOnBindOrder:
         assert result["status"] == 200, _body(result)
 
         pointer = ctx.pathway.entity_tree.normalize_uri(
-            f"{x_kp.peer_id}/system/signature/{u2.compute_hash().hex()}",
+            f"/{x_kp.peer_id}/system/signature/{u2.compute_hash().hex()}",
         )
         assert ctx.pathway.entity_tree.get(pointer) is None, (
             "item 42: the merge kept a signature selected by a predecessor it "

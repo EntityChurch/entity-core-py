@@ -1295,7 +1295,7 @@ def _put_signed_source(
     )
     for pid in (publisher_kp.peer_id, sha_pid):
         pathway.entity_tree.set(
-            f"{pid}/system/signature/{src_hash.hex()}",
+            f"/{pid}/system/signature/{src_hash.hex()}",
             sig_hash,
         )
     h = pathway.content_store.put(src)

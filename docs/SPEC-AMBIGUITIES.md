@@ -31,6 +31,33 @@ deleting the thing.**
 
 ---
 
+## SA-PY-121 — repair set §7.7's `identity_verify_link` is *"steps 1–4, and nothing else"*, and this seat's verifier asks §9.2's confinement question of each link
+
+**Status:** **open, routed** (py `ROUTING-2026-11-09-a-entity-core-go-entity-system-architecture-cut-d-is-built-at-py-the-mutual-pair-was-a-recursion-error-here-the-path-guess-had-three-runtime-dependents-and-a-replaced-records-caps-escape-the-cascade` §4.1, to arch). Found building cut D's D-1. **Built here the
+stricter way**: a link passes steps 1–4 *and* §9.2's confinement, so nothing a full verify of each link refused before
+D-1 is admitted after it.
+
+**The text.** §7.7 rule 2: *"Every link `chain[1:]` passes steps 1–4 in full"*, and the new helper is *"steps 1–4 of
+`identity_verify_cert` applied to `link`, and nothing else."* §3.6's pseudocode has no confinement step: repair set §7.1
+places §9.2 as *"a reader **MUST** refuse an attestation under `system/identity/public/` whose entitled signers include a
+key in the set"* — a refusal of a statement, not one of the five steps.
+
+**What this seat does, and why it differs.** Here confinement is part of `identity_verify_cert`'s verdict, after step 4
+(the reader's verdict: one answer for a local create, an arrival and an invoked `process_attestation`). Until D-1 every
+link was verified in full, so every link was asked. go keeps confinement **outside** `IdentityVerifyCert` and never asked
+it of a link. Read literally, *"nothing else"* drops it for links here.
+
+**Where the two readings give different verdicts.** A confined statement can stay bound: item 52's local create answers
+`400` and **keeps the binding**. A cert below it then has a chain through a statement this reader refuses. At go that
+chain verifies; here it does not. Not driven at either seat.
+
+**The question:** is a link of a walked chain asked §9.2's question? Either *"nothing else"* is about the walk (rule 1)
+and a link is still refused if this reader refuses it as a statement, or a confined-but-bound statement may authorize the
+chain below it. **The smallest edit:** add to rule 2 *"and a link this reader refuses under §9.2 fails the chain"*, or
+state the opposite.
+
+---
+
 ## SA-PY-120 — REVISION §6.1 writes `/`'s required excludes root-relative, §2.4 makes a `/` prefix's paths peer-qualified, and this seat's two engines read them in different frames
 
 **Status:** **ruled 2026-11-07, built** — H-6 (REVISION 3.17 proposal DRAFT 3 §3b; arch

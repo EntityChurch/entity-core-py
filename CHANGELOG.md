@@ -39,15 +39,39 @@ for added surface or a breaking change, and the patch for fixes.
 
 _Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.31`** — the fold of the post-`0.8.3.30` B, C and
 D lines and the eighteen extension revisions that carry the signature companion's items 1–60, among them ATTESTATION
-1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30 — plus proposal **`POST-0.8.3.31-A` DRAFT 2** (X-12, X-2, X-10′,
-T-1b) and the **identity/attestation/quorum repair set's §7** (R-1 through R-6, §9.2's scoping, and §7.6's stored
-`configure` record; its other findings still held), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
+1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30 — plus proposal **`POST-0.8.3.31-A` DRAFT 3** (X-12, X-2, X-10′,
+T-1b, and E7's ROLE code) and the **identity/attestation/quorum repair set's §7** (R-1 through R-6, §9.2's scoping,
+§7.6's stored `configure` record and its revocation cascade, §7.7's single chain walk and §7.8's `create_quorum`; its
+other findings still held), core §1.4's path classification as ruled (a path is absolute iff it begins with `/`), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
 DRAFT 3** (H-1, H-2, H-5, H-6; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**Cut D — the chain check, the trust anchor's one writer, the revocation cascade and the path rule (identity repair set
+§7.6 item 4, §7.7, §7.8; `POST-0.8.3.31-A` DRAFT 3 E7; core §1.4 as ruled). Track T8:**
+
+- ⛔⛔ **SECURITY (denial of service). IDENTITY's chain check recursed without bound on a pair of mutually-authorizing
+  certs** (repair set §7.7). Cut B's fix kept completed verdicts but still verified each link in full, which walked that
+  link's chain again; two certs that each authorize the other's `attesting` re-entered the outer one, and both raised
+  `RecursionError`. Step 5 now walks once and checks each link by steps 1–4 only; a statement re-entered while its own
+  verification is in progress does not verify there.
+- ⛔⛔ **SECURITY (escalation). A path whose first segment looked like a peer id was read as absolute** (core §1.4, as
+  ruled): a permission checked at `/{local}/{X}/a` wrote at `/{X}/a`, this reader's cached view of X. A path is now
+  absolute iff it begins with `/`. The §3.5 signature-pointer builder, the inbox target resolver and ROLE's path parser,
+  which relied on the old reading, are fixed with it, and a gate refuses the shape.
+- ⛔ **SECURITY (revocation). A controller cap minted for a caller with no `expires_at` outlived that caller's revoked
+  token** (repair set §7.6 item 4). Revoking `peer_config`'s link now revokes the caps minted from that record, however
+  the revocation marker is bound.
+- ⛔ **SECURITY (escalation). `identity:create_quorum` set a fresh peer's trust anchor** (repair set §7.8). It now writes no
+  `peer_config`; only `configure` sets `trusts_quorum`.
+- **ROLE's RL2 refusal is `403 scope_exceeds_authority`** (DRAFT 3 E7), at `assign` and `define`, the code every other
+  mint at a caller's request answers. `assigner_authority_insufficient` is no longer emitted.
+
+**Breaking:** `create_quorum` no longer writes `peer_config`; ROLE answers `scope_exceeds_authority`; a peer-relative path
+whose first segment is a peer id is qualified under the local namespace.
 
 **Cut B — the application tier's ask of the core, and the identity/continuation rulings that came with it (go `-07-d`, arch
 `-07-a` §2/§4 and `-07-b` §2/§3). Track T8 is B-7…B-10 and the chain check; T10 is B-3…B-6:**
@@ -62,7 +86,8 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   mints nothing at configure or at any arrival. The controller cap carries no `parent` and no `minted_under`, and expires
   no later than the record.
 - ⛔⛔ **SECURITY (escalation). `identity:create_quorum` copied a caller's `controller_grants` onto a fresh `peer_config`,
-  bounded by nothing**, and the arrival mint read them. It now writes `trusts_quorum` only (§6.0).
+  bounded by nothing**, and the arrival mint read them. It now writes `trusts_quorum` only (§6.0). *Superseded by cut D
+  (above): it writes no `peer_config` at all.*
 - ⛔ **SECURITY (retention). A removed continuation's authority chain stayed held, and `keep`-able, for the peer's
   lifetime.** Only exhaustion released it. Now one hold runs continuously across the bind (E-14): the install's hold
   until the bind commits, then the bound continuation's reliance, ended by any removal or replacement. A failed

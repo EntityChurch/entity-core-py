@@ -116,7 +116,10 @@ DEFINED = {
     "content_store_requires_type_scope": "EXTENSION-QUERY",
     "type_not_authorized": "EXTENSION-QUERY",
     "assignee_excluded": "EXTENSION-ROLE",
-    "assigner_authority_insufficient": "EXTENSION-ROLE",
+    # `assigner_authority_insufficient` was here. **`POST-0.8.3.31-A` DRAFT 3
+    # E7 retires it**: ROLE §4.3 step 5 is a mint at a caller's request, and
+    # core §6.2 rule 1 names that refusal `scope_exceeds_authority`. Deleted,
+    # so re-emitting the old spelling fails the first test above.
     # `controller_invalid` was here, defined by `EXTENSION-IDENTITY` §6.0a
     # phase 3. **Companion item 36 retires both the phase and the code**: an
     # unverified controller cert is ignored by phase 2's enumeration, never

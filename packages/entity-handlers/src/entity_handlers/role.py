@@ -319,16 +319,22 @@ def _effective_expires_at(
 def _peer_relative(path: str, local_peer_id: str) -> str:
     """Strip leading peer-id prefix to yield a peer-relative path.
 
-    Accepts entity://peer/..., /peer/..., peer/..., and already-relative
-    forms. The result begins at the path component immediately after the
-    peer-id segment (e.g. `system/role/...`).
+    Accepts entity://peer/..., /peer/..., and already-relative forms. The
+    result begins at the path component immediately after the peer-id
+    segment (e.g. `system/role/...`).
+
+    ⛔ **Only an absolute path names a peer** (cut D item D-5: a path is
+    absolute iff it begins with `/`). This also stripped `{self}/` from a path
+    with no leading slash, which means `/{self}/{self}/…` — so it parsed as a
+    role path a write that landed one namespace deeper.
     """
     if path.startswith("entity://"):
-        path = path[len("entity://"):]
-    if path.startswith("/"):
-        path = path[1:]
+        path = "/" + path[len("entity://"):]
+    if not path.startswith("/"):
+        return path
+    path = path[1:]
     if path.startswith(f"{local_peer_id}/"):
-        path = path[len(local_peer_id) + 1:]
+        return path[len(local_peer_id) + 1:]
     return path
 
 
@@ -1233,6 +1239,12 @@ def _check_rl2(
     ("RL2 OK at issue, chain-invalid at use" — closed by SI-29).
 
     Fail-closed per IA10 — no partial token minting.
+
+    ⚠ **The code is `403 scope_exceeds_authority`, not ROLE's
+    `assigner_authority_insufficient`** (`POST-0.8.3.31-A` DRAFT 3 E7; cut D
+    item D-3). Step 5 is a mint at a caller's request and core §6.2 rule 1
+    names its refusal, so a caller reads the same code whichever handler
+    minted. `EXTENSION-ROLE` still spells the old one until the fold.
     """
     from entity_core.capability.delegation import is_attenuated
 
@@ -1252,7 +1264,7 @@ def _check_rl2(
     frame = _caller_frame(ctx)
     if frame == NEVER_MATCH:
         return _error(
-            403, "assigner_authority_insufficient",
+            403, "scope_exceeds_authority",
             "the caller capability's granter does not resolve (§5.5a)",
         )
     result = is_attenuated(
@@ -1262,7 +1274,7 @@ def _check_rl2(
     )
     if not result.valid:
         return _error(
-            403, "assigner_authority_insufficient",
+            403, "scope_exceeds_authority",
             f"Caller capability does not cover role-derived grant for "
             f"{role_name!r} (RL2: {result.error or 'attenuation failed'})",
         )

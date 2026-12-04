@@ -1551,7 +1551,8 @@ class PeerBuilder:
         - configure: bind peer-config to a trusted quorum + register
           identity-resolved resolver against EXTENSION-QUORUM; issue
           local peer→controller caps for live top-level controllers.
-        - create_quorum: delegates to QUORUM:create + seeds peer-config.
+        - create_quorum: delegates to QUORUM:create and writes nothing else
+          (repair set §7.8).
         - create_attestation: wraps ATTESTATION:create with identity
           properties shape (kind=identity-cert + function + mode) and
           per-mode storage path resolution.
@@ -1574,11 +1575,22 @@ class PeerBuilder:
         Returns:
             Self for method chaining.
         """
-        from entity_handlers import identity_handler, IDENTITY_HANDLER_PATTERN
+        from entity_handlers import (
+            IDENTITY_HANDLER_PATTERN,
+            IdentityExtension,
+            identity_handler,
+        )
 
         # Identity calls into both substrates; ensure they're installed.
         self.with_attestation_handler()
         self.with_quorum_handler()
+
+        # Repair set §7.6 item 4: revoking `peer_config`'s link revokes the
+        # controller caps minted from it, however the marker binds. A MUST of
+        # the handler, so it is installed with it rather than beside it.
+        extension_types = {type(e.extension) for e in self._state.extensions}
+        if IdentityExtension not in extension_types:
+            self._state.extensions.append(_ExtensionConfig(IdentityExtension()))
 
         patterns = {h.pattern for h in self._state.handlers}
         if IDENTITY_HANDLER_PATTERN not in patterns:

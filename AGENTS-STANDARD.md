@@ -184,7 +184,7 @@ side a refusal and a silence are indistinguishable.
 _Last read `<counterpart>`'s outbox through `<date>`, at `dev` @ `<short-sha>`._
 ```
 
-Fetch their repo, list their `docs/outbox/` for a filename dated after your watermark, read
+Fetch their repo, list their `docs/outbox/` for a filename dated **on or after** your watermark (a same-day packet can postdate your scan), read
 the header, act or ignore, then move the line and record the tip you scanned at. That is the
 whole protocol — no tool, no registry, nobody writing into anyone else's tree. It finds
 packets that named you wrong and packets where you are only `cc:`, and it answers *"what have

@@ -127,7 +127,7 @@ def _bind_signature(
     sig = create_signature_entity(kp, target_hash, signer_hash)
     h = sig.compute_hash()
     _bootstrap(
-        pathway, f"{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
+        pathway, f"/{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
     )
     return h
 
@@ -1409,7 +1409,7 @@ class TestEnvelopeSignatureIngestion:
         assert result["status"] == 200, result
         # The signature is now bound at the V7 invariant pointer path.
         sig_path = ctx.pathway.entity_tree.normalize_uri(
-            f"{q_kp.peer_id}/system/signature/{cert_hash.hex()}",
+            f"/{q_kp.peer_id}/system/signature/{cert_hash.hex()}",
         )
         bound = ctx.pathway.entity_tree.get(sig_path)
         assert bound == sig.compute_hash()

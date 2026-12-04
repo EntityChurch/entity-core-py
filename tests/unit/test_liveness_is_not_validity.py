@@ -75,7 +75,7 @@ _ACCOUNTED: dict[str, dict[str, str]] = {
         ),
     },
     "identity.py": {
-        "_identity_verify_cert_once": (
+        "_identity_verify_link": (
             "both of its sites verify, by two different routes. Step 2 passes "
             "identity's own `admissible`, and step 4 "
             "(`_identity_topology_signature`) is the sole signature authority "

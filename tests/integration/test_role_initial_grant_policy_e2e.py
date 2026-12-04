@@ -76,7 +76,7 @@ def _bind_signature(
 ) -> None:
     _emit(
         peer,
-        f"{kp.peer_id}/system/signature/{target_hash.hex()}",
+        f"/{kp.peer_id}/system/signature/{target_hash.hex()}",
         create_signature_entity(kp, target_hash, signer_hash),
     )
 

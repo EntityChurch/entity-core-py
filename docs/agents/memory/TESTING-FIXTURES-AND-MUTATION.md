@@ -20,6 +20,17 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   (R-1), nobody kept it, and **every caller-requested record read as dead**. go's wire row caught it on its **control
   arm** (the live caller), exactly as K-38's rows did. Two instances, two features, one shape: the ladder says promote, and §3 says a discipline with no enforcement point does not count, so the owed step is a gate — e.g. one that fails a caller-request mint row whose token is in the store before the call.
 
+- ⭐ **A WIRE ROW PORTED IN-PROCESS HAS TO CARRY EVERY PROPERTY OF ITS FIXTURE, AND A FAILING CONTROL ARM IS THE
+  PORT'S FINDING BEFORE IT IS THE CODE'S.**
+  *2026-11-09, cut D's D-1. Enforcement point: `tests/unit/test_identity_chain_is_walked_once.py`'s module note, which
+  names the mode and why.*
+  go's `identity_r77_…_middle_link…` was copied in-process with the chain built from this repo's usual `public`
+  controller certs. Its **control arm** (Q's revocation of C2 is `authority_revoked`) failed, and the code was right: a
+  public sub-controller cert is handle-bearing and names its own `attested`, which Q never certified, so Q is not this
+  reader's anchor for it (§3.6, *the reader's own anchor*). go's rows use `internal`. **Read the row's fixture, not its
+  declaration**: the declaration said *"C2, K1's cert for K2"*, and only the fixture said `ModeInternal`. A port that
+  drops a property tests a different shape, and with no control arm it would have passed for the wrong reason.
+
 - ⭐ **A ROW WHOSE SUBJECT KEY EQUALS A FIXTURE'S OWN KEY PASSES FOR THE FIXTURE'S REASON.**
   *2026-11-07, B-7. Enforcement point: the mutation check, which is what caught it.*
   `_world(seed)` created its first controller at `seed + 1`; the "late arriving" controller was also `seed + 1`, so it

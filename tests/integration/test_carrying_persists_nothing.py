@@ -96,7 +96,7 @@ def test_a_carried_signature_reaches_no_pointer(signed_attestation) -> None:
 
     assert _signature_paths(peer) == before
     pointer = peer.emit_pathway.entity_tree.normalize_uri(
-        f"{kp.peer_id}/system/signature/{att.compute_hash().hex()}",
+        f"/{kp.peer_id}/system/signature/{att.compute_hash().hex()}",
     )
     assert peer.emit_pathway.entity_tree.get(pointer) is None
 
@@ -209,7 +209,7 @@ def test_a_signature_by_a_key_this_peer_never_met_reaches_no_pointer() -> None:
     assert _signature_paths(peer) == before
     assert peer.emit_pathway.entity_tree.get(
         peer.emit_pathway.entity_tree.normalize_uri(
-            f"{stranger.peer_id}/system/signature/{target.hex()}",
+            f"/{stranger.peer_id}/system/signature/{target.hex()}",
         ),
     ) is None
 
@@ -279,7 +279,7 @@ def test_the_holder_of_a_capability_keeps_its_links_signatures() -> None:
     ))
 
     pointer = peer.emit_pathway.entity_tree.normalize_uri(
-        f"{granter.peer_id}/system/signature/{token_hash.hex()}",
+        f"/{granter.peer_id}/system/signature/{token_hash.hex()}",
     )
     assert peer.emit_pathway.entity_tree.get(pointer) == link_sig.compute_hash()
     # The link is retained, which is what makes the signature's lifetime the
@@ -313,6 +313,6 @@ def test_a_capability_whose_link_signature_does_not_verify_keeps_nothing() -> No
     ))
 
     pointer = peer.emit_pathway.entity_tree.normalize_uri(
-        f"{granter.peer_id}/system/signature/{token_hash.hex()}",
+        f"/{granter.peer_id}/system/signature/{token_hash.hex()}",
     )
     assert peer.emit_pathway.entity_tree.get(pointer) is None

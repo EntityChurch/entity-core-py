@@ -116,7 +116,7 @@ def _bind_signature(
 ) -> bytes:
     sig = create_signature_entity(kp, target_hash, signer_hash)
     h = sig.compute_hash()
-    path = f"{kp.peer_id}/system/signature/{target_hash.hex()}"
+    path = f"/{kp.peer_id}/system/signature/{target_hash.hex()}"
     _bootstrap_emit(pathway, path, sig)
     return h
 

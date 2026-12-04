@@ -174,7 +174,7 @@ def _sign(
 ) -> bytes:
     sig = create_signature_entity(kp, target_hash, signer_hash)
     _bootstrap(
-        pathway, f"{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
+        pathway, f"/{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
     )
     return sig.compute_hash()
 
@@ -1073,7 +1073,7 @@ class TestAdmissionPrecedesThePreconditions:
         nothing about the receiver's state can legitimately answer first.
         """
         ctx = self._writable_ctx()
-        path = f"{ctx.keypair.peer_id}/app/f200"
+        path = f"/{ctx.keypair.peer_id}/app/f200"
 
         seed = Entity(type="app/probe", data={"v": "seed"})
         assert self._put(ctx, path, seed.to_dict())["status"] == 200
@@ -1093,7 +1093,7 @@ class TestAdmissionPrecedesThePreconditions:
         stale `expected_hash` is still Appendix A row 3's `409`.
         """
         ctx = self._writable_ctx()
-        path = f"{ctx.keypair.peer_id}/app/f200b"
+        path = f"/{ctx.keypair.peer_id}/app/f200b"
 
         seed = Entity(type="app/probe", data={"v": "seed"})
         assert self._put(ctx, path, seed.to_dict())["status"] == 200
@@ -1112,7 +1112,7 @@ class TestAdmissionPrecedesThePreconditions:
         **bound** path is `409`, but a non-decoding entity is `400` first.
         """
         ctx = self._writable_ctx()
-        path = f"{ctx.keypair.peer_id}/app/f200c"
+        path = f"/{ctx.keypair.peer_id}/app/f200c"
 
         seed = Entity(type="app/probe", data={"v": "seed"})
         assert self._put(ctx, path, seed.to_dict())["status"] == 200
@@ -1169,7 +1169,7 @@ class TestAdmissionPrecedesThePreconditions:
         # peer that answers `403` to every tampered entity.
         writable = self._writable_ctx()
         control = self._put(
-            writable, f"{writable.keypair.peer_id}/app/f200e", tampered,
+            writable, f"/{writable.keypair.peer_id}/app/f200e", tampered,
         )
         assert control["status"] == 400, control
         assert _body(control).get("code") == "hash_mismatch"

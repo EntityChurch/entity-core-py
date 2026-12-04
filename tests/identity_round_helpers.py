@@ -139,7 +139,7 @@ def sign(
     """Bind ``kp``'s signature over ``target_hash`` at the §3.5 pointer."""
     sig = create_signature_entity(kp, target_hash, signer_hash)
     bootstrap(
-        pathway, f"{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
+        pathway, f"/{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
     )
     return sig.compute_hash()
 

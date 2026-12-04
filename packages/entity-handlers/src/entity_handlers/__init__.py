@@ -129,6 +129,7 @@ from entity_handlers.quorum import (
 from entity_handlers.identity import (
     identity_handler,
     IDENTITY_HANDLER_PATTERN,
+    IdentityExtension,
 )
 from entity_handlers.role import (
     role_handler,
@@ -329,6 +330,7 @@ __all__ = [
     # Identity handler (EXTENSION-IDENTITY v3.2)
     "identity_handler",
     "IDENTITY_HANDLER_PATTERN",
+    "IdentityExtension",
     "IDENTITY_HANDLER_MANIFEST",
     # Role handler (EXTENSION-ROLE v1.6)
     "role_handler",

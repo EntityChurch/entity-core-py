@@ -219,13 +219,20 @@ class TestTheOrderIsPhaseThrees:
         assert result["result"]["data"]["code"] == "quorum_not_found"
 
 
-class TestCreateQuorumSeedsOnlyTheQuorum:
-    def test_create_quorums_controller_grants_are_not_written(self):
-        """§6.0 `create_quorum` writes `trusts_quorum`. This seat also copied a
-        caller's `controller_grants`, bounded by nothing, which the arrival
-        mint then read."""
-        ctx = make_ctx()
-        f_kp, f_h = signer(76_500)
+class TestCreateQuorumWritesNoPeerConfig:
+    """Repair set §7.8 `[MUST]` (cut D item D-2): *"`create_quorum` on a peer
+    with no `peer_config` binds the quorum and leaves
+    `system/identity/peer-config` unbound, whatever the caller holds. On a
+    peer with a `peer_config`, the record is unchanged."*
+
+    ⛔ **This seat seeded `trusts_quorum` on a fresh peer, with no check of the
+    caller's access to the record** — and before cut B it copied a caller's
+    `controller_grants` too. go's row is
+    `convergence.identity_r78_create_quorum_writes_no_peer_config`.
+    """
+
+    def _create_quorum(self, ctx, salt):
+        f_kp, f_h = signer(salt)
         bind_peer(ctx.pathway, f_kp)
         signers, threshold = [f_h], 1
         probe = Entity(type="system/quorum", data={
@@ -242,9 +249,28 @@ class TestCreateQuorumSeedsOnlyTheQuorum:
             hc,
         ))
         assert result["status"] == 200, result
-        record = _bound(ctx, PEER_CONFIG_PATH)
-        assert record is not None
-        assert record.data.get("controller_grants") == []
+        q = result["result"]["data"]["quorum_id"]
+        assert ctx.pathway.entity_tree.get(
+            ctx.pathway.entity_tree.normalize_uri(quorum_entity_path(q)),
+        ) is not None, "the control: the quorum is bound"
+        return q
+
+    def test_a_fresh_peer_keeps_no_peer_config(self):
+        ctx = make_ctx()
+        self._create_quorum(ctx, 76_500)
+        assert _bound(ctx, PEER_CONFIG_PATH) is None, (
+            "create_quorum wrote peer_config; the trust anchor has one "
+            "writer, configure (§7.8)"
+        )
+
+    def test_an_existing_record_is_unchanged(self):
+        ctx, q, _qs, _first = _world(76_520)
+        assert _configure(ctx, q, None)["status"] == 200
+        path = ctx.pathway.entity_tree.normalize_uri(PEER_CONFIG_PATH)
+        before = ctx.pathway.entity_tree.get(path)
+        assert before is not None
+        self._create_quorum(ctx, 76_530)
+        assert ctx.pathway.entity_tree.get(path) == before
 
 
 class TestAWireCallersTokenIsKept:
@@ -310,10 +336,10 @@ class TestAWireCallersTokenIsKept:
 class TestARefusedConfigureWritesNothing:
     """go's `authz_mint_foreign_granter_subset_identity_configure` reported
     *"the refused configure rewrote peer_config"*. It snapshots the record
-    BEFORE its own `create_quorum`, and §6.0's `create_quorum` *"additionally
-    writes `peer-config.trusts_quorum`"* when none exists, so at a fresh peer
-    the record it then compares is `create_quorum`'s. This row is our half:
-    the refusal itself writes nothing."""
+    BEFORE its own `create_quorum`, and §6.0's `create_quorum` then
+    *"additionally wrote `peer-config.trusts_quorum`"* when none existed (struck
+    by repair set §7.8). This row is our half: the refusal itself writes
+    nothing."""
 
     def test_a_beyond_authority_configure_leaves_the_record_byte_identical(self):
         ctx, q, _qs, first = _world(76_700)
@@ -330,3 +356,106 @@ class TestARefusedConfigureWritesNothing:
             ctx.pathway.entity_tree.normalize_uri(PEER_CONFIG_PATH),
         )
         assert after == before
+
+
+class TestRevokingTheRecordsLinkRevokesItsControllerCaps:
+    """Repair set §7.6 item 4, ruled 2026-11-09 `[MUST]` (cut D item D-4):
+    *"when `peer_config`'s `minted_under` is revoked, the controller caps
+    minted from that record are revoked with it."* go's wire row is
+    `convergence.identity_r76_revoking_the_callers_token_revokes_the_controller_caps_minted_from_its_record`.
+
+    ⛔ **Nothing did this here**: revocation stopped every later mint (rule 3)
+    and a cap already issued lasted to its own `expires_at` — which, for a
+    caller with none, is forever.
+
+    The hook is :class:`IdentityExtension`'s, so each row installs it the
+    way `with_identity_handler()` does; the marker is written the way
+    `system/capability:revoke` writes one.
+    """
+
+    def _world(self, seed):
+        from entity_core.peer.extensions import ExtensionContext
+        from entity_handlers.identity import IdentityExtension
+
+        ctx, q, qs, first = _world(seed)
+        ext = IdentityExtension()
+        ext.initialize(ExtensionContext(
+            keypair=ctx.keypair, emit_pathway=ctx.pathway,
+        ))
+        return ctx, q, qs, first
+
+    def _revoke(self, ctx, token):
+        write_revocation_marker(
+            ctx.pathway, token.compute_hash(),
+            emit_ctx=EmitContext.bootstrap(), revoked_at=_now(),
+            revoked_by=token.data["granter"],
+        )
+
+    def _revoked(self, ctx, cap) -> bool:
+        from entity_core.capability.revocation import marker_exists
+
+        return marker_exists(ctx.pathway.entity_tree, cap.compute_hash())
+
+    def test_a_no_expiry_callers_caps_are_revoked_with_its_token(self):
+        ctx, q, _qs, first = self._world(76_800)
+        token = _caller_token(ctx, expires_at=None)
+        assert _configure(ctx, q, token)["status"] == 200
+        cap = _cap(ctx, first)
+        assert cap is not None and "expires_at" not in cap.data
+        assert not self._revoked(ctx, cap), "the control: live before"
+        self._revoke(ctx, token)
+        assert self._revoked(ctx, cap), (
+            "the caller's token is revoked and the cap minted from its record "
+            "carries no expiry: nothing else will ever end it"
+        )
+
+    def test_a_marker_for_another_token_revokes_nothing(self):
+        ctx, q, _qs, first = self._world(76_810)
+        token = _caller_token(ctx, expires_at=None)
+        assert _configure(ctx, q, token)["status"] == 200
+        other = _caller_token(ctx, expires_at=_now() + 3_600_000)
+        assert other.compute_hash() != token.compute_hash()
+        self._revoke(ctx, other)
+        assert not self._revoked(ctx, _cap(ctx, first))
+
+    def test_a_peer_own_record_is_never_cascaded(self):
+        ctx, q, _qs, first = self._world(76_820)
+        assert _configure(ctx, q, None)["status"] == 200
+        token = _caller_token(ctx, expires_at=None)
+        self._revoke(ctx, token)
+        assert not self._revoked(ctx, _cap(ctx, first))
+
+    def test_a_cap_the_record_did_not_mint_is_left_alone(self):
+        ctx, q, (q_kp, q_h), first = self._world(76_830)
+        token = _caller_token(ctx, expires_at=None)
+        assert _configure(ctx, q, token)["status"] == 200
+        mine = _cap(ctx, first)
+        # A second slot holding a cap this peer granted with other grants.
+        from entity_handlers.identity import _issue_local_peer_to_controller_cap
+
+        _late, late_h = _controller(ctx, q, q_kp, q_h, 76_832)
+        other_grant = {**_GRANT, "operations": {"include": ["put"]}}
+        assert other_grant != _GRANT
+        _issue_local_peer_to_controller_cap(
+            handler_ctx(ctx), late_h, [other_grant],
+        )
+        foreign = _cap(ctx, late_h)
+        self._revoke(ctx, token)
+        assert self._revoked(ctx, mine)
+        assert not self._revoked(ctx, foreign)
+
+
+class TestARecordBornDeadOverABoundRecord:
+    """go's second arm of `TestARecordBornDeadIsCapabilityExpired`: with a
+    record bound, the dead configure leaves it byte-identical."""
+
+    def test_the_bound_record_is_unchanged(self):
+        ctx, q, _qs, _first = _world(76_900)
+        assert _configure(ctx, q, None)["status"] == 200
+        path = ctx.pathway.entity_tree.normalize_uri(PEER_CONFIG_PATH)
+        before = ctx.pathway.entity_tree.get(path)
+        token = _caller_token(ctx, expires_at=_now() - 1)
+        result = _configure(ctx, q, token)
+        assert result["status"] == 403, result
+        assert result["result"]["data"]["code"] == "capability_expired"
+        assert ctx.pathway.entity_tree.get(path) == before

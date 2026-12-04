@@ -153,7 +153,7 @@ def _bind_signature(
     """Bind ``kp``'s signature over ``target_hash`` at ``kp``'s own pointer."""
     sig = create_signature_entity(kp, target_hash, signer_hash)
     _emit(
-        pathway, f"{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
+        pathway, f"/{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
     )
     return sig.compute_hash()
 

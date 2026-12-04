@@ -50,14 +50,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from entity_core.capability.delegation import mint_within_presented
-from entity_core.capability.revocation import write_revocation_marker
+from entity_core.capability.revocation import (
+    REVOCATIONS_ROOT,
+    marker_exists,
+    write_revocation_marker,
+)
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.auth import (
     create_identity_entity,
     create_signature_entity,
 )
 from entity_core.protocol.entity import Entity
-from entity_core.storage.emit import EmitContext
+from entity_core.peer.extensions import Extension, ExtensionContext
+from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext, EmitPathway
 from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
@@ -1625,11 +1630,31 @@ def _verify_recovery_against_cached_publish(
 # ---------------------------------------------------------------------------
 
 
-# One top-level verification's completed verdicts, keyed by
-# ``(id(ctx), attestation hash)``. ``None`` outside a verification.
-_VERDICTS: contextvars.ContextVar[
-    dict[tuple[int, bytes], tuple[bool, str | None]] | None
-] = contextvars.ContextVar("identity_verify_cert_verdicts", default=None)
+class _Verification:
+    """One top-level verification's state — repair set §7.7 rules 3 and 4.
+
+    ``done`` holds completed verdicts, reused for this verification only.
+    ``in_progress`` holds the statements whose verification has started and
+    not finished: one reached again among them does not verify there.
+    Both are keyed by ``(id(ctx), attestation hash)``.
+    """
+
+    __slots__ = ("done", "in_progress")
+
+    def __init__(self) -> None:
+        self.done: dict[tuple[int, bytes], tuple[bool, str | None]] = {}
+        self.in_progress: set[tuple[int, bytes]] = set()
+
+
+#: ``None`` outside a verification.
+_VERIFICATION: contextvars.ContextVar[_Verification | None] = (
+    contextvars.ContextVar("identity_verify_cert_verification", default=None)
+)
+
+#: Repair set §7.7 rule 4's verdict, for a statement re-entered while its own
+#: verification is in progress. Diagnostic; at an operation it is `400
+#: attestation_not_verified` like every other reason here.
+REASON_REENTERED = "reentered_in_progress"
 
 
 def identity_verify_cert(
@@ -1638,35 +1663,114 @@ def identity_verify_cert(
     """Sole identity validator. Composes substrate primitives + identity
     predicates. Returns (valid, error_code_or_None).
 
-    ⛔ **§3.6 step 5, read literally, is 2^N in the chain's length** (go
-    `ROUTING-2026-11-07-d-…` §3): it verifies each link, and each link's
-    verification walks and verifies its own chain again. A 32-attestation
-    chain did not finish in 300 s here, and anyone who may create
-    attestations could build one from keys it holds.
+    ⛔ **§3.6 step 5 as it read verified each link in full, and each link's
+    verification walked its own chain again** — 2^N in the chain's length
+    (go `ROUTING-2026-11-07-d-…` §3; a 32-link chain did not finish in 300 s
+    here). Cut B memoized completed verdicts, which bounded the cost and kept
+    the re-walk. **The re-walk is ill-founded**: the walk is first-found, so a
+    link's own walk need not be the outer chain's suffix, and two certs that
+    authorize each other's ``attesting`` re-entered the outer cert, which was
+    in progress and so not memoized. *Measured at `163835b`:*
+    ``RecursionError`` for both certs of the mutual pair, in 1.5 s.
 
-    So a completed verdict is kept for the length of one top-level call.
-    One call reads one state, so a link's verdict cannot change inside it.
-    Only completed verdicts are kept, so a re-entry behaves as before.
+    So, per repair set §7.7: step 5 walks once and each link passes steps 1–4
+    (:func:`_identity_verify_link`), never this function (rule 1, 2). Steps
+    1–4 still reach here through ``identity_is_ended``, so a completed verdict
+    is kept for the length of one top-level call (rule 3), and a statement
+    reached again while in progress does not verify there (rule 4).
     """
-    verdicts = _VERDICTS.get()
-    if verdicts is None:
-        token = _VERDICTS.set({})
+    v = _VERIFICATION.get()
+    if v is None:
+        token = _VERIFICATION.set(_Verification())
         try:
             return identity_verify_cert(att, ctx)
         finally:
-            _VERDICTS.reset(token)
+            _VERIFICATION.reset(token)
     key = (id(ctx), att.compute_hash())
-    cached = verdicts.get(key)
+    cached = v.done.get(key)
     if cached is not None:
         return cached
-    verdict = _identity_verify_cert_once(att, ctx)
-    verdicts[key] = verdict
+    if key in v.in_progress:
+        return False, REASON_REENTERED
+    v.in_progress.add(key)
+    try:
+        verdict = _identity_verify_cert_once(att, ctx)
+    finally:
+        v.in_progress.discard(key)
+    v.done[key] = verdict
     return verdict
 
 
 def _identity_verify_cert_once(
     att: Entity, ctx: HandlerContext,
 ) -> tuple[bool, str | None]:
+    ok, reason = _identity_verify_link(att, ctx)
+    if not ok:
+        return False, reason
+
+    # §9.2 operational-key confinement, as repair set §7.1 scopes it.
+    #
+    # ⭐ **It is the READER's verdict, which is why it lives here and not at
+    # `create_attestation`.** The old build was a structural check in the
+    # create path alone: an arriving public agent cert signed by an internal
+    # controller was never asked the question, and go's four-key arm measured
+    # exactly that — *"at both of you, the four-key arm FAILs: the internal
+    # controller's public agent cert is kept."* Here, all three of §6.3's
+    # sources get the same answer: a local create returns `400` with its
+    # binding kept (item 52), an arrival is unbound (phase 2a), and an invoked
+    # `:process_attestation` answers.
+    #
+    # ⚠ **After the topology check, deliberately.** `entitled_signers_for`
+    # answers *whose signatures count*, and a statement whose signatures do not
+    # verify at all should be refused for that, not for where its signers sit.
+    if _refused_by_op_confinement(att, ctx):
+        return False, _REASON_CONFINED
+
+    # Step 5 — chain walk back to quorum (skipped for top-level certs,
+    # lifecycle events, and dual-sig — for those `identity_is_quorum_link`
+    # either holds or does not apply).
+    #
+    # ⛔ **Walked ONCE** (repair set §7.7 rule 1). The walk passes identity's
+    # `admissible` and `find_authorizing`, so its suffix from each link is that
+    # link's road to the quorum; walking again from a link adds no check, and
+    # is what made the mutual pair recurse without bound. Each link passes
+    # steps 1–4 in full, step 3 included (rule 2) — the arm rust's linear
+    # build skipped, caught by a chain whose middle link its anchor revoked.
+    #
+    # ⚠ **A link is also asked §9.2's question**, which is not one of steps
+    # 1–4. Here confinement is part of the reader's verdict on a statement,
+    # and a full verify of each link asked it until now; a confined cert can
+    # stay bound (item 52's local create keeps its binding) and so be walked.
+    # Dropping it would admit a chain through it. Routed as `SA-PY-121`.
+    topology = identity_topology_for(att, ctx)
+    if (
+        topology is not None
+        and topology.mode == TOPOLOGY_SINGLE
+        and not identity_is_quorum_link(att, ctx)
+    ):
+        chain = walk_attesting_chain(
+            att, identity_is_quorum_link, ctx,
+            find_authorizing_fn=_identity_find_authorizing,
+            admissible=_identity_admissible(ctx),
+        )
+        if chain is None:
+            return False, "chain_to_quorum_not_found"
+        for link in chain[1:]:  # chain[0] is `att`, already checked
+            link_ok, link_reason = _identity_verify_link(link, ctx)
+            if link_ok and _refused_by_op_confinement(link, ctx):
+                link_ok, link_reason = False, _REASON_CONFINED
+            if not link_ok:
+                return False, f"chain_link_invalid:{link_reason}"
+
+    return True, None
+
+
+def _identity_verify_link(
+    att: Entity, ctx: HandlerContext,
+) -> tuple[bool, str | None]:
+    """§3.6's ``identity_verify_link``: steps 1–4 of
+    :func:`identity_verify_cert` applied to ``att``, and nothing else — no
+    chain walk (repair set §7.7 rule 2)."""
     if att.type != ATTESTATION_TYPE:
         return False, "not_attestation"
 
@@ -1738,46 +1842,6 @@ def _identity_verify_cert_once(
     ok, reason = _identity_topology_signature(att, ctx)
     if not ok:
         return False, reason
-
-    # §9.2 operational-key confinement, as repair set §7.1 scopes it.
-    #
-    # ⭐ **It is the READER's verdict, which is why it lives here and not at
-    # `create_attestation`.** The old build was a structural check in the
-    # create path alone: an arriving public agent cert signed by an internal
-    # controller was never asked the question, and go's four-key arm measured
-    # exactly that — *"at both of you, the four-key arm FAILs: the internal
-    # controller's public agent cert is kept."* Here, all three of §6.3's
-    # sources get the same answer: a local create returns `400` with its
-    # binding kept (item 52), an arrival is unbound (phase 2a), and an invoked
-    # `:process_attestation` answers.
-    #
-    # ⚠ **After the topology check, deliberately.** `entitled_signers_for`
-    # answers *whose signatures count*, and a statement whose signatures do not
-    # verify at all should be refused for that, not for where its signers sit.
-    if _refused_by_op_confinement(att, ctx):
-        return False, _REASON_CONFINED
-
-    # Chain walk back to quorum (step 5; skipped for top-level certs,
-    # lifecycle events, and dual-sig — for those `identity_is_quorum_link`
-    # either holds or does not apply).
-    topology = identity_topology_for(att, ctx)
-    if (
-        topology is not None
-        and topology.mode == TOPOLOGY_SINGLE
-        and not identity_is_quorum_link(att, ctx)
-    ):
-        chain = walk_attesting_chain(
-            att, identity_is_quorum_link, ctx,
-            find_authorizing_fn=_identity_find_authorizing,
-            admissible=_identity_admissible(ctx),
-        )
-        if chain is None:
-            return False, "chain_to_quorum_not_found"
-        # Verify each link (skip self at index 0).
-        for link in chain[1:]:
-            link_ok, link_reason = identity_verify_cert(link, ctx)
-            if not link_ok:
-                return False, f"chain_link_invalid:{link_reason}"
 
     return True, None
 
@@ -2555,6 +2619,146 @@ def _cascade_revoke_caps_for_grantee(
         )
 
     return unbound, errors
+
+
+_OP_PEER_CONFIG_LINK_CASCADE = "peer_config_link_cascade"
+
+
+def _cascade_peer_config_link(
+    pathway: EmitPathway, keypair: Any, local_peer_id: str,
+) -> list[bytes]:
+    """Repair set §7.6 item 4, ruled 2026-11-09 `[MUST]` (cut D item D-4).
+
+    > *"when `peer_config`'s `minted_under` is revoked, the controller caps
+    > minted from that record are revoked with it, by §6.4's cascade."*
+
+    A caller with no `expires_at` gives the record none and its caps none
+    (core §6.2 rule 2), so time cannot bound them and revocation must. The
+    presented chain is rooted at this peer, so every marker that ends the
+    link binds here. Expiry needs no cascade: each cap expires no later than
+    the record (rule 2).
+
+    Runs on any revocation marker bound in this peer's namespace, and acts
+    only once the record's link no longer holds — the reader §7.6 rule 3 uses
+    (:func:`_peer_config_mints`), so a revoked *ancestor* of the caller's
+    token ends it too. A record the peer wrote as its own act has no link and
+    is never cascaded.
+
+    ⚠ **A cap is the record's when this peer granted it with the record's
+    `controller_grants` and `expires_at`.** go recomputes the cap's bytes,
+    which works there because go's caps carry `created_at: 0`; ours carry the
+    mint time, so the fields are compared instead. One consequence differs:
+    go's *"a revoked cap cannot be re-minted"* does not arise here, because a
+    later mint is different bytes.
+
+    **Markers only**, as go: the binding and the signature stay (S-7: a
+    marker is the revocation, S-10: a verified binding is not displaced). A
+    cap already marked is skipped, so the markers this writes re-enter the
+    hook and change nothing. Returns the caps it revoked.
+    """
+    tree, store = pathway.entity_tree, pathway.content_store
+    full = tree.normalize_uri(PEER_CONFIG_PATH)
+    h = tree.get(full)
+    config = store.get(h) if h is not None else None
+    if config is None or config.type != PEER_CONFIG_TYPE:
+        return []
+    if not config.data.get("minted_under"):
+        return []
+    from entity_core.capability.record_lifetime import policy_entry_is_live
+
+    if policy_entry_is_live(config.data, tree, store):
+        return []
+    grants = config.data.get("controller_grants")
+    expiry = _peer_config_expiry(config)
+    me = create_identity_entity(keypair).compute_hash()
+    full_prefix = tree.normalize_uri(_PEER_TO_CONTROLLER_PREFIX)
+    emit_ctx = EmitContext.handler(
+        author=local_peer_id,
+        handler_pattern=IDENTITY_HANDLER_PATTERN,
+        operation=_OP_PEER_CONFIG_LINK_CASCADE,
+    )
+    revoked: list[bytes] = []
+    for uri in tree.list_prefix(_PEER_TO_CONTROLLER_PREFIX):
+        if "/" in uri[len(full_prefix):]:
+            continue  # a legacy signature sibling
+        cap_hash = tree.get(uri)
+        cap = store.get(cap_hash) if cap_hash is not None else None
+        if cap is None or cap.type != "system/capability/token":
+            continue
+        if _normalize_hash(cap.data.get("granter")) != me:
+            continue
+        if cap.data.get("grants") != grants:
+            continue
+        cap_expiry = cap.data.get("expires_at")
+        if (cap_expiry if isinstance(cap_expiry, int) else None) != expiry:
+            continue
+        if marker_exists(tree, cap_hash):
+            continue
+        write_revocation_marker(
+            pathway, cap_hash,
+            emit_ctx=emit_ctx,
+            revoked_at=_now_ms(),
+            content_store=store,
+            revoked_by=me,
+        )
+        revoked.append(cap_hash)
+    return revoked
+
+
+class _PeerConfigLinkWatcher:
+    """InternalHook: a revocation marker bound here may end `peer_config`'s
+    link. See :func:`_cascade_peer_config_link`."""
+
+    def __init__(self, ext: IdentityExtension) -> None:
+        self._ext = ext
+
+    def on_change_sync(self, event: ChangeEvent) -> int | None:
+        if event.kind not in (ChangeKind.CREATED, ChangeKind.UPDATED):
+            return None
+        ext = self._ext
+        if ext._pathway is None or ext._keypair is None:
+            return None
+        root = ext._pathway.entity_tree.normalize_uri(REVOCATIONS_ROOT) + "/"
+        if not event.uri.startswith(root):
+            return None
+        try:
+            _cascade_peer_config_link(
+                ext._pathway, ext._keypair, ext._local_peer_id,
+            )
+        except Exception:  # noqa: BLE001 — a hook must not halt the write
+            logger.exception("identity: peer_config link cascade failed")
+        return None
+
+
+class IdentityExtension(Extension):
+    """The state-free half of IDENTITY that has to see writes it did not make.
+
+    One hook today: repair set §7.6 item 4's cascade, which has to fire
+    however the marker binds — `system/capability:revoke`, a raw `tree:put`,
+    or a merge. Installed by `with_identity_handler()`, because the rule is a
+    MUST of the handler and not an option beside it.
+    """
+
+    def __init__(self) -> None:
+        self._pathway: EmitPathway | None = None
+        self._keypair: Any = None
+        self._local_peer_id: str = ""
+        self._link_watcher: _PeerConfigLinkWatcher | None = None
+
+    def initialize(self, ctx: ExtensionContext) -> None:
+        if ctx.emit_pathway is None:
+            return
+        self._pathway = ctx.emit_pathway
+        self._keypair = ctx.keypair
+        self._local_peer_id = ctx.peer_id
+        self._link_watcher = _PeerConfigLinkWatcher(self)
+        ctx.emit_pathway._add_internal_hook(
+            self._link_watcher, name="identity/peer-config-link-cascade",
+        )
+
+    def shutdown(self) -> None:
+        if self._pathway is not None and self._link_watcher is not None:
+            self._pathway._remove_internal_hook(self._link_watcher)
 
 
 def _reconcile_stale_peer_to_controller_caps(
@@ -3399,8 +3603,7 @@ async def handle_create_quorum(
     """Per §6: delegate to QUORUM:create (substrate); identity does not
     duplicate the quorum-creation logic. Caller passes the quorum
     parameters; the identity handler returns the quorum_id and stored
-    path. Optionally seeds peer-config.trusts_quorum if no peer-config
-    exists yet (bootstrap convenience)."""
+    path, and writes nothing else (repair set §7.8)."""
     from entity_handlers.quorum import quorum_handler  # local import; avoids cycle
 
     data = _params_data(params)
@@ -3411,18 +3614,14 @@ async def handle_create_quorum(
         return sub_result
     quorum_id = sub_result["result"]["data"]["quorum_id"]
 
-    # Bootstrap: if no peer-config yet, seed trusts_quorum — and only that
-    # (§6.0 `create_quorum`).
-    #
-    # ⛔ **This copied a caller-supplied `controller_grants` onto the record,
-    # bounded by nothing.** §6.3's arrival mint reads that field, so on a
-    # fresh peer a caller holding only `create_quorum` named what the peer
-    # would sign to the first controller cert under its own quorum. Grants
-    # come from `configure`, which bounds them by the caller (§6.0a, §7.6).
-    if _load_peer_config(ctx) is None:
-        _persist_peer_config(
-            ctx, trusts_quorum=quorum_id, controller_grants=[],
-        )
+    # ⛔ **Writes no `peer_config`, whatever the caller holds** (repair set
+    # §7.8 `[MUST]`). This seeded `trusts_quorum` on a peer with no record —
+    # and before cut B it copied a caller-supplied `controller_grants` too,
+    # bounded by nothing. Every form of the seed goes around `configure`:
+    # unchecked, a quorum creator chose a fresh peer's trust anchor; checked,
+    # the record still carried no `minted_under` and outlived the caller
+    # (§7.6). **The trust anchor has one writer, `configure`**, and the
+    # startup ceremony runs it after this in every shape (§6.0f).
 
     return _ok(
         "system/identity/create-quorum-result",
@@ -4742,6 +4941,7 @@ async def identity_handler(
 
 __all__ = [
     "IDENTITY_HANDLER_PATTERN",
+    "IdentityExtension",
     # Identity-owned types
     "PEER_CONFIG_TYPE",
     "IDENTITY_BINDING_TYPE",

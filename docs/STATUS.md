@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-07 · public: v0.8.0 (master)_
+_Updated: 2026-11-09 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-07 (cut B) at `6181 passed, 81 skipped in 151.33s`, exit 0.** The skips are
+measured 2026-11-09 (cut D) at `6205 passed, 81 skipped in 157.29s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,29 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Cut D: a chain is walked once, the trust anchor has one writer, revocation reaches the caps a record minted, and a path is absolute only by its slash (2026-11-09, identity repair set §7.6–§7.8 + `POST-0.8.3.31-A` DRAFT 3 E7 + core §1.4's ruled path rule)
+
+**This seat's cut D is built**, as go relayed it from arch's rulings, and every cut D row in go's gate passes here.
+
+| item | verdict here | state |
+|---|---|---|
+| D-1 — IDENTITY §3.6: one walk, steps 1–4 per link, a re-entry does not verify | ⛔ **the mutual pair raised `RecursionError` in 1.5 s**: cut B's memoized verify re-walked every link, and two certs authorizing each other's `attesting` re-entered the outer one. A revoked middle link was already refused | built — one walk, a per-verification verdict cache and in-progress set |
+| D-2 — `create_quorum` writes no `peer_config` | **seeded `trusts_quorum`** on a fresh peer, with no check of the caller's access | built — the seed is gone |
+| D-3 — ROLE's mint refusal is `403 scope_exceeds_authority` | answered `assigner_authority_insufficient` at `assign` and `define` | built |
+| D-4 — revoking `peer_config`'s link revokes the caps minted from it | ⛔ **nothing did**: a cap from a caller with no `expires_at` lasted for ever after its caller's token was revoked | built — identity's first tree hook |
+| D-5 — a path is absolute iff it begins with `/` | ⛔ **a permission checked at `/{local}/{X}/a` wrote at `/{X}/a`**, and the §3.5 signature-pointer builder, the inbox resolver and ROLE's path parser depended on the guess | built, with a gate against the shape |
+
+**Measured** (go's cohort gate, run against this build from a frozen copy of go's tree): exit 0, **0 F in every pass that ran** (nine of eleven; serving-cap scope is go-only and tls13 is not built here): pass 1 `1862 · 1845 P · 16 W · 0 F · 1 S`, the core profile `951 · 0 F`, the plain channel `1856 · 0 F`, multi-peer `263 · 261 P · 1 W · 0 F · 1 S`, role gating `5 · 5 P`. Each skip is §3.3's declared total-handler skip (`SA-PY-36`).
+
+**Found, routed, not built:** a configure that **replaces** `peer_config` leaves the caps the old record minted outside
+the cascade, so a no-expiry cap outlives its caller's revoked token (driven here; proposed rule to arch). A walked chain
+link is asked §9.2's confinement question here and not at go (`SA-PY-121`; we build the stricter reading).
+
+⭐ **The round's lesson is that removing a guess finds what was written against it.** One deleted branch in
+`normalize_uri` broke 159 rows, all from four sites that spelled an absolute path without its slash. The three runtime
+ones would have moved every signature pointer under the local namespace. The shape is now a gate,
+`tests/unit/test_no_path_is_spelled_peer_first_without_its_slash.py`, rather than a memory entry.
 
 ## Cut B: the application tier's ask of the core, the identity and continuation rulings, and three defects only the cohort gate could see (2026-11-07, `POST-0.8.3.31-A` + H-proposal DRAFT 3 + repair set §7.6)
 
@@ -73,7 +96,7 @@ gate passes every cut B row and all four fold checks here. One red remains, whic
 `authz_mint_foreign_granter_subset_identity_configure`, which snapshots `peer_config` before its own `create_quorum`.
 
 **Found, not fixed, named:** `EntityTree.normalize_uri` reads a peer-id-shaped first segment as absolute, and §5.4
-does not (176 call sites, unmeasured); py-to-py result delivery back over a socket is unmeasured; DISCOVERY's
+does not (176 call sites, unmeasured) — *ruled a security defect and fixed in cut D, above*; py-to-py result delivery back over a socket is unmeasured; DISCOVERY's
 `grace_window` reap is dead code.
 
 ⭐ **The round's lesson is the cohort gate's control arms.** Two of the three defects it found were features our own

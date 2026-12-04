@@ -82,6 +82,11 @@ from entity_handlers.tree import tree_handler
 #: opened the hook and checked. A hook that later starts reading signature
 #: state must leave this ledger, not keep its entry.
 NOT_READERS_OF_A_BOUND_STATEMENT = {
+    "identity/peer-config-link-cascade":
+        "repair set §7.6 item 4: on a revocation marker it re-reads "
+        "`peer_config` and asks `policy_entry_is_live`, which reads markers, "
+        "content and the clock and never a signature; so a keeper that has "
+        "not run yet cannot make it see a live link as dead.",
     "query/index-manager":
         "indexes by entity type and field value; it never asks whether a "
         "statement verifies, and an index is rebuilt from the post-commit "

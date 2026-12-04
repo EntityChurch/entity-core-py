@@ -513,7 +513,7 @@ class TestDefineOp:
             {"data": {"grants": wide_grants}}, ctx.handler,
         ))
         assert result["status"] == 403
-        assert result["result"]["data"]["code"] == "assigner_authority_insufficient"
+        assert result["result"]["data"]["code"] == "scope_exceeds_authority"
 
     def test_rl2_passes_when_caller_covers(self):
         ctx = _make_ctx()  # full-access caller
@@ -852,7 +852,7 @@ class TestAssignOp:
             {"data": {"role": "operator"}}, ctx.handler,
         ))
         assert result["status"] == 403
-        assert result["result"]["data"]["code"] == "assigner_authority_insufficient"
+        assert result["result"]["data"]["code"] == "scope_exceeds_authority"
 
     def test_template_substitution_in_derived_grants(self):
         """SI-1: {peer_id} in role-def grants substitutes to peer_id_hex."""
@@ -2379,7 +2379,7 @@ class TestX12RoleMintFrame:
     def test_arm_a_a_foreign_data_star_does_not_cover_ours(self):
         result = self._define(["data/*"])
         assert result["status"] == 403, result
-        assert result["result"]["data"]["code"] == "assigner_authority_insufficient"
+        assert result["result"]["data"]["code"] == "scope_exceeds_authority"
 
     def test_arm_b_the_granters_own_namespace_is_covered(self):
         result = self._define(["/{X}/data/sub/*"])

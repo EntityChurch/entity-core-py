@@ -107,7 +107,7 @@ def _sign(
 ) -> bytes:
     sig = create_signature_entity(kp, target_hash, signer_hash)
     _bootstrap(
-        pathway, f"{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
+        pathway, f"/{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
     )
     return sig.compute_hash()
 
