@@ -1,12 +1,19 @@
 """§3a — every response is signed by its responder and names its request.
 
-> **Carried-request proposal DRAFT 2 §3a, DRAFT 3's F112/F113/F114.** *"Every
+> **Carried-request proposal DRAFT 2 §3a, DRAFT 6 §12c.** *"Every
 > EXECUTE_RESPONSE is signed by its responder `[MUST]`, with a
 > `system/signature` over the response's content hash in `included`, found by
 > target-matching exactly as an EXECUTE's is (§3.2), and **carries `request`**,
-> the content hash of the EXECUTE it answers, computed over the bytes received,
-> under the format they were encoded in. `request` is absent in exactly two
-> cases, and nowhere else."*
+> the name of the envelope it answers."*
+
+⛔ **`request` NAMES THE ENVELOPE, NOT THE ROOT** — DRAFT 6, and it withdrew
+F112/F114/F117, all three of which this peer had shipped. The name is
+:func:`entity_core.protocol.request_name.request_name`, issued only by the
+admission boundary and carried on :attr:`Envelope.name`; **nothing in this module
+computes it**, which is the point. F120 is the reason: `request` over the root
+alone does not cover `included`, so a copy of a request with its author's
+signature altered has the honest request's name, and its refusal ends the honest
+request's wait.
 
 .. rubric:: What this closes, and it had been open in every version
 
@@ -74,10 +81,20 @@ class ResponseVerdict:
     SIGNATURE = "signature"
     #: `request` names another request, or one already answered.
     REQUEST = "request"
-    #: Validly signed, naming **no** request — F114's id-only refusal. The
-    #: caller MAY match it by `request_id` alone, on a session, from the
-    #: session's peer; off a session it is information only.
-    ID_ONLY = "id_only"
+    #: Validly signed and naming **no** request. **Discarded, on every
+    #: binding** (DRAFT 6 §1: *"a signed response with no `request` is
+    #: discarded"*, *"nothing is matched by `request_id` alone"*).
+    #:
+    #: ⛔ **This was `ID_ONLY` and it was a MATCH.** DRAFT 3's F114 let a caller
+    #: accept such a refusal on a session when exactly one outstanding request
+    #: carried its `request_id`, and this peer implemented that. DRAFT 5
+    #: withdrew it over F120 and DRAFT 6 keeps it withdrawn: the id is a
+    #: sender-chosen string covered by no hash, so a party on the path who can
+    #: read one frame can end the wait for the request it names. The refusal
+    #: still carries the id — *"a refusal MAY carry the `request_id` it read.
+    #: Nothing depends on it"* — and *nothing depends on it* is the whole
+    #: change. The wait now ends at §6.12's `recv_timeout`.
+    UNNAMED = "unnamed"
 
 
 def sign_response_envelope(
@@ -93,11 +110,12 @@ def sign_response_envelope(
     hash), and the signature is appended to whatever `included` already
     carried.
 
-    ``request_hash`` is ``None`` for the two cases §3a allows — §4.11's
-    uncorrelated refusal, and F114's id-only refusal of a frame whose root did
-    not decode. **The signature is produced either way**: an id-only refusal
-    *"is signed, it ends nothing"*, and a caller matches it by `request_id`
-    only because the signature told it who sent it.
+    ``request_hash`` is the **envelope's name** (:attr:`Envelope.name`), and it
+    is ``None`` for every frame that did not establish — a wrapper that is not
+    §3.1's shape, a root that is not an entity, a hash that does not bind, a
+    non-canonical encoding. **The signature is produced either way**: such a
+    refusal *"is signed, it ends nothing"*, which under DRAFT 6 is literal —
+    the caller discards it and the request stays outstanding to its deadline.
 
     A root that is not an EXECUTE_RESPONSE is returned unchanged. The one
     caller that can hit that arm is the responder's `hello` first frame, which
@@ -242,9 +260,9 @@ def verify_response(
         return ResponseVerdict.SIGNATURE
 
     if carried_request is None:
-        # F114: validly signed, naming no request. The caller decides whether
-        # a `request_id` match is enough, and that decision is a session's.
-        return ResponseVerdict.ID_ONLY
+        # DRAFT 6: validly signed and naming nothing. There is no longer a
+        # decision for the caller to make — it is discarded on every binding.
+        return ResponseVerdict.UNNAMED
     if request_hash is None or bytes(carried_request) != bytes(request_hash):
         return ResponseVerdict.REQUEST
     return None

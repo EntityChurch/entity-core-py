@@ -31,6 +31,162 @@ deleting the thing.**
 
 ---
 
+## SA-PY-96 — the closed wrapper is UNVERSIONABLE, and a third option closes F121 without closing the wrapper
+
+**Status:** 🔴 **Open, found building carried-request DRAFT 7, routed 2026-10-16.**
+
+**Sections:** carried-request DRAFT 7 **§12d** (the F121 ruling and its *"is this an
+open-type violation?"* row) · **§3.1** · core **§2.10** · **[ADR-0002]**.
+
+**Built as ruled.** This is not a request to hold: DRAFT 7 is implemented here in full and
+the gate is green on it. The filing is about what the ruling's own table does not price.
+
+### The ruling we are not disputing
+
+§12d asks *"is this an open-type violation?"* and answers it directly, and the answer is
+right: §2.10 governs fields **in `data`**, and its reason is that the hash covers them. The
+frame's wrapper is hashed by nothing in transit, so an extra key beside `root` is
+unauthenticated bytes travelling under an honest envelope's name. MUST-ignore would make
+*"one name, one judgment"* a property of every seat's decoder, and one strict decoder
+anywhere reopens F120. **We concur, and we built it.**
+
+### What the table does not price: the wrapper can now never be extended
+
+The check runs at the **receive boundary, before establishment**, so it governs the `hello`
+frame itself. There is therefore **no point at which a wrapper extension could be
+negotiated**: any future sibling of `root`/`included` is a flag day, and its failure mode at
+an unupgraded peer is the worst one this cohort has — a `400` with **no name**, which a
+conformant caller discards, so the symptom is *every row timing out* with no code anywhere.
+
+That is not hypothetical. It is **exactly what go measured against this peer this week** over
+one key (`included: {}`), and it is why go's own relay put our encoder change ahead of
+everything else: *"go↔py does not work until that one encoder changes."* The migration cost
+of one key, on three cooperating implementations that read each other's source, was a
+cohort-blocking stop. The same cost applies to every future wrapper field, forever, and
+§2.10 exists because the authors did not want to pay it anywhere else.
+
+**We are not arguing the wrapper should be open.** We are arguing the ruling's table has a
+row for *"is this an open-type violation"* and no row for *"what does the next wrapper field
+cost"*, and the answer is *a flag day with an undiagnosable failure mode* rather than *the
+MUST-ignore the rest of this protocol is built on*.
+
+### The option the "Alternatives rejected" list does not contain
+
+§12c rejects four alternatives and §12d rejects MUST-ignore. **A fifth is not considered:
+cover the wrapper with the name.**
+
+> `request` = SHA-256 over the ECF array `[root.content_hash, k1, k2, …]`, **followed by the
+> canonical encoding of every envelope-map key the receiver does not model, with its value.**
+
+Under it:
+
+* **F120 closes exactly as it does now.** A copy of R with a key added is a different name, so
+  its refusal names the copy and the honest R's wait is untouched. That is the whole of what
+  the closed wrapper buys.
+* **F121 closes.** *"Two envelopes with one name"* becomes false, because the extra key is in
+  the name.
+* **§2.10's principle survives at the wrapper**, so a future field is MUST-ignore at an old
+  peer and nameable at a new one — no flag day.
+* **`included: {}`** still needs a rule, and the same one works: an empty map and an absent
+  key encode differently, so they are two names and the sender picks one. F122's reason
+  problem disappears with it, since no claim about authors is needed.
+
+**The cost is a pass over the wrapper's unmodelled keys only** — a map-head count plus the
+keys a conformant peer never sends, which is zero bytes in the common case. §12d's argument
+for closing is *"a responder checks it by counting map entries, with no pass over content"*;
+this costs one more map walk at the same site, on a map with two entries.
+
+### What we would need to be wrong
+
+If arch has a case where the name cannot be computed over unmodelled keys — a carrier that
+must forward an envelope it does not fully model, say — that kills it and we would like to
+read it, because it is the obvious shape and its absence from a five-row rejection list reads
+like it was not considered rather than considered and declined.
+
+### What we did in the meantime
+
+**Built DRAFT 7 as ruled**, closed wrapper and all, on both sides of the boundary
+(`protocol/request_name.closed_wrapper_violation`, run at
+`framing.admit_decoded_frame` **and** at `framing.send_envelope`). The send-side half is
+itself evidence for this filing: we added it because an illegal wrapper is undiagnosable from
+the far end, and the key that made it necessary — `Entity.to_dict`'s top-level `uri`, which
+§1.1's three-member grammar does not have — is a *local* field nobody meant as an extension.
+
+---
+
+## SA-PY-95 — carried-request DRAFT 6's name makes §1.8 item 1 mechanism (b) unimplementable
+
+**Status:** 🔴 **Open, found building carried-request DRAFT 6, routed 2026-10-16. Adopted
+locally by MOVING TO MECHANISM (a).**
+
+**Sections:** carried-request DRAFT 6 **§1** (the name), **§12c** (*"Merkle over carried
+hashes is forgeable unless they bind"*) · core **§1.8 item 1** (0.8.2.26) · **§9**
+`CORE-PREADMISSION-REFUSAL-1` arm (d).
+
+### The two rules, and they cannot both hold at one peer
+
+**DRAFT 6 §1** — the name is over *"every `included` key"*, and §12c issues it *"only when
+every listed hash **binds**"*, because otherwise an attacker alters an entry, keeps its key,
+and the name is the honest one.
+
+**§1.8 item 1 (0.8.2.26)** — mechanism **(b)** is *"discard wire-supplied keys at the decode
+boundary and address exclusively by a validated `content_hash`"*, and the revision is
+emphatic that it is conformant: *"both are conformant … a conformance check MUST NOT assert a
+refusal on this input: asserting one votes mechanism (a) and makes (b) — which this item
+blesses — unimplementable."*
+
+**A peer that does not inspect every `included` key cannot issue the name.** Its two options
+are both wrong:
+
+| it computes the name over… | what breaks |
+|---|---|
+| the keys **as sent**, unchecked | precisely the forgery §12c closes — alter an entry, keep its key, collect the honest name |
+| each entity's **own** `content_hash` | the name is then not a function of the bytes received; a mutated key yields the honest name, and two peers disagree on one envelope's name |
+
+So DRAFT 6 **votes mechanism (a)** — the thing 0.8.2.26 says a conformance artifact must not
+do — not through a check set but through the wire format itself.
+
+### Why this reached the cohort through this seat and no other
+
+py is the only mechanism-(b) implementation. go and rust bind the keys, so DRAFT 6 cost them
+nothing and the conflict is invisible from both. ⚠ **This is the standing shape**: a delta
+about the mechanism *we* chose arrives marked as costing nothing, because the column was
+scored for the addressee. `DR-5` reached this seat the same way in 0.8.2.26 itself.
+
+### The ask
+
+1. **State that mechanism (b) is withdrawn**, in §1.8 item 1 rather than only by implication
+   in a proposal — a future implementer reading the landed §1.8 will build an unnameable peer
+   and will not find out until a counterpart's gate.
+2. **Re-scope 0.8.2.26's check-set prohibition.** *"A conformance check MUST NOT assert a
+   refusal on an unreferenced mis-keyed entry"* is what made go's
+   `preadmission_miskeyed_included_refused` select its target by min-hash, and that row has
+   been a **coin at this seat for three rounds** (`SA-PY-71`: 2 F / 3 P on an unchanged peer).
+   With (b) gone the prohibition has no constituency and the row can assert a refusal
+   deterministically.
+
+### What we did in the meantime
+
+**Moved to mechanism (a)** (`framing._validate_envelope_hashes`): every `included` key is
+bound against the entity's validated `content_hash`, `400 hash_mismatch` on a mismatch. Two
+wire-observable consequences, both reported to the cohort:
+
+* a **referenced** mis-keyed entry was `401 authentication_failed` by a resolution miss and
+  is now `400 hash_mismatch` by detection — core §2908 says a check set MUST accept either;
+* an **unreferenced** one was ignored and is now refused, which is the direction that settles
+  `SA-PY-71`.
+
+⚠ **`DR-5`'s ingress census stays.** *"N−1 of N is wire-indistinguishable from N of N"* is a
+property of having three envelope ingresses, not of which mechanism we picked.
+
+⛔ **And the move surfaced a pre-existing §4.11 defect it did not cause**: `HashValidationError`
+carries no `stream_synchronized`, so arm (d)'s refusal **closed the connection** — arm (f)
+forbids that, and this seat's arm-(f) row drove one cause of five. Fixed at `d4cbefc`; it is
+a local defect, not a spec item, and is recorded here only because widening (d) is what made
+it reachable enough for go's pipelined row to see.
+
+---
+
 ## SA-PY-94 — §3's "longest lifetime a peer accepts" has a field for a `once` request and none for any other
 
 **Status:** 🔴 **Open, found building carried-request DRAFT 3, routed 2026-10-15.**

@@ -105,6 +105,11 @@ from entity_core.protocol.framing import (
 )
 from entity_core.protocol.messages import Execute
 from tests.session_helpers import open_established
+from tests.wire_frames import (
+    root_entity,
+    valid_execute_frame,
+    valid_execute_wrapper,
+)
 
 
 @pytest.fixture
@@ -146,32 +151,17 @@ DECODES_BUT_NOT_AN_ENVELOPE = b"\xf6"
 
 
 def _valid_execute(request_id: str) -> bytes:
-    """A structurally valid EXECUTE frame.
+    """A structurally valid EXECUTE frame — :func:`tests.wire_frames.valid_execute_frame`.
 
-    ``Execute.TYPE`` is read from the protocol module rather than written as a
-    literal: the first draft of this file spelled it ``"system/execute"`` and
-    every "valid" frame was silently taking the **wrong-root-type** branch, so
-    the arm (f) rows were proving that a connection survives a refusal by
-    driving two more refusals. (The N4 file's own teeth row has the same
-    literal; its assertion is only ``code != "hash_mismatch"``, which holds on
-    either branch, so it never surfaced.)
-
-    It is refused at the REQUEST layer — no handshake, so §4.2/§5.2a answer
-    ``401 authentication_failed`` (CE-1). That is the point: any answer
-    carrying this ``request_id`` proves the frame was admitted and the
-    connection lived.
+    ⛔ **This was a local literal and it was NOT valid**, twice over: it wrote
+    `included: {}` and gave the root **no `content_hash`**. Under carried-request
+    DRAFT 7 both are refused for their own sake, so every arm-(f) row below was
+    proving that a connection survives a refusal by driving a *third* refusal —
+    the same shape this docstring already records for the `"system/execute"`
+    type literal, arriving a second time through a different member of the
+    frame. The fixture now lives in one module for the whole suite.
     """
-    return _frame(ecf_encode({
-        "root": {
-            "type": Execute.TYPE,
-            "data": {
-                "request_id": request_id,
-                "uri": "entity://x/system/tree",
-                "operation": "get",
-            },
-        },
-        "included": {},
-    }))
+    return valid_execute_frame(request_id)
 
 
 async def _read_frame(session) -> bytes | None:
@@ -427,6 +417,111 @@ class TestArmFTheConnectionSurvivesASYNCHRONIZEDRefusal:
         )
 
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cause", [
+        "mis-keyed-included",
+        "included-hash-mismatch",
+        "closed-wrapper",
+        "unhashed-root",
+        "wrong-root-type",
+    ])
+    async def test_every_whole_consumed_cause_leaves_the_connection_serving(
+        self, listening_peer, cause: str,
+    ):
+        """⛔ **ARM (f) WAS DRIVEN FOR ONE CAUSE OF FIVE, AND IT WAS FAILING ON
+        THE OTHERS.** Found by go's gate, 2026-10-16.
+
+        §9 binds arm (f) to *"the members whose frame was consumed whole —
+        (a1), (b), (c), (d), (e)"*. The row above drives **(a1)** alone, the
+        undecodable frame — and (a1) is the one cause that happens to raise a
+        `FramingError`, which is the only class carrying
+        ``stream_synchronized``. Every other cause reached the serve loop's
+        ``getattr(e, "stream_synchronized", False)`` as a **False** and the
+        peer **closed after emitting the coded frame**, which is precisely the
+        failure (f) exists to score separately: *"py emitted the coded frame
+        and then closed on every cause, so it passed arms (a)-(e) and failed
+        this one."* That sentence was in this class's own docstring, describing
+        a state it believed fixed.
+
+        The specific miss was `HashValidationError`, which is not a
+        `FramingError` and was never given the triple 0.8.2.25 put on that
+        class. ⚠ **And the reason a 5,540-green suite could not see it is this
+        row's absence, not the fix's difficulty** — one cause was driven, four
+        were not, and *"N−1 of N is wire-indistinguishable from N of N"*
+        applies to the causes of one arm exactly as `DR-5` applies to
+        ingresses.
+
+        ⚠ **Parametrized by CAUSE on purpose.** A single-cause row is what let
+        this through; the parametrization is the enforcement point, so a sixth
+        cause added to the boundary without a disposition fails here rather
+        than at a counterpart's gate.
+        """
+        _peer, port = listening_peer
+        session, _first = await open_established("127.0.0.1", port)
+        try:
+            await session.send_raw(
+                _valid_execute("req-A")
+                + _bad_frame(cause)
+                + _valid_execute("req-B"),
+            )
+            seen = []
+            for _ in range(3):
+                payload = await _read_frame(session)
+                if payload is None:
+                    break
+                seen.append(_error_of(payload))
+        finally:
+            await session.aclose()
+
+        ids = [rid for _s, _c, rid in seen]
+        assert "req-A" in ids, (
+            f"[{cause}] the request BEFORE the bad frame was not answered"
+        )
+        assert "req-B" in ids, (
+            f"[{cause}] the request AFTER the bad frame was not answered — the "
+            f"peer closed to punish one refused frame. The frame was consumed "
+            f"whole, so §9 arm (f) binds this cause and §4.9(c) owes every "
+            f"admitted request on the connection its response"
+        )
+
+
+def _bad_frame(cause: str) -> bytes:
+    """One frame per whole-consumed cause of §4.11, each refused for its own reason.
+
+    Each is built from a LEGAL wrapper and broken in exactly one way, so a frame
+    can never be illegal by accident in a second way it did not mean — which is
+    how this file's fixtures came to be asserting verdicts about themselves.
+    """
+    from entity_core.protocol.entity import Entity
+
+    beside = Entity(
+        type="test/beside", data={"n": 1},
+    ).to_dict(include_hash=True)
+    wrapper = valid_execute_wrapper("req-bad")
+
+    if cause == "mis-keyed-included":
+        # Arm (d): the entity is sound, the KEY lies. Mechanism (a), SA-PY-95.
+        wrapper["included"] = {b"\x00" + b"\x77" * 32: beside}
+    elif cause == "included-hash-mismatch":
+        # Arm (d)'s other half: the entity's own claimed hash is false.
+        bad = {**beside, "content_hash": b"\x00" + b"\xaa" * 32}
+        wrapper["included"] = {bad["content_hash"]: bad}
+    elif cause == "closed-wrapper":
+        # DRAFT 7 §1 — a key the hashes do not cover.
+        wrapper["surprise"] = 1
+    elif cause == "unhashed-root":
+        # arch F119 — §1.1's MUST, and *"never run it"*.
+        wrapper["root"] = {
+            k: v for k, v in wrapper["root"].items() if k != "content_hash"
+        }
+    elif cause == "wrong-root-type":
+        # Arm (b): a third root type.
+        wrapper["root"] = root_entity("system/not/a/type", {"request_id": "x"})
+    else:  # pragma: no cover - the parametrize list is the inventory
+        raise AssertionError(f"unknown cause {cause!r}")
+    return _frame(ecf_encode(wrapper))
+
+
 class TestTheWrongRootTypeArm:
     """Arm (b) — and this peer was already right, ahead of the spec.
 
@@ -451,11 +546,10 @@ class TestTheWrongRootTypeArm:
         session, _first = await open_established("127.0.0.1", port)
         try:
             await session.send_raw(_frame(ecf_encode({
-                "root": {
-                    "type": "system/not/a/message/type",
-                    "data": {"request_id": "req-third-type"},
-                },
-                "included": {},
+                "root": root_entity(
+                    "system/not/a/message/type",
+                    {"request_id": "req-third-type"},
+                ),
             })) + _valid_execute("req-after"))
 
             first = _error_of(await _read_frame(session))

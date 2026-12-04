@@ -264,35 +264,62 @@ async def test_the_fold_makes_an_unsigned_response_a_discard(
 
 
 @pytest.mark.asyncio
-async def test_an_id_only_refusal_ends_the_wait_on_a_session(
+async def test_an_unnamed_refusal_does_not_end_the_wait_even_on_a_session(
     server_peer,
 ) -> None:
-    """F114's match, from the caller's side.
+    """⛔ **F114's match, WITHDRAWN — and this row asserted it the other way.**
 
-    A signed refusal with `request_id` and no `request` means *not admitted*
-    on a session from the session's peer. Without this arm the caller waits
-    out its deadline behind a refusal that was actually sent — §4.11's *"a
-    drop blocks the caller"* failure wearing the costume of a coded refusal.
+    > **DRAFT 6 §1.** *"A signed response with no `request` is discarded, on
+    > every binding. **Nothing is matched by `request_id` alone.**"*
+
+    The old rule let a caller accept a signed, request-less refusal on a session
+    when exactly one outstanding request carried its `request_id`; it then meant
+    *not admitted*. Its justification was §4.11's *"a drop blocks the caller"* —
+    better to end the wait than to hang.
+
+    **F120 is why it is gone.** The `request_id` is a sender-chosen string
+    covered by no hash, so a party on the path who can read one frame can write
+    a signed-looking refusal — or, over a secure binding, a compromised
+    counterpart can end the wrong wait — and the *"exactly one outstanding"* test
+    does not help, because the attacker read the id off the frame it is
+    answering. The id-only arm was the last place a wait could be ended by
+    something no hash covered.
+
+    ⚠ **The cost is real and is accepted upstream** (§12c, *What is given up*):
+    this caller now waits to its deadline and fails as §6.12's `recv_timeout`.
+    *"Only a broken sender, or someone on the path, makes one. DRAFT 4's quick
+    answer to them was exactly what an attacker could reuse."*
+
+    ⚠ **And the discard is counted**, which is the half that keeps this
+    distinguishable from the peer having sent nothing at all.
     """
     conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
     try:
         request_id, future = _outstanding(conn, b"\x00" + b"\x5a" * 32)
         refusal = Envelope(
             root=ExecuteResponse.bad_request(
-                request_id=request_id, message="root did not decode",
+                request_id=request_id, message="the frame did not establish",
             ).to_entity(),
         )
         signed = sign_response_envelope(
             server_peer.keypair,
             server_peer._get_local_identity_hash(),
             refusal,
-            None,                          # F114: no `request` to name
+            None,                       # DRAFT 6: nothing established, no name
         )
+        before = conn.discarded_responses
         conn.demux_response(signed)
-        assert future.done(), (
-            "an id-only refusal from the session's peer did not end the "
-            "wait, so the caller blocks to its deadline behind a refusal "
-            "that was sent (F114)"
+        assert not future.done(), (
+            "a validly-signed refusal naming NOTHING ended the wait. That is "
+            "the id-only match, withdrawn at DRAFT 5 and kept withdrawn at "
+            "DRAFT 6: the `request_id` is covered by no hash, so anyone who "
+            "can read one frame can end the wait for the request it names"
+        )
+        assert conn.discarded_responses == before + 1, (
+            "the response was neither accepted nor counted as discarded, so "
+            "§3a's *'a caller SHOULD count the responses it discards — it is "
+            "the only sign that someone on the path is writing them'* has "
+            "nothing to report"
         )
     finally:
         conn.close()
@@ -300,13 +327,17 @@ async def test_an_id_only_refusal_ends_the_wait_on_a_session(
 
 
 @pytest.mark.asyncio
-async def test_an_id_only_refusal_claiming_success_is_discarded(
+async def test_an_unnamed_response_claiming_success_is_discarded_too(
     server_peer,
 ) -> None:
-    """The id-only match means *not admitted*, so only a refusal matches.
+    """The same verdict for a `200`, and it used to be the only one.
 
-    A `200` naming no request is not a refusal and not an answer: it is a
-    frame claiming to have done something while naming nothing it did.
+    Under F114 a refusal matched by id and a `200` did not — *"a `200` with no
+    `request` claims an outcome nothing binds to a request"* (DRAFT 4, go's
+    reading 2). DRAFT 6 collapses the pair: **neither** is matched, so the
+    status is no longer a discriminator. This row stays because the collapse is
+    the thing to notice — if someone restores the id-only arm, the row above
+    fails and this one does not, which says which half came back.
     """
     conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
     try:

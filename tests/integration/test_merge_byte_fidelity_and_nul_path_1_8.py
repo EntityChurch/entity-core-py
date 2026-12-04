@@ -56,15 +56,21 @@ members. `SA-PY-67`'s bare-scalar residual disappears with it.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
+from entity_core.protocol.auth import create_authenticated_request
 from entity_core.protocol.entity import Entity
+from entity_core.protocol.envelope import Envelope
+from entity_core.protocol.messages import Execute, ExecuteResponse, ResourceTarget
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.trie import build_trie
 from entity_core.utils.ecf import RawDict, compute_ecf_hash
+from tests.session_helpers import SessionUnderTest, open_established
 
 PORT = 19108
 
@@ -142,6 +148,93 @@ def _source_envelope() -> tuple[dict, list[dict], bytes]:
     return envelope_entity, frame_included, noncanon_hash
 
 
+async def _established_session(
+    keypair: Keypair,
+) -> tuple[SessionUnderTest, dict, list[dict]]:
+    """An established session plus the capability its `authenticate` granted.
+
+    ⚠ **Raw, not a `Connection`.** `Connection.execute` applies §3a's caller
+    test, which under carried-request DRAFT 6 **discards** a refusal that names
+    no envelope — so a row that needs to read such a refusal cannot use it.
+    """
+    session, response_env = await open_established("127.0.0.1", PORT, keypair)
+    response = ExecuteResponse.from_entity(response_env.root)
+    assert int(response.status) == 200, response.result
+    token_hash = (response.result.get("data") or {}).get("token")
+    capability = response_env.find_included(token_hash)
+    assert capability is not None, "the authenticate response carried no token"
+    chain: list[dict] = []
+    cap_sig = response_env.find_signature_for_target(capability["content_hash"])
+    if cap_sig:
+        chain.append(cap_sig)
+    granter = (capability.get("data") or {}).get("granter")
+    if granter:
+        granter_identity = response_env.find_included(granter)
+        if granter_identity:
+            chain.append(granter_identity)
+    return session, capability, chain
+
+
+def _authored_execute(
+    peer: Peer,
+    author: Keypair,
+    capability: dict,
+    chain: list[dict] | None,
+    *,
+    handler: str,
+    operation: str,
+    params: dict,
+    resource: dict | None = None,
+    included: list[dict] | None = None,
+) -> Envelope:
+    """An EXECUTE authored by `author` under its own capability."""
+    execute = Execute.create(
+        uri=f"entity://{peer.peer_id}/{handler}",
+        operation=operation,
+        params=params,
+        resource=ResourceTarget.from_dict(resource) if resource else None,
+    )
+    auth = create_authenticated_request(
+        author, execute, capability, chain, audience=peer.peer_id,
+    )
+    envelope = auth.to_envelope()
+    if included:
+        envelope.included.extend(included)
+    return envelope
+
+
+async def _send_merge(
+    session: SessionUnderTest,
+    peer: Peer,
+    capability: dict,
+    chain: list[dict],
+    envelope_entity: dict,
+    frame_included: list[dict],
+) -> tuple[int, str, Envelope]:
+    """One merge frame out, one response **frame** back: `(status, code, env)`."""
+    envelope = _authored_execute(
+        peer, Keypair.generate(), capability, chain,
+        handler="system/tree",
+        operation="merge",
+        params={
+            "type": "system/tree/merge/request",
+            "data": {
+                "source_envelope": envelope_entity,
+                "source_prefix": SRC_PREFIX,
+                "target_prefix": DST_PREFIX,
+                "strategy": "source-wins",
+            },
+        },
+        resource={"targets": [DST_PREFIX]},
+        included=frame_included,
+    )
+    await session.send(envelope)
+    response_env = await asyncio.wait_for(session.recv(), timeout=5)
+    response = ExecuteResponse.from_entity(response_env.root)
+    data = response.result.get("data", {}) if isinstance(response.result, dict) else {}
+    return int(response.status), str(data.get("code", "")), response_env
+
+
 @pytest.mark.asyncio
 async def test_a_nul_byte_paths_entry_is_refused_and_the_peer_lives(
     server_peer: Peer,
@@ -204,32 +297,36 @@ async def test_a_non_canonical_source_entity_is_refused_non_canonical_ecf(
       whole, so the stream is synchronized and arm (f) binds — this is the
       close behind the 842 cascaded FAILs, and it must not come back under a
       new code.
+
+    .. rubric:: ⛔ IT READS THE FRAME NOW, BECAUSE A CONFORMANT CALLER CANNOT SEE THIS
+
+    This row used `Connection.execute` and **carried-request DRAFT 6 broke it**,
+    in the way the proposal says it will: *"a request that fails its own hash,
+    is not canonical, or names a format the responder does not run is refused
+    with no name, and its sender waits to its deadline."* A refusal of a frame
+    that never established carries no `request`, so §3a's caller test discards
+    it and the wait ends as `recv_timeout` — a `TimeoutError`, exactly the
+    symptom this file's sibling row was written to prevent.
+
+    **Both halves are conformant and that is the point.** §4.11's coded frame is
+    still owed and still sent; §3a's caller still discards it. So the only
+    instrument that can witness the obligation is one that reads the **frame**,
+    which is this row — the same lesson this file's header already records one
+    layer up: *"a row that asserts an exception is evidence about the exception;
+    only a row that reads the socket is evidence about the response."* Now it is
+    *only a row that reads the frame is evidence about the refusal.*
     """
     envelope_entity, frame_included, _noncanon_hash = _source_envelope()
-
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    session, capability, chain = await _established_session(Keypair.generate())
     try:
-        merged = await conn.execute(
-            uri=f"entity://{server_peer.peer_id}/system/tree",
-            operation="merge",
-            params={
-                "type": "system/tree/merge/request",
-                "data": {
-                    "source_envelope": envelope_entity,
-                    "source_prefix": SRC_PREFIX,
-                    "target_prefix": DST_PREFIX,
-                    "strategy": "source-wins",
-                },
-            },
-            resource={"targets": [DST_PREFIX]},
-            included=frame_included,
+        status, code, _env = await _send_merge(
+            session, server_peer, capability, chain,
+            envelope_entity, frame_included,
         )
-        assert int(merged.status) == 400, (
+        assert status == 400, (
             f"a non-canonical encoding anywhere in the frame is refused since "
-            f"0.8.2.27, and 0.8.3.23 pins the scope; got {merged.status}: "
-            f"{merged.result!r}"
+            f"0.8.2.27, and 0.8.3.23 pins the scope; got {status}"
         )
-        code = merged.result["data"]["code"]
         assert code == "non_canonical_ecf", (
             f"the code was {code!r}. `hash_mismatch` is explicitly "
             "non-conformant here (PY-4, arch ROUTING-2026-10-02-a §3.2): the "
@@ -237,67 +334,87 @@ async def test_a_non_canonical_source_entity_is_refused_non_canonical_ecf(
             "makes is false and the remedy it selects is the wrong layer"
         )
 
-        alive = await conn.execute(
-            uri=f"entity://{server_peer.peer_id}/system/status",
-            operation="get",
+        # §4.11 arm (f) — the frame was consumed whole, so the stream is
+        # synchronized and the connection must still serve. This is the close
+        # behind the 842 cascaded FAILs; it must not come back under a new code.
+        alive = _authored_execute(
+            server_peer, Keypair.generate(), capability, chain,
+            handler="system/status", operation="get", params={"data": {}},
         )
-        assert int(alive.status) == 200, (
+        await session.send(alive)
+        follow_up = await asyncio.wait_for(session.recv(), timeout=5)
+        assert follow_up.root.get("type") == ExecuteResponse.TYPE, (
             "the connection did not survive the refusal — §4.11 says continue "
             "on a frame consumed whole, and this is the close behind the 842 "
             "cascaded FAILs arriving under a new code"
         )
     finally:
-        conn.close()
-        await conn.wait_closed()
+        await session.aclose()
 
 
 @pytest.mark.asyncio
-async def test_the_refusal_is_correlated_so_the_caller_sees_it(
+async def test_the_refusal_is_unnamed_so_a_conformant_caller_waits(
     server_peer: Peer,
 ) -> None:
-    """§5.2a — the refusal reaches the caller, which is not implied by sending it.
+    """⭐ **DRAFT 6's stated cost, measured at this seat rather than assumed.**
 
-    ⛔ **Measured while landing `.23`:** the check above fired correctly and
-    the caller saw a **`TimeoutError`**, because `_send_decode_refusal` set
-    `request_id = ""` for every `FramingError`. That was right while they all
-    meant *the bytes did not parse* — there is no id in a truncated frame. A
-    non-canonical frame **decoded**, so §5.2a's *"where the id is available"*
-    is satisfied and dropping it blocks the caller to its own §6.11(c)
-    deadline on a response that really was sent.
+    > **§12c, *What is given up*.** *"A request that fails its own hash, is not
+    > canonical, or names a format the responder does not run is refused with no
+    > name, and its sender waits to its deadline. Only a broken sender, or
+    > someone on the path, makes one."*
 
-    That the test above passes proves correlation already: `conn.execute`
-    resolves by `request_id`, so an uncorrelated refusal cannot return at all.
-    This row says so out loud, because *"the assertion happened to need it"*
-    is not a record of the requirement, and the next person to touch that
-    `getattr` deserves to see the rule rather than infer it from a hang.
+    This row is the receipt for that sentence. The same non-canonical merge the
+    row above sees a coded `400 non_canonical_ecf` for is **invisible to a
+    conformant caller**: the refusal names no envelope, §3a discards it, and
+    `Connection.execute` ends as a timeout with the discard counted.
+
+    ⛔ **This row REPLACES `test_the_refusal_is_correlated_so_the_caller_sees_it`,
+    which asserted the opposite and was right until DRAFT 6.** That row existed
+    because `.23` measured a real hang: `request_id = ""` on every
+    `FramingError` blocked the caller on a response that had been sent. The
+    correlation is still there and still carried — *"a refusal MAY carry the
+    `request_id` it read"* — but **nothing depends on it** now, which is the
+    withdrawal of the id-only match stated as a behaviour.
+
+    ⚠ **What it pins is the DISCARD, not the timeout.** A caller that surfaced
+    the unnamed refusal as an error would let anyone on the path end any wait
+    with one frame, which is the denial §3a removes rather than relocates. So
+    the assertion is on `discarded_responses`: the frame arrived, was judged,
+    and was refused — a hang with a zero counter is a different bug (the peer
+    sent nothing) and this row tells them apart.
     """
     envelope_entity, frame_included, _ = _source_envelope()
 
     conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
     try:
-        import asyncio
-
-        merged = await asyncio.wait_for(
-            conn.execute(
-                uri=f"entity://{server_peer.peer_id}/system/tree",
-                operation="merge",
-                params={
-                    "type": "system/tree/merge/request",
-                    "data": {
-                        "source_envelope": envelope_entity,
-                        "source_prefix": SRC_PREFIX,
-                        "target_prefix": DST_PREFIX,
-                        "strategy": "source-wins",
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await asyncio.wait_for(
+                conn.execute(
+                    uri=f"entity://{server_peer.peer_id}/system/tree",
+                    operation="merge",
+                    params={
+                        "type": "system/tree/merge/request",
+                        "data": {
+                            "source_envelope": envelope_entity,
+                            "source_prefix": SRC_PREFIX,
+                            "target_prefix": DST_PREFIX,
+                            "strategy": "source-wins",
+                        },
                     },
-                },
-                resource={"targets": [DST_PREFIX]},
-                included=frame_included,
-            ),
-            # Short on purpose: the pre-fix failure mode was a hang, so a
-            # generous timeout would hide it behind the suite's own duration.
-            timeout=5.0,
+                    resource={"targets": [DST_PREFIX]},
+                    included=frame_included,
+                ),
+                # Short on purpose: this asserts a wait, so a generous value
+                # would make the row cost the suite real seconds for nothing.
+                timeout=3.0,
+            )
+        assert conn.discarded_responses >= 1, (
+            "the caller timed out with NOTHING discarded, which is a different "
+            "defect: §4.11 still owes a coded frame for this request, and a "
+            "silent drop is the failure that section exists to remove. DRAFT 6 "
+            "makes the refusal unusable to the caller; it does not make it "
+            "optional for the responder"
         )
-        assert int(merged.status) == 400, repr(merged.result)
     finally:
         conn.close()
         await conn.wait_closed()

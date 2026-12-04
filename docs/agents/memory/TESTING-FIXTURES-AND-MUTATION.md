@@ -10,6 +10,65 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐⭐ **AN ARM WITH N CAUSES NEEDS A ROW PER CAUSE: ONE OF N IS WIRE-INDISTINGUISHABLE FROM
+  N OF N, AND THE CAUSE YOU PICK IS THE ONE THAT WORKS.**
+  *2026-10-16, §4.11 arm (f), found by go's pipelined DRAFT 6 row. Enforcement points: the
+  behavioural half is `tests/integration/test_preadmission_refusal_4_11.py`'s arm-(f) row,
+  now **parametrized over all five causes**; the structural half is
+  `tests/unit/test_every_refusal_declares_its_stream_disposition.py`, which reads the class
+  hierarchy so a sixth cause fails before anyone invents a frame that drives it.*
+  §9's arm (f) binds *"the members whose frame was consumed whole — (a1), (b), (c), (d),
+  (e)"*: a pre-admission refusal must not cost an admitted in-flight request its response.
+  Our row drove **(a1)**, the undecodable frame — and (a1) is the single cause that raises a
+  `FramingError`, the only class carrying 0.8.2.25's `(status, code, stream_synchronized)`
+  triple. `HashValidationError` is not a `FramingError` and never got the triple, so the serve
+  loop's `getattr(e, "stream_synchronized", False)` read **False** and the peer **closed the
+  connection** after emitting arm (d)'s coded frame.
+  ⚠ **The `getattr` default is the shape, not the typo.** It is a correct fail-safe for an
+  *unforeseen* exception and a silent wrong answer for a *foreseen* one, and nothing told them
+  apart. `DR-5`'s *"N−1 of N is wire-indistinguishable from N of N"* is written about
+  ingresses and transfers verbatim to the causes of one arm.
+  ⭐ **And it is only visible through arm (f).** Arms (a)–(e) all pass on a peer that emits the
+  frame and then closes, which is *why* §9 scores (f) separately — a sentence this class's own
+  docstring already carried, describing a state it believed fixed. The suite was **5,540
+  green**; the instrument was a counterpart's row that pipelines a frame behind the refusal.
+
+- ⭐⭐ **A VECTOR FIXTURE THAT RECOMPUTES CAN AUDIT THE VECTOR'S PROSE; ONE THAT PASTES THE
+  PUBLISHED VALUES CANNOT.**
+  *2026-10-16, go's DRAFT 6 name vector. Enforcement point:
+  `tests/unit/test_request_name_draft6.py` builds the three entities from their declared
+  `data` **hex** and hashes them locally; go's intermediate hashes are never inputs.*
+  go published the vector as three `(type, data)` pairs, a 106-byte preimage and a 33-byte
+  name — and listed the two `included` hashes **against the wrong types**. `entity-core-rust`
+  caught it and this seat confirmed it in one run, because our fixture derives what go
+  published rather than copying it. A fixture built from the published hashes would have
+  agreed with the swapped prose and been **structurally unable** to see it.
+  ⚠ **The vector itself was right** — the array is sorted by key, so the swap cancels — which
+  is what makes this the dangerous shape: a wrong label in a document that produces a correct
+  answer, waiting for the one seat that indexes by label. This is the §7.4 fixture class
+  (*"four fixtures spelled the prefix fixed-width and agreed with the defective decoder"*) in
+  its documentation form.
+  **The habit: when you reproduce someone's known-answer vector, reproduce its INPUTS.** A row
+  that pastes the published intermediates checks your arithmetic against their arithmetic and
+  nothing against their prose.
+
+- ⭐⭐ **A PROBE FIXTURE THAT WRITES AN ILLEGAL FRAME IS ASSERTING A VERDICT ABOUT ITSELF.**
+  *2026-10-16, carried-request DRAFT 7. Enforcement point: `tests/wire_frames.py` — the legal
+  shapes live in one module, and each illegal one is named for what makes it illegal and built
+  by breaking a legal one.*
+  **Every** probe in this suite that drove the decode boundary built its frame as a dict
+  literal, and **all of them wrote two things a conformant sender never writes**:
+  `included: {}` and a root with no `content_hash`. Under DRAFT 7 both are refused for their
+  own sake, so each of those rows would have been scoring the fixture. The arm-(f) rows were
+  the worst case — they proved a connection survives a refusal by driving **two more
+  refusals**.
+  ⚠ **This file's own docstring already recorded the same shape one member earlier**: an
+  earlier draft spelled `Execute.TYPE` as the literal `"system/execute"`, so every *"valid"*
+  frame took the wrong-root-type branch. Same file, same fixtures, second member of the frame.
+  **A fixture is a claim about what production sends, and it needs a derivation rather than a
+  literal.** `entity-core-go` fixed the identical `included: {}` literal in their own probe the
+  same week, which makes it two of three seats.
+
 - ⭐⭐⭐ **A GREEN ROW WHOSE GREEN COMES FROM A DIFFERENT RULE IS NOT EVIDENCE — AND THE ONLY
   REASON WE SAW IT WAS THAT IT HAD SEVEN SIBLINGS.**
   *2026-10-14, go's `session_refused_authenticate_ends_session`. Enforcement point: none

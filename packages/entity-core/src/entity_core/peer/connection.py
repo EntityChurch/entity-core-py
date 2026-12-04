@@ -94,14 +94,12 @@ from entity_core.protocol.framing import (
     send_raw_frame,
 )
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from entity_core.protocol.request_name import request_name
 from entity_core.protocol.session_transport import (
     SessionStream,
     TruncatedSessionError,
 )
-from entity_core.protocol.signed_response import (
-    ResponseVerdict,
-    verify_response,
-)
+from entity_core.protocol.signed_response import verify_response
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     default_advertised_hash_formats,
@@ -144,11 +142,15 @@ class _PendingCall:
     """One in-flight request: the Future to resolve, and what it sent.
 
     ⭐ **The `request_hash` is why this is a pair and not a bare Future.**
-    §3a's caller test needs *"the content hash of a request the caller sent and
-    has not had answered"*, which only the sender knows — and `request_id`
-    cannot stand in for it: §4.2a now lets **two authors share one session**,
-    so two outstanding requests may carry the same `request_id` and `request`
-    is the field that tells their answers apart.
+    §3a's caller test needs *"the name of an envelope the caller sent and has
+    not had answered"*, which only the sender knows — and `request_id` cannot
+    stand in for it: §4.2a now lets **two authors share one session**, so two
+    outstanding requests may carry the same `request_id`, and under DRAFT 6
+    *"nothing is matched by `request_id` alone"* at all.
+
+    ⚠ **It holds the ENVELOPE's name, not the root's hash** (DRAFT 6). The field
+    keeps its name because it is §3a's `request` and that is what the wire calls
+    it; what changed is what the value covers.
     """
 
     future: asyncio.Future[Envelope]
@@ -434,12 +436,14 @@ class Connection:
                 f"F-WB28: duplicate request_id {request_id!r} on this "
                 f"Connection — refusing to clobber pending Future"
             )
-        # §3a: the hash of what we are about to send, kept beside the Future
-        # because the caller's test compares the response's `request` against
-        # it. Taken from the wire envelope so it is the hash of the bytes that
-        # actually cross — a response names what arrived, not what we meant.
+        # §3a / DRAFT 6: **the name of the envelope we are about to send**,
+        # kept beside the Future because the caller's test is *"`request` equals
+        # that name"*. Computed from the wire form — `to_dict()` — so it is a
+        # name over the bytes that actually cross, and by the same function the
+        # responder uses, because a caller-side name that drifts from the
+        # responder's reads as every response being forged.
         self._pending[request_id] = _PendingCall(
-            future, wire_envelope.root.get("content_hash"),
+            future, request_name(wire_envelope.to_dict()),
         )
 
         try:
@@ -650,9 +654,7 @@ class Connection:
             request_hash=call.request_hash,
             require_signed=enforce_object_protection(self.channel),
         )
-        if verdict is not None and not self._id_only_refusal_matches(
-            env, verdict,
-        ):
+        if verdict is not None:
             # §3a: *"A caller SHOULD count the responses it discards. It is
             # the only sign that someone on the path is writing them."* The
             # request stays outstanding and ends as §6.12's `recv_timeout` if
@@ -667,45 +669,6 @@ class Connection:
         self._pending.pop(rid, None)
         if not call.future.done():
             call.future.set_result(env)
-
-    def _id_only_refusal_matches(self, env: Envelope, verdict: str) -> bool:
-        """F114 — does this signed, request-less refusal answer our request?
-
-        > **§3a, DRAFT 3's F114 (go A-84).** *"A frame whose root did not
-        > decode but whose `request_id` was read is refused with `request_id`
-        > and no `request`. **On a session**, a caller matches it by
-        > `request_id` alone, only when it is signed by the session's peer and
-        > exactly one request the caller has outstanding on that session
-        > carries that `request_id`; it then means *not admitted*. Otherwise it
-        > is information only."*
-
-        Three conditions, and each closes something:
-
-        * **the verdict is `ID_ONLY`** — which `verify_response` returns only
-          *after* the signature verified, so *"signed by the session's peer"*
-          is already established and cannot be claimed by a party on the path;
-        * **a session** — off one there is no peer whose signature means
-          anything, so it is information only;
-        * **a refusal status** — it means *not admitted*, and a `200` claiming
-          to answer a request nobody could decode is not that.
-
-        *"Exactly one request carries that `request_id`"* holds by
-        construction: :attr:`_pending` is keyed by `request_id` per
-        connection, and :meth:`execute` refuses to clobber a live key.
-
-        ⚠ **Safe only because a resend is a new request** (§4.2a, F108). A
-        kept refusal names bytes no later presentation carries, so this match
-        cannot end a wait it did not answer.
-        """
-        if verdict != ResponseVerdict.ID_ONLY or self.session is None:
-            return False
-        data = env.root.get("data") if isinstance(env.root, dict) else None
-        if not isinstance(data, dict):
-            return False
-        try:
-            return int(data.get("status", 0)) >= 400
-        except (TypeError, ValueError):
-            return False
 
     async def _reader_loop(self) -> None:
         """Read frames; demux ``EXECUTE_RESPONSE`` by request_id.
@@ -1093,15 +1056,21 @@ class Connection:
                 )
             )
             # Encoded ONCE and kept: §3a compares the response's `request`
-            # against the hash of the bytes that actually crossed. A second
+            # against the name of the envelope that actually crossed. A second
             # `to_entity()` call at the compare would re-encode under whatever
             # the default format is then, and the two values would differ for
             # a reason nothing on the wire explains.
             authenticate_sent = authenticate_execute.to_entity()
-            await send_envelope(
-                stream,
-                Envelope(root=authenticate_sent, included=proof_included),
+            authenticate_envelope = Envelope(
+                root=authenticate_sent, included=proof_included,
             )
+            # ⚠ **The name covers the PROOF, not just the root** (DRAFT 6).
+            # `authenticate` is the one handshake frame that carries entities,
+            # and naming it by its root alone was the F120 shape at the most
+            # security-critical frame in the protocol: a copy with the session
+            # proof stripped or altered had the honest frame's name.
+            authenticate_name = request_name(authenticate_envelope.to_dict())
+            await send_envelope(stream, authenticate_envelope)
 
             authenticate_response_env = await recv_envelope(stream)
             # D7 (0.8.2.18) — THE surface the ruling was written for: the
@@ -1131,7 +1100,7 @@ class Connection:
             auth_verdict = verify_response(
                 authenticate_response_env,
                 responder_identity=first_frame_identity,
-                request_hash=authenticate_sent.get("content_hash"),
+                request_hash=authenticate_name,
                 require_signed=enforce_object_protection(channel_name),
             )
             if auth_verdict is not None:

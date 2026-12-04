@@ -181,7 +181,6 @@ from entity_core.protocol.messages import (
     ExecuteResponse,
     execute_root_decode_defect,
     readable_request_id,
-    recomputable_root_hash,
 )
 from entity_core.storage.content_store import NotifyingContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
@@ -2595,7 +2594,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=envelope.root.get("content_hash"),
+                request_hash=envelope.name,
             )
             return
 
@@ -4125,9 +4124,7 @@ class Peer:
                             await self._send_locked(
                                 writer, conn_state,
                                 Envelope(root=response.to_entity()),
-                                request_hash=recomputable_root_hash(
-                                    envelope.root,
-                                ),
+                                request_hash=envelope.name,
                             )
                         except Exception as send_err:
                             logger.info(
@@ -4345,10 +4342,11 @@ class Peer:
             request_id = root.get("data", {}).get("request_id", "") if isinstance(
                 root.get("data"), dict
             ) else ""
-            # §3a: the hash **as received** (F112). The root decoded and its
-            # hash was validated at admission (§1.8 item 1), so this is the
-            # hash the author signed — trusted, not recomputed.
-            request_hash = root.get("content_hash")
+            # §3a / DRAFT 6: **the envelope's name**, set at admission and
+            # nowhere else. Not the root's hash — F117's reading, withdrawn —
+            # because a name that does not cover `included` lets a broken copy
+            # of this request collect a refusal under its name (F120).
+            request_hash = envelope.name
             response = ExecuteResponse.error(
                 request_id=request_id,
                 message=f"request processing failed: {type(exc).__name__}",
@@ -4462,27 +4460,43 @@ class Peer:
             request_id = ""
             message = f"frame did not decode (§4.11): {exc}"
 
-        # ⭐ **F114 — A PRE-ADMISSION REFUSAL NAMES WHAT IT CAN** (§3a, DRAFT 3;
-        # go A-84). Both halves land here, and the exception carries which:
+        # ⭐ **A PRE-ADMISSION REFUSAL NAMES NOTHING — DRAFT 6 §1, and this is
+        # a WITHDRAWAL of what this seat shipped two rounds running.**
         #
-        # * **the root DECODED** (a hash-binding failure, a non-canonical
-        #   frame, a malformed one `cbor2` accepted) → the refusal names it by
-        #   `root_hash`, the hash **recomputed** over the decoded root. *"If
-        #   they arrived intact, that is the hash the author signed, and the
-        #   wait ends at once."*
-        # * **the root did NOT decode** → `root_hash` is `None`, and the
-        #   refusal carries the `request_id` it could read and no `request`.
-        #   **On a session the caller matches it by `request_id` alone**, which
-        #   is safe only because a resend is a new request (F108): a kept
-        #   refusal names bytes no later presentation carries.
+        # > *"The responder names an envelope only after it has established it:
+        # > canonical over the whole frame, the root is an entity, every hash
+        # > binds. **Short of that, the response carries no `request`.**"*
         #
-        # ⛔ **Signed either way.** §4.11's uncorrelated refusal has neither
-        # field, *"it is signed, it ends nothing"* — and that is not decoration:
-        # over a binding that is not secure an unsigned refusal is discarded by
-        # a conformant caller, which turns a coded refusal back into the
-        # timeout §4.11 exists to remove. Five of go's own refusals shipped
-        # unsigned on exactly these paths.
-        root_hash = getattr(exc, "root_hash", None)
+        # Every refusal reaching this seam is by definition short of that — it
+        # is raised *by* the admission boundary — so there is no name to carry
+        # and the `request_hash` argument is omitted rather than computed.
+        #
+        # ⛔ **F114 then F117 both named these refusals, and DRAFT 6 unnames
+        # them.** F114 gave a decoded-but-unhashable root its `request_id`;
+        # F117 widened it to *"a root whose content hash the responder can
+        # compute is named by that hash, whatever it is refused for"*, and this
+        # peer shipped both. F120 is why neither survives: `request` did not
+        # cover `included`, so a **copy** of an honest request — same root,
+        # author's signature altered — carried the honest request's name, and
+        # its refusal ended the honest request's wait. Anyone on the path could
+        # write one. The name now covers the whole envelope and is issued only
+        # on establishment, which costs exactly this: *"a request that fails its
+        # own hash, is not canonical, or names a format the responder does not
+        # run is refused with no name, and its sender waits to its deadline.
+        # Only a broken sender, or someone on the path, makes one."*
+        #
+        # ⚠ **The `request_id` survives and is NOT a second way to name.**
+        # DRAFT 6 withdrew the id-only *match* (*"nothing is matched by
+        # `request_id` alone"*), so this value is §5.2a correlation for a log
+        # and a human, carried because *"a refusal MAY carry the `request_id`
+        # it read; nothing depends on it"* — and it is the only diagnostic a
+        # sender of a bad frame gets, which is the one real cost of the rule.
+        #
+        # ⛔ **Signed either way.** §4.11's uncorrelated refusal is *"signed, it
+        # ends nothing"* — not decoration: over a binding that is not secure an
+        # unsigned refusal is discarded by a conformant caller, which turns a
+        # coded refusal back into the timeout §4.11 exists to remove. Five of
+        # go's own refusals shipped unsigned on exactly these paths.
         try:
             response = ExecuteResponse(
                 request_id=request_id,
@@ -4491,13 +4505,12 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=root_hash,
             )
             logger.debug(
                 "[decode-refusal] -> response status=%d code=%s request_id=%s "
-                "request=%s",
+                "request=<none> (DRAFT 6: a frame short of establishment is "
+                "not named)",
                 status, code, request_id or "<none>",
-                root_hash.hex()[:16] + "…" if root_hash else "<none> (F114)",
             )
         except Exception as write_error:  # pragma: no cover - best effort
             logger.info(
@@ -4611,7 +4624,7 @@ class Peer:
         # authored under another format"* — which holds here by construction,
         # because the value is the one the wire carried and the admission
         # boundary validated, not a local re-encode under the active format.
-        request_hash = envelope.root.get("content_hash")
+        request_hash = envelope.name
         # Per §3.4, params is entity-shaped on the wire. We keep it
         # entity-shaped for handlers — connect authenticate needs the
         # envelope (including content_hash) for signature verification,
@@ -6997,7 +7010,7 @@ class Peer:
         # ⚠ **It is read ONCE, at the top, deliberately.** Twenty-four refusal
         # and result paths leave this function, and a per-site read is a
         # per-site chance to read it after something mutated `data`.
-        request_hash = execute_entity.get("content_hash")
+        request_hash = envelope.name
         # Per §3.4, params is entity-shaped on the wire. Handlers use a
         # ``params.get("data", params)`` shim to extract the payload.
         params = data.get("params", {})
@@ -7052,7 +7065,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=recomputable_root_hash(execute_entity),
+                request_hash=envelope.name,
             )
             return
 

@@ -24,6 +24,7 @@ from entity_core.protocol.auth import (
     create_signature_entity,
 )
 from entity_core.protocol.entity import Entity
+from entity_core.protocol.messages import compute_content_hash
 
 from entity_core.storage.emit import EmitContext
 
@@ -501,12 +502,20 @@ async def test_relay_deliver_inner_writes_raw_frame_verbatim(peer):
     from entity_core.utils.ecf import ecf_decode, ecf_encode
 
     dest = "DestPeerLive"
+    # ⚠ No `included: {}` — carried-request DRAFT 7 F121: an envelope with
+    # nothing to include is written `{root}`, and the closed-wrapper check runs
+    # on every inbound frame including this one (`validate_hashes=False` turns
+    # off the HASH ladder, not the SHAPE rule). go fixed the same literal in
+    # their own probe the same week.
     inner_payload = {
         "root": {
             "type": "system/protocol/execute",
             "data": {"uri": "entity://X/system/tree", "operation": "put"},
+            "content_hash": compute_content_hash(
+                "system/protocol/execute",
+                {"uri": "entity://X/system/tree", "operation": "put"},
+            ),
         },
-        "included": {},
     }
     inner = Entity(type="system/envelope", data=inner_payload)
 
@@ -558,12 +567,20 @@ async def test_send_raw_frame_traverses_real_socket_verbatim():
     from entity_core.protocol.framing import recv_envelope, send_raw_frame
     from entity_core.utils.ecf import ecf_encode
 
+    # ⚠ No `included: {}` — carried-request DRAFT 7 F121: an envelope with
+    # nothing to include is written `{root}`, and the closed-wrapper check runs
+    # on every inbound frame including this one (`validate_hashes=False` turns
+    # off the HASH ladder, not the SHAPE rule). go fixed the same literal in
+    # their own probe the same week.
     inner_payload = {
         "root": {
             "type": "system/protocol/execute",
             "data": {"uri": "entity://X/system/tree", "operation": "put"},
+            "content_hash": compute_content_hash(
+                "system/protocol/execute",
+                {"uri": "entity://X/system/tree", "operation": "put"},
+            ),
         },
-        "included": {},
     }
     frame = ecf_encode(inner_payload)
 

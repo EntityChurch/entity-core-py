@@ -19,6 +19,10 @@ from entity_core.conformance.strict import (
     wellformedness_violation,
 )
 from entity_core.protocol.envelope import Envelope
+from entity_core.protocol.request_name import (
+    closed_wrapper_violation,
+    request_name,
+)
 from entity_core.utils.ecf import (
     Hash,
     UnsupportedContentHashFormatError,
@@ -29,8 +33,14 @@ from entity_core.utils.ecf import (
     get_hash_algorithm,
     hash_equals,
     hash_to_display,
+    normalize_hash,
     validate_hash,
+    validate_supported_content_hash_format,
 )
+
+#: Local alias, matching `envelope.py`'s — the two files hold the two halves of
+#: §1.8 item 1 and reading the same name in both is the point.
+_normalize_hash = normalize_hash
 
 # Maximum message size (16 MB default)
 MAX_MESSAGE_SIZE = 16 * 1024 * 1024
@@ -88,6 +98,23 @@ class FramingError(Exception):
     code: str = "invalid_request"
     #: Whether the next read starts on a frame boundary. See the rubric.
     stream_synchronized: bool = True
+
+    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+        """``request_id`` — §5.2a's correlation, on the **base** class.
+
+        ⚠ **It was on two subclasses and belonged here.** §5.2a asks a
+        decode-boundary refusal to correlate *"where the id is available"*, and
+        which causes can reach an id has changed three times: at 0.8.2.24 only
+        the hash arm could, at 0.8.3.23 the non-canonical arm could, and under
+        carried-request DRAFT 6 **every** arm carries it — because withdrawing
+        the id-only match made the id a diagnostic that nothing depends on, and
+        the one thing an honest sender has left once the `request` name is
+        withheld. A per-subclass kwarg meant a new cause silently answered with
+        an empty id, which is §4.11's *"a drop blocks the caller"* wearing the
+        costume of a coded refusal.
+        """
+        super().__init__(message)
+        self.request_id = request_id
 
 
 class PayloadTooLargeError(FramingError):
@@ -160,6 +187,64 @@ class FrameTooDeepError(FramingError):
     stream_synchronized = True
 
 
+class ClosedWrapperError(FramingError):
+    """The frame's own wrapper is not §3.1's shape (DRAFT 7 §12d, F121).
+
+    **400** ``invalid_request``, **no name**, stream synchronized — the payload
+    was consumed whole, so §4.11 arm (f) binds and the close is a choice.
+
+    .. rubric:: Why this is its own class and not a `FramingError` with a message
+
+    Every refusal at this boundary has to answer *"does it name the envelope"*,
+    and this member's answer is **never** — a wrapper that is not the shape §3.1
+    fixes is a frame this peer did not establish, and DRAFT 6 §1 is explicit:
+    *"short of that, the response carries no `request`."* Carrying the name here
+    would be F120 with the attack moved one layer out: the extra key is covered
+    by no hash, so anyone on the path can add one to an honest envelope and
+    collect a refusal under the honest envelope's name.
+
+    ⚠ **The code is `invalid_request` and not `non_canonical_ecf`**, and the
+    distinction is the one 0.8.2.24 already ruled for the mis-keyed entry: these
+    bytes are **perfectly canonical ECF**. What is wrong is not the encoding but
+    the shape, so *"re-encode"* is the wrong remedy to hand a caller. arch names
+    the code at §12d.
+    """
+
+    status = 400
+    code = "invalid_request"
+    stream_synchronized = True
+
+
+class UnsupportedHashFormatError(FramingError):
+    """A `content_hash` or `included` key names a format this peer does not run.
+
+    **400** ``unsupported_content_hash_format`` (§4.7 row 4; DRAFT 7 §3), **no
+    name**, stream synchronized.
+
+    .. rubric:: ⛔ This was answering `hash_mismatch`, which is a different claim
+
+    :func:`validate_entity_hash` wraps every ``ValueError`` from
+    :func:`entity_core.utils.ecf.validate_hash` — including
+    ``UnsupportedContentHashFormatError`` — into a ``HashValidationError``, and
+    the serve loop maps that class flat to ``hash_mismatch``. So a frame whose
+    hashes were *honest and in a format we do not run* was told its hash binding
+    was false. §4.7 has had the split since row 4 existed and
+    :func:`validate_carried_content_hash` already implements it exactly — for
+    ``put``. **The rule was not un-implemented, it was unreached at this
+    boundary**, which is the fourth or fifth instance of that class in this file
+    alone.
+
+    The caller-visible cost is the remedy each code selects: ``hash_mismatch``
+    says *your bytes do not match your hash* to a peer whose bytes match
+    perfectly, and ``unsupported_content_hash_format`` says *this peer cannot
+    speak your format*, which is the only one of the two it can act on.
+    """
+
+    status = 400
+    code = "unsupported_content_hash_format"
+    stream_synchronized = True
+
+
 class MalformedFrameError(FramingError):
     """`cbor2` accepted the frame and RFC 8949 §3 does not (X-9, C-18).
 
@@ -190,20 +275,6 @@ class MalformedFrameError(FramingError):
     status = 400
     code = "invalid_request"
     stream_synchronized = True
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        request_id: str | None = None,
-        root_hash: bytes | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.request_id = request_id
-        #: §3a / F114 — the `request` the refusal names, recomputed over the
-        #: decoded root. ``None`` when there is no decoded root to hash, which
-        #: is F114's other half (an id, or nothing) and not a failure.
-        self.root_hash = root_hash
 
 
 class NonCanonicalEcfError(FramingError):
@@ -281,7 +352,6 @@ class NonCanonicalEcfError(FramingError):
         message: str,
         *,
         request_id: str | None = None,
-        root_hash: bytes | None = None,
     ) -> None:
         """``request_id`` — the correlation §5.2a asks for, and this member HAS one.
 
@@ -308,14 +378,15 @@ class NonCanonicalEcfError(FramingError):
         ``None`` keeps the best-effort arm for a caller that cannot reach an
         id — a non-canonical frame whose root is not a map, for instance.
 
-        ``root_hash`` is §3a / F114's ``request``: *"a frame whose root
-        decoded, refused for its encoding or its hash, names it by the hash
-        recomputed over the bytes received."* This member's frame **decoded**,
-        so it is nameable.
+        ⛔ **It carries NO `request`, and DRAFT 6 withdrew the reading that said
+        it should.** F117 named any root the responder could hash; DRAFT 6 §1
+        issues the name only to an envelope that **established**, and *"canonical
+        over the whole frame"* is the first of its three conditions — which is
+        exactly what this member failed. Naming it would hand anyone on the path
+        a refusal under an honest envelope's name (F120).
         """
         super().__init__(message)
         self.request_id = request_id
-        self.root_hash = root_hash
 
 
 class HashValidationError(Exception):
@@ -336,21 +407,56 @@ class HashValidationError(Exception):
 
     ``None`` means *no reliable id* (the root itself failed, or carried none),
     and the caller emits the best-effort frame with an empty id.
+
+    .. rubric:: ⛔ ``stream_synchronized`` — THIS CLASS HAD NONE, AND §4.11 ARM
+       (f) WAS FAILING ON ARM (d)
+
+    `FramingError` has carried the ``(status, code, stream_synchronized)`` triple
+    since 0.8.2.25, under the rule stated there: *"the frame obligation belongs
+    to the class; the code belongs to the cause"*, and the pair travels on the
+    exception *"so a fourth cause added to `recv_envelope` cannot inherit a third
+    cause's remedy by falling through to an `else`."* **This class is not a
+    `FramingError` and was never given the triple**, so the serve loop's
+    ``getattr(e, "stream_synchronized", False)`` read **False** and closed the
+    connection after emitting the coded frame.
+
+    §9's ``CORE-PREADMISSION-REFUSAL-1`` arm **(f)** binds *"(a1), (b), (c), (d),
+    (e)"* — and **(d) is the mis-keyed `included` entry**. The frame decoded, so
+    the length prefix completed and the payload was consumed whole: the next read
+    starts on a frame boundary and the connection can, and must, survive. A peer
+    that emits the frame and closes fails (f), *"which is why the arm exists
+    separately from (a)."*
+
+    ⚠ **Pre-existing, and only a pipelined cross-impl probe could see it.** A
+    hash-binding refusal has always taken this path; what changed is reach —
+    mechanism (a) (`SA-PY-95`) made every mis-keyed `included` key a member, so
+    the class went from *"an entity whose own bytes do not hash to its own
+    claimed hash"* to *"anything mis-filed in the map"*. This seat's own arm-(f)
+    row drove the **undecodable** cause only — one cause of five, and the one
+    that happens to be a `FramingError` — so a green suite said nothing about
+    the other four. go's `session_...names_only_an_established_envelope`
+    pipelines frames behind the refusal and is the first instrument in this
+    cohort that could fail it.
     """
+
+    #: Arm (d)'s coded answer, pinned in the imperative at 0.8.2.24 and the same
+    #: code+condition `EXTENSION-CONTENT` §6.3 and `EXTENSION-TREE` Appendix A
+    #: define. Declared here so the triple lives on the exception for this cause
+    #: too, rather than only in the serve loop's `isinstance` branch.
+    status: int = 400
+    code: str = "hash_mismatch"
+    #: The frame DECODED. See the rubric — this was absent and defaulted to
+    #: closing.
+    stream_synchronized: bool = True
 
     def __init__(
         self,
         message: str,
         *,
         request_id: str | None = None,
-        root_hash: bytes | None = None,
     ) -> None:
         super().__init__(message)
         self.request_id = request_id
-        #: §3a / F114 — the `request` the refusal names, recomputed over the
-        #: decoded root. ``None`` when there is no decoded root to hash, which
-        #: is F114's other half (an id, or nothing) and not a failure.
-        self.root_hash = root_hash
 
 
 def _format_value_for_debug(value: Any, max_bytes: int = 64) -> str:
@@ -613,9 +719,34 @@ async def send_envelope(writer: asyncio.StreamWriter, envelope: Envelope) -> Non
         envelope: The envelope to send.
 
     Raises:
-        FramingError: If the message exceeds maximum size.
+        FramingError: If the message exceeds maximum size, or if the wrapper
+            this peer is about to write is not §3.1's shape.
     """
-    payload = ecf_encode(envelope.to_dict())
+    wire = envelope.to_dict()
+    # ⭐ **DRAFT 7 §1 ON THE SEND SIDE, because the failure mode is SILENT.**
+    #
+    # A conformant peer refuses a frame with an extra wrapper key `400
+    # invalid_request` **with no name**, so our caller cannot match the refusal
+    # to its request and simply waits to its deadline: the symptom of writing a
+    # bad wrapper is a **timeout**, at the far end, on every row. That is not a
+    # hypothetical — it is precisely what go measured against this peer's
+    # `included: {}` and reported in `ROUTING-2026-10-16-c` §4.
+    #
+    # ⚠ **And this peer has a live way to write one.** `Entity.to_dict` models a
+    # top-level `uri` key (and re-emits anything in `extra`), and §1.1's entity
+    # has three members with no `uri` among them. So the shape is reachable from
+    # ordinary local construction, not only from a hostile input.
+    #
+    # Raising is the right disposition: an unsendable frame is a **defect in
+    # this peer**, and the alternative — stripping the key — would silently
+    # re-serialize an entity §1.8 says we must forward as-is.
+    violation = closed_wrapper_violation(wire)
+    if violation is not None:
+        raise FramingError(
+            "refusing to send a frame whose wrapper is not §3.1's shape "
+            f"(carried-request DRAFT 7 §1): {violation}",
+        )
+    payload = ecf_encode(wire)
 
     if len(payload) > MAX_MESSAGE_SIZE:
         raise FramingError(f"Message too large: {len(payload)} bytes (max {MAX_MESSAGE_SIZE})")
@@ -780,22 +911,6 @@ def _correlation_id(data: Any) -> str | None:
         return None
     candidate = root_data.get("request_id")
     return candidate if isinstance(candidate, str) else None
-
-
-def _best_effort_root_hash(data: Any) -> bytes | None:
-    """The `request` a decode-boundary refusal names (§3a, **F117**).
-
-    One line, because the rule has one implementation:
-    :func:`entity_core.protocol.messages.recomputable_root_hash`. **F117
-    replaced DRAFT 3's F114 reading** — *"a root whose content hash the
-    responder can compute, under the format received, is named by that hash,
-    **whatever it is refused for**"* — so the decode boundary and the
-    dispatcher must answer the same way, and a second copy here is how they
-    would come to disagree.
-    """
-    from entity_core.protocol.messages import recomputable_root_hash
-
-    return recomputable_root_hash(data.get("root") if isinstance(data, dict) else None)
 
 
 def enforce_receive_depth_bound(payload: bytes) -> None:
@@ -1038,7 +1153,6 @@ def admit_decoded_frame(
             "§5.4/§6.3; major type 6 is forbidden at any depth) — re-encode "
             "without the tag",
             request_id=_correlation_id(data),
-            root_hash=_best_effort_root_hash(data),
         )
 
     # §4.11 / `ENTITY-CBOR-ENCODING` 1.10 (0.8.3.23) — THE WHOLE FRAME, on the
@@ -1100,7 +1214,6 @@ def admit_decoded_frame(
                 "line, X-9) — `cbor2` accepted these bytes and they are not "
                 "CBOR",
                 request_id=_correlation_id(data),
-                root_hash=_best_effort_root_hash(data),
             )
 
         violation = canonical_ecf_violation(raw)
@@ -1114,7 +1227,6 @@ def admit_decoded_frame(
                 # Correlated, because this member's frame DECODED and §5.2a
                 # asks for the id *where it is available*. See the class.
                 request_id=_correlation_id(data),
-                root_hash=_best_effort_root_hash(data),
             )
 
     # §4.11 (0.8.2.25) — "NEVER BECOMES AN ENVELOPE" IS WIDER THAN "DOES NOT
@@ -1126,80 +1238,281 @@ def admit_decoded_frame(
             f"{type(data).__name__}",
         )
 
+    # ⭐ **DRAFT 7 §1 / §12d (F121) — THE FRAME'S WRAPPER IS CLOSED**, and it is
+    # checked HERE: *"after the whole-frame canonical check, before you name
+    # anything."* Both halves of that placement are load-bearing.
+    #
+    # * **After canonical** — the shape question is only askable of bytes that
+    #   are ECF, and the remedies differ: *"re-encode"* is not *"that key does
+    #   not belong there."*
+    # * **Before the name** — the whole ruling is that an extra key travels
+    #   beside the name while being covered by no hash, so a check that ran
+    #   after the name was issued would have already lost.
+    #
+    # ⚠ **A key the hashes do not cover is NOT an open-type field**, and arch
+    # answered that question directly at §12d: §2.10 and ADR-0002's MUST-ignore
+    # govern fields **in `data`**, and their reason is that the hash covers
+    # them. The frame's wrapper is never hashed in transit, so MUST-ignore here
+    # would make *"one name, one judgment"* a claim about every seat's decoder
+    # — and one strict decoder anywhere reopens F120.
+    violation = closed_wrapper_violation(data)
+    if violation is not None:
+        raise ClosedWrapperError(
+            f"the frame's wrapper is not §3.1's shape: {violation}",
+            # **No `request` — that is what go's row means by *"naming
+            # nothing"*. The `request_id` IS carried where it is readable**, and
+            # the two are not the same decision:
+            #
+            # * `request` is the name, and issuing one for a frame that did not
+            #   establish is F120 — anyone on the path adds a key to an honest
+            #   envelope and collects a refusal under the honest name.
+            # * `request_id` is a sender-chosen string that, since DRAFT 6
+            #   withdrew the id-only match, **nothing depends on**: *"a refusal
+            #   MAY carry the `request_id` it read. Nothing depends on it."*
+            #
+            # ⚠ **And it is now the ONLY diagnostic an honest sender gets.**
+            # Withholding the name means a caller cannot match the refusal and
+            # waits to its deadline, so a wrapper mistake presents as a bare
+            # timeout. Carrying the id puts the cause in the sender's log
+            # instead of nowhere — which is why go carries it on both shapes of
+            # their `session_unhashable_root_refused_with_request_id` row, and
+            # why py WARNed on one half of it.
+            request_id=_correlation_id(data),
+        )
+
     if validate_hashes:
         _validate_envelope_hashes(data)
 
-    return Envelope.from_dict(data)
+    envelope = Envelope.from_dict(data)
+    # ⭐ **DRAFT 6 §1 — THE NAME IS ISSUED HERE AND NOWHERE ELSE.**
+    #
+    # > *"The responder names an envelope only after it has established it:
+    # > canonical over the whole frame — the wrapper too, not only each `data`;
+    # > the root is an entity; every hash binds. **Short of that, the response
+    # > carries no `request`.**"*
+    #
+    # Every one of those three is a check above, in that order, and reaching
+    # this line IS the establishment — which is why the name is set at the end
+    # of this function rather than computed on demand by a responder. §12c:
+    # *"the name is issued only when every listed hash binds and the envelope is
+    # canonical"*, because a Merkle over carried hashes is otherwise forgeable —
+    # alter an entry and keep its key and the name would be the honest one.
+    #
+    # ⚠ **Computed from the WIRE map, not from the Envelope.** `from_dict`
+    # keeps `included` as a list and drops its keys; the name is over the keys
+    # as they arrived. Those two agree only because the binding check above
+    # passed, and that agreement is the whole of `SA-PY-95`.
+    envelope.name = request_name(data) if validate_hashes else None
+    return envelope
+
+
+def _refuse_unverifiable_entity(
+    entity: Any, label: str, *, request_id: str | None = None,
+) -> None:
+    """DRAFT 6 §3's first two rows, for one entity map in the frame's wrapper.
+
+    > *"The root is an entity — a text `type`, `data` present, a
+    > `content_hash`."* And in §3's table: **no `type`, or a `type` that is not
+    > text → `400 invalid_request`** (*"was `hash_mismatch` at go"*); **no
+    > `content_hash` → `400 invalid_request`. Never run it: running it is a
+    > fail-open defect (arch F119)**; a `content_hash` **under a format you do
+    > not run → `400 unsupported_content_hash_format`**.
+
+    ⛔ **F119 WAS LIVE AT THIS SEAT AND NOTHING LOCAL COULD SEE IT.** The caller
+    below ran the hash check *"`if` root.get("content_hash")"* — so a root
+    carrying **no** `content_hash` skipped validation entirely, was admitted, and
+    was **dispatched and run**. §1.1 is unambiguous (*"all entities MUST include
+    `content_hash`"*) and so is the consequence: an unhashable root cannot be
+    signature-verified against anything, so the one thing the guard protected
+    was a request nobody could attribute. The conditional read as caution and
+    was the fail-open.
+
+    ⚠ **The three verdicts already existed, for `put`.**
+    :func:`validate_entity_structure` and :func:`validate_carried_content_hash`
+    are §6.3 step 1's ladder and give exactly these codes; they had simply never
+    been called from the receive boundary. That is this file's standing class —
+    *the rule was not un-implemented, it was unreached* — and the remedy is to
+    call the existing ladder rather than write a fourth derivation of it.
+    """
+    structural = validate_entity_structure(entity)
+    if structural is not None:
+        raise FramingError(
+            f"{label} is not an entity: {structural} (§1.1; carried-request "
+            "DRAFT 6 §3)",
+            request_id=request_id,
+        )
+    carried = validate_carried_content_hash(entity)
+    if carried is None:
+        return
+    code, reason = carried
+    if code == "unsupported_content_hash_format":
+        raise UnsupportedHashFormatError(
+            f"{label} names a content_hash format this peer does not run: "
+            f"{reason} (§4.7 row 4; DRAFT 7 §3)",
+            request_id=request_id,
+        )
+    raise FramingError(
+        f"{label} does not carry a usable content_hash: {reason} "
+        "(§1.1's MUST; arch F119 — running it is the fail-open)",
+        request_id=request_id,
+    )
 
 
 def _validate_envelope_hashes(data: dict[str, Any]) -> None:
     """§1.8 validate-on-receipt for the root and every ``included`` entry.
 
-    py is **mechanism (b)** under §1.8 item 1 (0.8.2.26): the wire ``included``
-    map's keys are discarded at decode (``Envelope.from_dict`` keeps a list),
-    so there is no wire key to inspect and an *unreferenced* mis-keyed entry
-    is not represented at all. `.26` blesses that and forbids a conformance
-    check from asserting a refusal on it.
+    .. rubric:: ⭐ py moved from MECHANISM (b) TO MECHANISM (a), and DRAFT 6 is why
 
-    ⚠ **`DR-5` is the cost of that choice and it lands on this seat alone.**
-    Mechanism (a) is one check at one site; (b) is a check at **N ingresses**,
-    and *"N−1 of N is wire-indistinguishable from N of N"* — no probe can
-    find the ingress you missed. §1.8 therefore says an implementation
-    adopting (b) SHOULD **enumerate its ingresses and assert the validation
-    pass at each**. That enumeration is
-    ``tests/integration/test_included_ingress_census_dr5.py``, and this
-    function existing as ONE callable is what makes the census assertable
-    rather than a re-read.
+    This peer was **mechanism (b)** under §1.8 item 1 (0.8.2.26): the wire
+    ``included`` map's keys were discarded at decode (``Envelope.from_dict``
+    keeps a list), so there was no wire key to inspect and an *unreferenced*
+    mis-keyed entry was not represented at all. `.26` blesses that explicitly
+    and **forbids a conformance check from asserting a refusal on it**.
+
+    ⛔ **Carried-request DRAFT 6 makes (b) unimplementable, and that is
+    `SA-PY-95`.** The name is *"SHA-256 over the ECF array
+    `[root.content_hash, k1, k2, …]`, the `k`s being every `included` key"*,
+    issued **only when every listed hash binds** — because otherwise (§12c) *"an
+    attacker alters an entry and keeps its key … so the name would be the honest
+    one."* A peer that does not inspect every `included` key cannot discharge
+    that condition: it can compute a name over the keys it was sent without
+    checking them (which is exactly the forgery §12c closes), or compute one over
+    each entity's own `content_hash` (which is then **not** a function of the
+    bytes received, so an altered key produces the honest name). Neither is the
+    rule. So the keys are bound here, at the one boundary, and py is mechanism
+    (a) from this change forward.
+
+    ⚠ **What that costs and what it buys.** It costs `.26`'s blessing, which this
+    seat was the only user of — and the `DR-5` ingress census stays, because
+    *"N−1 of N is wire-indistinguishable from N of N"* is a property of having
+    N ingresses rather than of the mechanism. It buys go's
+    `preadmission_miskeyed_included_refused`, which has been a **coin** here for
+    three rounds (`SA-PY-71`, 2 F / 3 P on an unchanged peer) precisely because
+    its min-hash target selection sometimes lands on an entry a (b) peer never
+    resolves. Under (a) every entry is inspected, so the row has one answer.
     """
-    root = data.get("root", {})
-    if isinstance(root, dict) and root.get("content_hash"):
-        try:
-            validate_entity_hash(root)
-        except HashValidationError as e:
-            logger.error("Hash validation failed for ROOT entity")
-            # No correlation: the root is the thing that failed, so its
-            # `request_id` is not a value this peer may rely on (§4.10(a)).
-            # F114's FIRST half: the root decoded, and what failed is its
-            # hash — so the refusal names it by the hash recomputed over the
-            # bytes received. **The correlation id stays `None`** (§4.10 (a)):
-            # the root is the thing that failed, so a value it CLAIMS is not
-            # one this peer relies on, while a hash this peer DERIVES from the
-            # same bytes is not a claim at all.
-            raise HashValidationError(
-                str(e), request_id=None, root_hash=_best_effort_root_hash(data),
-            ) from e
+    root = data.get("root")
+    # DRAFT 6 §3 — *"the root is an entity"*, decided BEFORE its hash is
+    # compared, because a value with no `type` or no `content_hash` has nothing
+    # to compare and the codes differ (`invalid_request`, not `hash_mismatch`).
+    #
+    # ⚠ **The `request_id` is carried on these refusals** — a MAY that nothing
+    # depends on since DRAFT 6 withdrew the id-only match, and the only
+    # diagnostic left to a sender once the name is withheld. go's
+    # `session_unhashable_root_refused_with_request_id` carries it on both
+    # shapes; py carried it on one, which is the WARN go reported in `-15-i` §3.
+    readable_id = _correlation_id(data)
+    _refuse_unverifiable_entity(root, "the root", request_id=readable_id)
+    assert isinstance(root, dict)  # established by the ladder above
+    try:
+        validate_entity_hash(root)
+    except HashValidationError as e:
+        logger.error("Hash validation failed for ROOT entity")
+        # **No name, and no id** (DRAFT 6 §1, §3's second row). F117's rule —
+        # *"a root whose hash the responder can compute is named by that
+        # hash"* — is **withdrawn** by DRAFT 6: a frame short of establishment
+        # carries no `request` at all, and a root whose hash does not bind is
+        # the canonical case. §4.10(a)'s older argument — *"the root is the
+        # thing that failed, so a value it claims is not one this peer may rely
+        # on"* — is satisfied by the name being withheld; the id is relied on
+        # for nothing and is carried for the diagnostic reason above.
+        raise HashValidationError(str(e), request_id=readable_id) from e
 
-    # §5.2a/N4 (0.8.2.24): the id to correlate a decode-boundary refusal by.
-    # Read only AFTER the root has validated, so it is the id of a frame
-    # whose envelope really is what it says it is — which is the forgery
-    # shape: valid EXECUTE root, mis-stamped `included` entry.
-    request_id = _correlation_id(data)
+    # §5.2a/N4 (0.8.2.24) — one read, used by every arm below.
+    #
+    # ⚠ This was deliberately read *after* the root validated, *"so it is the
+    # id of a frame whose envelope really is what it says it is"*. That
+    # argument was about the id being **depended on**, and DRAFT 6 removed the
+    # one thing that depended on it (the id-only match). It is a diagnostic
+    # now, so the one read moves up and serves the root ladder too.
+    request_id = readable_id
 
     included = data.get("included", {})
     if isinstance(included, dict):
         for entity_hash, entity in included.items():
+            key_display = (
+                entity_hash.hex() if isinstance(entity_hash, bytes)
+                else str(entity_hash)
+            )
+            label = f"included[{key_display[:16]}…]"
+            _refuse_unverifiable_entity(entity, label, request_id=request_id)
             try:
-                validate_entity_hash(entity)
+                validated = validate_entity_hash(entity)
             except HashValidationError as e:
-                key_display = (
-                    entity_hash.hex() if isinstance(entity_hash, bytes)
-                    else str(entity_hash)
-                )
                 logger.error(
                     "Hash validation failed for INCLUDED entity at key=%s",
                     key_display[:16] + "...",
                 )
-                # The root is VALID here — an `included` entry is what
-                # failed — so the response answers a decoded, hash-sound
-                # EXECUTE and names it. §1.8: the root's validated hash is
-                # trusted, not recomputed.
+                # ⚠ **The name is gone from this refusal and that is DRAFT 6.**
+                # It used to carry the root's hash, because under F117 the root
+                # was the name and the root here is sound. Under DRAFT 6 the
+                # name is the **envelope's**, and an envelope with an entry
+                # whose hash does not bind has not established — §12c's whole
+                # point, since naming it would hand a path attacker a refusal
+                # under the honest envelope's name (F120). The `request_id`
+                # survives: §5.2a asks for it where available, and here it is.
+                raise HashValidationError(str(e), request_id=request_id) from e
+
+            # ⭐ **THE KEY IS A `system/hash` BEFORE IT IS AN ADDRESS** — DRAFT
+            # 6 §3: *"a `content_hash` **or key** under a format you do not run
+            # → `400 unsupported_content_hash_format`."*
+            #
+            # ⛔ **This was `hash_mismatch`, and `entity-core-rust` found it.**
+            # A key naming an unrun format cannot equal any hash we compute, so
+            # the binding comparison below refused it — with the wrong code, and
+            # a true statement about the wrong question: nothing is mis-filed,
+            # the peer simply cannot speak the format the address is written in.
+            #
+            # ⚠ **THREE SEATS, THREE DIFFERENT WRONG ANSWERS ON ONE TABLE**, and
+            # no seat's fix list predicted another's: go read a non-minimal
+            # varint as a one-byte code (`unsupported_content_hash_format` where
+            # the value is not a hash at all); rust flattened an unsupported
+            # format into `invalid_request` at the entity; py answered
+            # `hash_mismatch` on the **key**. Each of us had a different member
+            # right and a different one wrong, which is the argument for driving
+            # the whole table rather than porting a sibling's list — rust's
+            # §4 conclusion, confirmed here by its finding ours.
+            try:
+                validate_supported_content_hash_format(bytes(entity_hash))
+            except UnsupportedContentHashFormatError as fmt_exc:
+                raise UnsupportedHashFormatError(
+                    f"{label}'s KEY names a content_hash format this peer does "
+                    f"not run: {fmt_exc} (§4.7 row 4; DRAFT 6 §3's *'a "
+                    f"content_hash or key under a format you do not run'*)",
+                    request_id=request_id,
+                ) from fmt_exc
+            except ValueError as fmt_exc:
+                raise FramingError(
+                    f"{label}'s KEY is not a `system/hash`: {fmt_exc} "
+                    "(§1.2; a key that does not decode is not an address)",
+                    request_id=request_id,
+                ) from fmt_exc
+
+            # ⭐ **MECHANISM (a) — THE KEY BINDS, OR THERE IS NO ENVELOPE.**
+            # Self-consistency above is only half of §1.8 item 1: an entity can
+            # hash correctly and be filed under someone else's address, which
+            # is the substitution `included` resolution is vulnerable to and the
+            # input DRAFT 6's name is computed over. `400 hash_mismatch` is the
+            # landed code (§4.11 arm (d), 0.8.2.24, pinned in the imperative),
+            # and the refusal names nothing for the reason above.
+            if not hash_equals(_normalize_hash(entity_hash), validated):
+                logger.error(
+                    "included key does not bind its entity: key=%s computed=%s",
+                    key_display[:16] + "...", hash_to_display(validated)[:16],
+                )
                 raise HashValidationError(
-                    str(e), request_id=request_id,
-                    root_hash=root.get("content_hash") if isinstance(
-                        root, dict,
-                    ) else None,
-                ) from e
+                    f"{label} is mis-keyed: the key does not equal the "
+                    f"entity's validated content_hash "
+                    f"{hash_to_display(validated)} (§1.8 item 1 mechanism (a); "
+                    "§4.11 arm (d)). This peer binds every `included` key "
+                    "because carried-request DRAFT 6 computes an envelope's "
+                    "name over all of them (SA-PY-95)",
+                    request_id=request_id,
+                )
     elif isinstance(included, list):
+        # An in-process envelope, never a wire frame: the wire form is a map and
+        # the closed-wrapper check above refuses anything else. Kept for the
+        # locally-constructed callers that pass `Envelope.included` through.
         for idx, entity in enumerate(included):
             if isinstance(entity, dict) and entity.get("content_hash"):
                 try:
@@ -1211,9 +1524,6 @@ def _validate_envelope_hashes(data: dict[str, Any]) -> None:
                     )
                     raise HashValidationError(
                         str(e), request_id=request_id,
-                        root_hash=root.get("content_hash") if isinstance(
-                            root, dict,
-                        ) else None,
                     ) from e
 
 

@@ -50,6 +50,7 @@ from entity_core.protocol.framing import ecf_decode, ecf_encode
 from entity_core.protocol.messages import Execute
 from entity_core.utils.ecf import _CBOR_TAG_TYPES, contains_cbor_tag
 from tests.session_helpers import open_established
+from tests.wire_frames import root_entity
 
 
 @pytest.fixture
@@ -102,9 +103,17 @@ def _execute(peer_id: str, request_id: str, *, tagged: bool) -> bytes:
         "operation": "get",
         "when": _TAG if tagged else "2026-09-16T00:00:00Z",
     }
+    # ⚠ The root is hashed and `included` is omitted (DRAFT 7 §1): this fixture
+    # wrote `included: {}` and no `content_hash`, both of which a conformant peer
+    # now refuses for their own sake — which would have made every row here a
+    # verdict about the fixture.
+    #
+    # ⭐ **The TAGGED arm hashes correctly too, and that is the row's teeth.**
+    # `Entity` computes the hash over the tagged `data` as given, so the frame
+    # is a *perfectly hash-sound* non-canonical frame — which is the only input
+    # that can tell the tag policy from the hash check (§5.4 before §1.8).
     return _frame(ecf_encode({
-        "root": {"type": Execute.TYPE, "data": data},
-        "included": {},
+        "root": root_entity(Execute.TYPE, data),
     }))
 
 

@@ -216,10 +216,16 @@ def _body_to_envelope(body: bytes) -> Envelope:
     # a caller. It carried the same hand-rolled mirror as the HTTP server
     # side and had drifted the same two ways (no non-map arm, no tag policy).
     #
-    # py is mechanism (b) under §1.8 item 1, and `DR-5` (0.8.2.26) is the
-    # cost of that: N ingresses, where "N−1 of N is wire-indistinguishable
-    # from N of N". One derivation is what makes N assertable —
+    # `DR-5` (0.8.2.26) is why this is one derivation: N ingresses, where
+    # "N−1 of N is wire-indistinguishable from N of N". One derivation is what
+    # makes N assertable —
     # `tests/integration/test_included_ingress_census_dr5.py`.
+    #
+    # ⚠ **`DR-5` was the cost of mechanism (b) and py is mechanism (a) now**
+    # (carried-request DRAFT 6, `SA-PY-95`). The census stays and the arithmetic
+    # stays: having N ingresses is a property of this peer's transports, not of
+    # which §1.8 mechanism it picked, so a check wired at two of three is still
+    # wire-indistinguishable from one wired at three.
     #
     # `raw=body` carries the §4.11 whole-frame canonical check (0.8.3.23) to
     # the third ingress. The DR-5 arithmetic applies to this parameter too:

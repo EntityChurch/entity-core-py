@@ -49,7 +49,11 @@ from entity_core.protocol.auth import create_authenticated_request
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
-from entity_core.protocol.signed_response import verify_response
+from entity_core.protocol.request_name import request_name
+from entity_core.protocol.signed_response import (
+    ResponseVerdict,
+    verify_response,
+)
 from tests.session_helpers import SessionUnderTest, open_channel, open_established
 
 PORT = 19512
@@ -544,7 +548,7 @@ async def test_every_response_is_signed_and_names_its_request(
         verdict = verify_response(
             response_env,
             responder_identity=_responder_identity(session),
-            request_hash=envelope.root["content_hash"],
+            request_hash=request_name(envelope.to_dict()),
             require_signed=True,
         )
         assert verdict is None, (
@@ -576,7 +580,7 @@ async def test_a_refusal_is_signed_too(server_peer) -> None:
         verdict = verify_response(
             response_env,
             responder_identity=_responder_identity(session),
-            request_hash=envelope.root["content_hash"],
+            request_hash=request_name(envelope.to_dict()),
             require_signed=True,
         )
         assert verdict is None, f"an unsigned refusal ({verdict})"
@@ -604,9 +608,16 @@ async def test_the_response_to_a_carried_request_names_that_request(
             expires_at=int(time.time() * 1000) + WELL_PAST,
         )
         _status, _code, response_env = await _send(session_a, envelope)
-        assert response_env.root["data"]["request"] == envelope.root[
-            "content_hash"
-        ]
+        # ⚠ **The ENVELOPE's name, not the root's hash** (DRAFT 6). This row
+        # asserted the root's hash and was right until F120: `request` over the
+        # root alone does not cover `included`, so B's request and a **copy** of
+        # it with the author's signature altered had one name — and the copy's
+        # refusal ended B's wait. Which is a sharper version of this row's own
+        # subject: correlation is the half a signature does not give, and a name
+        # that does not cover what it travels with is not correlation.
+        assert response_env.root["data"]["request"] == request_name(
+            envelope.to_dict(),
+        )
     finally:
         await session_a.aclose()
         await session_b.aclose()
@@ -645,111 +656,132 @@ def test_a_resend_is_a_new_request() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_decoded_root_that_fails_its_hash_is_named_by_recompute(
+async def test_a_decoded_root_that_fails_its_hash_is_named_by_nothing(
     server_peer,
 ) -> None:
-    """⭐ **F114's first half** (§3a, DRAFT 3; go A-84).
+    """⭐ **F114's and F117's first half, WITHDRAWN by DRAFT 6.**
 
-    > *"A frame whose root decoded, refused for its encoding or its hash,
-    > names it by the hash **recomputed over the bytes received**; if they
-    > arrived intact, that is the hash the author signed, and the wait ends at
-    > once."*
+    > **DRAFT 6 §1.** *"The responder names an envelope only after it has
+    > established it: canonical over the whole frame, the root is an entity,
+    > **every hash binds**. Short of that, the response carries no `request`."*
 
-    The root's own `content_hash` is the claim that just failed, so it cannot
-    be the value. A hash the verifier derives from the decoded `{type, data}`
-    is not the sender's claim about anything — it is what those bytes hash to.
-    Here they *did* arrive intact (only the stamped hash is wrong), so the
-    recomputed value is the one the caller is waiting on, and its wait ends on
-    this frame instead of at its deadline.
+    ⛔ **This row asserted the opposite and was right for two drafts.** F114
+    said a root refused for its hash is named by *"the hash recomputed over the
+    bytes received"*, F117 widened it to any root the responder can hash, and
+    this peer shipped both. **F120 is why neither survives**: `request` over the
+    root alone does not cover `included`, so a copy of an honest request — same
+    root, author's signature altered — carried the honest request's name and its
+    refusal ended the honest request's wait. The remedy covers the whole
+    envelope and is issued only on establishment, so a root whose hash does not
+    bind is named by nothing at all.
+
+    ⚠ **What this row now pins is the pair** — no `request`, and a
+    `request_id` that IS carried. The second half is the MAY *"a refusal MAY
+    carry the `request_id` it read. Nothing depends on it"*, and after the
+    name is withheld it is the only diagnostic an honest sender gets: without
+    it a stamped-hash mistake presents as a bare timeout with no cause
+    anywhere. go carries it on both shapes of
+    `session_unhashable_root_refused_with_request_id`; py carried it on one,
+    which is the WARN go reported in `-15-i` §3.
     """
     kp = Keypair.generate()
     session, cap, chain = await _established(kp)
     try:
         envelope = _authored(server_peer, kp, cap, chain)
-        honest_hash = envelope.root["content_hash"]
         envelope.root = {**envelope.root, "content_hash": b"\x00" + b"\x11" * 32}
 
         await session.send(envelope)
         response_env = await asyncio.wait_for(session.recv(), timeout=5)
         data = response_env.root["data"]
         assert int(data["status"]) == 400
-        assert data["request"] == honest_hash, (
-            "the refusal named the FALSE hash, or named nothing: the caller "
-            "cannot match either, so its request waits out its deadline "
-            "behind a refusal that was actually sent (F114)"
+        assert "request" not in data, (
+            f"the refusal NAMES something ({data.get('request')!r}). Under "
+            f"DRAFT 6 a frame that did not establish is named by nothing — "
+            f"naming it hands anyone on the path a refusal under an honest "
+            f"envelope's name (F120)"
         )
+        assert data["request_id"] == "rid-" or data["request_id"], (
+            "the refusal carries no `request_id` either, so a sender whose "
+            "stamped hash is wrong gets a bare timeout with the cause recorded "
+            "nowhere. The id is a MAY that nothing depends on, and it is the "
+            "only diagnostic left once the name is withheld"
+        )
+        # ⚠ **Still signed, and the verdict is `UNNAMED` rather than accept.**
+        # *"It is signed, it ends nothing"* — which under DRAFT 6 is literal:
+        # the caller discards it and the request stays outstanding. An unsigned
+        # refusal would be discarded for a *different* reason, so the two
+        # verdicts have to be told apart.
         assert verify_response(
             response_env,
             responder_identity=_responder_identity(session),
-            request_hash=honest_hash,
+            request_hash=None,
             require_signed=True,
-        ) is None, "the pre-admission refusal is unsigned"
+        ) == ResponseVerdict.UNNAMED, (
+            "the pre-admission refusal is unsigned, or it named something: "
+            "either way the caller cannot tell a refusal from the peer apart "
+            "from one written by a party on the path"
+        )
     finally:
         await session.aclose()
 
 
 @pytest.mark.asyncio
-async def test_an_undecoded_root_is_named_by_request_id_alone(
+async def test_a_root_with_no_type_is_refused_and_names_nothing(
     server_peer,
 ) -> None:
-    """⭐ **F114's second half** — keystone's, which go built.
+    """⭐ **F114's second half is GONE, and DRAFT 6 §3 replaces it with a code.**
 
-    > *"A frame whose root did not decode but whose `request_id` was read is
-    > refused with `request_id` and no `request`. On a session a caller
-    > matches it by `request_id` alone, only when it is signed by the
-    > session's peer and exactly one request the caller has outstanding on
-    > that session carries that `request_id`; it then means *not admitted*."*
+    This row drove the `request_id`-only **match**: *"on a session a caller
+    matches it by `request_id` alone … it then means not admitted."* DRAFT 5
+    withdrew that over F120 and DRAFT 6 keeps it withdrawn — *"nothing is
+    matched by `request_id` alone"* — because the id is a sender-chosen string
+    covered by no hash, so a party on the path who can read one frame can end
+    the wait for the request it names.
 
-    **A root with no `type` is the ONE case left after F117**, and it is the
-    whole of the fallback arm: the envelope parsed and the `request_id` is
-    sitting there, but there is nothing to hash. DRAFT 4: *"a root whose hash
-    **cannot** be computed but whose `request_id` was read is refused with
-    `request_id` and no `request`"* — *"the fallback for a root no one can
-    hash, **never a second way to name one that can be**."*
+    **What is left is a code**, from DRAFT 6 §3's table: *"no `type`, or a
+    `type` that is not text → `400 invalid_request`"*, with the parenthetical
+    *"(was `hash_mismatch` at go)"* — and it was `hash_mismatch` here too, for
+    a reason worth keeping: the old ladder ran `validate_entity_hash` on a root
+    with no `type`, which hashed `{"type": None, "data": …}` and reported a
+    mismatch. A true statement about the wrong question.
 
-    ⚠ **Still signed.** *"It is signed, it ends nothing"* — and the signature
-    is what makes the `request_id` match safe, because it says the
-    session's peer sent it rather than a party on the path.
-
-    ⚠ **And the match accepts a REFUSAL only** (DRAFT 4, go's reading 2): *"a
-    `200` with no `request` claims an outcome nothing binds to a request, and
-    is discarded."* That arm is driven in
-    `test_the_caller_discards_a_bad_response_3a.py`.
-
-    ⚠ **rust reports the arm may be empty in practice** (`-15-b` §3, answering
-    arch's G-E-1): the `request_id` lives *inside* the root's `data`, so
-    recovering it means holding the `type` and `data` that are the hash's own
-    input — *"the two arms therefore have the same precondition, and the hash
-    arm always wins."* The row below constructs the exception they could not:
-    a root whose `data` is readable and whose `type` is absent. **So the arm
-    is reachable at this seat, and that is worth reporting back.**
+    ⚠ **rust reported this arm may be empty in practice** (`-15-b` §3): the
+    `request_id` lives *inside* the root's `data`, so recovering it means
+    holding the `type` and `data` that are the hash's own input, *"so the two
+    arms have the same precondition and the hash arm always wins."* The frame
+    below is the exception they could not construct — readable `data`, absent
+    `type` — and under DRAFT 6 the distinction it was built to measure no
+    longer exists: both arms name nothing.
     """
     session, _cap, _chain = await _established(Keypair.generate())
     try:
         await session.send(Envelope(root={"data": {"request_id": "rid-f114"}}))
         response_env = await asyncio.wait_for(session.recv(), timeout=5)
         data = response_env.root["data"]
+        result = data.get("result") or {}
+        code = (result.get("data") or {}).get("code")
+        assert int(data["status"]) == 400
+        assert code == "invalid_request", (
+            f"answered {code!r}. DRAFT 6 §3: a root with no `type` is not an "
+            f"entity, so `invalid_request`; `hash_mismatch` says the hash "
+            f"binding is false about a root that presented no hashable content"
+        )
         assert data["request_id"] == "rid-f114", (
-            "the refusal carries no `request_id`, so a caller has nothing to "
-            "match it by at all (§5.2a, F114)"
+            "the refusal carries no `request_id` — the MAY that is now the "
+            "sender's only diagnostic (go's row carries it on both shapes)"
         )
         assert "request" not in data, (
             f"the refusal names a request ({data.get('request')!r}): a root "
-            f"nobody could decode has no hash the caller can match (F114)"
+            f"that is not an entity never established, so it has no name"
         )
-        from entity_core.protocol.signed_response import ResponseVerdict
-        from entity_core.protocol.signed_response import (
-            verify_response as _verify,
-        )
-
-        # `ID_ONLY` is the verdict *after* the signature verified — which is
-        # the whole reason a caller may act on the `request_id`.
-        assert _verify(
+        # The verdict is a discard now, not a match: `UNNAMED` replaced
+        # `ID_ONLY`, and the caller acts on neither.
+        assert verify_response(
             response_env,
             responder_identity=_responder_identity(session),
             request_hash=None,
             require_signed=True,
-        ) == ResponseVerdict.ID_ONLY
+        ) == ResponseVerdict.UNNAMED
     finally:
         await session.aclose()
 
@@ -770,16 +802,22 @@ async def test_a_root_that_does_not_decode_as_an_execute_is_400(
     wrong reason, from the wrong layer, telling a caller with a malformed
     frame to authenticate.*
 
-    ⭐ **AND IT NAMES THE RECOMPUTED HASH — F117, which withdrew the reading
-    this row first asserted.** DRAFT 3's F114 put a root that did not decode
-    *as an EXECUTE* in the `request_id`-only arm, and all three seats read it
-    that way (go's `session_undecoded_root_refused_with_request_id` still
-    does). DRAFT 4 replaced the lot: *"a root whose content hash the responder
-    can compute, under the format received, is named by that hash, **whatever
-    it is refused for**: its encoding, its hash, fields that do not type as an
-    EXECUTE, a required member missing."* So `request` is **present** here, and
-    it is the hash of the bytes as received — which is what lets the caller's
-    wait end on this frame with no *exactly one outstanding id* test.
+    ⭐ **AND IT NAMES THE ENVELOPE — the one row in DRAFT 6 §3's table that
+    still carries a name.** *"A root with an integer `operation`, every hash
+    bound → `400 invalid_request`, **the envelope's name**."* Everything else
+    in that table names nothing, and the discriminator is establishment: this
+    frame is canonical, its root IS an entity, and every hash binds. What fails
+    is a **field's type**, which is a question about the request rather than
+    about the envelope — so the caller's wait ends on this frame, with no
+    *exactly one outstanding id* test.
+
+    ⚠ **Two withdrawn readings are buried here.** DRAFT 3's F114 put this frame
+    in the `request_id`-only arm and all three seats read it that way; F117
+    replaced that with *"a root whose content hash the responder can compute is
+    named by that hash"*, which this row then asserted. DRAFT 6 keeps F117's
+    *answer* for this input and changes the *value*: the name covers the
+    `included` keys too, so a copy of this frame carrying different entities is
+    a different envelope with a different name (F120).
     """
     session, _cap, _chain = await _established(Keypair.generate())
     try:
@@ -799,10 +837,10 @@ async def test_a_root_that_does_not_decode_as_an_execute_is_400(
             f"EXECUTE is §4.11's frame class, not §5.2's signature step"
         )
         assert data["request_id"] == "rid-undecodable"
-        assert data["request"] == root["content_hash"], (
-            f"the refusal names {data.get('request')!r}; F117 names a root "
-            f"the responder can hash by that hash, and these bytes arrived "
-            f"intact so it is the hash the author signed"
+        assert data["request"] == request_name(Envelope(root=root).to_dict()), (
+            f"the refusal names {data.get('request')!r}; DRAFT 6 names an "
+            f"established envelope by its own name — the root's hash and every "
+            f"`included` key — and this frame established, so it is named"
         )
     finally:
         await session.aclose()

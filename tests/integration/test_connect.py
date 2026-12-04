@@ -506,11 +506,16 @@ async def test_invalid_message_type_responds_400_and_keeps_socket(
 
         from entity_core.protocol.messages import compute_content_hash
         real_hash = compute_content_hash("system/unknown/type", {"foo": "bar"})
+        # ⚠ No `refs` key. This fixture carried one — a field V4 **removed**
+        # (the refless architecture) — and under carried-request DRAFT 7 the
+        # frame's entity maps are closed to `{type, data, content_hash}`, so it
+        # made the frame illegal for a reason that has nothing to do with the
+        # unknown root TYPE this row is about. Our own `send_envelope` now
+        # refuses to put it on the wire, which is how it surfaced.
         bad_entity = {
             "type": "system/unknown/type",
             "data": {"foo": "bar"},
             "content_hash": real_hash,
-            "refs": {},
         }
         await session.send(Envelope(root=bad_entity))
 

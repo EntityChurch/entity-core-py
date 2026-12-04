@@ -35,7 +35,8 @@ this file is the second one.
 (``peer._collect_wire_included``-adjacent ``included_by_hash``, ``ctx.included``,
 ``relay._included_entity``) keys by the entity's **own** ``content_hash`` field,
 which the framing layer validated against ``{type, data}`` on receipt. So
-mechanism (b) is implemented.
+mechanism (b) was implemented — see the DRAFT 6 rubric below, which is
+where that changed.
 
 Its precondition is the part that is not structural: ``ContentStore.put`` keys
 by ``entity.compute_hash()``, and ``Entity.compute_hash`` **returns the carried
@@ -46,11 +47,51 @@ construction. That is the same non-local argument arch told go to close at
 ``Envelope.Include``; here it holds, and :class:`TestThePreconditionIsTheRule`
 pins the ingress that makes it hold rather than leaving it as a comment.
 
+.. rubric:: ⭐ py MOVED FROM MECHANISM (b) TO MECHANISM (a), and the mover was DRAFT 6
+
+Everything above describes the choice this seat made in 0.8.2.23 and held until
+carried-request **DRAFT 6**, which makes mechanism (b) unimplementable and is
+`SA-PY-95`. The name of an envelope is *"SHA-256 over the ECF array
+`[root.content_hash, k1, k2, …]`, the `k`s being every `included` key"*, issued
+**only when every listed hash binds** — because otherwise (§12c) *"an attacker
+alters an entry and keeps its key … so the name would be the honest one."* A peer
+that **discards** the keys cannot discharge that condition: computing a name over
+unchecked keys is the forgery §12c closes, and computing one over each entity's
+own `content_hash` is not a name over the bytes received. So the keys are bound
+at the boundary now, and this file's arms move with that.
+
+**What that changes, wire-observably** — and it is the cohort's to know:
+
+* a **referenced** mis-keyed entry (this file's whole subject) was **401
+  `authentication_failed`**, by a resolution miss, and is now **400
+  `hash_mismatch`**, by detection. Both are conformant and the core spec says so
+  in terms: *"a peer that refuses at the decode boundary … MUST answer 400
+  `hash_mismatch` and reaches none of these rows; a check set MUST accept either
+  the decode refusal or the per-site row and MUST NOT require both."*
+* an **unreferenced** mis-keyed entry was **admitted and ignored** — it was not
+  represented at all — and is now refused. §1.8's 0.8.2.26 clause forbids a
+  *check set* from asserting a refusal here; it does not forbid refusing, and
+  this is the direction that makes go's `preadmission_miskeyed_included_refused`
+  stop being a **coin** (`SA-PY-71`: 2 F / 3 P on an unchanged peer, because its
+  min-hash target selection sometimes landed on an entry a (b) peer never
+  resolved).
+
+⚠ **The (b)-shaped defense is NOT deleted, and the row below that drives it is
+the reason.** Every by-hash index in this tree still keys by the entity's own
+validated `content_hash`, so the resolution miss is still there underneath the
+boundary check. Two layers, and the lower one is only visible to a probe that
+constructs the envelope in process — which is what
+:meth:`TestTheAuthorForgery.test_the_resolution_miss_is_still_there_underneath`
+does. Deleting a row because a second mechanism now catches its attack first is
+how a defense becomes load-bearing with nothing watching it.
+
 .. rubric:: The two arms, and why py answers differently on each
 
 An attacker filing their identity under the victim's key must choose what to
-put in the entity's own ``content_hash`` field, and the two choices are refused
-by two different mechanisms at two different layers:
+put in the entity's own ``content_hash`` field. **Under mechanism (a) both are
+now refused at the decode boundary**; the paragraphs below record what each
+spelling did under (b), because the lower layer still answers that way when the
+boundary is bypassed:
 
 =======================================  ==========================================
 attacker stamps the VICTIM's hash        refused at the **decode boundary** —
@@ -265,7 +306,7 @@ def _is_identity_at(entity_dict: dict, h: bytes) -> bool:
 async def _through_the_wire(
     envelope: Envelope, *, rekey: dict[bytes, bytes] | None = None,
 ) -> Envelope:
-    """Drive the real TCP ingress — the site mechanism (b)'s precondition names.
+    """Drive the real TCP ingress — the site §1.8 item 1 runs at.
 
     ``Envelope.from_dict`` alone does NOT validate; validation lives in
     ``recv_envelope``. Calling ``from_dict`` here would test the decode and
@@ -343,20 +384,23 @@ class TestTheAuthorForgery:
             await _through_the_wire(forged)
 
     @pytest.mark.asyncio
-    async def test_stamping_the_attackers_own_hash_makes_the_author_UNRESOLVABLE(
+    async def test_stamping_the_attackers_own_hash_is_refused_at_the_boundary_too(
         self, peer,
     ):
-        """⭐ Arm 2 — the isolated forgery, and the arm mechanism (b) defines.
+        """⭐ Arm 2 under **mechanism (a)** — the key is bound, so the forgery
+        never becomes a request at all.
 
-        The forged entity is self-consistent, so it survives ingress. The wire
-        map key claiming *"this is the victim"* was **discarded at decode**, so
-        the victim's hash resolves to nothing and the request is refused as an
-        authentication failure — §5.2a's author row, reached by a **miss**
-        rather than by a detection.
+        The forged entity is self-consistent, so under mechanism (b) it survived
+        ingress and was refused later by a resolution **miss** (401
+        `authentication_failed`). Since carried-request DRAFT 6 the boundary
+        binds every `included` key, so the lie in the map key is **detected**:
+        400 `hash_mismatch`, before the envelope is a request and before the
+        envelope is named.
 
-        The attacker's identity is present in ``included`` and verifies against
-        the attacker's own key. Under a peer that kept the wire key as an
-        address, this is an accepted request attributed to the victim.
+        ⚠ **This arm got STRICTLY STRONGER and the old row still matters** — see
+        :meth:`test_the_resolution_miss_is_still_there_underneath`. A detection
+        at the boundary and a miss at the resolver are two layers, and only this
+        pair says both are present.
         """
         envelope, victim_identity = await _authenticated_envelope(peer, peer.keypair)
         attacker = Keypair.generate()
@@ -365,29 +409,30 @@ class TestTheAuthorForgery:
         )
         # File it under the VICTIM's hash — the attacker controls the map key.
         attacker_hash = create_identity_entity(attacker).compute_hash()
-        received = await _through_the_wire(
-            forged, rekey={attacker_hash: victim_identity.compute_hash()},
-        )
-
-        result = verify_request_integrity(received, local_peer_id=peer.peer_id)
-        assert result.valid is False, (
-            "the author forgery was ACCEPTED — the peer resolved the author "
-            "through a wire-supplied address it never verified (§1.8), and "
-            "attributed the attacker's signed request to the victim"
-        )
-        assert result.error_code == "authentication_failed", (
-            f"§5.2a assigns the author row the AUTH class (401); got "
-            f"{result.error_code!r}. The row takes the class of the lookup it "
-            f"corrupts, not of the check that detects it"
+        with pytest.raises(HashValidationError) as refusal:
+            await _through_the_wire(
+                forged, rekey={attacker_hash: victim_identity.compute_hash()},
+            )
+        assert "mis-keyed" in str(refusal.value), (
+            "the refusal is not the key binding — this arm must fail because "
+            f"the KEY lies, not for some other reason: {refusal.value}"
         )
 
     @pytest.mark.asyncio
-    async def test_the_attacker_identity_really_did_ride_in(self, peer):
-        """The row that makes the refusal attributable.
+    async def test_the_resolution_miss_is_still_there_underneath(self, peer):
+        """⛔ **The (b)-shaped defense, driven with the boundary bypassed.**
 
-        A refusal proves nothing if the forged entity never reached the peer.
-        This pins that the attacker's identity survived ingress intact — so
-        arm 2's refusal is the *resolution* failing, not the transport.
+        The boundary check above is now the first thing that refuses this
+        attack, which is exactly the condition under which a lower defense
+        quietly stops being tested. So this row constructs the received envelope
+        **in process** — the shape a mechanism-(a) peer can never see on a
+        socket — and asserts that the resolver still refuses, because every
+        by-hash index in this tree keys by the entity's own validated
+        `content_hash` and not by anything the wire supplied.
+
+        If someone removes the boundary binding, this row is what keeps the
+        attack from succeeding, and the pair is what tells you which layer
+        caught it.
         """
         envelope, victim_identity = await _authenticated_envelope(peer, peer.keypair)
         attacker = Keypair.generate()
@@ -395,18 +440,32 @@ class TestTheAuthorForgery:
             envelope, victim_identity, attacker, stamp_victim_hash=False,
         )
         attacker_hash = create_identity_entity(attacker).compute_hash()
-        received = await _through_the_wire(
-            forged, rekey={attacker_hash: victim_identity.compute_hash()},
-        )
+
+        # The decoded form a (b) peer would hold: the wire key is gone, so the
+        # pool is addressed by each entity's own validated `content_hash`.
+        received = Envelope.from_dict(forged.to_dict())
 
         assert received.find_included(attacker_hash) is not None, (
-            "the attacker's identity did not survive ingress; arm 2's refusal "
-            "would then be attributable to the transport rather than to the "
+            "the attacker's identity is not in the pool; the refusal below "
+            "would then be attributable to construction rather than to the "
             "address binding"
         )
         assert received.find_included(victim_identity.compute_hash()) is None, (
             "the victim's hash still resolved — the wire key was retained as "
             "an address, which §1.8 calls non-conformant outright"
+        )
+
+        result = verify_request_integrity(received, local_peer_id=peer.peer_id)
+        assert result.valid is False, (
+            "the author forgery was ACCEPTED at the resolution layer — with "
+            "the boundary bypassed the peer resolved the author through a "
+            "wire-supplied address it never verified (§1.8), and attributed "
+            "the attacker's signed request to the victim"
+        )
+        assert result.error_code == "authentication_failed", (
+            f"§5.2a assigns the author row the AUTH class (401); got "
+            f"{result.error_code!r}. The row takes the class of the lookup it "
+            f"corrupts, not of the check that detects it"
         )
 
 

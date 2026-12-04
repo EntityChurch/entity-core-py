@@ -64,6 +64,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer.builder import PeerBuilder
 from entity_core.protocol.framing import ecf_decode, ecf_encode
 from tests.session_helpers import open_established
+from tests.wire_frames import root_entity
 
 
 @pytest.fixture
@@ -134,14 +135,16 @@ class TestTheHashBindingArm:
         # The root being valid is what makes the id available to correlate by,
         # which is the arm N4 says MUST be correlated.
         payload = ecf_encode({
-            "root": {
-                "type": "system/execute",
-                "data": {
-                    "request_id": "req-n4-correlated",
-                    "uri": "entity://x/system/tree",
-                    "operation": "get",
-                },
-            },
+            # ⚠ The root is HASHED, and that is the row's precondition rather
+            # than tidiness: §5.2a makes the id available *"exactly when the
+            # root decoded and only an included entry is bad"*, so a root with
+            # no `content_hash` is refused for its own sake (arch F119) and
+            # never reaches the arm this row is about. It used to be unhashed.
+            "root": root_entity("system/execute", {
+                "request_id": "req-n4-correlated",
+                "uri": "entity://x/system/tree",
+                "operation": "get",
+            }),
             "included": {
                 b"\x00" + b"\xaa" * 32: {
                     "type": "system/peer",
@@ -172,14 +175,16 @@ class TestTheHashBindingArm:
         """
         _peer, port = listening_peer
         payload = ecf_encode({
-            "root": {
-                "type": "system/execute",
-                "data": {
-                    "request_id": "req-n4-correlated",
-                    "uri": "entity://x/system/tree",
-                    "operation": "get",
-                },
-            },
+            # ⚠ The root is HASHED, and that is the row's precondition rather
+            # than tidiness: §5.2a makes the id available *"exactly when the
+            # root decoded and only an included entry is bad"*, so a root with
+            # no `content_hash` is refused for its own sake (arch F119) and
+            # never reaches the arm this row is about. It used to be unhashed.
+            "root": root_entity("system/execute", {
+                "request_id": "req-n4-correlated",
+                "uri": "entity://x/system/tree",
+                "operation": "get",
+            }),
             "included": {
                 b"\x00" + b"\xaa" * 32: {
                     "type": "system/peer",
@@ -297,15 +302,11 @@ class TestTheTeeth:
         """
         _peer, port = listening_peer
         payload = ecf_encode({
-            "root": {
-                "type": "system/execute",
-                "data": {
-                    "request_id": "req-well-formed",
-                    "uri": "entity://x/system/tree",
-                    "operation": "get",
-                },
-            },
-            "included": {},
+            "root": root_entity("system/execute", {
+                "request_id": "req-well-formed",
+                "uri": "entity://x/system/tree",
+                "operation": "get",
+            }),
         })
         response = await _send_frame_and_read(port, payload)
         assert response is not None, (

@@ -12,6 +12,70 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐⭐ **DRIVE A SIBLING'S CODE TABLE IN FULL AT YOUR OWN SEAT. PORTING THEIR FIX LIST
+  IMPORTS THEIR BLIND SPOT.**
+  *2026-10-16, carried-request DRAFT 6 §3 / DRAFT 7 §3's hash-format rows. Enforcement point:
+  `tests/integration/test_closed_wrapper_and_the_name_draft7.py` parametrizes the whole
+  table, including the `included`-**key** member no cohort row drives.*
+  One code table, three implementations, **three different members wrong, and no seat's fix
+  list predicted another's**:
+  | seat | the member it had wrong |
+  |---|---|
+  | go | a non-minimal format varint read as a one-byte code → `unsupported_content_hash_format` where the value is not a hash at all |
+  | rust | an unsupported format flattened into `invalid_request` at the entity |
+  | **py** | an unsupported format on the **`included` key** → `hash_mismatch` |
+  go's packet told us *"check you read the varint before you look the code up"* — we had, since
+  `Y-2`, so the hint found nothing here. `entity-core-rust` drove the **whole table** instead
+  of taking go's list, found the complement of go's defect, and in writing it up named the
+  member that found ours.
+  ⚠ **And no row in the cohort can see our member**: go's check varies the root's
+  `content_hash`, and nothing varies an `included` key's format. **A sibling's hint finds a
+  sibling's class of defect.** The table is the unit of work, not the diff.
+  ⭐ **The reciprocal is the reporting rule**: when you fix a table, publish the *table* you
+  drove and not the *rows you changed*. go published its two changes; the third member was
+  nobody's until rust enumerated.
+
+- ⭐⭐ **A WRONG *REASON* PROPAGATES FURTHER THAN A WRONG *RULE*, BECAUSE A RULE GETS BUILT AND
+  MEASURED AND A REASON ONLY GETS QUOTED.**
+  *2026-10-16, F122 — arch's stated reason for the empty-`included` rule. `entity-core-rust`'s
+  `ROUTING-2026-10-16-a` §5 is where this is named; collected here because the mechanism is
+  general and the next instance will not be about `included`.*
+  §12d justified *"`included` is present only when it has entries"* with *"no request meets it
+  honestly, since every request carries its author's signature in `included`."* **False** —
+  `renew`, `ping` and an unauthored read have no author, and all three implementations send
+  all three. keystone found it; go widened it from `renew` to the whole class; this seat
+  confirmed it at a reference implementation.
+  **The rule survived its own false premise intact**, because the sound reason was available
+  and better: *one value, one encoding* — ECF's own principle applied to the wrapper, which
+  holds whether or not any honest request carries an `included` map.
+  ⛔ **rust had copied the false reason into three places** — a decoder comment, a gate row and
+  a packet draft — and caught it by reading **py's** tree rather than their own. ⭐ **And go's
+  relay had it RIGHT while the ruling it relayed had it wrong**, so the relay was the better
+  source than its source.
+  **The habit: a ruling's *because* clause gets the same check as its *MUST*.** A `MUST` is
+  tested by a row; a *because* is tested by nobody, and it is the half that gets quoted into
+  the next three documents.
+
+- ⭐⭐ **BUILD THE RULING, FILE THE COST — AND IF A SECOND SEAT FILES THE SAME COST
+  INDEPENDENTLY, SAY SO, BECAUSE THAT IS THE ARGUMENT.**
+  *2026-10-16, `SA-PY-96` and rust's `-16-a` §7 on the closed wrapper. Enforcement point:
+  none as a check — this is a posture for a filing that does not dispute its ruling.*
+  DRAFT 7 closes the frame's wrapper, and §12d answers the open-typing objection correctly
+  (§2.10 governs `data`, *because the hash covers it*; the wrapper is covered by nothing). We
+  concurred, built it, and filed the cost the ruling's own table does not price: the check runs
+  **before establishment**, so a wrapper field can never be negotiated and its failure mode at
+  an unupgraded peer is an unnameable `400` — a timeout with no code anywhere.
+  ⭐ **rust reached the same conclusion from the same text with neither seat having read the
+  other**, and stated the mechanism more sharply: the new field enters the **name**, so a
+  pre-revision peer computes a different name and *both sides answer and neither accepts*. So
+  *emit first, enforce second* — the transition pattern that same proposal relies on for §3a,
+  K-1 and K-2 — is unavailable for the wrapper.
+  **Two independent derivations of a cost is a different artifact from one seat's objection**,
+  and it is worth a sentence in the packet: it moves the filing from *a preference we hold* to
+  *a property of the ruling*. ⚠ **And a filing that disputes nothing still needs its ask to be
+  answerable** — ours offers a fifth alternative (put the unmodelled wrapper keys in the name)
+  precisely so arch has something to accept or refute rather than a concern to note.
+
 - ⚠ **`docs/STATUS.md` IS DECLARED `[[doc]]` AND PUBLISHES, AND IT CARRIES ~118 INTERNAL
   SHA CITATIONS — WHICH IS ~118 CITATIONS THAT RESOLVE TO NOTHING FOR A PUBLIC READER.**
   *Found 2026-10-12 while adding a revision-11-14 entry. Enforcement point that EXISTS and is

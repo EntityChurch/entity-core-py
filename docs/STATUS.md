@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-15 · public: v0.8.0 (master)_
+_Updated: 2026-10-16 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-15 at `5495 passed, 75 skipped in 127.07s`, 0 failures.** The skips are
+measured 2026-10-16 at `5570 passed, 75 skipped in 151.64s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,135 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Carried-request DRAFT 6 and DRAFT 7 are built, the gate is green, and three defects were ours (2026-10-16)
+
+**Four commits**, in the order the cohort asked for: the **encoder** first, because it was an
+interop stop; then **DRAFT 6 + DRAFT 7 whole**; then the defect the cohort gate found; then the
+one a sibling implementation's review found. *(This file publishes, so it cites no internal
+commit — [ADR-0012] Am. 1: public history is authored fresh at the release boundary, so a `dev`
+sha resolves to nothing for a public reader. The shas are on the internal trackers.)*
+
+**The cohort gate: `1768 · 1753 P · 14 W · 0 F · 1 S @ core-go `3c97d6a``**, passes 1, 1b, 2,
+3 and 4 all exit 0 — **seven of eleven ran** (5 is a Go-only flag, 6 is `plain`, 8 is `tls13`;
+none built here). All three of go's new rows PASS, including
+`session_broken_copy_refusal_names_the_copy`, which is F120 itself — the finding the whole
+DRAFT 6 name exists for. PASS 7 is exit 1 on the **six go already attributed to us**: five
+route/relay rows and `odr3`'s S-10 binding, pre-existing and the next work here.
+
+⭐ **go's harness fix is confirmed.** `validate-complete.sh` keyed `--temporary-plaintext` on
+the target's **language**, so a session-only py peer could not be measured at all and last
+round's number came from a `/tmp` copy with one line changed. At `3c97d6a` the flag is gone.
+**This round's number is go's to produce, unmodified** — the first time that has been true
+since the session landed.
+
+### What the drafts changed here
+
+- **`request` names the ENVELOPE, not the root.** SHA-256 over the ECF array
+  `[root.content_hash, k1, k2, …]`, keys in ECF §1.3 (length-first) order, issued by the
+  admission boundary and nowhere else — and **only** after the frame established: canonical
+  whole-frame, the root is an entity, every hash binds. Short of that a refusal carries no
+  `request` at all. **Three readings this peer had shipped are withdrawn** — F112, F114's
+  id-only match, and F117 — because `request` over the root alone does not cover `included`,
+  so a copy of a request with its author's signature altered carried the honest request's name
+  and its refusal ended the honest request's wait (F120).
+- **The frame's wrapper is closed.** `root` and, only with entries, `included`; each entity map
+  directly in it holds `type`, `data`, `content_hash`. Keys match on their encoded bytes.
+  Scoped to the frame's own wrapper — **an envelope inside `data` stays open** (§2.10), which
+  is `ext/inbox`'s whole mechanism and the one thing the check must not break.
+- ⭐ **go's known-answer vector for the name reproduces here, first run**, from entities hashed
+  locally rather than from go's published intermediates. With keystone's K-29-2 that is three
+  independent constructions, which is what turns it from go's value into the cohort's.
+
+⛔ **Three defects of our own, and each was found by a different instrument.**
+
+| # | defect | what found it |
+|---|---|---|
+| D-1 | **arch's F119 was LIVE: a root with NO `content_hash` was admitted and RUN.** The hash check read `if root.get("content_hash")`, so the conditional read as caution and *was* the fail-open — an unhashable root cannot be signature-verified against anything | building DRAFT 6 §3's code ladder |
+| D-2 | **§4.11 arm (f) was driven for one cause of five.** `HashValidationError` is not a `FramingError` and never got 0.8.2.25's `(status, code, stream_synchronized)` triple, so the serve loop read a default **False** and **closed the connection** after emitting arm (d)'s coded frame | **go's gate**, whose new row pipelines frames behind the refusal. Our suite was 5,540 green |
+| D-3 | **an `included` KEY under a format we do not run answered `hash_mismatch`**, where DRAFT 6 §3 says *"a `content_hash` **or key**"* → `unsupported_content_hash_format` | **rust's packet**, which drove the whole table at its own seat rather than porting go's fix list |
+
+⚠ **And the gate's first run was 3 F that were ONE defect.** D-2 killed the session; the two
+rows after it on the same connection reported *"connection reset by peer"* and *"write: broken
+pipe"*. **Read the first failure in each category before counting** — our own standing rule,
+earning its keep again.
+
+⭐ **THREE SEATS, THREE DIFFERENT WRONG ANSWERS ON ONE CODE TABLE, AND NO SEAT'S FIX LIST
+PREDICTED ANOTHER'S.** go read a non-minimal format varint as a one-byte code; rust flattened
+an unsupported format into `invalid_request` at the entity; py answered `hash_mismatch` on the
+key. Each of us had a different member right. **The table is the unit of work, not the diff** —
+and go's row cannot see our member, because it varies the root's `content_hash` and nothing
+varies a key's format.
+
+### py moved from §1.8 mechanism (b) to mechanism (a), and DRAFT 6 forced it
+
+The name is over *every* `included` key and is issued *"only when every listed hash binds"*.
+A peer that **discards** the keys — mechanism (b), which 0.8.2.26 blesses in terms — cannot
+discharge that: naming over unchecked keys is the forgery §12c closes, and naming over each
+entity's own `content_hash` makes the name not a function of the bytes received. **So the wire
+format votes a mechanism the spec says a conformance artifact MUST NOT vote.** `SA-PY-95`.
+
+Two things are now wire-observable differently, and both were routed: a **referenced**
+mis-keyed entry was `401 authentication_failed` by a resolution miss and is now `400
+hash_mismatch` by detection (core §2908 says a check set MUST accept either); an
+**unreferenced** one was ignored and is now refused — **which settles `SA-PY-71`**, go's
+`preadmission_miskeyed_included_refused` having been a coin here for three rounds precisely
+because 0.8.2.26 forbids asserting a refusal on that input.
+
+⚠ **The (b)-shaped defense is kept and still driven**, with the boundary bypassed, in
+`test_resolution_integrity_k1.py`. Deleting a row because a second mechanism now catches its
+attack first is how a defense becomes load-bearing with nothing watching it.
+
+### Filed, and one of them twice over
+
+- **`SA-PY-95`** 🔴 — mechanism (b) is unimplementable under DRAFT 6; ask arch to withdraw it
+  in §1.8 item 1 itself, and to re-scope the check-set prohibition that has no constituency
+  left.
+- **`SA-PY-96`** 🔴 — §12d's answer to the open-typing objection is **right** and we built it;
+  what its table does not price is that the check runs **before establishment**, so the wrapper
+  can never be extended and a future field's failure mode at an unupgraded peer is an
+  unnameable `400`, i.e. a timeout with no code anywhere. ⭐ **`entity-core-rust` reached the
+  same conclusion independently** from the same text, neither seat having read the other, and
+  stated the mechanism more sharply: the new field enters the **name**, so *emit first, enforce
+  second* — the pattern this very proposal relies on for §3a, K-1 and K-2 — is unavailable for
+  the wrapper. Our filing adds a **fifth alternative** the rejection lists do not contain: put
+  the unmodelled wrapper keys in the name, which keeps F120 and F121 closed *and* keeps
+  MUST-ignore at the wrapper.
+- **F122 confirmed at a reference implementation** — arch's stated reason for the
+  empty-`included` rule is false for a whole class (`renew`, `ping`, an unauthored read), and
+  this seat is the third witness after keystone's two spike peers. The rule is right; only its
+  *because* needed replacing. We support go's Q-4 and Q-5.
+
+### The ratchet
+
+- **`tests/unit/test_every_refusal_declares_its_stream_disposition.py`** is new and is the
+  structural half of D-2: it reads the class hierarchy and requires every refusal type to
+  declare its `(status, code, stream_synchronized)`, so a sixth cause fails before anyone has
+  to invent a frame that drives it. The behavioural half — the arm-(f) row — is parametrized
+  over all five causes.
+- **`tests/wire_frames.py`** is new. Every probe that drove the decode boundary built its frame
+  as a literal, and **all of them wrote `included: {}` and an unhashed root** — so each was
+  scoring the fixture. go fixed the identical literal in their own probe the same week.
+- **The send side runs the same closed-wrapper predicate the receive side does**, because a bad
+  wrapper is refused with no name and therefore presents as a timeout at the far end. It caught
+  `Entity.to_dict`'s top-level **`uri`** — a key §1.1's three-member grammar does not have,
+  reachable from ordinary local construction.
+- Three memory entries in `TESTING-FIXTURES-AND-MUTATION.md` and three in
+  `FILING-AND-ARGUING-UPSTREAM.md`; `INDEX.md` re-measured at **218**.
+
+### Open after this round
+
+- **`odr3`'s S-10 binding** — go's `-15-i` §4: this peer files a stranger's signature at the
+  **destination's** slot where a signature binds only at its signer's. A **security** defect,
+  and the first work next session.
+- **The five PASS 7 route/relay rows** — ours, bisected, after `odr3`.
+- **`registry/revoke-request` declares and sends `issued_at`** where `EXTENSION-REGISTRY`'s
+  replay-defense section omits it. go is right and it is ours.
+- **Two `connect.py` sites leave `request_id` to *"the caller"*** and neither go nor we have
+  traced those callers.
+- **`plain` is unbuilt** and is a MAY; a day's work, and it would make three bindings carry one
+  set of layer A and S checks.
+- **`SA-PY-95` and `SA-PY-96` are open upstream.** The remaining 14 census warns are unchanged.
 
 ## All three post-session drafts are built, and the round's own measurements found six defects (2026-10-15)
 

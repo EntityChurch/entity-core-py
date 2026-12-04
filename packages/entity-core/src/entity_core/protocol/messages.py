@@ -166,67 +166,6 @@ def execute_root_decode_defect(data: Any) -> str | None:
     return None
 
 
-def recomputable_root_hash(root: Any) -> bytes | None:
-    """The `request` a pre-admission refusal names (§3a, **F117**), or ``None``.
-
-    > **Carried-request DRAFT 4, F117.** *"**A root whose content hash the
-    > responder can compute, under the format received, is named by that
-    > hash**, whatever it is refused for: its encoding, its hash, fields that
-    > do not type as an EXECUTE, a required member missing. … A root whose hash
-    > **cannot** be computed but whose `request_id` was read is refused with
-    > `request_id` and no `request`."*
-    >
-    > *"A response names its request by the strongest name the responder holds.
-    > The hash matches exactly the bytes the author sent and needs no *exactly
-    > one* test; the `request_id` match is the fallback for a root no one can
-    > hash, **never a second way to name one that can be**. One rule instead of
-    > a judgement of how far a frame decoded."*
-
-    ⛔ **F117 WITHDREW the reading this seat shipped first**, which was DRAFT
-    3's F114: name the hash when the root decoded *as an EXECUTE*, and fall to
-    `request_id` otherwise. go and keystone's spike read it the same way, and
-    arch replaced all three with one rule. The old reading made the naming
-    depend on **how far a frame decoded** — a judgement each seat made
-    differently, and go's `session_undecoded_root_refused_with_request_id`
-    still asserts it.
-
-    **The predicate is simply "can this be hashed":** a `type` string and a
-    `data` value. ``None`` is a root that never became an entity at all, which
-    is the fallback arm and, at this seat, is only reachable for a root with no
-    `type` — see `SA-PY-93` for why the arm may be empty in practice.
-
-    ⚠ **Hashed under the root's CLAIMED format**, read off the format byte of
-    whatever `content_hash` it presented. *"Under the format received"* — a
-    refusal naming a hash computed under some other format names a value the
-    caller computed for nothing, and the format byte is the one part of a
-    failed `content_hash` that is still information (§1.2).
-
-    ⚠ **Recomputed, never read off `content_hash`.** On the path this rule
-    exists for, the frame was refused *because* a hash did not bind, so the
-    carried value is precisely the one not to trust. The two agree everywhere
-    else, which is exactly why reading the field would pass every test but the
-    one that matters. (rust found the same shape at its own naming sites and
-    says so in its `-15-b` §3.)
-    """
-    if not isinstance(root, dict):
-        return None
-    root_type = root.get("type")
-    root_data = root.get("data")
-    if not isinstance(root_type, str) or root_data is None:
-        return None
-    claimed = root.get("content_hash")
-    algorithm = (
-        claimed[0] if isinstance(claimed, (bytes, bytearray)) and claimed else None
-    )
-    try:
-        return compute_content_hash(root_type, root_data, algorithm)
-    except Exception:
-        # Best-effort by construction: these bytes are untrusted and the
-        # connection may be closing. A root that cannot be hashed names
-        # nothing, which is F117's fallback arm, not a failure to report.
-        return None
-
-
 def readable_request_id(data: Any) -> str:
     """The `request_id` a refusal of an undecodable root can correlate by.
 

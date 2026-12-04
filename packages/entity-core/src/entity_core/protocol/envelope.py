@@ -31,17 +31,51 @@ class Envelope:
 
     root: dict[str, Any]
     included: list[dict[str, Any]] = field(default_factory=list)
+    #: ⭐ **§3a / carried-request DRAFT 6 — this envelope's `request` name**, set
+    #: by :func:`entity_core.protocol.framing.admit_decoded_frame` and **only**
+    #: there, because that is the one site that has both the wire `included`
+    #: keys and the verdict that every one of them binds. ``None`` on every
+    #: locally-constructed envelope and on every received frame that did not
+    #: establish: *"short of that, the response carries no `request`."*
+    #:
+    #: ⚠ Excluded from equality: it is a property of the bytes a frame arrived
+    #: in, not of the envelope's content, and two envelopes with one name are
+    #: one envelope precisely because the name is derived.
+    name: bytes | None = field(default=None, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization.
 
         Per spec §4.5: included is a map keyed by hash bytes (33 bytes).
 
+        .. rubric:: ⛔ `included` IS OMITTED WHEN EMPTY, AND THIS WAS AN INTEROP STOP
+
+        > **Carried-request DRAFT 7 §12d (F121, found by arch).** *"`{root}` and
+        > `{root, included: {}}` have one name and are two envelopes. **`included`
+        > is present only when it has entries.**"*
+
+        This encoder wrote the key unconditionally, under the comment *"always
+        include `included` for wire compatibility"* — a sentence with no spec
+        behind it that was true of nothing. Under DRAFT 7 the frame's wrapper is
+        closed, so a go peer at `8dab8b9` **refuses every request this peer sent**
+        with a no-name `400`, and a go caller **discards every response**: the
+        caller then waits to its own deadline, so the symptom is a timeout on
+        every row rather than a coded refusal. go read it off our source and put
+        it first in `ROUTING-2026-10-16-d` §0 item 2 — *"go↔py does not work
+        until that one encoder changes."* rust omitted it all along.
+
+        ⚠ **arch's stated reason for the rule is false, and that is F122** —
+        *"no request meets it honestly, since every request carries its author's
+        signature in `included`"*. `renew`, `ping` and an unauthored read have no
+        author and so nothing to carry; this peer sends all three. The **rule**
+        is right and uniform (one value, one encoding — ECF's own principle
+        applied to the wrapper); only the reason needed replacing, and go carries
+        that to arch as Q-4.
+
         Returns:
             Dictionary suitable for CBOR serialization.
         """
         result: dict[str, Any] = {"root": self.root}
-        # Always include 'included' for wire compatibility
         if self.included:
             # Convert list to dict keyed by hash bytes for wire format
             # Per spec §4.5: hash on wire is bytes (algorithm byte + digest)
@@ -63,8 +97,6 @@ class Envelope:
                     wire_entity["content_hash"] = h
                     included_dict[h] = wire_entity
             result["included"] = included_dict
-        else:
-            result["included"] = {}
         return result
 
     @classmethod

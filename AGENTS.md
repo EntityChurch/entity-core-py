@@ -100,7 +100,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**212 entries** (measured 2026-10-15; `INDEX.md` carries the per-file counts and the one command
+**218 entries** (measured 2026-10-16; `INDEX.md` carries the per-file counts and the one command
 that reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones that
 become one. The near-term native candidate is the encoding
@@ -131,7 +131,7 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-15: `5495 passed, 75 skipped in 127.07s`, exit 0.**
+**Measured on a warm image, 2026-10-16: `5570 passed, 75 skipped in 151.64s`, exit 0.**
 A cold run adds the image build. **The 75 skips are `tests/interop/` with no sibling peer
 running, plus the rows that only asserted live `http`** — which the cohort's C-16 ruling
 withdrew, so they skip rather than lie. That is the expected state for a plain `make test`, and
@@ -144,7 +144,7 @@ Judge a change by the ruff **delta** (`ruff check . --statistics`, ≤ 0) and by
 *(This read "the green gate" for months. It was never true.)*
 
 ⚠ **A local `uv run pytest tests/ --ignore=tests/interop` reports a different number**
-(`5508 passed`, 2026-10-15), and neither is wrong: some `tests/interop/` rows find a peer on
+(`5583 passed`, 2026-10-16), and neither is wrong: some `tests/interop/` rows find a peer on
 this host and run, which the container cannot reach. **Cite the container number — `make test`
 is the gate.**
 

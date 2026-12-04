@@ -1,4 +1,4 @@
-"""§1.8 ``DR-5`` (0.8.2.26) — the ingress census mechanism (b) owes.
+"""§1.8 ``DR-5`` (0.8.2.26) — the ingress census this peer owes.
 
 .. rubric:: Why this file exists, and why nobody routed it here
 
@@ -6,8 +6,8 @@
 
 * **(a)** inspect every entry as the wire map is accepted — `entity-core-go`;
 * **(b)** discard the wire keys, so there is no key to inspect and an
-  *unreferenced* mis-keyed entry is **not represented at all** — `py`, whose
-  ``Envelope.from_dict`` keeps a **list** (``envelope.py``).
+  *unreferenced* mis-keyed entry is **not represented at all** — which `py`
+  chose, and **no longer is**: see the DRAFT 6 rubric below.
 
 `DR-4` rules **in favour of (b)** and forbids a conformance check from
 asserting a refusal on that input. `DR-5` is the **cost** of the same choice,
@@ -31,6 +31,26 @@ marked as costing nothing. That is the standing hearsay law on its
 **retraction-round** axis — *the seat that built the thing a delta concerns
 is the seat the "—" is most expensive for* — with a **blessing** rather than
 a withdrawal as the carrier.
+
+.. rubric:: ⭐ py IS MECHANISM (a) NOW, AND THIS FILE STILL BINDS
+
+Carried-request **DRAFT 6** computes an envelope's name over *every* ``included``
+key and issues it *"only when every listed hash binds"* — which a peer that
+discards the keys cannot discharge, so (b) became unimplementable and py moved.
+That is `SA-PY-95`, and the move is at ``framing._validate_envelope_hashes``.
+
+**Everything below is unchanged, and the reason is worth stating**: ``DR-5``'s
+arithmetic is about having **N ingresses**, which is a property of this peer's
+transports — TCP, the HTTP server, the HTTP client — and not of the mechanism it
+picked. *"N−1 of N is wire-indistinguishable from N of N"* holds for the tag
+policy, the non-map arm, the whole-frame canonical check and now the closed
+wrapper exactly as it held for the key binding. Deleting the census because its
+original motivation moved is how a control becomes decoration.
+
+⚠ **One claim below DID become false and is corrected in place** — the
+mis-keyed case is no longer *"a thing py cannot represent"*; it is refused, and
+``test_closed_wrapper_and_the_name_draft7.py`` is where that is driven on a
+socket.
 
 .. rubric:: What the census found
 
@@ -100,6 +120,7 @@ from entity_core.protocol.framing import (
     ecf_encode,
 )
 from entity_core.utils.ecf import compute_ecf_hash
+from tests.wire_frames import root_entity
 
 _PACKAGES = pathlib.Path(__file__).resolve().parents[2] / "packages"
 
@@ -181,7 +202,7 @@ class TestTheIngressesAreEnumerated:
         assert not unaccounted, (
             "these modules decode untrusted CBOR and do NOT route it through "
             f"`admit_decoded_frame`: {unaccounted}. §1.8 DR-5 (0.8.2.26): py "
-            "is mechanism (b), so the validation pass is owed at EVERY "
+            "has N envelope ingresses, so the validation pass is owed at EVERY "
             "ingress and 'N−1 of N is wire-indistinguishable from N of N'. "
             "Either route it through the shared admission function, or add it "
             "to `_NON_ENVELOPE_DECODERS` with the argument for why it is not "
@@ -257,9 +278,14 @@ class TestTheSharedAdmissionActuallyRefuses:
         from cbor2 import CBORTag
 
         with pytest.raises(NonCanonicalEcfError) as exc:
-            admit_decoded_frame({"root": {"type": "t", "data": {
+            # ⚠ The root is hashed so this row refuses for the TAG and not for
+            # a missing `content_hash` (arch F119's row, added at DRAFT 7).
+            # `Entity` hashes the tagged `data` as given, so the frame is
+            # hash-sound and non-canonical, which is the only input that can
+            # tell the two checks apart.
+            admit_decoded_frame({"root": root_entity("t", {
                 "x": CBORTag(0, "2026-01-01"),
-            }}})
+            })})
         assert exc.value.status == 400
         assert exc.value.code == "non_canonical_ecf"
         # The frame was consumed whole, so §9 arm (f) binds it and the close
@@ -268,14 +294,19 @@ class TestTheSharedAdmissionActuallyRefuses:
 
     def test_a_mis_stamped_included_entry_is_refused(self):
         """A REFERENCED-or-not entry whose own bytes do not hash to its own
-        claimed `content_hash`. This is the §1.8 check both mechanisms owe —
-        distinct from the mis-KEYED case `DR-4` rules mechanism-shaped, which
-        py cannot even represent (the wire key is discarded at decode)."""
+        claimed `content_hash`. This is the §1.8 check **both** mechanisms owe.
+
+        ⚠ Distinct from the mis-**KEYED** case `DR-4` rules mechanism-shaped.
+        That used to be *"an input py cannot represent"*, because the wire key
+        was discarded at decode; since DRAFT 6 py binds the key, so the input is
+        representable and refused — driven on a socket in
+        `test_closed_wrapper_and_the_name_draft7.py`.
+        """
         ent = self._entity()
         ent["content_hash"] = b"\x00" + b"\xaa" * 32
         with pytest.raises(HashValidationError):
             admit_decoded_frame({
-                "root": {"type": "system/test", "data": {"request_id": "r"}},
+                "root": root_entity("system/test", {"request_id": "r"}),
                 "included": {ent["content_hash"]: ent},
             })
 
@@ -285,13 +316,13 @@ class TestTheSharedAdmissionActuallyRefuses:
 
         ⚠ Uses the WIRE shape — ``included`` is a hash→entity **map**. The
         first draft passed a list, which `Envelope.from_dict` drops to `[]`
-        (mechanism (b) reads `included_raw.values()`), so the control was
-        asserting on an envelope whose entries had silently vanished. A
-        fixture in the wrong shape is a claim about what production sends.
+        (it reads `included_raw.values()`), so the control was asserting on an
+        envelope whose entries had silently vanished. A fixture in the wrong
+        shape is a claim about what production sends.
         """
         ent = self._entity()
         env = admit_decoded_frame({
-            "root": {"type": "system/test", "data": {"request_id": "r"}},
+            "root": root_entity("system/test", {"request_id": "r"}),
             "included": {ent["content_hash"]: ent},
         })
         assert isinstance(env, Envelope)
@@ -318,7 +349,7 @@ class TestTheSharedAdmissionActuallyRefuses:
         from cbor2 import CBORTag
 
         wrapped = CBORTag(55799, {
-            "root": {"type": "system/test", "data": {"request_id": "r"}},
+            "root": root_entity("system/test", {"request_id": "r"}),
         })
         with pytest.raises(NonCanonicalEcfError) as exc:
             admit_decoded_frame(wrapped)
@@ -356,7 +387,7 @@ class TestTheSharedAdmissionActuallyRefuses:
 
         with pytest.raises(NonCanonicalEcfError):
             admit_decoded_frame({
-                "root": {"type": "system/test", "data": {"request_id": "r"}},
+                "root": root_entity("system/test", {"request_id": "r"}),
                 "included": {ent["content_hash"]: ent},
             })
 
