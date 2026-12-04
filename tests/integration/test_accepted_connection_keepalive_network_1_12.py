@@ -249,6 +249,17 @@ async def test_a_dialed_client_answers_an_inbound_keepalive_ping(
     above can discriminate at all: before this, the acceptor's pings went
     unanswered and that row passed for the wrong reason (measured — the
     mutation that counts a loop's own pong as activity did not fail it).
+
+    ⭐ **And this is now `EXTENSION-NETWORK` 1.13's vector, which is this
+    peer's own ask landing.** We routed the gap as an ask rather than an FYI
+    (`ROUTING-2026-10-01-a` §3): the obligation to *answer* `connect:ping`
+    attaches to any end of a full-duplex connection, and §12.1 addressed it to
+    a role that has a handler stack. 1.13 §5.0 generalizes it — *"every end of
+    an established full-duplex connection MUST answer each `connect:ping`,
+    including an end that serves no handlers and runs no loop"* — and names
+    exactly this fixture: a dialing client that serves nothing answers, and is
+    not demoted. Running the loop stays a peer's obligation, which is the half
+    this row deliberately does not assert of the client.
     """
     keypair = Keypair.generate()
     conn = await Connection.connect("127.0.0.1", PORT, keypair)

@@ -89,3 +89,64 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
   **The general form:** a green in-process suite says nothing about packaging. The
   subprocess tests are the only ones that exercise it, so a failure there is a packaging
   claim, not a flake — check `ls .venv/lib/*/site-packages | grep entity` before theorising.
+
+---
+
+## A corrupt `uv` archive-cache entry reports itself as a missing build dependency (2026-10-01)
+
+**`make test` failed at the image build, before a single test ran:**
+
+```
+ModuleNotFoundError: No module named 'packaging.version'
+hint: This error likely indicates that `entity-cli@0.10.0` depends on
+      `packaging.version`, but doesn't declare it as a build dependency.
+```
+
+**The hint is wrong and it is wrong in the expensive direction.** `hatchling` declares
+`packaging>=24.2`; `entity-cli` declares nothing missing; the identical
+`uv sync --frozen --no-dev --all-packages --no-editable` succeeded on the host into a fresh
+env. Following the hint leads to adding a `[tool.uv.extra-build-dependencies]` entry for a
+dependency that is already correctly declared one level down.
+
+**The actual cause: truncated unpacked wheels in the container's `uv` archive cache.** The
+tell is in the exception, not the hint — `No module named 'packaging.version'`, not
+`'packaging'`. The package directory **exists** and its submodule does not, which is what a
+half-written unpack looks like:
+
+```bash
+C=/var/tmp/buildah-cache-1000/<hash>/archive-v0   # the one with builds-v0/ + sdists-v9/
+ls $C/*/packaging          # one entry had 2 files; the good one has 17
+```
+
+Six entries were truncated — `packaging`, `pathspec`, `tomlkit`, `trove_classifiers`,
+`pluggy`, `hatchling`, `editables` — each with a healthy twin in the same cache, so it was one
+truncation event (interrupted build or a full disk), not drift. Removing the named entries
+cleared it; the build then surfaced the **next** corrupt one, so expect to iterate. Two
+sibling directories were already set aside as `*.corrupt-20260823` and `*.aside-20260823`,
+which means buildah has seen this here before.
+
+**Finding them is a one-liner, and the predicate is py-file count, not directory presence:**
+
+```bash
+C=/var/tmp/buildah-cache-1000/<hash>/archive-v0
+for pkg in pathspec tomlkit trove_classifiers pluggy packaging hatchling editables; do
+  for d in $C/*/$pkg; do echo "$pkg $(basename $(dirname $d)): $(find $d -name '*.py'|wc -l) py"; done
+done
+```
+
+⚠ **Do not bulk-`rm` `archive-v0`.** It is shared scratch under `/var/tmp` and a sweep of it
+was (correctly) refused as too broad. Delete the specific entries you can *name and show to
+be truncated*; everything else re-downloads for no benefit.
+
+### Why the `Dockerfile`'s `UV_VERSION` pin exists, and why it did not help
+
+The pin's comment describes **this exact symptom** and attributes it to uv drifting onto
+0.9.30. The pin is in place at `UV_VERSION=0.10.12` and the failure happened anyway — and the
+host reproduced the build *successfully* on the same uv version. **So uv was never the
+variable.** A misleading error message produced a fix one layer away from the cause, and the
+fix then looked like it worked because clearing the image also cleared the cache.
+
+**The transferable rule: when `uv` blames a declaration, check the declaration before you
+believe it.** One `grep` of the named package's `METADATA` for `Requires-Dist` settles it, and
+if the declaration is right the fault is in the cache or the unpack, not in your
+`pyproject.toml`.

@@ -784,6 +784,25 @@ def check_resource_scope(
     if now is None:
         now = int(time.time() * 1000)
 
+    # §5.2 `[MUST]` (0.8.3.19) — the **sibling** of the §6.3 arm in
+    # `check_path_permission`: *"`check_grant_covers` returns DENY on a null or
+    # undecodable capability."*
+    #
+    # `0.8.3.17` guarded the path-level loop and missed this one, and the miss
+    # is structural rather than careless: of the grant loops in core, these two
+    # are the ones whose capability argument **can be absent** — a dispatch-level
+    # check reached before any authority was established, a compute install
+    # reading a caller capability out of `included` that was not there. The
+    # other loops are handed a capability their caller already resolved.
+    #
+    # Same failure mode as the arm it mirrors, and the same reason it is not
+    # "merely defensive": without it `temporal_validity(None, now)` raises
+    # `AttributeError` from the middle of an authorization decision, so the
+    # answer to *"does this grant cover this target"* is decided by whichever
+    # call site happens to catch it.
+    if not isinstance(capability_data, dict):
+        return False
+
     # V7 §PR-8: grant resource patterns canonicalize against the granter's
     # namespace; request targets against the verifier's. Self-issued caps make
     # the two identical (latent), foreign-granter caps make them differ.

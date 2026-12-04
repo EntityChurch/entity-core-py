@@ -322,3 +322,52 @@ class TestANullAuthorityDenies:
         assert check_path_permission(
             NARROW, "get", ALLOWED, PEER, handler_pattern="system/tree",
         ) is True, "the guard denied a well-formed authority"
+
+
+class TestTheSiblingGrantLoopDeniesToo:
+    """§5.2 `[MUST]` (0.8.3.19) — the arm `0.8.3.17` missed.
+
+    `.17` guarded the **path-level** loop; `check_grant_covers` — the
+    dispatch-level one that tests handler + operation + resource together — is
+    its sibling and had no null case until `.19`. py's loop is
+    `check_resource_scope`, and it had the same crash the `.17` arm removed:
+    `temporal_validity(None, now)` raises before any decision is reached.
+
+    **Not scoped to one seat.** arch's earlier relay priced `.19` as *"none in
+    a seat that already refuses the compute handler-target arm on an absent
+    caller capability"*, which is true of the **reachable** call sites here and
+    says nothing about the primitive. The two loops are the only ones in core
+    whose capability argument can be absent, so guarding one of them is the
+    shape of the defect, not a fix for it.
+    """
+
+    def _covers(self, cap, target=ALLOWED) -> bool:
+        from entity_core.capability.checking import check_resource_scope
+
+        return check_resource_scope(
+            cap,
+            handler_pattern="system/tree",
+            operation="get",
+            resource_targets=[target],
+            resource_exclude=None,
+            local_peer_id=PEER,
+        )
+
+    def test_a_null_capability_denies(self) -> None:
+        assert self._covers(None) is False, (
+            "a null capability must DENY at the dispatch-level loop, not raise"
+        )
+
+    def test_an_undecodable_capability_denies(self) -> None:
+        for junk in ("not-a-capability", 42, [], b"\x00" * 33):
+            assert self._covers(junk) is False, (
+                f"an undecodable capability {junk!r} did not DENY"
+            )
+
+    def test_a_real_capability_still_covers(self) -> None:
+        """The control, and it is the row that would catch *"deny
+        everything"* — which at this loop refuses every dispatch the peer
+        receives."""
+        assert self._covers(NARROW) is True, (
+            "the guard denied a well-formed capability"
+        )

@@ -11,6 +11,73 @@ commit that adopted it.
 
 ---
 
+## SA-PY-67 — §1.8 requires forwarding the original bytes; nothing says what a peer owes for the bytes it structurally cannot keep
+
+**Status:** 🟡 **Open — routed 2026-10-01 with the byte-fidelity fix. py preserves the bytes
+of every entity `data` that decodes to a map or an array, and cannot preserve a bare
+scalar's.**
+
+**Sections:** `ENTITY-CORE-PROTOCOL` §1.8 (strict entity fidelity) vs `ENTITY-CBOR-ENCODING`
+§5.4 / §4.11 row (5a), which rules **one** of ECF's six canonical-form rules on receipt
+
+**The ask, in one sentence:** §1.8 says *validate the hash, then trust it; store the original
+bytes; forward them as-is* — so a received entity whose `data` is **not** canonical ECF must
+be admitted; but §4.11 rules only the **tag** arm on receipt, and no row says what a peer owes
+for a non-canonical encoding it is unable to preserve.
+
+### What makes this a real question rather than a tidy-up
+
+It cost a remote DoS and 842 cascaded FAILs on the cohort gate, in this peer, on 2026-10-01
+(`entity-core-go`'s `tree_operations.merge_noncanonical_byte_fidelity`). The defect was ours
+and it is fixed. The *unruled* part is what remains after the fix:
+
+- **Admission is only implied.** A peer that computes the hash from the decoded value refuses a
+  conformant sender with `400 hash_mismatch`, and under §5.2a that refusal **closes the
+  connection**. The refusal is wrong, but nothing states the positive rule — *"a received
+  entity whose `data` is valid CBOR but not canonical ECF MUST be admitted"* — in a sentence a
+  conformance vector can cite. §4.11's tag row is the only on-receipt canonical-form rule in
+  the corpus, and it is the one arm where refusal is correct.
+- **The obligation is not uniform across languages, and nothing acknowledges it.** go and rust
+  decode an entity's `data` into a raw byte slice, so §1.8's three clauses are one mechanism.
+  A decoder that returns native values (`cbor2`, and every dynamic-language binding) has to
+  carry provenance deliberately — and **cannot carry it for a scalar at all**: you cannot
+  attach an attribute to an `int`. py now wraps a map or array `data` in a byte-preserving
+  `dict`/`list` subclass; a `data` that is a bare non-minimally-encoded integer still
+  round-trips to different bytes.
+
+### The two questions, in the order they matter
+
+1. **Does any conformance vector carry an entity whose `data` is a bare scalar in a
+   non-canonical encoding?** If yes, the gap is a live divergence and the remedy here is a
+   side channel on the entity model plus a wire-dict key — invasive, but bounded. If no, say so
+   normatively, because *"no vector drives it"* and *"it is admissible"* are different claims
+   and only one of them is a rule.
+2. **Is a peer that cannot preserve the bytes permitted to refuse, and with what code?**
+   `hash_mismatch` is the code it reaches for today and it is a lie: the hash is correct for the
+   bytes that arrived. If refusal is permitted at all it needs its own §4.11 row; if it is not,
+   §1.8 should say that preservation is a MUST with no escape, which tells a clean-room
+   implementer in a dynamic language that the entity model needs a raw slot **before** they
+   discover it as a DoS.
+
+### What we did in the meantime
+
+`ecf_decode` wraps the `data` of every map carrying both `type` and `data` siblings in a
+`RawDict` / `RawList` holding its exact wire bytes, and `ecf_encode` writes that provenance
+back out verbatim (`packages/entity-core/src/entity_core/utils/ecf.py`). Keyed on the shape,
+so the frame's root, its `included`, and a `source_envelope` nested inside a `params` field are
+all covered by one derivation. The scalar residual is pinned by
+`tests/unit/test_ecf_raw_byte_fidelity_1_8.py::TestTheDecodePreservesTheBytes::
+test_a_scalar_data_value_is_left_alone` so it is a recorded decision rather than a surprise.
+
+### Cross-impl question worth asking with it
+
+**Neither sibling has to decide this, which is why it is unruled.** A vector that drives a
+non-canonical *scalar* `data` would be green in go and rust and red here — and the first run of
+the map-shaped version of exactly that vector took this peer's whole pass 1 down. Worth
+measuring what the corpora actually contain before ruling, in either direction.
+
+---
+
 ## SA-PY-66 — §4.11 row (5a) says *"in a data-field position"*; ECF §6.3 forbids tags **at any depth**, and the two widths differ on a real input
 
 **Status:** 🟡 **Open — routed with 0.8.2.26's absorption. py implements the WIDER refusal

@@ -10,6 +10,61 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- **§1.8's "store the original bytes" is a DECODER requirement here, and in a language where
+  the decoder hands back a native value it is the only place it can live.** *Candidate,
+  2026-10-01 — one defect, 842 cascaded FAILs on the cohort gate, found by `entity-core-go`'s
+  first fully-armed run of this peer.* `cbor2` decodes a non-canonically-encoded value to the
+  same native object a canonical encoder would produce: `{"v": 1}` written with the `1` as
+  `0x18 0x01` decodes to `{"v": 1}`, and re-encoding it yields `0xA1 0x61 0x76 0x01` — different
+  bytes, different content hash. So *validate-on-receipt* computed **our** digest of **their**
+  value and answered `400 hash_mismatch` to a conformant sender, and §5.2a's coded refusal
+  **closes the connection**, so one legitimate request ended the session for everything after it.
+  A remote DoS reachable by any peer holding an ordinary grant.
+  **go and rust do not have to decide this.** Both decode an entity's `data` into a raw byte
+  slice and keep it, so "the original bytes" is a language event they get for free. py is the
+  seat where it has to be carried deliberately — and that asymmetry is a finding about the
+  spec's implementability, not a local inconvenience: §1.8 states three clauses (validate then
+  trust · store the original bytes · forward as-is, MUST NOT re-serialize) and all three are
+  one clause in a typed language and three separate mechanisms here.
+  **The shape of the fix is the transferable part:** a `dict`/`list` **subclass** (`RawDict` /
+  `RawList`) carrying `raw_cbor`, created by `ecf_decode` and honoured by `ecf_encode`.
+  Because the wrapper *is* a dict, no handler, index, matcher or test changed — and because
+  hashing goes through the encoder, receipt validation and forward-as-is both became the
+  sender's bytes with no second entity model. **Keyed on the SHAPE (`type` + `data` siblings),
+  never on a list of positions**: the frame's root and `included` are entity-shaped, and so is a
+  `source_envelope` nested in a `params` field, which is the ingress a census of decoder call
+  sites structurally cannot see (`DR-5`).
+  **Residual, stated rather than hidden:** a `data` value that is a bare **scalar** keeps no
+  provenance — you cannot attach an attribute to an `int`, and the id-keyed range table is
+  ambiguous for interned values. Closing it needs a side channel on `Entity` and a wire-dict
+  key, i.e. the invasive design the subclass avoided. Pinned by
+  `test_ecf_raw_byte_fidelity_1_8.py::test_a_scalar_data_value_is_left_alone` and routed to the
+  cohort as a question about vector coverage, because the same input shape is the same DoS.
+  Enforcement point: `tests/unit/test_ecf_raw_byte_fidelity_1_8.py` (16 rows, both controls) and
+  `tests/integration/test_merge_byte_fidelity_and_nul_path_1_8.py` (the cohort vector end to end
+  over a socket).
+
+- **"A detail block is not run order" — and a diagnosis that lands only in `STATUS.md` has to
+  be re-derived, by the same seat, on the same two checks.** ***RATIFIED*** — *second instance,
+  2026-10-01, the first being 2026-09-16.* A routed report named the failing check as
+  `extract_malformed_path_total` ("a remote DoS on a NUL-byte path"), and both times the NUL path
+  was **already correctly refused `400`**: the connection had been killed 18 checks earlier by
+  `merge_noncanonical_byte_fidelity`. A `write: broken pipe` is reported against the request that
+  **discovered** the dead socket, not the one that closed it — so in any cascade the detail block
+  names a bystander, and the `RUN`/`FAIL` sequence is the only thing that names the cause.
+  **The 2026-09-16 session got this exactly right and wrote it in `docs/STATUS.md`**, where it
+  was true, specific, and invisible to the session that needed it — the next run of the same
+  gate re-derived the whole thing from the log. *A diagnosis is durable only where its subject
+  lives.* That is why this one is a test file whose docstring carries the finding, not a
+  paragraph in a status entry.
+  **The check:** before accepting any cross-impl report that names a failing check, `grep -n`
+  the check name in the log and read the **first** FAIL in its category, plus the message of the
+  one after it (`connection reset` / `EOF` / `blocked: depends on` are cascade markers, not
+  findings). Enforcement point: `tests/integration/
+  test_merge_byte_fidelity_and_nul_path_1_8.py` — both arms in one file, with the NUL arm
+  asserting the connection *survives*, so the bystander can never again be mistaken for the
+  cause here.
+
 - **A detector must name the class YOUR codec mints, and the public name is the wrong one.**
   *Candidate, 2026-09-16 — found by a discipline row, not by the wire rows.* `cbor2.CBORTag`
   **is** `_cbor2.CBORTag`, the C extension's class. `ecf_decode` deliberately goes through the

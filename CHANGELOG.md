@@ -37,7 +37,42 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-Nothing yet. Development lands on `dev`; `master` carries the last release.
+_Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.18`; wire identifier
+`entity-core/1.0`, V7 §8.4)._
+
+**The 0.8.3 line is absorbed.** Unreleased and already breaking on the wire: the connect
+refusal order changes which `(status, code)` a refused handshake answers, and two 403 codes
+change which failure a caller is told about.
+
+- **Connect refusals follow §4.7's total order** (`0.8.3.5`/`.10`/`.14`/`.16`). The key-type
+  gate moves below `protocols` and `hash_formats`; §4.6's proof-of-possession steps emit the
+  lowest-numbered failing step's code; an unimplemented connect operation answers
+  **`501 unsupported_operation`** rather than `400 invalid_request`; an absent `nonce` field
+  and an undecodable `peer_id` are structure (`400 invalid_request`) rather than
+  authentication failures; a `peer_id` whose `hash_type` is unallocated answers
+  `400 unsupported_key_type`; both legs of `hello` are authored at the ECFv1-SHA-256 floor;
+  and an admitted `authenticate` consumes the connection's nonce whether it is accepted or
+  refused.
+- **The executing handler's own missing or invalid grant answers `403 permission_denied`**,
+  not `capability_denied` (`0.8.3.6`/`.13`). The two codes split on whether a coverage check
+  ran at all. A resolved handler with no runnable body answers `501 unsupported_operation`.
+- **Compute install refusals answer `403 capability_denied`** (`EXTENSION-COMPUTE` 3.34), and
+  a handler grant with an **empty** `grants` array is accepted as the valid pure-functional
+  grant §6.8 defines (§6.2 item 1 / `0.8.1` CAP-1).
+- **Reserved content-hash format codes are never minted or dispatched on** (`0.8.3.8`/`.12`).
+- **The keepalive runs on accepted connections as well as dialed ones**
+  (`EXTENSION-NETWORK` 1.12), and a dialed `Connection` now answers an inbound
+  `connect:ping`. Without the latter, a conformant counterpart running 1.12 tears down an
+  idle connection this client dialed.
+- **`max_scope` is a ceiling, not the handler's grant** (`0.8.3.2`/`.3`), exposed as
+  `ctx.serve_bound`. `PeerBuilder.with_handler` gains `internal_scope` for the handler's own
+  signed grant.
+- **An envelope's own signature is no longer ingested** (`0.8.3.18`) — it was one permanent
+  tree binding per request, which §4.10(b) forbids.
+- **A null or undecodable authority denies** instead of raising from inside an authorization
+  check (`0.8.3.17`).
+
+Development lands on `dev`; `master` carries the last release.
 
 ## [0.10.0] — 2026-09-20
 

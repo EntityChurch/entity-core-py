@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-09-17 · public: v0.8.0 (master)_
+_Updated: 2026-10-01 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -36,12 +36,11 @@ dispatching to pattern strings rather than importing them.
 - **entity-cli** — the user-facing CLI (`entity-core start` / `connect` /
   `list-identities`), holding no protocol knowledge of its own.
 
-Maturity: reasonably mature for a research preview. A broad suite backs it — **4,816 tests
-collected; `make test` measured 2026-09-17 at `4758 passed, 58 skipped in 120.96s`, 0
-failures.** The 58 skips are `tests/interop/`, which need a live peer from another
+Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
+measured 2026-10-01 at `4810 passed, 58 skipped in 118.74s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
 implementation and skip cleanly without one — and `v0.8.0` ("Genesis") is cut as the initial public research-preview release.
 The next release is **0.9.0** — this package set's own version, which since 0.9.0 is deliberately
-**not** the protocol version it implements (0.8.2); at Genesis the two coincided because the
+**not** the protocol version it implements (0.8.3); at Genesis the two coincided because the
 package version was set to the protocol version of the day, and that was a starting condition
 rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
@@ -49,6 +48,121 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
 ## Where we left off
+
+> **The cohort gate is green again, and the reported crash was a bystander (2026-10-01,
+> second session).** Three commits; canonical gate `4810 passed, 58 skipped in 118.74s`.
+>
+> **The citable number is `1673 · 1657 P · 15 W · 0 F · 1 S @ core-go `765b37a``** — all eight
+> `validate-complete.sh python` passes exit 0 (1b `794 · 0 F`, 2 `55/55`, 3 `32/32`, 4 `8/8`,
+> 5 go-only). The one skip is the declared §3.3 total-handler row (0.8.2.8), not an unmeasured
+> surface. **Measured against the same oracle before the fix: `1622 total, 717 P, 22 W, 842
+> F`** — one defect, 842 cascaded FAILs.
+>
+> **`entity-core-go` ran the validator run we owed and reported *"a remote-DoS peer crash on a
+> NUL-byte `paths[]` entry"*. The crash is real; that input is not it.** `extract` with a NUL
+> path already answered `400 invalid_path` and the connection survived it — driven over a
+> socket, not argued. The killer is **18 checks earlier**:
+> `tree_operations.merge_noncanonical_byte_fidelity`. A `write: broken pipe` names the request
+> that *discovered* the dead socket, never the one that closed it.
+>
+> ⚠ **Second instance of exactly that, on exactly these two checks — and the first instance's
+> diagnosis was correct and landed in THIS FILE, where the session that needed it could not
+> find it.** 2026-09-16 wrote *"the extract null-byte message that looks like the root is
+> downstream cascade"* and listed the real root as next-in-order; the whole thing was
+> re-derived from the log today. **A diagnosis is durable only where its subject lives** —
+> it is now `tests/integration/test_merge_byte_fidelity_and_nul_path_1_8.py`, both arms, with
+> the NUL arm asserting the connection *survives*. Ratified in
+> `WIRE-ENCODING-AND-ENTITY-FIDELITY.md`.
+>
+> **The root cause, and it is §1.8 at the decode boundary.** `cbor2` decodes a
+> non-canonically-encoded value to the same native object a canonical encoder produces — `{"v":
+> 1}` with the `1` written `0x18 0x01` decodes to `{"v": 1}` — so validate-on-receipt computed
+> **our** digest of **their** value, answered `400 hash_mismatch` to a conformant sender, and
+> §5.2a's coded refusal **closes the connection**. A remote DoS reachable by any peer holding an
+> ordinary grant, and one conformant request ended the session for every check after it.
+> §1.8 says the opposite in three clauses: validate then trust · store the original bytes ·
+> forward as-is, MUST NOT re-serialize.
+>
+> **go and rust never had to decide this** — both decode an entity's `data` into a raw byte
+> slice, so §1.8 is one mechanism there and three here. The fix is a `dict`/`list` **subclass**
+> (`RawDict`/`RawList`) carrying `raw_cbor`, created by `ecf_decode` and honoured by
+> `ecf_encode`: because the wrapper *is* a dict, **no handler, index, matcher or test changed**,
+> and because hashing goes through the encoder, receipt validation and forward-as-is both became
+> the sender's bytes with no second entity model. Keyed on the **shape** (`type` + `data`
+> siblings), so the frame's root, its `included`, and a `source_envelope` nested in a `params`
+> field are one derivation — which also closes the §1.8 **nested-ingest** item this file has
+> carried as next-in-order since 2026-09-16 (`DR-5`).
+>
+> **Residual, stated not hidden: a bare scalar `data` keeps no provenance** — you cannot attach
+> an attribute to an `int`. Pinned as a test row, filed as **SA-PY-67** (does any vector drive
+> a non-canonical scalar `data`? and may a peer that cannot preserve the bytes refuse, with what
+> code?), and routed.
+>
+> Also landed: **`0.8.3.19` was work here, not the no-op the relay priced it as** — py's
+> dispatch-level grant loop (`check_resource_scope`) had the identical crash `.17` removed from
+> `check_path_permission`, and those two are the only loops in core whose capability argument can
+> be absent. **NETWORK 1.13 pinned** with no code: our `connect:ping` answer is already
+> unconditional and already drives 1.13's named fixture, and that rule is this seat's own ask
+> landing. **arch's §3 precondition confirmed** (own grant and `max_scope` have been two objects
+> since `a6a8dfb`) and all three of go's §4 re-checks answered.
+>
+> **Open and not claimed:** the row-1 ceiling unit (`0.8.3.1` — `check_caller_path` as the named
+> algorithm, `filter_listing` on both authorities, a caller exclude binding a pattern's
+> expansion, `peer_id_of`) is **still unbuilt here**; arch has now ruled `RZ-A`/`RZ-B` and go has
+> built theirs, so it is unblocked and it is the next unit. And **pass 1's 15 warns are
+> unexamined** — 10 are `type_system.*_match` definition-shape warns, 2 `local_files` watcher, 1
+> `resource_bounds.r3_connection_flood`, 1 `peer_issued.v6_offline_not_found`. A warn is not a
+> failure and none is new, but *"not failed"* is not *"read"*.
+
+> **The 0.8.3 line is absorbed, our baseline was 23 revisions behind, and two of the
+> defects were nobody's worklist item (2026-10-01).** Nine commits; canonical gate
+> `4789 passed, 58 skipped in 121.33s`.
+>
+> **The baseline finding first, because it is the process one.** `entity-core-go` relayed
+> arch's py worklist (nine items, scoped to 0.8.3 and correctly read from our live tip). Our
+> tree carried **zero `0.8.3.x` marks** and topped out at `0.8.2.26` — a 23-revision gap. This
+> is the hazard `TRACKER-entity-system-architecture.md` already names, arriving through a
+> second seat: **census our own level before working any routed worklist.** The command is in
+> that tracker; run it.
+>
+> What landed, by revision: `0.8.3.5`/`.10`/`.14`/`.16` (connect refusal order total),
+> `0.8.3.6`/`.13` (the handler grant's own 403 code, and the no-body `501`), `0.8.3.8`/`.12`
+> (reserved format codes), `0.8.3.2`/`.3` (`serve_bound`), `0.8.3.17` (null authority denies),
+> `0.8.3.18` (the envelope's own signature), `EXTENSION-NETWORK` 1.12, `EXTENSION-COMPUTE`
+> 3.34, and §6.2 item 1 / `0.8.1` CAP-1.
+>
+> **Four defects worth naming, each invisible for its own reason:**
+>
+> - **The §4.6 step block ran `3 → 0 → 3 → 1 → 2`** — conformant on every input that fails
+>   exactly one step, wrong on every input that fails two. A row-per-failure test file
+>   presents frames that fail one dimension, so nothing in 4,765 rows could tell.
+> - **We minted `0x02` content hashes on request** while the verify path refused them: we
+>   could not read what we could write, so no round-trip test could see it. The one row that
+>   touched it asserted the opposite of the rule.
+> - **Every signed EXECUTE left a permanent `system/signature/{hex}` binding** nothing could
+>   ever look up. Nothing breaks; it only accumulates, and the only observable is an absence.
+> - **A plain `Connection` answered no keepalive ping.** Under NETWORK 1.12 both ends probe,
+>   so a conformant go or rust peer now tears down every connection we dial to it after
+>   `interval × max_missed` of idleness. **That one is routed as an ask, not an FYI** — the
+>   obligation to *answer* `connect:ping` attaches to a role §12.1 does not address.
+>
+> Also: the empty-grant refusal we carried is **`0.8.1` CAP-1**, not the 0.8.3.13 divergence
+> arch filed it as — we held the pre-`0.8.1` reading for the whole 0.8.2 line, and an entire
+> legitimate handler class was undispatchable while the suite called the check fail-closed.
+> Routed as a re-dating ask: a finding dated to the revision that *noticed* it tells every
+> seat that implemented the rule earlier that they are probably fine.
+>
+> **Open and not claimed:** `0.8.3.1` (`check_caller_path` as the named algorithm,
+> `filter_listing` on both authorities, a caller exclude binding a pattern's expansion,
+> `peer_id_of`) is **not built**; `0.8.2.27`–`.32` is **unverified** — partly folded by section
+> number on 2026-09-22 without revision marks. Both declared in
+> `ROUTING-2026-10-01-a`.
+>
+> **Two environment facts, neither ours by code.** `make lint` fails at HEAD with 804
+> pre-existing `ruff` errors (style only; our commits lowered the count). And the canonical
+> gate was **unrunnable** until this session — the container's `uv` cache held six truncated
+> unpacked wheels, which `uv` reports as a missing build dependency that is in fact already
+> declared. See `BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`.
 
 > **The 2026-09 doc/memory/routing standard is adopted (2026-09-17).** Docs-only; no
 > Python touched, `make test` unchanged at `4758 passed, 58 skipped`.

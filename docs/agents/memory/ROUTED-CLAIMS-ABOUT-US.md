@@ -528,3 +528,48 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
   never licensed inventing an empty type. Enforcement point:
   `tests/integration/test_type_operation_error_taxonomy.py`, whose first class asserts the
   premise itself against the handler's source.
+
+---
+
+## A relay can be faithful, correctly sourced, and still scoped to the wrong baseline (2026-10-01)
+
+`entity-core-go`'s `ROUTING-2026-10-01-b` §2 relayed arch's py worklist with two correction
+packets folded in. **We verified all three against the arch tree and found no misstatement** —
+the source reads named our live tip (`7da380f`), and arch said so: *"if your tree says
+otherwise, your tree wins."*
+
+**The worklist was still scoped to the wrong gap.** It covered 0.8.3; our tree carried **zero
+`0.8.3.x` marks** and topped out at `0.8.2.26`. Twenty-three revisions, of which the relay named
+nine items. Three real defects were in nobody's list at all: `0.8.3.18` (arch's own column read
+*"census not taken"*), `0.8.3.17`'s null-authority arm (scoped to go), and `0.8.3.2`'s own-grant
+half (filed as *"no observable change today"*).
+
+**This is `TRACKER-entity-system-architecture.md`'s standing hazard arriving through a second
+seat**, and the second seat is what made it harder to see: the relaying packet was itself
+correct, so there was nothing in it to doubt. The failure is not in anyone's prose — it is that
+a worklist is a **diff**, and a diff needs two endpoints. The sender supplies theirs.
+
+**So the census is not a courtesy, it is the first step of working any routed worklist:**
+
+```bash
+grep -rho "0\.8\.[23]\.[0-9]\+" AGENTS.md docs packages tests | sort -V | uniq -c | tail
+```
+
+Then state the corrected baseline in the reply, because **their board is tracking us against
+the number they assumed.**
+
+### Two further shapes this session added
+
+- **A finding can be dated to the revision that noticed it rather than the one that ruled it.**
+  Arch filed our empty-grant refusal as a `0.8.3.13` cross-impl divergence; §6.2 item 1's own
+  parenthetical dates it to **`0.8.1` CAP-1**. We had carried the pre-`0.8.1` reading for the
+  whole 0.8.2 line. A mis-dated finding tells every seat that implemented the rule earlier
+  that the defect is new and they are probably fine — so **check the rule's own parenthetical
+  before accepting a routed date**, and push back on the date even when you accept the finding.
+- **A review from a seat that does not build in your tree is a source read.** `entity-core-keystone`
+  told arch that rust's accepted-connection path *"has no way to send a request and match its
+  reply"*; arch checked it and corrected them. The identical claim would have been wrong about
+  us — `pending_reentry` already demuxes `EXECUTE_RESPONSE` by `request_id`. **Both of our
+  "missing plumbing" items this session were missing loops**, which is a much smaller change
+  than the review implied, and believing the review would have bought a transport change we did
+  not need.

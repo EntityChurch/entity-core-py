@@ -547,3 +547,48 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   *And the count is the fixture measurement, again: **10 of 4289** tests armed the newly-invalid
   form and one asserted it as the contract, docstring and all. A rule landing on a field you have
   never asserted turns your fixtures into the finding.*
+
+---
+
+## A ceiling test that only denies passes against no ceiling at all (2026-10-01)
+
+Writing the `0.8.3.2` `serve_bound` vectors, **three separate fixture mistakes each produced
+the same symptom: every check denied, the negative rows passed, and the mechanism was
+untested.** All three were caught by a positive row and none by a negative one.
+
+1. **A hand-written placeholder peer-id.** §5.4 canonicalization validates the peer segment,
+   so `/2KTestPeerIdForServeBound…/app/thing` matched nothing — the authorization never ran.
+2. **`*` used as though it spanned segments.** It is **one** segment. `/{peer}/*` does not
+   cover `/{peer}/app/thing`, so the "wide" grant in the fixture was narrower than the subject.
+   `/*/*` is the universal form (and what §6.2's default self-grant uses).
+3. **The spec's literal grant nesting.** §6.3's pseudocode writes `{data: {grants: …}}`; this
+   peer's `check_path_permission` takes the grant **body** (`{grants: …}`) — `ctx.handler_grant`
+   is already the entity's `data`. The nested form read an absent `grants` and denied.
+
+The third was not just a fixture bug: the **implementation** had it too. `serve_bound` returned
+the spec's nesting, so a declared `max_scope` would have refused the caller it was meant to
+permit. **A deny-only file would have shipped that.**
+
+**The rule, and it is specific to authorization rows:** a check that returns a boolean has a
+failure mode where *everything* is `False`, and that mode satisfies every negative assertion in
+the file. **Every class asserting a refusal owes a positive row in the same configuration** —
+not a separate happy-path test elsewhere, but the same grants and the same frame, differing
+only in the subject. Otherwise the file is consistent with the authority never being read.
+
+### Mutation-check the direction that *widens*, not only the one that breaks
+
+Across this session's units, two rows passed their first mutation and should not have:
+
+- A keepalive row asserting *"a loop's own ping is not activity"* did not fail when the
+  mutation **made** it activity — because the counterpart never answered the ping, so the
+  mutated line never ran. The row was measuring a connection that was already being torn down.
+- The same file's teardown row budgeted `interval × (max_missed + 3)` and never reached
+  `max_missed`, because each miss costs `interval × jitter + timeout`. A timing budget that
+  omits the per-attempt timeout stops short of the state it is asserting about.
+
+**Both were only visible by mutating and watching the row stay green.** Run the mutation; a
+vector that passes before the fix is not a vector.
+
+⚠ **Never `git checkout <file>` to undo a mutation.** It reverts to `HEAD`, which discards
+every uncommitted edit in that file — it cost a full re-do of five edits to `handlers/connect.py`
+in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.

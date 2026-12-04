@@ -510,6 +510,15 @@ class Connection:
         connection state, carries no capability to check, and is the one
         frame a conformant counterpart will send us unprompted under
         `EXTENSION-NETWORK` 1.12.
+
+        **1.13 §5.0 makes that explicit and makes this unconditional arm the
+        conformant shape**: *"every end of an established full-duplex
+        connection MUST answer each `connect:ping`, including an end that
+        serves no handlers and runs no loop."* So the answer deliberately
+        runs ahead of `_dispatch_inbound_execute` and consults no capability
+        and no serving gate — a `Connection` that serves nothing is precisely
+        the end 1.13 is about, and gating the pong on having a handler stack
+        is the defect it names.
         """
         import time as _time
 

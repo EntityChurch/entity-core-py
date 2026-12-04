@@ -46,8 +46,9 @@ document version and it is *not* our release version — this line read `entity-
 ## Versioning — ours, and it is NOT the protocol version
 
 **This repo's release version is its own. The protocol version is a different number and
-they are expected to disagree.** `entity-core` 0.10.0 implements Entity Core Protocol
-0.8.2. Full reasoning: the *"What the version numbers here mean"* section at the top of
+they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
+**0.8.2**; `dev` has since absorbed the **0.8.3** line through `0.8.3.18`, so the next release
+entry names 0.8.3 and the two numbers are three release-lines apart. Full reasoning: the *"What the version numbers here mean"* section at the top of
 `CHANGELOG.md` — that section is the canonical statement and this is the pointer to it.
 
 The operational facts:

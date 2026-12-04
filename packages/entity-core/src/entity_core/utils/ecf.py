@@ -103,6 +103,111 @@ ALGORITHM_NAMES: dict[int, str] = {
 Hash = bytes
 
 
+class RawDict(dict):
+    """A decoded CBOR map that remembers the bytes it arrived as (§1.8).
+
+    ``ENTITY-CORE-PROTOCOL`` §1.8 is strict entity fidelity: on receipt,
+    validate the hash *and then trust it*; **store the original bytes** and
+    **forward them as-is — MUST NOT re-serialize.** go and rust get the
+    original bytes for free (both decode an entity's ``data`` into a raw
+    byte slice and keep it); ``cbor2`` hands back a native mapping, so this
+    seat is the one where *"the bytes"* has to be carried deliberately.
+
+    It is a ``dict`` **subclass** on purpose, and that is the whole design:
+    every handler, index, matcher and test that reads an entity's ``data``
+    keeps working unchanged, because this *is* a dict. Only two places know
+    the difference — :func:`ecf_decode`, which creates it, and
+    :func:`ecf_encode`, which writes :attr:`raw_cbor` verbatim instead of
+    re-encoding. Hashing goes through the encoder, so
+    :func:`compute_ecf_hash` reproduces the sender's digest over the
+    sender's bytes without a second code path.
+
+    ⚠ **Mutating a received entity's data invalidates these bytes**, and the
+    encoder would then emit the pre-mutation form. §1.8 forbids that mutation
+    outright (*"do not mutate a received entity's data"*), so the wrapper does
+    not defend against it; :meth:`plain` is the escape hatch for code that
+    genuinely wants to build a new value from a received one.
+    """
+
+    __slots__ = ("raw_cbor",)
+
+    def __init__(self, mapping: Any = (), raw_cbor: bytes = b"") -> None:
+        super().__init__(mapping)
+        self.raw_cbor = raw_cbor
+
+    def plain(self) -> dict:
+        """A plain ``dict`` copy, with the byte provenance dropped."""
+        return dict(self)
+
+    # `copy`/`deepcopy`/pickle all reconstruct a dict subclass from its items
+    # by default, which silently drops a `__slots__` attribute — and a dropped
+    # `raw_cbor` is not an error, it is a byte-fidelity loss that only shows up
+    # as a hash mismatch at the far peer. Carry it explicitly.
+    def __reduce__(self) -> tuple:
+        return (self.__class__, (dict(self), self.raw_cbor))
+
+    def __copy__(self) -> RawDict:
+        return self.__class__(dict(self), self.raw_cbor)
+
+    def __deepcopy__(self, memo: dict) -> RawDict:
+        import copy as _copy
+
+        return self.__class__(
+            {k: _copy.deepcopy(v, memo) for k, v in self.items()},
+            self.raw_cbor,
+        )
+
+
+class RawList(list):
+    """The array form of :class:`RawDict` — an entity whose ``data`` is a
+    CBOR array still owns its original bytes."""
+
+    __slots__ = ("raw_cbor",)
+
+    def __init__(self, iterable: Any = (), raw_cbor: bytes = b"") -> None:
+        super().__init__(iterable)
+        self.raw_cbor = raw_cbor
+
+    def plain(self) -> list:
+        return list(self)
+
+    def __reduce__(self) -> tuple:
+        return (self.__class__, (list(self), self.raw_cbor))
+
+    def __copy__(self) -> RawList:
+        return self.__class__(list(self), self.raw_cbor)
+
+    def __deepcopy__(self, memo: dict) -> RawList:
+        import copy as _copy
+
+        return self.__class__(
+            [_copy.deepcopy(v, memo) for v in self], self.raw_cbor,
+        )
+
+
+#: The wrappers, as one tuple, so a predicate cannot be written against one
+#: of them and silently pass the other.
+RAW_CBOR_TYPES: tuple[type, ...] = (RawDict, RawList)
+
+
+def _encode_raw_cbor(encoder: Any, value: Any) -> None:
+    """Write a :class:`RawDict` / :class:`RawList` as the bytes it arrived as.
+
+    Falls back to a canonical encode when the provenance is empty, so a
+    wrapper built by hand (or one whose bytes were dropped by a copy that
+    predates ``__reduce__``) still encodes to *something valid* rather than
+    to a zero-length member.
+    """
+    raw = getattr(value, "raw_cbor", b"")
+    if raw:
+        encoder.write(raw)
+        return
+    if isinstance(value, dict):
+        encoder.encode_map(dict(value))
+    else:
+        encoder.encode_array(list(value))
+
+
 def ecf_encode(obj: Any) -> bytes:
     """Encode to Entity Canonical Form (deterministic CBOR).
 
@@ -118,10 +223,20 @@ def ecf_encode(obj: Any) -> bytes:
     - Shortest float encoding preserving value (Rule 4 — see module note
       on why this goes through the pure-Python encoder, not cbor2.dumps)
     - Definite lengths only
+
+    **Except** for a :class:`RawDict` / :class:`RawList`, whose original wire
+    bytes are written verbatim (§1.8). That is not a hole in the canonical
+    guarantee — it is §1.8 outranking it for data this peer did not author:
+    a received entity's bytes are the sender's, and canonicalizing them
+    changes its content hash.
     """
     buf = io.BytesIO()
     encoder = _PyCBOREncoder(buf, canonical=True)
     _register_cext_type_adapters(encoder)
+    # Exact-type lookup wins in `_encode_value`, so these two beat the
+    # `dict`/`list` encoders a subclass would otherwise inherit.
+    encoder._encoders[RawDict] = _encode_raw_cbor
+    encoder._encoders[RawList] = _encode_raw_cbor
     encoder.encode(obj)
     return buf.getvalue()
 
@@ -152,14 +267,127 @@ def ecf_decode(data: bytes) -> Any:
     call so every tag falls through. (Goes through the pure-Py decoder —
     cbor2's C extension has its own hard-coded tag dispatch we can't
     intercept.)
+
+    .. rubric:: And the ``data`` of every entity-shaped map keeps its bytes
+
+    Tag preservation was only *half* of §1.8 byte-fidelity, and the half that
+    happened to have a corpus row. The other half is every canonical-form rule
+    the decode silently normalizes: a non-minimally-encoded integer, a
+    non-canonical map key order, an indefinite-length string. ``cbor2`` decodes
+    all of them to the same native value a canonical encoder would produce,
+    so a re-encode changes the bytes and therefore the content hash — and the
+    peer that computes a hash that way answers ``400 hash_mismatch`` to a
+    conformant sender and **closes the connection**. That is one remote-DoS
+    defect, and 842 cascaded FAILs on the cohort gate, from one decode.
+
+    So every map carrying both ``type`` and ``data`` has its ``data`` value
+    wrapped in a :class:`RawDict` / :class:`RawList` holding the exact bytes it
+    arrived as. Nothing downstream needs to know: the wrappers are ``dict`` /
+    ``list`` subclasses and :func:`ecf_encode` writes their provenance back out
+    verbatim, so *validate-on-receipt* and *forward-as-is* both become the
+    sender's bytes without a second entity model.
+
+    The wrap is keyed on the **shape** (``type`` + ``data``), not on a known
+    list of positions, because the positions are the part that is open-ended:
+    the frame's root and ``included`` are entity-shaped, and so is a
+    ``source_envelope`` nested inside a ``params`` field — the ingress a
+    census of decoder call sites cannot see (`DR-5`).
     """
     original = _cbor2_dec.semantic_decoders
     with _ECF_DECODE_LOCK:
         _cbor2_dec.semantic_decoders = {}
         try:
-            return _cbor2_dec.loads(data)
+            decoder = _RangeRecordingDecoder(io.BytesIO(data))
+            value = decoder.decode()
         finally:
             _cbor2_dec.semantic_decoders = original
+    return _attach_raw_entity_data(value, decoder.ranges, data)
+
+
+class _RangeRecordingDecoder(_cbor2_dec.CBORDecoder):  # type: ignore[misc,name-defined]
+    """cbor2's pure-Python decoder, recording where each container's bytes are.
+
+    One override, and it is deliberately the *generic* one: ``_decode`` is the
+    single funnel every value passes through, so a container cannot be reached
+    by a path this misses. Overriding ``decode_map`` instead would mean
+    copying cbor2's shareable/object-hook/indefinite-length loop into this
+    repo, where it would be a second implementation of someone else's
+    decoder — and the copy, not the rule, is what would rot on the next
+    ``cbor2`` release.
+
+    Ranges are keyed by ``id()``, which is exact for containers **and only
+    while they are alive** — so every recorded object is also held in
+    ``_keepalive``. Without that, a map decoded as an immutable key gets
+    replaced by a ``FrozenDict`` and freed, its address is reused by the next
+    allocation, and the range table starts answering confidently about the
+    wrong bytes. Scalars are not recorded at all: equal small ints and
+    interned strings share an address, so an ``id`` key would be ambiguous
+    rather than merely absent.
+    """
+
+    def __init__(self, fp: Any, **kwargs: Any) -> None:
+        super().__init__(fp, **kwargs)
+        self.ranges: dict[int, tuple[int, int]] = {}
+        self._keepalive: list[Any] = []
+
+    def _decode(self, immutable: bool = False, unshared: bool = False) -> Any:
+        start = self._fp.tell()
+        value = super()._decode(immutable=immutable, unshared=unshared)
+        if type(value) in (dict, list):
+            self.ranges[id(value)] = (start, self._fp.tell())
+            self._keepalive.append(value)
+        return value
+
+
+def _attach_raw_entity_data(value: Any, ranges: dict, payload: bytes) -> Any:
+    """Wrap the ``data`` of every entity-shaped map in its original bytes.
+
+    Walks the decoded frame once, iteratively (a frame's nesting depth is
+    caller-controlled, so recursion here is a stack-overflow surface a remote
+    peer picks the depth of). Returns ``value``, mutated in place — the caller
+    owns it and nothing else has seen it yet.
+    """
+    stack: list[Any] = [value]
+    # `seen` is id-keyed, so every object it answers for has to outlive the
+    # walk — the wrappers replace containers that would otherwise be freed
+    # mid-walk, and a reused address reads as "already visited" and skips a
+    # subtree. The decoder's own keepalive covers the originals; this covers
+    # the wrappers.
+    seen: set[int] = set()
+    alive: list[Any] = []
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (dict, list)):
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            alive.append(cur)
+        if isinstance(cur, dict):
+            if "type" in cur and "data" in cur:
+                cur["data"] = _wrap_raw(cur["data"], ranges, payload)
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return value
+
+
+def _wrap_raw(data: Any, ranges: dict, payload: bytes) -> Any:
+    """``data`` carrying its wire bytes, or ``data`` unchanged.
+
+    Unchanged is the right answer for a scalar (nothing was recorded for it)
+    and for a value already wrapped — the walk can reach one map twice.
+    """
+    if isinstance(data, RAW_CBOR_TYPES):
+        return data
+    span = ranges.get(id(data))
+    if span is None:
+        return data
+    raw = payload[span[0]:span[1]]
+    if type(data) is dict:
+        return RawDict(data, raw)
+    if type(data) is list:
+        return RawList(data, raw)
+    return data
 
 
 #: BOTH spellings of ``CBORTag``, and the public name is NOT the one that
