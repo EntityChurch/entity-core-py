@@ -57,7 +57,7 @@ from entity_core.capability.revocation import (
     marker_exists,
     write_revocation_marker,
 )
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.protocol.auth import (
     create_identity_entity,
     create_signature_entity,
@@ -71,6 +71,15 @@ from entity_handlers._chain_proof import (
     keep_callers_chain,
     release_chain_proof,
     retain_while_bound,
+)
+from entity_handlers._common import (
+    at_a_callers_request as _at_a_callers_request,
+)
+from entity_handlers._common import (
+    caller_authority_refusal as _caller_authority_refusal,
+)
+from entity_handlers._common import (
+    caller_capability_data as _caller_capability_data,
 )
 from entity_handlers._common import (
     check_caller_path_in as _check_caller_path_in,
@@ -4214,16 +4223,6 @@ def _apply_post_validation_side_effects(
 # ---------------------------------------------------------------------------
 
 
-def _presented_capability(ctx: HandlerContext) -> dict[str, Any] | None:
-    """The caller's presented capability's `data`, or ``None`` for the peer's
-    own act — the same test `system/capability:configure` uses."""
-    cap = ctx.caller_capability
-    if not isinstance(cap, dict):
-        return None
-    data = cap.get("data") if isinstance(cap.get("data"), dict) else cap
-    return data if isinstance(data.get("grants"), list) else None
-
-
 async def handle_configure(
     ctx: HandlerContext, params: dict[str, Any],
 ) -> dict[str, Any]:
@@ -4333,7 +4332,14 @@ async def handle_configure(
     # the controller presents this cap, so neither link can sit on it:
     # `parent` fails linkage and `minted_under` is 403 at every use. The link
     # is stamped on `peer_config` below, and the cap is this peer's grant.
-    presented = _presented_capability(ctx)
+    #
+    # ⛔ **Absent is the peer's own act only when the dispatch says so** (core
+    # -C Amendment 1). This read `_presented_capability` — *"is there a
+    # `grants` list"* — so an absent capability AND one that did not decode
+    # both minted the controller caps unbounded.
+    if (refused := _caller_authority_refusal(ctx, "a `configure` at a caller's request")) is not None:
+        return refused
+    presented = _caller_capability_data(ctx) if _at_a_callers_request(ctx) else None
     if presented is not None:
         bounded = mint_within_presented(
             list(grants_raw), presented["grants"], ctx.local_peer_id,
@@ -5621,6 +5627,10 @@ def converge_arriving_attestations(
         remote_peer_id=ctx.remote_peer_id,
         handler_grant={},
         caller_capability={},
+        # Core -C Amendment 1: the peer judging what arrived is its own act
+        # (completing an act of its own, the merge's convergence), stated —
+        # never inferred from the empty capability above.
+        origin=DispatchOrigin.PEER,
         emit_pathway=ctx.emit_pathway,
         handler_pattern=IDENTITY_HANDLER_PATTERN,
         keypair=getattr(ctx, "keypair", None),

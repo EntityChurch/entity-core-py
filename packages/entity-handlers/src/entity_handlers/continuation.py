@@ -131,7 +131,7 @@ from entity_handlers._chain_proof import (
 from entity_handlers._common import (
     at_a_callers_request,
     caller_grants,
-    refuse_undecodable_caller_capability,
+    caller_authority_refusal,
     require_single_resource_target,
 )
 from entity_handlers._common import (
@@ -3113,9 +3113,10 @@ def _bound_deliver_to_by_installer(
     # item 4) — it read as a system-created install and skipped the bound.
     if not at_a_callers_request(ctx):
         return None
+    refusal = caller_authority_refusal(ctx, "an install's deliver_to")
+    if refusal is not None:
+        return refusal
     presented = caller_grants(ctx)
-    if presented is None:
-        return refuse_undecodable_caller_capability("an install's deliver_to")
     if not isinstance(deliver_to_data, dict) or not isinstance(deliver_to_data.get("uri"), str):
         return _error_response(
             400, "invalid_continuation", "deliver_to must carry a uri (§2.1)",

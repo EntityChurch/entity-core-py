@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import ExecuteResult, HandlerContext
+from entity_core.handlers.context import DispatchOrigin, ExecuteResult, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.sdk import Dispatcher, ExecuteRequest
 from entity_core.storage.content_store import ContentStore
@@ -61,6 +61,7 @@ def _make_ctx_with_store(store: ContentStore | None = None) -> HandlerContext:
         remote_peer_id=kp.peer_id,
         handler_grant={},
         caller_capability={},
+        origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=pathway,
         handler_pattern=CONTENT_HANDLER_PATTERN,
         keypair=kp,
@@ -116,6 +117,7 @@ class _ServerDispatcher:
             remote_peer_id=ctx.remote_peer_id,
             handler_grant={},
             caller_capability={},
+            origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
             emit_pathway=ctx.emit_pathway,
             handler_pattern=CONTENT_HANDLER_PATTERN,
             resource_targets=request.resource_targets,
@@ -352,6 +354,7 @@ class TestFrameBudgetRespected:
             remote_peer_id=kp.peer_id,
             handler_grant={},
             caller_capability={},
+            origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
             emit_pathway=pathway,
             handler_pattern=CONTENT_HANDLER_PATTERN,
             resource_targets=[namespace],

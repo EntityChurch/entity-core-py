@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.peer.extensions import ExtensionContext
 from entity_core.protocol.auth import (
     create_identity_entity,
@@ -78,6 +78,7 @@ def _make_ctx(*, pattern: str = "system/quorum") -> Ctx:
         remote_peer_id=keypair.peer_id,
         handler_grant={},
         caller_capability={},
+        origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=pathway,
         handler_pattern=pattern,
         keypair=keypair,
@@ -1307,6 +1308,7 @@ class TestRegisterAcceptsEverySpellingOfItsTarget:
                 local_peer_id=ctx.keypair.peer_id,
                 remote_peer_id=ctx.keypair.peer_id,
                 caller_capability={},
+                origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
                 handler_grant={"grants": []},
                 keypair=ctx.keypair,
                 resource_targets=[target],
@@ -1376,12 +1378,14 @@ class TestTheEventBindingIsDerivedNotNamed:
     def _publish_with_target(
         ctx: Ctx, quorum_id: bytes, signers: list[bytes], threshold: int,
         *, target: str, caller: dict[str, Any] | None,
+        origin: DispatchOrigin = DispatchOrigin.REQUEST,
     ) -> dict[str, Any]:
         handler = HandlerContext(
             local_peer_id=ctx.keypair.peer_id,
             remote_peer_id=ctx.keypair.peer_id,
             handler_grant=_OPEN,
             caller_capability=caller if caller is not None else {},
+            origin=origin,
             emit_pathway=ctx.pathway,
             handler_pattern="system/quorum",
             keypair=ctx.keypair,
@@ -1467,5 +1471,22 @@ class TestTheEventBindingIsDerivedNotNamed:
         result = self._publish_with_target(
             ctx, q, signers, 1,
             target=quorum_entity_path(q), caller=None,
+            origin=DispatchOrigin.PEER,
         )
         assert result["status"] == 200, _body(result)
+
+    def test_no_capability_that_is_not_the_peers_own_act_is_refused(self):
+        """Core -C Amendment 1: *"That origin is a property the dispatch
+        carries, never one inferred from a capability being absent."* The
+        same publish with no capability, on a dispatch NOT marked the peer's
+        own, serves no principal and has no authority: ``403``, and nothing
+        is bound. ⛔ This published until 2026-11-23."""
+        ctx, q, signers = self._world(19032)
+        before = set(ctx.pathway.entity_tree.list_prefix(""))
+        result = self._publish_with_target(
+            ctx, q, signers, 1,
+            target=quorum_entity_path(q), caller=None,
+        )
+        assert result["status"] == 403, _body(result)
+        assert _body(result)["code"] == "capability_denied"
+        assert set(ctx.pathway.entity_tree.list_prefix("")) == before

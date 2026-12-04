@@ -24,6 +24,7 @@ import asyncio
 import time
 
 from entity_core.capability.revocation import write_revocation_marker
+from entity_core.handlers.context import DispatchOrigin
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
@@ -100,9 +101,15 @@ def _world(seed: int):
     return ctx, q, (q_kp, q_h), first_h
 
 
-def _configure(ctx, q, token: Entity | None, *, grants=None, quorum_id=None):
+def _configure(
+    ctx, q, token: Entity | None, *, grants=None, quorum_id=None,
+    origin: DispatchOrigin = DispatchOrigin.PEER, presented=None,
+):
     hc = handler_ctx(ctx)
-    if token is None:
+    hc.origin = origin
+    if presented is not None:
+        hc.caller_capability = presented
+    elif token is None:
         hc.caller_capability = {}
     else:
         hc.caller_capability = token.data
@@ -146,6 +153,27 @@ class TestTheRecordCarriesTheCallersLink:
         record = _bound(ctx, PEER_CONFIG_PATH)
         assert "minted_under" not in record.data
         assert "expires_at" not in record.data
+
+    def test_no_capability_not_marked_the_peers_own_mints_nothing(self):
+        """Core -C Amendment 1: absent alone is not the peer's own act. ⛔
+        `_presented_capability` read it as one and minted the controller caps
+        UNBOUNDED (``ROUTING-2026-11-23-a-…`` §1.1)."""
+        ctx, q, _qs, first = _world(76_111)
+        result = _configure(ctx, q, None, origin=DispatchOrigin.REQUEST)
+        assert result["status"] == 403, result
+        assert result["result"]["data"]["code"] == "capability_denied"
+        assert _bound(ctx, PEER_CONFIG_PATH) is None
+        assert _cap(ctx, first) is None
+
+    def test_a_present_capability_that_does_not_decode_mints_nothing(self):
+        """*"One that does not decode … is never read as absent"* — even on a
+        dispatch marked the peer's own: a presented value is a caller's."""
+        ctx, q, _qs, first = _world(76_112)
+        result = _configure(ctx, q, None, presented={"grants": "x"})
+        assert result["status"] == 403, result
+        assert result["result"]["data"]["code"] == "capability_denied"
+        assert _bound(ctx, PEER_CONFIG_PATH) is None
+        assert _cap(ctx, first) is None
 
     def test_a_token_that_has_already_expired_writes_no_record(self):
         ctx, q, _qs, first = _world(76_120)

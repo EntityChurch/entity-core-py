@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from entity_core.protocol.bounds import Bounds
@@ -156,6 +157,61 @@ class ExecuteResult:
 ExecuteDispatcher = Callable[..., Awaitable[ExecuteResult]]
 
 
+class DispatchOrigin(str, Enum):
+    """Whose act a dispatch is — core ``-C`` Amendment 1 (§6) `[MUST]`.
+
+    *"An act is the peer's own only when the peer itself started it — at
+    startup, from local configuration, for a handler it registers itself, or
+    to complete an act of its own. **That origin is a property the dispatch
+    carries, never one inferred from a capability being absent.**"*
+
+    ``REQUEST`` is the default, so a context nobody marked **fails closed**:
+    with no capability it serves no principal and has no authority (§6.3 row
+    1 with a null authority: DENY). Mirrors go ``handler.DispatchOrigin``,
+    whose zero value is ``OriginRequest`` for the same reason.
+
+    ⛔ Until this field existed every absent capability here read as the
+    peer's own act — eleven sites (``ROUTING-2026-11-23-a-…`` §1.1). Nothing
+    was wire-reachable only because the wire refuses an absent capability
+    and every sub-dispatch propagated a non-empty one: luck, not a rule.
+    """
+
+    #: At a principal's request: the wire, an SDK entry, a delivery acting
+    #: for a subscriber. The default.
+    REQUEST = "request"
+    #: The peer's own act: startup, local configuration, a handler it
+    #: registers itself, or completing an act of its own.
+    PEER = "peer"
+
+
+def capability_absent(capability: Any) -> bool:
+    """Is no capability presented? ``None`` or the empty mapping the
+    dispatchers pass for *none*. **Anything else is presented** — including
+    a value that does not decode, which is a caller's and refuses (``-C``
+    Am. 1: *"it is never read as absent"*)."""
+    return capability is None or (isinstance(capability, dict) and not capability)
+
+
+def peer_own_act(ctx: Any) -> bool:
+    """``-C`` Am. 1: no capability presented **and** the dispatch is marked
+    the peer's own (go ``HandlerContext.PeerOwnAct``). A presented
+    capability is always a caller's request, whatever the origin says.
+
+    Module-level so a shim that is not a :class:`HandlerContext` answers the
+    same way; an object with no ``origin`` is a caller's request."""
+    return (
+        capability_absent(getattr(ctx, "caller_capability", None))
+        and getattr(ctx, "origin", DispatchOrigin.REQUEST) == DispatchOrigin.PEER
+    )
+
+
+def no_authority(ctx: Any) -> bool:
+    """A dispatch that serves no principal and is not the peer's own act
+    (go ``HandlerContext.NoAuthority``): §6.3 row 1 with a null authority,
+    *"DENY — an absent authority has no grants."*"""
+    return capability_absent(getattr(ctx, "caller_capability", None)) and not peer_own_act(ctx)
+
+
 @dataclass
 class HandlerContext:
     """Context provided to handlers during execution.
@@ -193,6 +249,11 @@ class HandlerContext:
     request_id: str | None = None
     resource_targets: list[str] | None = None
     handler_pattern: str | None = None
+    # Core -C Amendment 1: whose act this dispatch is. Default REQUEST, so an
+    # unmarked context with no capability has no authority (fail closed). The
+    # dispatcher carries it into a sub-dispatch; a context built by hand states
+    # it (`tests/unit/test_dispatch_origin.py` gates that).
+    origin: DispatchOrigin = DispatchOrigin.REQUEST
     # ⚠ **Four fields stood here and are GONE** (revisions 12/13):
     # `case_b_kind` and `case_b_root_grantee` (S-7 case (b) — whether a
     # granter's revoke was authorized by having signed the chain rather than
@@ -322,6 +383,14 @@ class HandlerContext:
     # delivery to a live session, False when none exists (→ Mode-S fallback,
     # §6.2.1). None on peers without the relay handler wired.
     relay_send: Callable[..., Awaitable[bool]] | None = None
+    # EXTENSION-INBOX §3.2a step 5 — carried admission's dispatch. Takes the
+    # carried EXECUTE as an envelope (root + the entities it resolves in) and
+    # runs it as its AUTHOR's request under full `verify_request`, never under
+    # the depositor's session; a refusal is delivered by its `deliver_to`.
+    # Returns the status the EXECUTE was answered with. Injected by the
+    # dispatcher (the core owns verification; the inbox handler only admits).
+    # None on a context built outside the peer's dispatch.
+    admit_carried: Callable[..., Awaitable[int]] | None = None
     # Peer-internal: keypair for handlers that need to sign (e.g.,
     # system/handler:register signs handler grants per spec-gap §S1).
     # Exposed only to compiled handlers; entity-native compute expressions
@@ -596,6 +665,14 @@ class HandlerContext:
             # inherited: it marks only this delivery dispatch's context.
             reactive_trigger=True,
         )
+
+    def peer_own_act(self) -> bool:
+        """See the module-level :func:`peer_own_act`."""
+        return peer_own_act(self)
+
+    def no_authority(self) -> bool:
+        """See the module-level :func:`no_authority`."""
+        return no_authority(self)
 
     @property
     def serve_bound(self) -> dict[str, Any]:

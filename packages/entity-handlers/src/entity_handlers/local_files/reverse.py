@@ -178,7 +178,8 @@ class _ReverseWriteHook:
             return
 
         _reverse_write(
-            root, bare_path, event.entity, self._ext
+            root, bare_path, event.entity, self._ext,
+            admit=getattr(event.context, "admit", None),
         )
 
 
@@ -224,11 +225,31 @@ def _strip_local_peer(uri: str, local_peer_id: str | None) -> str | None:
     return bare
 
 
+class _AdmittedStore:
+    """A read-only view of what one writer may have placed: ``get`` answers
+    through ``admit``, memoised so a chunk is admitted once."""
+
+    def __init__(self, admit) -> None:
+        self._admit = admit
+        self._seen: dict[bytes, object] = {}
+
+    def get(self, h):
+        h = bytes(h)
+        if h not in self._seen:
+            self._seen[h] = self._admit(h)
+        return self._seen[h]
+
+
+def _admitted_store(admit) -> _AdmittedStore | None:
+    return None if admit is None else _AdmittedStore(admit)
+
+
 def _reverse_write(
     root: RootMapping,
     tree_path: str,
     file_entity,
     extension: "LocalFilesExtension",
+    admit=None,
 ) -> None:
     """Project a tree-bound file entity to disk per §5.3."""
     blob_hash = file_entity.data.get("content")
@@ -253,11 +274,23 @@ def _reverse_write(
     # default it becomes acute. Fetch the blob entity early so we
     # have chunk_size in scope for the rechunk path. The cost on the
     # cache-hit path is one content-store dict lookup (negligible).
-    store = extension.emit_pathway.content_store
+    # ⛔ binding-admission Amendment 4 (§16.1): the blob and every chunk it
+    # lists are read ONLY as admitted for the writer whose tree write placed
+    # the binding — supplied in that write, or bound and readable by it —
+    # and all of them before the file is touched. This read the store, so a
+    # `tree:put` under a mapped prefix naming any held blob was a read of
+    # this peer's store onto a disk path the writer holds.
+    store = _admitted_store(admit)
+    if store is None:
+        return
     blob_entity = store.get(blob_hash)
     if blob_entity is None:
         # Per Amendment 1 F-3: silent return on missing blob; the
         # next subscription event after the blob lands will refire.
+        return
+    if not all(store.get(c) is not None for c in blob_entity.data.get("chunks") or []):
+        # A chunk the writer could not have placed admits nothing, even
+        # inside an admitted blob. Same silent F-3 return.
         return
     incoming_chunk_size = int(
         blob_entity.data.get("chunk_size", DEFAULT_CHUNK_SIZE)

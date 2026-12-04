@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from entity_core.capability.checking import matches_pattern
@@ -75,6 +76,16 @@ class EmitContext:
     operation: str | None = None
     author_hash: bytes | None = None
     caller_capability: bytes | None = None
+    #: ⛔ **What the WRITER may have placed**, for a consumer that acts on the
+    #: write after the request has returned (binding-admission Amendment 4,
+    #: §16.1). ``admit(h)`` is the entity for ``h`` when the writer supplied it
+    #: in that write's ``included`` or can read its binding at
+    #: ``system/content/{hex(h)}``, else ``None``. Captured when the write is
+    #: made, so the consumer judges the writer and never its own authority.
+    #: ``None`` — no known writer — admits nothing.
+    admit: Callable[[bytes], Any] | None = field(
+        default=None, compare=False, repr=False,
+    )
 
     @classmethod
     def bootstrap(cls) -> EmitContext:
@@ -144,6 +155,7 @@ class EmitContext:
             operation=operation,
             author_hash=getattr(ctx, "remote_identity_hash", None),
             # caller_capability=None: capability IS the caller's grant (W6)
+            admit=writer_admission(ctx),
         )
 
     @classmethod
@@ -178,6 +190,73 @@ class EmitContext:
 
 # Import Entity after EmitContext to avoid circular import issues
 from entity_core.protocol.entity import Entity
+
+
+_CONTENT_NAMESPACE = "system/content"
+
+
+def writer_admission(ctx: Any) -> Callable[[bytes], Any] | None:
+    """The ``EmitContext.admit`` for a write made under ``ctx`` (§16.1).
+
+    *Supplied* — in the write's ``included``, verified against the key it
+    arrived under — or *bound and readable*: bound at
+    ``system/content/{hex(h)}``, with a ``get`` of that leaf passing in
+    ``system/content``'s frame under the writer's own capability. A store
+    hit is neither, which is the whole point: without this, a ``tree:put`` of
+    a file entity naming any blob this peer holds put its bytes on disk.
+
+    The writer's capability, its granter and the request's ``included`` are
+    snapshotted now. The peer's own act (`-C` Am. 1, by origin) admits what
+    the peer holds; any other write with no capability admits nothing.
+    """
+    from entity_core.handlers.context import capability_absent, peer_own_act
+
+    capability = getattr(ctx, "caller_capability", None)
+    pathway = getattr(ctx, "emit_pathway", None)
+    if pathway is None:
+        return None
+    if peer_own_act(ctx):
+        return pathway.content_store.get
+    if capability_absent(capability):
+        return None
+    capability = dict(capability) if isinstance(capability, dict) else capability
+    included = dict(getattr(ctx, "included", None) or {})
+    granter = getattr(ctx, "caller_capability_granter_peer_id", None)
+    local_peer_id = getattr(ctx, "local_peer_id", None)
+
+    def admit(h: bytes) -> Any:
+        from entity_core.capability.checking import check_path_permission
+        from entity_core.protocol.entity import Entity
+        from entity_core.protocol.framing import (
+            HashValidationError,
+            validate_entity_hash,
+        )
+
+        h = bytes(h)
+        for key, d in included.items():
+            if not (isinstance(d, dict) and hash_equals(key, h)):
+                continue
+            keyed = {**d, "content_hash": bytes(key)}
+            try:
+                validate_entity_hash(keyed)
+            except HashValidationError:
+                return None
+            return Entity.from_wire_dict(keyed)[0]
+        leaf = f"{_CONTENT_NAMESPACE}/{h.hex()}"
+        tree = pathway.entity_tree
+        if tree.get(tree.normalize_uri(leaf)) != h:
+            return None
+        try:
+            readable = check_path_permission(
+                capability, "get", leaf, local_peer_id,
+                handler_pattern=_CONTENT_NAMESPACE,
+                granter_peer_id=granter,
+            )
+        except Exception:  # noqa: BLE001 — an undecodable grant reads nothing
+            return None
+        return pathway.content_store.get(h) if readable else None
+
+    return admit
 
 
 @dataclass(frozen=True)

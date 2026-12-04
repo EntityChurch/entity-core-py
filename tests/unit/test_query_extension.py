@@ -12,6 +12,7 @@ Tests cover:
 
 import pytest
 
+from entity_core.handlers.context import DispatchOrigin
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
@@ -468,6 +469,7 @@ class TestQueryHandlerFind:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -697,6 +699,7 @@ class TestQueryHandlerCount:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -734,6 +737,7 @@ class TestQueryValidation:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -823,6 +827,7 @@ class TestFieldFilterOperators:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -1002,6 +1007,7 @@ class TestConstraintHandling:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -1194,6 +1200,7 @@ class TestPathFilter:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -1263,6 +1270,7 @@ class TestErrorHandling:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)

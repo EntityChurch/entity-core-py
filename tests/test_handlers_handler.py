@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from entity_core.crypto.identity import Keypair
+from entity_core.handlers.context import DispatchOrigin
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
@@ -25,6 +26,7 @@ def _ctx(ep, peer_id, keypair=None, *, resource_targets=None):
     """
     ctx = MagicMock()
     ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+    ctx.origin = DispatchOrigin.PEER
     ctx.emit_pathway = ep
     ctx.local_peer_id = peer_id
     ctx.handler_pattern = HANDLERS_HANDLER_PATTERN

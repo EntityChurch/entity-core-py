@@ -602,7 +602,10 @@ def _by_hash(entities: list[dict[str, Any]]) -> dict[bytes, dict[str, Any]]:
 
     out: dict[bytes, dict[str, Any]] = {}
     for raw in entities:
-        entity = Entity(type=raw["type"], data=raw["data"])
+        # `from_dict` keeps a carried hash that verifies under its own format:
+        # a capability the remote issued on a session below this home is keyed
+        # by the hash its signature targets, not by a re-hash under the home.
+        entity = Entity.from_dict(raw)
         out[entity.compute_hash()] = raw
     return out
 

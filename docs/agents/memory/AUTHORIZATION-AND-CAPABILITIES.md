@@ -1801,3 +1801,31 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   (`test_compute_apply_capability_field_overrides_dispatch_cap`). That is first-hop reasoning only. The sub-dispatch
   reading is `-H`'s, and arch `-15-a` §2.1 says to build nothing for it this round.
   ⚠ **A remote target's capability is not ours to verify**: it roots at that peer (`addresses_another_peer`).
+
+- ⭐ **ABSENCE IS NOT AN ORIGIN. A CONTEXT SAYS WHOSE ACT IT IS, AND THE UNSET VALUE IS A CALLER'S.** *2026-11-23, core
+  `-C` Amendment 1; `ROUTING-2026-11-23-a-…` §1.1. Enforcement points: `tests/unit/test_dispatch_origin.py`
+  (every `HandlerContext(` in `packages/` states `origin=`, and every `_dispatch_local_execute` call does too) and
+  `test_no_site_reads_an_absent_capability_as_the_peers_own_act` in
+  `tests/unit/test_caller_capability_decode_refuses.py` (no truthiness or `None` test of `.caller_capability`, no local
+  `isinstance(x.get("grants"), list)` decode, nothing named like a local *presented* predicate, outside an allowlist
+  that says what each branch does).*
+  Eleven sites read `{}`/`None` as *the peer's own act*. Four of them also read a present-but-undecodable value as
+  absent. None was wire-reachable, because the wire refuses an absent capability and every sub-dispatch propagated a
+  non-empty one. **That was luck, not a rule:** the first road to pass `{}` would have opened all of them. The fix is
+  go's design: `HandlerContext.origin`, default `REQUEST`; `peer_own_act(ctx)` means absent **and** `PEER`. The
+  dispatcher refuses a no-principal non-peer dispatch before the handler. The origin propagates into a sub-dispatch
+  and becomes `REQUEST` when a sub-dispatch re-roots at a presented capability.
+  ⛔ **The first gate (`test_no_check_is_gated_on_a_capability_decoding`) did not see four of the sites.** It matched
+  only a check nested under truthiness and predicates *named* `at_a_callers_request`, and the misses were spelled
+  `_presents_capability`, `_at_callers_request` and `_presented_capability`. **A gate keyed on a name finds the
+  sites that used the name.** The second gate keys on the shape.
+  ⚠ **Use the module-level `peer_own_act(ctx)` in production code, not `ctx.peer_own_act()`.** A `MagicMock` context
+  answers a method call with a truthy mock, so a test would fail OPEN. Five test files build their contexts that way.
+  ⚠ **What the mutation pass showed:** with all rows in place, removing the tree handler's entry refusal reddened
+  nothing. `snapshot` and `diff` refuse on their own, so the row that holds it is `create`, which checks no caller
+  path. Removing `identity_ctx`'s or `role_policy`'s `origin=PEER` reddens only the gate, not a behaviour row.
+  History's rollback arm is unreachable with an absent capability (its `put` check refuses first), so the gate is
+  its only hold.
+  ⚠ **Open, routed as SA-PY-142:** `extension_execute` dispatches under a full-access grant. That grant is
+  *presented*, so the origin does not apply, and the closure carries both the peer's own acts and acts for a
+  subscriber. It states `REQUEST` and changes nothing until arch rules.

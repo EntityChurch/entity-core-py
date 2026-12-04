@@ -215,6 +215,16 @@ INBOX_HANDLER_MANIFEST = build_handler_manifest(
             "output_type": "system/inbox/receive-result",
         },
     },
+    # EXTENSION-INBOX §3.1: *"The inbox handler's manifest declares `put` on
+    # `system/inbox/admitted/*`"* — carried admission's record (§3.2a step 4),
+    # which lies outside the depositor's `receive` grant (SA-PY-141 item 3).
+    internal_scope=[
+        {
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": ["system/inbox/admitted/*"]},
+            "operations": {"include": ["put"]},
+        },
+    ],
 )
 
 SUBSCRIPTION_HANDLER_MANIFEST = build_handler_manifest(

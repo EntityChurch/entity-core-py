@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from entity_core.handlers.context import DispatchOrigin
 from entity_core.capability.grant_signing import (
     GrantValidationError,
     build_signed_handler_grant,
@@ -369,6 +370,7 @@ class TestRegisterEmitsSignedGrant:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = ep
         ctx.local_peer_id = kp.peer_id
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN
@@ -417,6 +419,7 @@ class TestRegisterEmitsSignedGrant:
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = ep
         ctx.local_peer_id = "peer1"
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN

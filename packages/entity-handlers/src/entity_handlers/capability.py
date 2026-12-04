@@ -60,12 +60,12 @@ from entity_handlers._chain_proof import (
     retain_while_bound,
 )
 from entity_handlers._common import at_a_callers_request as _at_a_callers_request
+from entity_handlers._common import (
+    caller_authority_refusal as _caller_authority_refusal,
+)
 from entity_handlers._common import caller_grants as _caller_grants
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import params_data as _params_data
-from entity_handlers._common import (
-    refuse_undecodable_caller_capability as _refuse_undecodable,
-)
 
 CAPABILITY_HANDLER_PATTERN = "system/capability"
 
@@ -1311,8 +1311,9 @@ async def _handle_configure(
     caller_cap = _caller_cap_data(ctx) or {}
     at_a_callers_request = _at_a_callers_request(ctx)
     caller_grants = _caller_grants(ctx)
-    if at_a_callers_request and caller_grants is None:
-        return _refuse_undecodable("a `configure` at a caller's request")
+    refusal = _caller_authority_refusal(ctx, "a `configure` at a caller's request")
+    if refusal is not None:
+        return refusal
     if at_a_callers_request:
         # §5.5a surface 4 (X-12, E6): the entry in OUR frame — every later
         # handshake re-mints from it here — and the presented capability in

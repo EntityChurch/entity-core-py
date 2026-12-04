@@ -23,6 +23,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from entity_core.handlers.context import peer_own_act
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
@@ -540,12 +541,13 @@ def _handle_rollback(
     # `entity_not_found` here, after `not_in_history` above, let a caller that
     # may write P but not read it confirm *"this hash was once bound at P"*.
     # Only a caller whose `get` of P would pass `check_caller_path` learns that
-    # the bytes are gone. A context with no presented capability is the peer's
-    # own act. (`entity_not_found` is not in landed §4.3.2, whose algorithm
+    # the bytes are gone. Only the peer's own act (core -C Amendment 1: no
+    # capability AND the dispatch marked `PEER`) is exempt; an absent
+    # capability alone was, until 2026-11-23. (`entity_not_found` is not in landed §4.3.2, whose algorithm
     # assumes the entity is held; the code is kept as go keeps it.)
     entity = ctx.emit_pathway.content_store.get(target_hash)
     if entity is None:
-        if ctx.caller_capability and not ctx.caller_may_get(raw_path):
+        if not peer_own_act(ctx) and not ctx.caller_may_get(raw_path):
             return not_in_history()
         return _error_response(404, "entity_not_found", "Target entity not found in content store")
 

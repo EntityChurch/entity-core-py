@@ -30,8 +30,7 @@ from entity_core.storage.indexes import (
 )
 from entity_handlers._common import (
     at_a_callers_request,
-    caller_grants,
-    refuse_undecodable_caller_capability,
+    caller_authority_refusal,
 )
 from entity_handlers._common import error_response as _error
 
@@ -367,8 +366,9 @@ def _resolve_grant_fields(
     """
     if not at_a_callers_request(ctx):
         return {}, {}, None
-    if caller_grants(ctx) is None:
-        return {}, {}, refuse_undecodable_caller_capability(f"a query {operation}")
+    refusal = caller_authority_refusal(ctx, f"a query {operation}")
+    if refusal is not None:
+        return {}, {}, refusal
 
     grant = find_matching_grant(
         ctx.caller_capability, operation, QUERY_HANDLER_PATTERN, ctx.local_peer_id,

@@ -64,8 +64,16 @@ with no failures except the two rows that need carried admission.
 | **`authenticate`** | Sent at the SHA-256 floor, its root included. A supported non-floor `authenticate` is refused `400 invalid_request` |
 | **`capability:request`** | The token minted for a remote caller is authored under the caller's connection format |
 
-**Still open:** a continuation's cross-peer result-delivery token is minted under the peer's own format; which format
-it should use alongside the servicing peer's dispatch capability is being asked of the other implementations.
+**Still open:** a continuation's cross-peer result-delivery token is minted under the peer's own format. The ruling is
+that it takes the format of the connection it is handed over on, built after the next release.
+
+**Found on review and fixed, 2026-11-23:**
+- **An absent capability no longer reads as the peer's own act.** A dispatch carries its origin, and one with no
+  capability that the peer did not start itself is refused.
+- **A local-files reverse write admits only what its writer supplied or can read.**
+- **A deposited carried request is admitted and executed** as its author's request, not filed.
+- **A capability chain received in one format is kept under its own hash**, so a peer whose home format differs from
+  the connection's finds it again.
 
 ## Measured at both hash formats: a reference write stops disclosing the head, and SHA-384 sessions and reads are fixed (2026-11-22, later)
 

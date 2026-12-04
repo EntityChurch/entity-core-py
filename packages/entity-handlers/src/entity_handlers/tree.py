@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, no_authority
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.framing import (
     HashValidationError,
@@ -35,6 +35,8 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_core.types.deletion_marker import is_deletion_marker
 from entity_core.utils.ecf import Hash, hash_to_display, is_zero_hash
 from entity_core.utils.path import validate_path_chars
+from entity_handlers._common import at_a_callers_request as _at_a_callers_request
+from entity_handlers._common import caller_authority_refusal as _caller_authority_refusal
 from entity_handlers._common import incomplete_walk_response as _incomplete_walk_response
 from entity_handlers._common import (
     refuse_an_emptied_resource as _refuse_an_emptied_resource,
@@ -217,6 +219,18 @@ async def tree_handler(
     )
     if emptied is not None:
         return emptied
+
+    # ⛔ Core -C Amendment 1 (go `tree.Handler.Handle`): a dispatch with no
+    # principal that is not the peer's own act has no authority, refused here
+    # before any operation reads an absent capability as *unscoped*. The unit
+    # is the handler for the reason above: `snapshot`, `create` and `destroy`
+    # run no caller-path check that would refuse it on their own.
+    if no_authority(ctx):
+        return _error_response(
+            403, "capability_denied",
+            f"no principal: system/tree:{operation} is not the peer's own act "
+            "and presents no capability (core -C Amendment 1)",
+        )
 
     if operation == "get":
         return await _handle_get(params_data, ctx)
@@ -1059,24 +1073,14 @@ def _collect_trie_entities(
 # admission, and an inadmissible hash answers exactly as a hash not held.
 #
 # "Readable" is `ctx.caller_may_get(path)`: a `system/tree:get` of the path by
-# this caller, under `system/tree`'s serve bound. A context with no presented
-# capability is the peer's own act and reads the store directly.
+# this caller, under `system/tree`'s serve bound. The peer's own act (core -C
+# Amendment 1: no capability AND the dispatch marked `PEER`) reads the store
+# directly. `_common.at_a_callers_request` is the one test; a local copy here
+# read *"is there a `grants` list"*, so absent and undecodable were both ours.
 
 
 def _is_prefix(prefix: Any) -> bool:
     return isinstance(prefix, str) and (prefix == "" or prefix.endswith("/"))
-
-
-def _at_callers_request(ctx: HandlerContext) -> bool:
-    """Does this request present a capability — is it a caller's, not ours?
-
-    The discriminator ``system/handler:register`` uses (S-15): a presented
-    capability carries a ``grants`` list; the peer's own act carries none.
-    """
-    cap = ctx.caller_capability or {}
-    if isinstance(cap, dict) and isinstance(cap.get("data"), dict):
-        cap = cap["data"]
-    return isinstance(cap, dict) and isinstance(cap.get("grants"), list)
 
 
 class _CarriedNodes:
@@ -1307,7 +1311,9 @@ async def _handle_diff(
     if prefix is not None and not _is_prefix(prefix):
         return _error_response(400, "invalid_prefix", "Non-empty prefix must end with /")
 
-    if _at_callers_request(ctx):
+    if (refused := _caller_authority_refusal(ctx, "a tree diff")) is not None:
+        return refused
+    if _at_a_callers_request(ctx):
         # ⛔ A-67 DRAFT 3 Amendment 1 §13.1, the TREE §4.2 row (core -L
         # L1-L3, Amendment 2 item 3, Amendment 3 item 5). §4.2's *"no
         # path-level authorization"* made any held root a full listing for
@@ -1581,7 +1587,9 @@ async def _handle_merge(
     if strategy not in valid_strategies:
         return _error_response(400, "invalid_strategy", f"Strategy must be one of: {valid_strategies}")
 
-    capped = _at_callers_request(ctx)
+    if (refused := _caller_authority_refusal(ctx, "a tree merge")) is not None:
+        return refused
+    capped = _at_a_callers_request(ctx)
 
     # The source snapshot.
     #

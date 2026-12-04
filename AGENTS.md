@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**353 entries** (measured 2026-11-22; `INDEX.md` carries the per-file counts and the command that
+**354 entries** (measured 2026-11-23; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.

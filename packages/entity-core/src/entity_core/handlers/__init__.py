@@ -17,12 +17,14 @@ For standard handlers (tree, system, storage), see the entity-handlers package.
 
 from entity_core.handlers.registry import Handler, HandlerRegistry, RegisteredHandler
 from entity_core.handlers.context import (
+    DispatchOrigin,
     ExecuteResult,
     HandlerContext,
 )
 from entity_core.handlers.protocols import ManifestProvider, NamedHandler, TypeProvider
 
 __all__ = [
+    "DispatchOrigin",
     "ExecuteResult",
     "Handler",
     "HandlerRegistry",

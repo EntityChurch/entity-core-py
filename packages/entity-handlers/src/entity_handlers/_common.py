@@ -16,6 +16,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from entity_core.capability.checking import NEVER_MATCH, canonicalize, is_pattern
+from entity_core.handlers.context import no_authority, peer_own_act
 from entity_core.utils.path import validate_absolute_path, validate_path_chars
 
 if TYPE_CHECKING:
@@ -216,34 +217,51 @@ def require_single_resource_target(
 def at_a_callers_request(ctx: HandlerContext) -> bool:
     """Is this invocation serving a **caller**, as §6.8 row 1 means it?
 
-    Row 1 is about *"a path the handler is about to touch in service of the
-    CALLER's request"*. Startup, local configuration and an in-process
-    sub-dispatch present no capability, so there is no caller whose authority
-    could be the bound — and S-15's *"not at a caller's request"* exempts them.
+    ``True`` unless the dispatch is **the peer's own act** — core ``-C``
+    Amendment 1 (§6) `[MUST]`: *"An act is the peer's own only when the peer
+    itself started it … That origin is a property the dispatch carries,
+    never one inferred from a capability being absent."* So the test is
+    :func:`~entity_core.handlers.context.peer_own_act` — no capability **and**
+    ``ctx.origin`` is ``PEER`` — and everything else is at a caller's request:
 
-    ⛔ **Without the exemption a row-1 check refuses every in-process call**,
-    `403 capability_denied` with no caller to deny. rust's first build of item
-    44 read exactly that way.
+    - a capability that is **present**, whatever it holds — one that does not
+      decode is a caller's, and :func:`caller_grants` answers ``None`` for it
+      (go ``ROUTING-2026-11-20-c-…`` §3 item 4: *"it never skips the check"*);
+    - a capability that is **absent** on a dispatch **not** marked the
+      peer's own — which serves no principal and has no authority. Here too
+      :func:`caller_grants` answers ``None``, so every site that refuses an
+      undecodable capability refuses this one with it, and every
+      ``check_caller_permission`` it reaches fails on an empty grant set.
 
-    ⛔ **The test is ABSENCE, never decodability** (go
-    ``ROUTING-2026-11-20-c-entity-core-rust-entity-core-py-two-subscription-leaks-first-then-m-the-l-first-pass-and-the-k-nonce-as-go-built-them``
-    §3 item 4: *"A capability that is present and does not decode refuses; it
-    never skips the check"*). This read *"is there a presented `grants`
-    list"*, so a capability that was PRESENT and malformed — ``{"grants":
-    "x"}`` — was classed as the peer's own act and every check gated on it
-    was skipped: the fail-open it exists to prevent, reached by sending
-    garbage. Absent is ``None`` or the empty mapping the dispatchers pass for
-    *no capability* (``capability_data = {}`` at the wire, ``{}`` at every
-    in-process context the handlers build). Anything else is a caller's, and
-    :func:`caller_grants` says whether it decodes.
+    ⛔ **This read ABSENCE as the peer's own act until 2026-11-23**
+    (``ROUTING-2026-11-23-a-…`` §1.1): any road that lost its principal — a
+    timer, a delivery, a continuation, a hand-built context — became the
+    owner. Nothing was wire-reachable only by luck.
 
     ⚠ **Shared on purpose.** `register`, `configure`, CONTINUATION's install
     and advance, QUORUM's event binding and IDENTITY's derived writes all need
     the same answer; a copy that drifts *open* is a fail-open nothing refuses.
     `tests/unit/test_caller_capability_decode_refuses.py` refuses a new one.
     """
-    caller = ctx.caller_capability
-    return not (caller is None or (isinstance(caller, dict) and not caller))
+    return not peer_own_act(ctx)
+
+
+def caller_authority_refusal(ctx: HandlerContext, what: str) -> dict[str, Any] | None:
+    """``None`` when the dispatch is the peer's own act or presents a
+    capability that decodes; otherwise the ``403 capability_denied`` for
+    ``what`` — a capability that does not decode, or none on a dispatch that
+    is not the peer's own act (``-C`` Am. 1). For a site whose refusal is
+    not disclosure-shaped; a site that must answer *not held* uses
+    :func:`at_a_callers_request` and its own answer instead."""
+    if not at_a_callers_request(ctx) or caller_grants(ctx) is not None:
+        return None
+    if no_authority(ctx):
+        return error_response(
+            403, "capability_denied",
+            f"no principal: {what} is not the peer's own act and presents no "
+            f"capability, so it has no authority (core -C Amendment 1)",
+        )
+    return refuse_undecodable_caller_capability(what)
 
 
 def caller_capability_data(ctx: HandlerContext) -> dict[str, Any]:

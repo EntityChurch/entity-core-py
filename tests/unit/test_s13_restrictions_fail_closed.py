@@ -36,6 +36,7 @@ from entity_core.capability.delegation import (
     check_caveats,
     unreadable_caveat_container,
 )
+from entity_core.handlers.context import DispatchOrigin
 
 # ---------------------------------------------------------------------------
 # `delegation_caveats` — denies the LINK
@@ -355,6 +356,7 @@ def test_register_carries_constraint_keys_into_the_stored_handler():
     pathway = EmitPathway(store, tree)
     ctx = MagicMock()
     ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+    ctx.origin = DispatchOrigin.PEER
     ctx.emit_pathway = pathway
     ctx.local_peer_id = kp.peer_id
     ctx.handler_pattern = HANDLERS_HANDLER_PATTERN

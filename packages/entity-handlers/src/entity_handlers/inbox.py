@@ -44,6 +44,13 @@ logger = logging.getLogger(__name__)
 
 INBOX_HANDLER_PATTERN = "system/inbox"
 
+#: EXTENSION-INBOX §2.4 — a signed request delivered by a party other than its
+#: author; executed only by carried admission (§3.2a).
+CARRIED_TYPE = "system/inbox/carried"
+#: EXTENSION-RELAY §3.1.1's terminal-hop form: the inner envelope, rooted at a
+#: `system/inbox/carried`, deposited as the receive's content.
+ENVELOPE_TYPE = "system/envelope"
+
 
 async def _advance_continuation_if_present(
     continuation_path: str,
@@ -170,6 +177,18 @@ async def inbox_handler(
     Returns:
         Response dict with status and result.
     """
+    # §3.2a: a carried request is executed only by carried admission — it is
+    # never filed as content. Judged on the params ENTITY's type, which the
+    # `data` extraction below discards.
+    if (
+        operation in ("receive", "deliver")
+        and isinstance(params, dict)
+        and params.get("type") in (CARRIED_TYPE, ENVELOPE_TYPE)
+    ):
+        from entity_handlers.inbox_carried import admit_carried
+
+        return await admit_carried(params, ctx)
+
     # Extract params data (params is a full entity per spec)
     params_data = params.get("data", params) if isinstance(params, dict) else {}
 

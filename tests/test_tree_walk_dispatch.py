@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from entity_core.crypto.identity import Keypair
+from entity_core.handlers.context import DispatchOrigin
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
@@ -157,11 +158,13 @@ class TestRegisterDispatchUnregister:
 
     @pytest.mark.asyncio
     async def test_register_then_resolve(self, peer):
-        from entity_handlers.handlers import handlers_handler
         from unittest.mock import MagicMock
+
+        from entity_handlers.handlers import handlers_handler
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = peer.emit_pathway
         ctx.local_peer_id = peer.peer_id
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN
@@ -189,11 +192,13 @@ class TestRegisterDispatchUnregister:
 
     @pytest.mark.asyncio
     async def test_unregister_then_resolve_falls_through(self, peer):
-        from entity_handlers.handlers import handlers_handler
         from unittest.mock import MagicMock
+
+        from entity_handlers.handlers import handlers_handler
 
         ctx = MagicMock()
         ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
+        ctx.origin = DispatchOrigin.PEER
         ctx.emit_pathway = peer.emit_pathway
         ctx.local_peer_id = peer.peer_id
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN

@@ -24,7 +24,7 @@ import pytest
 
 from entity_core.capability.grant import create_full_access_grant
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import ExecuteResult, HandlerContext
+from entity_core.handlers.context import DispatchOrigin, ExecuteResult, HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.bounds import Bounds
 from entity_core.protocol.entity import Entity
@@ -51,7 +51,10 @@ def _permissive() -> dict:
                         "operations": {"include": ["*"]}}]}
 
 
-def _ctx_with_continuation(caller_capability: dict, *, reactive: bool):
+def _ctx_with_continuation(
+    caller_capability: dict, *, reactive: bool,
+    origin: DispatchOrigin = DispatchOrigin.REQUEST,
+):
     kp = Keypair.generate()
     content_store = ContentStore()
     emit_pathway = EmitPathway(content_store, EntityTree(kp.peer_id))
@@ -76,6 +79,7 @@ def _ctx_with_continuation(caller_capability: dict, *, reactive: bool):
         emit_pathway=emit_pathway, resource_targets=[CONT_PATH],
         handler_pattern="system/continuation", reactive_trigger=reactive,
         bounds=Bounds().apply_defaults(), _execute_dispatcher=_noop_dispatch,
+        origin=origin,
     )
     return ctx
 
@@ -122,13 +126,22 @@ class TestAdministrativeStaysPathCapGated:
         assert (await _advance(ctx))["status"] == 200
 
     @pytest.mark.asyncio
-    async def test_administrative_empty_cap_trusted(self) -> None:
-        """An absent caller cap ({}) is an internal / dispatcher-authorized
-        context — trusted here (defense-in-depth corrects a *present but
-        insufficient* cap, it does not invent a gate). Otherwise every internal
-        advance would 403."""
-        ctx = _ctx_with_continuation({}, reactive=False)
+    async def test_administrative_peer_own_act_trusted(self) -> None:
+        """No caller capability on a dispatch MARKED the peer's own act
+        (core -C Amendment 1) is not at a caller's request — trusted here.
+        Otherwise every internal advance would 403."""
+        ctx = _ctx_with_continuation({}, reactive=False, origin=DispatchOrigin.PEER)
         assert (await _advance(ctx))["status"] == 200
+
+    @pytest.mark.asyncio
+    async def test_administrative_empty_cap_not_marked_is_refused(self) -> None:
+        """⛔ This row asserted ``200`` for an absent cap and named it
+        *"dispatcher-authorized"* — the fail-open -C Amendment 1 closes: *"a
+        dispatch that serves no principal and is not the peer's own act has no
+        authority."* The absence alone is not the peer's own act."""
+        ctx = _ctx_with_continuation({}, reactive=False)
+        result = await _advance(ctx)
+        assert result["status"] == 403, result
 
     @pytest.mark.asyncio
     async def test_the_marker_is_the_only_difference(self) -> None:

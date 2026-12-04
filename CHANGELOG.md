@@ -61,6 +61,43 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
 
+**A missing principal is never the owner (core `-C` Amendment 1):**
+
+- **An absent capability no longer reads as the peer's own act, at any of eleven handler sites.** A dispatch now
+  carries an origin, *a caller's request* by default or *the peer's own act* when the peer started it. With no
+  capability and no peer-own mark it has no authority: `403 capability_denied`, refused by the in-process dispatcher
+  before any handler runs and again at each site. Before, an absent capability was enough to serve the store
+  unscoped: CONTENT `get`, LOCAL-FILES blob admission, REVISION's history readers, TREE `diff` and `merge`, and the
+  subscription disclosure verdict. It also minted unbounded grants at IDENTITY and CAPABILITY `configure` and
+  HANDLERS `register`. The wire refuses an absent capability, so this was reachable only in-process.
+- **A presented capability that does not decode refuses at the four sites that read it as absent** (REVISION, TREE,
+  IDENTITY `configure`, CONTENT `get`).
+- **REVISION `config` and `merge-config` refuse an operation that serves no principal** before their first write
+  (the kept-version proposal's §3f.5, H-13).
+
+**A received entity keeps the hash it arrived with (§1.8):**
+
+- **A capability chain a caller carried is stored and looked up under its own hash**, not re-hashed under this peer's
+  home format. On a peer whose home format differs from a connection's, a subscription's delivery token, a
+  continuation's dispatch capability and a kept chain's links were stored at an address the caller never used, so
+  each later lookup failed closed. `capability:delegate` also returned its parent under that second address. A claimed
+  hash is kept only when it verifies under the format it declares.
+
+**Local-files reverse write admits only what its writer could place:**
+
+- **A tree write that places a file entity under a mapped folder writes the file only when the writer supplied the
+  blob and every chunk in that write, or can read their bindings in `system/content`.** It used to write any blob
+  the peer held. The peer's own writes still admit what it holds. A tree write that copies a synced file to another
+  path now needs the blob supplied or readable.
+
+**A carried request deposited in an inbox is executed (EXTENSION-INBOX §3.2a):**
+
+- **A `system/inbox/carried` deposit is admitted and run as its author's request**, once, before the deadline its
+  author signed, with its own capability verified as on a direct request. It used to be filed as ordinary mail.
+  The depositor is answered `202`. A refusal is delivered to the request's `deliver_to` under its own
+  `deliver_token`. A wrapper not signed by the author is `401 authentication_failed`, and a repeat is
+  `409 duplicate_request_id`.
+
 **A peer whose home format is not SHA-256 now speaks the connection's format, not its own (§4.5a):**
 
 - **Every authenticated request such a peer sent on a SHA-256 connection was refused `401 authentication_failed`.**

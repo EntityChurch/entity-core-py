@@ -11,7 +11,10 @@ PRESENT capability with no list read as the peer's own act — and
 CONTINUATION's advance keyed it on the capability's truthiness. The rule is
 one predicate, :func:`entity_handlers._common.at_a_callers_request`: only an
 ABSENT capability (``None`` or the empty mapping the dispatchers pass) is
-exempt.
+exempt — **and since core -C Amendment 1 (2026-11-23) only on a dispatch
+marked the peer's own act** (``HandlerContext.origin``). An absent capability
+on any other dispatch has no authority and refuses with the undecodable one:
+*"it is never read as absent"*, and absence is never read as ours.
 
 The gate below is the enforcement point; the rows under it are the behaviour.
 """
@@ -27,7 +30,7 @@ from typing import Any
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_handlers._common import (
     at_a_callers_request,
@@ -41,6 +44,10 @@ HELPER = ROOT / "packages/entity-handlers/src/entity_handlers/_common.py"
 HELPER_NAMES = {"at_a_callers_request", "_at_a_callers_request"}
 
 MALFORMED: list[Any] = [{"grants": "x"}, {"grants": None}, {"data": {}}, {"x": 1}, [], "", 0]
+#: Everything that authorizes nothing on a dispatch NOT marked the peer's own
+#: act: the malformed values, and absence itself (core -C Amendment 1).
+UNAUTHORIZED: list[Any] = [None, {}, *MALFORMED]
+PEER = DispatchOrigin.PEER
 
 
 # ---------------------------------------------------------------------------
@@ -129,8 +136,30 @@ def test_no_check_is_gated_on_a_capability_decoding() -> None:
 
 class TestAbsentIsExemptPresentIsACaller:
     @pytest.mark.parametrize("absent", [None, {}])
-    def test_absent_is_the_peers_own_act(self, absent) -> None:
-        assert at_a_callers_request(SimpleNamespace(caller_capability=absent)) is False
+    def test_absent_on_a_dispatch_marked_the_peers_own_is_exempt(self, absent) -> None:
+        ctx = SimpleNamespace(caller_capability=absent, origin=PEER)
+        assert at_a_callers_request(ctx) is False
+
+    @pytest.mark.parametrize("origin", [None, DispatchOrigin.REQUEST])
+    @pytest.mark.parametrize("absent", [None, {}])
+    def test_absent_alone_is_a_callers_request_that_decodes_to_nothing(
+        self, absent, origin,
+    ) -> None:
+        """Core -C Amendment 1: *"never one inferred from a capability being
+        absent."* Unmarked, or marked a request, absence is a principal
+        holding nothing."""
+        ctx = SimpleNamespace(caller_capability=absent)
+        if origin is not None:
+            ctx.origin = origin
+        assert at_a_callers_request(ctx) is True
+        assert caller_grants(ctx) is None
+
+    @pytest.mark.parametrize("present", MALFORMED)
+    def test_a_present_capability_beats_a_peer_origin(self, present) -> None:
+        """*"A request that presents any capability value is at a caller's
+        request"* — whatever the origin says."""
+        ctx = SimpleNamespace(caller_capability=present, origin=PEER)
+        assert at_a_callers_request(ctx) is True
 
     @pytest.mark.parametrize("present", MALFORMED)
     def test_present_and_malformed_is_a_callers_request_and_does_not_decode(self, present) -> None:
@@ -154,12 +183,16 @@ def peer():
     return PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
 
 
-def _ctx(peer, cap: Any, *, pattern: str, targets: list[str] | None = None) -> HandlerContext:
+def _ctx(
+    peer, cap: Any, *, pattern: str, targets: list[str] | None = None,
+    origin: DispatchOrigin = DispatchOrigin.REQUEST,
+) -> HandlerContext:
     return HandlerContext(
         local_peer_id=peer.peer_id,
         remote_peer_id=peer.peer_id,
         handler_grant={"grants": []},
         caller_capability=cap,
+        origin=origin,
         emit_pathway=peer.emit_pathway,
         handler_pattern=pattern,
         keypair=peer.keypair,
@@ -176,7 +209,7 @@ def _run(coro):
 
 
 class TestEverySiteRefusesAPresentUndecodableCapability:
-    @pytest.mark.parametrize("cap", MALFORMED)
+    @pytest.mark.parametrize("cap", UNAUTHORIZED)
     def test_check_caller_path_in(self, peer, cap) -> None:
         ctx = _ctx(peer, cap, pattern="system/identity")
         assert _status(check_caller_path_in(
@@ -184,11 +217,11 @@ class TestEverySiteRefusesAPresentUndecodableCapability:
             operation="create", what="a derived path",
         )) == 403
         assert check_caller_path_in(
-            _ctx(peer, None, pattern="system/identity"), "system/identity/x",
+            _ctx(peer, None, pattern="system/identity", origin=PEER), "system/identity/x",
             handler_pattern="system/identity", operation="create", what="a derived path",
-        ) is None  # control: absent is exempt
+        ) is None  # control: absent on the peer's own act is exempt
 
-    @pytest.mark.parametrize("cap", MALFORMED)
+    @pytest.mark.parametrize("cap", UNAUTHORIZED)
     def test_quorum_event_binding(self, peer, cap) -> None:
         from entity_handlers.quorum import _authorize_event_binding
 
@@ -197,11 +230,11 @@ class TestEverySiteRefusesAPresentUndecodableCapability:
             operation="publish",
         )) == 403
         assert _authorize_event_binding(
-            _ctx(peer, {}, pattern="system/quorum"), "system/quorum/q/events/e",
+            _ctx(peer, {}, pattern="system/quorum", origin=PEER), "system/quorum/q/events/e",
             operation="publish",
         ) is None
 
-    @pytest.mark.parametrize("cap", MALFORMED)
+    @pytest.mark.parametrize("cap", UNAUTHORIZED)
     def test_continuation_install_bound(self, peer, cap) -> None:
         from entity_handlers.continuation import _bound_deliver_to_by_installer
 
@@ -210,16 +243,18 @@ class TestEverySiteRefusesAPresentUndecodableCapability:
             _ctx(peer, cap, pattern="system/continuation"), deliver_to,
         )) == 403
         assert _bound_deliver_to_by_installer(
-            _ctx(peer, None, pattern="system/continuation"), deliver_to,
+            _ctx(peer, None, pattern="system/continuation", origin=PEER), deliver_to,
         ) is None
 
-    @pytest.mark.parametrize("cap", MALFORMED)
+    @pytest.mark.parametrize("cap", UNAUTHORIZED)
     def test_query_constraints(self, peer, cap) -> None:
         from entity_handlers.query import _resolve_grant_fields
 
         _c, _a, refusal = _resolve_grant_fields(_ctx(peer, cap, pattern="system/query"), "find")
         assert _status(refusal) == 403
-        assert _resolve_grant_fields(_ctx(peer, None, pattern="system/query"), "find") == ({}, {}, None)
+        assert _resolve_grant_fields(
+            _ctx(peer, None, pattern="system/query", origin=PEER), "find",
+        ) == ({}, {}, None)
 
     def test_query_an_undecodable_constraints_refuses(self, peer) -> None:
         """Constraints narrow; one that does not decode is not *none*."""
@@ -259,3 +294,133 @@ class TestEverySiteRefusesAPresentUndecodableCapability:
             _ctx(peer, {"grants": "x"}, pattern=CAPABILITY_HANDLER_PATTERN),
         ))
         assert result["status"] == 403, result
+
+
+# ---------------------------------------------------------------------------
+# The gate, second half: no site reads ABSENCE as the peer's own act
+# ---------------------------------------------------------------------------
+
+#: Every function that may still branch on the caller capability's truthiness
+#: or ``None``-ness, or decode it locally, with what that branch does. Adding a
+#: line is a claim that the branch is not *"no capability, so allow"*: that
+#: reading is core -C Amendment 1's fail-open, and a new site uses
+#: ``peer_own_act`` / ``at_a_callers_request`` / ``caller_authority_refusal``
+#: instead. (go ``TestNoAbsentCapabilityReadsAsThePeersOwnAct``.)
+ABSENT_CAP_ALLOWED: dict[str, str] = {
+    "packages/entity-handlers/src/entity_handlers/compute.py:_eval_apply_handler":
+        "identifies the request's own capability so it is not re-verified; an "
+        "absent one authorizes nothing in the scope it reaches",
+    "packages/entity-handlers/src/entity_handlers/compute.py:_handle_eval":
+        "`or {}` normalization: an absent capability evaluates with no grants",
+    "packages/entity-handlers/src/entity_handlers/compute.py:_handle_install":
+        "`or {}` normalization: an absent capability audits with no grants",
+    "packages/entity-handlers/src/entity_handlers/compute.py:entity_native_handler":
+        "`or {}` normalization of the scope binding; authorizes nothing",
+    "packages/entity-handlers/src/entity_handlers/history.py:on_change_sync":
+        "attribution only: records the caller capability when it differs",
+    "packages/entity-handlers/src/entity_handlers/substitute/chain.py:_find_consult_grants":
+        "`or {}` then no `data` -> [] (fail closed)",
+}
+
+#: A local "did the caller present one" predicate: the shape that hid four of
+#: the eleven sites from the gate above (`revision._presents_capability`,
+#: `tree._at_callers_request`, `identity._presented_capability`).
+_LOCAL_PREDICATE_NAME = ("presents_capability", "presented_capability", "callers_request")
+_SHARED = {
+    ROOT / "packages/entity-handlers/src/entity_handlers/_common.py",
+    ROOT / "packages/entity-core/src/entity_core/handlers/context.py",
+}
+
+
+def _reads_grants_list(node: ast.AST) -> bool:
+    """``isinstance(<x>.get("grants"), list)`` — a local decode of *presented*."""
+    if not (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "isinstance"):
+        return False
+    first = node.args[0] if node.args else None
+    return (
+        isinstance(first, ast.Call)
+        and isinstance(first.func, ast.Attribute)
+        and first.func.attr == "get"
+        and bool(first.args)
+        and isinstance(first.args[0], ast.Constant)
+        and first.args[0].value == "grants"
+    )
+
+
+def _absence_tests(fn: ast.AST) -> list[int]:
+    """Lines in ``fn`` that read ``.caller_capability`` for truth or ``None``."""
+    lines: list[int] = []
+    for node in ast.walk(fn):
+        tests: list[ast.AST] = []
+        if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Assert)):
+            tests = _truthiness_operands(node.test)
+        elif isinstance(node, ast.BoolOp):
+            tests = list(node.values)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            tests = [node.operand]
+        elif isinstance(node, ast.Call) and getattr(node.func, "id", "") == "bool":
+            tests = list(node.args)
+        elif isinstance(node, ast.Compare) and any(
+            isinstance(c, ast.Constant) and c.value is None for c in node.comparators
+        ):
+            tests = [node.left]
+        if any(_is_caller_cap(t) for t in tests):
+            lines.append(node.lineno)
+    return sorted(set(lines))
+
+
+def _functions(tree: ast.AST):
+    """Every function, with its own body minus nested defs (each its own key)."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = ast.Module(body=[
+                s for s in node.body
+                if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ], type_ignores=[])
+            yield node, body
+
+
+def test_no_site_reads_an_absent_capability_as_the_peers_own_act() -> None:
+    """Core -C Amendment 1: *"That origin is a property the dispatch carries,
+    never one inferred from a capability being absent."* Three shapes:
+
+    1. a branch on ``.caller_capability``'s truthiness or ``None``-ness
+       (``content._admitted``, ``local_files._admit_by_hash``, ``history``,
+       ``subscription._subscriber_verdict``);
+    2. a local predicate deciding *presented* by ``isinstance(….get("grants"),
+       list)`` — which read an absent AND an undecodable capability as ours;
+    3. a function named like one, outside the shared modules.
+    """
+    hits: list[str] = []
+    seen: set[str] = set()
+    functions = 0
+    for path in SOURCES:
+        if path in _SHARED:
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(), filename=str(path))
+        for fn, body in _functions(tree):
+            functions += 1
+            key = f"{rel}:{fn.name}"
+            reads_cap = any(_is_caller_cap(n) for n in ast.walk(body))
+            found = [f"line {ln}: absence test" for ln in _absence_tests(body)]
+            if reads_cap and any(_reads_grants_list(n) for n in ast.walk(body)):
+                found.append(f"line {fn.lineno}: a local decode of *presented*")
+            if any(tag in fn.name for tag in _LOCAL_PREDICATE_NAME):
+                found.append(f"line {fn.lineno}: a local at-a-caller's-request predicate")
+            if not found:
+                continue
+            seen.add(key)
+            if key not in ABSENT_CAP_ALLOWED:
+                hits.extend(f"{key} {f}" for f in found)
+    assert functions > 1000, f"scanned {functions} functions: the scan did not run"
+    stale = sorted(set(ABSENT_CAP_ALLOWED) - seen)
+    assert not stale, (
+        "allowlisted sites no longer branch on absence (remove them):\n  " + "\n  ".join(stale)
+    )
+    assert not hits, (
+        "a site reads an absent (or undecodable) caller capability as the "
+        "peer's own act — use `peer_own_act(ctx)` / `_common.at_a_callers_request` "
+        "/ `caller_authority_refusal`, or allowlist it with what its branch "
+        "does:\n  " + "\n  ".join(hits)
+    )

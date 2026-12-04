@@ -26,7 +26,7 @@ import time
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext, ExecuteResult
+from entity_core.handlers.context import DispatchOrigin, ExecuteResult, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitPathway, EmitContext
 from entity_core.storage.content_store import ContentStore
@@ -64,6 +64,7 @@ def setup_context() -> tuple[EmitPathway, HandlerContext, Keypair]:
         remote_peer_id="remote-peer-id",
         handler_grant={},
         caller_capability={},
+        origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=emit_pathway,
         _execute_dispatcher=mock_execute,
     )

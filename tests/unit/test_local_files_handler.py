@@ -35,14 +35,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.peer.extensions import ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
@@ -112,6 +111,7 @@ def _ctx(env: _Env, *, resource_targets: list[str] | None = None) -> HandlerCont
         remote_peer_id=env.keypair.peer_id,
         handler_grant={},
         caller_capability={},
+        origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=env.pathway,
         handler_pattern=LOCAL_FILES_HANDLER_PATTERN,
         resource_targets=resource_targets,
@@ -765,6 +765,18 @@ def test_watch_not_in_manifest(tmp_path):
 # -----------------------------------------------------------------------------
 
 
+
+def _supplying_writer(pathway):
+    """A tree write whose writer supplied the blob and every chunk.
+
+    §16.1: the reverse write projects only what the writer could have placed,
+    so a row about what happens AFTER admission names such a writer. A
+    `bootstrap()` context names no writer and now admits nothing.
+    """
+    from entity_core.storage.emit import EmitContext
+
+    return EmitContext(source="handler", admit=pathway.content_store.get)
+
 def test_reverse_write_uses_incoming_chunk_size_for_circuit_breaker(tmp_path):
     """Amendment 3 §5.5 normative MUST: the circuit-breaker recompute
     MUST use the incoming blob's ``chunk_size`` field, not the
@@ -824,12 +836,11 @@ def test_reverse_write_uses_incoming_chunk_size_for_circuit_breaker(tmp_path):
                 "content": result.blob_hash,
             },
         )
-        from entity_core.storage.emit import EmitContext
 
         env.pathway.emit(
             f"{env.prefix}shared.bin",
             file_entity,
-            EmitContext.bootstrap(),
+            _supplying_writer(env.pathway),
         )
         # Wait for the async listener to process; reverse-write fires
         # via the loop's executor.
@@ -860,7 +871,6 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
     import unittest.mock as _mock
 
     from entity_handlers.content.chunking import build_fastcdc
-    from entity_handlers.local_files import operations as _ops
     from entity_handlers.local_files import reverse as _reverse_mod
 
     # Lower threshold so a tiny payload is "large enough" to stream.
@@ -869,7 +879,6 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
     async def _drive():
         env = _make_env(tmp_path)
         body = b"big enough\n" * 200  # ~2 KiB > 1 KiB threshold
-        from entity_core.storage.emit import EmitContext
 
         result = build_fastcdc(body, DEFAULT_CHUNK_SIZE)
         store = env.pathway.content_store
@@ -896,7 +905,7 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
                 },
             )
             env.pathway.emit(
-                f"{env.prefix}big.txt", file_entity, EmitContext.bootstrap()
+                f"{env.prefix}big.txt", file_entity, _supplying_writer(env.pathway)
             )
             for _ in range(100):
                 await asyncio.sleep(0.01)
@@ -939,7 +948,6 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
         #    entity again. The cache says disk already matches; the
         #    rechunk path MUST NOT fire.
         import unittest.mock as _mock
-        from entity_core.storage.emit import EmitContext
 
         from entity_handlers.local_files import reverse as _reverse_mod
 
@@ -959,7 +967,7 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
                     "content": blob_hash,
                 },
             )
-            env.pathway.emit(target, file_entity, EmitContext.bootstrap())
+            env.pathway.emit(target, file_entity, _supplying_writer(env.pathway))
             # Yield to let the async listener run
             for _ in range(50):
                 await asyncio.sleep(0.01)
@@ -1013,11 +1021,10 @@ def test_reverse_write_rejects_path_traversal(tmp_path):
                 "content": result.blob_hash,
             },
         )
-        from entity_core.storage.emit import EmitContext
 
         try:
             env.pathway.emit(
-                escape_target, file_entity, EmitContext.bootstrap()
+                escape_target, file_entity, _supplying_writer(env.pathway)
             )
         except Exception:
             # Upstream tree layer may reject the path before we get
@@ -1089,12 +1096,11 @@ def test_reverse_write_projects_tree_to_disk(tmp_path):
                 "content": result.blob_hash,
             },
         )
-        from entity_core.storage.emit import EmitContext
 
         env.pathway.emit(
             f"{env.prefix}from-sync.txt",
             file_entity,
-            EmitContext.bootstrap(),
+            _supplying_writer(env.pathway),
         )
         # The async listener fires via loop.create_task; the FS work
         # runs in a default-executor thread. Yield repeatedly until the

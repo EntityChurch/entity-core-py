@@ -18,7 +18,7 @@ import asyncio
 
 import pytest
 
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
@@ -198,7 +198,7 @@ def _own_ctx(pathway: EmitPathway) -> HandlerContext:
     """No presented capability: the peer's own act, reading its store."""
     return HandlerContext(
         local_peer_id="p1", remote_peer_id="p1",
-        handler_grant={"grants": []}, caller_capability={},
+        handler_grant={"grants": []}, caller_capability={}, origin=DispatchOrigin.PEER,
         emit_pathway=pathway, handler_pattern="system/tree",
     )
 

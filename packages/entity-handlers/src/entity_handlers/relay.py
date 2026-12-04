@@ -216,8 +216,15 @@ def make_inbox_relay(
     *,
     relays: list[dict[str, Any]],
     expires_at: int | None = None,
+    inbox: str | None = None,
+    carried_horizon_ms: int | None = None,
 ) -> Entity:
     """Construct a ``system/peer/inbox-relay`` declaration (§3.5).
+
+    ``inbox`` and ``carried_horizon_ms`` are v1.6's: the inbox path a terminal
+    relay delivers to, and the furthest ahead a carried request's
+    ``expires_at`` may lie (EXTENSION-INBOX §3.2a step 2). Both are omitted
+    when ``None``; §3.5 has ``carried_horizon_ms`` present whenever ``inbox`` is.
 
     ``relays`` is a priority-ordered set of entries, each
     ``{"relay": <peer_id>, "namespace": <path>, "priority": <u32>}`` — the
@@ -242,6 +249,10 @@ def make_inbox_relay(
     data: dict[str, Any] = {"relays": entries}
     if expires_at:  # omitempty: 0 / None dropped (matches Go cbor omitempty)
         data["expires_at"] = expires_at
+    if inbox is not None:
+        data["inbox"] = inbox
+    if carried_horizon_ms is not None:
+        data["carried_horizon_ms"] = int(carried_horizon_ms)
     return Entity(type=INBOX_RELAY_TYPE, data=data)
 
 

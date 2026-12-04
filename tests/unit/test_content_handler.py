@@ -23,7 +23,7 @@ from dataclasses import dataclass
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
@@ -73,6 +73,7 @@ def _make_ctx(
             {} if caller_grants is None else {"grants": [_grant("*", "/*/*")]}
         ),
         caller_capability={} if caller_grants is None else {"grants": caller_grants},
+        origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=pathway,
         handler_pattern=CONTENT_HANDLER_PATTERN,
         resource_targets=resource_targets,

@@ -26,7 +26,7 @@ from entity_core.capability.delegation import (
     check_creator_authority,
     collect_authority_chain,
 )
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, peer_own_act
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.delivery import DeliverySpec, InboxNotification
 from entity_core.protocol.entity import Entity
@@ -44,6 +44,7 @@ from entity_handlers._chain_proof import (
     release_chain_proof,
     request_entity,
 )
+from entity_handlers._common import caller_authority_refusal
 from entity_handlers.manifest import error_response as _error_response
 
 if TYPE_CHECKING:
@@ -558,6 +559,17 @@ async def _handle_subscribe(
     Returns:
         Response dict with subscription details.
     """
+    # ⛔ Core -C Amendment 1 / A-67 Amendment 3 §15.6 (go `HandleSubscribe`):
+    # a subscribe that serves no principal and is not the peer's own act has
+    # no authority, and refuses before anything is read or stored. Until
+    # 2026-11-23 `_subscriber_verdict` read an absent capability as the
+    # peer's own act and answered the MOST-disclosing verdict.
+    # A present capability that does not decode refuses with it: it is a
+    # caller's, never read as absent.
+    refusal = caller_authority_refusal(ctx, "a subscribe")
+    if refusal is not None:
+        return refusal
+
     # Parse request
     try:
         request = SubscribeRequest.from_dict(params)
@@ -860,12 +872,16 @@ def _subscriber_verdict(
     granter that did not resolve, or a chain that does not, is ``event``:
     the verdict fails closed.
 
-    **A context with no presented capability is the peer's own act**: it is
-    answered ``hashes``, under the handler's own grant, which is then the
-    capability stored and checked live at each delivery.
+    **The peer's own act** (core -C Amendment 1: no capability AND the
+    dispatch marked ``PEER``, never absence alone) is answered ``hashes``,
+    under the handler's own grant, which is then the capability stored and
+    checked live at each delivery. A context with no capability that is
+    *not* the peer's own act was refused at :func:`_handle_subscribe`; if one
+    reaches here it is read as a caller presenting nothing, which covers
+    nothing and is ``event``.
     """
     token_type = "system/capability/token"
-    own_act = not ctx.caller_capability
+    own_act = peer_own_act(ctx)
     if own_act:
         if not ctx.handler_grant_hash:
             return DISCLOSURE_HASHES, None, []

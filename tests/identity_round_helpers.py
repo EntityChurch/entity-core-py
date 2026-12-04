@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.peer.extensions import ExtensionContext
 from entity_core.protocol.auth import (
     create_identity_entity,
@@ -84,6 +84,7 @@ def make_ctx(*, pattern: str = "system/identity") -> Ctx:
         remote_peer_id=keypair.peer_id,
         handler_grant={},
         caller_capability={},
+        origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=pathway,
         handler_pattern=pattern,
         keypair=keypair,
@@ -109,6 +110,9 @@ def handler_ctx(
         remote_peer_id=ctx.keypair.peer_id,
         handler_grant=grant_spec or {},
         caller_capability=grant_spec or {},
+        # With no grant_spec this context presents nothing, and the rows that
+        # build it so mean the peer's own act (core -C Amendment 1).
+        origin=DispatchOrigin.PEER,
         emit_pathway=ctx.pathway,
         handler_pattern=pattern,
         keypair=ctx.keypair,

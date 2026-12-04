@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, peer_own_act
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.framing import (
     MAX_MESSAGE_SIZE,
@@ -288,8 +288,10 @@ def _admitted(
        The frame is ``system/content`` — core §6.3: *"`EXTENSION-CONTENT`'s
        `get` passes `system/content`, which is conformant"* — so this is
        §6.4.3's *probe-only* grant (``system/content:get`` on
-       ``{namespace}/*``) and needs no ``tree:get``. A context with no
-       presented capability is the peer's own act and is not judged by -L.
+       ``{namespace}/*``) and needs no ``tree:get``. Only the peer's own act
+       (core -C Amendment 1: no capability AND the dispatch marked ``PEER``)
+       is not judged by -L. ⛔ This read the capability's truthiness, so an
+       absent one — and a present one that is falsy — was served.
 
     Every refusal is ``None``, which the caller files under ``missing`` with
     nothing in ``included`` — the answer an unheld hash gets (L2).
@@ -297,7 +299,7 @@ def _admitted(
     leaf = f"{namespace.rstrip('/')}/{bytes(h).hex()}"
     if ctx.emit_pathway.entity_tree.get(leaf) != h:
         return None
-    if ctx.caller_capability and not ctx.check_caller_permission("get", leaf):
+    if not peer_own_act(ctx) and not ctx.check_caller_permission("get", leaf):
         return None
     return ctx.emit_pathway.content_store.get(h)
 

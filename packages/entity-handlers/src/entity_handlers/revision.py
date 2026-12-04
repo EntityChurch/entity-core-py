@@ -31,7 +31,7 @@ from dataclasses import field as _field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, peer_own_act
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.trie import (
@@ -46,7 +46,7 @@ from entity_core.types.deletion_marker import (
     deletion_marker_hash,
     is_deletion_marker,
 )
-from entity_handlers._common import incomplete_walk_response
+from entity_handlers._common import caller_authority_refusal, incomplete_walk_response
 from entity_core.utils.ecf import compute_ecf_hash, hash_to_display, is_zero_hash
 from entity_handlers.manifest import error_response as _error_response
 from entity_handlers.root_tracker import resolve_prefix
@@ -1780,9 +1780,9 @@ def _unwrap_version_ref(cs: ContentStore, bound: bytes | None) -> bytes | None:
 #   item 6): `ctx.caller_may_get`, the presented capability AND
 #   `system/tree`'s serve bound. A capability for REVISION's own operations
 #   decides only whether the operation is dispatched.
-# - A context with no presented capability is the peer's own act and reads
-#   the store (row 2 of core §6.8; `_presented_capability` in identity.py is
-#   the same test).
+# - The peer's own act — no capability AND the dispatch marked `PEER` (core -C
+#   Amendment 1), never absence alone — reads the store (row 2 of core §6.8).
+#   `_scoped` is the one test.
 # - A version reachable from a reference had its trie admitted by the
 #   operation that wrote the reference (Amendment 3 item 2): commit computes
 #   it, a merge builds it from admitted inputs, and `fetch`/`pull` write
@@ -1794,12 +1794,19 @@ def _unwrap_version_ref(cs: ContentStore, bound: bytes | None) -> bytes | None:
 ADMIT_WALK_LIMIT = 1 << 16
 
 
-def _presents_capability(ctx: HandlerContext) -> bool:
-    cap = ctx.caller_capability
-    if not isinstance(cap, dict):
-        return False
-    data = cap.get("data") if isinstance(cap.get("data"), dict) else cap
-    return isinstance(data.get("grants"), list)
+def _scoped(ctx: HandlerContext) -> bool:
+    """Is what this operation reads bounded by a principal's capability?
+
+    Everything but the peer's own act (core -C Amendment 1): a presented
+    capability, decodable or not, and an absent one on a dispatch not marked
+    the peer's own — which reads as a principal holding nothing, so every
+    gate below refuses or filters it with the answer it already gives.
+
+    ⛔ This was ``_presents_capability`` — *"is there a ``grants`` list"* —
+    so an ABSENT capability and one that did not DECODE both read the store
+    unscoped, at about ten operations (``ROUTING-2026-11-23-a-…`` §1.1).
+    """
+    return not peer_own_act(ctx)
 
 
 def _history_refusal(ctx: HandlerContext, prefix: str) -> dict[str, Any] | None:
@@ -1810,7 +1817,7 @@ def _history_refusal(ctx: HandlerContext, prefix: str) -> dict[str, Any] | None:
     operation that reads a history's references or walks from them: `log`,
     `fetch`, `fetch-diff`, `diff`, `find-ancestor`, `status`, and `branch` and
     `tag` `list`."""
-    if not _presents_capability(ctx):
+    if not _scoped(ctx):
         return None
     from entity_core.capability.checking import check_path_permission
 
@@ -1843,14 +1850,14 @@ def _readable_bindings(
 
     A-67 §15.3: *"within an admitted history, `diff` and `status` answer per
     path. A path the caller cannot `get` does not appear."*"""
-    if not _presents_capability(ctx):
+    if not _scoped(ctx):
         return bindings
     return {p: h for p, h in bindings.items() if _principal_may_get(ctx, prefix + p)}
 
 
 def _principal_may_get(ctx: HandlerContext, path: str) -> bool:
     """Could the principal `system/tree:get` ``path`` now?"""
-    if not _presents_capability(ctx):
+    if not _scoped(ctx):
         return True
     return ctx.caller_may_get(path)
 
@@ -1971,7 +1978,7 @@ def _readable_nodes_and_leaves(
     `get`. Deliberately a SUBSET of what the principal may read — only the
     anchors' tries, not every ancestor's — so it fails closed: anything
     outside it is fetched, which is the safe default."""
-    if not _presents_capability(ctx):
+    if not _scoped(ctx):
         return True, set(), set()
     nodes: set[bytes] = set()
     leaves: set[bytes] = set()
@@ -2017,13 +2024,13 @@ class _PathReader:
     different hash, and the follower verifies what it receives against the
     version's root), and withholding it would withhold the readable bindings
     it carries. What such a node exposes is the unreadable tuples' keys and
-    value hashes, never their entities. With no presented capability
-    everything held is served, as before."""
+    value hashes, never their entities. On the peer's own act (core -C
+    Amendment 1) everything held is served."""
 
     def __init__(self, ctx: HandlerContext, prefix: str) -> None:
         self._ctx = ctx
         self._prefix = prefix
-        self.all = not _presents_capability(ctx)
+        self.all = not _scoped(ctx)
         self._may_get: dict[str, bool] = {}
         self._stats: dict[bytes, tuple[bool, bool]] = {}
         self._leaves: set[bytes] = set()
@@ -2077,7 +2084,12 @@ def _carried_by_hash(ctx: HandlerContext) -> dict[bytes, Entity]:
         if not isinstance(carried, dict):
             continue
         try:
-            entity = Entity.from_dict({"type": carried["type"], "data": carried["data"]})
+            # The declared hash is VERIFIED by `from_dict` under its own format,
+            # never taken from the map key, and never re-derived under the home.
+            entity = Entity.from_dict({
+                "type": carried["type"], "data": carried["data"],
+                "content_hash": carried.get("content_hash"),
+            })
         except (KeyError, TypeError, ValueError):
             continue
         out[entity.compute_hash()] = entity
@@ -4730,7 +4742,16 @@ async def _handle_config(
 
     Per PROPOSAL-REVISION-CONFIG-OPERATION §3.1 (R1). Supports "set"
     and "delete" actions with CAS guard and tracking-config coordination.
+
+    ⛔ **H-13** (``PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-
+    CONFIG-DELETE-NAMES-ITS-PREFIX`` §3f.5 `[MUST]`; core -C Amendment 1):
+    this operation has no caller-path check of its own and writes under the
+    handler's grant, so one that serves no principal and is not the peer's
+    own act refuses ``403 capability_denied`` before its first write. The
+    handler's own grant never authorizes it. (go ``refuseNoPrincipal``.)
     """
+    if (refused := caller_authority_refusal(ctx, "revision config")) is not None:
+        return refused
     name = params.get("name", "")
     if not name:
         return _error_response(400, "config/missing-name", "params must specify a config name")
@@ -4957,7 +4978,13 @@ async def _handle_merge_config(
         path:   binding path written or deleted
         hash:   new entity hash (action=set); absent on delete
         status: "set" | "deleted" | "no_change"
+
+    ⛔ **H-13**, as at :func:`_handle_config`: no caller-path check of its
+    own, so no principal and not the peer's own act is ``403
+    capability_denied`` before anything is written.
     """
+    if (refused := caller_authority_refusal(ctx, "revision merge-config")) is not None:
+        return refused
     # Step 1: validate scope.
     scope = params.get("scope")
     if scope not in ("path", "type"):

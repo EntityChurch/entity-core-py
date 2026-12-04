@@ -24,6 +24,14 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
   ⚠ **Seven more sites recompute a possibly non-home cap or link this way, unaudited:** `capability/delegation.py`
   (×3), `capability/revocation.py`, `capability/multi_granter.py`, `entity_handlers/subscription.py` (×2),
   `entity_handlers/attestation.py`. Each is right exactly when the entity is in the home format.
+  ⛔ **Audited 2026-11-23, and seven was an undercount.** The `delegation`/`revocation`/`multi_granter` five recompute
+  only when `content_hash` is absent, which ingress refuses, so they are not on a wire road. **The live ones are the
+  sites that KEEP a carried chain via `Entity.from_dict`** (it drops `content_hash`): `subscription` subscribe's two
+  chain loops and the `kept` re-key, `continuation` install, `_chain_proof.persist_chain_proof`, the `attestation`
+  re-key, and `capability._bundle_chain` (on the wire: `delegate`'s result). **Reachable at C1 under the landed text**
+  (a SHA-384 py keeps a floor handshake grant at a SHA-384 address). It fails closed. Routed as our
+  `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1`
+  §2.1. **Enforcement point, owed:** a gate banning `Entity.from_dict(...)` followed by a hash or a put in `packages/`.
   ⚠ **The same round's other three** (response framing, the authenticate root, `capability:request`'s token) are one
   shape: a value authored with no format is authored under the home, and **every single-format run has home = active
   = floor**, so nothing short of go's PASS 9 (target at SHA-384, validator at the floor) can see any of them. Run

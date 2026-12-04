@@ -40,7 +40,12 @@ from entity_core.handlers.connect import (
     _grants_fingerprint,
     handle_connect_authenticate,
 )
-from entity_core.handlers.context import ExecuteResult, HandlerContext
+from entity_core.handlers.context import (
+    DispatchOrigin,
+    ExecuteResult,
+    HandlerContext,
+    capability_absent,
+)
 from entity_core.protocol.first_frame import build_responder_first_frame
 from entity_core.protocol.session_transport import (
     SessionStream,
@@ -1380,11 +1385,23 @@ class Peer:
                     "granter": peer.keypair.peer_id,
                     "grantee": peer.keypair.peer_id,
                 }
+                # Core -C Amendment 1: the origin is stated, and it is a
+                # CALLER's request — the fail-closed default — because this
+                # one closure carries both the peer's own acts (re-arming its
+                # own timers) and acts FOR a principal (a subscriber's
+                # notification, a continuation poke), and it cannot tell them
+                # apart. It changes nothing today: the full-access grant above
+                # is PRESENTED, and a presented capability is a caller's
+                # whatever the origin says. Whether that grant is the peer's
+                # own act or the fail-open written another way is routed to
+                # arch as SA-PY-142 (`ROUTING-2026-11-23-a-…` §1.2); until it
+                # is ruled, the behaviour stays as it is.
                 return await peer._dispatch_local_execute(
                     uri, operation, params, system_grant, bounds, None,
                     resource_targets=resource_targets,
                     included=included,
                     reactive_trigger=reactive_trigger,
+                    origin=DispatchOrigin.REQUEST,
                 )
 
             for ext_config in state.extensions:
@@ -7821,6 +7838,7 @@ class Peer:
         seed_author_identity_hash: bytes | None,
         seed_included: dict[bytes, dict[str, Any]] | None = None,
         reentry: ReentryChannel | None = None,
+        seed_origin: DispatchOrigin = DispatchOrigin.REQUEST,
     ) -> Callable[..., Any]:
         """Build the `_execute_dispatcher` closure handed to a HandlerContext.
 
@@ -7835,6 +7853,12 @@ class Peer:
         downstream continuation can resolve a bundled entity), unless the
         caller passes its own ``included`` to bundle (e.g. the subscription
         engine attaching an ``include_payload`` entity).
+
+        Core -C Amendment 1: the dispatch **origin** propagates the same way.
+        A sub-dispatch to complete the peer's own act stays the peer's own; one
+        serving a caller stays the caller's. A sub-dispatch that re-roots at a
+        presented ``propagated_caller_capability`` serves that capability, so
+        it is a caller's request (go ``makeLocalExecute``'s ``childOrigin``).
         """
 
         async def execute_dispatcher(
@@ -7884,6 +7908,11 @@ class Peer:
                 reentry=reentry,
                 reactive_trigger=reactive_trigger,
                 result_delivery=result_delivery,
+                origin=(
+                    seed_origin
+                    if capability_absent(propagated_caller_capability)
+                    else DispatchOrigin.REQUEST
+                ),
             )
 
         return execute_dispatcher
@@ -9419,6 +9448,9 @@ class Peer:
             serve_bound_for=self._serve_bound_for,
             handler_pattern_for=self._handler_pattern_for,
             caller_capability=capability_data,
+            # Core -C Amendment 1: the wire entry is a caller's request, its
+            # capability verified at §5.2 (an absent one never gets here).
+            origin=DispatchOrigin.REQUEST,
             emit_pathway=self.emit_pathway,
             bounds=bounds,
             chain_id=chain_id,
@@ -9451,6 +9483,7 @@ class Peer:
             keypair=self.keypair,
             included=request_included,
             relay_send=self._relay_deliver_inner,
+            admit_carried=self._admit_carried,  # EXTENSION-INBOX §3.2a step 5
         )
 
         # Precise check: an inbox handler registered at exactly
@@ -9615,6 +9648,247 @@ class Peer:
         except Exception as e:
             logger.exception("[dispatch:async] delivery error: %s", e)
 
+    async def _admit_carried(
+        self,
+        envelope: Envelope,
+        *,
+        active_hash_format: int | None = None,
+    ) -> int:
+        """EXTENSION-INBOX §3.2a step 5 — run an admitted carried EXECUTE.
+
+        > *"Dispatch the EXECUTE as its author's, verified as the core verifies
+        > a carried request: every step of §5.2's `verify_request` order, its
+        > own `expires_at` and, if it carries `once`, §4.2b's at-most-once step
+        > included. It runs under its own `capability` and never under the
+        > depositor's. Its response is delivered by the EXECUTE's `deliver_to`,
+        > never on the depositor's session, **and a refusal is a response
+        > `[MUST]`**."*
+
+        ⭐ **One verifier, not a second copy of it.** This runs the request
+        through :meth:`_handle_execute` — the function every direct EXECUTE
+        goes through — on a connection state of its own whose binding is
+        :data:`~entity_core.channel.UNBOUND_POST`. That binding is not secure,
+        so §4.2a's *unprotected* predicate holds by construction and the
+        request must carry its own `expires_at` (structure, `400`) and is
+        judged on it (`403 request_expired`), exactly as go's `AdmitCarried`
+        stopped skipping in G-16b-2. The session it names is the **author's**
+        — the identity steps 1–4 already verified signed both entities — so
+        nothing of the depositor's session, grant or policy entry reaches the
+        request. Authority still comes from `execute.capability` alone.
+
+        The response frame is written to a private collector and never reaches
+        any wire: a `202` means the handler runs and its result goes by
+        `deliver_to` (the ordinary async path); a status ≥ 400 is a refusal of
+        `verify_request`, and it is delivered once, by `deliver_to`, under the
+        EXECUTE's own `deliver_token` (:meth:`_deliver_carried_refusal`).
+
+        A carried request never reaches the connect handler: connect is a
+        session's own exchange (core §4.2a). That refusal is delivered too.
+
+        Returns the status the carried EXECUTE was answered with.
+        """
+        from entity_core.capability.checking import canonicalize
+        from entity_core.capability.checking import normalize as normalize_uri
+        from entity_core.channel import UNBOUND_POST
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+        from entity_core.peer.http_server import _CollectingWriter
+        from entity_core.protocol.messages import Execute
+        from entity_core.utils.ecf import normalize_hash
+        from entity_core.utils.path import extract_handler_path
+
+        root = envelope.root if isinstance(envelope.root, dict) else {}
+        if root.get("type") != Execute.TYPE:
+            logger.warning(
+                "[carried] root is %r, not %s", root.get("type"), Execute.TYPE,
+            )
+            return 400
+        data = root.get("data") if isinstance(root.get("data"), dict) else {}
+        request_id = data.get("request_id", "")
+        if not isinstance(request_id, str):
+            request_id = ""
+
+        included_by_hash: dict[bytes, dict[str, Any]] = {
+            bytes(ent["content_hash"]): ent
+            for ent in envelope.included
+            if isinstance(ent, dict) and isinstance(ent.get("content_hash"), bytes)
+        }
+
+        # The author, as steps 1–4 verified it: the `system/peer` in included.
+        author_hash = normalize_hash(data.get("author"))
+        author_identity = (
+            included_by_hash.get(bytes(author_hash)) if author_hash else None
+        )
+
+        uri = data.get("uri", "")
+        handler_path = ""
+        if isinstance(uri, str):
+            try:
+                handler_path = extract_handler_path(
+                    canonicalize(normalize_uri(uri), self.peer_id),
+                )
+            except Exception:  # noqa: BLE001 — `_handle_execute` refuses it
+                handler_path = ""
+        if handler_path == CONNECT_URI or handler_path.startswith(CONNECT_URI + "/"):
+            await self._deliver_carried_refusal(
+                data, included_by_hash, author_identity, 400, {
+                    "type": "system/protocol/error",
+                    "data": {
+                        "code": "invalid_request",
+                        "message": (
+                            f"a carried EXECUTE cannot target {CONNECT_URI}: "
+                            f"connect is a session's own exchange (core §4.2a)"
+                        ),
+                    },
+                },
+            )
+            return 400
+
+        conn_state = PeerConnectionState()
+        conn_state.connect.channel = UNBOUND_POST
+        if active_hash_format is not None:
+            conn_state.connect.active_hash_format = active_hash_format
+        if author_identity is not None:
+            try:
+                author_peer_id = peer_id_from_identity_entity(author_identity)
+                public_key = (author_identity.get("data") or {}).get("public_key")
+                conn_state.session = Session(
+                    local_peer_id=self.peer_id,
+                    remote_peer_id=author_peer_id,
+                    remote_public_key=bytes(public_key or b""),
+                    remote_identity_hash=bytes(author_hash),
+                )
+            except Exception as e:  # noqa: BLE001 — refused below, by verify
+                logger.warning("[carried] author identity unusable: %s", e)
+
+        carried_envelope = Envelope(
+            root=root,
+            included=list(envelope.included),
+            name=bytes(root["content_hash"])
+            if isinstance(root.get("content_hash"), bytes) else None,
+        )
+        collector = _CollectingWriter()
+        await self._handle_execute(carried_envelope, conn_state, collector)  # type: ignore[arg-type]
+
+        # The answer is read back through the canonical frame ingress, not a
+        # private decode: one admission function for every frame (§1.8 DR-5).
+        try:
+            body = collector.take_envelope_bytes()
+            reader = asyncio.StreamReader()
+            reader.feed_data(len(body).to_bytes(4, "big") + body)
+            reader.feed_eof()
+            answered = await recv_envelope(reader)
+            response_data = answered.root["data"]
+            status = int(response_data["status"])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[carried] no readable response: %s", e)
+            return 500
+        logger.debug(
+            "[carried] %s dispatched as its author's: status %d",
+            request_id[:16], status,
+        )
+        # A request that reaches its handler names `deliver_to`, so it is
+        # answered 202 and its result goes there on the async path. Anything
+        # at or above 400 is a step of `verify_request` refusing it.
+        if status >= 400:
+            error_entity = response_data.get("result")
+            if not (
+                isinstance(error_entity, dict) and "type" in error_entity
+            ):
+                error_entity = {
+                    "type": "system/protocol/error",
+                    "data": error_entity if isinstance(error_entity, dict) else {},
+                }
+            await self._deliver_carried_refusal(
+                data, included_by_hash, author_identity, status, error_entity,
+            )
+        return status
+
+    async def _deliver_carried_refusal(
+        self,
+        data: dict[str, Any],
+        included: dict[bytes, dict[str, Any]],
+        author_identity: dict[str, Any] | None,
+        status: int,
+        error_entity: dict[str, Any],
+    ) -> None:
+        """INBOX 5.13 §3.2a step 5: *"a refusal is a response"* — delivered
+        once, by the carried EXECUTE's `deliver_to`, as a
+        `system/inbox/delivery` whose `status` is the refusal's and whose
+        `result` is its `system/protocol/error`.
+
+        ⚠ **Under the EXECUTE's own `deliver_token`, never the depositor's
+        authority.** One that is absent or not carried cannot authorize the
+        delivery, so it is logged and nothing is sent another way. *"Once"* is
+        the admission record's: inbox step 3 refuses the same carried entity
+        again before it reaches here.
+
+        ⚠ **The same delivery path a 202 takes** — `HandlerContext.deliver_async`
+        — so a refusal and a result cannot drift into two constructions.
+        """
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+        from entity_core.protocol.delivery import DeliverySpec
+        from entity_core.utils.ecf import normalize_hash
+
+        deliver_to_data = data.get("deliver_to")
+        if not isinstance(deliver_to_data, dict):
+            return  # inbox step 1 refuses a carried EXECUTE with no deliver_to
+        deliver_token = normalize_hash(data.get("deliver_token"))
+        if not deliver_token or bytes(deliver_token) not in included:
+            logger.warning(
+                "[carried] refusal %d not delivered: the EXECUTE carries no "
+                "deliver_token to deliver it under", status,
+            )
+            return
+        try:
+            deliver_to = DeliverySpec.from_dict(deliver_to_data)
+        except (KeyError, TypeError, ValueError) as e:
+            logger.warning("[carried] refusal %d not delivered: %s", status, e)
+            return
+
+        author_peer_id = ""
+        author_hash: bytes | None = None
+        if author_identity is not None:
+            try:
+                author_peer_id = peer_id_from_identity_entity(author_identity)
+                author_hash = bytes(author_identity["content_hash"])
+            except Exception:  # noqa: BLE001
+                pass
+        # ⛔ **The author's deliver_token is the principal of this delivery**
+        # (-C Am. 1): it is the authority the author supplied for exactly this
+        # act, so it seeds the dispatch. An empty seed is "no principal", and
+        # the dispatcher refuses it, which is right for every other caller.
+        token_data = included[bytes(deliver_token)].get("data") or {}
+        delivery_ctx = HandlerContext(
+            local_peer_id=self.peer_id,
+            remote_peer_id=author_peer_id,
+            handler_grant={},
+            caller_capability=token_data,
+            emit_pathway=self.emit_pathway,
+            deliver_to=deliver_to,
+            deliver_token=bytes(deliver_token),
+            included=included,
+            keypair=self.keypair,
+            origin=DispatchOrigin.REQUEST,
+            _execute_dispatcher=self._make_execute_dispatcher(
+                token_data, author_peer_id or None, author_hash, included,
+            ),
+        )
+        request_id = data.get("request_id", "")
+        try:
+            delivered = await delivery_ctx.deliver_async(
+                request_id if isinstance(request_id, str) else "",
+                status,
+                error_entity,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[carried] refusal %d delivery error: %s", status, e)
+            return
+        if not delivered.ok:
+            logger.warning(
+                "[carried] refusal %d delivery answered %d: %s",
+                status, delivered.status, delivered.error,
+            )
+
     async def _dispatch_local_execute(
         self,
         uri: str,
@@ -9634,6 +9908,7 @@ class Peer:
         reentry: ReentryChannel | None = None,
         reactive_trigger: bool = False,
         result_delivery: dict[str, Any] | None = None,
+        origin: DispatchOrigin = DispatchOrigin.REQUEST,
     ) -> ExecuteResult:
         """Dispatch an internal execute request to handlers.
 
@@ -9659,10 +9934,35 @@ class Peer:
             bounds: Resource bounds.
             chain_id: Chain ID for tracing.
             resource_targets: Resource paths for the target handler.
+            origin: Whose act this dispatch is (core -C Amendment 1). The
+                default is a caller's request, so a dispatch that serves no
+                principal and does not say it is the peer's own is refused.
 
         Returns:
             ExecuteResult with status and result/error.
         """
+        # ⛔ **No principal, and not the peer's own act: no authority** — core
+        # -C Amendment 1 / H-13 (go `makeLocalExecute`). The principal is the
+        # capability the child would see (`propagated_caller_capability`, else
+        # the dispatch authority). With neither, and the dispatch not marked
+        # the peer's own, nothing it causes runs — locally or outbound — so it
+        # is refused here, before routing and before any handler.
+        principal = (
+            propagated_caller_capability
+            if propagated_caller_capability is not None
+            else caller_capability
+        )
+        if capability_absent(principal) and origin != DispatchOrigin.PEER:
+            return ExecuteResult(
+                status=403,
+                error=(
+                    f"no principal: a dispatch of {operation!r} on {uri!r} that "
+                    f"is not the peer's own act presents no capability, so it "
+                    f"has no authority (core -C Amendment 1)"
+                ),
+                code="capability_denied",
+            )
+
         # ⛔ **An ADDRESS THAT NAMES NO PEER IS REFUSED, before local versus
         # outbound is decided** — post-`0.8.3.30` D item 1 (F195).
         #
@@ -10064,6 +10364,7 @@ class Peer:
             effective_author_identity_hash,
             sub_included,
             reentry=reentry,
+            seed_origin=origin,
         )
 
         # Create context for handler with its own grant
@@ -10075,6 +10376,9 @@ class Peer:
             serve_bound_for=self._serve_bound_for,
             handler_pattern_for=self._handler_pattern_for,
             caller_capability=effective_caller_capability,
+            # Core -C Amendment 1: carried from the dispatching context, never
+            # inferred from the capability above being empty.
+            origin=origin,
             emit_pathway=self.emit_pathway,
             bounds=bounds,
             chain_id=chain_id,
@@ -10097,6 +10401,7 @@ class Peer:
             keypair=self.keypair,
             included=sub_included,
             relay_send=self._relay_deliver_inner,
+            admit_carried=self._admit_carried,  # EXTENSION-INBOX §3.2a step 5
             # A sub-dispatch of a wire request answers on the same connection.
             active_hash_format=(
                 reentry.active_hash_format if reentry is not None else None

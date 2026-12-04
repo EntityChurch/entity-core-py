@@ -35,7 +35,7 @@ from typing import Any
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.peer.extensions import ExtensionContext
 from entity_core.protocol.auth import (
     create_identity_entity,
@@ -94,6 +94,7 @@ def _make_ctx() -> Ctx:
         remote_peer_id=keypair.peer_id,
         handler_grant={},
         caller_capability={},
+        origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=pathway,
         handler_pattern="system/quorum",
         keypair=keypair,

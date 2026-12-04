@@ -55,7 +55,7 @@ from entity_core.capability.grant_signing import (
     grant_signature_path,
 )
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
@@ -232,13 +232,32 @@ async def test_the_peers_own_registrations_are_not_rule_2s_business() -> None:
     """
     kp, store, tree, ep = _world()
 
+    ctx = _ctx(ep, kp, None, targets=["system/handler/app/own"])
+    ctx.origin = DispatchOrigin.PEER  # core -C Amendment 1: stated, not inferred
+    resp = await handlers_handler(
+        HANDLERS_HANDLER_PATTERN, "register",
+        {"data": {"manifest": _manifest("app/own", _NARROW)}},
+        ctx,
+    )
+
+    assert resp["status"] == 200, resp
+
+
+@pytest.mark.asyncio
+async def test_a_register_with_no_capability_not_marked_the_peers_own_is_refused() -> None:
+    """Core -C Amendment 1: the same register, the dispatch NOT marked the
+    peer's own act, serves no principal — ``403``, and no handler is bound.
+    ⛔ Until 2026-11-23 the absence alone made it the peer's own boot."""
+    kp, store, tree, ep = _world()
+
     resp = await handlers_handler(
         HANDLERS_HANDLER_PATTERN, "register",
         {"data": {"manifest": _manifest("app/own", _NARROW)}},
         _ctx(ep, kp, None, targets=["system/handler/app/own"]),
     )
 
-    assert resp["status"] == 200, resp
+    assert resp["status"] == 403, resp
+    assert tree.get(tree.normalize_uri("system/handler/app/own")) is None
 
 
 # ---------------------------------------------------------------------------

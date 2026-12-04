@@ -15,9 +15,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from entity_core.utils.ecf import (
+    SUPPORTED_CONTENT_HASH_FORMATS,
     Hash,
     compute_ecf_hash,
     get_default_hash_algorithm,
+    get_hash_algorithm,
     validate_hash,
 )
 
@@ -156,23 +158,56 @@ class Entity:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Entity:
-        """Create Entity from a locally-constructed dictionary.
+        """Create an Entity from a dictionary, keeping the format it is in.
 
-        Computes the hash on demand from ``{type, data}`` — use for
-        entities authored locally. For entities received over the wire,
-        use ``from_wire_dict`` so the validated hash is carried (§1.8).
+        A dict with no ``content_hash`` is authored here: the hash is computed
+        on demand under ``hash_algorithm`` or the home default.
+
+        ⛔ **A dict that carries a ``content_hash`` keeps it when that hash
+        verifies under the format it declares** (§1.8 item 1: compute, compare,
+        then trust). This constructor used to drop the hash, so every site that
+        rebuilt a received entity re-addressed it under the HOME. On a SHA-384
+        home with a SHA-256 session, a capability chain the caller carried was
+        stored and looked up at an address the caller never used: a
+        subscription's deliver token was "not held", a continuation's dispatch
+        capability was "not held", and `delegate` returned its parent under a
+        second hash that no signature targets. Every single-format run has
+        home = active, so none of them could see it.
+
+        A claimed hash that does not verify is ignored, never trusted, and the
+        entity is authored here as before. A `system/peer` is never carried:
+        item 1a pins it to the floor (``__post_init__``).
 
         Args:
-            d: Dictionary with type, data, and optional uri.
+            d: Dictionary with type, data, and optional uri and content_hash.
 
         Returns:
             An Entity instance.
         """
-        return cls(
+        entity = cls(
             type=d["type"],
             data=d["data"],
             uri=d.get("uri"),
         )
+        claimed = d.get("content_hash")
+        if (
+            isinstance(claimed, (bytes, bytearray))
+            and entity.content_hash is None
+            and entity.type != "system/peer"
+        ):
+            claimed = bytes(claimed)
+            try:
+                validate_hash(claimed)
+                algorithm = get_hash_algorithm(claimed)
+            except ValueError:
+                return entity
+            if algorithm in SUPPORTED_CONTENT_HASH_FORMATS:
+                computed = compute_ecf_hash(
+                    {"type": entity.type, "data": entity.data}, algorithm,
+                )
+                if computed == claimed:
+                    entity.content_hash = claimed
+        return entity
 
     @classmethod
     def from_wire_dict(cls, d: dict[str, Any]) -> tuple["Entity", Hash]:

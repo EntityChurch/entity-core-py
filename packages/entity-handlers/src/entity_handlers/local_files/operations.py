@@ -25,7 +25,7 @@ import os
 import unicodedata
 from typing import TYPE_CHECKING, Any
 
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, peer_own_act
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.framing import MAX_MESSAGE_SIZE
 from entity_core.storage.content_store import ContentStore
@@ -360,8 +360,10 @@ def _admit_by_hash(ctx: HandlerContext, h: Hash) -> Entity | None:
     or bound at ``system/content/{hex(H)}`` with a `get` of that leaf passing
     in ``system/content``'s frame under the principal's own capability. A
     store hit is neither: a caller holding `write` could otherwise put any
-    blob this peer holds into a file it can read. A context with no
-    presented capability is the peer's own act, as at CONTENT `get`.
+    blob this peer holds into a file it can read. Only the peer's own act
+    (core -C Amendment 1: no capability AND the dispatch marked ``PEER``) reads
+    the store unjudged, as at CONTENT `get`; an absent capability alone did
+    until 2026-11-23.
     """
     from entity_core.capability.checking import check_path_permission
     from entity_core.protocol.framing import HashValidationError, validate_entity_hash
@@ -377,7 +379,7 @@ def _admit_by_hash(ctx: HandlerContext, h: Hash) -> Entity | None:
             return None
         return Entity.from_wire_dict(keyed)[0]
     store = ctx.emit_pathway.content_store
-    if not ctx.caller_capability:
+    if peer_own_act(ctx):
         return store.get(h)
     leaf = f"{_CONTENT_NAMESPACE}/{bytes(h).hex()}"
     tree = ctx.emit_pathway.entity_tree

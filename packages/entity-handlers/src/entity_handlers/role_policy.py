@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from entity_core.capability.token import Grant
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.protocol.bounds import Bounds
 from entity_core.storage.emit import EmitPathway
 
@@ -130,6 +130,9 @@ def _stub_handler_context(
         remote_peer_id="",
         handler_grant={},
         caller_capability={},
+        # Core -C Amendment 1: a policy evaluation the peer runs on its own
+        # store, outside any dispatch — the peer's own act, stated.
+        origin=DispatchOrigin.PEER,
         emit_pathway=pathway,
         bounds=Bounds(),
     )

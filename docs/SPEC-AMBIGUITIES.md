@@ -31,6 +31,76 @@ deleting the thing.**
 
 ---
 
+## SA-PY-142 — `-C` Am. 1: is an extension's full-access dispatch on a principal's behalf the peer's own act?
+
+**Status:** open, routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.2 (P-23a-5).
+
+**The text.** `-C` Am. 1: *"That origin is a property the dispatch carries, never one inferred from a capability being
+absent"*, and no ambient authority. **Nothing says what a dispatch the peer makes FOR a principal is.**
+
+**Why it matters.** py's `extension_execute` presents `create_full_access_grant()` as the peer for every extension act:
+its own timers, and also subscription delivery and continuation pokes made for a subscriber. The second kind is owner
+authority by a different spelling than the absent-capability fail-open.
+
+**What we do meanwhile.** Unchanged. `reactive_trigger` runs a continuation under its own authority; delivery uses the
+stored L-5 verdict.
+
+**Proposed edit.** One sentence in `-C` Am. 1: *"An act the peer performs for a principal is that principal's, whatever
+grant the dispatch presents."*
+
+## SA-PY-141 — EXTENSION-INBOX v5.15 carried admission: four unstated answers, which go and rust settled alike
+
+**Status:** open, routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.4 (P-23a-4). py builds what go and rust built.
+
+**The text, and the gaps.**
+1. §9.1: a wrapper signed by anyone but the author is *"refused"*, with no code. go and rust: `401 authentication_failed`.
+2. The depositor's answer when step 5 runs is unstated. go and rust: `202 {admitted: true}`.
+3. §8 authorizes the admission record by *"the depositor's `receive` capability"*, but `system/inbox/admitted/*` is
+   outside that grant. go and rust write it under the handler's grant.
+4. RELAY §3.1.1's inner-envelope deposit form is not named in INBOX §3.1. go accepts it.
+
+**What we do meanwhile (built 2026-11-23, `entity_handlers/inbox_carried.py` + `Peer._admit_carried`).** All four
+as go and rust: (1) `401 authentication_failed` for a wrapper or EXECUTE not signed by the author; (2) `202
+{admitted: true}` to the depositor once step 5 runs, whatever step 5 answers — its result or refusal goes by
+`deliver_to`; (3) the record is written under the inbox handler's own grant, which now declares `put` on
+`system/inbox/admitted/*` (§3.1); (4) a `receive` whose params is a `system/envelope` rooted at the carried entity is
+admitted, its `included` keys checked against their entities first, and any other root is `400`. ⚠ **Item 4's shape
+is our reading, not text**: RELAY §3.1.1 puts the inner bytes in `included` *"keyed by `envelope_inner`"* and never
+says what the receive's params is. We take the envelope entity as params, as go does. Step 5 runs the EXECUTE through
+the same `_handle_execute` a direct request meets, on an `UNBOUND_POST` connection state whose session is the
+author's. Rows: `tests/integration/test_inbox_carried_admission.py`, `tests/unit/test_inbox_carried.py`.
+
+**Proposed edit.** State each as go and rust built it, and name the inner-envelope deposit's params in INBOX §3.1.
+
+## SA-PY-140 — `-O` DRAFT 2: a capability link's signature has no stated format once chains are carried
+
+**Status:** open, routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §2.3 (P-23a-3).
+
+**The text.** O3 carries a chain as its original bytes. Landed §4.5a item 1's list puts *signatures* in the
+active-format row, and the lead table keeps EXECUTE signatures there. A link's signature is target-matched chain
+material, and nothing says it travels in the link's format.
+
+**What we do meanwhile.** py's handshake-grant reuse re-authors the signature at the cap's own format.
+
+**Proposed edit.** In item 5: *"the signature over each link is carried with it, in the link's format."*
+
+## SA-PY-139 — `-O` DRAFT 2: *runs a format* = *advertises it* is not *can verify it*
+
+**Status:** open, routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §2.2 (P-23a-2).
+
+**The text.** O1: a party runs a format *"if it lists it in its advertised `hash_formats`"*. Item 5: *"A receiving peer
+that does not run the chain's format refuses it `400 unsupported_content_hash_format`."*
+
+**Why it matters.** py's `default_advertised_hash_formats` (`utils/ecf.py`, which mirrors go's
+`DefaultAdvertisedHashFormats`) advertises the home and the floor only. `SUPPORTED_CONTENT_HASH_FORMATS` is
+`{0x00, 0x01}` at every home. Three consequences:
+- A floor-home py verifies SHA-384, but under O1 it "does not run" it, so item 5 would make it refuse chains it can verify.
+- §7 C2 cannot be stood up: a floor-home peer never advertises a wider format.
+- A C4 counterpart must lack the home in its *verify* set.
+
+**Proposed edit.** Key the receiver's refusal on §1.2's *cannot verify*; keep *advertised* for the sender's SHOULD NOT
+and §4.2's reuse condition. Name C2's advertisement knob in §7.
+
 ## SA-PY-138 — what an ABSENT capability is, in process, is defined nowhere, and py read it as "no decodable `grants` list"
 
 **Status:** ✅ **RULED IN OUR SHAPE 2026-11-21** (`-C` Am. 1): an act is the peer's own only by its origin; an undecodable capability is `403`. ⚠ py has no origin marker, and three readers treat an *absent* capability as the peer's own act (`_subscriber_verdict`, revision's `_principal_may_get`, LOCAL-FILES/CONTENT `_admitted`); audit owed. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (py `ROUTING-2026-11-20-a-entity-core-go-entity-system-architecture-the-whole-round-is-built-at-py-and-the-text-does-not-say-ten-things-it-needs-to`). Found building go `-20-c` §3 item 4.
@@ -45,6 +115,9 @@ peer's own act and every check gated on it was skipped — at `register` and `co
 **What we do meanwhile.** Absent is `None` or the empty mapping both dispatchers pass; anything else is a caller's, and a
 caller's that does not decode is `403 capability_denied` (`entity_handlers/_common.py`, gate
 `tests/unit/test_caller_capability_decode_refuses.py`).
+⛔ **Overstated (2026-11-23 audit):** that gate does not see `revision._presents_capability`,
+`tree._at_callers_request` or `identity._presented_capability`, which treat an undecodable capability as absent. And the
+absent-is-own-act reading is at eleven production sites, not three. Listed in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.1.
 
 **Proposed edit.** One sentence in core §6.8 row 1: *"A request that presents a capability is at a caller's request,
 whether or not the capability decodes."*

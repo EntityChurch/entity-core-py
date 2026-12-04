@@ -3,7 +3,7 @@
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext, ExecuteResult
+from entity_core.handlers.context import DispatchOrigin, ExecuteResult, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.utils.path import is_safe_path_segment
 from entity_core.storage.emit import EmitPathway, EmitContext
@@ -76,6 +76,7 @@ class TestContinuationHandler:
             remote_peer_id="remote-peer-id",
             handler_grant={},
             caller_capability={},
+            origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
             emit_pathway=emit_pathway,
             _execute_dispatcher=mock_execute,
         )
@@ -921,6 +922,7 @@ class TestContinuationInstall:
             remote_peer_id="remote-peer-id",
             handler_grant={},
             caller_capability={},
+            origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
             emit_pathway=emit_pathway,
             _execute_dispatcher=mock_execute,
         )
@@ -1796,6 +1798,7 @@ class TestContinuationInstall:
                     remote_peer_id="remote",
                     handler_grant={},
                     caller_capability={},
+                    origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
                     emit_pathway=emit_pathway,
                     resource_targets=resource_targets,
                     _execute_dispatcher=real_dispatch,

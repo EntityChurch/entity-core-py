@@ -27,12 +27,12 @@ from entity_handlers._chain_proof import (
     retain_while_bound,
 )
 from entity_handlers._common import at_a_callers_request as _at_a_callers_request
+from entity_handlers._common import (
+    caller_authority_refusal as _caller_authority_refusal,
+)
 from entity_handlers._common import caller_capability_data as _caller_capability_data
 from entity_handlers._common import caller_grants as _caller_grants
 from entity_handlers._common import error_response as _error
-from entity_handlers._common import (
-    refuse_undecodable_caller_capability as _refuse_undecodable,
-)
 from entity_handlers._common import relative_under, require_single_resource_target
 
 HANDLERS_HANDLER_PATTERN = "system/handler"
@@ -317,8 +317,9 @@ async def _handle_register(
     # read as the peer's own act, which minted the handler grant UNBOUNDED.
     at_a_callers_request = _at_a_callers_request(ctx)
     caller_grants = _caller_grants(ctx)
-    if at_a_callers_request and caller_grants is None:
-        return _refuse_undecodable("a `register` at a caller's request")
+    refusal = _caller_authority_refusal(ctx, "a `register` at a caller's request")
+    if refusal is not None:
+        return refusal
     caller_cap = _caller_capability_data(ctx)
 
     if grant_entries and at_a_callers_request:

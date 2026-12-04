@@ -26,7 +26,7 @@ from __future__ import annotations
 import asyncio
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
@@ -173,9 +173,21 @@ def test_the_peers_own_act_reads_its_store():
     """No presented capability: not at a caller's request (S-15's reading)."""
     ep = _world()
     other, _nodes = _snapshot(ep, _WIDE, "other/")
-    got = _run(_ctx(ep, {}), "diff", {"base": other, "target": other})
+    ctx = _ctx(ep, {})
+    ctx.origin = DispatchOrigin.PEER  # core -C Amendment 1: stated, not inferred
+    got = _run(ctx, "diff", {"base": other, "target": other})
     assert got["status"] == 200, got
     assert got["result"]["data"]["unchanged"] == 40
+
+
+def test_no_capability_not_marked_the_peers_own_reads_nothing():
+    """Core -C Amendment 1: absent alone is not the peer's own act. ⛔ This
+    diff listed forty bindings of a root the caller only named."""
+    ep = _world()
+    other, _nodes = _snapshot(ep, _WIDE, "other/")
+    got = _run(_ctx(ep, {}), "diff", {"base": other, "target": other})
+    assert got["status"] == 403, got
+    assert got["result"]["data"]["code"] == "capability_denied"
 
 
 def test_a_malformed_prefix_is_refused():
