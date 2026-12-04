@@ -104,7 +104,7 @@ class TestMixedTransportProfileIds:
             client_peer.keypair, client_peer.content_store, client_peer.entity_tree
         )
         cands = pool._list_profile_candidates(remote_kp.peer_id)
-        assert [(p, t) for p, t, _ in cands] == [
+        assert [(c.profile_id, c.transport_type) for c in cands] == [
             ("primary", "tcp"),
             ("primary-http", "http"),
         ]

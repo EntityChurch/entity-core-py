@@ -315,8 +315,14 @@ async def test_a_strangers_signature_is_refused_at_another_peers_slot():
         signature, identity,
     )
 
-    assert res["status"] == 403, res
-    assert res["result"]["data"]["code"] == "permission_denied"
+    # D-17 (post-0.8.3.29 DRAFT 2, F166): `400 signature_path_conflict`, not
+    # `403 permission_denied` — §3.3 reserves that code for the executing
+    # handler's own grant, and nothing about the grant failed here. The
+    # ruling asserts the PAIR, not the status: a peer answering `400
+    # invalid_request` is non-conformant and passes a status-only row.
+    assert (res["status"], res["result"]["data"]["code"]) == (
+        400, "signature_path_conflict",
+    ), res
     # And nothing was bound under the path's spelling.
     tree = peer.emit_pathway.entity_tree
     assert tree.get(tree.normalize_uri(
@@ -345,3 +351,131 @@ async def test_the_same_signature_binds_at_its_own_slot():
     assert res["result"]["data"]["status"] == "bound"
     tree = peer.emit_pathway.entity_tree
     assert tree.get(tree.normalize_uri(path)) == signature.compute_hash()
+
+
+# ---------------------------------------------------------------------------
+# D-17 (post-0.8.3.29 DRAFT 2, F166) — the WHOLE class, one input per cause
+# ---------------------------------------------------------------------------
+#
+# ⛔ **The behaviour was right and three of the four causes had no row.** The
+# two rows above drive one cause (a wrong SIGNER segment) and the whole-path
+# comparison that fixed it covers the other three for free — which is exactly
+# why nobody wrote them. A fix that generalizes to a class is not a row for
+# the class, and the next edit to that comparison has three unwatched inputs.
+#
+# D-17's own statement is the table, so it is walked one input per cause:
+#
+#   *"Otherwise — a different signer or target, a signature that does not
+#   verify, an entity that is not a `system/signature`, or a slot already
+#   holding a different signature that verifies — the operation binds
+#   nothing, at that path or any other, and answers
+#   `400 signature_path_conflict`."*
+#
+# Every row asserts the `(status, code)` PAIR, which D-17 item 3 requires by
+# name: this peer answered `403 permission_denied` and `400 invalid_request`
+# across these inputs, and a status-only row passes two of the three answers.
+
+TARGET_OTHER = bytes([0x00]) + b"\xcd" * 32
+
+
+@pytest.mark.asyncio
+async def test_a_signature_over_one_target_is_refused_at_another_targets_slot():
+    """D-17 cause 1, the TARGET half: the signer segment is right and the
+    target segment is not.
+
+    The smuggle the peer-segment comparison could not see. `TARGET_OTHER`'s
+    slot under the signer's own namespace is a path the signer is entitled to
+    write at — so this input passes every check that asks *"whose slot is
+    this?"* and fails only the one that asks *"which target does this slot
+    hold?"*.
+    """
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    stranger, identity, signature = _stranger_signature_over(TARGET)
+    wrong_slot = invariant_signature_path(stranger.peer_id, TARGET_OTHER)
+
+    res = await _tree_put_signature(peer, wrong_slot, signature, identity)
+
+    assert (res["status"], res["result"]["data"]["code"]) == (
+        400, "signature_path_conflict",
+    ), res
+    tree = peer.emit_pathway.entity_tree
+    assert tree.get(tree.normalize_uri(wrong_slot)) is None
+    # "binds nothing, at that path OR ANY OTHER" — the slot it *would* derive
+    # stays empty too, so the refusal is not a redirect reported as one.
+    assert tree.get(tree.normalize_uri(
+        invariant_signature_path(stranger.peer_id, TARGET),
+    )) is None
+
+
+@pytest.mark.asyncio
+async def test_the_same_signature_binds_at_its_own_targets_slot():
+    """The admitted twin (F165) for the row above — same bytes, right slot."""
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    stranger, identity, signature = _stranger_signature_over(TARGET_OTHER)
+    path = invariant_signature_path(stranger.peer_id, TARGET_OTHER)
+
+    res = await _tree_put_signature(peer, path, signature, identity)
+
+    assert res["status"] == 200, res
+    tree = peer.emit_pathway.entity_tree
+    assert tree.get(tree.normalize_uri(path)) == signature.compute_hash()
+
+
+@pytest.mark.asyncio
+async def test_an_entity_that_is_not_a_signature_is_refused_at_a_slot():
+    """D-17 cause 3: *"an entity that is not a `system/signature`"*.
+
+    This answered `403 permission_denied` — the reading that a slot is a
+    namespace you need rights to. It is not: the handler's grant is fine and
+    the caller's bytes are wrong.
+    """
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    stranger, identity, _signature = _stranger_signature_over(TARGET)
+    path = invariant_signature_path(stranger.peer_id, TARGET)
+    impostor = Entity(type="test/not-a-signature", data={"target": TARGET})
+
+    res = await _tree_put_signature(peer, path, impostor, identity)
+
+    assert (res["status"], res["result"]["data"]["code"]) == (
+        400, "signature_path_conflict",
+    ), res
+    tree = peer.emit_pathway.entity_tree
+    assert tree.get(tree.normalize_uri(path)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_signature_with_no_target_is_refused_at_a_slot():
+    """D-17 cause 1 again, by OMISSION — and the row whose code is the
+    arguable one.
+
+    A missing `target` reads as structurally invalid, which is §3.3's
+    `invalid_request`, and that is what this peer answered. D-17 states its
+    rule as one positive condition — a slot takes the signature only when
+    `target` *is* `t` — with a single `Otherwise`, so an absent `target`
+    fails it like any other value that is not `t`. One class, one code.
+    Recorded here as a deliberate reading rather than an obvious one: if the
+    cohort splits it, this is the row that moves.
+    """
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    stranger, identity, _signature = _stranger_signature_over(TARGET)
+    path = invariant_signature_path(stranger.peer_id, TARGET)
+    no_target = Entity(
+        type="system/signature",
+        data={"signer": identity.compute_hash(), "signature": b"\x00" * 64},
+    )
+
+    res = await _tree_put_signature(peer, path, no_target, identity)
+
+    assert (res["status"], res["result"]["data"]["code"]) == (
+        400, "signature_path_conflict",
+    ), res
+    tree = peer.emit_pathway.entity_tree
+    assert tree.get(tree.normalize_uri(path)) is None

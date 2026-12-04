@@ -14,6 +14,36 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⭐⭐ **AN EXCULPATION CAN CREDIT A FIX THAT IS REAL AND PARTIAL — AND *"AND THAT IS FIXED"*
+  PRODUCES NO TASK.**
+  *2026-10-20, arch's `ROUTING-2026-10-19-a` §3, P-19-G. Seventeenth axis of the hearsay law,
+  and the first where the flattering clause is about **a fix of ours that the sibling watched
+  land**. Enforcement point: go's
+  `relay.relay_hop_refused_by_the_next_relay_is_403_not_fallback`, which is what contradicted
+  it.*
+  Arch answered our question and closed with: *"Py's real defect was §2 of its packet — a
+  refusal read as unreachability — and **that is fixed**."* Both clauses are defensible and the
+  second was **half true**: we had fixed it for the refusal *our own gate* raises, which is
+  bodyless. The refusal `EXTENSION-RELAY` 1.8 §3.1.1 actually names — one the next hop
+  **answers** — carries a body and went straight past the arm we had just added. go's gate
+  measured `200 forwarded`.
+  **Why this axis is worse than the twelfth (*"you already comply"*).** That one rests on a
+  sibling's measurement of our tree, and the standing check — grep for the identifier — fires
+  because you have no reason to trust their read. Here the premise is **our own packet**:
+  arch is repeating what *we* told them we fixed, and the fix was real, landed, tested and
+  committed. There is nothing in the sentence to doubt, because its source is us. The scope
+  quietly narrowed between *the defect* and *the input the rule names*, in our own writing, and
+  the exculpation preserved the narrowing.
+  **The check, and it is not a grep this time:** when a ruling or a sibling repeats one of your
+  own fixes back to you as settled, **re-read the rule's own worked example and confirm your
+  fix handles THAT input** — not the input that prompted the fix. A rule states its case; a bug
+  report states an instance; they are rarely the same input, and a fix written from the
+  instance is scoped to the instance while being reported as scoped to the rule.
+  ⚠ **Corollary for what we send:** our packet said *"a refusal is not an unreachable hop"* and
+  meant *"our gate's refusal is not"*. **If you describe a fix in the rule's language, you have
+  claimed the rule's scope**, and the next three seats will relay that claim. Say which input
+  you drove.
+
 - ⭐⭐⭐ **A RELAY LIST WHOSE ITEMS ARE MOSTLY NO-OPS AT YOUR SEAT IS THE MOST DANGEROUS KIND —
   AND WE WROTE "BUILT" IN A TRACKER FOR SOMETHING WE HAD NOT BUILT.**
   *2026-10-12, go's revision-13 relay (`ROUTING-2026-10-11-c` §2). Enforcement point: a build

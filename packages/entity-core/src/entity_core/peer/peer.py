@@ -2276,6 +2276,7 @@ class Peer:
         public_key: bytes | None = None,
         profile_id: str = "primary",
         priority: int | None = None,
+        channel: str | None = None,
     ) -> None:
         """Register a remote peer's TCP transport profile.
 
@@ -2290,10 +2291,20 @@ class Peer:
         the Base58 PeerID directly. Required only for SHA-256-form
         PeerIDs (legacy/privacy choice; key bytes can't be recovered
         from Base58 alone).
+
+        ``channel`` is §3.13's ``system/transport.channel`` — the binding
+        this address names (§4.0a). ``None`` omits the field, which is how
+        ``ecs`` is spelled: *"absent means `ecs`, so an address published
+        without it keeps its meaning, and giving up confidentiality is a
+        choice made by writing `"plain"`."* It is a parameter here because
+        the READ side grew it first (S-26) and a field only one side can
+        express leaves an operator reaching past this API to a raw tree
+        put — which is where protocol knowledge escapes into callers.
         """
         self._publish_tcp_profile(
             peer_id, address,
             public_key=public_key, profile_id=profile_id, priority=priority,
+            channel=channel,
         )
 
     def _publish_tcp_profile(
@@ -2304,6 +2315,7 @@ class Peer:
         public_key: bytes | None = None,
         profile_id: str,
         priority: int | None = None,
+        channel: str | None = None,
     ) -> None:
         """Emit a TCP profile entity at the §6.5.1 path
         (``system/peer/transport/{peer_id_hex}/{profile_id}`` per V7 v7.64 §1.4)."""
@@ -2327,6 +2339,12 @@ class Peer:
         # (primary→0, others→100) so absence is meaningful.
         if priority is not None:
             data["priority"] = priority
+        # §4.0a / §3.13: omitted means `ecs`. Writing `"ecs"` explicitly
+        # would be a second spelling of the default on the wire, and §1.8
+        # preserves what we write — so the absent form is the only one
+        # authored for the floor.
+        if channel is not None:
+            data["channel"] = channel
         entity = Entity(type="system/peer/transport/tcp", data=data)
         ctx = EmitContext.bootstrap()
         peer_id_hex = compute_peer_identity_hash(peer_id, public_key).hex()
@@ -6845,6 +6863,99 @@ class Peer:
             )
         return None
 
+    def _dimension_4_would_cure(
+        self,
+        uri: str,
+        operation: str,
+        caller_capability: dict[str, Any] | None,
+        *,
+        resource_targets: list[str] | None,
+    ) -> bool:
+        """Is **Dimension 4 the whole obstacle** to this sub-dispatch?
+
+        Asked after the gate has denied, to decide whether connecting to the
+        target to receive its grant (§6.9a.2) could change the answer. A
+        target-minted credential relaxes Dimension 4 **and only Dimension 4**
+        (:meth:`_presented_credential_relaxes_peers`), so this re-runs the
+        same gate with the relaxation already granted and reports whether it
+        would then pass.
+
+        ⚠ **This is not an authorization and must never become one.** It
+        answers *"is it worth dialing?"* — the verdict is always taken from
+        :meth:`_authorize_outbound_sub_dispatch` re-run with a credential
+        that actually verified. Returning ``True`` here authorizes nothing;
+        it only permits a connection attempt. Written as its own function,
+        with the relaxation hardcoded rather than taken as a parameter, so it
+        cannot be called in place of the gate.
+        """
+        from entity_core.capability.checking import (
+            NEVER_MATCH,
+            check_handler_scope,
+            check_resource_scope,
+            extract_peer,
+            granter_frame_peer_id,
+        )
+        from entity_core.utils.path import extract_handler_path
+
+        target_peer = extract_peer(uri, self.peer_id)
+        handler_path = extract_handler_path(uri)
+        if not check_handler_scope(
+            caller_capability, handler_path, operation, self.peer_id,
+            target_peer=target_peer,
+            relax_peers=True,
+            declared_constraint_keys=self._declared_constraint_keys(handler_path),
+        ):
+            return False
+        if resource_targets and not check_resource_scope(
+            caller_capability, handler_path, operation, resource_targets,
+            None, self.peer_id,
+            granter_peer_id=granter_frame_peer_id(
+                caller_capability, self.peer_id, self._resolve_identity_entity,
+            ) or NEVER_MATCH,
+            target_peer=target_peer,
+            relax_peers=True,
+        ):
+            return False
+        return True
+
+    async def _target_minted_credential(
+        self, uri: str,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]] | None] | None:
+        """Connect to the target and return the grant it minted for us.
+
+        §6.9a.2 / DRAFT 2 §5 — the `authenticate` response's grant, which the
+        target minted and which names this peer. It is PD-2's presented
+        credential, obtained by the ordinary route rather than handed in by a
+        caller.
+
+        ``None`` means *no credential is obtainable* — the target is not
+        dialable, or it completed a handshake granting us nothing. Both are
+        the same fact for the caller: the gate must run unrelaxed, and it has
+        already done so.
+
+        **Connecting spends no handler's grant.** DRAFT 2 §5: *"`authenticate`
+        carries no capability — so it is outside PD-2's scope test."* That is
+        what makes this safe to do on a denial rather than a permission.
+        """
+        from entity_core.capability.checking import extract_peer
+
+        target_peer = extract_peer(uri, self.peer_id)
+        if target_peer == self.peer_id:
+            return None
+        try:
+            endpoint = await self._remote_pool.get_connection(target_peer)
+        except Exception as e:
+            logger.debug(
+                "[dispatch:outbound] no credential from %s: %s",
+                target_peer[:16], e,
+            )
+            return None
+        capability = getattr(endpoint, "capability", None)
+        if not isinstance(capability, dict):
+            return None
+        chain = getattr(endpoint, "capability_chain", None)
+        return capability, chain if isinstance(chain, list) else None
+
     def _presented_credential_relaxes_peers(
         self,
         capability: dict[str, Any],
@@ -9343,6 +9454,86 @@ class Peer:
                 dispatch_capability_chain=dispatch_capability_chain,
                 included=included,
             )
+            # ⭐ **CONNECT, RECEIVE THE GRANT, THEN THE GATE RUNS.** PD-2's
+            # *"presented credential"* is not something a caller has to think
+            # to supply: §6.9a.2 says the `authenticate` response's grant *"is
+            # the path by which a remote peer receives authority over the
+            # local peer's namespace"*, and post-0.8.3.29 DRAFT 2 §5 makes the
+            # identity explicit — that grant *"is minted by the target and
+            # names the connecting peer, which is §1.4 PD-2's presented
+            # credential word for word"*, and **an implementation that refuses
+            # before it has connected to receive the credential departs from
+            # PD-2 as written.**
+            #
+            # ⛔ **What that cost us: every handler dispatching at a peer it is
+            # HANDED needed `peers: ["*"]` to work at all.** `system/relay`'s
+            # next hop comes from a source route, a route table or the caller,
+            # so no scope written at build time can enumerate it — and with
+            # the gate running before the connection existed, the only grant
+            # that passed Dimension 4 was the one that names every peer. We
+            # wrote `["*"]` and argued for it, and the argument was sound
+            # given the ordering; the ordering was the defect. arch rules the
+            # open-relay posture conformant either way, so this does not
+            # change what we are allowed to declare — it changes whether a
+            # narrow declaration can function, and a rule only the widest
+            # grant can satisfy is not a rule.
+            if outbound_denied is not None:
+                relaxed = self._dimension_4_would_cure(
+                    uri, operation, caller_capability,
+                    resource_targets=resource_targets,
+                )
+                if relaxed and dispatch_capability_entity is None:
+                    # ⚠ **Only when Dimension 4 is the WHOLE obstacle, and
+                    # only when the caller presented nothing.** A credential
+                    # relaxes Dimension 4 and nothing else, so a denial on
+                    # handlers, operations or resources cannot be cured by
+                    # fetching one — and dialing to re-ask a question whose
+                    # answer cannot move would let any handler with no
+                    # authority at all make this peer open connections to
+                    # peers of its choosing. Refusing those without a dial is
+                    # the same answer reached without the reach, which is not
+                    # what the ruling forbids.
+                    credential = await self._target_minted_credential(uri)
+                    if credential is None:
+                        # ⚠ **No credential obtainable → the UNRELAXED denial
+                        # stands, and it keeps PD-2's own code.** This is the
+                        # one branch the ruling does not decide, and it was
+                        # built the other way first: answering the transport
+                        # fact (`502 bad_gateway`) is more honest about what
+                        # was measured, and it is what RELAY §6.2.1's fallback
+                        # is conditioned on — but it makes an AUTHORIZATION
+                        # gate answer a transport code whenever it cannot
+                        # reach its input, which is the gate ceasing to fail
+                        # closed. It also reintroduces the exact observable
+                        # SA-PY-29 was written on: a `502` naming a missing
+                        # route at a site whose whole claim is that ambient
+                        # authority does not reach a foreign peer.
+                        #
+                        # So the verdict is the denial. The **message** carries
+                        # the transport fact, because that is what a debugger
+                        # needs and the status cannot say it. Filed as
+                        # SA-PY-98: a narrow-grant relay whose next hop is
+                        # unreachable gets `403` here where RELAY §6.2.1 wants
+                        # a fallback, and the two readings are not
+                        # distinguishable from the text.
+                        outbound_denied = _DispatchDenied(
+                            outbound_denied.status,
+                            f"{outbound_denied.message} — and the peer named "
+                            f"by {uri} could not be reached to receive the "
+                            f"grant §1.4 PD-2 would evaluate (§6.9a.2), so "
+                            f"the grant was evaluated unrelaxed",
+                        )
+                    else:
+                        entity, chain = credential
+                        outbound_denied = (
+                            self._authorize_outbound_sub_dispatch(
+                                uri, operation, caller_capability,
+                                resource_targets=resource_targets,
+                                dispatch_capability_entity=entity,
+                                dispatch_capability_chain=chain,
+                                included=included,
+                            )
+                        )
             if outbound_denied is not None:
                 logger.debug(
                     "[dispatch:outbound] -> status=%d %s",

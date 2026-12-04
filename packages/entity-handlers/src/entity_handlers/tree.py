@@ -139,6 +139,40 @@ def _put_signature_through_s10(
     `system/signature` written somewhere that is not a signature slot is an
     ordinary write (a fixture, an archive), and a non-signature entity
     written *at* a slot is refused below because it cannot verify.
+
+    .. rubric:: Every refusal here is `400 signature_path_conflict` (D-17)
+
+    **The code moved, not the behaviour.** These refusals answered `403
+    permission_denied` (and `400 invalid_request` for a missing field), and
+    `signature_path_conflict` sat in §3.3's 400 code list with **no section
+    defining it** — so every reference build picked its own answer and the
+    three differed. D-17 (post-0.8.3.29 DRAFT 2, F166) gives the code its home
+    in §3.5 and rules it for the whole class:
+
+        *"An operation that binds an entity at a path the caller names binds a
+        `system/signature` at a signature slot `/{p}/system/signature/{hex(t)}`
+        only when the signature's `target` is `t`, its `signer` derives `p`
+        (§7.4), and it verifies. Otherwise — a different signer or target, a
+        signature that does not verify, an entity that is not a
+        `system/signature`, or a slot already holding a different signature
+        that verifies — the operation binds nothing, at that path or any
+        other, and answers `400 signature_path_conflict`."*
+
+    ⚠ **Why `403 permission_denied` was the wrong fact, and not merely the
+    wrong spelling.** §3.3 gives that code one meaning: *the executing
+    handler's own grant is missing or fails §6.8.* Nothing about the handler's
+    grant fails here — the caller's bytes and the slot disagree, which depends
+    only on the request and on what the slot already holds. That is a `400`.
+    A caller reading `permission_denied` is told to go and fix a grant.
+
+    ⚠ **The `400 invalid_request` arms move too, and they are the ones that
+    look like they should not.** A signature with no `target` reads as
+    structurally invalid, and `invalid_request` is §3.3's default for that.
+    But D-17's rule is stated as a positive condition with one `Otherwise` —
+    a slot takes this signature only when `target` *is* `t` — and an absent
+    `target` fails that condition like any other value that is not `t`. One
+    class, one code; splitting it by *which* field was wrong is how a caller
+    gets two remedies for one fact.
     """
     from entity_core.protocol.signature_binding import bind_verified_signature
     from entity_core.storage.reserved import SIGNATURE_SLOT_SEGMENT
@@ -151,17 +185,21 @@ def _put_signature_through_s10(
     signer = sig_data.get("signer")
     if entity.type != "system/signature":
         return _error_response(
-            403, "permission_denied",
-            "a signature slot holds only a `system/signature` (S-10); "
+            400, "signature_path_conflict",
+            "a signature slot holds only a `system/signature` (§3.5, D-17); "
             f"got {entity.type}",
         )
     if not isinstance(target, (bytes, bytearray)) or not target:
         return _error_response(
-            400, "invalid_request", "signature has no `target`",
+            400, "signature_path_conflict",
+            "the signature has no `target`, so it is not the signature this "
+            "slot takes (§3.5, D-17)",
         )
     if not isinstance(signer, (bytes, bytearray)) or not signer:
         return _error_response(
-            400, "invalid_request", "signature has no `signer`",
+            400, "signature_path_conflict",
+            "the signature has no `signer`, so no slot derives from it "
+            "(§3.5, D-17)",
         )
 
     store = ctx.emit_pathway.content_store
@@ -183,14 +221,16 @@ def _put_signature_through_s10(
     identity = _identity_for(bytes(signer))
     if identity is None:
         return _error_response(
-            403, "permission_denied",
+            400, "signature_path_conflict",
             "the signature's `signer` does not resolve to a known key, so "
-            "the signature cannot be verified (S-10: verify before bind)",
+            "the signature cannot verify (§3.5: verify before bind; D-17)",
         )
     signer_peer_id = peer_id_from_identity_entity(identity)
     if not signer_peer_id:
         return _error_response(
-            403, "permission_denied", "the signature's `signer` names no key",
+            400, "signature_path_conflict",
+            "the signature's `signer` names no key, so no slot derives from "
+            "it (§3.5, D-17)",
         )
 
     # ⛔ **AND A MISMATCH IS A REFUSAL, NOT A REDIRECT.** The paragraph above
@@ -220,9 +260,10 @@ def _put_signature_through_s10(
     )
     if ctx.emit_pathway.entity_tree.normalize_uri(full_uri) != canonical:
         return _error_response(
-            403, "permission_denied",
-            "a signature binds only at its signer's slot (S-10): this one "
-            f"belongs at {canonical}, and the write named a different slot",
+            400, "signature_path_conflict",
+            "a signature binds only at its signer's slot (§3.5, D-17): this "
+            f"one belongs at {canonical}, the write named a different slot, "
+            "and nothing is bound at either",
         )
 
     store.put(entity)
@@ -231,7 +272,12 @@ def _put_signature_through_s10(
         ctx.emit_pathway.entity_tree, store, _identity_for,
     )
     if not outcome.bound:
-        return _error_response(403, "permission_denied", outcome.reason)
+        # D-17's remaining two inputs: a signature that does not verify, and a
+        # slot already holding a different signature that verifies. Same
+        # class, same code — see this function's docstring.
+        return _error_response(
+            400, "signature_path_conflict", outcome.reason,
+        )
     return {
         "status": 200,
         "result": {

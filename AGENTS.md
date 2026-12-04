@@ -131,7 +131,7 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-19: `5714 passed, 78 skipped in 135.72s`, exit 0.**
+**Measured on a warm image, 2026-10-20: `5725 passed, 78 skipped in 139.28s`, exit 0.**
 A cold run adds the image build. **The 78 skips are `tests/interop/` with no sibling peer
 running, the rows that only asserted live `http`** — which the cohort's C-16 ruling withdrew,
 so they skip rather than lie — **and three `tests/conformance/` rows that read a vector file
@@ -149,7 +149,7 @@ Judge a change by the ruff **delta** (`ruff check . --statistics`, ≤ 0) and by
 *(This read "the green gate" for months. It was never true.)*
 
 ⚠ **A local `uv run pytest tests/ --ignore=tests/interop` reports a different number**
-(`5721 passed`, 2026-10-19), and neither is wrong: some `tests/interop/` rows find a peer on
+(`5741 passed`, 2026-10-20), and neither is wrong: some `tests/interop/` rows find a peer on
 this host and run, and the `tests/conformance/` sibling-vector rows run here and skip there.
 **Cite the container number — `make test` is the gate**, and it is the gate for *collectability*
 as well as for results.

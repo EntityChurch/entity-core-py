@@ -95,7 +95,7 @@ class TestProfileResolver:
         )
         cands = pool._list_profile_candidates(remote_kp.peer_id)
         assert cands == [
-            ("primary-http", "http", "https://api.example.com/entity")
+            ("primary-http", "http", "https://api.example.com/entity", "ecs")
         ]
 
     def test_dual_transport_peer_returns_both_d1_ordered(self):
@@ -111,7 +111,7 @@ class TestProfileResolver:
         )  # http/primary-http
         cands = pool._list_profile_candidates(remote_kp.peer_id)
         # primary (tcp) sorts before primary-http (lex after 'primary').
-        assert [(p, t) for p, t, _ in cands] == [
+        assert [(c.profile_id, c.transport_type) for c in cands] == [
             ("primary", "tcp"),
             ("primary-http", "http"),
         ]

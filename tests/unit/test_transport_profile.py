@@ -168,7 +168,10 @@ class TestListProfileCandidates:
             public_key=remote_kp.public_key_bytes(),
         )
         cands = pool._list_profile_candidates(remote_kp.peer_id)
-        assert cands == [("primary", "tcp", "tcp://10.0.0.1:8080")]
+        # §4.0a: no `channel` on the profile → `ecs`, resolved where the
+        # entity is read (S-26). Pinned as a VALUE, not as an absence:
+        # the field this tuple grew is the one that went unread.
+        assert cands == [("primary", "tcp", "tcp://10.0.0.1:8080", "ecs")]
 
     def test_unregistered_peer_returns_empty(self):
         _peer, pool = self._make_pool()
@@ -314,3 +317,121 @@ class TestSelfPublication:
                 await peer.stop()
 
         asyncio.run(run())
+
+
+class TestTheProfilesChannelReachesTheDial:
+    """⛔ **S-26 — a profile naming `plain` was dialed over `ecs`.**
+
+    `entity-core-go`'s `liveness.liveness_plain_dial_carries_expires_at`
+    publishes a transport profile carrying `channel: "plain"` in this peer's
+    tree and watches which binding the dial opens. It read `"ECS"` where
+    `"ECP"` was named — *"the target dialed a profile naming plain and opened
+    with "ECS", not "ECP""* — and it was the only failing row at this seat.
+
+    Core §4.0a: *"`system/transport.channel` (§3.13) names the binding its
+    addresses use; **absent means `ecs`** … A dialer speaks only the binding
+    an address names."*
+
+    .. rubric:: Why no existing row could see it
+
+    Every row above asserts what the resolver RETURNS, and `channel` was not
+    in what it returned — so the field was absent from the candidate tuple
+    and absent from every assertion about it, consistently. The two halves
+    agreed, and neither was the dial. ⚠ **A reader and its assertions written
+    from the same shape cannot discover a field that shape is missing**, which
+    is why the rows here are written against the *consumer's call*, not
+    against the resolver's output.
+
+    .. rubric:: And why the rows do not dial
+
+    `plain` vs `ecs` is decided entirely before the first byte (§4.0a: *"No
+    bytes are exchanged to choose a binding"*), so the observable is the
+    ARGUMENT, not a handshake. These rows capture it. The wire half is go's
+    row, and it is the one that counts — recorded here so a later reader
+    knows this file is not claiming to cover it.
+    """
+
+    def _make_pool(self):
+        kp = Keypair.generate()
+        peer = PeerBuilder().with_keypair(kp).with_all_handlers().build()
+        pool = RemoteConnectionPool(kp, peer.content_store, peer.entity_tree)
+        return peer, pool
+
+    def test_a_profile_naming_plain_resolves_as_plain(self):
+        peer, pool = self._make_pool()
+        remote_kp = Keypair.generate()
+        peer.register_remote(
+            remote_kp.peer_id, "10.0.0.1:8080",
+            public_key=remote_kp.public_key_bytes(), channel="plain",
+        )
+        cands = pool._list_profile_candidates(remote_kp.peer_id)
+        assert [c.channel for c in cands] == ["plain"]
+
+    def test_a_profile_with_no_channel_resolves_as_ecs(self):
+        """The admitted twin, and the one that pins the DEFAULT rather than
+        the field: a resolver that returned `"plain"` unconditionally passes
+        the row above."""
+        peer, pool = self._make_pool()
+        remote_kp = Keypair.generate()
+        peer.register_remote(
+            remote_kp.peer_id, "10.0.0.1:8080",
+            public_key=remote_kp.public_key_bytes(),
+        )
+        cands = pool._list_profile_candidates(remote_kp.peer_id)
+        assert [c.channel for c in cands] == ["ecs"]
+
+    def test_register_remote_omits_the_field_for_the_floor(self):
+        """`channel=None` writes NO field — not `"ecs"`.
+
+        §1.8 preserves what we author, so a peer that spells the default
+        explicitly puts a second form of one meaning on the wire and changes
+        the entity's hash against a peer that omits it.
+        """
+        peer, _pool = self._make_pool()
+        remote_kp = Keypair.generate()
+        peer.register_remote(
+            remote_kp.peer_id, "10.0.0.1:8080",
+            public_key=remote_kp.public_key_bytes(),
+        )
+        uri = peer.entity_tree.normalize_uri(
+            f"system/peer/transport/{_hex(remote_kp)}/primary"
+        )
+        entity = peer.content_store.get(peer.entity_tree.get(uri))
+        assert "channel" not in entity.data
+
+    @pytest.mark.asyncio
+    async def test_the_resolved_channel_is_what_the_dial_is_given(self):
+        """⭐ **The row that would have caught S-26 unaided.**
+
+        The two rows above assert the resolver; this one asserts the
+        ARGUMENT `Connection.connect` receives. S-26 was a correct resolver
+        reading a field nobody handed on — so a row that stops at the
+        resolver is satisfied by the defect.
+        """
+        peer, pool = self._make_pool()
+        remote_kp = Keypair.generate()
+        peer.register_remote(
+            remote_kp.peer_id, "10.0.0.1:8080",
+            public_key=remote_kp.public_key_bytes(), channel="plain",
+        )
+
+        seen: dict[str, object] = {}
+
+        async def _capture(host, port, keypair, **kwargs):
+            seen.update(kwargs)
+            seen["host"], seen["port"] = host, port
+            # Fail the dial rather than complete it: the observable is the
+            # ARGUMENT, and no socket is needed to read it.
+            raise OSError("captured before any socket")
+
+        import entity_core.peer.connection as conn_mod
+
+        original = conn_mod.Connection.connect
+        conn_mod.Connection.connect = _capture  # type: ignore[assignment]
+        try:
+            with pytest.raises(ConnectionError):
+                await pool.get_connection(remote_kp.peer_id)
+        finally:
+            conn_mod.Connection.connect = original  # type: ignore[assignment]
+
+        assert seen["channel"] == "plain", seen

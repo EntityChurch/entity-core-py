@@ -10,6 +10,34 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⛔⛔ **`git stash -q && <linter> && git stash pop -q` DOES NOT POP — AND THE GATE THEN RUNS
+  AGAINST A TREE WITH NONE OF YOUR WORK IN IT.**
+  *2026-10-20, measuring the ruff delta mid-round. Enforcement point: use `;` between a stash
+  and its pop, or `git stash pop || true` — and **`git status` before citing any measurement
+  taken across a stash.***
+  The one-liner was `git stash -q && ruff check . --statistics > base && git stash pop -q`.
+  **`ruff` exits non-zero whenever it finds anything**, and this tree stands at ~725 findings,
+  so it *always* exits non-zero — the `&&` short-circuits and the pop **never runs**. The
+  working tree is left clean, the stash silently holds every tracked change, and the only
+  visible symptom is that `git status --short` shows one untracked file where it should show
+  twelve.
+  ⛔ **The cost here was a `validate-complete.sh` run started minutes later.** `peer-manager`
+  builds the py image **from the working tree**, so the gate measured the parent commit while
+  reporting as a run of the round's work. Caught by `git status` before any number was cited,
+  but *only* because the next command happened to be one — nothing in either tool's output says
+  the tree moved.
+  **Why this shape in particular.** Every instinct says the dangerous command is the `stash`;
+  it is not. The stash worked. The failure is that **the restore is guarded by the exit code of
+  a tool whose job is to exit non-zero**, and linters, test runners, `grep` and `diff` are all
+  in that family — which is most of what anyone puts between a stash and a pop. A `&&` chain is
+  the wrong connector for a cleanup step, always: cleanup must run **whether or not** the
+  middle succeeded.
+  ⚠ **And it is silent in the flattering direction.** A tree with your changes missing *builds
+  and tests fine* — it is the last commit, which was green. Nothing errors. The suite passes.
+  The gate passes. **A green measurement of the wrong tree looks exactly like a green
+  measurement**, which is the same class as the `ENTITY_PYTHON_DIR` bisect that measured the
+  new code in an old worktree and produced the expected answer for the wrong reason.
+
 - ⛔ **A TEST THAT READS A SIBLING REPO MUST SKIP AT RUNTIME, NEVER AT COLLECTION — AND `make
   test` IS THE GATE FOR *COLLECTABILITY* AS WELL AS FOR RESULTS.**
   *2026-10-18, building the `plain` binding's cohort-vector rows. Enforcement point:

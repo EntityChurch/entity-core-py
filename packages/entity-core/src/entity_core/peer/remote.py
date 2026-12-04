@@ -38,8 +38,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from entity_core.channel import DEFAULT_CHANNEL
 from entity_core.protocol.bounds import Bounds
 from entity_core.protocol.messages import ExecuteResponse
 
@@ -56,6 +57,26 @@ logger = logging.getLogger(__name__)
 
 #: §4.1 / D-14: TCP endpoints are advertised as `tcp://host:port` URLs.
 TCP_URL_SCHEME = "tcp://"
+
+
+class _ProfileCandidate(NamedTuple):
+    """One dialable transport profile, in D1 order.
+
+    A ``NamedTuple`` rather than a bare tuple because ``channel`` was the
+    fourth field added to a three-field tuple, and the field that goes
+    unread is the one a positional tuple makes invisible — S-26 was exactly
+    that: every other field of the profile entity reached the dial and this
+    one had no slot to arrive in.
+    """
+
+    profile_id: str
+    transport_type: str
+    url: str
+    #: §4.0a / §3.13 ``system/transport.channel`` — the binding this
+    #: address names. Never ``None``: an absent field resolves to
+    #: :data:`DEFAULT_CHANNEL` where the entity is read, so a consumer
+    #: cannot re-decide the default.
+    channel: str
 
 
 def _parse_tcp_endpoint_url(url: str) -> tuple[str, int]:
@@ -225,10 +246,10 @@ class RemoteConnectionPool:
             from entity_core.peer.http_client import HttpConnection
 
             failures: list[str] = []
-            for profile_id, transport_type, url in candidates:
+            for profile_id, transport_type, url, channel in candidates:
                 logger.debug(
-                    "Dialing remote peer %s via %s/%s at %s",
-                    peer_id[:16], transport_type, profile_id, url,
+                    "Dialing remote peer %s via %s/%s at %s over %s",
+                    peer_id[:16], transport_type, profile_id, url, channel,
                 )
                 try:
                     if transport_type == "tcp":
@@ -244,6 +265,10 @@ class RemoteConnectionPool:
                             # into OUR store. The dialer is the side that has
                             # one; a bare Connection has nowhere to bind.
                             envelope_ingest=self.envelope_ingest,
+                            # §4.0a (S-26): the binding the ADDRESS names.
+                            # Passing it is the whole of the fix; the value
+                            # was already resolved where the profile was read.
+                            channel=channel,
                         )
                     elif transport_type == "http":
                         endpoint = await HttpConnection.connect(
@@ -791,8 +816,8 @@ class RemoteConnectionPool:
 
     def _list_profile_candidates(
         self, peer_id: str
-    ) -> list[tuple[str, str, str]]:
-        """List ordered `(profile_id, transport_type, url)` candidates per D1.
+    ) -> list[_ProfileCandidate]:
+        """List ordered `(profile_id, transport_type, url, channel)` per D1.
 
         Per V7 v7.64 §1.4 the profile path is
         ``system/peer/transport/{peer_id_hex}/{profile_id}``. For
@@ -888,12 +913,40 @@ class RemoteConnectionPool:
             else:
                 effective_priority = 100
 
+            # ⛔ **§4.0a: THE ADDRESS NAMES THE BINDING, AND THIS LOOP DID NOT
+            # READ IT** (S-26). *"`system/transport.channel` (§3.13) names the
+            # binding its addresses use; **absent means `ecs`** … A dialer
+            # speaks only the binding an address names."* This function built a
+            # candidate out of `(profile_id, transport_type, url)` and dropped
+            # every other field, so a profile published with `channel: "plain"`
+            # was dialed over `ecs` — the dialer opened `"ECS"` at a listener
+            # serving `"ECP"` and the handshake could not start.
+            #
+            # ⚠ **Nothing was mis-negotiated, because there is no negotiation
+            # to get wrong** — §4.0a: *"No bytes are exchanged to choose a
+            # binding."* That is exactly why a dropped field is fatal rather
+            # than degrading: the binding is decided entirely before the first
+            # byte, so a dialer that ignores `channel` has no later step at
+            # which to discover it was wrong. `Connection.connect` has taken a
+            # `channel` argument since `plain` landed; the defect is that its
+            # one caller on this path never had a value to pass it.
+            #
+            # Absent is `ecs` **here**, not at the dial: the default lives on
+            # `Connection.connect`'s signature, and re-spelling it would make
+            # two homes for one default.
+            channel = entity.data.get("channel")
+            if not isinstance(channel, str) or not channel:
+                channel = DEFAULT_CHANNEL
+
             profiles.append(
-                (effective_priority, profile_id, expected_suffix, url)
+                (effective_priority, profile_id, expected_suffix, url, channel)
             )
 
         profiles.sort(key=lambda p: (p[0], p[1]))
-        return [(pid, t, url) for _, pid, t, url in profiles]
+        return [
+            _ProfileCandidate(pid, t, url, ch)
+            for _, pid, t, url, ch in profiles
+        ]
 
     async def close_all(self) -> None:
         """Close all pooled connections. Called during peer shutdown.

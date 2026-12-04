@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-19 at `5714 passed, 78 skipped in 135.72s`, 0 failures.** The skips are
+measured 2026-10-20 at `5725 passed, 78 skipped in 139.28s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,80 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Every pass that ran is 0 F, and the round's own finding was about last round's fix (2026-10-20)
+
+**Four items arrived from the cohort and all four are built** — the signature-slot refusal
+code, the relay hop's answered refusal, the outbound gate's ordering, and the binding a
+published address names. **Under the cohort oracle, nine of eleven passes ran and every one
+exited 0**: pass 1 `1802 · 1786 P · 15 W · 0 F · 1 S`, pass 6 (`plain`)
+`1796 · 1780 P · 15 W · 0 F · 1 S`, pass 7 `198 · 196 P · 1 W · 0 F · 1 S`, pass 7b `3 · 3 P`.
+The one scored skip is a ruled exemption: this peer registers a total handler, so
+`handler_not_found` is unconstructible. The two passes that did not run are a Go-only flag and
+`tls13`, which this peer conformantly does not register.
+
+*(This file publishes, so it cites no internal commit — [ADR-0012] Am. 1. The shas are on the
+internal trackers.)*
+
+### The finding worth carrying: a refusal arm is only as reachable as the test above it
+
+Last round closed a defect where this peer's relay could not tell its **own** gate's refusal
+from a dead socket — both bodyless, both not-ok — and answered `200 queued-fallback` for a hop
+it was never authorized to make. The fix added a refusal arm, and the arm was correct.
+
+**It was placed below a predicate asking *"did the next hop answer?"*** A refusal the next hop
+*answers* carries a response body, so that predicate is **true** of it — and the one input the
+relay specification actually names as the refusal was the one input that could not reach the
+arm written for refusals. The peer reported `200 forwarded` for a hop that had just refused
+it. Found by the cohort's gate, which drives a real second peer; no reading of the function
+would have shown it, because every line of it is right.
+
+**A correct arm under a wrong predicate is indistinguishable from a fixed defect** in every
+artifact except a wire probe — and this is the second consecutive round in which this one
+function's two halves each hid the other.
+
+### The gate now runs on the grant the target delivered, and that is a reordering
+
+The outbound authorization gate decides, among other things, *may this handler dispatch at
+that peer* — and the credential that answers it is minted by the target peer during the
+handshake. This peer ran the gate **before** the connection existed, so the only credential it
+could ever see was one a caller thought to supply as a parameter, and nothing does on the
+ordinary path. The consequence was structural: **a handler whose whole function is to dispatch
+at a peer it is handed could not work with a narrow grant at all** — the next hop of a relay
+comes from a source route, a route table or the caller, and no scope written at build time can
+enumerate it. The peer dimension was effectively decided by one declaration being as wide as
+possible.
+
+A credential is now fetched when that dimension is the entire obstacle, and **only** then: a
+refusal on which handler, which operation or which resource cannot be cured by a credential,
+so refusing it needs no connection. That bound is what keeps a handler with no authority from
+making this peer open connections of its choosing, and it is asserted as a property rather
+than inferred from behaviour — the first draft of that test passed with the ceiling deleted,
+which is how it was found to be measuring the wrong thing.
+
+### Numbers
+
+- **`make test`: `5725 passed, 78 skipped`**, exit 0 (+11 rows, one per input walked). Ruff
+  delta **0**, per-rule identical to the parent.
+- **The cohort oracle: nine of eleven passes ran, every one exit 0, `0 F` throughout.**
+
+### One place where two landed rules disagree, filed rather than settled
+
+Requiring the gate to connect before it refuses, and requiring a relay to fall back when a hop
+is unreachable, give **opposite answers for one input**: a narrowly-granted relay whose next
+hop cannot be reached. The ordering makes *authorized* depend on *reachable*; the fallback
+makes *fall back* depend on *unreachable*; one failed dial reaches both. Neither rule is
+wrong and the pair has no answer, so it is logged as a specification ambiguity and routed
+upstream rather than decided here. This peer ships the fail-closed reading — an authorization
+gate that answers a transport code whenever it cannot reach its input has stopped failing
+closed — and holds the wide declaration that keeps the conflict unreachable, with the
+condition that retires it written at the declaration.
+
+⛔ **And the measurement that makes that honest: not one existing test can see any of it.**
+Every fallback test in this tree substitutes a recording stub for the dispatcher, so none
+reaches the gate. Narrowing the declaration today breaks exactly one test — one that calls the
+gate directly — while every fallback assertion stays green and the real path answers a refusal.
+That is the same blindness that let an empty relay declaration ship for eleven rounds.
 
 ## PASS 7's six are closed, and five of them were one line of ours (2026-10-19)
 

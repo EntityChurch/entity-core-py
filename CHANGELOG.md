@@ -38,13 +38,48 @@ for added surface or a breaking change, and the patch for fixes.
 ## [Unreleased]
 
 _Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.29`, plus the post-`0.8.3.29`
-DRAFT 1 amendment — D-15, D-16, F160, F163, F164; wire identifier `entity-core/1.0`,
-V7 §8.4)._
+DRAFT 2 amendment — D-15, D-16, **D-17**, F160 items 3 and 6, F163, F164 — and
+`EXTENSION-RELAY` **1.8**; wire identifier `entity-core/1.0`, V7 §8.4)._
 
 > ⚠ This line read *"through revision `0.8.3.18`"* while `dev` had absorbed the line through
 > `0.8.3.29` across eleven rounds. Corrected rather than carried: per [ADR-0002] the targeted
 > spec level is the one thing this file has to state exactly, and a `Protocol:` line eleven
 > revisions behind the build is the failure mode the out-of-band convention exists to prevent.
+
+**The signature slot, the relay hop and the binding an address names, under post-`0.8.3.29`
+DRAFT 2 and `EXTENSION-RELAY` 1.8:**
+
+- **A write at a signature slot that cannot bind there is `400 signature_path_conflict`**
+  (D-17). Every refusal in that path answered `403 permission_denied`, or `400
+  invalid_request` where a field was missing. Neither is the fact: §3.3 reserves
+  `permission_denied` for the executing handler's own grant, and nothing about the grant
+  fails — the caller's bytes and the slot disagree, which depends only on the request and on
+  what the slot holds. D-17 gives the code its defining home and one answer for the whole
+  class: a different signer or target, a signature that does not verify, an entity that is
+  not a `system/signature`, or a slot already holding a different verifying signature.
+- **A dialer speaks the binding its address names** (§4.0a / §3.13). The profile-dial loop
+  built its candidates from `(profile_id, transport_type, url)` and dropped every other field
+  of the profile entity, so `system/transport.channel` never reached the dial and a profile
+  published as `plain` was dialed over `ecs`. **Nothing was mis-negotiated, because there is
+  no negotiation** — §4.0a: *"No bytes are exchanged to choose a binding"* — which is exactly
+  why a dropped field is fatal rather than degrading: the binding is settled before the first
+  byte, so a dialer that ignores `channel` has no later step at which to find out. An absent
+  `channel` resolves to `ecs` where the profile is read, and `register_remote` can now write
+  one.
+- **A relay's next hop refusing the hop is the caller's `403`, not `200 forwarded`.** The
+  refusal arm for this existed and sat **below** a predicate that asked *"did the next hop
+  answer?"* — and a refusal the hop answers carries a body, so the one input `EXTENSION-RELAY`
+  1.8 §3.1.1 names was the one input that could not reach the arm written for it. Only
+  `401`/`403` come back: what the hop met further down is not ruled to flow hop by hop.
+- **The outbound gate runs on the grant the target delivered** (§6.9a.2, DRAFT 2 §5). §1.4
+  PD-2's *"presented credential"* is the `authenticate` response's grant — minted by the
+  target, naming the connecting peer — and this peer ran the gate **before** the connection
+  existed, so the only credential it could see was one a caller thought to pass in. Nothing
+  does on the ordinary path, which left Dimension 4 decided entirely by the executing
+  handler's own `peers` scope: **a handler whose function is dispatch at a peer it is handed
+  could not work with a narrow grant at all.** A credential is now fetched when Dimension 4 is
+  the whole obstacle, and only then — a denial on handlers, operations or resources cannot be
+  cured by one, so refusing it needs no dial.
 
 **Paths, admission and signature checks, under the post-`0.8.3.29` amendment:**
 

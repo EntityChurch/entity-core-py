@@ -982,6 +982,49 @@ async def _handle_forward(
         resource_targets=[RELAY_HANDLER_PATTERN],
         included=included,
     )
+    # ⛔ **THE NEXT HOP'S REFUSAL OF THIS HOP IS THE CALLER'S ANSWER, AND IT
+    # ARRIVES WITH A BODY — so the reachability predicate below reported it as
+    # `200 forwarded`.** RELAY 1.8 §3.1.1: *"A next relay that grants nothing
+    # refuses the hop `capability_denied`/403"*, and *"a refused hop is not an
+    # unreachable one"*. Both halves were already built one frame down, for the
+    # refusal our OWN gate raises — which is bodyless, so it reached them. A
+    # refusal the next hop *answers* is a `403` **with** a response body, and
+    # `next_reachable` is true of it: the one input RELAY 1.8 names as the
+    # refusal was the one input that could not get past the test for *"did the
+    # hop answer?"*.
+    #
+    # ⚠ **Only `401`/`403` — an AUTHORIZATION refusal of this hop.** What the
+    # next hop met further *down* the path (its own `502 no_route`, a ttl
+    # exhausted two hops on) is not ruled to flow back hop by hop, and
+    # returning it would make every forward's answer wait on the whole
+    # remaining path. Those keep the *"a reachable next that answers at all is
+    # a successful forward at THIS hop"* reading below. `entity-core-go`
+    # narrowed the same predicate from `>= 400` to this pair at `080baf1`
+    # after its own route rows reddened, and routed the downstream question to
+    # arch; we take the same reading and hold the same question.
+    # ⚠ **The two refusals are one wire answer and two observations**, and the
+    # discriminator is the BODY: a refusal the next hop *answered* carries one
+    # (`result.result` is its response), and a refusal our own gate raised
+    # before the dial carries none. Both are `403 capability_denied` to the
+    # caller — RELAY §5.2 gives the same answer either way, and the caller has
+    # no use for the difference — but the message is the only artifact a
+    # cross-impl debugger has, so it states which was observed and nothing
+    # about why.
+    if result.status in (401, 403):
+        if result.result is not None:
+            observed = f"next hop {next} answered {result.status}"
+        else:
+            observed = (
+                f"the dispatch to next hop {next} did not leave this peer "
+                f"(§1.4 PD-2)"
+            )
+        return _error(
+            403,
+            "capability_denied",
+            f"{observed}; nothing is stored (RELAY 1.8 §3.1.1: a refused hop "
+            f"is not an unreachable one): {result.error}",
+        )
+
     # §3.1.1 + §6.2.1: B reports its OWN hop decision — it forwarded to `next`.
     # Mirroring Go's PeerDispatcher.ForwardToNextHop, a *reachable* next that
     # responds — even with its own business error (e.g. it can't route onward
@@ -999,13 +1042,24 @@ async def _handle_forward(
         )
 
     # ⛔ **A REFUSAL IS NOT AN UNREACHABLE HOP, AND THIS IS WHERE THEY WERE
-    # THE SAME THING.** The predicate above answers *"did the next hop
-    # answer?"*, and a dispatch refused by our OWN §1.4 PD-2 gate never
-    # reached a hop to answer — it is bodyless and not-ok exactly like a dead
-    # socket. Everything below is §6.2.1's fallback, so a locally-refused
-    # forward fell into it and this peer answered `200 queued-fallback`:
-    # **a delivery claimed as queued for a hop we were not authorized to
-    # make.** The caller cannot see the difference, and neither could we.
+    # THE SAME THING.** The two arms above are what separates them, and the
+    # history is why they must stay separate: everything below is §6.2.1's
+    # fallback, and a refusal that reaches it makes this peer answer `200
+    # queued-fallback` — **a delivery claimed as queued for a hop that was
+    # never made.** It happened twice, from opposite sides, and each fix
+    # exposed the other:
+    #
+    # 1. **Our own gate's denial** was bodyless and not-ok exactly like a dead
+    #    socket, and carried no `code` at all, so it fell straight through to
+    #    the fallback. Fixed by giving the PD-2 denial §3.3's
+    #    `capability_denied` and gating the fallback on the transport's own
+    #    `502`/`bad_gateway` instead of on *"not ok"*.
+    # 2. **The next hop's answered refusal** then failed the other way: it
+    #    carries a body, so the `next_reachable` test above was TRUE of it and
+    #    reported `200 forwarded`. Found by go's gate, not by us — and the
+    #    arm written for (1) is why: it was a correct refusal arm placed
+    #    *below* a predicate that the one input RELAY 1.8 names could not
+    #    reach. **A refusal arm is only as reachable as the test above it.**
     #
     # §6.2.1 is conditioned on the DESTINATION (or hop) being unreachable, and
     # unreachability is a transport fact. `_remote_execute` reports it as the
@@ -1013,20 +1067,6 @@ async def _handle_forward(
     # (Y-1) — which is the mirror of go's `errors.Is(err,
     # ErrDestinationUnreachable)`: go reaches the fallback on that one error
     # and answers `500 internal_error` for every other dispatcher failure.
-    #
-    # So the fallback is gated on the transport's own code, and an
-    # authorization refusal takes RELAY §5.2's stated answer instead —
-    # *"a mid-route relay without the grant → `capability_denied`/403 at that
-    # hop; the route does not complete"*. We are that hop, and we know it
-    # before the dial rather than after.
-    if result.code == "capability_denied" or result.status == 403:
-        return _error(
-            403,
-            "capability_denied",
-            f"not authorized to forward to next hop {next} (§5.2 per-hop "
-            f"authority; §1.4 PD-2 refused the dispatch before it left): "
-            f"{result.error}",
-        )
     if not (result.status == 502 and result.code == "bad_gateway"):
         # Any other bodyless failure is this relay's own, not the hop's. §3.3
         # gives RELAY no code for it, so it takes the default — the same arm

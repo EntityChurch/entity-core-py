@@ -31,6 +31,100 @@ deleting the thing.**
 
 ---
 
+## SA-PY-98 — PD-2 says connect before you refuse; §6.2.1 says fall back when you cannot connect. A narrow-grant relay cannot do both.
+
+**Status:** open — filed 2026-10-20, routed with that date's packet. Behaviour held at the
+wide-grant posture, which makes the conflict unreachable here; see *What we did*.
+
+**Sources.** `ENTITY-CORE-PROTOCOL` §1.4 PD-2 and §6.9a.2, as read by
+`PROPOSAL-POST-0.8.3.29-A-…` **DRAFT 2 §5**; `EXTENSION-RELAY` **1.8** §3.1.1 and §6.2.1.
+
+### The two rules
+
+DRAFT 2 §5 settles where PD-2's presented credential comes from, and it is the target:
+
+> That grant is minted by the target and names the connecting peer, which is §1.4 PD-2's
+> presented credential word for word. … **An implementation that refuses before it has
+> connected to receive the credential … departs from PD-2 as written.**
+
+`EXTENSION-RELAY` 1.8 §3.1.1 settles the other side, and arch states the discriminator
+sharply: **a refused hop is not an unreachable one**, so §6.2.1's fallback does not fire on a
+refusal — and, read the other way, it *does* fire on unreachability.
+
+### Where they meet
+
+Take the relay posture arch's own test rows name — *"a relay whose own grant declares no
+`peers`"* — and an intermediate next hop that is **unreachable**. Then:
+
+- PD-2 may not refuse until it has connected, because the credential that decides Dimension 4
+  is minted by the hop.
+- The hop cannot be connected to, so no credential exists, so Dimension 4 has no relaxation
+  and the unrelaxed gate denies.
+- The dispatch never leaves, so the relay observes a refusal, not unreachability — and
+  §6.2.1's fallback does not fire.
+- But the hop **was** unreachable, which is exactly §6.2.1's trigger. The relay answers `403
+  capability_denied` for a hop nobody was ever able to ask.
+
+**Neither rule is wrong and the pair has no answer.** The ordering makes *authorized* depend
+on *reachable*, and §6.2.1 makes *fall back* depend on *unreachable*, so for one input the two
+predicates read the same transport failure and demand opposite answers.
+
+⚠ **This is the defect class the same round just closed, one layer down.** go found a next
+hop's answered refusal reported `200 forwarded` here, because a refusal and a dead socket were
+one object; the fix separated them in the relay. Moving the gate behind the connection
+reintroduces the conflation **in the kernel**, where the relay cannot see it — the relay is
+handed one `403` whether the hop refused it or was never reached.
+
+### What we did
+
+Two things, and the second is the honest half.
+
+1. **The ordering is built.** `Peer._target_minted_credential` connects and takes the target's
+   `authenticate` grant as PD-2's presented credential; the gate then re-runs with it.
+   Measured: a handler grant declaring no `peers` now dispatches at a peer that grants it the
+   authority on connect, and is refused when that peer grants nothing
+   (`tests/integration/test_pd2_connects_then_gates.py`, three rows, mutation-verified).
+2. **For the branch above — no credential obtainable — the unrelaxed denial stands**, with the
+   transport fact in the message rather than in the status. We built the other reading first
+   (`502 bad_gateway`, which is what §6.2.1 wants) and withdrew it: it makes an authorization
+   gate answer a transport code whenever it cannot reach its input, and it reproduces the exact
+   observable `SA-PY-29` was written on — a `502` naming a missing route at the site whose whole
+   claim is that ambient authority does not reach a foreign peer. Fail-closed is the standing
+   direction for an authorization check.
+3. **`system/relay` keeps `peers: ["*"]`** — the open-relay posture, which arch rules
+   conformant (`ROUTING-2026-10-19-a` §3, P-19-G). With it the gate passes unrelaxed, the dial
+   happens, unreachability is observed, and §6.2.1 fires as before. **So the conflict is
+   unreachable at this seat, and that is a posture holding a question shut, not an answer.**
+   The condition that retires the width is recorded at the grant site in
+   `capability/builtin_scopes.py`: this filing ruled, **and** a row that drives an unreachable
+   intermediate hop through `_dispatch_local_execute` rather than a recording dispatcher.
+
+⛔ **And the reason that second row is owed: no existing row can see any of this.** Every
+in-tree fallback row — `srcr5` included — stubs `ctx.execute` with a recording dispatcher, so
+not one of them reaches the PD-2 gate. Narrowing the relay grant today breaks exactly **one**
+row, and it is a row that calls `_authorize_outbound_sub_dispatch` directly; every
+`queued-fallback` assertion stays green while the real path would answer `403`. That is the
+same blindness that let this seat ship an empty relay grant for eleven rounds.
+
+### What upstream could rule
+
+1. **§6.2.1's trigger is widened to *"the hop could not be reached to be asked"***, so a
+   dial that fails during credential acquisition is unreachability and falls back. Smallest
+   edit; keeps PD-2's ordering intact; costs the relay nothing it does not already do.
+2. **PD-2's ordering carves out the unreachable case explicitly** — *a peer that cannot
+   connect evaluates the grant unrelaxed and answers the denial* — which is what we built, and
+   which makes §6.2.1 unreachable for a narrow-grant relay. Then RELAY should say so, because
+   today its own test rows describe a posture that cannot honour §6.2.1.
+3. **The relay is required to hold its `relay-forward` grant ahead of the dial** (§5.2's
+   grant, obtained once and stored), so Dimension 4 is satisfied from local state and the
+   ordering question never arises for this handler. Largest change, and the only one that
+   makes a narrow relay grant fully equivalent to the wide one.
+
+**We have a stake in (1).** It is the only option under which the conformant posture arch's
+own rows describe — a relay with no `peers` — behaves correctly on both inputs. (2) is
+defensible and is what we ship, but it leaves `["*"]` as the only posture that satisfies
+§6.2.1, which makes Dimension 4 decorative at the one handler whose abuse bound it is.
+
 ## SA-PY-97 — `ENTITY-CHANNEL-TLS13`'s two substrate MUSTs are unreachable from Python's standard library
 
 **Status:** ✅ **CLOSED 2026-10-19 — answered from the existing text, option 1, and the

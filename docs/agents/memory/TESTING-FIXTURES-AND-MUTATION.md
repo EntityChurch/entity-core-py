@@ -10,6 +10,55 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐⭐ **A REFUSAL ARM IS ONLY AS REACHABLE AS THE TEST ABOVE IT — AND A CORRECT ARM UNDER A
+  WRONG PREDICATE IS INDISTINGUISHABLE FROM A FIXED DEFECT.**
+  *2026-10-20, go's P-2 second half (`ROUTING-2026-10-19-e` §1), the **second consecutive
+  round** on the same function. Enforcement point:
+  `entity_handlers/relay.py::_handle_forward`'s two refusal arms, placed **above**
+  `next_reachable` with the history written between them, plus go's
+  `relay.relay_hop_refused_by_the_next_relay_is_403_not_fallback`.*
+  Last round we closed *"our own gate's refusal is shaped exactly like a dead socket"* by
+  **adding a refusal arm**. The arm was right. We placed it **below**
+  `next_reachable = result.ok or result.result is not None` — a predicate answering *"did the
+  next hop answer?"* — and **a refusal the next hop ANSWERS carries a body**, so the predicate
+  is `True` of it. The one input `EXTENSION-RELAY` 1.8 §3.1.1 names as *the* refusal was the
+  one input that could not reach the arm written for refusals. The peer answered `200
+  forwarded` to a hop that had just refused it.
+  **Why no reading finds this.** Every line of the arm is correct; the citation is correct; the
+  code it returns is correct. The defect is *where it sits*, which is invisible unless you ask
+  what the branch above is true of. We had just written that function, with the rule in hand.
+  **The generalizable check, and it is cheap:** when you add a branch for a case a rule names,
+  **construct the rule's own example and assert it reaches YOUR branch** — not merely that the
+  answer is right, because a wrong branch above can produce a right answer for every input you
+  happened to try. Concretely: for each guard above your new arm, ask *"is this guard true of
+  the input my arm is for?"* One question per guard.
+  ⚠ **And the direction of the trap: adding an arm feels like closing the case.** A diff that
+  *adds* handling reads as more coverage, and it is the one shape where the thing you added can
+  be dead on arrival while the suite goes green — because the rows you wrote for it drive the
+  input through the path you were thinking about, which is the path above it. Found by a wire
+  probe at another seat, as the first one was.
+
+- ⭐⭐ **A ROW THAT PASSES WITH THE MECHANISM DELETED IS MEASURING SOMETHING ELSE — SO MUTATE
+  THE MECHANISM, NOT A NEIGHBOUR.**
+  *2026-10-20, the F67 ceiling row in `tests/integration/test_pd2_connects_then_gates.py`.
+  Enforcement point: that file's third row, rewritten to assert the structural property and
+  mutation-verified against the predicate that actually carries it.*
+  Written first in the obvious behavioural shape — the target grants `put`, the handler's grant
+  has only `get`, assert the `put` stays refused. It passed. **It also passed with the ceiling
+  mutated into F67 itself** (`outbound_denied = None` the moment a credential is obtained),
+  while the refused-twin row beside it reddened. So it had never measured the ceiling.
+  **The reason is the finding, and it was better than the row:** a credential is fetched only
+  when Dimension 4 is the entire obstacle, which means dimensions 1-3 have *already* passed on
+  the handler's own grant. A dispatch whose operation the grant does not cover never reaches
+  the credential path — so the confused deputy is not refused there, it is **unconstructible**,
+  and no behavioural row can tell those apart. The row now asserts *no credential is fetched*,
+  and reddens only when the worth-dialing predicate is widened.
+  ⚠ **The mutation that told us was not the first one we tried.** Disabling one arm of the
+  predicate left the row green because the *other* arm also refused that input — so the first
+  mutation under-reported and read as *"the row is fine."* **A mutation that leaves a row green
+  has not shown the row is sound; it has shown that one mutation does not reach it.** When a
+  predicate is a conjunction, mutate it to the constant, not one conjunct.
+
 - ⭐⭐ **TWENTY ROWS THAT ALL STUB THE SAME SEAM ARE ONE ROW — AND IT IS A ROW ABOUT THE STUB.**
   *2026-10-19, PASS 7's five route/relay reds. Enforcement point:
   `tests/integration/test_route.py`'s last five rows (the real gate, the real producer, the real

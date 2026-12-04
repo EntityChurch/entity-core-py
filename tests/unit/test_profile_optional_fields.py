@@ -61,7 +61,7 @@ class TestAdvertisedAtOptional:
         _put_profile_without_advertised_at(peer, remote_kp.peer_id)
 
         cands = pool._list_profile_candidates(remote_kp.peer_id)
-        assert cands == [("primary", "tcp", "tcp://10.0.0.1:9000")]
+        assert cands == [("primary", "tcp", "tcp://10.0.0.1:9000", "ecs")]
 
     def test_d3_advertised_at_absent_not_a_selection_key(self):
         """Two profiles, one with advertised_at and one without, must still
