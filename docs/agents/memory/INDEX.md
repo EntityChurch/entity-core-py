@@ -11,16 +11,18 @@ index, on demand.
 |---|---|---|
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 23 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 30 |
-| [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 38 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 77 |
-| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 63 |
+| [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 41 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 83 |
+| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 69 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 22 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 13 |
-| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 18 |
+| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 19 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 11 |
 
-⚠ **Measured, 2026-11-03 after the DRAFT 13 cut** (**295** total, +11 — one of them moved in from `AGENTS.md`, which sits 60 bytes under its 30 KiB cap), one count per top-level
-entry and reproducible in one command — **and the command has to exclude this file**:
+⚠ **Measured, 2026-11-04 after the DRAFT 15 + 16 cut** (**311** total, +11 — all eleven earned
+this round, and none could go to `AGENTS.md`, which sits **13 bytes** under its 30 KiB cap),
+one count per top-level entry and reproducible in one command — **and the command has to
+exclude this file**:
 
 ```
 for f in docs/agents/memory/*.md; do [ "$(basename $f)" = INDEX.md ] || grep -c '^- ' $f; done
@@ -33,6 +35,18 @@ covered. *A reproducible number still needs its domain written down*, and a tota
 disagrees with its own breakdown is the cheapest possible tell. **Re-run it when you add an
 entry** — these counts were once stale by roughly a factor of two, written at the 2026-10-12
 move and never moved again while the files grew.
+
+⭐⭐ **And this round one entry did NOT land here, because it became a check instead** — which
+is the only outcome this directory is supposed to want. *A requirement can read as built
+because something is named after it*: `HANDLER_ID_UPDATE_HANDLE_CACHE_TO` was a module
+constant named in `EXTENSION-IDENTITY` §6.3's dispatch table, cited in this project's own
+prose, and **called by nothing**, so companion item 54's entry move was unbuilt for three
+rounds. The finding is now
+[`tests/unit/test_identity_dispatch_table_is_wired.py`](../../../tests/unit/test_identity_dispatch_table_is_wired.py),
+a gate over every `HANDLER_ID_*` in `identity.py` with a two-directional ledger — **and its
+first run found four more unwired ids in the same file**, two of which are side effects nobody
+here has implemented. *The promotion ladder's payoff is not the rule; it is the sweep the rule
+makes cheap.*
 
 ---
 

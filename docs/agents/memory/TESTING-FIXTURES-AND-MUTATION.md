@@ -10,6 +10,140 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A FIXTURE THAT CONSTRUCTS ITS EXPECTATION THE WAY THE IMPLEMENTATION CONSTRUCTS ITS
+  ANSWER CANNOT DISAGREE WITH IT — AND THAT IS HOW ONE NON-CONFORMANT FIELD SURVIVED SEVERAL
+  ROUNDS AND THEN REDDENED EIGHT COHORT ROWS AT ONCE.**
+  *2026-11-04, `revoke_attestation`'s authored shape. Enforcement point:
+  `tests/integration/test_companion_draft16_identity.py::TestTheAuthoredRevocationIsTheSpecsShape`,
+  whose fixtures are built from `EXTENSION-ATTESTATION` §4.4's literal and **not** from this
+  repo's own helper.*
+  Our `revoke_attestation` authored a revocation carrying `properties.target_cert`. §4.4 gives
+  the entity as a literal and it has no such field. Every local row that touched a revocation
+  built one with the **same helper the handler used**, so the fixture and the implementation
+  agreed perfectly and the suite was green — while **every signature a conforming caller
+  computes was over a hash this peer never authored.**
+  ⛔ It surfaced only when companion item 52 made the authoring operation verify what it
+  authors, and then it cost **eight rows in one cohort run**, five of them *downstream readers*
+  correctly reporting a live certificate because the revocation was never bound. *Eight rows,
+  eight apparent defects, one field.*
+  ⭐ **The rule: for anything whose bytes cross a wire, write the fixture from the SPEC TEXT,
+  not from the repo's builder.** A helper is the right tool for setting up state and the wrong
+  one for stating an expectation about a shape. Where a round-trip is involved, assert the
+  **hash the caller signed equals the hash the peer authored** — that one comparison catches
+  the whole class, and we have asked the cohort for it as a check-set row (`SA-PY-113`).
+  ⚠ **It also sharpens the standing claim that the unit suite is not the gate for anything
+  protocol-facing.** Previous instances of that were about *readers*; this one is in the
+  **authoring** half of a round-trip the local suite drives end to end, and the local suite
+  cannot see it by construction.
+
+- ⭐⭐ **A FIXTURE'S "THIS WOULD OTHERWISE SUCCEED" CONTROL HAS TO BE ASSERTED, NOT ASSUMED —
+  THREE ROWS IN ONE ROUND WERE GREEN FOR A REASON THAT WAS NOT THE RULE.**
+  *2026-11-04, DRAFT 15/16 round. Enforcement point: each of the three rows now carries the
+  control, and the discovery method is the one below — plant the defect.*
+  All three were written, passed on the first run, and **survived a planted defect of the exact
+  rule they name.** Each had a different cause:
+  - **The carried entity that "would verify" did not.** A row asserting *"params cannot smuggle
+    a verdict"* carried an agent cert whose `attesting` was a bare key with no chain, so step
+    5's walk refused it and a peer reading params would have refused too. Fixed by carrying a
+    **top-level** cert (K-of-N, no chain walk) and asserting `identity_verify_cert(good)` is
+    `True` in the fixture.
+  - **A refusal arriving from the wrong rule.** A DRAFT 14 row asserting that a publish h did
+    not sign seeds nothing used two **unlinked** first publishes, which item 41 makes a
+    **fork** — so the seed was refused for forking, not for the missing signature. Fixed by
+    linking the second publish so it is the head, leaving the signature as the only thing that
+    can refuse it.
+  - **A subject that is not observable at this seat at all.** Item 51's *"a move to the current
+    mode is a no-op"* cannot be seen here: phase 3 already guarded its unbind with `old_path
+    != new_path`, and `EmitPathway.emit` suppresses the change event for a same-hash write at
+    the same path. The row now **says so**, rather than reading as a driven rule.
+  ⭐ **The method is the finding: plant the defect for every new row, one at a time, and
+  require that it reddens THAT row.** Seventeen plants this round; three found rows that proved
+  nothing. A row written from a correct reading of a correct rule is still a coin flip until
+  something has made it fail.
+  ⚠ **And a plant has to be the shape the code actually had.** The first attempt at a
+  params-preference plant inserted the fallback *after* the 404 check, which the real
+  implementation never did; it reddened nothing and was briefly reassuring.
+
+- ⭐ **WHEN A RULE TURNS ON A CONTENT-HASH COMPARISON, THE FIXTURE MUST GRIND THE HASH AND
+  ASSERT THE ORDER — OTHERWISE THE ROW IS A COIN THAT LANDS GREEN HALF THE TIME.**
+  *2026-11-04, companion items 56 and 57, both traps relayed by arch and go before we built
+  them. Enforcement point:
+  `test_companion_draft16_identity.py::_fixture_with_rogue_cert_sorting_first` and
+  `TestARecoveredTargetHoldsNothing::_recovered`, each asserting the comparison it depends on.*
+  Item 56's attack needs the attacker's cert to sort **below** the genuine one (so an
+  existential walk finds the attacker first); item 57's needs the recovery to sort **above**
+  its target (so a lowest-hash tie-break would answer the ended key). In both cases a fixture
+  that does not *force* the order passes against the planted defect roughly half the time, and
+  the failure is invisible — the row is green, for the wrong reason, non-deterministically.
+  **The grind is a loop over a free field** (a quorum's `name` salt, a signer seed) until the
+  comparison holds, then an assertion that it does.
+  ⭐ Both traps were **relayed to us before we wrote the rows** — arch named them in its §4 and
+  go repeated them in its §3 — and both were worth their cost. *A relayed trap list is the
+  cheapest defect prevention in this cohort*, and this is the second round running where it
+  prevented a re-run rather than explaining one.
+
+- ⭐⭐ **A HELPER WHOSE ONLY PURPOSE IS TO LET A TEST DO WHAT NO REAL CALLER CAN DO IS A SPEC
+  DEFECT WITH A PASSING SUITE AROUND IT.**
+  *2026-11-04, companion item 44 (DRAFT 14 round). Enforcement point: both helpers are
+  **deleted**; `_require_path_matches` in `entity_handlers.quorum` now compares, and
+  `tests/integration/test_companion_draft14_quorum.py::TestWhatAnOperationNames` drives the
+  refusal.*
+  `tests/unit/test_quorum.py` carried `_expected_update_path` and `_expected_publish_path`,
+  which rebuilt the handler's `make_attestation` call **byte for byte** — properties in the
+  handler's order, defaults included — so a row could pre-compute the derived **event** path
+  and pass it as `resource_targets`. The first one's docstring said exactly what it was:
+  *"mirror the handler's canonicalization to pre-compute the path callers must pass as
+  resource_targets per SI-7/SI-22."*
+  ⛔ **Companion item 44 then ruled that no caller can be asked to do that** — *"an operation's
+  resource names a path the caller can compute before the call"* — and the resource for
+  `:update`/`:publish` became the **quorum's** path. Five call sites were sending a path that
+  is now `400 invalid_request`.
+  ⚠ **The suite was green for rounds and the helpers are why.** They made an unbuildable
+  contract satisfiable in-process, so nothing local could feel the problem; it took another
+  implementation's gate (go's `quorum_update` row sent the event path too) and then an arch
+  ruling. **The tell is in the helper's own existence:** a fixture that reimplements the
+  handler's construction is asserting that the contract requires reimplementing the handler's
+  construction. ⭐ **Ask of any such helper: could a real caller compute this?** If the answer
+  is *only by copying the handler*, the finding is about the interface and not about the test.
+
+- ⭐⭐ **AN ADVERSARIAL FIXTURE MUST SHARE THE VICTIM'S KEY, OR K-OF-N REFUSES IT BEFORE THE
+  CHECK UNDER TEST RUNS AND THE PLANTED DEFECT SURVIVES.**
+  *2026-11-04, companion item 46. Routed to us by go as a trap it hit first
+  (`ROUTING-2026-11-03-g` §2). Enforcement point:
+  `tests/integration/test_companion_draft14_quorum.py::test_a_publish_seeds_only_its_own_handle`,
+  which asserts the hostile publish **verifies** before asserting it seeds nothing.*
+  Item 46's check is *whose handle is this* — a comparison between the publishing quorum and
+  the quorum whose cert attests the handle. go's first test for it built the hostile quorum with
+  **a different signer key**, so the hostile recovery failed **K-of-N** first; the row passed,
+  and go's planted defect in the comparison passed with it.
+  **The fix is that Q and Qm share signer K and differ only in a name field**, so K-of-N is
+  satisfied for both and the `whose` comparison is the only thing that can refuse. The row
+  asserts `publish_verifies(hostile, …) is True` as a precondition, in the test, with a message
+  saying why.
+  ⚠ **This is the standing *adversarial input carries every property but the one under test*
+  rule, in the shape it keeps arriving in** — the decoy-fixture finding of 2026-10-21 was the
+  same thing about signatures (*"every decoy test planted a decoy that signed nothing, so the
+  signature clause refused it before the question could come up"*). **Third instance, three
+  different clauses.** The cheap enforcement is unchanged and is worth repeating: **assert the
+  adversarial input's preconditions in the fixture**, so a row that stops discriminating fails
+  rather than passes.
+
+- ⭐ **A LEDGER THAT WRITES DOWN WHAT IT IS OWED GETS PAID.**
+  *2026-11-04, companion item 47. Four entries retired to zero on the terms they were filed
+  under: `identity_verification_failed`, `quorum_publish_validation_failed`,
+  `quorum_update_validation_failed` (403) and `cap_issue_failed` (500).*
+  Those entries sat in `test_undeclared_403_code_census.py`'s `UNDEFINED_CEILING` from
+  2026-09-11 under a note saying what would close them: *"They are not synonyms. … §3.3's
+  remedy for a specific-but-undeclared code is a table row in the owning extension."* Item 47
+  is that row — it fixes IDENTITY's §6 table and rules everything outside it onto the status
+  default — and the entries were discharged by reading the ruling against the note.
+  ⭐ **The shape worth copying: the ledger entry named the ARRIVING EVENT that would retire
+  it, not just the fact that something was outstanding.** A backlog item that says *"this is
+  wrong"* waits forever; one that says *"this closes when the owning extension gets a table
+  row"* is a thing a later session can match a ruling against. ⚠ And both censuses are monotone
+  in **both** directions, so the retirement was forced rather than optional: the
+  *"no ceiling overstates reality"* arm went red on the first run after the sweep.
+
 - ⭐⭐ **TWO FIXTURE HELPERS DIFFERED IN ONE WALL-CLOCK FIELD, SO WHENEVER THEY LANDED IN THE
   SAME MILLISECOND THEY BUILT THE SAME ENTITY — AND THE ROW REPORTED A REPLACEMENT THAT DID
   NOT RELEASE.**

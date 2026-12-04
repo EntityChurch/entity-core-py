@@ -86,7 +86,19 @@ UNDEFINED_CEILING = {
     "invalid_version": (5, "revision; also a status smell — an invalid version argument "
                            "reads as a 400, so this is a status question before a code one"),
     "invalid_blob": (2, "content/sdk"),
-    "cap_issue_failed": (1, "identity"),
+    # ⭐ **`cap_issue_failed` is RETIRED to zero by companion item 47.**
+    # IDENTITY's new §6 error-code table *"gathers the codes its text names at
+    # a status and adds none"* — and it names none at 500, so this spelling
+    # falls back to the row's default `internal_error`. It is deleted rather
+    # than zeroed, as this ledger's sibling 403 file states the rule: an absent
+    # entry is a hard zero, so re-emitting the spelling reddens the unknown-
+    # code test above rather than passing under a stale ceiling.
+    #
+    # ⚠ The *condition* is still worth a caller's branch (a controller cap
+    # could not be minted, which leaves no orphan but does leave the caller
+    # without the cap it expected). What item 47 settles is that an
+    # implementation does not mint the spelling for it; a row in IDENTITY's
+    # own table is what would.
     "dispatch_error": (1, "continuation; go converged its `dispatch_failed` sibling to "
                           "`internal_error`, which is the likely answer here too"),
     "invalid_role_definition": (1, "role; a status smell — reads as a 400"),

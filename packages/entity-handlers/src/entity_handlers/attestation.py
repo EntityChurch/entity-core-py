@@ -369,25 +369,6 @@ def verify_specific_signer(
     )
 
 
-def _resolved_by_quorum_mode(
-    ctx: HandlerContext, quorum_id: bytes, members: list[bytes],
-) -> list[bytes]:
-    """``members`` through ``quorum_id``'s resolution mode (item 34).
-
-    Deferred import and a swallowed failure for the same reason as the
-    `current_signer_set` call below: ATTESTATION is the lower extension and
-    QUORUM may not be installed. If it is not, nothing resolves member
-    references anyway, so the references *are* the set.
-    """
-    try:
-        from entity_handlers.quorum import resolve_member_set
-
-        resolved = resolve_member_set(quorum_id, members, ctx)
-    except Exception:  # noqa: BLE001 — not a quorum, or unresolvable.
-        return members
-    return resolved or members
-
-
 def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
     """The signers a statement's own type entitles — companion §0.
 
@@ -459,21 +440,43 @@ def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
         #     `current_signer_set` (item 41, arch's §2a);
         #   - a predecessor publish's `signers` were resolved a second time,
         #     which empties every slot under `identity-resolved` (item 41).
-        from entity_handlers.quorum import judging_set_for_own_event
+        # ⭐ **DRAFT 14 splits this from the verifier's question, and the split
+        # is item 41.** A publish's verdict is now a **disjunction** (anchored
+        # at C, or continuing a chain that verifies), so there is no single
+        # judging set to hand a keeper — and the signatures a later reader
+        # needs are the ones *either* clause can use. `entitled_signer_keys_
+        # for_own_event` is that answer: the predecessor's snapshot as written,
+        # **plus C's when the publish names C**. §3.3's republish after an
+        # update is signed by both, so keeping either half alone leaves a
+        # publish that verifies here and nowhere else — and silently, because
+        # the dropped signature ends with the request.
+        from entity_handlers.quorum import entitled_signer_keys_for_own_event
 
-        judging = judging_set_for_own_event(att, ctx, quorum_id=attesting)
-        if judging is None:
-            # ⚠ **Fail closed: keep NOTHING but the party itself.** The
-            # `current_signer_set` fallback below is wrong for a quorum's own
-            # event — item 29 exists precisely because the current set must not
-            # judge a statement that changes it — so an event whose entitled
-            # set cannot be determined from bound state keeps for nobody.
-            return [attesting]
-        members, _threshold, as_written = judging
-        if as_written:
-            # Item 41: already keys. Resolving them would empty every slot.
-            return [*members, attesting]
-        return [*_resolved_by_quorum_mode(ctx, attesting, members), attesting]
+        keys = entitled_signer_keys_for_own_event(att, ctx, quorum_id=attesting)
+        # ⭐ **A publish's `published_handle` is an entitled signer too**
+        # (companion item 54). Item 54 makes the handle's **own** signature over
+        # the publish the sole proof that the anchor being cached is h's, so a
+        # keeper that does not keep it leaves a publish that can never seed an
+        # empty entry — and leaves it **silently**, because the signature ends
+        # with the request and the seeding reader, which looks at read time,
+        # finds none. That is the same silence this function's history is made
+        # of, one field over.
+        #
+        # ⚠ The entitlement is narrow and bounded like the rest: the handle is
+        # named *by the statement*, the signature must be over *this* publish's
+        # content hash, and the caller chooses neither.
+        handle = _normalize_hash(props.get("published_handle"))
+        handle_signer = [handle] if handle is not None else []
+        if keys is None:
+            # ⚠ **Fail closed: keep NOTHING but the party itself** (and the
+            # handle, whose entitlement does not depend on which quorum set is
+            # in effect). The `current_signer_set` fallback below is wrong for
+            # a quorum's own event — item 29 exists precisely because the
+            # current set must not judge a statement that changes it — so an
+            # event whose entitled set cannot be determined from bound state
+            # keeps for nobody else.
+            return [attesting, *handle_signer]
+        return [*keys, attesting, *handle_signer]
 
     # ⚠ **Whether `attesting` is a quorum is a question about the PARTY, not
     # about the statement's kind.** Scoping this to `quorum-publish` kept

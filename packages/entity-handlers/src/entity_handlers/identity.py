@@ -54,6 +54,9 @@ from entity_core.protocol.auth import (
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_handlers._common import (
+    check_caller_path_in as _check_caller_path_in,
+)
+from entity_handlers._common import (
     error_response as _error,
 )
 from entity_handlers._common import (
@@ -76,6 +79,7 @@ from entity_handlers.attestation import (
     KIND_REVOCATION,
     find_attestations_by,
     find_attestations_targeting,
+    find_attestations_with_kind,
     find_revocations_for,
     is_attestation_live,
     keep_entitled_signatures,
@@ -89,9 +93,12 @@ from entity_handlers.quorum import (
     QuorumChainForked,
     QuorumResolverUnavailable,
     current_signer_set,
+    event_is_revoked_by_its_own_set,
     get_quorum_extension,
     is_quorum_id,
     process_quorum_attestation,
+    publish_chain_head,
+    publish_chain_links_back_to,
     verify_k_of_n_signatures,
 )
 
@@ -194,6 +201,26 @@ _OP_SUPERSEDE_ATTESTATION = "supersede_attestation"
 _OP_REVOKE_ATTESTATION = "revoke_attestation"
 _OP_PUBLISH_ATTESTATION = "publish_attestation"
 _OP_PROCESS_ATTESTATION = "process_attestation"
+
+#: Companion item 52 `[MUST]` — **one code for every verification failure**,
+#: at `create_attestation`, `supersede_attestation`, `revoke_attestation` and
+#: `process_attestation`, whether the failure is `identity_verify_cert`, §9.4's
+#: cached-anchor check or item 55's target binding.
+#:
+#: ⚠ **It is a 400 and the reason is the point.** `403 capability_denied` says
+#: a coverage check ran and denied the caller, and none ran: the statement's own
+#: signatures failed. This seat swept these sites **to** `capability_denied`
+#: last round under item 47's slot rule, and filed the semantic loss as
+#: `SA-PY-106` rather than holding out — *"a seat holding out for a better code
+#: is non-conformant in the interim."* Arch ruled `SA-PY-106` = `A-G-04b-1`
+#: this way, so the filing is what moved the text and the sweep is now reversed
+#: by its own ruling. ⭐ **That is the whole argument for filing an objection
+#: you are about to comply with.**
+#:
+#: ⛔ **No reason distinguishes the causes** (item 52): a separate *"no cached
+#: publish"* answer would tell a caller which handles a contact holds an anchor
+#: for, and nothing a caller does differs between the two.
+_CODE_NOT_VERIFIED = "attestation_not_verified"
 
 
 # ---------------------------------------------------------------------------
@@ -542,7 +569,15 @@ def walk_cert_chain_to_current_controller(
     )
     live = [
         c for c in candidates
-        if admissible(c) and is_attestation_live(c, ctx, as_of=as_of, admissible=admissible)
+        if admissible(c)
+        and is_attestation_live(c, ctx, as_of=as_of, admissible=admissible)
+        # ⛔ **Item 57: a retired cert, and a cert a recovery replaced, is not
+        # a candidate.** Without this the walk found BOTH the recovered cert
+        # and the recovery, and the lowest-hash tie-break below answered the
+        # **compromised key** about half the time — deterministically whenever
+        # the target sorted first. §9.6 already promised the compromised key's
+        # attestations stop being authoritative; no rule made it so.
+        and not _ended_under(c, ctx)
     ]
     if not live:
         return None
@@ -735,9 +770,60 @@ def _identity_admissible(ctx: HandlerContext) -> Any:
             if not _identity_structure_ok(att):
                 return False
             return _identity_topology_signature_ok(att, ctx)
+        if kind == KIND_REVOCATION:
+            return _revocation_counts(att, ctx)
         return verify_attestation_signature(att, ctx)
 
     return admissible
+
+
+def _revocation_counts(rev: Entity, ctx: HandlerContext) -> bool:
+    """Does this revocation count at this reader? Companion item 56 `[MUST]`.
+
+    > *"It enters through identity's `admissible` (item 18), so
+    > `is_attestation_live` counts only such a revocation."*
+
+    Two arms, and the split is load-bearing:
+
+    - **A self-revocation** (`rev.attesting == target.attesting`) is the
+      primitive layer's, ATTESTATION §4.3, and asks no authority question.
+      Item 56 leaves it untouched in terms.
+    - **An authority revocation** of an `identity-cert` must come from the
+      reader's own anchor for the target (item 55's table).
+
+    ⛔ **Putting the anchor condition on BOTH arms breaks ordinary revocation,
+    and it is an easy mistake to make here.** An agent cert's own controller
+    revoking it has `rev.attesting == C`, while the anchor for that cert is the
+    **quorum** — so an anchor test applied to a self-revocation refuses every
+    controller's revocation of its own agent certs. The question item 56 asks
+    is *who else may end this cert*, not *may its own issuer*.
+
+    A revocation of anything that is not an `identity-cert` keeps the substrate
+    rule: a quorum event's revocation is QUORUM's question (items 26, 33).
+    """
+    if not verify_attestation_signature(rev, ctx):
+        return False
+    props = rev.data.get("properties") or {}
+    target_hash = _normalize_hash(props.get("target_cert"))
+    if target_hash is None:
+        target_hash = _normalize_hash(rev.data.get("attested"))
+    if target_hash is None:
+        return True
+    target = ctx.emit_pathway.content_store.get(target_hash)
+    if target is None or target.type != ATTESTATION_TYPE:
+        return True
+    target_props = target.data.get("properties") or {}
+    if target_props.get("kind") != KIND_IDENTITY_CERT:
+        return True
+
+    revoker = _normalize_hash(rev.data.get("attesting"))
+    if revoker is not None and revoker == _normalize_hash(
+        target.data.get("attesting"),
+    ):
+        return True  # self-revocation (ATTESTATION §4.3), unchanged
+    return revoker is not None and identity_is_authorized_revoker(
+        revoker, target, ctx,
+    )
 
 
 def identity_admissible(ctx: HandlerContext) -> Any:
@@ -782,28 +868,483 @@ def _identity_find_authorizing(
     admissible = _identity_admissible(ctx)
     live = [
         c for c in candidates
-        if admissible(c) and is_attestation_live(c, ctx, admissible=admissible)
+        if admissible(c)
+        and is_attestation_live(c, ctx, admissible=admissible)
+        # Item 57's third site, and the one go names as *"where (b) and (c) of
+        # the §4 row live"*: everything descending from an ended cert loses its
+        # chain with it, so the order a handoff and a recovery arrive in
+        # changes nothing.
+        and not _ended_under(c, ctx)
     ]
     return sorted(live, key=lambda c: c.compute_hash())
+
+
+def _is_handle_bearing(cert: Entity, ctx: HandlerContext) -> bool:
+    """Companion item 60 `[MUST]` — *handle-bearing* is one line.
+
+    > *"An `identity-cert` is handle-bearing iff it is `function=identifier`,
+    > or `function=controller` **bound under `system/identity/public/cert/`**.
+    > A controller under `internal/cert/` is not handle-bearing, whether or not
+    > sub-controller chains end at it. A rotation (handoff or recovery) is
+    > handle-bearing iff its `target_cert` is."*
+
+    ⚠ **By function AND path, which is the whole correction.** §4.2's table
+    said an internal cert is handle-bearing *"iff function=identifier OR
+    function=controller sub-controller chains terminate here"*, and that clause
+    is struck: it disagreed with §4.2's own four-key worked example. Deciding
+    by function alone makes a retirement of a four-key internal controller name
+    **the controller's own entry**, which no contact holds — so the retirement
+    reaches nobody and reads as applied.
+
+    ⚠ **The path is read from the tree, not from `properties.mode`.** The two
+    agree for a controller cert (`publish_attestation` moves only agent certs),
+    and item 60 says *path*; a cert bound nowhere falls back to its declared
+    mode, which is all a reader has for one it has only been handed.
+    """
+    props = cert.data.get("properties") or {}
+    kind = props.get("kind")
+
+    if kind in (KIND_ROTATION_HANDOFF, KIND_ROTATION_RECOVERY):
+        target = lookup_target_cert(cert, ctx)
+        if target is None:
+            return False
+        return _is_handle_bearing(target, ctx)
+
+    if kind != KIND_IDENTITY_CERT:
+        return False
+    function = props.get("function")
+    if function == FUNCTION_IDENTIFIER:
+        return True
+    if function != FUNCTION_CONTROLLER:
+        return False
+
+    h = cert.compute_hash()
+    tree = ctx.emit_pathway.entity_tree
+    if tree.get(tree.normalize_uri(cert_public_path(h))) == h:
+        return True
+    if tree.get(tree.normalize_uri(cert_internal_path(h))) == h:
+        return False
+    return props.get("mode") == MODE_PUBLIC
+
+
+def _lifecycle_events_targeting(
+    cert_hash: bytes, kinds: tuple[str, ...], ctx: HandlerContext,
+) -> list[Entity]:
+    """Bound lifecycle attestations whose `properties.target_cert` is
+    ``cert_hash``. A lifecycle event names its target in `properties`, not in
+    `attested`, so the substrate's `find_attestations_targeting` does not find
+    one."""
+    out: list[Entity] = []
+    for kind in kinds:
+        for att in find_attestations_with_kind(kind, ctx):
+            props = att.data.get("properties") or {}
+            if _normalize_hash(props.get("target_cert")) == cert_hash:
+                out.append(att)
+    return out
+
+
+def _ended_under(cert: Entity, ctx: HandlerContext) -> bool:
+    """Has a retirement or an **applied recovery** ended this cert?
+
+    Companion item 57 `[MUST]`, and §5.1 for the retirement half:
+
+    > *"Where a reader applies a recovery (item 55), its `target_cert` is
+    > treated as a retired cert is (§5.1.1): no `enumerate_live_*` walk,
+    > `walk_cert_chain_to_current_controller`, `resolve_controller_for_grants`
+    > or identity `find_authorizing` step returns it as live."*
+
+    ⛔ **Both halves were missing here.** §5.1 has said since it landed that
+    retiring a cert *"MUST update both indexes such that subsequent
+    `enumerate_live_*` walks no longer return the retired cert as live"*, and
+    nothing in this module read a retirement when enumerating: `:configure`
+    revoked the peer→controller cap in `process_attestation` and then **minted
+    it again on the next configure**. go found the same at its own seat and
+    asked each seat to check. The recovery half is item 57's, found by the
+    conformance anchor: a recovery carries `target_cert` and not `supersedes`,
+    so by ATTESTATION §4.3 the recovered cert stays live, and
+    `walk_cert_chain_to_current_controller` took the **lowest hash** among the
+    target and the recovery — answering the compromised key about half the
+    time, and deterministically whenever the target sorted first.
+
+    ⛔⛔ **This is NOT in `admissible`, and that is deliberate** (go's §2, which
+    is right): `admissible` also decides **supersession**, so a retired
+    successor filtered out there would **revive the cert it superseded**. The
+    filter belongs at the walks and enumerations — the readers that ask *which
+    cert holds this function now* — not at the predicate that asks *does this
+    statement count at all*.
+
+    ⚠ **The recovery itself keeps the function.** `identity_confers_function`
+    reads the target's `properties`, never its liveness (item 57), so ending
+    the target does not end the recovery that replaced it.
+    """
+    admissible = _identity_admissible(ctx)
+    for event in _lifecycle_events_targeting(
+        cert.compute_hash(), (KIND_RETIREMENT, KIND_ROTATION_RECOVERY), ctx,
+    ):
+        # `admissible` carries item 55's anchor check for a lifecycle event,
+        # so an event this reader does not apply ends nothing.
+        if not admissible(event):
+            continue
+        if not is_attestation_live(event, ctx, admissible=admissible):
+            continue
+        return True
+    return False
+
+
+def cached_anchor(
+    handle: bytes, ctx: HandlerContext,
+) -> tuple[Entity | None, bool]:
+    """The cached `quorum-publish` for ``handle``, and whether it is **dead**.
+
+    Companion item 50 `[MUST]`: *"A contact whose cached publish its quorum has
+    revoked keeps the entry, marked dead. §9.4 refuses every recovery against
+    it, and the no-entry rule does not apply to it."*
+
+    ⭐ **Deadness is DERIVED, not stored.** The entry is a hash binding, and
+    whether its publish carries a verified revocation by its own quorum is a
+    question the tree already answers — so there is no second piece of state to
+    keep consistent, and an entry cannot be *marked* dead by anything other
+    than the revocation that makes it so. A stored flag would be a second
+    source of truth for one fact, which is how a cache and the thing it caches
+    stop agreeing.
+
+    ⚠ **A dead entry is not an absent one** (item 50's reason): an entry that
+    read as empty would reopen item 54's first-seed race, letting any quorum
+    re-seed the slot by killing the publish in it.
+
+    ⛔ **And *dead* is REVOKED, not *not live*.** The first build here derived
+    it as `not is_attestation_live(cached)`, which is *superseded or revoked* —
+    and a **superseded** cached publish is exactly what an anchor moving along
+    its own chain looks like, so item 50's replacement path fired on every
+    legitimate chain move and refused it. A DRAFT 14 row caught it in the same
+    session, which is why that round's rows were kept rather than rewritten to
+    match this round's code.
+    """
+    tree = ctx.emit_pathway.entity_tree
+    path = contacts_quorum_publish_path(handle)
+    cached_hash = tree.get(tree.normalize_uri(path))
+    if cached_hash is None:
+        return None, False
+    cached = ctx.emit_pathway.content_store.get(cached_hash)
+    if cached is None or cached.type != ATTESTATION_TYPE:
+        return None, False
+    props = cached.data.get("properties") or {}
+    if props.get("kind") != KIND_QUORUM_PUBLISH:
+        return None, False
+    quorum_id = _normalize_hash(cached.data.get("attesting"))
+    if quorum_id is None:
+        return cached, False
+    dead = event_is_revoked_by_its_own_set(cached, ctx, quorum_id=quorum_id)
+    return cached, dead
+
+
+def _named_handle_for(
+    att: Entity, target: Entity, ctx: HandlerContext,
+) -> bytes | None:
+    """The handle a lifecycle event or revocation is judged at — item 55's
+    table, with item 60 deciding *handle-bearing*.
+
+    - a **recovery**: `properties.old_handle`, which MUST equal the target's
+      `attested`;
+    - a **retirement or revocation**: the target's `attested` when the target
+      is handle-bearing, and otherwise the target's `attesting`.
+
+    ⛔ **Named, never walked** (item 55): *"A chain can pass through handles
+    whose entries name different quorums, so a chain cannot choose the
+    entry."* One hop from the target, and no fallback past it.
+    """
+    props = att.data.get("properties") or {}
+    if props.get("kind") == KIND_ROTATION_RECOVERY:
+        return _normalize_hash(props.get("old_handle"))
+    if _is_handle_bearing(target, ctx):
+        return _normalize_hash(target.data.get("attested"))
+    return _normalize_hash(target.data.get("attesting"))
+
+
+#: Where a reader's anchor for a handle came from. The distinction is item
+#: 58's: §9.4's cached-publish check is scoped *"at a contact's peer"*, so it
+#: runs for an `ENTRY` anchor and **not** for a `TRUSTS_QUORUM` one. Read
+#: unscoped, §9.4 makes an agent refuse its own identity's recoveries whenever
+#: no publish for its handle reached it.
+_ANCHOR_TRUSTS_QUORUM = "trusts_quorum"
+_ANCHOR_ENTRY = "entry"
+
+
+class _Anchor:
+    __slots__ = ("quorum", "source", "dead")
+
+    def __init__(
+        self, quorum: bytes | None, source: str | None, *, dead: bool = False,
+    ) -> None:
+        self.quorum = quorum
+        self.source = source
+        self.dead = dead
+
+
+def _anchor_for_handle(handle: bytes, ctx: HandlerContext) -> _Anchor:
+    """This reader's own anchor quorum for ``handle``, where it came from, and
+    whether it is a **dead** cache entry.
+
+    Companion items 55 and 58. The order is item 58's, and the order is the
+    ruling:
+
+    1. **This reader's own `trusts_quorum` Q, for any handle Q has certified.**
+       Found by a named lookup — Q's live certs whose `attested` is the handle,
+       conferring `controller` or `identifier` — **never by a walk**. No
+       contacts entry is consulted for such a handle.
+    2. **Otherwise the cached contacts entry** for the handle (§9.4), scoped
+       *"at a contact's peer"* as §4.4 already scopes it.
+    3. **Otherwise no anchor**, and nothing is applied.
+
+    ⛔ **This seat would have got the order wrong, and go did get it wrong.**
+    Consulting the entry first lets a thief who holds h publish under its own
+    quorum Q′, seed an entry at every agent of the identity that holds no entry
+    for h, and then have that entry **outrank the agent's own trusts_quorum** —
+    refusing Q's recovery and admitting Q′'s, at the identity's own agents.
+    Recovery exists for exactly the case where h's key is stolen, so the entry
+    cannot be the authority for a handle the reader's own quorum certified.
+
+    ⛔⛔ **The lookup in step 1 reads DEFAULT liveness, and must.** Deciding
+    whether a recovery applies asks whether Q certified the handle; if that
+    question asked *"…and has this cert been recovered?"* it would call item
+    57's `_ended_under`, which calls `admissible`, which calls back here. go
+    relays this as item 58's recursion trap. The cert's own liveness is the
+    right question anyway: *which handles are Q's* is older than *what has
+    since happened to them*.
+    """
+    config = _load_peer_config(ctx)
+    if config is not None:
+        trusted = _normalize_hash(config.data.get("trusts_quorum"))
+        if trusted is not None:
+            # ⭐⭐ **The named handle can BE the quorum, and then the quorum is
+            # the anchor.** Item 55's retirement rule names the entry for
+            # `target_cert.attesting` when the target is not handle-bearing —
+            # and item 60 makes a `controller` cert bound under
+            # `internal/cert/` not handle-bearing. For a **top-level**
+            # controller cert that `attesting` is **the quorum itself**, which
+            # is not a handle: no contacts entry can be keyed by it, and it
+            # does not certify itself. So the two items compose to *no anchor
+            # exists*, and **a top-level controller cert in `internal` mode
+            # could be retired by nobody, anywhere.**
+            #
+            # ⛔ **That is not a reading we inferred — it was measured.** go's
+            # own gate row `identity_d15_a_retirement_by_another_quorum_
+            # revokes_no_cap` builds its controller cert with
+            # `Mode: ModeInternal` (`convergence_acme.go`'s
+            # `mintAndSignControllerCert`), and its **control** — Q's own
+            # retirement of that cert, which must be applied — was refused
+            # here for exactly this reason.
+            #
+            # ⚠ **The first build of this function over-narrowed item 55's
+            # own first row.** That row is *"at the identity's agents,
+            # `peer-config`'s `trusts_quorum`"* — **unconditional** for the
+            # identity the peer is an agent of. Item 58 is a **precedence**
+            # rule (*"no contacts entry is consulted for it"*), not a gate on
+            # whether `trusts_quorum` is an anchor at all. Reading it as a gate
+            # made an agent refuse its own quorum's statements about its own
+            # controller.
+            #
+            # **Safe**, because nothing here grants: the event still has to
+            # verify K-of-N over that quorum's current set, and an attacker
+            # who merely *names* Q in a cert's `attesting` cannot sign as Q.
+            # Routed with `SA-PY-111` as the third composition of items 55
+            # and 60.
+            if handle == trusted:
+                return _Anchor(trusted, _ANCHOR_TRUSTS_QUORUM)
+            if _handle_belongs_to_quorum(handle, trusted, ctx):
+                return _Anchor(trusted, _ANCHOR_TRUSTS_QUORUM)
+
+    cached, dead = cached_anchor(handle, ctx)
+    if cached is not None:
+        return _Anchor(
+            _normalize_hash(cached.data.get("attesting")),
+            _ANCHOR_ENTRY, dead=dead,
+        )
+    return _Anchor(None, None)
+
+
+def lifecycle_applies(
+    att: Entity, ctx: HandlerContext,
+) -> tuple[bool, str | None]:
+    """Companion item 55 `[MUST]` — does this reader apply this lifecycle
+    event? Returns ``(ok, error_code)``.
+
+    > *"A recovery or retirement by quorum R is applied only where **the
+    > reader's own anchor for the target's identity is R**. … A reader with no
+    > anchor for the identity does not apply it."*
+
+    ⛔⛔ **THE HOLE THIS CLOSES WAS IN THE LANDED TEXT AND REACHED THE
+    IDENTITY'S OWN AGENTS.** `identity_topology_for` judges a recovery or a
+    retirement K-of-N over its **own** `attesting` quorum, and step 5 skips the
+    chain walk because that party is a quorum — so **nothing tied `target_cert`
+    to that quorum at all.** Any quorum Q′ could sign a recovery naming the
+    victim's controller cert as its target: it verified K-of-N over Q′'s own
+    set, inherited the target's function (§4.3), and rotated a controller Q′
+    never certified. Measured from outside at this seat by go's row
+    `identity_d15_a_retirement_by_another_quorum_revokes_no_cap`: Q′'s
+    retirement revoked this peer's local peer→controller cap.
+
+    ⚠ **NOT *"the quorum at the root of the target's chain"*,** which was
+    arch's own first form and which its second review broke: a quorum can
+    certify any key (item 54), so Q′ can end a chain from the victim's cert at
+    Q′ wherever a link is a key, and the walk is existential (item 16). **A
+    chain's root is a claim anyone can add to. It is not an authority.** The
+    conformance anchor then found the same mistake's third instance in
+    revocation (item 56), which is why `identity_is_authorized_revoker`'s walk
+    is withdrawn below rather than reused here.
+
+    The bindings item 55 adds besides the anchor:
+
+    - `old_handle` MUST equal `target_cert.attested` — the key that now holds
+      the function, so a handoff of a handoff and a recovery of a handoff both
+      bind;
+    - a handoff's `attesting` MUST equal `target_cert.attested`, so the field
+      is not a second unchecked claim beside the dual signature;
+    - **a handoff whose target has been recovered or retired is not applied** —
+      the recovery exists because the old key is not trusted, and a handoff by
+      that key would undo it;
+    - an absent target is `404 attestation_not_found`, not a verification
+      failure: the event is about an attestation this reader does not have.
+
+    Item 59 adds the one case where a **dead** entry still decides: a
+    retirement or revocation *removes* a function and grants nothing, so it is
+    applied at a dead entry that names its quorum, while a recovery — which
+    *takes* — is refused there.
+    """
+    props = att.data.get("properties") or {}
+    kind = props.get("kind")
+
+    target = lookup_target_cert(att, ctx)
+    if target is None:
+        # Item 55: *"The target is found as any entity is found: carried with
+        # the event, held, or fetched. One that is not found is `404`."*
+        return False, "attestation_not_found"
+    target_attested = _normalize_hash(target.data.get("attested"))
+
+    if kind == KIND_ROTATION_HANDOFF:
+        # A handoff is not a quorum event: its authority is the dual
+        # signature, which `identity_topology_for` already requires. Item 55
+        # binds the field to the key, and refuses a handoff of a target
+        # something has already ended.
+        if _normalize_hash(att.data.get("attesting")) != target_attested:
+            return False, "handoff_attesting_is_not_the_targets_attested"
+        if _ended_under(target, ctx):
+            return False, "handoff_of_an_ended_target"
+        return True, None
+
+    if kind == KIND_ROTATION_RECOVERY:
+        if _normalize_hash(props.get("old_handle")) != target_attested:
+            return False, "old_handle_is_not_the_targets_attested"
+
+    revoker = _normalize_hash(att.data.get("attesting"))
+    if revoker is None:
+        return False, "missing_attesting"
+    handle = _named_handle_for(att, target, ctx)
+    if handle is None:
+        return False, "no_handle_named_by_the_target"
+
+    anchor = _anchor_for_handle(handle, ctx)
+    if anchor.quorum is None:
+        return False, "no_anchor_for_the_targets_identity"
+    if anchor.quorum != revoker:
+        return False, "not_this_readers_anchor"
+
+    if kind == KIND_ROTATION_RECOVERY:
+        if anchor.dead:
+            # Item 50: every recovery against a dead entry is refused. Item
+            # 59: a retirement or revocation there is applied, because it
+            # removes a function and grants nothing.
+            return False, "the_cached_anchor_is_dead"
+        if anchor.source == _ANCHOR_ENTRY:
+            # ⭐ **Item 49's second check, and it runs ONLY at a contact.**
+            # §9.4's K-of-N is over the **cached** publish's snapshot, and the
+            # current-set K-of-N in `_identity_topology_signature` is over the
+            # quorum's set now. Both must pass (item 49), and item 58 scopes
+            # this one to a contact: at the identity's own agents, where the
+            # anchor is `trusts_quorum`, no contacts entry is consulted at all.
+            #
+            # ⚠ The transient cost item 49 states: a contact holding the
+            # update and not the republish, or the reverse, refuses until the
+            # other arrives — which is why a recovery SHOULD be signed by K of
+            # the current set and K of the last published snapshot.
+            if not _verify_recovery_against_cached_publish(att, ctx):
+                return False, "recovery_against_cached_publish_failed"
+    return True, None
+
+
+def _anchor_quorum_for_target(
+    target_cert: Entity, ctx: HandlerContext,
+) -> bytes | None:
+    """This reader's anchor quorum for ``target_cert``, or None.
+
+    Item 55's table, reached through the handle the target names (item 60).
+    Two callers want exactly this and it is one question: **who may end this
+    certificate at this reader** — `identity_is_authorized_revoker`, which
+    judges an arriving revocation, and `revoke_attestation`, which has to
+    decide whose revocation to author.
+
+    ⭐ **One answer, two readers.** The authoring side and the judging side
+    disagreeing is a peer that mints revocations its own verifier will not
+    count, which is what this seat shipped: `revoke_attestation` authored a
+    self-revocation unconditionally while the verifier had no way to express an
+    authority revocation at all.
+    """
+    target_props = target_cert.data.get("properties") or {}
+    if target_props.get("kind") != KIND_IDENTITY_CERT:
+        return None
+    probe = Entity(
+        type=ATTESTATION_TYPE,
+        data={
+            "attesting": b"",
+            "attested": target_cert.compute_hash(),
+            "properties": {
+                "kind": KIND_REVOCATION,
+                "target_cert": target_cert.compute_hash(),
+            },
+        },
+    )
+    handle = _named_handle_for(probe, target_cert, ctx)
+    if handle is None:
+        return None
+    return _anchor_for_handle(handle, ctx).quorum
 
 
 def identity_is_authorized_revoker(
     revoker: bytes, target_cert: Entity, ctx: HandlerContext,
 ) -> bool:
-    """Per §3.6: identity rule — only the quorum at the root of
-    target_cert's chain can authority-revoke it. (Self-revocation is
-    handled at the primitive layer.)"""
-    chain = walk_attesting_chain(
-        target_cert, identity_is_quorum_link, ctx,
-        find_authorizing_fn=_identity_find_authorizing,
-        admissible=_identity_admissible(ctx),
-    )
-    if chain is None:
-        return False
-    quorum_id = _normalize_hash(chain[-1].data.get("attesting"))
-    if quorum_id is None:
-        return False
-    return revoker == quorum_id
+    """Companion item 56 `[MUST]` — a quorum's revocation of an `identity-cert`
+    is judged by **the reader's own anchor**, never by a chain's root.
+
+    ⛔⛔ **The withdrawn construct is the one this function WAS.** It read
+    §3.6's *"the quorum at the root of `target_cert`'s chain"* literally:
+
+    > ```python
+    > chain = walk_attesting_chain(target_cert, identity_is_quorum_link, ctx, …)
+    > return revoker == _normalize_hash(chain[-1].data.get("attesting"))
+    > ```
+
+    Item 55 had already ruled that a root is not an authority, and revocation
+    was the door it left open. The conformance anchor's cold read found it
+    (`F202`): quorum Q′ certifies the victim's controller key C — which item 54
+    shows any quorum can do — and gives that cert a **lower content hash** than
+    Q's by any free field. ATTESTATION §5.1's walk is existential, so it then
+    ends every agent cert of C **at Q′**, and Q′'s revocation of each one counts
+    at every reader it reaches. *Grinding a content hash is cheap; being an
+    authority is supposed not to be.*
+
+    **Unchanged: self-revocation** (ATTESTATION §4.3, `rev.attesting ==
+    att.attesting`), which is the primitive layer's and is not an authority
+    question at all. Q's revocation of a cert Q issued is both, and §3.6's
+    informative overlap paragraph keeps its result.
+    """
+    # Item 56 is about an `identity-cert`. A revocation of a quorum event is
+    # QUORUM's question (items 26, 33) and keeps its own rule — which
+    # `_anchor_quorum_for_target` expresses by answering None for one.
+    #
+    # Item 59: a dead entry still applies a revocation — it removes a function
+    # and grants nothing — which is why no deadness test appears here.
+    anchor = _anchor_quorum_for_target(target_cert, ctx)
+    return anchor is not None and anchor == revoker
 
 
 # ---------------------------------------------------------------------------
@@ -833,6 +1374,20 @@ def _verify_recovery_against_cached_publish(
         return False
     cached_props = cached.data.get("properties") or {}
     if cached_props.get("kind") != KIND_QUORUM_PUBLISH:
+        return False
+
+    # ⛔ **The anchor must be the RECOVERY'S OWN quorum's** — companion item 46
+    # `[MUST]`: *"a recovery is validated only against a cached publish whose
+    # `attesting` is the recovery's."* Without it the fail-closed read below is
+    # fail-closed about the wrong thing: it proves K-of-N over *some* cached
+    # snapshot, so Mallory's quorum Qm rotating Alice's handle is judged over
+    # whatever snapshot is cached at Alice's handle. Paired with the seeding
+    # check (`_handle_belongs_to_quorum`) this closes item 46 from both ends —
+    # one stops Qm's publish reaching the slot, this stops Qm spending an
+    # anchor it did not put there.
+    if _normalize_hash(cached.data.get("attesting")) != _normalize_hash(
+        att.data.get("attesting"),
+    ):
         return False
 
     signers_raw = cached_props.get("signers") or []
@@ -977,23 +1532,48 @@ def _identity_topology_signature(
     if topology is None:
         return False, "topology_dispatch_failed"
 
+    # Item 55: a lifecycle event answers to the reader's own anchor. This runs
+    # **before** the signature topology, because *"does this reader apply it
+    # at all"* is cheaper than K-of-N and because a 404 for an absent target
+    # must not be reported as a signature failure.
+    if kind in IDENTITY_LIFECYCLE_KINDS:
+        applies, why = lifecycle_applies(att, ctx)
+        if not applies:
+            return False, why
+
     if topology.mode == TOPOLOGY_K_OF_N:
         if topology.signers is None or topology.threshold is None:
             return False, topology.reason or "topology_unavailable"
 
-        # Compromise-recovery handle-bearing certs validate against the
-        # CACHED quorum-publish for the old handle, NOT current state
-        # (§9.4 fail-closed MUST).
-        if kind == KIND_ROTATION_RECOVERY:
-            target = lookup_target_cert(att, ctx)
-            if target is not None:
-                target_props = target.data.get("properties") or {}
-                target_mode = target_props.get("mode")
-                if target_mode == MODE_PUBLIC:
-                    if not _verify_recovery_against_cached_publish(att, ctx):
-                        return False, "recovery_against_cached_publish_failed"
-                    return True, None
-
+        # ⛔⛔ **§9.4 USED TO RETURN HERE, AND THAT MADE IT A REPLACEMENT FOR
+        # THE CURRENT-SET CHECK RATHER THAN AN ADDITION TO IT.** The arm read:
+        #
+        # > ```python
+        # > if target_mode == MODE_PUBLIC:
+        # >     if not _verify_recovery_against_cached_publish(att, ctx):
+        # >         return False, "recovery_against_cached_publish_failed"
+        # >     return True, None          # <-- K-of-N below never runs
+        # > ```
+        #
+        # Companion item 49 `[MUST]` is explicit that both run: *"§9.4 is added
+        # to phase 1. It does not replace it."* ⚠ **And arch recorded this seat
+        # as already conformant** — its §6 table reads *"A-G-03h-1 = A-R35-2 |
+        # go, rust (py concurs as built) | both checks"*. We did concur, and we
+        # were wrong about our own code: the early return is right here, one
+        # line above the check it skipped. **A seat agreeing that a rule is
+        # already built is not evidence that it is**, and this is the second
+        # round running where this file's answer to *"we already do that"* was
+        # produced by reading the intent rather than the control flow.
+        #
+        # What it costs is exactly what item 49 says: *"a contact that holds a
+        # `quorum-update` retiring set S, and still caches a publish naming S,
+        # would accept S's recovery of the handle."* Item 41's retired-set
+        # attack, moved to §9.4, and live here until now.
+        #
+        # So the arm below **falls through** to the current-set K-of-N, and
+        # §9.4's half lives in `lifecycle_applies` with the rest of item 55's
+        # anchor logic — where it runs only when the deciding anchor is a
+        # contacts entry, because item 58 scopes §9.4 *"at a contact's peer"*.
         attesting = _normalize_hash(att.data.get("attesting"))
         if attesting is None:
             return False, "missing_attesting"
@@ -1050,6 +1630,15 @@ def _live_top_level_controllers_for_quorum(
     of a live statement verifies it or says where that happens, and a reader
     that is safe today by the direction of its own polarity is one refactor
     from not being.
+
+    ⚠ **Item 57's `_ended_under` filter is deliberately NOT applied here**, and
+    this is the one `enumerate_live_*`-shaped reader in the module where it is
+    not. Item 57 exists to stop an ended cert **conferring** something; this
+    set is of signers §9.2 **forbids**, so filtering it would *allow* a retired
+    controller's signature under `public/` where we currently refuse it. The
+    conservative direction is to keep refusing. Recorded here and routed as a
+    reading rather than taken silently — a seat that does filter accepts a
+    signature this one rejects, and that is observable from outside.
     """
     out: set[bytes] = set()
     admissible = _identity_admissible(ctx)
@@ -1246,6 +1835,17 @@ def _enumerate_live_controller_certs(
         if not admissible(cert):
             continue
         if not is_attestation_live(cert, ctx, admissible=admissible):
+            continue
+        # ⛔ **`enumerate_live_*` is the site §5.1 names in terms** — *"retiring
+        # a cert MUST update both indexes such that subsequent
+        # `enumerate_live_*` walks no longer return the retired cert as live"* —
+        # **and nothing here read a retirement.** `process_attestation` revoked
+        # the peer→controller cap when the retirement arrived, and the next
+        # `:configure` enumerated the retired cert and **minted the cap
+        # again**. A revocation that the next ordinary operation undoes is not a
+        # revocation. go found the same at its own seat and asked each seat to
+        # check; item 57 extends it to an applied recovery's target.
+        if _ended_under(cert, ctx):
             continue
         controller_hash = _normalize_hash(cert.data.get("attested"))
         if controller_hash is None:
@@ -1679,6 +2279,21 @@ def _store_carried_identities(ctx: HandlerContext, params: Any) -> None:
     Identities are a different question and are still stored here: they are
     content, not a pointer write, and the resolver needs them to recover a
     signer's key. Content-store presence is not *held* and confers nothing.
+
+    ⭐ **Carried ATTESTATIONS are stored too, and item 55 requires it**: *"A
+    contact does not hold an internal target, so the party that issues a
+    recovery or a retirement MUST carry `target_cert` with it. Otherwise a
+    four-key recovery cannot reach any contact."* `lookup_target_cert` resolves
+    the target through the content store, so without this the carried target is
+    dropped and every four-key recovery answers `404 attestation_not_found` at
+    a contact.
+
+    ⚠ **This cannot poison a walk, and that is why it is safe.** Every lookup
+    that decides anything — `find_attestations_by`, `_targeting`,
+    `_with_kind`, `find_revocations_for` — iterates **bound** attestations, so
+    a carried entity is reachable by hash and invisible to every search. It is
+    content, exactly as an identity is: unbound, unverified, and conferring
+    nothing until a reader verifies it for itself.
     """
     if not isinstance(params, dict):
         return
@@ -1689,7 +2304,9 @@ def _store_carried_identities(ctx: HandlerContext, params: Any) -> None:
         return
     entities = list(included.values()) if isinstance(included, dict) else list(included)
     for ent in entities:
-        if not isinstance(ent, dict) or ent.get("type") != "system/peer":
+        if not isinstance(ent, dict):
+            continue
+        if ent.get("type") not in ("system/peer", ATTESTATION_TYPE):
             continue
         try:
             ctx.emit_pathway.content_store.put(Entity.from_dict(ent))
@@ -1717,20 +2334,265 @@ def _carried_included(params: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+#: The two functions a handle names (§14.4, *Handle*) — item 46.
+_HANDLE_FUNCTIONS = (FUNCTION_CONTROLLER, FUNCTION_IDENTIFIER)
+
+
+def _handle_belongs_to_quorum(
+    handle: bytes, quorum_id: bytes, ctx: HandlerContext,
+) -> bool:
+    """Item 46's *whose*: does this contact hold a live `identity-cert`,
+    verified as ``quorum_id``'s statement, attesting ``handle`` as
+    `controller` or `identifier`?
+
+    ⛔ **Without this check any quorum seeds any handle the contact has not
+    cached yet, and that was LIVE at this seat.** `_seed_quorum_publish_cache`
+    keyed its entry by the publish's own `published_handle` and checked
+    nothing: Mallory's quorum Qm publishes with `published_handle` = Alice's
+    handle, a contact that had not yet cached Alice seeds **Qm's** snapshot,
+    and §9.4 then validates Qm's recovery rotation of Alice's handle against
+    it. The anchor that exists to stop a takeover performed one. Found by an
+    independent review of item 41 at arch; no implementation raised it, and
+    this seat's §9.4 half was built and fail-closed while the seeding half had
+    no `whose` test at all.
+
+    ⚠ **`identity-cert` LITERALLY, and the rotation kinds are deliberately not
+    accepted.** `identity_confers_function` walks `identity-rotation-handoff`
+    and `-recovery` to the cert they target, which is right everywhere else
+    and is a **circularity** here: a recovery is the statement §9.4 judges
+    *against this cache*, so admitting one as evidence of whose the handle is
+    would let Qm's recovery seed the anchor that validates Qm's recovery. The
+    kind test keeps the evidence strictly older than the statement it anchors.
+    """
+    admissible = _identity_admissible(ctx)
+    for cert in find_attestations_by(
+        quorum_id,
+        lambda a, _c: (
+            (a.data.get("properties") or {}).get("kind") == KIND_IDENTITY_CERT
+            and (a.data.get("properties") or {}).get("function")
+            in _HANDLE_FUNCTIONS
+        ),
+        ctx,
+    ):
+        if _normalize_hash(cert.data.get("attested")) != handle:
+            continue
+        # Verified as the quorum's statement (item 26), then live (§4.3).
+        if not admissible(cert):
+            continue
+        if not is_attestation_live(cert, ctx, admissible=admissible):
+            continue
+        return True
+    return False
+
+
 def _seed_quorum_publish_cache(att: Entity, ctx: HandlerContext) -> None:
-    """When a `quorum-publish` attestation arrives that carries a
-    `published_handle`, cache its content hash at
-    `contacts/{published_handle_hex}/quorum-publish` (§5.1) so future
-    compromise-recovery validations have a trust anchor."""
+    """Cache the handle's trust anchor at
+    `contacts/{published_handle_hex}/quorum-publish` (§5.1, §6.3) — **whose,
+    set once, and moving only along its own chain** (companion item 46).
+
+    The three conditions, each of which was missing here:
+
+    - **Whose.** :func:`_handle_belongs_to_quorum`. The attack it closes is in
+      that function's docstring; it was open at this seat today, independent of
+      this round.
+    - **Set once.** With no entry, the **head** of the publish chain seeds it
+      (item 41) — not whatever publish happened to arrive. A publish that is
+      not the head is not the quorum's current statement, and two heads are a
+      fork that determines nothing, so neither seeds.
+    - **Moves along its chain.** With an entry, only a successor whose links
+      run back to the cached publish replaces it.
+
+    ⚠ **This runs on either arrival, in either order.** A publish that arrives
+    before the handle's `identity-cert` seeds nothing; `_reseed_handles_for_
+    quorum` re-runs it when that cert lands, which is item 46's *"the condition
+    is checked when either entity arrives, in either order."* Without that
+    half, a correct pair in the wrong order never seeds and every recovery for
+    the handle fails closed forever.
+    """
     props = att.data.get("properties") or {}
     if props.get("kind") != KIND_QUORUM_PUBLISH:
         return
     handle = _normalize_hash(props.get("published_handle"))
     if handle is None:
         return
+    quorum_id = _normalize_hash(att.data.get("attesting"))
+    if quorum_id is None:
+        return
+
+    path = contacts_quorum_publish_path(handle)
+    cached, dead = cached_anchor(handle, ctx)
+
+    if cached is None:
+        # ⭐⭐ **Item 54 `[MUST]`: an empty entry is seeded only by a publish
+        # **h itself signed**, and this REPLACES item 46's cert condition.**
+        #
+        # > *"A `system/signature` by h over that publish's content hash, found
+        # > by core §3.5's read recipe and verified under h's key. The claim
+        # > cached is "h's recovery authority is Q", and only h can make it."*
+        #
+        # ⛔ **Item 46's condition proved the wrong thing.** It asked whether
+        # the contact holds a live `identity-cert`, verified as Q's, attesting
+        # h — which proves **Q's claim about h** and nothing about h. A
+        # top-level `identity-cert` is K-of-N by its quorum and its `attested`
+        # key does **not** sign it (§3.6), so quorum Q′ can certify the
+        # victim's handle h as its own controller, satisfy item 46's condition
+        # for itself, and seed `contacts/{hex(h)}` at every contact with no
+        # entry for h — *including every contact of an identity that opted out
+        # of publication.* Q′'s recovery of h then passed both of item 49's
+        # checks, each over Q′'s own sets.
+        #
+        # ⚠ **And item 46's condition could never hold in the four-key shape**,
+        # because there the identifier cert is internal and no contact holds
+        # it. So the withdrawn check was simultaneously too weak to stop an
+        # attacker and too strong to let a four-key identity publish at all.
+        # One signature replaces both failures: it covers the publish's quorum,
+        # signers and `published_handle`, so it cannot be reused for another
+        # chain, and the contact already holds h.
+        if not verify_specific_signer(att, handle, ctx):
+            return
+        # Set once: the head seeds it, and only the head (item 41).
+        head = publish_chain_head(quorum_id, ctx)
+        if head is None or head.compute_hash() != att.compute_hash():
+            return
+    elif dead:
+        # ⛔ **Item 50: a dead entry is not an empty one.** A contact whose
+        # cached publish its quorum has revoked keeps the entry, and the
+        # no-entry rule above does not apply to it — otherwise revoking a
+        # publish would re-open item 54's first-seed race, and a retired set
+        # whose keys leaked could *take* the anchor rather than merely deny it.
+        # Two things replace a dead entry: a linked successor (the arm below),
+        # or a head of the **same quorum's** chain that h has signed — h's
+        # signature over **that head**, not an earlier one.
+        if _normalize_hash(cached.data.get("attesting")) != quorum_id:
+            return
+        if not verify_specific_signer(att, handle, ctx):
+            return
+        if not publish_chain_links_back_to(
+            att, cached, ctx, quorum_id=quorum_id,
+        ):
+            head = publish_chain_head(quorum_id, ctx)
+            if head is None or head.compute_hash() != att.compute_hash():
+                return
+    else:
+        if _normalize_hash(cached.data.get("attesting")) != quorum_id:
+            return  # another quorum's anchor is not this one's to move
+        if cached.compute_hash() == att.compute_hash():
+            return  # already the anchor
+        if not publish_chain_links_back_to(
+            att, cached, ctx, quorum_id=quorum_id,
+        ):
+            return
+
+    emit_ctx = EmitContext.from_handler_grant(ctx, _OP_PROCESS_ATTESTATION)
+    ctx.emit_pathway.emit_hash(path, att.compute_hash(), emit_ctx)
+
+
+def _reseed_handles_for_quorum(cert: Entity, ctx: HandlerContext) -> None:
+    """A second moment at which an already-bound publish is re-offered.
+
+    ⚠ **Item 54 withdrew the reason this function originally existed.** It was
+    item 46's *"the condition is checked when either entity arrives, in either
+    order"*, where the arriving `identity-cert` was the **evidence** a bound
+    publish was waiting for. Item 54 replaces that evidence with h's own
+    signature, so a cert arrival proves nothing now and this is no longer half
+    of a requirement — it is a retry.
+
+    **It is kept, because the ordering problem did not go away, it moved.** The
+    primary mechanism is the keeper: `entitled_signers_for` now counts a
+    publish's `published_handle` among its entitled signers, so h's signature
+    is kept with the publish and is already there when the publish arrives.
+    What has no trigger is h's signature arriving **after** the publish, by a
+    bare `signature:keep` — and a missing anchor is a silent denial rather than
+    a refusal, which is the failure mode this companion keeps finding. This
+    retry covers the common ordering; a signature that arrives alone, later,
+    does not seed until something else re-offers the head.
+
+    ⚠ **That residue is stated rather than papered over**, and it is routed as
+    a reading: go's shape has the same gap, and whether a seat must re-offer on
+    signature arrival is not ruled.
+    """
+    props = cert.data.get("properties") or {}
+    if props.get("kind") != KIND_IDENTITY_CERT:
+        return
+    if props.get("function") not in _HANDLE_FUNCTIONS:
+        return
+    handle = _normalize_hash(cert.data.get("attested"))
+    quorum_id = _normalize_hash(cert.data.get("attesting"))
+    if handle is None or quorum_id is None:
+        return
+    cached, _dead = cached_anchor(handle, ctx)
+    if cached is not None:
+        return  # an entry moves only along its own chain, or by item 54's move
+    head = publish_chain_head(quorum_id, ctx)
+    if head is None:
+        return
+    if _normalize_hash(
+        (head.data.get("properties") or {}).get("published_handle"),
+    ) != handle:
+        return
+    _seed_quorum_publish_cache(head, ctx)
+
+
+def _move_handle_entry(att: Entity, ctx: HandlerContext) -> None:
+    """Item 54 `[MUST]` — **the entry follows its handle, only where the new
+    handle signed.**
+
+    > *"An entry for h moves to the new handle h′ only when h′ has signed. A
+    > verified `identity-rotation-handoff` of h's cert already carries h′'s
+    > signature (its dual signature). A recovery accepted under item 49 moves
+    > it only when it also carries a `system/signature` by its `attested` key
+    > over the recovery's content hash. The move sets `contacts/{hex(h′)}` to
+    > the same cached publish and **copies its state**: a dead entry stays dead
+    > (item 50). It **replaces** any entry for h′, because h′ has consented.
+    > The old entry is kept."*
+
+    ⛔ **This was never built here at all.** `HANDLER_ID_UPDATE_HANDLE_CACHE_TO`
+    existed as a constant, named in the §6.3 dispatch table, and **nothing
+    called it** — so after a handoff or a recovery the contacts entry stayed
+    keyed to the **old** handle, and every later lifecycle event for the new
+    handle found no anchor and was refused fail-closed. A constant naming a
+    side effect nobody applies is the shape of this round's other findings: a
+    requirement that reads as built because something is named after it.
+
+    ⛔⛔ **Why the new key's signature is required, and why a recovery cannot
+    just move it:** without that signature, Q′ recovers a cert **of its own**
+    onto the victim's key v, and an empty `contacts/{hex(v)}` takes Q′'s
+    publish. That is item 54's hole entered by the other door, and arch's third
+    review is what found it. So a recovery moves nothing unless its `attested`
+    key signed the recovery.
+
+    **Deadness is not copied, it is derived** — the move writes the same
+    publish hash, so :func:`cached_anchor` answers *dead* for the new handle
+    exactly when it does for the old one. Item 54's *"copies its state"* is
+    satisfied by construction rather than by a second write.
+    """
+    props = att.data.get("properties") or {}
+    kind = props.get("kind")
+    if kind not in (KIND_ROTATION_HANDOFF, KIND_ROTATION_RECOVERY):
+        return
+
+    target = lookup_target_cert(att, ctx)
+    if target is None:
+        return
+    old_handle = _normalize_hash(target.data.get("attested"))
+    new_handle = _normalize_hash(att.data.get("attested"))
+    if old_handle is None or new_handle is None or old_handle == new_handle:
+        return
+
+    cached, _dead = cached_anchor(old_handle, ctx)
+    if cached is None:
+        return  # nothing to move
+
+    if kind == KIND_ROTATION_RECOVERY:
+        # The handoff's dual signature already requires the new key; a
+        # recovery's does not, so it is required here.
+        if not verify_specific_signer(att, new_handle, ctx):
+            return
+
     emit_ctx = EmitContext.from_handler_grant(ctx, _OP_PROCESS_ATTESTATION)
     ctx.emit_pathway.emit_hash(
-        contacts_quorum_publish_path(handle), att.compute_hash(), emit_ctx,
+        contacts_quorum_publish_path(new_handle), cached.compute_hash(),
+        emit_ctx,
     )
 
 
@@ -1753,6 +2615,16 @@ def _apply_post_validation_side_effects(
     props = att.data.get("properties") or {}
     kind = props.get("kind")
     att_hash = att.compute_hash()
+
+    # ⭐ **Item 46's *either order*, and it is not optional.** The seeding
+    # condition is *"the contact holds a live `identity-cert`, verified as Q's,
+    # attesting h"* — a condition on **two** entities, and arch states it is
+    # *"checked when either entity arrives, in either order."* The publish-side
+    # half alone leaves a correct pair that arrived publish-first unseeded
+    # forever, and every recovery for that handle then fails closed. This is
+    # the cert-side half; it re-offers the chain's head and re-checks all three
+    # conditions rather than bypassing any.
+    _reseed_handles_for_quorum(att, ctx)
 
     if kind == KIND_IDENTITY_CERT and props.get("function") == FUNCTION_CONTROLLER:
         # (identity-cert, controller) → maybe_issue_local_controller_cap
@@ -1780,6 +2652,25 @@ def _apply_post_validation_side_effects(
                 attestation_hash=att_hash,
                 attestation_kind=kind,
                 error_code="cap_issue_failed",
+                error_detail=str(e),
+                operation=operation,
+            )
+        return
+
+    if kind in (KIND_ROTATION_HANDOFF, KIND_ROTATION_RECOVERY):
+        # (rotation, *) → update_handle_cache_to (item 54). This runs only
+        # after the statement verified, and verification now carries item 55's
+        # anchor check — so an event this reader does not apply moves nothing.
+        try:
+            _move_handle_entry(att, ctx)
+        except Exception as e:
+            _emit_controller_event(
+                ctx,
+                event_subkind=EVENT_SUBKIND_FAILURE_OBSERVATION,
+                handler_id=HANDLER_ID_UPDATE_HANDLE_CACHE_TO,
+                attestation_hash=att_hash,
+                attestation_kind=kind,
+                error_code="handle_cache_move_failed",
                 error_detail=str(e),
                 operation=operation,
             )
@@ -1854,7 +2745,7 @@ async def handle_configure(
 
     if not is_quorum_id(trusts_quorum, ctx):
         return _error(
-            404, "trusts_quorum_not_found",
+            404, "quorum_not_found",
             "no system/quorum entity bound at canonical path for trusts_quorum",
         )
 
@@ -1947,7 +2838,7 @@ async def handle_configure(
                     ctx, controller_hash, list(grants_raw),
                 )
             except RuntimeError as e:
-                return _error(500, "cap_issue_failed", str(e))
+                return _error(500, "internal_error", str(e))
             cap_path = _local_peer_to_controller_cap_path(controller_hash)
             issued_caps.append({
                 "controller_hex": encode_hash_segment(controller_hash),
@@ -2063,20 +2954,20 @@ async def _handle_attestation_write(
 
     kind = properties.get("kind")
     if kind != KIND_IDENTITY_CERT and kind not in IDENTITY_LIFECYCLE_KINDS:
-        return _error(400, "unknown_kind", f"unknown identity kind {kind!r}")
+        return _error(400, "invalid_request", f"unknown identity kind {kind!r}")
 
     # Structural validation (mode REQUIRED on all identity-certs; etc.)
     if kind == KIND_IDENTITY_CERT:
         function = properties.get("function")
         if not isinstance(function, str) or not function:
-            return _error(400, "invalid_function", "function is required")
+            return _error(400, "invalid_request", "function is required")
         mode = properties.get("mode")
         if mode not in ALL_MODES:
-            return _error(400, "invalid_mode", f"mode {mode!r} not valid")
+            return _error(400, "invalid_request", f"mode {mode!r} not valid")
         if mode == MODE_PER_RELATIONSHIP:
             if _normalize_hash(properties.get("contact_id")) is None:
                 return _error(
-                    400, "missing_contact_id",
+                    400, "invalid_request",
                     "contact_id is required for mode=per-relationship",
                 )
         # V7 PI-11 — per-function valid-modes enforcement (§4.2 table).
@@ -2089,7 +2980,7 @@ async def _handle_attestation_write(
     if kind in IDENTITY_LIFECYCLE_KINDS:
         if _normalize_hash(properties.get("target_cert")) is None:
             return _error(
-                400, "missing_target_cert",
+                400, "invalid_request",
                 "target_cert is required on lifecycle attestations",
             )
 
@@ -2103,7 +2994,7 @@ async def _handle_attestation_write(
         predecessor = ctx.emit_pathway.content_store.get(supersedes)
         if predecessor is None or predecessor.type != ATTESTATION_TYPE:
             return _error(
-                404, "predecessor_not_found",
+                404, "attestation_not_found",
                 "supersedes hash does not resolve to a system/attestation",
             )
         pred_kind = (predecessor.data.get("properties") or {}).get("kind")
@@ -2112,7 +3003,7 @@ async def _handle_attestation_write(
             pred_attested = _normalize_hash(predecessor.data.get("attested"))
             if attesting != pred_attesting or attested != pred_attested:
                 return _error(
-                    400, "supersede_attesting_attested_mismatch",
+                    400, "invalid_request",
                     "non-rebind kinds must preserve predecessor attesting/attested "
                     f"(predecessor.kind={pred_kind!r})",
                 )
@@ -2162,7 +3053,7 @@ async def _handle_attestation_write(
                 },
             )
         return _error(
-            400, "no_canonical_path",
+            400, "invalid_request",
             "could not resolve canonical path for attestation",
         )
 
@@ -2173,7 +3064,7 @@ async def _handle_attestation_write(
         ep_norm = ctx.emit_pathway.entity_tree.normalize_uri(expected_path)
         if rt_norm != ep_norm:
             return _error(
-                400, "resource_target_mismatch",
+                400, "invalid_request",
                 f"resource target {rt!r} does not match canonical path {expected_path!r}",
             )
 
@@ -2188,9 +3079,25 @@ async def _handle_attestation_write(
     # attestations are bound unconditionally so callers can sign-after-create
     # (the natural ordering, since signatures target the attestation hash).
     # Cross-peer arrivals still fail-closed via `:process_attestation`.
-    emit_ctx = EmitContext.from_handler_grant(
-        ctx, _OP_SUPERSEDE_ATTESTATION if supersede else _OP_CREATE_ATTESTATION,
+    # ⭐ **Item 45: the tier path is DERIVED, so it is the caller's access.**
+    # §5.3's internal/public/relationship path contains the hash of the
+    # attestation this operation is about to author, which no caller can name —
+    # and this handler had **no `check_caller_permission` call site at all**,
+    # so until now every such path was bound with the caller's authority never
+    # consulted. The frame is IDENTITY's own namespace under the operation the
+    # caller invoked (core §6.3).
+    operation = (
+        _OP_SUPERSEDE_ATTESTATION if supersede else _OP_CREATE_ATTESTATION
     )
+    err = _check_caller_path_in(
+        ctx, expected_path,
+        handler_pattern=IDENTITY_HANDLER_PATTERN, operation=operation,
+        what="the attestation's tier path",
+    )
+    if err is not None:
+        return err
+
+    emit_ctx = EmitContext.from_handler_grant(ctx, operation)
     ctx.emit_pathway.emit(expected_path, att, emit_ctx)
 
     # ⭐ **Now that the statement is bound, the creating operation keeps its
@@ -2200,14 +3107,46 @@ async def _handle_attestation_write(
     # reports success.
     keep_entitled_signatures(ctx, att, included=_carried_included(params))
 
-    # Local state-update side effects (cap issue/revoke). Safe pre-validation
-    # because these caps are local-only — if the cert later proves invalid,
-    # consumers (`:process_attestation`) will trigger the corresponding
-    # revocations.
-    _apply_post_validation_side_effects(
-        att, ctx,
-        operation=_OP_SUPERSEDE_ATTESTATION if supersede else _OP_CREATE_ATTESTATION,
-    )
+    # ⭐ **Phase 1 runs on a local create** — companion item 52 `[MUST]`, and
+    # IDENTITY §6.3 phase 2a has said so since it landed: a local create
+    # *"MUST return the validation error to the caller without unbinding the
+    # entity."* **Neither go nor this seat ran it**, and the comment that used
+    # to sit here is why:
+    #
+    # > *"Local state-update side effects (cap issue/revoke). Safe
+    # > pre-validation because these caps are local-only — if the cert later
+    # > proves invalid, consumers (`:process_attestation`) will trigger the
+    # > corresponding revocations."*
+    #
+    # ⛔⛔ **That reasoning is sound for ISSUING a cap and false for REVOKING
+    # one.** An issued cap is withdrawn by the later refusal; a **revoked** cap
+    # has no compensating action, and no consumer un-revokes anything. The
+    # asymmetry was a live defect, measured from outside by go's DRAFT 15 row
+    # `identity_d15_a_retirement_by_another_quorum_revokes_no_cap` (`P-G-04c-2`):
+    # a quorum with no authority over this identity created a retirement here,
+    # the local peer→controller cap was revoked **before any verification ran at
+    # all**, and `process_attestation` then refused the request shape — so the
+    # damage was done by the operation that was never supposed to be the
+    # authority, and the operation that *is* the authority answered `400`.
+    #
+    # Two of this round's items each close it independently (52's phase 1, 55's
+    # anchor). The ordering is fixed here as its own change, so **neither is
+    # load-bearing alone**: a side effect never runs for a statement this peer
+    # has not verified, whatever the statement claims.
+    #
+    # ⚠ **After the keep, not before.** The signatures a reader needs are the
+    # ones the keep just stored; verifying first refuses every correctly signed
+    # create whose signatures arrived carried.
+    valid, reason = identity_verify_cert(att, ctx)
+    if not valid:
+        # §6.3 phase 2a: the binding STAYS. The caller re-submits with
+        # corrected signatures or rolls back — that is the remedy §6.3 names,
+        # and it is why this is a code rather than a bare `400`.
+        return _error(400, _CODE_NOT_VERIFIED, reason or "")
+
+    # Local state-update side effects (cap issue/revoke), now strictly after
+    # the statement verified.
+    _apply_post_validation_side_effects(att, ctx, operation=operation)
 
     return _ok(
         result_type,
@@ -2293,32 +3232,122 @@ async def handle_revoke_attestation(
         att = ctx.emit_pathway.content_store.get(h)
         if att is None or att.type != ATTESTATION_TYPE:
             return _error(
-                400, "not_an_attestation", "bound entity is not an attestation",
+                400, "invalid_request", "bound entity is not an attestation",
             )
         target_hash = att.compute_hash()
 
-    # Build the revocation attestation. `attesting` matches the target's
-    # `attesting` so the substrate's self-revocation predicate fires
-    # (`_is_self_revoked` requires same-attesting); `attested` points at
-    # the target so `find_revocations_for(target_hash)` finds it.
-    rev_attesting = _normalize_hash(att.data.get("attesting"))
-    if rev_attesting is None:
-        return _error(
-            400, "missing_target_attesting",
-            "target attestation has no `attesting` field",
-        )
-    rev_props: dict[str, Any] = {
-        "kind": KIND_REVOCATION,
-        "target_cert": target_hash,
-    }
+    # ----- Who revokes -----
+    #
+    # ⛔⛔ **This authored a SELF-revocation unconditionally, so this peer could
+    # not author an authority revocation at all** — and §3.6 recognises two
+    # revokers, not one. `attesting` was always the target's own `attesting`,
+    # which is right for *the issuer withdraws its own statement* and leaves
+    # *the identity's quorum ends this certificate* unreachable, which is the
+    # case item 56 is entirely about.
+    #
+    # ⚠ **It was measured from outside, and only once item 52 made this
+    # operation verify what it authors.** `entity-core-go`'s
+    # `encryption.cert_lifecycle_tier_c` asks for a revocation under the
+    # identity's quorum and carries two founders' signatures — and **the
+    # revoking party is not on the wire**: go's own client builds the
+    # revocation it *expects* the peer to author, signs that, and carries the
+    # signatures. So a peer that authors a different `attesting` than the
+    # caller signed produces a statement nobody has signed. Before item 52
+    # that answered `200` and bound a dead revocation; after it, `400`.
+    #
+    # ⚠ **And this seat checked go's relayed warning about this very function
+    # and drew the wrong conclusion.** go `-11-04-e` §2: *"`revoke_attestation`
+    # picked its revoking quorum by walking — check your revoke path for the
+    # same shape."* We checked, found we used the target's `attesting` instead,
+    # and concluded there was nothing to do. The absence of go's defect was not
+    # the presence of the behaviour: *"we don't have your bug"* and *"we have
+    # the feature your bug was in"* are different findings.
+    #
+    # **So the peer authors the revocation the caller has actually signed**,
+    # choosing between the two parties §3.6 recognises:
+    #
+    # 1. **the reader's own anchor quorum for the target** (item 55's table) —
+    #    an authority revocation, which is what counts at other readers;
+    # 2. **the target's own `attesting`** — a self-revocation (ATTESTATION
+    #    §4.3), which item 56 leaves untouched.
+    #
+    # Each candidate is tested against the signatures the request carries,
+    # **before anything is bound**, so the choice is the caller's in the only
+    # way the wire allows: by what it signed. When neither verifies the first
+    # candidate is authored anyway and item 52's phase 1 answers `400` with the
+    # binding kept — which is the create-then-sign path, and is what go's
+    # client means by *unverified but bound*.
+    #
+    # ⭐ **And `attesting` IS a request param** — `EXTENSION-ATTESTATION` §6.3:
+    # *"**Params:** `{target_hash: hash, reason?: string, attesting: hash}`"*.
+    # So the revoker is the caller's to name and this handler reads it. The
+    # inference below is the fallback for a caller that omits it, which is
+    # every caller in the cohort today: go's own identity client sends
+    # `{TargetHash, Reason}` and reconstructs the revocation it expects
+    # client-side. Routed as `SA-PY-113`.
+    #
+    # ⛔⛔ **AND THE AUTHORED SHAPE WAS NON-CONFORMANT.** `properties` carried
+    # a `target_cert` field. §4.4 is explicit, with a literal:
+    #
+    # > ```
+    # > attesting:  <revoker peer hash>
+    # > attested:   <X's content hash>
+    # > properties: {kind: "revocation", reason: "..."}
+    # > ```
+    #
+    # and §6.3's `:revoke` equivalence repeats it. **A revocation's target is
+    # `attested`** — which is what `find_revocations_for` matches on — and the
+    # extra property changed the entity's **content hash**, so a signature a
+    # conforming caller computed over the §4.4 shape was over a hash this peer
+    # never authored.
+    #
+    # ⭐ **It was invisible until item 52 made this operation verify what it
+    # authors, and then it cost eight cohort rows at once**: two
+    # `revoke_attestation` calls answering `400`, the five
+    # `quorum_revocation_counts_*` rows downstream of them (a revocation that
+    # was never bound cannot be counted by `configure`, the controller walk,
+    # the resolved signer set, or ROLE recognition), and
+    # `encryption.cert_lifecycle_tier_c`. **One non-conformant field, eight red
+    # rows, and every one of them reads as a different defect.**
+    rev_props: dict[str, Any] = {"kind": KIND_REVOCATION}
     if isinstance(reason, str) and reason:
         rev_props["reason"] = reason
 
-    rev_att = make_attestation(
-        attesting=rev_attesting,
-        attested=target_hash,
-        properties=rev_props,
-    )
+    carried = _carried_included(params)
+
+    def _candidate(revoker: bytes) -> Entity:
+        return make_attestation(
+            attesting=revoker, attested=target_hash, properties=rev_props,
+        )
+
+    candidates: list[bytes] = []
+    named = _normalize_hash(data.get("attesting"))
+    if named is not None:
+        candidates.append(named)
+    anchor_quorum = _anchor_quorum_for_target(att, ctx)
+    if anchor_quorum is not None:
+        candidates.append(anchor_quorum)
+    target_attesting = _normalize_hash(att.data.get("attesting"))
+    if target_attesting is not None:
+        candidates.append(target_attesting)
+    # Dedupe, order preserved.
+    seen: set[bytes] = set()
+    candidates = [
+        c for c in candidates if not (c in seen or seen.add(c))
+    ]
+    if not candidates:
+        return _error(
+            400, "invalid_request",
+            "target attestation has no `attesting` field and the request "
+            "names no revoker",
+        )
+
+    rev_att = _candidate(candidates[0])
+    for revoker in candidates:
+        cand = _candidate(revoker)
+        if verify_attestation_signature(cand, ctx, included=carried):
+            rev_att = cand
+            break
     revocation_hash = rev_att.compute_hash()
     ctx.emit_pathway.content_store.put(rev_att)
 
@@ -2328,11 +3357,63 @@ async def handle_revoke_attestation(
     rev_path = canonical_storage_path(rev_att, ctx)
     if rev_path is None:
         return _error(
-            400, "no_canonical_path",
+            400, "invalid_request",
             "could not resolve canonical path for the revocation attestation",
         )
+    # Item 45: the revocation's own canonical path is derived from the hash of
+    # the revocation this operation authors, so it is the caller's access.
+    err = _check_caller_path_in(
+        ctx, rev_path,
+        handler_pattern=IDENTITY_HANDLER_PATTERN,
+        operation=_OP_REVOKE_ATTESTATION,
+        what="the revocation's canonical path",
+    )
+    if err is not None:
+        return err
+
     emit_ctx = EmitContext.from_handler_grant(ctx, _OP_REVOKE_ATTESTATION)
     ctx.emit_pathway.emit(rev_path, rev_att, emit_ctx)
+
+    # ⛔ **This creating operation kept NOTHING, and it is the only one that
+    # did not** (companion items 22, 23). `create_attestation`,
+    # `supersede_attestation`, ATTESTATION's own `revoke` and both QUORUM
+    # writers all call `keep_entitled_signatures` after their bind; IDENTITY's
+    # `revoke_attestation` authored a statement and dropped every signature
+    # carried over it. Nothing noticed, because until item 52 below nothing
+    # here ever *read* a revocation's signature at this operation — the reader
+    # that needed it was `identity_verify_cert`'s step 3, one call away, which
+    # finds signatures bound by whoever else happened to bind them.
+    #
+    # ⚠ **Second instance of the class last round named:** *a requirement split
+    # across two functions gets built in the one the row names.* The keep was
+    # built at four sites and missed at the fifth, and the fifth is the one with
+    # no row of its own.
+    keep_entitled_signatures(ctx, rev_att, included=_carried_included(params))
+
+    # ⭐ **Phase 1 on a local revoke** — companion item 52 `[MUST]`.
+    #
+    # ⚠ **The verifier is the SUBSTRATE's, not `identity_verify_cert`'s**, and
+    # that is deliberate: a revocation is not an identity kind, so
+    # `identity_verify_cert` answers `not_identity_attestation` for it and
+    # `identity_topology_for` has no case for one. The substrate default —
+    # *verified as its own `attesting` party's* — is **K-of-N under QUORUM §4.1
+    # when that party is a quorum** (`verified_as_party`), which is exactly the
+    # topology a quorum's revocation needs.
+    #
+    # ⭐ **go's §4 first finding does not reproduce here, and this pins that.**
+    # go asked: *"does your `identity_verify_cert` verify a quorum's revocation
+    # K-of-N over its set?"* At this seat it never sees one — step 3 delegates
+    # to the substrate for precisely the reason go's code got wrong, and that
+    # delegation is already documented as DRAFT 4's correction to item 18. So
+    # the answer is *checked, and clear for a structural reason* rather than
+    # *clear by luck*; the row
+    # `test_a_quorums_revocation_verifies_as_a_statement` holds it.
+    if not verify_attestation_signature(rev_att, ctx):
+        # The binding stays (§6.3 phase 2a), as on the create path.
+        return _error(
+            400, _CODE_NOT_VERIFIED,
+            "the revocation does not verify as its attesting party's statement",
+        )
 
     # V7 PI-13 (Rev 3) — cascade cap cleanup. When the revoked target is
     # a controller cert, walk the peer-to-controller/* subtree and unbind
@@ -2386,6 +3467,36 @@ def _path_for_mode(
     return None
 
 
+def _bound_tier_path(att: Entity, ctx: HandlerContext) -> str | None:
+    """Where ``att`` is actually bound among the audience tiers, or None.
+
+    Companion item 51, and go's third §4 finding: `publish_attestation` moves a
+    cert **between** tiers without rewriting `properties.mode`, so the
+    declared mode is only where the cert *started*. Every reader of *"the path
+    it is leaving"* has to ask the tree.
+
+    ⚠ **The per-relationship tier is keyed by `contact_id`**, which the moved
+    entity still carries in its own properties — so that candidate is
+    computable too, and a cert currently in a relationship tier is found
+    rather than missed.
+    """
+    h = att.compute_hash()
+    tree = ctx.emit_pathway.entity_tree
+    candidates = [cert_internal_path(h), cert_public_path(h)]
+    contact_id = _normalize_hash(
+        (att.data.get("properties") or {}).get("contact_id"),
+    )
+    if contact_id is not None:
+        candidates.append(cert_relationship_path(contact_id, h))
+    for path in candidates:
+        if tree.get(tree.normalize_uri(path)) == h:
+            return path
+    # Not in a tier this function can name: fall back to the declared mode, so
+    # a caller that bound the cert somewhere unusual still gets its old path
+    # checked rather than skipped.
+    return canonical_storage_path(att, ctx)
+
+
 async def handle_publish_attestation(
     ctx: HandlerContext, params: dict[str, Any],
 ) -> dict[str, Any]:
@@ -2425,6 +3536,30 @@ async def handle_publish_attestation(
     if new_mode not in (MODE_INTERNAL, MODE_PUBLIC, MODE_PER_RELATIONSHIP):
         return _error(400, "invalid_params", f"invalid new_mode {new_mode!r}")
 
+    if new_mode == MODE_PER_RELATIONSHIP and contact_id is None:
+        return _error(
+            400, "invalid_request",
+            "contact_id required for mode=per-relationship",
+        )
+
+    # ⭐ **Item 51: `new_path` is checked BEFORE phase 1 answers**, because it
+    # is computable from `attestation_hash` and `target_mode` alone: *"A caller
+    # whose grant does not reach the target tier gets `403` whether or not the
+    # attestation exists."* Checking it after the lookup leaks the existence of
+    # an attestation to a caller with no authority over the tier it is being
+    # moved to.
+    new_path = _path_for_mode(new_mode, att_hash, contact_id=contact_id)
+    if new_path is None:
+        return _error(400, "invalid_request", "could not resolve new path")
+    err = _check_caller_path_in(
+        ctx, new_path,
+        handler_pattern=IDENTITY_HANDLER_PATTERN,
+        operation=_OP_PUBLISH_ATTESTATION,
+        what="the cert's new tier path",
+    )
+    if err is not None:
+        return err
+
     att = ctx.emit_pathway.content_store.get(att_hash)
     if att is None or att.type != ATTESTATION_TYPE:
         return _error(404, "attestation_not_found", "attestation not in content store")
@@ -2441,18 +3576,56 @@ async def handle_publish_attestation(
             ":publish_attestation only applies to agent certs",
         )
 
-    if new_mode == MODE_PER_RELATIONSHIP and contact_id is None:
-        return _error(
-            400, "missing_contact_id",
-            "contact_id required for mode=per-relationship",
-        )
-
     # Phase 2: compute_paths.
-    new_path = _path_for_mode(new_mode, att.compute_hash(), contact_id=contact_id)
-    if new_path is None:
-        return _error(400, "no_canonical_path", "could not resolve new path")
-    # Resolve the OLD binding via the entity's intrinsic canonical path.
-    old_path = canonical_storage_path(att, ctx)
+    #
+    # ⛔ **`old_path` is read from WHERE THE ENTITY IS BOUND, not from its
+    # `properties.mode`.** This was `canonical_storage_path(att, ctx)`, which
+    # derives the path from the cert's declared mode — and
+    # `publish_attestation` moves a cert **without rewriting that field**, so
+    # after one move the declared mode still named the tier the cert had left.
+    # Two consequences, and go found the first at its own seat: a move back to
+    # the declared tier computed `old_path == new_path` and read as a no-op
+    # when it was a real move, and a second move (public → per-relationship)
+    # computed the *internal* path, found nothing to unbind, and left the
+    # entity bound at **both** tiers. go's §4: *"Read where it is bound."*
+    old_path = _bound_tier_path(att, ctx)
+
+    # ⭐ **Item 51: the path a move LEAVES is the caller's access too.**
+    # `unbind(old_path)` is a write the caller's request decides as much as
+    # `bind(new_path)`, and `old_path` contains the hash of the attestation, so
+    # the caller does not name it — core §6.8 row 1. Without this check a
+    # caller granted only the target tier removes a binding from a tier its
+    # grant does not reach.
+    #
+    # ⚠ **Checked BEFORE phase 3 binds anything**, so a refusal leaves both
+    # paths exactly as they were. go asked this as `A-G-03h-1b`/`A-G-03h-2`
+    # and arch ruled yes; this seat deliberately checked only `new_path` while
+    # the question was open, and recorded that it was doing so.
+    if old_path is not None:
+        err = _check_caller_path_in(
+            ctx, old_path,
+            handler_pattern=IDENTITY_HANDLER_PATTERN,
+            operation=_OP_PUBLISH_ATTESTATION,
+            what="the path the move leaves",
+        )
+        if err is not None:
+            return err
+
+    # ⭐ **A move to the current mode is a no-op `200`** (item 51). As phase 3
+    # is written it would `bind(new_path)` and then `unbind(old_path)` — the
+    # same path — **deleting the attestation**. Nothing is bound or unbound.
+    if old_path is not None and old_path == new_path:
+        return _ok(
+            "system/identity/publish-attestation-result",
+            {
+                "new_path": ctx.emit_pathway.entity_tree.normalize_uri(
+                    new_path,
+                ),
+                "attestation_hash": att.compute_hash(),
+                "mode": new_mode,
+                "stored_at": new_path,
+            },
+        )
 
     # Phase 3: move.
     emit_ctx = EmitContext.from_handler_grant(ctx, _OP_PUBLISH_ATTESTATION)
@@ -2530,28 +3703,52 @@ async def handle_process_attestation(
     2a. On validation failure, fail-closed unbind the path (per SI-10).
     2b. On success, dispatch side effects in deterministic order per kind.
     3. quorum-publish caching for arriving quorum-publish attestations.
+
+    ⭐ **The request is the stored path, and params carry nothing** (companion
+    item 59 `[MUST]`). §6's table says the resource is *"the attestation's
+    stored path"*, and the attestation is **the entity bound there** — so this
+    handler reads the tree rather than trusting a carried copy.
+
+    ⛔ **This required `params.attestation` and that was not the request.** The
+    three seats each invented a different shape — go read the bound entity,
+    rust required `params.attestation_hash`, we required `params.attestation` —
+    so go's DRAFT 15 gate row measured our *shape* and never reached the
+    behaviour it was written to measure: item 55's defect was live underneath a
+    `400 invalid_request`. **A handler that refuses the ruled request shape is
+    untestable by the cohort, and it reads as a peer that refuses the attack.**
+    A params field naming the attestation is now ignored, as any unknown field
+    is (core §1.8).
     """
     # As at `create`: identities to the content store, nothing bound.
     _store_carried_identities(ctx, params)
 
     data = _params_data(params)
-    raw = data.get("attestation") or data
-    att = _extract_attestation(raw)
-    if att is None:
-        return _error(400, "invalid_params", "attestation is required")
-    if att.type != ATTESTATION_TYPE:
-        return _error(400, "wrong_entity_type", "expected system/attestation")
 
-    # Path-as-resource per V7 §3.2: process_attestation operates on the
-    # path where the attestation is bound. The path is required so we
-    # can fail-closed-unbind on validation failure.
+    # Path-as-resource per V7 §3.2 and item 59: the resource names where the
+    # attestation is bound. `params.path` is the same claim for a direct
+    # in-process handler call, which has no envelope to carry a resource
+    # target — it is not a second request shape, and nothing else is read
+    # from params.
     path = _resource_target(ctx)
     if path is None:
-        # Backward-compat: accept `path` in params for callers that
-        # haven't switched to resource_targets yet.
         path = data.get("path")
-        if not isinstance(path, str):
-            path = None
+    if not isinstance(path, str) or not path:
+        return _error(
+            400, "invalid_params",
+            "the resource target (the attestation's stored path) is required",
+        )
+
+    tree = ctx.emit_pathway.entity_tree
+    bound_hash = tree.get(tree.normalize_uri(path))
+    if bound_hash is None:
+        # Item 59: an unbound path is an absent attestation (item 53's row).
+        return _error(
+            404, "attestation_not_found",
+            f"no attestation is bound at {path!r}",
+        )
+    att = ctx.emit_pathway.content_store.get(bound_hash)
+    if att is None or att.type != ATTESTATION_TYPE:
+        return _error(400, "invalid_request", "expected system/attestation")
 
     props = att.data.get("properties") or {}
     kind = props.get("kind")
@@ -2562,7 +3759,7 @@ async def handle_process_attestation(
         if not accepted:
             _fail_closed_unbind(ctx, path)
             return _error(
-                403, "quorum_publish_validation_failed",
+                400, _CODE_NOT_VERIFIED,
                 "quorum-publish failed substrate validation",
             )
         _seed_quorum_publish_cache(att, ctx)
@@ -2578,7 +3775,7 @@ async def handle_process_attestation(
         if not accepted:
             _fail_closed_unbind(ctx, path)
             return _error(
-                403, "quorum_update_validation_failed",
+                400, _CODE_NOT_VERIFIED,
                 "quorum-update failed substrate validation",
             )
         return _ok(
@@ -2587,13 +3784,15 @@ async def handle_process_attestation(
 
     # Identity-context attestations.
     if kind != KIND_IDENTITY_CERT and kind not in IDENTITY_LIFECYCLE_KINDS:
-        return _error(400, "not_identity_attestation", f"kind {kind!r} not handled")
+        return _error(400, "invalid_request", f"kind {kind!r} not handled")
 
     valid, reason = identity_verify_cert(att, ctx)
     if not valid:
-        # Phase 2a — fail-closed unbind on validation failure (§6.3).
+        # Phase 2a — fail-closed unbind on validation failure (§6.3). The
+        # arriving case unbinds; a **local create** keeps its binding and
+        # answers the same code (item 52, and §6.3 phase 2a in terms).
         _fail_closed_unbind(ctx, path)
-        return _error(403, "identity_verification_failed", reason or "")
+        return _error(400, _CODE_NOT_VERIFIED, reason or "")
 
     # Phase 2b — side-effect dispatch in deterministic order per kind.
     _apply_post_validation_side_effects(

@@ -199,6 +199,38 @@ def _signed_cert(
     return att
 
 
+def _revocation_sig(
+    target: Entity, kp: Keypair, signer_hash: bytes,
+    *, reason: str | None = None,
+) -> dict[str, Any]:
+    """The signature over the revocation `:revoke_attestation` is about to mint.
+
+    Companion item 52: the operation verifies what it authors, so a caller
+    signs the revocation it is asking for. The shape is **`EXTENSION-
+    ATTESTATION` §4.4's literal** and is fully determined before the call:
+    `attesting` is the revoker, `attested` is the target's hash, and
+    `properties` is `{kind, reason?}` — **no `target_cert`**, because a
+    revocation's target is `attested` and that is what `find_revocations_for`
+    matches on.
+
+    ⚠ **This helper carried `target_cert` and so did the handler**, which made
+    every signature a conforming caller computes land on a hash this peer never
+    authored. Eight cohort rows at once, and the local rows could not see it
+    because they built the revocation the same wrong way the handler did.
+    """
+    props: dict[str, Any] = {"kind": KIND_REVOCATION}
+    if reason:
+        props["reason"] = reason
+    rev = make_attestation(
+        attesting=target.data["attesting"],
+        attested=target.compute_hash(),
+        properties=props,
+    )
+    return create_signature_entity(
+        kp, rev.compute_hash(), signer_hash,
+    ).to_dict()
+
+
 def _run(coro):
     return asyncio.run(coro)
 
@@ -359,7 +391,9 @@ class TestModeRequired:
             ctx.handler,
         ))
         assert result["status"] == 400
-        assert result["result"]["data"]["code"] == "invalid_mode"
+        # Companion item 47: the spelling is not in IDENTITY's §6 table,
+        # so 400's default is what a caller branches on.
+        assert result["result"]["data"]["code"] == "invalid_request"
 
     def test_create_attestation_rejects_per_relationship_without_contact_id(self):
         ctx = _make_ctx()
@@ -377,7 +411,9 @@ class TestModeRequired:
             ctx.handler,
         ))
         assert result["status"] == 400
-        assert result["result"]["data"]["code"] == "missing_contact_id"
+        # Companion item 47: the spelling is not in IDENTITY's §6 table,
+        # so 400's default is what a caller branches on.
+        assert result["result"]["data"]["code"] == "invalid_request"
 
 
 # ---------------------------------------------------------------------------
@@ -635,7 +671,15 @@ class TestCompromiseRecovery:
         assert valid is True, f"unexpected rejection: {reason}"
 
     def test_recovery_rejected_without_cached_publish(self):
-        """No cached publish → fail-closed (§9.4 MUST)."""
+        """No anchor at all → fail-closed (§9.4, widened by companion item 55).
+
+        ⚠ **The refusal is the same and its reason is more general now.** §9.4
+        asked *"is there a cached publish?"*; item 55 asks *"is there an anchor
+        for this target's identity, and is it this event's quorum?"* — the
+        cached entry being one of the two answers and `trusts_quorum` the
+        other. This fixture has neither, which is item 55's *"a reader with no
+        anchor for the identity does not apply it."*
+        """
         ctx = _make_ctx()
         q_kp, q_h = _make_signer(311)
         _bind_identity(ctx.pathway, q_kp)
@@ -669,7 +713,7 @@ class TestCompromiseRecovery:
 
         valid, reason = identity_verify_cert(recovery, ctx.handler)
         assert valid is False
-        assert reason == "recovery_against_cached_publish_failed"
+        assert reason == "no_anchor_for_the_targets_identity"
 
 
 # ---------------------------------------------------------------------------
@@ -1155,13 +1199,41 @@ class TestQuorumPublishCaching:
         """When a quorum-publish carrying published_handle arrives, the
         process_attestation handler caches it at
         contacts/{handle_hex}/quorum-publish for later compromise-recovery
-        validation."""
+        validation.
+
+        ⚠ **The handle signs the publish, and that is companion item 54** —
+        which **withdrew** item 46's cert condition this row carried one round
+        ago. *"An empty entry is seeded only by a publish that h itself has
+        signed: a `system/signature` by h over that publish's content hash."*
+
+        ⭐ **So a handle is now a key that can sign, not a constant**, and that
+        is the single clearest consequence of item 54 on a fixture. This row's
+        handle was `b"\\x00" + b"H" * 32` with a cert vouching for it; the cert
+        proved **Q's claim about h** and nothing about h, which is exactly why
+        any quorum could seed any handle. The cert is kept below because a real
+        contact holds one, and it is no longer what decides.
+        """
         ctx = _make_ctx()
         q_kp, q_h = _make_signer(951)
         _bind_identity(ctx.pathway, q_kp)
         quorum_id = _bind_quorum(ctx.pathway, [q_h], 1)
 
-        handle = b"\x00" + b"H" * 32
+        handle_kp, handle = _make_signer(952)
+        _bind_identity(ctx.pathway, handle_kp)
+        handle_cert = make_attestation(
+            attesting=quorum_id, attested=handle,
+            properties={
+                "kind": KIND_IDENTITY_CERT,
+                "function": FUNCTION_IDENTIFIER,
+                "mode": MODE_PUBLIC,
+            },
+        )
+        _bootstrap(
+            ctx.pathway, cert_public_path(handle_cert.compute_hash()),
+            handle_cert,
+        )
+        _bind_signature(ctx.pathway, q_kp, q_h, handle_cert.compute_hash())
+
         publish = make_attestation(
             attesting=quorum_id, attested=quorum_id,
             properties={
@@ -1179,10 +1251,18 @@ class TestQuorumPublishCaching:
             publish,
         )
         _bind_signature(ctx.pathway, q_kp, q_h, publish.compute_hash())
+        # Item 54: h's own signature over THIS publish is the whole ownership
+        # proof. Without it the row below seeds nothing.
+        _bind_signature(ctx.pathway, handle_kp, handle, publish.compute_hash())
 
+        # ⭐ **The request is the stored path** (companion item 59). This row
+        # used to carry `{"attestation": publish.to_dict()}` and no resource,
+        # which is the shape go's gate could not drive.
+        ctx.handler.resource_targets = [
+            quorum_event_path(quorum_id, publish.compute_hash()),
+        ]
         result = _run(identity_handler(
-            "system/identity", "process_attestation",
-            {"data": {"attestation": publish.to_dict()}},
+            "system/identity", "process_attestation", {"data": {}},
             ctx.handler,
         ))
         assert result["status"] == 200, result
@@ -1445,12 +1525,18 @@ class TestProcessAttestationFailClosed:
 
         ctx.handler.resource_targets = [path]
         result = _run(identity_handler(
-            "system/identity", "process_attestation",
-            {"data": {"attestation": cert.to_dict()}},
+            "system/identity", "process_attestation", {"data": {}},
             ctx.handler,
         ))
-        assert result["status"] == 403
-        # The path is now unbound (fail-closed).
+        # Item 52: a statement that does not verify is the request's fault,
+        # not an authorization verdict. This read `403` — swept there last
+        # round under item 47's slot rule, with the semantic loss filed as
+        # `SA-PY-106`, which arch then ruled this way.
+        assert result["status"] == 400
+        assert result["result"]["data"]["code"] == "attestation_not_verified"
+        # The path is now unbound (fail-closed) — the ARRIVING case. A local
+        # create keeps its binding instead (item 52, §6.3 phase 2a), which
+        # `TestALocalCreateRunsPhase1AndKeepsItsBinding` pins.
         full = ctx.pathway.entity_tree.normalize_uri(path)
         assert ctx.pathway.entity_tree.get(full) is None
 
@@ -1775,10 +1861,9 @@ class TestFlatRequestShape:
             ctx.handler,
         ))
         assert rejected["status"] == 400
-        assert (
-            rejected["result"]["data"]["code"]
-            == "supersede_attesting_attested_mismatch"
-        )
+        # Companion item 47: the spelling is not in IDENTITY's §6 table,
+        # so 400's default is what a caller branches on.
+        assert rejected["result"]["data"]["code"] == "invalid_request"
 
 
 # ---------------------------------------------------------------------------
@@ -1790,17 +1875,36 @@ class TestFlatRequestShape:
 # ---------------------------------------------------------------------------
 
 
-class TestDeferredSignatureValidation:
-    """Per EXTENSION-ATTESTATION §6.1 (and the analogous IDENTITY §6 wrap):
-    `:create_attestation` MUST NOT validate the signature graph at create-
-    time. The natural fixture flow is "create → sign → use"; signatures
-    target the new attestation's hash and so cannot exist before creation."""
+class TestALocalCreateRunsPhase1AndKeepsItsBinding:
+    """Companion item 52 `[MUST]` — a local `:create_attestation` whose
+    statement does not verify answers **`400 attestation_not_verified`**, and
+    **the binding stays**.
 
-    def test_kofn_cert_binds_without_signatures(self):
-        """K-of-N controller cert: caller submits :create_attestation
-        BEFORE any quorum signatures land. Handler MUST return 200 and
-        bind the entity at its canonical path. (Validation against the
-        K-of-N graph happens later in `:configure` / `:process_attestation`.)"""
+    ⭐ **This class asserted the opposite rule for months, and it was quoting a
+    real sentence.** `EXTENSION-ATTESTATION` §6.1 says a create MUST NOT
+    validate the signature graph, and this seat read that as *the IDENTITY wrap
+    answers `200` whatever its signatures.* But `EXTENSION-IDENTITY` §6.3 phase
+    2a — landed, not new — says a local create *"MUST return the validation
+    error to the caller without unbinding the entity."* **Both are satisfied
+    at once**, and the old reading dropped the half that was IDENTITY's: the
+    entity is still bound (§6.1's create-then-sign flow survives), and the
+    answer is a `400` the caller branches on.
+
+    ⛔ **What the old reading cost is on record.** With no phase 1 here, the
+    create path applied cap side effects for statements nobody had verified —
+    which is how a foreign quorum's retirement revoked this peer's
+    peer→controller cap from outside (go's `P-G-04c-2`). Neither go nor this
+    seat ran phase 1; both had the same hole underneath it.
+
+    Each row below pins **both** halves — the code and the surviving binding —
+    and carries a control where the signature is present, because a `400` that
+    is really *"this fixture is incomplete"* would pass a peer that refuses
+    every create.
+    """
+
+    def test_an_unsigned_kofn_cert_is_400_and_stays_bound(self):
+        """A top-level controller cert with no quorum signature: `400`, and
+        the entity is still at its canonical path."""
         ctx = _make_ctx()
         q_kp, q_id_hash = _make_signer(7001)
         _bind_identity(ctx.pathway, q_kp)
@@ -1829,18 +1933,85 @@ class TestDeferredSignatureValidation:
             }},
             ctx.handler,
         ))
-        assert result["status"] == 200, result
-        assert result["result"]["data"]["stored_at"] == path
-        # Tree-bound — `tree:get` semantically returns the entity.
+        assert result["status"] == 400, result
+        assert result["result"]["data"]["code"] == "attestation_not_verified"
+        # §6.3 phase 2a: the entity is NOT unbound. This is the half the old
+        # reading of §6.1 was protecting, and it still holds.
         full = ctx.pathway.entity_tree.normalize_uri(path)
         assert ctx.pathway.entity_tree.get(full) == probe.compute_hash()
 
-    def test_single_sig_agent_cert_binds_without_signatures(self):
-        """Single-sig agent cert: caller submits without binding the
-        controller's signature first. Handler MUST return 200."""
+    def test_a_kofn_cert_with_its_signature_carried_is_200(self):
+        """The control: the same create, with the quorum member's signature
+        in `included` — `200`.
+
+        ⚠ **This is the flow item 52 forces every caller into**, and it works
+        because the signature targets a hash the caller can compute before it
+        sends: the creating operation keeps the carried signature (item 22) and
+        phase 1 then finds it."""
         ctx = _make_ctx()
-        ctrl_kp, ctrl_h = _make_signer(7101)
+        q_kp, q_id_hash = _make_signer(7002)
+        _bind_identity(ctx.pathway, q_kp)
+        quorum_id = _bind_quorum(ctx.pathway, [q_id_hash], 1)
+
+        ctrl_h = b"\x00" + b"C" * 32
+        properties = {
+            "kind": KIND_IDENTITY_CERT,
+            "function": FUNCTION_CONTROLLER,
+            "mode": MODE_PUBLIC,
+        }
+        probe = make_attestation(
+            attesting=quorum_id, attested=ctrl_h, properties=properties,
+        )
+        path = cert_public_path(probe.compute_hash())
+        sig = create_signature_entity(q_kp, probe.compute_hash(), q_id_hash)
+
+        ctx.handler.resource_targets = [path]
+        result = _run(identity_handler(
+            "system/identity", "create_attestation",
+            {"data": {
+                "attesting": quorum_id,
+                "attested": ctrl_h,
+                "properties": properties,
+                "included": [sig.to_dict()],
+            }},
+            ctx.handler,
+        ))
+        assert result["status"] == 200, result
+        assert result["result"]["data"]["stored_at"] == path
+        full = ctx.pathway.entity_tree.normalize_uri(path)
+        assert ctx.pathway.entity_tree.get(full) == probe.compute_hash()
+
+    def test_an_agent_cert_verifies_its_whole_chain_or_is_400(self):
+        """A single-sig agent cert signed by its controller, where the
+        controller's own cert chains to the quorum — `200`.
+
+        ⚠ **Phase 1 is `identity_verify_cert`, which includes step 5's walk**,
+        so a local create of an agent cert now needs its controller's cert to
+        be present and to verify. That is a real ordering constraint item 52
+        introduces: *create the chain downward.* The control below is the same
+        create with the controller cert's own signature missing, which breaks
+        the walk one link up rather than at the statement itself — and gets the
+        same one code, which is item 52's *"no reason that distinguishes
+        them."*
+        """
+        ctx = _make_ctx()
+        q_kp, q_id_hash = _make_signer(7101)
+        _bind_identity(ctx.pathway, q_kp)
+        quorum_id = _bind_quorum(ctx.pathway, [q_id_hash], 1)
+        ctrl_kp, ctrl_h = _make_signer(7102)
         _bind_identity(ctx.pathway, ctrl_kp)
+
+        ctrl_cert = _signed_cert(
+            ctx.pathway,
+            attesting_keys=[q_kp],
+            attesting_hash=quorum_id,
+            attested=ctrl_h,
+            function=FUNCTION_CONTROLLER,
+            mode=MODE_PUBLIC,
+        )
+        _bootstrap(
+            ctx.pathway, cert_public_path(ctrl_cert.compute_hash()), ctrl_cert,
+        )
 
         agent_h = b"\x00" + b"A" * 32
         properties = {
@@ -1852,6 +2023,7 @@ class TestDeferredSignatureValidation:
             attesting=ctrl_h, attested=agent_h, properties=properties,
         )
         path = cert_internal_path(probe.compute_hash())
+        sig = create_signature_entity(ctrl_kp, probe.compute_hash(), ctrl_h)
 
         ctx.handler.resource_targets = [path]
         result = _run(identity_handler(
@@ -1860,12 +2032,64 @@ class TestDeferredSignatureValidation:
                 "attesting": ctrl_h,
                 "attested": agent_h,
                 "properties": properties,
+                "included": [sig.to_dict()],
             }},
             ctx.handler,
         ))
         assert result["status"] == 200, result
-        # Same canonical path returned in the result + bound in the tree.
         assert result["result"]["data"]["stored_at"] == path
+
+    def test_an_agent_cert_whose_controller_does_not_verify_is_400(self):
+        """The chain-walk control: the agent cert is correctly signed, and its
+        controller's cert is not — one code, and the agent cert stays bound."""
+        ctx = _make_ctx()
+        q_kp, q_id_hash = _make_signer(7111)
+        _bind_identity(ctx.pathway, q_kp)
+        quorum_id = _bind_quorum(ctx.pathway, [q_id_hash], 1)
+        ctrl_kp, ctrl_h = _make_signer(7112)
+        _bind_identity(ctx.pathway, ctrl_kp)
+
+        # The controller's cert is bound and UNSIGNED — the walk refuses it.
+        ctrl_cert = make_attestation(
+            attesting=quorum_id, attested=ctrl_h,
+            properties={
+                "kind": KIND_IDENTITY_CERT,
+                "function": FUNCTION_CONTROLLER,
+                "mode": MODE_PUBLIC,
+            },
+        )
+        ctx.pathway.content_store.put(ctrl_cert)
+        _bootstrap(
+            ctx.pathway, cert_public_path(ctrl_cert.compute_hash()), ctrl_cert,
+        )
+
+        agent_h = b"\x00" + b"A" * 32
+        properties = {
+            "kind": KIND_IDENTITY_CERT,
+            "function": FUNCTION_AGENT,
+            "mode": MODE_INTERNAL,
+        }
+        probe = make_attestation(
+            attesting=ctrl_h, attested=agent_h, properties=properties,
+        )
+        path = cert_internal_path(probe.compute_hash())
+        sig = create_signature_entity(ctrl_kp, probe.compute_hash(), ctrl_h)
+
+        ctx.handler.resource_targets = [path]
+        result = _run(identity_handler(
+            "system/identity", "create_attestation",
+            {"data": {
+                "attesting": ctrl_h,
+                "attested": agent_h,
+                "properties": properties,
+                "included": [sig.to_dict()],
+            }},
+            ctx.handler,
+        ))
+        assert result["status"] == 400, result
+        assert result["result"]["data"]["code"] == "attestation_not_verified"
+        full = ctx.pathway.entity_tree.normalize_uri(path)
+        assert ctx.pathway.entity_tree.get(full) == probe.compute_hash()
 
     def test_op_confinement_still_enforced_when_signature_present(self):
         """§9.2 op-confinement is structural — when a controller's
@@ -2138,10 +2362,15 @@ class TestEmbeddedResultShape:
             "after EXTENSION-IDENTITY v3.6 (I-7)"
         )
 
-        # :revoke_attestation on the controller cert should cascade.
+        # :revoke_attestation on the controller cert should cascade. The
+        # revocation's `attesting` is the quorum, so item 52's phase 1 wants
+        # K-of-N over its set — one member here.
         revoke = _run(identity_handler(
             "system/identity", "revoke_attestation",
-            {"data": {"target_hash": ctrl_cert.compute_hash()}},
+            {"data": {
+                "target_hash": ctrl_cert.compute_hash(),
+                "included": [_revocation_sig(ctrl_cert, q_kp, q_id_hash)],
+            }},
             ctx.handler,
         ))
         assert revoke["status"] == 200, revoke
@@ -2551,7 +2780,12 @@ class TestRevokeAttestation:
 
         result = _run(identity_handler(
             "system/identity", "revoke_attestation",
-            {"data": {"target_hash": att.compute_hash()}},
+            {"data": {
+                "target_hash": att.compute_hash(),
+                # Item 52: the operation verifies what it authors, so the
+                # revocation's own signature is carried with the request.
+                "included": [_revocation_sig(att, ctrl_kp, ctrl_h)],
+            }},
             ctx.handler,
         ))
         assert result["status"] == 200, result
@@ -2588,15 +2822,53 @@ class TestRevokeAttestation:
         # revoked successor superseded, an unsigned revocation of a successor
         # **revives the rotated-away predecessor and its key.**
         #
-        # The handler deliberately mints the revocation **unsigned** and
-        # returns its hash so the caller can sign it (the result field is
-        # named for that: *"downstream callers re-sign / verify against
-        # it"*). So the two states are now observable separately, and both
-        # are asserted.
-        assert is_attestation_live(att, ctx.handler) is True
-
-        _bind_signature(ctx.pathway, ctrl_kp, ctrl_h, revocation_hash)
+        # ⚠ **Item 52 changed which of the two states this operation can
+        # produce.** The handler used to mint the revocation **unsigned** and
+        # return its hash for the caller to sign afterwards, so the row
+        # asserted *live, then sign, then not live.* A local revoke now runs
+        # phase 1, so the only revocation this operation authors is one that
+        # already verifies — and the target is not live the moment it answers
+        # `200`. The *unsigned-kills-nothing* half of item 15 is pinned by the
+        # row below, where it is now observable: a refused revocation stays
+        # bound (§6.3 phase 2a) and still counts for nothing.
         assert is_attestation_live(att, ctx.handler) is False
+
+    def test_an_unsigned_revocation_is_400_and_kills_nothing(self):
+        """Item 52 and item 15 meeting in one row.
+
+        An unsigned revocation gets `400 attestation_not_verified`; the
+        revocation **stays bound**, because §6.3 phase 2a keeps the binding on
+        a local create's refusal; and the target is **still live**, because an
+        unsigned revocation counts for nothing (item 15).
+
+        ⭐ **That last assertion is the one worth having.** The `400` alone
+        would be satisfied by a peer that refuses and then kills the cert
+        anyway — the phase-2a binding makes an unsigned revocation reachable in
+        the tree, so *refused* and *inert* are two different claims and both
+        are asserted here.
+        """
+        ctx = _make_ctx()
+        ctrl_kp, ctrl_h = _make_signer(9321)
+        _bind_identity(ctx.pathway, ctrl_kp)
+        agent_h = b"\x00" + b"W" * 32
+        att = make_attestation(
+            attesting=ctrl_h, attested=agent_h,
+            properties={
+                "kind": KIND_IDENTITY_CERT,
+                "function": FUNCTION_AGENT,
+                "mode": MODE_INTERNAL,
+            },
+        )
+        _bootstrap(ctx.pathway, cert_internal_path(att.compute_hash()), att)
+
+        result = _run(identity_handler(
+            "system/identity", "revoke_attestation",
+            {"data": {"target_hash": att.compute_hash()}},
+            ctx.handler,
+        ))
+        assert result["status"] == 400, result
+        assert result["result"]["data"]["code"] == "attestation_not_verified"
+        assert is_attestation_live(att, ctx.handler) is True
 
     def test_revoke_carries_reason_into_revocation_props(self):
         ctx = _make_ctx()
@@ -2616,10 +2888,15 @@ class TestRevokeAttestation:
             {"data": {
                 "target_hash": att.compute_hash(),
                 "reason": "key compromise",
+                "included": [
+                    _revocation_sig(
+                        att, ctrl_kp, ctrl_h, reason="key compromise",
+                    ),
+                ],
             }},
             ctx.handler,
         ))
-        assert result["status"] == 200
+        assert result["status"] == 200, result
         rev_hash = result["result"]["data"]["revocation_hash"]
         rev = ctx.pathway.content_store.get(rev_hash)
         assert rev.data["properties"]["reason"] == "key compromise"

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import logging
 from contextvars import ContextVar
+from collections.abc import Iterable
 from typing import Any, Callable
 
 from entity_core.handlers.context import HandlerContext
@@ -41,6 +42,8 @@ from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_handlers._common import (
+    at_a_callers_request as _at_a_callers_request,
+    check_caller_path_in as _check_caller_path_in,
     error_response as _error,
     normalize_hash as _normalize_hash,
     now_ms as _now_ms,
@@ -761,18 +764,51 @@ def _in_effect(
     """
     if _is_temporally_invalid(event, now):
         return False
+    return not event_is_revoked_by_its_own_set(
+        event, ctx, quorum_id=quorum_id, now=now,
+    )
+
+
+def event_is_revoked_by_its_own_set(
+    event: Entity, ctx: HandlerContext,
+    *, quorum_id: bytes, now: int | None = None,
+) -> bool:
+    """Has the quorum revoked its own event, judged over the set that event
+    installed? Item 29's rule, item 33's finality.
+
+    ⭐ **Exported because `EXTENSION-IDENTITY` needs exactly this question and
+    nothing else.** Companion item 50 makes a contact's cached `quorum-publish`
+    **dead** when its quorum has revoked it — and *dead* is specifically
+    *revoked*, not *not in effect*: a **superseded** publish is what an anchor
+    moving along its own chain looks like, and an expired one is a different
+    question again. :func:`_in_effect` adds the temporal limb on top of this
+    one, so the two readers share the revocation answer rather than each
+    writing it.
+
+    ⚠ **The first build of item 50 at this seat got this wrong**, and a DRAFT
+    14 row caught it in the same session: deadness was derived as `not
+    is_attestation_live(cached)`, which is **superseded-or-revoked** — so the
+    control arm *"a successor whose link verifies replaces the entry"* found a
+    dead entry, took item 50's replacement path, and refused the legitimate
+    chain move. The row that failed was the one asserting the rule the new item
+    is layered on top of, which is the argument for keeping a round's old rows
+    rather than rewriting them to match the new code.
+    """
+    stamp = now if now is not None else _now_ms()
     installed = _set_in_effect(event)
     if installed is None:
-        return True
+        return False
     for rev in find_revocations_for(event.compute_hash(), ctx):
         if _normalize_hash(rev.data.get("attesting")) != quorum_id:
             continue
-        if _is_temporally_invalid(rev, now):
+        if _is_temporally_invalid(rev, stamp):
             continue
-        if not _verifies_over(rev, ctx, installed, quorum_id=quorum_id, as_of=now):
+        if not _verifies_over(
+            rev, ctx, installed, quorum_id=quorum_id, as_of=stamp,
+        ):
             continue
-        return False
-    return True
+        return True
+    return False
 
 
 def _verifies_over(
@@ -1212,6 +1248,9 @@ def process_quorum_attestation(
     if ext is not None:
         ext.invalidate(quorum_id)
 
+    # Item 41: a publish's verdict is the two-clause rule, not a single set.
+    if kind == KIND_QUORUM_PUBLISH:
+        return publish_verifies(att, ctx, quorum_id=quorum_id, as_of=None)
     judging = judging_set_for_own_event(att, ctx, quorum_id=quorum_id)
     if judging is None:
         return False
@@ -1276,6 +1315,34 @@ def judging_set_for_own_event(
     """
     if not is_quorum_own_event(att, quorum_id):
         return None
+
+    # ⚠ **The `kind` test comes BEFORE the `supersedes` test, and the order is
+    # the whole of DRAFT 14 here.** A *superseding* publish carries a
+    # `supersedes`, so a function that branches on `supersedes` first answers
+    # it with the predecessor's snapshot and never reaches the publish arm —
+    # which is DRAFT 13's rule, and exactly the hole (A) the reviewer found.
+    props = att.data.get("properties") or {}
+    if props.get("kind") == KIND_QUORUM_PUBLISH:
+        # ⛔ **A publish has NO single judging set as of DRAFT 14, and that is
+        # item 41.** The verdict is a disjunction — *anchored* at the reader's
+        # C, or *continuing* a chain that verifies — so there is no one set to
+        # hand a caller, and returning either clause's set as *the* judge is
+        # how DRAFT 13's hole worked: it judged a superseding publish over its
+        # predecessor's snapshot **whether or not the predecessor verified**,
+        # so a retired set could forge a first publish naming itself and then a
+        # successor of it naming any set at all. A reader new to the quorum
+        # rejected the forgery and accepted its child.
+        #
+        # ⚠ **Returning `None` here is deliberate and is not a fail-closed
+        # fallback.** The question *"which single set judges this publish"* has
+        # no answer, so the only honest reply is *ask the other function*:
+        # :func:`publish_verifies` for the verdict, and
+        # :func:`entitled_signer_keys_for_own_event` for the keeper's question,
+        # which under item 41 is a **union** of two sets rather than either of
+        # them. Both call sites are routed there, and this branch is what makes
+        # a third call site fail loudly rather than quietly re-derive clause 2.
+        return None
+
     supersedes = _normalize_hash(att.data.get("supersedes"))
     if supersedes is not None:
         # Item 42: from **bound state**, never from what the write carries.
@@ -1285,27 +1352,6 @@ def judging_set_for_own_event(
         if _normalize_hash(prev.data.get("attesting")) != quorum_id:
             return None  # entitlement: not this quorum's event
         return _set_in_effect(prev)
-
-    props = att.data.get("properties") or {}
-    if props.get("kind") == KIND_QUORUM_PUBLISH:
-        # Item 41: the current set, resolved — and the walk that computes it is
-        # updates only, so this does not re-enter itself.
-        try:
-            members, threshold, _mode = current_signer_set(
-                quorum_id, ctx, as_of=as_of,
-            )
-        except (
-            IdentityResolverCycle,
-            IdentityResolverMaxDepthExceeded,
-            QuorumChainForked,
-            QuorumResolverUnavailable,
-            LookupError,
-            ValueError,
-        ):
-            return None
-        if not members or threshold <= 0:
-            return None
-        return members, threshold, True
 
     quorum = _resolve_quorum_entity(quorum_id, ctx)
     if quorum is None:
@@ -1318,6 +1364,359 @@ def judging_set_for_own_event(
     if not members or not isinstance(threshold, int) or threshold <= 0:
         return None
     return members, threshold, False
+
+
+#: Sentinel for *"the anchor has not been computed on this call yet"*, so
+#: `None` can mean *"computed, and there is no anchor"* — item 41 takes C
+#: **once per top-level call** and a plain `None` default cannot express the
+#: difference between *not yet asked* and *asked, no answer*.
+_ANCHOR_UNSET = object()
+
+
+def _publish_anchor(
+    quorum_id: bytes, ctx: HandlerContext, *, as_of: int | None,
+) -> JudgingSet | None:
+    """C — `current_signer_set` at the reader's ``as_of`` — as a judging set.
+
+    ``as_written`` is **True**: `current_signer_set` has already resolved every
+    member through the quorum's mode, so these are keys. Resolving them again
+    is item 39's failure, which empties every slot under `identity-resolved`.
+    """
+    try:
+        members, threshold, _mode = current_signer_set(
+            quorum_id, ctx, as_of=as_of,
+        )
+    except (
+        IdentityResolverCycle,
+        IdentityResolverMaxDepthExceeded,
+        QuorumChainForked,
+        QuorumResolverUnavailable,
+        LookupError,
+        ValueError,
+    ):
+        return None
+    if not members or threshold <= 0:
+        return None
+    return members, threshold, True
+
+
+def _predecessor_publish(
+    pub: Entity, ctx: HandlerContext, *, quorum_id: bytes,
+) -> Entity | None:
+    """The **publish** ``pub`` supersedes, read from bound state (item 42).
+
+    ⚠ **Clause 2 requires a publish and not merely an event.** Its signature
+    test is *"K of that predecessor's `signers`/`threshold`, **as written**"*,
+    which is the publish shape; a publish superseding an *update* is therefore
+    not continuing anything, and verifies only if it is anchored. That is one
+    of the ways DRAFT 14 is strictly narrower than DRAFT 13.
+    """
+    supersedes = _normalize_hash(pub.data.get("supersedes"))
+    if supersedes is None:
+        return None
+    prev = _resolve_quorum_event(quorum_id, supersedes, ctx)
+    if prev is None:
+        return None
+    if not is_quorum_own_event(prev, quorum_id):
+        return None
+    if (prev.data.get("properties") or {}).get("kind") != KIND_QUORUM_PUBLISH:
+        return None
+    return prev
+
+
+def publish_verifies(
+    pub: Entity,
+    ctx: HandlerContext,
+    *,
+    quorum_id: bytes,
+    as_of: int | None = None,
+    _on_path: frozenset[bytes] = frozenset(),
+    _anchor: Any = _ANCHOR_UNSET,
+) -> bool:
+    """Does ``pub`` verify as ``quorum_id``'s publish — companion item 41
+    (DRAFT 14)?
+
+    > *"Let C be `current_signer_set` at the reader's `as_of`. A publish P
+    > verifies when one of these holds, and in no other case:*
+    > 1. *P is **anchored**. Its `signers`, as a set, and its `threshold` equal
+    >    C's, and K of C sign it. This holds for a first publish and a
+    >    superseding one alike.*
+    > 2. *P **continues** a verifying chain. P supersedes a publish that
+    >    verifies and that the quorum has not revoked (item 33), and K of that
+    >    predecessor's `signers` and `threshold`, as written, sign it."*
+
+    ⛔ **This replaces DRAFT 13's single-set answer, and the replacement closes
+    a takeover DRAFT 13 was open to that nobody in the cohort reported.** DRAFT
+    13 judged a superseding publish over its predecessor's snapshot *whether or
+    not the predecessor verified*, so a retired set whose keys leaked could
+    forge a first publish naming itself and then a successor of it naming any
+    set at all: a reader new to the quorum rejects the forged parent (it is not
+    C) and **accepts the child**, because the forged parent's snapshot signed
+    it. The fix is the four words *"a publish that verifies"* in clause 2, and
+    it is the one wire verdict that changes this round.
+
+    ⚠ **Clause 1 requires C's SIGNATURES and not only C's fields** — the
+    reviewer's hole (A). A retired set can write a successor that names C
+    perfectly and carries its own `published_handle` and consumer keys, which
+    is the payload a contact caches; matching C's fields without C's signatures
+    hands that payload to every reader. So the comparison admits a publish to
+    clause 1 and `_verifies_over` decides it.
+
+    ⚠ **The declined alternative was *"any set the verified chain put in
+    effect"***, and it was declined because a replaced set can claim any moment
+    and any chain position with nothing a reader holds to contradict it: a
+    takeover where C has not published, and a permanent fork where it has.
+
+    ⭐ **The recursion is bounded and C is taken once.** `supersedes` is a
+    content hash, `_on_path` cuts a cycle, and `_anchor` carries C down the
+    chain so a chain of N publishes resolves the current set once rather than N
+    times — which matters because resolution is itself depth-bounded (item 29).
+    """
+    if not is_quorum_own_event(pub, quorum_id):
+        return False
+    if (pub.data.get("properties") or {}).get("kind") != KIND_QUORUM_PUBLISH:
+        return False
+    own = _set_in_effect(pub)
+    if own is None:
+        return False  # carries no usable snapshot
+
+    if _anchor is _ANCHOR_UNSET:
+        _anchor = _publish_anchor(quorum_id, ctx, as_of=as_of)
+
+    # --- clause 1: anchored -------------------------------------------------
+    if _anchor is not None:
+        c_members, c_threshold, _ = _anchor
+        if set(own[0]) == set(c_members) and own[1] == c_threshold:
+            # Order and repetition carry nothing: K-of-N counts each signer
+            # once (§4.1), so the comparison is over SETS. go's ordered
+            # `signerSetsEqual` refused a permutation of the same set.
+            if _verifies_over(
+                pub, ctx, (c_members, c_threshold, True),
+                quorum_id=quorum_id, as_of=as_of,
+            ):
+                return True
+
+    # --- clause 2: continuing -----------------------------------------------
+    prev = _predecessor_publish(pub, ctx, quorum_id=quorum_id)
+    if prev is None:
+        return False
+    prev_hash = prev.compute_hash()
+    if prev_hash in _on_path:
+        return False  # a `supersedes` cycle continues nothing
+    if not publish_verifies(
+        prev, ctx, quorum_id=quorum_id, as_of=as_of,
+        _on_path=_on_path | {pub.compute_hash()}, _anchor=_anchor,
+    ):
+        return False
+    now = as_of if as_of is not None else _now_ms()
+    if not _in_effect(prev, ctx, quorum_id=quorum_id, now=now):
+        return False  # item 33: the quorum has revoked it
+    prev_set = _set_in_effect(prev)
+    if prev_set is None:
+        return False
+    return _verifies_over(
+        pub, ctx, prev_set, quorum_id=quorum_id, as_of=as_of,
+    )
+
+
+def publish_chain_head(
+    quorum_id: bytes,
+    ctx: HandlerContext,
+    *,
+    as_of: int | None = None,
+) -> Entity | None:
+    """The head of ``quorum_id``'s publish chain — item 41.
+
+    > *"**The head** is a verifying publish that no verifying publish
+    > supersedes. … **More than one head is a fork of the publish chain, and it
+    > determines nothing**, whether or not the heads name the same set and
+    > whether or not they are first publishes."*
+
+    Returns ``None`` both when nothing verifies and when more than one head
+    does. ⚠ **A fork answers `None` rather than raising**, unlike the update
+    chain's `QuorumChainForked`: item 41's words are *determines nothing*, and
+    the one reader of this (item 46's seeding contact) wants *do not seed*, not
+    a refusal to propagate. The update chain raises because a write op on a
+    forked chain is a refusal the caller must act on (item 38).
+
+    ⚠ **The fork rule fires on two HEADS, not on two different sets** — the
+    reviewer's hole (B). The first form of the rule compared what the heads
+    named, so two heads naming the same set read as agreement.
+
+    ⛔ **Companion item 50 `[MUST]`: a REVOKED publish still verifies, and it
+    is not a head.** This was go's reading, ruled in as a security gap: a
+    revoked publish could seed a fresh contact, because *verifying* and *being
+    the quorum's current statement* are different questions and only the first
+    was asked here. Three consequences, and the second is the one a naive fix
+    gets wrong:
+
+    - *"If the only candidate is revoked, the chain has no head and seeds
+      nothing."*
+    - *"A publish superseded by a revoked one **stays superseded** and does not
+      become the head again."* So the supersession set is computed over every
+      **verifying** publish, revoked ones included — dropping a revoked publish
+      before that step would revive its predecessor, which is the
+      predecessor-revival shape item 33 already ruled against one layer down.
+    - *"A later publish that continues the revoked one's predecessor is the
+      head, not a fork, because the revoked one is not a head."* That falls out
+      of removing revoked publishes from the head set **after** supersession is
+      computed, rather than from the candidate set before it.
+    """
+    publishes = [
+        att for att in find_attestations_targeting(
+            quorum_id,
+            lambda a, _c: (a.data.get("properties") or {}).get("kind")
+            == KIND_QUORUM_PUBLISH,
+            ctx,
+        )
+        # Entitlement before any verifier (item 29b).
+        if is_quorum_own_event(att, quorum_id)
+    ]
+    if not publishes:
+        return None
+    anchor = _publish_anchor(quorum_id, ctx, as_of=as_of)
+    verifying = [
+        p for p in publishes
+        if publish_verifies(
+            p, ctx, quorum_id=quorum_id, as_of=as_of, _anchor=anchor,
+        )
+    ]
+    # Supersession is computed over EVERY verifying publish, revoked ones
+    # included (item 50, second bullet above).
+    superseded = {
+        h for h in (
+            _normalize_hash(p.data.get("supersedes")) for p in verifying
+        ) if h is not None
+    }
+    stamp = as_of if as_of is not None else _now_ms()
+    heads = [
+        p for p in verifying
+        if p.compute_hash() not in superseded
+        and not event_is_revoked_by_its_own_set(
+            p, ctx, quorum_id=quorum_id, now=stamp,
+        )
+    ]
+    if len(heads) != 1:
+        if len(heads) > 1:
+            logger.warning(
+                "publish chain of %s has %d heads — it determines nothing "
+                "(companion item 41)", quorum_id.hex()[:16], len(heads),
+            )
+        return None
+    return heads[0]
+
+
+def publish_chain_links_back_to(
+    pub: Entity,
+    cached: Entity,
+    ctx: HandlerContext,
+    *,
+    quorum_id: bytes,
+) -> bool:
+    """Does ``pub``'s `supersedes` chain run back to ``cached``, every link
+    verifying K-of-N over its predecessor's `signers`/`threshold` **as
+    written** (§3.3's continuity)? Companion item 46's *moves along its chain*.
+
+    IDENTITY §6.3's contacts cache is the one reader: *"With an entry, an
+    arriving publish replaces it only if its `supersedes` chain runs back to
+    the cached publish."*
+
+    ⚠ **Agreement with the contact's current set never replaces an entry** —
+    the reviewer's hole (D). A contact's current set is whatever state reached
+    it, so an anchor that a stale read can overwrite turns a stale acceptance
+    into a permanent one. This walk is therefore the only way an entry moves,
+    and **it never consults `current_signer_set`** — which is also what lets a
+    contact holding the publish and not the chain run it at all.
+    """
+    cached_hash = cached.compute_hash()
+    seen: set[bytes] = set()
+    cursor = pub
+    while True:
+        h = cursor.compute_hash()
+        if h == cached_hash:
+            return True
+        if h in seen:
+            return False  # a `supersedes` cycle links back to nothing
+        seen.add(h)
+        prev = _predecessor_publish(cursor, ctx, quorum_id=quorum_id)
+        if prev is None:
+            return False
+        prev_set = _set_in_effect(prev)
+        if prev_set is None:
+            return False
+        if not _verifies_over(
+            cursor, ctx, prev_set, quorum_id=quorum_id, as_of=None,
+        ):
+            return False  # this link does not verify, so the chain is cut
+        cursor = prev
+
+
+def entitled_signer_keys_for_own_event(
+    att: Entity,
+    ctx: HandlerContext,
+    *,
+    quorum_id: bytes,
+) -> list[bytes] | None:
+    """The KEEPER's answer for one of a quorum's own events — item 34 with item
+    41's publish rule. Keys, resolved; ``None`` when it cannot be determined.
+
+    > *"Item 34's keeper keeps, for a superseding publish, the signatures of
+    > the predecessor's `signers` as written, and **for any publish that names
+    > C, C's as well**."* (item 41, *Who reads it*)
+
+    ⭐ **For a publish this is a UNION, and that is why it is not
+    :func:`judging_set_for_own_event`.** Item 41 made the verdict a disjunction
+    of two clauses, so the signatures a reader will later need are the ones
+    *either* clause can use. A keeper that kept only clause 2's set would drop
+    C's signatures on a republish — and §3.3's republish after an update is
+    signed by **both** the old snapshot (the link) and C (the anchor), so
+    dropping either half leaves a publish that verifies at this peer and at no
+    other. ⚠ That failure is a **silence**: the signature ends with the
+    request, and the next reader finds nothing.
+
+    ⚠ **A union is safe here where it would be wrong for the verifier.** The
+    keeper's bound is *who may a creating operation keep for* — the entitled
+    parties — and `keep` still verifies every signature it stores. The
+    verifier's question is *is K-of-N satisfied*, and a union with one
+    threshold would let signers of two different sets be counted together,
+    which is why :func:`publish_verifies` evaluates the clauses separately.
+    """
+    if not is_quorum_own_event(att, quorum_id):
+        return None
+    props = att.data.get("properties") or {}
+
+    if props.get("kind") == KIND_QUORUM_PUBLISH:
+        keys: list[bytes] = []
+
+        def _add(members: Iterable[bytes]) -> None:
+            for m in members:
+                if m not in keys:
+                    keys.append(m)
+
+        prev = _predecessor_publish(att, ctx, quorum_id=quorum_id)
+        if prev is not None:
+            prev_set = _set_in_effect(prev)
+            if prev_set is not None:
+                _add(prev_set[0])  # as written — already keys
+        own = _set_in_effect(att)
+        anchor = _publish_anchor(quorum_id, ctx, as_of=None)
+        if anchor is not None and own is not None:
+            # *"for any publish that names C"* — the fields, not the verdict:
+            # the keeper runs **before** anything verifies, so it cannot ask
+            # whether clause 1 holds. Naming C is the test it can make, and
+            # keeping for a set that turns out not to have signed costs
+            # nothing — `keep` stores only signatures that verify.
+            if set(own[0]) == set(anchor[0]) and own[1] == anchor[1]:
+                _add(anchor[0])
+        return keys or None
+
+    judging = judging_set_for_own_event(att, ctx, quorum_id=quorum_id)
+    if judging is None:
+        return None
+    members, _threshold, as_written = judging
+    if as_written:
+        return list(members)
+    return list(resolve_member_set(quorum_id, members, ctx))
 
 
 def verifies_over_own_set(
@@ -1342,6 +1741,9 @@ def verifies_over_own_set(
     walk, and `_VERIFYING`'s fallback then judged a quorum — which holds no key
     — by the single-signature form, so no successor was ever admissible.
     """
+    # Item 41: a publish's verdict is the two-clause rule, not a single set.
+    if (att.data.get("properties") or {}).get("kind") == KIND_QUORUM_PUBLISH:
+        return publish_verifies(att, ctx, quorum_id=quorum_id, as_of=as_of)
     judging = judging_set_for_own_event(
         att, ctx, quorum_id=quorum_id, as_of=as_of,
     )
@@ -1354,14 +1756,34 @@ def _require_path_matches(
     ctx: HandlerContext, expected_path: str,
 ) -> dict[str, Any] | None:
     """Per SI-7/SI-22: a substrate quorum op MUST receive a resource target,
-    and for `:create` that target IS the binding location. Returns an error
-    response or None.
+    and it MUST name ``expected_path``. Returns an error response or None.
 
     §6's *Path-as-resource*: *"The operation's resource targets the tree
-    binding location."* For `:create` the caller can compute that path — it is
-    `system/quorum/{hex(quorum_id)}` and the `quorum_id` is the entity's own
-    hash — so comparing is both possible and right. For `:update` and
-    `:publish` it is not: see :func:`_authorize_event_binding`.
+    binding location."* **Item 44 settles what that path is for each
+    operation**, and the rule it states is *"an operation's resource names a
+    path the caller can compute before the call"*:
+
+    - **`:create`** — `system/quorum/{hex(quorum_id)}`, the entity's own
+      binding location, as landed. The `quorum_id` is the entity's hash, which
+      the caller's own params determine.
+    - **`:update` / `:publish`** — `system/quorum/{hex(params.quorum_id)}`,
+      the **subject** the operation acts on. The event binds one segment below
+      it at a path containing the hash of an attestation that does not exist
+      yet, which no caller can name; that derived path is authorized
+      separately, as the caller's access, by :func:`_authorize_event_binding`.
+
+    ⭐ **The comparison on `:update`/`:publish` is new in DRAFT 14, and all
+    three implementations were *"required, not compared"* before it.** *"The
+    subject is the effective set (core §6.8). A handler that acts on quorum Q
+    while the resource names Q′ acts on a subject dispatch never
+    authorized."* It adds exactly one refusal.
+
+    ⚠ **This seat's own fixtures sent the EVENT path**, through two helpers
+    whose docstring said *"mirror the handler's canonicalization to pre-compute
+    the path callers must pass"* — which is the construction item 44 says a
+    caller cannot be asked to reproduce. go's `quorum_update` row did the same
+    thing. Both helpers are deleted rather than corrected: the path a caller
+    passes is now the one it already holds.
     """
     rt, _err = _require_single_resource_target(
         ctx, "substrate quorum op requires a resource target (V7 §3.2)",
@@ -1427,16 +1849,7 @@ def _authorize_event_binding(
     rust's first build read, and the refusal would be `403 capability_denied`
     with no caller to deny.
     """
-    caller = ctx.caller_capability
-    caller_data = (
-        caller.get("data") if isinstance(caller, dict) and isinstance(
-            caller.get("data"), dict,
-        ) else caller
-    )
-    at_a_callers_request = isinstance(caller_data, dict) and isinstance(
-        caller_data.get("grants"), list,
-    )
-    if not at_a_callers_request:
+    if not _at_a_callers_request(ctx):
         return None
     # ⚠ **The OPERATION the caller invoked, not `"put"`.** §6.3's dimension-2
     # check is against the operation the caller's grant names — `publish` or
@@ -1503,6 +1916,23 @@ async def _handle_create(
     if err is not None:
         return err
 
+    # ⭐ **Item 45: the quorum entity's path is checked in QUORUM's OWN frame,
+    # whoever is serving.** Invoked directly this is the same question dispatch
+    # just answered, and it costs a redundant check; invoked **by composition**
+    # from `system/identity:create_quorum` it is the whole of item 45. Arch:
+    # *"IDENTITY's surface is a route to QUORUM's authority, not a second grant
+    # of it. Otherwise a grant on an IDENTITY operation would create quorums
+    # that QUORUM's own grants do not reach."* The frame is named explicitly
+    # rather than taken from `ctx.handler_pattern`, which under composition is
+    # `system/identity` — go shipped that reading and arch corrected it.
+    err = _check_caller_path_in(
+        ctx, path,
+        handler_pattern=QUORUM_HANDLER_PATTERN, operation=_OP_CREATE,
+        what="the quorum entity it is about to bind",
+    )
+    if err is not None:
+        return err
+
     emit_ctx = EmitContext.from_handler_grant(ctx, "create")
     ctx.emit_pathway.emit(path, quorum, emit_ctx)
 
@@ -1555,14 +1985,13 @@ async def _handle_update(
     att_hash = att.compute_hash()
     path = quorum_event_path(quorum_id, att_hash)
 
-    # The event path is DERIVED, so the resource target is required and not
-    # compared; the caller's authority over the derived path is what is
-    # checked. See :func:`_authorize_event_binding`.
-    _rt, rt_err = _require_single_resource_target(
-        ctx, "substrate quorum op requires a resource target (V7 §3.2)",
-    )
-    if rt_err is not None:
-        return rt_err
+    # Item 44: the resource names the SUBJECT — the quorum's own path — and
+    # the comparison is what makes the subject dispatch authorized the same as
+    # the one this handler acts on. The event binds one segment below it at a
+    # path the handler derives, authorized next as the caller's access.
+    err = _require_path_matches(ctx, quorum_entity_path(quorum_id))
+    if err is not None:
+        return err
     err = _authorize_event_binding(ctx, path, operation=_OP_UPDATE)
     if err is not None:
         return err
@@ -1720,14 +2149,11 @@ async def _handle_publish(
     att_hash = att.compute_hash()
     path = quorum_event_path(quorum_id, att_hash)
 
-    # The event path is DERIVED, so the resource target is required and not
-    # compared; the caller's authority over the derived path is what is
-    # checked. See :func:`_authorize_event_binding`.
-    _rt, rt_err = _require_single_resource_target(
-        ctx, "substrate quorum op requires a resource target (V7 §3.2)",
-    )
-    if rt_err is not None:
-        return rt_err
+    # Item 44: the resource names the SUBJECT — the quorum's own path. See
+    # `_require_path_matches` for why this comparison is new in DRAFT 14.
+    err = _require_path_matches(ctx, quorum_entity_path(quorum_id))
+    if err is not None:
+        return err
     err = _authorize_event_binding(ctx, path, operation=_OP_PUBLISH)
     if err is not None:
         return err
@@ -1822,12 +2248,33 @@ async def _handle_verify(
             },
         )
     except QuorumResolverUnavailable as e:
-        return _error(
-            400, "quorum_resolver_unavailable",
-            str(e),
-            quorum_id=e.quorum_id,
-            mode_name=e.mode_name,
-            available_modes=e.available_modes,
+        # ⭐ **`:verify` answers this as a READ, not a refusal** — companion
+        # item 47 `[MUST]`: *"`:verify` answers it as a read, the way it
+        # answers a fork (item 38): `200 {valid: false, signed_by: [], reason:
+        # "quorum_resolver_unavailable"}`, the second value of `reason`,
+        # because no set is determined."*
+        #
+        # ⛔ **This seat answered `400` here, and go's gate measured it.** The
+        # 400 is right for `:update`/`:publish`, which *need* the set to act —
+        # and item 47 keeps it there, in QUORUM's table. `:verify` is the one
+        # operation whose whole answer is *does this verify*, and *"no set is
+        # determined"* is an answer to that question rather than a reason not
+        # to answer. Two operations, two answers, one condition — exactly as
+        # for `quorum_chain_forked` above, and this is the second instance of
+        # that shape, which is what makes it a pattern rather than a carve-out.
+        logger.warning(
+            "quorum:verify with no resolver for the mode answers "
+            "valid=false: %s", e,
+        )
+        return _ok(
+            "system/quorum/verify-result",
+            {
+                "valid": False,
+                "signed_by": [],
+                "reason": "quorum_resolver_unavailable",
+                "mode_name": e.mode_name,
+                "available_modes": e.available_modes,
+            },
         )
     except LookupError as e:
         return _error(404, "quorum_not_found", str(e))
@@ -1915,6 +2362,8 @@ __all__ = [
     "is_quorum_own_event",
     "judging_set_for_own_event",
     "verifies_over_own_set",
+    # Item 33's finality, asked by IDENTITY for item 50's dead cache entry.
+    "event_is_revoked_by_its_own_set",
     # Handler
     "quorum_handler",
 ]

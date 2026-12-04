@@ -10,6 +10,26 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⭐⭐ **A GATE RUN ACROSS A MOVING TREE PRODUCES NUMBERS THAT READ AS ONE MEASUREMENT, AND THE
+  LOG SAYS SO IN A LINE NOBODY LOOKS AT.**
+  *2026-11-04, DRAFT 15/16 round, and it is self-inflicted rather than the box's. Enforcement
+  point: `git status --short` before launching, and read the log's
+  `peer-manager: … (already built from <sha>)` lines **per pass** before citing anything.*
+  `validate-complete.sh` was launched in the background and the session kept working —
+  commits, then an uncommitted fix. **peer-manager builds the py image from the working tree**,
+  so a clean tree at HEAD reuses `entity-core-py:src-<sha>` and a dirty one forces
+  `--no-cache`: the run's twelve passes therefore measured **three different commits plus a
+  dirty tree**, and the summary at the end looks exactly like one run of one build.
+  ⛔ The tell was there and was read only afterwards: pass 7's log line said *"already built
+  from 68a491e6ff7f"* while passes 1 and 6 had been built from something else.
+  ⚠ **This is the opposite failure from the nine instances above.** Those are *something else
+  held the port / was running*; this is *we moved the thing being measured*. The pre-flight
+  was clean and no other gate ran on the box for any of the three runs. **A clean pre-flight
+  does not make a run a measurement.**
+  ⭐ The rule: **a cited gate number names a commit, and the tree was clean for the whole
+  run.** If a fix cannot wait, kill the run rather than letting it finish — a finished run of
+  mixed code costs more than a re-run, because it reads as evidence.
+
 - ⭐⭐ **THE PRE-FLIGHT IS NOT A ONE-TIME CHECK: ANOTHER SEAT'S GATE CAN START *AFTER* YOURS,
   AND A CONCURRENT GATE REDDENS A WHOLE CATEGORY IN ONE 40 ms BURST THAT READS EXACTLY LIKE A
   PEER DEFECT.**

@@ -247,24 +247,17 @@ def _verify(ctx: Ctx, entity_hash: bytes, quorum_id: bytes) -> dict[str, Any]:
 def _publish(
     ctx: Ctx, quorum_id: bytes, signers: list[bytes], threshold: int,
 ) -> dict[str, Any]:
-    """`quorum:publish`, with the resource target SI-7/SI-22 requires.
+    """`quorum:publish`, with the resource target item 44 requires.
 
-    ⚠ The target is pre-computed by mirroring the handler's canonicalization,
-    which is the established shape here — a substrate op refuses without one,
-    and a row that forgot it would report `400 path_required` and look like the
-    defect under test.
+    ⚠ The target is the **quorum's own path**, which is the one a caller can
+    compute before the call. This docstring used to say the target was
+    *"pre-computed by mirroring the handler's canonicalization, which is the
+    established shape here"* — and it was the established shape, at all three
+    seats, which is why item 44 had to rule it out explicitly rather than
+    anyone reporting it. A substrate op still refuses without a target, so a
+    row that forgets one reports `400 path_required`.
     """
-    expected = make_attestation(
-        attesting=quorum_id, attested=quorum_id,
-        properties={
-            "kind": "quorum-publish",
-            "signers": signers,
-            "threshold": threshold,
-        },
-    )
-    ctx.handler.resource_targets = [
-        quorum_event_path(quorum_id, expected.compute_hash()),
-    ]
+    ctx.handler.resource_targets = [quorum_entity_path(quorum_id)]
     return asyncio.run(
         quorum_handler(
             "system/quorum", "publish",
@@ -655,9 +648,8 @@ class TestTheKeeperKeepsForTheResolvedSet:
             ctrl_kp, update.compute_hash(), ctrl_h,
         )
 
-        ctx.handler.resource_targets = [
-            quorum_event_path(group, update.compute_hash()),
-        ]
+        # Item 44: the resource names the quorum, never the derived event path.
+        ctx.handler.resource_targets = [quorum_entity_path(group)]
         result = asyncio.run(
             quorum_handler(
                 "system/quorum", "update",

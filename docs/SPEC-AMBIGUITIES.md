@@ -31,6 +31,450 @@ deleting the thing.**
 
 ---
 
+## SA-PY-113 — `EXTENSION-ATTESTATION` §6.3 makes the revoker a `:revoke` param, no implementation sends it, and once item 52 made the authoring operation verify what it authors the inference became load-bearing
+
+**Status:** **filed 2026-11-04**, routed in `ROUTING-2026-11-04-b`. Built both ways: the param
+is read where a caller sends it (nobody does yet), and inferred otherwise — anchor quorum
+first, the target's own `attesting` second, choosing whichever the carried signatures verify
+for. Pinned by
+`tests/integration/test_companion_draft16_identity.py::TestTheAuthoredRevocationIsTheSpecsShape`.
+
+§6.3 is explicit: *"**Params:** `{target_hash: hash, reason?: string, attesting: hash}`"*, and
+its equivalence spells the authored entity out with `attesting: <revoker peer hash>`. **So the
+revoker is the caller's to name.**
+
+**No implementation sends it.** `entity-core-go`'s identity client builds
+`IdentityRevokeAttestationRequestData{TargetHash, Reason}` and uses its `revoker` argument
+**client-side only** — to reconstruct the revocation it *expects* the peer to author, so it
+can sign that hash and carry the signature. This seat ignored the field entirely and authored
+a self-revocation unconditionally, so **an authority revocation under the identity's quorum
+was unreachable at this peer** — the case companion item 56 is entirely about.
+
+### Why this stopped being cosmetic
+
+Before item 52, `revoke_attestation` authored an unsigned revocation and returned its hash for
+the caller to sign afterwards, so whose statement it was did not have to be agreed in advance.
+**Item 52 makes the operation verify what it authors**, and a signature is over a hash — so
+the peer and the caller must now agree on **the exact entity**, including its `attesting`,
+before the call. An inference is load-bearing for a security-relevant operation, and three
+seats are inferring independently.
+
+### The second half, which is a conformance defect of ours and worth the cohort knowing
+
+Our authored revocation carried an extra `properties.target_cert`. §4.4 gives the shape as a
+literal — `properties: {kind: "revocation", reason: "..."}` — and the target is `attested`.
+The extra field changed the content hash, so **every signature a conforming caller computed
+was over a hash we never authored**, and it was undetectable from inside this repo because
+every local fixture built the revocation the same wrong way the handler did. It cost **eight
+rows in one cohort run**, five of them *downstream* readers that correctly reported a live
+certificate because the revocation was never bound.
+
+### What upstream could rule
+
+1. **Nothing is owed of the text; the clients are behind it.** Then it is worth saying so to
+   the cohort, because a peer cannot comply with a param no caller sends and the resulting
+   inference is where three seats will diverge next.
+2. **Rule the inference** for a caller that omits `attesting`: we would propose *the reader's
+   own anchor quorum for the target (item 55's table), else the target's `attesting`*, which
+   is the two parties §3.6 recognises in the order that makes the revocation count at other
+   readers.
+3. **A check-set row pinning the authored entity**, which is the cheapest of the three and
+   catches the class rather than the instance: *a caller signs §4.4's literal, carries it, and
+   `:revoke` answers `200` with `revocation_hash` equal to the hash the caller signed.* Our
+   own suite had no such row until this round, and that absence is exactly why a
+   non-conformant field survived.
+
+**(3) regardless of the rest.** A vector that compares the authored hash to the caller's is
+the only instrument that can see this class, and it would have caught us at any point in the
+last several rounds.
+
+---
+
+## SA-PY-112 — item 59 makes the path-only request the normal shape, which makes `process_attestation`-as-an-operation a third case for §6.3 phase 2a, and item 52 ruled only two
+
+**Status:** **filed 2026-11-04**, routed in `ROUTING-2026-11-04-b`. Built fail-closed as
+before — the named path is unbound on a verification failure — and pinned by
+`tests/integration/test_companion_draft16_identity.py::test_the_entity_at_the_path_decides_not_the_one_in_params`,
+which asserts the unbind, so a ruling the other way reddens one row.
+
+Item 52 rules two cases for a statement that does not verify, and they differ in what happens
+to the binding:
+
+- **a local create** keeps its binding (§6.3 phase 2a, *"MUST return the validation error to
+  the caller without unbinding the entity"*) and answers `400 attestation_not_verified`;
+- **a cross-peer arrival** *"has no caller and is unbound as phase 2a says, with no code on
+  any wire."*
+
+**Item 59 creates a third case and does not name it.** `process_attestation`'s request is now
+*"the attestation's stored path"* and nothing else — so the ordinary way a caller asks this
+peer to process an attestation is an **invoked operation over a path**, which has a caller
+(so it is not the arrival case) and did not create the entity (so it is not the create case).
+
+### Why the answer matters, and which way we read it
+
+We unbind, because §6.3's fail-closed rule is what the arrival case is for and a synced
+attestation is the common reason this operation is invoked. But the invoked form has a
+property the arrival form does not: **a caller chooses when to ask.** So:
+
+> an attestation that is legitimately bound and verifies today, whose signature has not
+> arrived yet or whose quorum's update has not, does not verify *now* — and a caller who
+> invokes `process_attestation` on its path at that moment **deletes it**.
+
+That is a write a caller is authorized for only in the sense that it named a path; the
+decision to remove the binding is the handler's, taken on a transient read. Item 49 makes the
+transient window explicit for recoveries (*"a contact holding an update and not the republish,
+or the reverse, refuses until the other arrives"*), which is exactly the window in which this
+is reachable.
+
+### What upstream could rule
+
+1. **Unbind only on the arrival path; an invoked `process_attestation` answers `400` and
+   leaves the binding**, symmetric with the local create. The remedy is the same — re-submit
+   once the signature is held — and no caller can delete a binding by asking a question.
+2. **Unbind in both**, as we built it, and state that the transient window is a known cost.
+3. **Distinguish by what is missing**: unbind for a statement that cannot verify at all, keep
+   for one whose verification is *pending* on absent evidence. We think this one is worth
+   ruling out — *cannot verify* and *not yet verifiable* are not distinguishable from the
+   signatures alone, which is the same argument item 52 uses against a distinct *"no cached
+   publish"* code.
+
+(1) is our preference and a one-sentence edit. **Worth asking go and rust what their
+`process_attestation` does to the binding when a caller invokes it**, because go's reading of
+the request shape is the one that was ruled and go has had an invoked form all along.
+
+---
+
+## SA-PY-111 — item 55's entry is named one hop from the target and item 60 makes an internal controller not handle-bearing, so in the four-key shape no agent-cert removal reaches a contact
+
+**Status:** **filed 2026-11-04**, routed in `ROUTING-2026-11-04-b`. Built as ruled — one hop,
+no fallback — so the consequence below is live here and is a reading to confirm, not a defect
+report.
+
+Item 55 picks the contact's anchor *"named by the target and **found without walking a
+chain**"*: the entry for `target_cert.attested` when the target is handle-bearing, and
+otherwise the entry for `target_cert.attesting`. Item 60 then rules that a `controller` bound
+under `internal/cert/` is **not** handle-bearing.
+
+Compose them in the four-key shape:
+
+| target | handle-bearing? | entry named | does a contact hold it? |
+|---|---|---|---|
+| the identifier cert | yes (`function=identifier`) | `attested` — the identifier | **yes** |
+| the internal controller cert | no (item 60) | `attesting` — the identifier | **yes** |
+| an **agent cert** (`attesting` = the internal controller) | no | `attesting` — the internal controller | **no** |
+
+So a retirement or a revocation of a four-key identity's **agent** certs names an entry no
+contact can have, lands on item 55's *"a reader with no anchor for the identity does not apply
+it"*, and **reaches no contact at all.** The whole agent layer of a four-key identity is
+unremovable at a contact.
+
+### ⛔ A third case, and this one was MEASURED rather than reasoned
+
+**A top-level `controller` cert in `internal` mode is retirable by nobody, anywhere.** It is
+not handle-bearing (item 60: `controller` is handle-bearing only under `public/cert/`), so
+item 55 names the entry for its `attesting` — and for a **top-level** cert that `attesting` is
+**the quorum itself.** A quorum is not a handle: no contacts entry can be keyed by one, and it
+does not certify itself. So both of item 55's contact anchors are unreachable, and at an agent
+the reader has to fall back on *"at the identity's agents, `peer-config`'s
+`trusts_quorum`"* — which, read as item 58 gates it (*"whose named handle is the `attested` of
+a live cert by Q"*), does not apply either.
+
+`entity-core-go`'s own gate row `identity_d15_a_retirement_by_another_quorum_revokes_no_cap`
+builds exactly this cert — `mintAndSignControllerCert` uses `Mode: ModeInternal` — and at this
+seat **its control failed while its adversarial half passed**: Q's own retirement, which must
+be applied, was refused. go's harness says what that means in its own words: *"the refusal
+above cannot be told from a peer that applies no retirement."*
+
+**We resolved it by reading item 55's first row as unconditional** — at the identity's agents
+the anchor **is** `trusts_quorum`, and item 58 is a *precedence* rule (*"no contacts entry is
+consulted for it"*) rather than a gate on whether `trusts_quorum` is an anchor at all. So
+where the named handle **is** the reader's `trusts_quorum`, that quorum is the anchor. It is
+safe because nothing there grants: the event still verifies K-of-N over that quorum's current
+set, and naming a quorum in a cert's `attesting` is free (item 54's premise).
+
+⚠ **But go passes this row, so go resolves it some other way** — either its `handleBearing`
+treats a top-level controller as handle-bearing regardless of path, or its anchor order does
+not gate `trusts_quorum` the way item 58 reads. **Three seats are each going to pick
+something here**, which is why this needs one sentence of text rather than three
+reconciliations.
+
+Item 55 does state a cost of this shape — *"a cert issued below a sub-controller (§4.2b) has
+no entry at a contact, so its retirement does not reach contacts"* — but it names
+**sub-controllers**, and the four-key internal controller is not one: §4.2's worked example
+makes it the identity's ordinary management key. The cost as stated reads as an edge case; the
+composition above is the four-key shape's normal operation.
+
+### What upstream could rule
+
+1. **It is the stated cost, and the four-key shape is included in it.** One sentence, and we
+   change nothing. If this is the answer it should say *internal controller* explicitly,
+   because three seats will each have read §4.2b narrowly. ⚠ **This option is not available
+   for the third case** — *nobody may retire a top-level internal controller cert* cannot be
+   a stated cost, because it is the ordinary management key of every identity that keeps its
+   controller internal.
+2. **One more hop, bounded**: where the entry named by `attesting` is absent and that
+   `attesting` is itself the `attested` of a cert the contact holds, use that cert's entry. It
+   is still named rather than walked (the bound is one link, not a chain), and it closes the
+   four-key case exactly.
+3. **Where the named handle is a quorum, that quorum is the anchor** — what we built, and the
+   minimal close for the third case. It also reads as what item 55's first row already says
+   for an agent, so it may be a clarification rather than an amendment.
+4. **A four-key identity retires the issuing link at the handle instead**, which is what item
+   55 says for sub-controllers. That works, and it means a compromised agent key is removed
+   from contacts only by retiring the controller above it — a much larger blast radius than
+   the event asked for, and worth saying out loud if it is the intent.
+
+We have no preference between (1) and (2) and would build either; what we would not want is
+for the answer to be *(1) by default because nobody composed the two items*.
+
+---
+
+## SA-PY-110 — item 54 makes a signature the seeding evidence, and a signature that arrives after its publish has no trigger
+
+**Status:** **filed 2026-11-04**, routed in `ROUTING-2026-11-04-b`. Built with the keeper as
+the primary mechanism and a retry on cert arrival, and the residue below is stated in
+`_reseed_handles_for_quorum`'s docstring rather than left for a reader to discover.
+
+Item 54 replaces item 46's cert condition with *"a `system/signature` by h over that publish's
+content hash"*. Item 46's condition was explicitly **order-independent** — arch's wording was
+*"checked when either entity arrives, in either order"* — because a cert and a publish are two
+entities that can arrive in either sequence, and a contact that seeds only on one of them
+leaves a correct pair unseeded forever.
+
+**Item 54's condition is also a pair, and the order-independence did not come with it.** The
+publish and h's signature over it are two objects. The publishing side carries the signature
+(item 54's *"who keeps it"*), and we built the keeper half — a publish's `published_handle` is
+now an entitled signer, so the arriving publish brings the signature with it. That covers the
+ordinary path.
+
+**What has no trigger is a signature that arrives alone, later** — a bare `system/signature:keep`
+after the publish is already bound. Nothing re-offers the publish at that moment, so the
+anchor never seeds, and **a missing anchor is a silent denial rather than a refusal**: every
+later recovery for that handle fails closed and nothing says why.
+
+### What upstream could rule
+
+1. **Nothing is owed: the keeper is the mechanism, and a signature arriving alone is a
+   malformed sync.** Plausible, and it should be said, because it makes the keeper
+   load-bearing for a security property rather than an optimisation.
+2. **A seat re-evaluates the seeding condition when a signature over a bound publish is
+   kept.** This is the direct analogue of item 46's *either order* and is what we would build.
+3. **Seeding is lazy** — evaluated when an anchor is first read rather than when a publish
+   arrives. This removes the ordering question entirely and we raise it to be complete, but it
+   makes a read perform a write, which we would argue against.
+
+We built (1)'s behaviour with (2)'s fallback where we have a trigger. **go's shape has the
+same gap** (its seeding fires on the publish's arrival, with the handle's signature in what a
+keeper keeps), so this is a question about the text rather than about either implementation.
+
+---
+
+## SA-PY-109 — item 57 says no `enumerate_live_*` walk returns an ended cert, and §9.2's confinement set is such a walk whose polarity is inverted
+
+**Status:** **filed 2026-11-04**, routed in `ROUTING-2026-11-04-b`. Built as a **deliberate
+divergence from the literal rule**, stated in
+`_live_top_level_controllers_for_quorum`'s docstring, because the literal reading weakens a
+check. This is the one place this round where we did not do what the item says.
+
+Item 57: *"its `target_cert` is treated as a retired cert is (§5.1.1): no `enumerate_live_*`
+walk, `walk_cert_chain_to_current_controller`, `resolve_controller_for_grants` or identity
+`find_authorizing` step returns it as live."*
+
+We applied that at every site but one. §9.2's operational-key confinement reads *the live
+top-level controllers of the trusted quorum* and uses the set to **forbid** those keys from
+signing anything bound under `public/`. Its polarity is the opposite of every other reader's:
+
+- everywhere else, *live* means **may confer authority**, and item 57 removes an ended cert so
+  it confers nothing;
+- here, *live* means **may not sign under `public/`**, so removing an ended cert **permits**
+  a signature the peer currently refuses.
+
+Taken literally, item 57 makes a retired or recovered controller's signature acceptable under
+`public/`. We think that is a side effect of the item's wording rather than its intent — the
+item is about ending authority, not granting permission — so we kept refusing.
+
+**It is observable from outside**, which is why it is filed rather than noted: a seat that
+filters here accepts a signature this peer rejects, and a cohort row over §9.2 with a retired
+controller would split the three of us.
+
+### What upstream could rule
+
+1. **Item 57's list is about readers that CONFER, and §9.2's set is not one of them.** One
+   clause, and we are already conformant.
+2. **The literal reading stands** and a retired controller's signature is no longer confined.
+   We would build it, and would want the reasoning recorded, because the confinement exists to
+   stop an operational key appearing in an audience tier and a retired key is still that key.
+
+(1) is our reading. Either way the answer belongs in the text, because the next seat to read
+item 57 against its own §9.2 will have to make the same call with no guidance.
+
+---
+
+## SA-PY-108 — item 52 makes a local create verify, which makes `EXTENSION-ATTESTATION` §6.1 and `EXTENSION-IDENTITY` §6.3 read as a contradiction, and puts the whole chain walk on the create path
+
+**Status:** **filed 2026-11-04**, routed in `ROUTING-2026-11-04-b`. Built as ruled: phase 1
+runs, the binding stays, `400 attestation_not_verified`.
+
+Item 52 rules that `create_attestation` answers `400 attestation_not_verified` for a statement
+that fails `identity_verify_cert`. `EXTENSION-ATTESTATION` §6.1 says a create *"does NOT
+validate the signature graph or authority — those are the consumer's domain"*, and this seat
+read that as *IDENTITY's wrap answers `200` whatever its signatures* for months, with a test
+class named for it.
+
+**The two are reconcilable and the text does not say so.** §6.3 phase 2a keeps the binding, so
+§6.1's create-then-sign flow still works — what changes is the *answer*, not the write. One
+sentence in §6.1 noting that a wrapping extension MAY answer the validation error while
+keeping the binding would stop the next reader resolving the tension the way we did.
+
+### The part that is not just wording: step 5 is in phase 1
+
+`identity_verify_cert` is five steps, and **step 5 walks the chain to the quorum and verifies
+every link**. So item 52 does not only require a create's own signature — it requires, at
+create time:
+
+- the controller cert above an agent cert to be **present**, and
+- that cert to **verify**, recursively to the quorum.
+
+A local create of an agent cert therefore fails until its controller's cert is in place and
+signed: **provisioning now has a mandatory order, downward from the quorum.** That is a real
+constraint and it is not stated anywhere. It also makes one code cover two very different
+caller remedies — *sign your statement* and *the cert above yours has not arrived yet* — which
+item 52 deliberately does not distinguish, for a reason we agree with on the wire but which
+leaves a provisioning caller with no way to tell *"my signature is wrong"* from *"ask again
+later"*.
+
+### What upstream could rule
+
+1. **Phase 1 is `identity_verify_cert` in full, including step 5, and the ordering constraint
+   is intended.** Then it should be stated, because every seat's provisioning fixtures encode
+   an order and three seats will have chosen differently.
+2. **Phase 1 on a local create is steps 1–4** — the statement's own structure and signature —
+   with step 5 left to the consumer, which is where §6.1 says authority belongs. This keeps
+   item 52's security property (nothing unverified triggers a side effect) while leaving
+   provisioning order free.
+3. **Status quo**, with §6.1 amended as above and nothing else.
+
+**(2) is our preference**, and we note it costs nothing that item 52 was ruled to protect: the
+side effect this seat's hole turned on was a *retirement*'s, whose authority is item 55's
+anchor and not a chain walk.
+
+---
+
+## SA-PY-107 — item 47 fixes IDENTITY's 404 set, and a condition whose domain is QUORUM has no spelling in it; the status default says *no handler is registered*, which is false of the response
+
+**Status:** ⭐ **RULED 2026-11-04, our option (2), same day it was filed** — companion item
+53 adds `404 quorum_not_found` to **IDENTITY's own table**, which is the cheapest of the three
+answers we offered and the one we said we would adopt same-day. Adopted in
+`58b3a84`: the code moves into `IDENTITY_TABLE` and the `BORROWED` ledger entry that carried
+it is **deleted**, because an entry that survives its own ruling overstates reality.
+
+⭐ **The same question came from all three seats** — this filing, rust's `A-R35-1` and go's
+`A-G-03h-4` — and arch's table records them as one row. Three clean-room peers each invented a
+local spelling for one condition; filing the judgement call rather than quietly picking one is
+what turned three divergences into a single ruled row. Pinned by
+`tests/integration/test_companion_draft15_identity.py::TestConfigureNamesAnAbsentQuorum`.
+
+Companion item 47 gives IDENTITY a §6 error-code table that *"gathers the codes its text
+names at a status and adds none"* — at 404 that is `attestation_not_found` and
+`binding_cert_not_found` — and rules that **every other spelling falls back to its status's
+default**. IDENTITY's `:configure` has one 404 the table does not reach: `trusts_quorum` names
+no `system/quorum` entity.
+
+**Two landed rules point opposite ways for it.**
+
+- Item 47's slot rule: *"a code is in an operation's set when **the owning specification's**
+  table names it."* QUORUM's table is not IDENTITY's, so the fallback applies.
+- Core §3.3's **404 row itself**: a 404 raised *"inside a registered handler because the
+  requested entity, binding or hash is absent — that is **a domain outcome carrying the
+  domain's own code**, not this row."* And the row's default is defined as *"no handler is
+  registered at the resolved path"*, which is **false** of this response.
+
+So the fallback produces a conformant spelling that states something untrue, and item 47's own
+reasoning for giving QUORUM `quorum_not_found` is this exact objection: *"404's default names a
+missing handler, which is a different remedy."*
+
+### What we did, and why it is the narrow choice
+
+`404 quorum_not_found` — QUORUM's new row, for QUORUM's condition, emitted by IDENTITY because
+IDENTITY is the handler the caller addressed. We did **not** mint an IDENTITY spelling
+(`trusts_quorum_not_found`, which is what stood here and is in no table), and we did not
+emit `handler_not_found`.
+
+### What upstream could rule
+
+1. **A borrowed code is in the set when the condition is the other extension's** — the general
+   rule, which would also cover any future composed operation. This is what we built.
+2. **Add `404 quorum_not_found` to IDENTITY's own table** — one row, no general rule, and the
+   cohort converges without anyone reasoning about borrowing.
+3. **The fallback stands** and a caller reads `handler_not_found` for a present handler. We
+   think this is the one answer to rule out, because it makes the spelling non-informative in
+   the one direction §3.3 says a default exists to prevent.
+
+(2) is the cheapest and we would adopt it same-day. **Worth asking go and rust what their
+`configure` answers here**, because all three of us will have had a local spelling for it.
+
+---
+
+## SA-PY-106 — item 47's sweep lands a signature-validation failure on `capability_denied`, which is the authorization default core forbids as a catch-all
+
+**Status:** ⭐⭐ **RULED 2026-11-04 OUR WAY, same day it was filed** — companion item 52
+answers `400 attestation_not_verified`, one code for every verification failure including
+§9.4's and item 55's binding. Adopted in `f368d42`, which **reverses the sweep this entry was
+filed about**: the three spellings went to `403 capability_denied` under item 47's slot rule,
+and all four sites now carry item 52's code.
+
+⭐ **This is the clearest case this file has for complying and objecting at the same time.**
+The sweep was non-negotiable — *"a seat holding out for a better code is non-conformant in the
+interim"* — and the objection was the thing that moved the text. go filed the same question as
+`A-G-04b-1`; arch's table records the two as one ruling. **A filing you expect to lose is
+still worth sending, because the alternative is a defect nobody outside this repo can see.**
+
+Item 47 fixes IDENTITY's 403 set to `scope_exceeds_authority` alone. Three refusals here are
+therefore undefined spellings and fall back to 403's default, `capability_denied`:
+`identity_verification_failed`, `quorum_publish_validation_failed`,
+`quorum_update_validation_failed`. All three are **K-of-N / signature-graph** failures — a
+statement did not verify.
+
+**The resulting code tells a caller to look at its capability when nothing was denied to it.**
+A §5.2 authorization DENY did not occur; `:process_attestation` validated a statement and the
+statement failed. The remedies are unrelated (gather the missing signature vs. obtain a wider
+grant), which is the test §3.3 uses for whether a caller can branch on a spelling.
+
+Core states the mirror of this as a prohibition — *Authorization-path code discipline*:
+
+> Implementations MUST NOT surface a generic catch-all default (e.g. `verification_failed`) on
+> an authorization path; the catch-all is a sign that an authorization failure escaped its
+> defined code.
+
+Our case is the same defect reflected: a **non-authorization** failure escaping onto the
+**authorization** default. The paragraph forbids one direction and is silent on the other.
+
+### What we did
+
+Swept to `capability_denied`, and moved all three from
+`test_undeclared_403_code_census.py`'s `UNDEFINED_CEILING` to its swept set — those entries had
+sat since 2026-09-11 with the note *"what this token needs is a row in its own Appendix A, not
+a local decision here"*, and item 47 is the ruling they were waiting for. We swept rather than
+held because the slot rule is explicit, and a seat that waits for a better code is
+non-conformant in the interim.
+
+### What upstream could rule
+
+1. **These are not 403 at all.** A statement that does not verify is arguably `400` — the
+   request carried an unverifiable statement — and then the default is `invalid_request`,
+   which is at least true. ⚠ This changes a **status**, which item 47 deliberately did not do,
+   so it is a bigger move than the sweep and we are not making it locally.
+2. **One IDENTITY row at 403** for *"a statement this operation validated did not verify"*,
+   covering all three sites.
+3. **Nothing** — `capability_denied` is accepted as the answer, and the *Authorization-path
+   code discipline* paragraph gains a sentence saying the reverse direction is permitted, so
+   the next reader does not file this again.
+
+We have no stake between (1) and (2). What we would like is for (3) to be explicit if it is
+the answer, because the current text reads as forbidding what the slot rule now requires.
+
+---
+
 ## SA-PY-102 — `EXTENSION-QUORUM` §6 says a `:publish` resource target names *"the tree binding location"*, which for `:update` and `:publish` is a path containing the hash of the entity the handler has not authored yet
 
 **Status:** **filed 2026-11-03**, routed in `ROUTING-2026-11-03-a`. Built the cohort's way

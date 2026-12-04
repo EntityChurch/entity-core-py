@@ -10,6 +10,144 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A CHAIN'S ROOT IS NOT AN AUTHORITY, AND IT TOOK THREE SEPARATE FINDINGS IN ONE ROUND
+  TO STOP BEING ONE HERE.**
+  *2026-11-04, companion items 55, 56 and 57. Enforcement points:
+  `lifecycle_applies`, `identity_is_authorized_revoker`, and the rows in
+  `tests/integration/test_companion_draft15_identity.py::test_the_root_grinding_control` and
+  `test_companion_draft16_identity.py::TestARevocationIsJudgedByTheReadersAnchor`.*
+  *"Only the quorum at the root of `target_cert`'s chain may do X"* is a rule three different
+  pieces of this module implemented, and it is **unsound for a reason that is one sentence
+  long**: a top-level `identity-cert` is K-of-N by its quorum and the key it certifies does
+  **not** sign it (§3.6), so **any quorum can certify any key** — and the chain walk is
+  existential (item 16), so the root is whichever chain the walk happens to find. **The root
+  is a claim anyone can add to.**
+  ⛔ The three instances: a recovery or retirement answered to its own `attesting` with nothing
+  tying `target_cert` to it (item 55, which reached the identity's **own agents** and revoked a
+  local peer→controller cap); `identity_is_authorized_revoker` walked the chain and took
+  `chain[-1].attesting`, so grinding a cert's content hash below the genuine one made the
+  attacker the revoker of everything beneath it (item 56); and a recovered cert stayed live, so
+  the lowest-hash tie-break answered the compromised key (item 57).
+  ⭐ **Arch's own first fix for item 55 WAS the root rule**, and its second adversarial review
+  broke it. The conformance anchor's cold read then found the third instance. *When a rule is
+  withdrawn, grep for every site that implements the withdrawn form* — the replacement is
+  `_anchor_for_handle`, and the thing to search for is not the item number but the construct:
+  `walk_attesting_chain(...)[-1]`.
+  ⚠ **The replacement is named, never walked**: one hop from the target, no fallback, because a
+  chain can pass through handles whose entries name different quorums.
+
+- ⭐⭐ **A SIDE EFFECT THAT *REMOVES* AUTHORITY MUST NEVER RUN BEFORE VERIFICATION, AND
+  "WE CAN UNDO IT LATER" IS TRUE OF EXACTLY THE OTHER DIRECTION.**
+  *2026-11-04, companion item 52 and go's `P-G-04c-2`. Enforcement point: phase 1 runs before
+  `_apply_post_validation_side_effects` on every creating path in `identity.py`; pinned by
+  `tests/integration/test_identity_v32.py::TestALocalCreateRunsPhase1AndKeepsItsBinding`.*
+  `create_attestation` applied its capability side effects unconditionally, under a comment
+  that is worth quoting because it is the whole defect: *"Safe pre-validation because these
+  caps are local-only — if the cert later proves invalid, consumers (`:process_attestation`)
+  will trigger the corresponding revocations."*
+  ⛔ **That is sound for ISSUING a capability and false for REVOKING one.** An issued cap is
+  withdrawn by the later refusal; a **revoked** cap has no compensating action and no consumer
+  un-revokes anything. So a foreign quorum's retirement — unverified, unanchored, and in a
+  request shape this handler refused one call later — permanently removed this peer's
+  peer→controller capability. **go measured it from outside and we could not see it from
+  inside**, because every local instrument was green.
+  ⭐ **The general form, worth applying to any deferred-validation argument:** *"a consumer
+  will fix it later"* is only available for effects that **grant**. Enumerate the side effects
+  of a pre-validation path and ask which of them a later refusal can reverse; the ones it
+  cannot are the ones that were never deferrable.
+
+- ⭐ **AN ANCHOR THE ATTACKER CAN SEED MUST NOT OUTRANK THE READER'S OWN TRUST ROOT, AND THE
+  OBVIOUS ORDER IS THE WRONG ONE.**
+  *2026-11-04, companion item 58 (`F204`). Enforcement point: `_anchor_for_handle` consults
+  `trusts_quorum` **first** for any handle that quorum certified; pinned by
+  `test_companion_draft16_identity.py::TestTheReadersOwnQuorumDecides`.*
+  Checking the cached contacts entry first and falling back to `peer-config`'s `trusts_quorum`
+  reads like defence in depth and is a takeover: item 54's stated cost is that **a thief who
+  holds h can seed an entry**, and recovery exists for exactly the case where h's key is
+  stolen. So the entry refuses the legitimate quorum's recovery and admits the thief's — **at
+  the identity's own agents.** go shipped that order; this seat would have.
+  ⚠ **The specific-to-general lookup is the trap.** *"Prefer the more specific anchor"* is a
+  good instinct everywhere except where the specific one is the thing an attacker can write.
+  ⛔ **And the lookup that decides this must read DEFAULT liveness**: asking *"did Q certify
+  this handle?"* must not ask *"…and has that cert since been recovered?"*, or it calls the
+  very predicate whose answer it is computing. Relayed by go as item 58's recursion trap, and
+  the shape to remember is that **an authority question asked about a key is older than
+  anything that has since happened to that key.**
+
+- ⚠ **ITEM 57'S "NO `enumerate_live_*` WALK RETURNS IT" HAS ONE READER WHOSE POLARITY IS
+  INVERTED, AND OBEYING IT THERE WEAKENS A CHECK.**
+  *2026-11-04, filed as `SA-PY-109`. Enforcement point: the omission is stated in
+  `_live_top_level_controllers_for_quorum`'s docstring, and the divergence is routed.*
+  Every other reader of *live* in `identity.py` asks *may this confer authority*, and item 57
+  removes an ended cert so it confers nothing. §9.2's operational-key confinement asks the
+  opposite — the set it builds is of signers **forbidden** under `public/` — so filtering ended
+  certs there **permits** a signature the peer currently refuses. We kept refusing and filed
+  the reading.
+  ⭐ **The general rule this earns: before applying a rule phrased as *"X is no longer
+  returned as live"*, check each caller's polarity.** A rule written for readers that grant
+  will, applied to a reader that forbids, quietly open the thing it was written to close.
+
+- ⭐⭐ **A REQUIREMENT SPLIT ACROSS TWO FUNCTIONS GETS BUILT IN THE ONE THE ROW NAMES, AND THE
+  OTHER HALF READS GREEN ON EVERY INSTRUMENT — INCLUDING A ROW THAT IS TELLING THE TRUTH.**
+  *2026-11-04, companion item 46 (DRAFT 14 round). A live security hole. Enforcement point:
+  `tests/integration/test_companion_draft14_quorum.py::TestACachedAnchorIsItsHandles`, four
+  rows driving the **seeding** side, plus the `attesting` comparison in
+  `entity_handlers.identity._verify_recovery_against_cached_publish`.*
+  IDENTITY §9.4's compromise-recovery anchor has two halves: one function **populates**
+  `contacts/{hex(handle)}/quorum-publish` and another **reads** it. The reading half was built
+  here, was fail-closed on a cache miss, and was pinned by a row — last round's tracker
+  recorded it as *"already conformant … pinned by a row so *already right* is a claim"*, and
+  every word of that was accurate. ⛔ **The populating half, twenty lines up the same file,
+  keyed its entry by the arriving publish's own `published_handle` and checked nothing else.**
+  No test that the publishing quorum was the handle's, no set-once, no chain rule. So Mallory's
+  quorum publishes with Alice's handle, a contact that has not yet cached Alice seeds
+  **Mallory's** snapshot, and §9.4 validates Mallory's recovery rotation of Alice's handle
+  against it. **The anchor that exists to stop a takeover performed one.**
+  ⚠ **Why no instrument saw it.** The row covering §9.4 passes, because §9.4 is correct. The
+  claim *"item 46 is conformant here"* would have been written by anyone checking the way we
+  checked. A grep for the requirement's noun finds the function that reads it. **Absence of a
+  check is only findable by enumerating the condition's SIDES, not its mentions.**
+  ⭐ **Compare go, which had the easier version**: no seeding function at all (a TODO) and §9.4
+  unbuilt, with *"two comments claiming it was validated via §9.4 fail-closed."* go's lesson is
+  *a comment can say a MUST runs when nothing implements it* — findable by opening the
+  function. **Ours is not findable by opening a function, because the function you would open
+  is right.**
+  **The rule: when a requirement states a condition over two entities or two functions —
+  *"seeded only when the contact holds a cert"*, *"validated only against a publish whose
+  `attesting` is the recovery's"* — write down both sides before claiming either, and drive
+  each with its own row.** Arch stated this one in terms (*"the condition is checked when
+  either entity arrives, in either order"*) and the *either order* clause is itself a third
+  side that needed its own row.
+
+- ⭐⭐ **`check_caller_permission` APPEARED NOWHERE IN `identity.py`, SO EVERY PATH THAT HANDLER
+  DERIVES WAS BOUND WITH THE CALLER'S AUTHORITY NEVER CONSULTED.**
+  *2026-11-04, companion item 45, core §6.8 row 1 (landed for rounds). Enforcement point:
+  `entity_handlers._common.check_caller_path_in`, the one site all four derived writes go
+  through, plus
+  `tests/integration/test_companion_draft14_quorum.py::TestTheFrameOfAComposedWrite`.*
+  An attestation's §5.3 tier path, a revocation's canonical path and `publish_attestation`'s
+  new path each contain the hash of an entity the handler itself authors — so **no caller can
+  name them and dispatch never saw them**, which is exactly row 1's case: *"derivation is not
+  the discriminator."* The grep that finds this is one line and nobody had run it.
+  ⚠ **The frame is the NAMESPACE OWNER'S, not the serving handler's.** IDENTITY
+  `create_quorum`'s quorum entity is checked as **`system/quorum` `create`**, never as
+  `system/identity` `create_quorum` — *"IDENTITY's surface is a route to QUORUM's authority,
+  not a second grant of it. Otherwise a grant on an IDENTITY operation would create quorums
+  that QUORUM's own grants do not reach."* go shipped the wrong frame and had it corrected;
+  **having no check at all meant there was no wrong frame to correct, which is not the better
+  position.**
+  ⛔ **And the serve bound's absence was justified by the condition rather than by an
+  exemption.** `system/identity`'s `builtin_scopes` entry read *"its attestation and revocation
+  cascade write the tree directly, **under the caller's authority**; it makes no
+  sub-dispatch"* — and *under the caller's authority* is precisely what row 1 governs. With no
+  `max_scope` the row-1 ceiling is the empty own grant, which admits nothing, so adding the
+  checks without the declaration refuses every `create_attestation`. **Third seat to hit that
+  trap at a different item** (rust on 44, go on 45, here on 45 from the other side).
+  **The grep that would have found it: `grep -L check_caller_permission` over every handler
+  that binds a path it derives.** A handler with derived writes and no permission call is the
+  shape, and *"writes under the caller's authority"* in its own documentation is the phrase
+  that marks it.
+
 - ⭐⭐ **PY HAD NO KEEPER ON THE SYNC PATH AT ALL, AND THE ROW WE REPORTED AS *ITEM 34 BUILT*
   DROVE THE CREATING-OPERATION KEEPER INSTEAD. A MERGED, CORRECTLY SIGNED `quorum-update`
   BOUND FINE AND THE QUORUM NEVER ROTATED.**

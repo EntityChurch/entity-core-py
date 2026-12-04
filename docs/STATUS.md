@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-03 · public: v0.8.0 (master)_
+_Updated: 2026-11-04 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-03 at `5907 passed, 81 skipped in 143.05s`, 0 failures.** The skips are
+measured 2026-11-04 at `5978 passed, 81 skipped in 145.28s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,366 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A lifecycle event answered to nobody, a chain's root was an authority three times over, and a rule we told the cohort was built sat one line under an early return (2026-11-04, DRAFT 15 + 16 · C 11 · D 4)
+
+**The signature companion's DRAFT 15 and DRAFT 16 are built in one round — items 49 through
+60 — which closes the companion's scope.** Arch's own §0 says so: a finding that one of items
+1–60 is wrong *as written* reopens it, and anything else goes to IDENTITY's or QUORUM's own
+revision. This is the last round where a companion item number is something this seat is
+catching up to.
+
+**Eleven items. Five were live security defects here, one was a requirement with a constant
+named after it and no caller, and one was a rule this seat had told arch it already had.**
+
+### The hole that reached the identity's own agents (item 55)
+
+⛔⛔ **`identity_topology_for` judged a recovery or a retirement K-of-N over its own
+`attesting` quorum, and nothing tied `target_cert` to that quorum.** §3.6 step 5 skips the
+chain walk when the attesting party is a quorum, so there was no check anywhere: quorum Q′
+signs a retirement naming the victim's controller cert, it verifies over **Q′'s own** set,
+inherits the target's function under §4.3, and the side effect **revokes this peer's local
+peer→controller capability for the victim's key.**
+
+**go measured that at this seat from outside**, with
+`identity_d15_a_retirement_by_another_quorum_revokes_no_cap`, and asked us to find the door
+before building anything else (`P-G-04c-2`). It was the **create path**:
+`_handle_attestation_write` applied cap side effects unconditionally, under a comment that
+said doing so pre-validation was *"safe … because consumers will trigger the corresponding
+revocations."*
+
+⭐ **That sentence is the finding.** It is sound for **issuing** a capability — a later
+refusal withdraws it — and false for **revoking** one, because nothing un-revokes. The
+asymmetry meant a foreign quorum's retirement needed no verification, no anchor, and not even
+the right request shape: py answered `400 invalid_request` to go's `process_attestation` call
+**and the capability was already gone.** The operation that was never meant to be the
+authority did the damage; the one that *is* the authority answered an error.
+
+### A chain's root is not an authority, and it took three rounds to stop being one
+
+The round's shape is one mistake found three times, by three different readers, in three
+places:
+
+| where | found by | what |
+|---|---|---|
+| a recovery or retirement (item 55) | arch's **second** adversarial review of its own draft rulings — which broke the **first** review's fix | *"the quorum at the root of the target's chain"* was arch's own first answer, and a quorum can certify any key, so Q′ ends a chain at Q′ wherever a link is a key |
+| a revocation (item 56) | `entity-core-keystone`'s **cold read** — the fourth reader of the final wording and the first who did not help write it | `identity_is_authorized_revoker` still walked the chain. Grind a content hash below the genuine cert and ATTESTATION §5.1's existential walk ends every agent cert at the attacker |
+| a recovered key (item 57) | the same cold read | a recovery carries `target_cert`, not `supersedes`, so the recovered cert stayed **live** and the lowest-hash tie-break answered the compromised key |
+
+⭐⭐ **The cold read is the control this cohort did not have, and it worked exactly as
+designed.** Two reviews of the same text by people who had written it found items 54 and 55;
+a reader who had not found three more in one pass. Items 56, 57 and 60 are all **pre-existing
+holes in the landed text**, and two of the three were live here.
+
+### The one we reported as built and had not built (item 49)
+
+⛔⛔ **Found while wiring item 55, in our own code, one line from where we were working.**
+§9.4's cached-anchor check for a recovery sat in front of an early `return True`, so it
+**replaced** the current-set K-of-N instead of being added to it. Item 49 is explicit — *"§9.4
+is added to phase 1. It does not replace it"* — and **arch's ruling table records "py concurs
+as built."** We did concur. We were wrong about our own control flow.
+
+What it cost is exactly what item 49 describes: a contact that holds a `quorum-update`
+retiring set S and still caches a publish naming S accepted **S's** recovery of the handle.
+Item 41's retired-set attack, moved to §9.4, live here — and there was a row asserting the
+behaviour that is now withdrawn.
+
+⚠ **The lesson is not *check your work*.** Last round this file recorded *"a requirement split
+across two functions gets built in the one the row names."* This is the next shape along: **a
+seat's own answer to *"do you have this?"* is produced by reading the intent, and the intent
+was right.** The discriminator was five lines of control flow, and nothing but opening the
+function would have found it. *When a cohort asks whether a rule is built, the honest answer
+cites the branch, not the design.*
+
+### A constant named after a side effect nobody applied (item 54)
+
+**`HANDLER_ID_UPDATE_HANDLE_CACHE_TO` existed, was named in the §6.3 dispatch table, and
+nothing called it.** So after a verified handoff or an applied recovery the contacts entry
+stayed keyed to the **old** handle, and every later lifecycle event for the new handle found
+no anchor and was refused fail-closed — a silent denial, which is the failure mode this
+companion keeps turning up.
+
+That is the same class as go's §3 from the DRAFT 14 round (*"there was none — a TODO"*) and as
+this seat's own half-built §9.4, and it now has a third shape worth naming: **a requirement
+can read as built because something is named after it.**
+
+### What else moved
+
+- **Item 54 withdraws item 46, which this seat shipped one round ago.** A publish seeds an
+  empty entry only where **h itself signed** it — the cert condition proved Q's claim about h
+  and nothing about h. It was also **too strong**: a four-key identity's identifier cert is
+  internal, so no contact holds it and a four-key identity could never seed at all.
+- **Item 52** puts phase 1 on every local create and gives every verification failure one
+  code, `400 attestation_not_verified` — **reversing** last round's sweep onto `403
+  capability_denied`, which we filed as `SA-PY-106` while complying. Arch ruled the filing's
+  way, same day.
+- **Item 59** makes `process_attestation`'s request its stored path. All three seats had
+  invented a different shape; ours cost go's gate the ability to measure item 55 at all.
+- **Items 50, 51, 53, 58, 60** — a revoked publish is no head and a dead anchor is kept; a
+  move checks the path it leaves and reads it from where the entity *is bound*, not from a
+  `properties.mode` a move never rewrites; `404 quorum_not_found` becomes IDENTITY's own code
+  and retires our `BORROWED` ledger entry; the reader's own quorum outranks a contacts entry
+  for a handle it certified; *handle-bearing* is function **and** path.
+
+### Measured
+
+**`make test`: `5978 passed, 81 skipped in 145.28s`, exit 0** — the canonical containerized
+gate at this cut. A local `uv run pytest tests/ --ignore=tests/interop` reports `5997 passed`,
+and both are right for the reasons `AGENTS.md` gives.
+
+⭐⭐ **And the cohort gate is `REAL_EXIT=0`** — `./scripts/validate-complete.sh python` from
+go's tree at `e0d4a23`, py at `868ce56`, ten of twelve passes run and every one exits 0; pass 7
+(multi-peer) is `238 · 236 P · 1 W · 0 F · 1 S`. **All six of go's DRAFT 15/16 rows pass**,
+including the five that were red against this seat at `0a9e0d1`.
+
+⚠ **That is the THIRD run, and the first two are part of the result.** Run 1 was not a valid
+measurement at all and is reported as such rather than quoted: the tree moved under it, and
+peer-manager builds the image from the working tree, so its twelve passes measured three
+commits and a dirty tree while the summary read like one run. Run 2, clean at one commit, had
+two rows left. Run 3 is the number. **Each failed for a different cause** — go's own rule, now
+holding for the third round.
+
+⛔⛔ **The cohort gate found a conformance defect no local instrument could, and the reason is
+structural.** `revoke_attestation` authored a revocation carrying `properties.target_cert`;
+`EXTENSION-ATTESTATION` §4.4 gives the entity as a literal and it has no such field, because a
+revocation's target is `attested`. The extra property changed the **content hash**, so every
+signature a conforming caller computes was over a hash this peer never authored — and **every
+local fixture built its revocation with the same helper the handler used**, so fixture and
+implementation agreed and the suite was green. *A fixture that constructs its expectation the
+way the implementation constructs its answer cannot disagree with it.*
+
+**One field, eight red rows**, each reading as a different defect: two `revoke_attestation`
+calls at `400`, the five `quorum_revocation_counts_*` rows **downstream** of them (configure,
+the controller walk, the resolved signer set, ROLE recognition — all correctly reporting a live
+certificate because the revocation was never bound), and
+`encryption.cert_lifecycle_tier_c`.
+
+**48 new rows across three new files** — 25 for DRAFT 15, 19 for DRAFT 16, 4 for the
+dispatch-table gate — plus the DRAFT 14 and v3.2 rows this round had to invert. **Every new
+rule was confirmed red against a planted defect of the rule it names**: twenty-three plants,
+one at a time, each required to redden its own row and nothing else, including both fixture
+traps the cohort relays (Q′'s cert must sort **first**; a recovery must sort **above** its
+target). Three plants found rows that were green for the wrong reason and are recorded in the
+rows themselves:
+
+- a carried cert that *"would verify"* did not, so a params-preference defect survived;
+- a DRAFT 14 arm refused a hostile publish via item 41's **fork** rule rather than item 54's
+  signature, because two unlinked first publishes are two heads;
+- item 51's same-mode no-op has **no observable difference at this seat** — phase 3 already
+  guarded the destructive unbind and `emit` suppresses a same-hash event — so the row says so
+  rather than pretending to drive it.
+
+### Filed, not settled
+
+**`SA-PY-108` … `SA-PY-112`**, all routed this round. Three are compositions of two ruled
+items that nobody has read together: `process_attestation`-as-an-operation is a **third** case
+for §6.3 phase 2a and item 52 ruled two (so a caller can delete a legitimately bound
+attestation by asking during a sync window); item 55's one-hop entry plus item 60 means **no
+agent-cert removal reaches a contact in the four-key shape**; and item 54's signature-as-
+evidence lost item 46's *either order* property, so a signature arriving after its publish has
+no trigger. `SA-PY-109` is the one place this round we did **not** do what an item says — item
+57's literal reading would *permit* a retired controller's signature under `public/`, because
+§9.2's confinement set has the opposite polarity to every other reader of *live*.
+
+## Any quorum could seed any handle's trust anchor, IDENTITY checked no caller against the paths it derives, and the half that was built had a row telling the truth about it (2026-11-04, DRAFT 14 · C 11 · D 4)
+
+**The signature companion's DRAFT 14 is built — items 41 and 44 through 48 — with core C
+DRAFT 11 and D DRAFT 4.** Arch's worklist for this seat (its §5b, relayed by go as
+`P-G-03g-1`) had five *build* or *check* columns. **Four were live defects or requirements
+never built here, two of them security holes**, and the fifth — item 48, which arch asked us
+to check *first* — holds, but for a reason narrower than we would have claimed.
+
+### The security hole: a cached anchor belonged to whoever claimed it (item 46)
+
+⛔⛔ **`_seed_quorum_publish_cache` keyed its entry by the arriving publish's own
+`published_handle` and checked nothing else.** No test that the publishing quorum was the
+handle's, no set-once, no chain rule. So Mallory's quorum Qm publishes with
+`published_handle` = Alice's handle; a contact that had not yet cached Alice seeds **Qm's**
+snapshot at `contacts/{hex(Alice)}/quorum-publish`; and §9.4 then validates Qm's
+compromise-recovery rotation of Alice's handle against it. **The anchor that exists to stop a
+takeover performed one.**
+
+⭐ **Arch found this by reviewing item 41's own DRAFT 14 rule. No implementation reported it,
+and arch said so plainly: *"We have not read any seat's `seed_contacts_cache` for this. Check
+yours. If it seeds by handle alone, it is open today, independent of this round."*** It did,
+and it was.
+
+⛔⛔ **The part that is ours to learn is the SHAPE, not the hole: our §9.4 half WAS built, was
+fail-closed, and was pinned by a row that told the truth.** Last round's tracker entry reads
+*"**already conformant** — `_verify_recovery_against_cached_publish` reads the snapshot as
+written and passes no resolver. … **Pinned by a row so *already right* is a claim**."* All of
+that was accurate. Twenty lines away in the same file, the function that *populates* the thing
+§9.4 reads had no check at all, and no row looked at it.
+
+**Compare go, which reported the inverse at its own seat** (its `-11-03-h` §3): there
+`seed_contacts_cache` did not exist — a TODO — and §9.4's check was not built either, while
+**two comments claimed it ran "via §9.4 fail-closed."** go's conclusion is the one to carry:
+*"a comment, a handoff or a spec-conformance table can say a MUST runs when nothing implements
+it."*
+
+⚠ **And ours is the harder version of go's.** An absent function with lying comments is
+findable by opening the function. A requirement **split across two functions**, where the
+consuming half is built and rowed and the producing half is not, reads green on every
+instrument there is — the row passes, the claim in the tracker is true, and the sentence *"item
+46 is conformant here"* would have been written by anyone checking the way we checked. ⭐ **The
+rule this earns: when a requirement names a condition over two entities or two functions,
+enumerate both sides before claiming either.** The entry went to
+`AUTHORIZATION-AND-CAPABILITIES.md`; what makes it a check rather than prose is the row that
+now drives the **seeding** side with a hostile quorum that **shares the victim's signer key**,
+so K-of-N cannot refuse it first and only the `whose` comparison can.
+
+### The takeover DRAFT 13 was open to, closed by declining go's own recommendation (item 41)
+
+⛔ **DRAFT 13 judged a superseding publish over its predecessor's snapshot whether or not the
+predecessor verified.** So a retired set whose keys leaked forges a first publish naming
+itself, then a successor of it naming any set at all: a reader new to the quorum **rejects the
+parent** (it is not the current set) and **accepts the child**, because the forged parent's
+snapshot signed it. Live here, live everywhere, reported by nobody.
+
+A publish now verifies only if it is **anchored** (its signers as a set and its threshold equal
+`current_signer_set` at the reader's `as_of`, **and K of that set sign it**) or **continuing**
+(it supersedes a publish that itself verifies and the quorum has not revoked, and K of that
+predecessor's snapshot as written signs it). **Two heads are a fork and determine nothing** —
+fired on two *heads*, not on two differing sets, so heads naming the same set do not read as
+agreement.
+
+⭐ **The process note worth more than the item: go recommended the rule that would have kept
+this hole open, and arch declined it using go's own argument against go's own first lean.**
+*"A set the chain has replaced can sign a statement claiming any moment and any chain position,
+and nothing a reader holds contradicts it."* A seat that writes down the argument against its
+own preference hands the next reader the tool to overrule it.
+
+⚠ **One DRAFT 13 row of ours asserted the rule DRAFT 14 withdraws**, and it is amended in
+place with the old assertion kept, inverted, as the control — because that input is the one
+whose answer moved, and a round that deletes it loses the only row that can tell the two drafts
+apart.
+
+### IDENTITY had zero caller-path checks, and a composed write is checked in its owner's frame (item 45)
+
+⛔ **`check_caller_permission` appeared nowhere in `identity.py`.** Every path the handler
+derives — an attestation's §5.3 tier path, a revocation's canonical path,
+`publish_attestation`'s new path — contains the hash of an entity the handler itself authors,
+so no caller can name it and **dispatch never saw it**. Core §6.8 row 1 has been landed for
+rounds: *"derivation is not the discriminator."* A fail-open against a rule nobody had applied
+here.
+
+⚠ **go shipped the wrong *frame*; we shipped no *check*.** go's `create_quorum` checked the
+composed quorum path as `system/identity` `create_quorum`, which arch corrected: the frame is
+the **namespace owner's**, so it is `system/quorum` `create`. *"IDENTITY's surface is a route
+to QUORUM's authority, not a second grant of it. Otherwise a grant on an IDENTITY operation
+would create quorums that QUORUM's own grants do not reach."* Having no check at all meant
+there was no wrong frame to correct — which is not the better position.
+
+⚠ **And `system/identity` had no serve bound, on a reason that was the condition rather than an
+exemption.** Its declaration read *"its attestation and revocation cascade write the tree
+directly, **under the caller's authority**; it makes no sub-dispatch"* — and *under the
+caller's authority* is precisely what row 1 governs. With no bound the row-1 ceiling is the
+empty own grant, which admits nothing, so adding the checks without the declaration would have
+refused every `create_attestation`. That is the trap rust hit on item 44 and go hit on item 45,
+reached here from the third direction.
+
+### Item 44: the comparison refused what our own fixtures were sending
+
+**`:update`/`:publish`'s single effective target is `system/quorum/{hex(params.quorum_id)}`,
+and anything else is `400 invalid_request`.** All three seats required a target and compared
+none, so a handler could act on Q while dispatch authorized Q′.
+
+⛔ **Two test helpers here existed only to defeat that.** `_expected_update_path` and
+`_expected_publish_path` reproduced the handler's `make_attestation` call byte for byte so a
+row could pre-compute the **event** path, under a docstring that said so: *"mirror the
+handler's canonicalization to pre-compute the path callers must pass as resource_targets."*
+Item 44's rule is that **no caller can be asked to do that**. ⭐ **A helper whose only purpose
+is to let a test do what no real caller can do is the tell**, and it stood for rounds because
+it worked. Both deleted; five call sites now pass the path a caller already holds. go's gate
+row had the same defect and go's own comparison caught it.
+
+### Item 47: sixteen spellings, and the one gap another seat measured
+
+**QUORUM gains `404 quorum_not_found` and `400 quorum_resolver_unavailable`; IDENTITY gains a
+table that adds no code, and everything outside it falls back to its status's default.**
+Sixteen spellings left `identity.py`.
+
+**`:verify` now answers an unavailable resolver as a read** — `200 {valid: false, signed_by:
+[], reason: "quorum_resolver_unavailable"}` — where it refused `400`. That was go's one
+item-47 finding against this seat, and it is the second instance of a shape item 38 set for
+`quorum_chain_forked`: *two operations, two answers, one condition.* Two instances make it the
+operation's rule rather than a carve-out.
+
+⚠ **Two of the resulting codes say the wrong thing and are routed rather than swallowed.**
+`SA-PY-106`: a K-of-N signature failure now lands on `capability_denied`, telling a caller to
+look at its capability when nothing was denied to it — core forbids the *mirror* of this and is
+silent on this direction. `SA-PY-107`: an absent `trusts_quorum` falls to `handler_not_found`,
+whose core definition is *no handler is registered at the resolved path*, which is false of the
+response. Both swept/built as ruled meanwhile, because a seat holding out for a better code is
+non-conformant in the interim.
+
+⭐ **And three ledger entries retired to zero on their own terms.** `identity_verification_
+failed`, `quorum_publish_validation_failed` and `quorum_update_validation_failed` had sat in
+`test_undeclared_403_code_census.py`'s `UNDEFINED_CEILING` since 2026-09-11 under the note
+*"what this token needs is a row in its own Appendix A, not a local decision here."* That is
+what arrived. `cap_issue_failed` left the 500 ledger the same way. **A ledger that names what
+it is owed gets paid.**
+
+### Item 48 holds — and the reason is narrower than we would have claimed
+
+Arch ruled `SA-PY-105` **conforms**, and then named the condition we had not stated: *"the 'no
+suspension point' condition is necessary but **not sufficient**. A hook the bindings trigger is
+a reader."* Our filing had argued the suspension point and stopped there.
+
+**Traced rather than reasoned about** (A1). `_handle_merge`'s bind loop calls `emit_hash` →
+`_dispatch`, which has two phases: phase-1 internal hooks run **synchronously**, phase-2
+subscriptions go through `loop.create_task` and cannot run before the keep given DRAFT 13's
+no-`await` row. `process_attestation` is reachable only as an explicit operation — no hook and
+no listener calls it — so item 48's named attack is not open here.
+
+⚠ **But it holds by the REGISTRATION SET, not by construction, and that distinction is the
+round's smallest useful finding.** Eleven synchronous hooks run inside the bind loop and seven
+match every URI. Any extension can add a twelfth. ⭐ **The gate that found two hooks our
+source grep had missed** (`quorum/cache-invalidation` and `compute/reactive`) is now a ledger:
+each hook carries the reason it is not a reader, and an unledgered one fails. ⚠ The honest
+entry is `quorum/cache-invalidation`'s — it **does** fire on a merged `quorum-update`, and it
+is admissible only because **item 30 removed its judgement a round before item 48 named the
+hazard**. We are clear there by an earlier ruling, not by foresight.
+
+### Measured
+
+**`make test` at `5927 passed, 81 skipped in 141.25s`, exit 0** (+20 rows on the DRAFT 13
+baseline of `5907`; the 81 skips are unchanged and are the expected set). Local bare suite
+`5946 passed`. **Ruff delta 0** — `738`, the standing count.
+
+**Cohort gate — `validate-complete.sh python` at go `90f952a` (code `9029fec`),
+`POLL_PORT=19251 PI_PORT=19301`: `REAL_EXIT=0`, nine of eleven passes ran and every one is
+`0 F`.** Pass 1 `1843 · 1827 P · 15 W · 0 F · 1 S`, 1b `939 · 814 P · 11 W · 0 F · 114
+profile-keyed S`, 2 `55 · 55 P`, 3 `33 · 33 P` + `8 · 8 P`, 4 `2 · 2 P`, 6
+`1837 · 1820 P · 16 W · 0 F · 1 S`, 7 `232 · 230 P · 1 W · 0 F · 1 S`, 7b `5 · 5 P`. Pass 5 is
+a Go-only flag; pass 8 is `tls13`, which this seat does not build (`SA-PY-97`,
+substrate-blocked). **All five new DRAFT 14 rows pass, including the one changed verdict.**
+
+⭐ **First run, no re-runs — and last round took four.** That round's note reads *"each failure
+was a different cause, and only the last run is the number"*, and all three causes were the
+same shape: a check added without the serve bound or the fixture change it implies. This round
+both consequences were built in the same edit as the check, because **go's §2 trap list named
+them in advance.** First round where a relayed trap list prevented a re-run instead of
+explaining one afterwards.
+
+⚠ **Contention disclosed.** Another seat's `validate-complete.sh rust` was active on this box
+for part of the session (pid 1080808, `POLL_PORT=14451`). **We deferred our run until it
+cleared** rather than measure under it — the tenth-instance class
+`PEERS-PORTS-AND-THE-VALIDATOR.md` exists for, where a concurrent gate reddens a whole category
+in one burst and reads exactly like a peer defect. Ports chosen below 32768, per the
+sixth-instance finding where the harness stole its own port out of the ephemeral range.
+
+### Narrowed, not solved: `local_files.bisync_a_to_b`
+
+go reports this warning for a second consecutive run and calls it a pattern. **We have not
+root-caused it. The measurement adds an asymmetry go's report does not contain:** in one pass,
+between the same two peers, **B→A moves a file in 513 ms and A→B does not move one in 30 s** —
+where go's row allows 6 s and therefore reads as *"maybe it is slow."* So it is **not** a
+timeout threshold and **not** the sync transport in general; it is **directional, and the
+failing direction is the one where py originates.** That makes it ours, and the A-side write
+path in LOCAL-FILES is named as next round's work. ⚠ No mechanism is claimed — this seat has
+already once routed a hypothesis that fit the numbers perfectly (§4.10 (h)'s handshake rate)
+and was wrong, and the rule from it stands: the asymmetry is evidence, the mechanism is not.
 
 ## A keeper that never ran, a publish nobody could verify, and a retention we had written down as having no end (2026-11-03, DRAFT 13 · C 10 · D 3)
 

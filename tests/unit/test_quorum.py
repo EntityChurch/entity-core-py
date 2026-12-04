@@ -451,41 +451,19 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-def _expected_update_path(quorum_id: bytes, new_signers, new_threshold, supersedes=None) -> str:
-    """Mirror the handler's canonicalization to pre-compute the path
-    callers must pass as resource_targets per SI-7/SI-22."""
-    att = make_attestation(
-        attesting=quorum_id, attested=quorum_id,
-        properties={
-            "kind": KIND_QUORUM_UPDATE,
-            "new_signers": new_signers,
-            "new_threshold": new_threshold,
-        },
-        supersedes=supersedes,
-    )
-    return quorum_event_path(quorum_id, att.compute_hash())
-
-
-def _expected_publish_path(
-    quorum_id: bytes, signers, threshold,
-    *, published_handle=None, properties=None, supersedes=None,
-) -> str:
-    props = {
-        "kind": KIND_QUORUM_PUBLISH,
-        "signers": signers,
-        "threshold": threshold,
-    }
-    if published_handle is not None:
-        props["published_handle"] = published_handle
-    if isinstance(properties, dict):
-        for k, v in properties.items():
-            if k not in props:
-                props[k] = v
-    att = make_attestation(
-        attesting=quorum_id, attested=quorum_id,
-        properties=props, supersedes=supersedes,
-    )
-    return quorum_event_path(quorum_id, att.compute_hash())
+# ⛔ **`_expected_update_path` and `_expected_publish_path` are DELETED, and
+# what they were is the finding.** Each one reproduced the handler's
+# `make_attestation` call byte for byte so a fixture could pre-compute the
+# event path and pass it as `resource_targets`; the first one's docstring said
+# so — *"mirror the handler's canonicalization to pre-compute the path callers
+# must pass."* **Companion item 44 rules that no caller can be asked to do
+# that**: *"an operation's resource names a path the caller can compute before
+# the call"*, and for `:update`/`:publish` that is the quorum's own path. A
+# helper that only exists to let a test do what no real caller can do was the
+# tell, and it stood here for rounds because it worked.
+#
+# go's `quorum_update` gate row sent the event path too, and go's own
+# comparison refused it (go `ROUTING-2026-11-03-g` §2).
 
 
 class TestResolverDepthAndCycle:
@@ -767,7 +745,7 @@ class TestCacheInvalidation:
         current_signer_set(q_id, ctx.handler)
         assert ctx.quorum_ext.cache_lookup(q_id) is not None
 
-        ctx.handler.resource_targets = [_expected_update_path(q_id, [h1, h2], 2)]
+        ctx.handler.resource_targets = [quorum_entity_path(q_id)]
         result = _run(quorum_handler(
             "system/quorum", "update",
             {"data": {
@@ -1063,7 +1041,7 @@ class TestUpdateHandler:
         _, h2 = _make_signer(422)
         q_id = _bind_quorum(ctx.pathway, [h1], 1)
 
-        ctx.handler.resource_targets = [_expected_update_path(q_id, [h1, h2], 2)]
+        ctx.handler.resource_targets = [quorum_entity_path(q_id)]
         result = _run(quorum_handler(
             "system/quorum", "update",
             {"data": {
@@ -1123,9 +1101,7 @@ class TestPublishHandler:
         _, h1 = _make_signer(451)
         q_id = _bind_quorum(ctx.pathway, [h1], 1)
 
-        ctx.handler.resource_targets = [_expected_publish_path(
-            q_id, [h1], 1, published_handle=h1,
-        )]
+        ctx.handler.resource_targets = [quorum_entity_path(q_id)]
         result = _run(quorum_handler(
             "system/quorum", "publish",
             {"data": {
@@ -1150,7 +1126,7 @@ class TestPublishHandler:
         q_id = _bind_quorum(ctx.pathway, [h1], 1)
 
         # Initial publish.
-        ctx.handler.resource_targets = [_expected_publish_path(q_id, [h1], 1)]
+        ctx.handler.resource_targets = [quorum_entity_path(q_id)]
         first = _run(quorum_handler(
             "system/quorum", "publish",
             {"data": {
@@ -1163,9 +1139,7 @@ class TestPublishHandler:
         # Supersede: the new publish carries the new (post-update)
         # signers; the structural rule allows it because there's a
         # supersedes pointer.
-        ctx.handler.resource_targets = [_expected_publish_path(
-            q_id, [h1, h2], 2, supersedes=prev_hash,
-        )]
+        ctx.handler.resource_targets = [quorum_entity_path(q_id)]
         second = _run(quorum_handler(
             "system/quorum", "publish",
             {"data": {
@@ -1211,7 +1185,20 @@ class TestVerifyHandler:
         ))
         assert result["status"] == 404
 
-    def test_verify_resolver_unavailable_propagates(self):
+    def test_verify_with_no_resolver_answers_a_read_not_a_refusal(self):
+        """`:verify` answers an unavailable resolver as a **read** — companion
+        item 47: *"`200 {valid: false, signed_by: [], reason:
+        "quorum_resolver_unavailable"}`, the second value of `reason`, because
+        no set is determined."*
+
+        ⚠ **This row asserted `400` and that was go's one item-47 finding
+        against this seat.** The 400 is still right for `:update`/`:publish`,
+        which need the set in order to act — item 47 puts it in QUORUM's table
+        for exactly them. `:verify`'s whole answer is *does this verify*, and
+        *no set is determined* answers that question rather than declining to.
+        Second instance of the shape `quorum_chain_forked` established (item
+        38), which is what makes it the operation's rule and not a carve-out.
+        """
         ctx = _make_ctx()
         _, h = _make_signer(481)
         q_id = _bind_quorum(
@@ -1224,9 +1211,11 @@ class TestVerifyHandler:
             }},
             ctx.handler,
         ))
-        assert result["status"] == 400
+        assert result["status"] == 200
         data = result["result"]["data"]
-        assert data["code"] == "quorum_resolver_unavailable"
+        assert data["valid"] is False
+        assert data["signed_by"] == []
+        assert data["reason"] == "quorum_resolver_unavailable"
         assert data["mode_name"] == "future-mode"
         assert RESOLUTION_CONCRETE in data["available_modes"]
 

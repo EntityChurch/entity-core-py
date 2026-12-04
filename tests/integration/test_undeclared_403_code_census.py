@@ -137,9 +137,28 @@ UNDEFINED_CEILING = {
     "no_identity": (5, "compute — the impure-op signer check"),
     "delegate_excluded": (2, "role"),
     "builtin_override_prohibited": (1, "handlers — §6.2 register"),
-    "identity_verification_failed": (1, "identity"),
-    "quorum_publish_validation_failed": (1, "identity"),
-    "quorum_update_validation_failed": (1, "identity"),
+    # ⭐ **THREE entries retired to zero by companion item 47, and this is the
+    # ledger paying off exactly as designed.** `identity_verification_failed`,
+    # `quorum_publish_validation_failed` and `quorum_update_validation_failed`
+    # sat here from 2026-09-11 with the note *"what this token needs is a row
+    # in its own Appendix A, not a local decision here"* — and that is what
+    # arrived. Item 47 fixes IDENTITY's §6 error-code table (`403` carries
+    # `scope_exceeds_authority` and nothing else) and rules that **every other
+    # spelling falls back to its status's default**. All three are swept to
+    # `capability_denied` and listed below.
+    #
+    # ⚠ **They are deleted, not set to `(0, …)`** — this ledger's own rule:
+    # *"an absent entry is a hard zero, not an unwatched code."*
+    #
+    # ⚠ **And the sweep is a semantic loss this seat is routing rather than
+    # hiding.** A K-of-N signature failure is not a §5.2 authorization DENY,
+    # so `capability_denied` tells a caller to look at its capability when the
+    # fact is that a statement did not verify. Core's own *Authorization-path
+    # code discipline* paragraph forbids a catch-all **on** that path, and this
+    # is the mirror case: a non-authorization refusal landing on the
+    # authorization default. Filed for arch (`SA-PY-106`); swept meanwhile,
+    # because the slot rule is explicit and a seat holding out for a better
+    # code is a seat that is non-conformant in the interim.
     # ⭐ **Two entries RETIRED to zero, and both left the 403 slot upward.**
     # `stale_request` and `replay_detected` each had one undefined 403 site in
     # REGISTRY. R-1 (arch §4, relayed by go `-06-c` §1) ruled them onto
@@ -165,7 +184,16 @@ UNDEFINED_CEILING = {
 #: Swept 2026-09-11 and held at a hard zero. Unlike the ceiling above this is
 #: not a backlog: the condition has a code, in the owning tables, for this
 #: operation.
-SWEPT_SYNONYMS_OF_THE_403_ROW = frozenset({"forbidden"})
+SWEPT_SYNONYMS_OF_THE_403_ROW = frozenset({
+    "forbidden",
+    # Companion item 47: IDENTITY's table names only `scope_exceeds_authority`
+    # at 403, so these three fall back to the row's default. They differ from
+    # `forbidden` — their condition has no specific code anywhere, rather than
+    # one in the owning table — but the disposition is the same hard zero.
+    "identity_verification_failed",
+    "quorum_publish_validation_failed",
+    "quorum_update_validation_failed",
+})
 
 
 def _dict_get(node: ast.Dict, key: str) -> ast.expr | None:

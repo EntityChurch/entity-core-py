@@ -213,6 +213,31 @@ _declare(
            "grant stays empty: the authority is the caller's.",
 )
 
+_declare(
+    "system/identity", serves=True, own=[],
+    reason="⭐ **Every path IDENTITY binds for a caller is DERIVED** — §5.3's "
+           "tier paths, a lifecycle event's canonical path, "
+           "`publish_attestation`'s new path — each containing the hash of an "
+           "attestation the handler itself authors, so §6.8 row 1 applies to "
+           "all of them (companion item 45). ⛔ **This handler had ZERO "
+           "`check_caller_permission` call sites**, so until DRAFT 14 the "
+           "caller's authority over those paths was never consulted: a "
+           "fail-open against landed core, which go found by reading its own "
+           "`ext/identity` and arch then asked rust and py to check. It had "
+           "no serve bound because its entry reasoned that writing *under the "
+           "caller's authority* meant it needed none — and that is the "
+           "condition row 1 governs, not an exemption from it. ⚠ **With no "
+           "declaration the ceiling is the empty own grant, which admits "
+           "nothing**, so adding the checks without this line would refuse "
+           "every `create_attestation` — the trap rust hit on item 44 and go "
+           "hit on item 45. Its own grant stays empty: the authority is the "
+           "caller's. The bound also has to cover `system/quorum/*` under "
+           "`system/quorum` `create`, because `create_quorum` composes into "
+           "QUORUM's namespace and is checked in QUORUM's frame; the "
+           "serve-any-caller-path bound covers that by construction rather "
+           "than by a second entry.",
+)
+
 # --- the handlers that sub-dispatch, and therefore need authority -----------
 #
 # Each of these makes a dispatch of its own, so `ctx.handler_grant` is read as
@@ -393,7 +418,13 @@ for _pattern, _why in (
                           "caller's authority; see go's §4.2 ask about "
                           "whether a built-in's direct writes must be inside "
                           "its own grant."),
-    ("system/identity", "its attestation and revocation cascade write the tree directly, under the caller's authority; it makes no sub-dispatch."),
+    # `system/identity` is declared below, not here — its entry read *"its
+    # attestation and revocation cascade write the tree directly, under the
+    # caller's authority; it makes no sub-dispatch"*, which named the right
+    # fact and drew the wrong conclusion: *under the caller's authority* is
+    # precisely §6.8 row 1, and row 1's ceiling is the serve bound. With none,
+    # the ceiling is the empty own grant and every derived write refuses.
+    # Companion item 45. See its entry.
     ("system/role", "role derivation and the re-derive cascade write the tree directly; no sub-dispatch reads this grant."),
     ("system/attestation", "pure over the entity and signatures it is handed: it reaches no path of its own."),
     ("system/registry", "writes its own subtree directly."),

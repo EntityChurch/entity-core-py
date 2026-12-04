@@ -532,9 +532,8 @@ class TestVerifiedUpdateWalk:
         # The request's own view, as the dispatcher presents it — carried,
         # verified for this dispatch, and persisted nowhere unless kept.
         ctx.handler.included = {sig.compute_hash(): sig.to_dict()}
-        ctx.handler.resource_targets = [
-            quorum_event_path(q, expected.compute_hash()),
-        ]
+        # Item 44: the resource names the quorum, never the derived event path.
+        ctx.handler.resource_targets = [quorum_entity_path(q)]
         result = asyncio.run(
             quorum_handler(
                 "system/quorum", "update",
@@ -565,18 +564,13 @@ class TestVerifiedUpdateWalk:
         _bind_peer(ctx.pathway, f_kp)
         q = _quorum(ctx.pathway, [f_h], 1, salt=2061)
 
-        expected = make_attestation(
-            attesting=q, attested=q,
-            properties={
-                "kind": KIND_QUORUM_UPDATE,
-                "new_signers": [n_h],
-                "new_threshold": 1,
-            },
-        )
         ctx.handler.included = {}
-        ctx.handler.resource_targets = [
-            quorum_event_path(q, expected.compute_hash()),
-        ]
+        # Item 44: the resource names the quorum, never the derived event path.
+        # ⚠ The `expected` attestation this row used to build has gone with it:
+        # it existed only to pre-compute the event path, which is the mirroring
+        # of the handler's construction item 44 says no caller can be asked to
+        # do.
+        ctx.handler.resource_targets = [quorum_entity_path(q)]
         result = asyncio.run(
             quorum_handler(
                 "system/quorum", "update",

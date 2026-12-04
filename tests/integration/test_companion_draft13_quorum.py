@@ -197,13 +197,9 @@ def _publish_op(
     ctx: Ctx, quorum_id: bytes, signers: list[bytes], threshold: int,
     *, supersedes: bytes | None = None,
 ) -> dict[str, Any]:
-    """`quorum:publish`, with the resource target SI-7/SI-22 requires."""
-    expected = _publish_entity(
-        quorum_id, signers, threshold, supersedes=supersedes,
-    )
-    ctx.handler.resource_targets = [
-        quorum_event_path(quorum_id, expected.compute_hash()),
-    ]
+    """`quorum:publish`, with the resource target item 44 requires — the
+    **quorum's** path, which is the one a caller can compute."""
+    ctx.handler.resource_targets = [quorum_entity_path(quorum_id)]
     data: dict[str, Any] = {
         "quorum_id": quorum_id, "signers": signers, "threshold": threshold,
     }
@@ -537,6 +533,16 @@ class TestAPublishNamesKeys:
         """A superseding publish is judged K-of-N over its predecessor's
         `signers` **as written** (§3.3's pinning) — *"independent of
         intervening `quorum-update` events."*
+
+        ⚠ **AMENDED for DRAFT 14, and this row is where the one changed wire
+        verdict shows.** DRAFT 13 made the snapshot's signature *sufficient*:
+        clause 2 as it then stood judged a successor over its predecessor's
+        snapshot **whether or not the predecessor verified**. DRAFT 14 adds
+        *"a publish that verifies"*, and once U retires A the predecessor
+        stops verifying — so the link alone no longer carries the successor.
+        §3.3's republish is signed by **both** sets: the old snapshot (the
+        link) and C (the anchor). The old assertion is kept, inverted, as the
+        second control below, because it is the input whose answer moved.
         """
         ctx = _make_ctx()
         a_kp, a = _signer(14021)
@@ -557,9 +563,15 @@ class TestAPublishNamesKeys:
             ctx.pathway, q, [z], 1, supersedes=first.compute_hash(),
         )
         _sign(ctx.pathway, a_kp, a, second.compute_hash())
+        assert process_quorum_attestation(second, ctx.handler) is False, (
+            "DRAFT 14 clause 2: the predecessor must itself VERIFY, and after "
+            "U the first publish does not — the link alone is not enough"
+        )
+
+        # The republish §3.3 requires: the link AND the anchor.
+        _sign(ctx.pathway, z_kp, z, second.compute_hash())
         assert process_quorum_attestation(second, ctx.handler) is True, (
-            "§3.3: the supersede chain is pinned to the PREVIOUS publish's "
-            "snapshot, not to the current set"
+            "DRAFT 14 clause 1: it names C and C signs it, so it is anchored"
         )
 
         # Control: signed by the current set instead of the snapshot's.

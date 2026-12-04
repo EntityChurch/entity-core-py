@@ -10,6 +10,76 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐ **"WE DO NOT HAVE YOUR BUG" AND "WE HAVE THE FEATURE YOUR BUG WAS IN" ARE DIFFERENT
+  FINDINGS, AND ANSWERING A RELAYED *CHECK YOURS* WITH THE FIRST ONE CLOSES IT WRONGLY.**
+  *2026-11-04, `revoke_attestation`. Enforcement point: the habit below, and
+  `test_companion_draft16_identity.py::TestTheAuthoredRevocationIsTheSpecsShape`.*
+  go relayed: *"one more site authored with the chain root — `revoke_attestation` picked its
+  revoking quorum **by walking**. Check your revoke path for the same shape."* We checked,
+  found this seat used the **target's own `attesting`** instead of a walk, recorded *nothing to
+  do*, and moved on. ⛔ **The absence of go's defect was not the presence of the behaviour**:
+  using the target's `attesting` unconditionally means this peer could author a
+  **self**-revocation and nothing else, so an **authority** revocation under the identity's
+  quorum — the entire case companion item 56 is about — was unreachable here. The gate found it
+  two hours later, from outside.
+  ⭐ **The habit: a relayed *check yours* has two questions, and the second one is the one that
+  gets dropped.** (1) *Do we have the defect they describe?* (2) *Do we have the capability
+  their defect was a broken version of?* A seat that only ever answers (1) accumulates
+  **absences** — features nobody implemented, which look identical to features implemented
+  correctly from the inside, because there is no wrong behaviour to find.
+  ⚠ Same family as this round's *a requirement can read as built because something is named
+  after it*, and the same family as go's own *"there was none — a TODO"*. **Three shapes of one
+  thing: nothing to see is not the same as nothing there.**
+
+- ⭐⭐ **A SEAT'S OWN ANSWER TO *"DO YOU HAVE THIS BUILT?"* IS PRODUCED BY READING THE INTENT,
+  AND THE INTENT WAS RIGHT. CITE THE BRANCH.**
+  *2026-11-04, companion item 49. Enforcement point:
+  `tests/integration/test_companion_draft15_identity.py::TestARecoveryPassesBothAnchors`, and
+  the habit below.*
+  Arch asked all three seats whether §9.4's cached-anchor check and the current-set K-of-N both
+  run for a recovery, and ruled *"additive, as built at all three seats"* — its table records
+  **"py concurs as built."** We did concur. ⛔ **And §9.4's check sat in front of an early
+  `return True`, so it REPLACED the current-set check**, which is item 41's retired-set attack
+  reachable through §9.4. There was even a row of ours asserting the behaviour that is now
+  withdrawn.
+  **Nothing but opening the function would have found it**, and it was found by accident, while
+  wiring item 55 five lines away.
+  ⭐ **The rule this earns: when a counterpart asks whether a rule is built, answer with the
+  branch — file, function, and the control flow that makes both checks run — not with the
+  design.** *"Yes, we do both"* is a claim about intent. `identity.py:1425-1450, and the early
+  return is gone` is a claim about code. The previous round's version of this lesson was *a
+  requirement split across two functions gets built in the one the row names*; this is the next
+  shape: **a requirement split across two STATEMENTS gets reported as built from the one you
+  remember writing.**
+
+- ⭐⭐ **TWO ITEMS THAT ARE EACH RULED CAN COMPOSE INTO A THIRD CASE NOBODY RULED, AND THE
+  COMPOSITION IS WHERE THIS COHORT'S REMAINING HOLES ARE.**
+  *2026-11-04, filed as `SA-PY-108`, `SA-PY-111` and `SA-PY-112` — three of the round's five
+  filings. Enforcement point: each filing names the two items it composes and the case that
+  falls out.*
+  None of the three is a defect in an item. Each is what you get by reading two of them
+  together:
+  - **item 52 × item 59** — item 52 rules what happens to the binding for a *local create*
+    (kept) and a *cross-peer arrival* (unbound); item 59 then makes an **invoked operation over
+    a path** the normal shape, which is neither. So a caller can delete a legitimately bound
+    attestation by invoking `process_attestation` during the sync window item 49 explicitly
+    says exists.
+  - **item 55 × item 60** — item 55 names the contact's entry **one hop** from the target, no
+    fallback; item 60 makes an internal controller not handle-bearing. In the four-key shape an
+    agent cert's entry is therefore its internal controller's, which no contact holds, so **no
+    agent-cert removal reaches a contact at all.**
+  - **item 54 × item 46** — item 54 replaces a condition that was explicitly order-independent
+    (*"checked when either entity arrives, in either order"*) with one that is also a pair, and
+    the order-independence did not come with it.
+  ⭐ **The method that found all three: after building each item, re-read the items it touches
+  and ask what the two say jointly.** Each of these took one pass over text already read. *An
+  item is reviewed on its own; a composition is reviewed by nobody unless a builder does it* —
+  and arch's adversarial reviews, which are the strongest control this cohort has, review a
+  draft's own text.
+  ⚠ Two of the three are **live at this seat as built**, because we built the items as ruled.
+  That is the right thing to have done, and it is why the filings say *reading to confirm*
+  rather than *defect*.
+
 - ⭐⭐ **A RULE WAS UNBUILDABLE UNTIL WE MATCHED THE WALK TO THE PSEUDOCODE'S OWN `kind` FILTER,
   AND BUILDING IT ANY OTHER WAY MADE EVERY CORRECTLY SIGNED FIRST PUBLISH REFUSE.**
   *2026-11-03, companion item 41 / `EXTENSION-QUORUM` §4.2. Enforcement point:

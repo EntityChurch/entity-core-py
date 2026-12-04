@@ -190,6 +190,81 @@ def require_single_resource_target(
     return first, None
 
 
+def at_a_callers_request(ctx: HandlerContext) -> bool:
+    """Is this invocation serving a **caller**, as §6.8 row 1 means it?
+
+    Row 1 is about *"a path the handler is about to touch in service of the
+    CALLER's request"*. Startup, local configuration and an in-process
+    sub-dispatch present no capability, so there is no caller whose authority
+    could be the bound — and S-15's *"not at a caller's request"* exempts them.
+
+    ⛔ **Without the exemption a row-1 check refuses every in-process call**,
+    `403 capability_denied` with no caller to deny. rust's first build of item
+    44 read exactly that way.
+
+    ⚠ **The test is *is there a presented `grants` list*, and it is shared on
+    purpose.** `register`, `configure`, QUORUM's event binding and IDENTITY's
+    derived writes all need the same answer; four copies of this predicate is
+    four chances for one of them to drift, and a site that drifts *open* is a
+    fail-open nothing refuses.
+    """
+    caller = ctx.caller_capability
+    caller_data = (
+        caller.get("data")
+        if isinstance(caller, dict) and isinstance(caller.get("data"), dict)
+        else caller
+    )
+    return isinstance(caller_data, dict) and isinstance(
+        caller_data.get("grants"), list,
+    )
+
+
+def check_caller_path_in(
+    ctx: HandlerContext,
+    path: str,
+    *,
+    handler_pattern: str,
+    operation: str,
+    what: str,
+) -> dict[str, Any] | None:
+    """§6.8 row 1 on a path this handler **derives**, in the frame
+    ``handler_pattern``/``operation``. Returns a `403` response or ``None``.
+
+    **Companion item 45** `[MUST]`: *"A path an extension handler derives in
+    service of a caller is checked in the frame of the extension whose
+    namespace it lands in."* Core §6.8 row 1 (*"derivation is not the
+    discriminator"*) and core §6.3's frame rule, both landed.
+
+    - For a binding in the serving handler's **own** namespace, the frame is
+      that handler and **the operation the caller invoked**.
+    - ⚠ For a binding in **another extension's** namespace, reached by
+      composition, it is the **owner's**. IDENTITY `create_quorum`'s quorum
+      entity is checked as `system/quorum` `create`, never as `system/identity`
+      `create_quorum`: *"IDENTITY's surface is a route to QUORUM's authority,
+      not a second grant of it. Otherwise a grant on an IDENTITY operation
+      would create quorums that QUORUM's own grants do not reach."*
+
+    ⛔ **go shipped the wrong frame at `06dc70d` and this seat shipped no check
+    at all.** IDENTITY had zero `check_caller_permission` call sites, so every
+    path it derived — tier paths, lifecycle events, `publish_attestation`'s new
+    path, the composed quorum entity — was bound with the caller's authority
+    never consulted. go's own comment said as much about go.
+    """
+    if not at_a_callers_request(ctx):
+        return None
+    if not ctx.check_caller_permission(
+        operation, path, handler_pattern=handler_pattern,
+    ):
+        return error_response(
+            403, "capability_denied",
+            f"the caller's capability does not cover {what} at {path!r}, "
+            f"which this operation derives rather than taking from the "
+            f"resource target — checked as {handler_pattern!r} "
+            f"{operation!r} (§6.8 row 1, companion item 45)",
+        )
+    return None
+
+
 def relative_under(
     ctx: HandlerContext, target: str, prefix: str,
 ) -> str | None:
