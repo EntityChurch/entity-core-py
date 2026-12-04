@@ -42,6 +42,7 @@ validate attestations as caps).
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import time
 from collections.abc import Callable, Iterable
@@ -57,6 +58,12 @@ from entity_core.protocol.auth import (
 )
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from entity_handlers._chain_proof import (
+    effect_at,
+    keep_callers_chain,
+    release_chain_proof,
+    retain_while_bound,
+)
 from entity_handlers._common import (
     check_caller_path_in as _check_caller_path_in,
 )
@@ -1618,11 +1625,48 @@ def _verify_recovery_against_cached_publish(
 # ---------------------------------------------------------------------------
 
 
+# One top-level verification's completed verdicts, keyed by
+# ``(id(ctx), attestation hash)``. ``None`` outside a verification.
+_VERDICTS: contextvars.ContextVar[
+    dict[tuple[int, bytes], tuple[bool, str | None]] | None
+] = contextvars.ContextVar("identity_verify_cert_verdicts", default=None)
+
+
 def identity_verify_cert(
     att: Entity, ctx: HandlerContext,
 ) -> tuple[bool, str | None]:
     """Sole identity validator. Composes substrate primitives + identity
-    predicates. Returns (valid, error_code_or_None)."""
+    predicates. Returns (valid, error_code_or_None).
+
+    ⛔ **§3.6 step 5, read literally, is 2^N in the chain's length** (go
+    `ROUTING-2026-11-07-d-…` §3): it verifies each link, and each link's
+    verification walks and verifies its own chain again. A 32-attestation
+    chain did not finish in 300 s here, and anyone who may create
+    attestations could build one from keys it holds.
+
+    So a completed verdict is kept for the length of one top-level call.
+    One call reads one state, so a link's verdict cannot change inside it.
+    Only completed verdicts are kept, so a re-entry behaves as before.
+    """
+    verdicts = _VERDICTS.get()
+    if verdicts is None:
+        token = _VERDICTS.set({})
+        try:
+            return identity_verify_cert(att, ctx)
+        finally:
+            _VERDICTS.reset(token)
+    key = (id(ctx), att.compute_hash())
+    cached = verdicts.get(key)
+    if cached is not None:
+        return cached
+    verdict = _identity_verify_cert_once(att, ctx)
+    verdicts[key] = verdict
+    return verdict
+
+
+def _identity_verify_cert_once(
+    att: Entity, ctx: HandlerContext,
+) -> tuple[bool, str | None]:
     if att.type != ATTESTATION_TYPE:
         return False, "not_attestation"
 
@@ -2000,18 +2044,42 @@ def _persist_peer_config(
     bindings: list[dict[str, Any]] | None = None,
     metadata: Any | None = None,
     operation: str = _OP_CONFIGURE,
+    link: dict[str, Any] | None = None,
 ) -> bytes:
     data: dict[str, Any] = {
         "trusts_quorum": trusts_quorum,
         "controller_grants": controller_grants,
     }
+    # Repair set §7.6 rule 1: at a caller's request the record carries
+    # `minted_under` and `expires_at`; the peer's own act carries neither.
+    if link:
+        data.update(link)
     if bindings:
         data["bindings"] = bindings
     if metadata is not None:
         data["metadata"] = metadata
     config = Entity(type=PEER_CONFIG_TYPE, data=data)
     emit_ctx = EmitContext.from_handler_grant(ctx, operation)
-    return ctx.emit_pathway.emit(PEER_CONFIG_PATH, config, emit_ctx).hash
+    config_hash = ctx.emit_pathway.emit(PEER_CONFIG_PATH, config, emit_ctx).hash
+
+    # §7.6 rule 3 reads the record's `minted_under` from DURABLE state, and a
+    # wire caller's token arrives in a request-scoped `included` (R-1). So the
+    # caller's chain is kept, after the write, under a retention that lasts
+    # while the record is bound — `capability:configure`'s shape for a policy
+    # entry, which §7.6 gives this record.
+    #
+    # ⛔ **Without this every caller-requested record read as dead**: the link
+    # resolved to nothing, so no arrival ever minted a cap, live caller or
+    # not. go's wire row caught it with its control arm; the in-process row
+    # had put the token in the store itself.
+    record_effect = effect_at(ctx, "identity-peer-config", PEER_CONFIG_PATH)
+    if link:
+        retain_while_bound(ctx, "identity-peer-config")
+        keep_callers_chain(ctx, record_effect)
+    else:
+        # The peer's own act: the record now relies on no caller's chain.
+        release_chain_proof(ctx, record_effect)
+    return config_hash
 
 
 def _validate_bindings_structural(
@@ -2199,6 +2267,29 @@ def _validate_bindings_against_live_controllers(
     return None
 
 
+def _peer_config_mints(config: Entity, ctx: HandlerContext) -> bool:
+    """May a controller cap be minted from this record? (repair set §7.6 rule 3)
+
+    ⛔ **§6.3's arrival mint read the persisted `controller_grants` as the
+    peer's own act**, so a configure at a caller's request kept minting caps
+    after the caller's token was revoked or expired. The record now carries
+    the caller's link, and a dead link mints nothing. It is the policy entry's
+    predicate because §7.6 gives the record the policy entry's shape.
+    """
+    from entity_core.capability.record_lifetime import policy_entry_is_live
+
+    return policy_entry_is_live(
+        config.data, ctx.emit_pathway.entity_tree, ctx.emit_pathway.content_store,
+    )
+
+
+def _peer_config_expiry(config: Entity) -> int | None:
+    expires_at = config.data.get("expires_at")
+    if isinstance(expires_at, int) and not isinstance(expires_at, bool):
+        return expires_at
+    return None
+
+
 def _load_peer_config(ctx: HandlerContext) -> Entity | None:
     full = ctx.emit_pathway.entity_tree.normalize_uri(PEER_CONFIG_PATH)
     h = ctx.emit_pathway.entity_tree.get(full)
@@ -2281,8 +2372,13 @@ def _issue_local_peer_to_controller_cap(
     grants: list[dict[str, Any]],
     *,
     operation: str = _OP_CONFIGURE,
+    expires_at: int | None = None,
 ) -> bytes:
-    """Issue a V7 cap from this peer to the top-level controller."""
+    """Issue a V7 cap from this peer to the top-level controller.
+
+    Repair set §7.6 rule 2: this peer's grant, so **no `parent` and no
+    `minted_under`**, and `expires_at` no later than `peer_config`'s.
+    """
     if ctx.keypair is None:
         raise RuntimeError(
             "identity handler requires keypair access to issue peer→controller cap",
@@ -2295,6 +2391,8 @@ def _issue_local_peer_to_controller_cap(
         "grantee": controller_hash,
         "created_at": int(time.time() * 1000),
     }
+    if expires_at is not None:
+        cap_data["expires_at"] = expires_at
     cap_entity = Entity(type="system/capability/token", data=cap_data)
     cap_hash = cap_entity.compute_hash()
     signature_entity = create_signature_entity(
@@ -2974,6 +3072,9 @@ def _apply_post_validation_side_effects(
         config = _load_peer_config(ctx)
         if config is None:
             return
+        # Repair set §7.6 rule 3: a record whose link is dead mints nothing.
+        if not _peer_config_mints(config, ctx):
+            return
         grants = config.data.get("controller_grants")
         if not isinstance(grants, list) or not grants:
             return
@@ -2983,6 +3084,7 @@ def _apply_post_validation_side_effects(
         try:
             _issue_local_peer_to_controller_cap(
                 ctx, controller_hash, grants, operation=operation,
+                expires_at=_peer_config_expiry(config),
             )
         except Exception as e:
             # Cap-issue failure: cap not bound → consistent state.
@@ -3180,14 +3282,11 @@ async def handle_configure(
     # its granter's (X-12). A configure with no presented capability is the
     # peer's own act (§6.0f) and is not at a caller's request.
     #
-    # ⚠ **Rule 1 only, as go builds it.** §6.0a also says the cap records the
-    # presented capability's hash *"as `parent`"* — text written before C-10
-    # renamed rule 3's link to `minted_under`, which core then refuses on any
-    # PRESENTED chain. The controller presents this cap, so either spelling
-    # breaks it: `parent` fails linkage (its granter is not the parent's
-    # grantee) and `minted_under` is 403 at every use. Whether rules 2 and 3
-    # reach an extension's bearer mint is arch's open question, not ours to
-    # settle here (SA-PY-119).
+    # ⚠ **Rules 2 and 3 land on the RECORD, not on the cap** (repair set
+    # §7.6, which rules SA-PY-119). §6.0a's *"as `parent`"* predates C-10, and
+    # the controller presents this cap, so neither link can sit on it:
+    # `parent` fails linkage and `minted_under` is 403 at every use. The link
+    # is stamped on `peer_config` below, and the cap is this peer's grant.
     presented = _presented_capability(ctx)
     if presented is not None:
         bounded = mint_within_presented(
@@ -3199,6 +3298,26 @@ async def handle_configure(
                 403, "scope_exceeds_authority",
                 "`controller_grants` exceed the caller's presented capability "
                 f"(§6.0a): {bounded.error}",
+            )
+
+    # Repair set §7.6 (SA-PY-119, ruled): `peer_config` is the stored
+    # authority, linked to the caller as a policy entry is (core §6.2 rules 2
+    # and 3), and the caps are minted from it as this peer's grant. Anything
+    # the caller put in these two fields is dropped.
+    link: dict[str, Any] = {}
+    if presented is not None:
+        caller_expires = presented.get("expires_at")
+        if isinstance(caller_expires, int) and not isinstance(caller_expires, bool):
+            link["expires_at"] = caller_expires
+        if ctx.caller_capability_hash:
+            link["minted_under"] = bytes(ctx.caller_capability_hash)
+        written = link.get("expires_at")
+        if isinstance(written, int) and written <= int(time.time() * 1000):
+            return _error(
+                403, "capability_expired",
+                f"the configuring capability expires at {written}, so the "
+                "record would be written dead (§7.6, core §6.2 rule 2); "
+                "nothing is stored",
             )
 
     # Register identity-resolved resolver against quorum extension before
@@ -3227,6 +3346,7 @@ async def handle_configure(
             try:
                 cap_hash = _issue_local_peer_to_controller_cap(
                     ctx, controller_hash, list(grants_raw),
+                    expires_at=link.get("expires_at"),
                 )
             except RuntimeError as e:
                 return _error(500, "internal_error", str(e))
@@ -3250,6 +3370,7 @@ async def handle_configure(
         controller_grants=list(grants_raw),
         bindings=bindings,
         metadata=metadata,
+        link=link,
     )
 
     peer_config_path_abs = ctx.emit_pathway.entity_tree.normalize_uri(
@@ -3290,13 +3411,17 @@ async def handle_create_quorum(
         return sub_result
     quorum_id = sub_result["result"]["data"]["quorum_id"]
 
-    # Bootstrap: if no peer-config yet, seed trusts_quorum.
+    # Bootstrap: if no peer-config yet, seed trusts_quorum — and only that
+    # (§6.0 `create_quorum`).
+    #
+    # ⛔ **This copied a caller-supplied `controller_grants` onto the record,
+    # bounded by nothing.** §6.3's arrival mint reads that field, so on a
+    # fresh peer a caller holding only `create_quorum` named what the peer
+    # would sign to the first controller cert under its own quorum. Grants
+    # come from `configure`, which bounds them by the caller (§6.0a, §7.6).
     if _load_peer_config(ctx) is None:
-        bootstrap_grants = data.get("controller_grants") or []
         _persist_peer_config(
-            ctx,
-            trusts_quorum=quorum_id,
-            controller_grants=list(bootstrap_grants) if isinstance(bootstrap_grants, list) else [],
+            ctx, trusts_quorum=quorum_id, controller_grants=[],
         )
 
     return _ok(

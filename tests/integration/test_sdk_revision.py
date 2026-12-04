@@ -219,13 +219,9 @@ class TestTheSDKDocSpellingsThatFailSilently:
         `exclude`. Spelled §4's way, the same config is refused — the excludes
         are right there in the request and the validator cannot see them.
         """
-        required = [
-            "system/revision/*",
-            "system/tree/root/*",
-            "system/tree/tracking-config/*",
-            "system/history/*",
-            "system/clock/*",
-        ]
+        # `*` covers every required subtree in any frame. Under `/` the
+        # root-framed list covers nothing (H-6), so it cannot be the control.
+        required = ["*"]
 
         def config(field: str) -> dict:
             return {
@@ -320,13 +316,7 @@ class TestTheSDKDocSpellingsThatFailSilently:
         result = await client.revision("/").set_config(
             "everything",
             auto_version=True,
-            exclude_patterns=[
-                "system/revision/*",
-                "system/tree/root/*",
-                "system/tree/tracking-config/*",
-                "system/history/*",
-                "system/clock/*",
-            ],
+            exclude_patterns=["*"],
         )
         assert result["tracking_config_action"] == "created"
 

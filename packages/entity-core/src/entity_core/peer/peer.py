@@ -933,6 +933,7 @@ class ReentryChannel:
         resource_targets: list[str] | None = None,
         bounds: Bounds | None = None,
         included: list[dict[str, Any]] | None = None,
+        result_delivery: dict[str, Any] | None = None,
     ) -> ExecuteResponse:
         """Send one authenticated EXECUTE over the inbound wire; await reply.
 
@@ -973,8 +974,16 @@ class ReentryChannel:
             ResourceTarget.from_dict({"targets": resource_targets})
             if resource_targets is not None else None
         )
+        deliver_to_spec = None
+        deliver_token_hash = None
+        if result_delivery:
+            from entity_core.protocol.delivery import DeliverySpec
+
+            deliver_to_spec = DeliverySpec.from_dict(result_delivery["deliver_to"])
+            deliver_token_hash = result_delivery["token"].get("content_hash")
         execute = Execute.create(
             uri, operation, params, resource=resource_target, bounds=bounds,
+            deliver_to=deliver_to_spec, deliver_token=deliver_token_hash,
         )
         auth_request = create_authenticated_request(
             self.keypair,
@@ -996,6 +1005,11 @@ class ReentryChannel:
         envelope = auth_request.to_envelope()
         if included:
             envelope.included.extend(included)
+        if result_delivery:
+            # CONTINUATION §3.6a *Transport*: the token and its chain ride the
+            # dispatched EXECUTE's `included`.
+            envelope.included.append(result_delivery["token"])
+            envelope.included.extend(result_delivery.get("chain") or [])
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Envelope] = loop.create_future()
@@ -2997,6 +3011,7 @@ class Peer:
         bounds: Bounds | None = None,
         included: dict[bytes, dict[str, Any]] | None = None,
         reentry: ReentryChannel | None = None,
+        result_delivery: dict[str, Any] | None = None,
     ) -> ExecuteResult:
         """Execute an operation on a remote peer.
 
@@ -3096,6 +3111,7 @@ class Peer:
                         resource_targets=resource_targets,
                         bounds=wire_bounds,
                         included=list(included.values()) if included else None,
+                        result_delivery=result_delivery,
                     )
                 except Exception as re:
                     logger.warning(
@@ -3144,6 +3160,9 @@ class Peer:
                 # wire — a dispatcher routing locally-originated entities to a
                 # remote peer MUST NOT drop them.
                 included=list(included.values()) if included else None,
+                deliver_to=(result_delivery or {}).get("deliver_to"),
+                deliver_token_entity=(result_delivery or {}).get("token"),
+                deliver_token_chain=(result_delivery or {}).get("chain"),
             )
             result = response.result
             error = None
@@ -7848,6 +7867,7 @@ class Peer:
             dispatch_capability_chain: list[dict[str, Any]] | None = None,
             included: dict[bytes, dict[str, Any]] | None = None,
             reactive_trigger: bool = False,
+            result_delivery: dict[str, Any] | None = None,
         ) -> ExecuteResult:
             return await self._dispatch_local_execute(
                 uri,
@@ -7877,6 +7897,7 @@ class Peer:
                 included=included if included is not None else seed_included,
                 reentry=reentry,
                 reactive_trigger=reactive_trigger,
+                result_delivery=result_delivery,
             )
 
         return execute_dispatcher
@@ -9782,6 +9803,7 @@ class Peer:
         included: dict[bytes, dict[str, Any]] | None = None,
         reentry: ReentryChannel | None = None,
         reactive_trigger: bool = False,
+        result_delivery: dict[str, Any] | None = None,
     ) -> ExecuteResult:
         """Dispatch an internal execute request to handlers.
 
@@ -10024,6 +10046,7 @@ class Peer:
                 # from, used as the outbound channel when the target is the
                 # caller and has no dialable route.
                 reentry=reentry,
+                result_delivery=result_delivery,
             )
 
         # Extract handler-relative path from URI or absolute path

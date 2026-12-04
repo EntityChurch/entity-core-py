@@ -115,12 +115,16 @@ from entity_core.handlers.context import ExecuteResult, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.delivery import DeliverySpec
 from entity_core.storage.emit import EmitContext
+from entity_core.storage.retention import Effect
 from entity_core.utils.ecf import Hash, is_hash_ref
 from entity_core.utils.path import invariant_signature_path, sanitize_path_segment
 from entity_handlers._chain_proof import (
     find_request_signature,
     effect_at,
+    hold_until_bound,
+    is_pre_bind,
     persist_chain_proof,
+    register_reliance_once,
     release_chain_proof,
     request_entity,
 )
@@ -696,21 +700,35 @@ async def _handle_install(
     #
     # The authority ends when the continuation does — `abandon`, or its last
     # execution when `remaining_executions` reaches zero — and both release.
-    persist_chain_proof(ctx, auth.chain, effect_at(ctx, "continuation", install_path))
-
-    # Step 5: persist the continuation entity (params is the entity data).
-    # §4.1: round_id/round_started_at_ms are synthesized bookkeeping, added
-    # only for a deadline-carrying join — a join without
-    # completion_deadline_ms stays byte-identical to a pre-§4 join.
-    entity_data = dict(params)
-    if params_type == CONTINUATION_JOIN_TYPE and completion_deadline_ms is not None:
-        entity_data["round_id"] = 0
-        entity_data["round_started_at_ms"] = int(time.time() * 1000)
-    continuation_entity = Entity(type=params_type, data=entity_data)
-
-    full_uri = ctx.emit_pathway.entity_tree.normalize_uri(install_path)
-    emit_ctx = EmitContext.from_handler_grant(ctx, "install")
-    ctx.emit_pathway.emit(full_uri, continuation_entity, emit_ctx)
+    #
+    # ⭐ **E-14: one hold, continuous across the bind** (arch
+    # `ROUTING-2026-11-07-b-…` §2 Q3). The retention holds the chain until the
+    # bind below commits; from then the bound continuation's reliance holds it
+    # (`_continuation_reliance`), so the hold ends on ANY removal or
+    # replacement of the binding — a plain `tree:put` removal included, which
+    # used to release nothing. The replacement reset runs after the write, so
+    # a failed re-install leaves the bound continuation holding what it held.
+    install_effect = effect_at(ctx, "continuation", install_path)
+    register_reliance_once(ctx, "continuation", _continuation_reliance)
+    was_bound = ctx.emit_pathway.entity_tree.get(install_effect.path) is not None
+    with hold_until_bound(ctx, install_effect):
+        held = persist_chain_proof(ctx, auth.chain, install_effect, reset=False)
+        bound = _bind_installed_continuation(
+            ctx, install_path, params, params_type, completion_deadline_ms,
+        )
+    if not bound:
+        # An exit without the bind releases. A path that was bound before
+        # keeps what its own continuation relies on: no reset ran.
+        if not was_bound:
+            release_chain_proof(ctx, install_effect)
+        # The emit refuses only past the cascade bound; tree answers that
+        # 409 cascade_depth_exceeded, and so does this.
+        return _error_response(
+            409, "cascade_depth_exceeded",
+            "the continuation was not bound: cascade depth limit exceeded",
+        )
+    if held:
+        ctx.emit_pathway.retentions.reset(install_effect, held)
 
     # O5: register a deadline-carrying join as sweepable from install too —
     # not only from its own advance traffic — so an installed-but-untouched
@@ -725,6 +743,76 @@ async def _handle_install(
             "data": {"path": install_path},
         },
     }
+
+
+def _bind_installed_continuation(
+    ctx: HandlerContext,
+    install_path: str,
+    params: dict[str, Any],
+    params_type: str,
+    completion_deadline_ms: int | None,
+) -> bool:
+    """§3.2 step 5: bind the continuation. True when the bind committed."""
+    # Step 5: persist the continuation entity (params is the entity data).
+    # §4.1: round_id/round_started_at_ms are synthesized bookkeeping, added
+    # only for a deadline-carrying join — a join without
+    # completion_deadline_ms stays byte-identical to a pre-§4 join.
+    entity_data = dict(params)
+    if params_type == CONTINUATION_JOIN_TYPE and completion_deadline_ms is not None:
+        entity_data["round_id"] = 0
+        entity_data["round_started_at_ms"] = int(time.time() * 1000)
+    continuation_entity = Entity(type=params_type, data=entity_data)
+
+    full_uri = ctx.emit_pathway.entity_tree.normalize_uri(install_path)
+    emit_ctx = EmitContext.from_handler_grant(ctx, "install")
+    result = ctx.emit_pathway.emit(full_uri, continuation_entity, emit_ctx)
+    return result.status in (200, 207)
+
+
+def _continuation_chain_hashes(store, leaf_hash: Any) -> set[bytes]:
+    """The `dispatch_capability` chain a bound continuation relies on: the
+    leaf and every `parent` above it that the store holds."""
+    seen: set[bytes] = set()
+    current = leaf_hash
+    while isinstance(current, (bytes, bytearray)) and bytes(current) not in seen:
+        seen.add(bytes(current))
+        if len(seen) > 64:
+            break
+        link = store.get(bytes(current))
+        if link is None:
+            break
+        current = (link.data or {}).get("parent")
+    return seen
+
+
+def _continuation_reliance(pathway):
+    """E-14's bound hold: a chain link is held while the continuation bound at
+    the effect's path relies on it.
+
+    Read at `keep` time, so it sees every road a binding ends by: `abandon`,
+    exhaustion, a plain `tree:put` removal, a raw `entity_tree.remove`, or a
+    replacement — by another continuation whose `dispatch_capability` chain
+    does not hold the link, or by an entity that is not a continuation. A
+    rebinding that changes only state (`remaining_executions`, a join round)
+    keeps the same capability, so it stays held, as the guide requires.
+    """
+    def relies(effect: Effect, content_hash: bytes) -> bool:
+        if is_pre_bind(pathway, effect):
+            return True
+        bound = pathway.entity_tree.get(effect.path)
+        if bound is None:
+            return False
+        entity = pathway.content_store.get(bound)
+        if entity is None or entity.type not in (
+            CONTINUATION_TYPE, CONTINUATION_JOIN_TYPE,
+        ):
+            return False
+        leaf = (entity.data or {}).get("dispatch_capability")
+        return content_hash in _continuation_chain_hashes(
+            pathway.content_store, leaf,
+        )
+
+    return relies
 
 
 def _advancement_not_found() -> dict[str, Any]:
@@ -1306,6 +1394,12 @@ async def _advance_forward(
         # verification.
         gate_capability = ctx.handler_grant
         refusal = None
+        if deliver_to_data:
+            delivery = _servicing_delivery(
+                ctx, deliver_to_data, dispatch_cap_entity, eff_target,
+            )
+            if delivery is not None:
+                cross_peer_kwargs["result_delivery"] = delivery
     else:
         # T8 class 3: a local target's dispatch is verified HERE, at every
         # advance, because the local dispatcher checks scope alone. See
@@ -1313,6 +1407,7 @@ async def _advance_forward(
         refusal = _verify_stored_dispatch_capability(
             ctx, dispatch_cap_entity, at_install=False,
         )
+        cross_peer_kwargs = _advance_authority(ctx, dispatch_cap_entity)
 
     # Dispatch to target using stored capability. Transport-layer failures
     # discriminate per V7 §6.12 into recv_timeout / connection_broken /
@@ -1424,8 +1519,9 @@ async def _advance_forward(
             ctx.emit_pathway.emit(full_uri, new_cont_entity, emit_ctx)
 
     # Chain to next step - deliver result to deliver_to, under the result
-    # deliver_token minted for it (§3.6a).
-    if deliver_to_data and dispatch_result.ok:
+    # deliver_token minted for it (§3.6a). A cross-peer dispatch that carried
+    # `deliver_to` is delivered by its servicing peer, not here (§3.6 step 4).
+    if deliver_to_data and dispatch_result.ok and "result_delivery" not in cross_peer_kwargs:
         await _deliver_result(
             ctx, continuation_path, deliver_to_data, dispatch_result,
             dispatch_cap_entity,
@@ -1750,6 +1846,7 @@ async def _fire_partial_round(
             refusal = _verify_stored_dispatch_capability(
                 ctx, dispatch_cap_entity, at_install=False,
             )
+            cross_peer_kwargs = _advance_authority(ctx, dispatch_cap_entity)
         if refusal is not None:
             logger.warning(
                 "join %s: fire-partial refused, the stored dispatch_capability "
@@ -2003,11 +2100,19 @@ async def _advance_join(
                     ctx, dispatch_cap_entity
                 ),
             }
+            # §3.6 step 4, as at the forward dispatch.
+            if deliver_to_data:
+                delivery = _servicing_delivery(
+                    ctx, deliver_to_data, dispatch_cap_entity, target,
+                )
+                if delivery is not None:
+                    cross_peer_kwargs["result_delivery"] = delivery
         else:
             # T8 class 3 — the join's terminal dispatch is an advance too.
             refusal = _verify_stored_dispatch_capability(
                 ctx, dispatch_cap_entity, at_install=False,
             )
+            cross_peer_kwargs = _advance_authority(ctx, dispatch_cap_entity)
 
         # Dispatch with all accumulated results as params. Transport-layer
         # failure discrimination per V7 §6.12 — mirror of _advance_forward
@@ -2088,8 +2193,12 @@ async def _advance_join(
         # any trigger").
         _age_join_after_fire(ctx, full_uri, cont_data)
 
-        # Chain to deliver_to, under the token minted for it (§3.6a).
-        if deliver_to_data and dispatch_result.ok:
+        # Chain to deliver_to, under the token minted for it (§3.6a) — unless
+        # the servicing peer carries it (§3.6 step 4).
+        if (
+            deliver_to_data and dispatch_result.ok
+            and "result_delivery" not in cross_peer_kwargs
+        ):
             await _deliver_result(
                 ctx, continuation_path, deliver_to_data, dispatch_result,
                 dispatch_cap_entity,
@@ -2695,6 +2804,41 @@ def _verify_stored_dispatch_capability(
     return None
 
 
+def _advance_authority(
+    ctx: HandlerContext, dispatch_cap_entity: Entity,
+) -> dict[str, Any]:
+    """§3.6b: the advance's onward dispatch runs under its own
+    `dispatch_capability`, as a new chain root authored by this host.
+
+    > *"that capability — not the trigger's — is the caller capability of the
+    > advance context `[MUST]`"* … *"An implementation MUST NOT let the
+    > advance's onward dispatch run under the authority of the delivery that
+    > triggered it."*
+
+    ⛔ **Level 2 read the TRIGGER's capability here.** The scope check (level
+    1) already took the stored capability, but no site passed a propagated
+    caller capability, so the dispatcher fell back to the continuation
+    handler's own — for a reactive advance, the delivery that triggered it.
+    The target's §6.3 path check therefore refused an advance the stored
+    capability covered whenever the trigger did not, and admitted one the
+    trigger covered. Arch read it as over-refusal and divergence rather than
+    an escalation, because level 1 still bounds the target.
+
+    Local arm only: the cross-peer arm carries the stored capability on the
+    wire, so the remote peer's path check already sees it.
+    """
+    host_identity: bytes | None = None
+    if ctx.keypair is not None:
+        from entity_core.protocol.auth import create_identity_entity
+
+        host_identity = create_identity_entity(ctx.keypair).compute_hash()
+    return {
+        "propagated_caller_capability": dispatch_cap_entity.data,
+        "propagated_author_peer_id": ctx.local_peer_id,
+        "propagated_author_identity_hash": host_identity,
+    }
+
+
 def _refused_dispatch(refusal: tuple[str, str]) -> ExecuteResult:
     """The dispatch an unverified stored capability does not make, in the
     shape the dispatcher's own refusal has — `403`, the §3.3 code in
@@ -2759,10 +2903,18 @@ def _result_deliver_token_grant(
     resource = canonicalize(normalize(uri), ctx.local_peer_id)
     if resource == NEVER_MATCH:
         return None
+    operation = deliver_to.operation or "receive"
+    # §3.6a scope [MUST]: *"exactly one handler, one path, and one
+    # operation."* A `*` in either is a pattern, and the token would grant
+    # every path or operation it matches. The shape alone held one entry each,
+    # so a wildcard passed for one; it now mints nothing (install answers 403
+    # scope_exceeds_authority, an advance writes the lost marker).
+    if "*" in resource or not isinstance(operation, str) or "*" in operation:
+        return None
     return {
         "handlers": {"include": [pattern]},
         "resources": {"include": [resource]},
-        "operations": {"include": [deliver_to.operation or "receive"]},
+        "operations": {"include": [operation]},
     }
 
 
@@ -2788,6 +2940,8 @@ def _mint_result_deliver_token(
     deliver_to: DeliverySpec,
     window: Entity,
     now_ms: int | None = None,
+    *,
+    servicing_peer: bytes | None = None,
 ) -> Entity | None:
     """§3.6a ``mint_result_deliver_token``, or ``None`` when it must not mint:
     the delivery is not into this peer's namespace (a peer cannot root
@@ -2814,8 +2968,99 @@ def _mint_result_deliver_token(
 
         host = create_identity_entity(ctx.keypair).compute_hash()
         data["granter"] = host
-        data["grantee"] = host
+        # §3.6a: *"`grantee` is the servicing peer"* — this host for a local
+        # target, the target peer for a cross-peer one.
+        data["grantee"] = servicing_peer if servicing_peer is not None else host
     return Entity(type="system/capability/token", data=data)
+
+
+def _servicing_peer_identity(
+    ctx: HandlerContext, peer_id: str, dispatch_cap_entity: Entity,
+) -> bytes | None:
+    """The `system/peer` hash of ``peer_id``, the peer that will service a
+    cross-peer dispatch and author its delivery.
+
+    §4.2 case 3's `dispatch_capability` is rooted at that peer, and install
+    kept its chain, so its granters are looked at first; then the store.
+    """
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+
+    store = ctx.emit_pathway.content_store
+
+    def _is(h: Any) -> bool:
+        if not isinstance(h, (bytes, bytearray)):
+            return False
+        ident = store.get(bytes(h))
+        if ident is None or ident.type != "system/peer":
+            return False
+        try:
+            return peer_id_from_identity_entity(ident.to_dict()) == peer_id
+        except Exception:  # noqa: BLE001
+            return False
+
+    link: Entity | None = dispatch_cap_entity
+    for _ in range(64):
+        if link is None:
+            break
+        granter = (link.data or {}).get("granter")
+        if _is(granter):
+            return bytes(granter)
+        parent = (link.data or {}).get("parent")
+        link = store.get(bytes(parent)) if isinstance(parent, (bytes, bytearray)) else None
+    for h, ent in store.iter_all():
+        if ent.type == "system/peer" and _is(h):
+            return bytes(h)
+    return None
+
+
+def _servicing_delivery(
+    ctx: HandlerContext,
+    deliver_to_data: dict[str, Any],
+    dispatch_cap_entity: Entity,
+    target: Any,
+) -> dict[str, Any] | None:
+    """§3.6 step 4 for a cross-peer dispatch: ``deliver_to`` and a
+    ``deliver_token`` granted to the servicing peer ride the dispatched
+    EXECUTE, its chain in `included` (§3.6a *Transport*), and the servicing
+    peer delivers.
+
+    ⛔ **This seat delivered the result itself, after the reply** — the
+    host-delivers model, which coincides with the text for a local target and
+    not for a remote one. go's `deliver_token_names_one_handler_path_operation`
+    found no `deliver_to` on the dispatched EXECUTE at all.
+
+    ``None`` when no token can be minted for the servicing peer; the caller
+    then keeps the host's own delivery, which is minted from this host's
+    authority over its own inbox and is not a broader credential.
+    """
+    if ctx.keypair is None:
+        return None
+    servicing = _remote_peer_of(ctx, target)
+    if servicing is None:
+        return None
+    deliver_to = DeliverySpec.from_dict(deliver_to_data)
+    identity = _servicing_peer_identity(ctx, servicing, dispatch_cap_entity)
+    if identity is None:
+        return None
+    token = _mint_result_deliver_token(
+        ctx, deliver_to, dispatch_cap_entity, servicing_peer=identity,
+    )
+    if token is None:
+        return None
+    from entity_core.protocol.auth import (
+        create_identity_entity,
+        create_signature_entity,
+    )
+
+    host = create_identity_entity(ctx.keypair)
+    signature = create_signature_entity(
+        ctx.keypair, token.compute_hash(), host.compute_hash(),
+    )
+    return {
+        "deliver_to": deliver_to.to_dict(),
+        "token": token.to_dict(include_hash=True),
+        "chain": [host.to_dict(include_hash=True), signature.to_dict(include_hash=True)],
+    }
 
 
 def _bound_deliver_to_by_installer(

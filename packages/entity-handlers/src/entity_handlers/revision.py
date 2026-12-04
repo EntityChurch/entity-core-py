@@ -41,8 +41,8 @@ from entity_core.types.deletion_marker import (
     is_deletion_marker,
 )
 from entity_core.utils.ecf import compute_ecf_hash, hash_to_display, is_zero_hash
-from entity_core.utils.identity import is_peer_id
 from entity_handlers.manifest import error_response as _error_response
+from entity_handlers.root_tracker import resolve_prefix
 
 if TYPE_CHECKING:
     from entity_core.storage.content_store import ContentStore
@@ -85,7 +85,7 @@ def _compute_prefix_hash(ctx: HandlerContext, prefix: str) -> str:
     Returns 66-char hex string: hex(content_hash("system/tree/path", absolute_prefix)).
     """
     tree = ctx.emit_pathway.entity_tree
-    absolute = tree.normalize_uri(prefix)
+    absolute = resolve_prefix(prefix, tree.local_peer_id)
     h = compute_ecf_hash({"type": "system/tree/path", "data": absolute})
     return h.hex()
 
@@ -136,56 +136,26 @@ REQUIRED_EXCLUDE_PATHS: tuple[str, ...] = (
 )
 
 
-def local_frame_prefix(prefix: str, local_peer_id: str) -> str | None:
-    """The prefix as THIS peer's tree sees it — the one frame §6.1 is judged in.
+def _required_subtree_in_frame(prefix_abs: str, required_abs: str) -> str | None:
+    """Where the required subtree ``required_abs`` sits in the frame of the
+    prefix ``prefix_abs`` — the prefix-relative subject §2.4's ``glob_match``
+    runs on (H-6 rule 2).
 
-    Returns the local-relative prefix with no surrounding ``/`` (``""`` is the
-    whole local tree), or ``None`` when the prefix does not reach the local
-    tree at all.
+    Both are absolute and end with ``/``. ``None`` when the prefix does not
+    encompass the subtree. ``""`` when the prefix IS the subtree or lies
+    inside it, so that only ``*`` covers it.
 
-    §2.4: ``prefix`` is an absolute path and *"peer-relative input is resolved
-    to absolute"* (V7 §5.4), so ``system/``, ``{local}/system/`` and
-    ``/{local}/system/`` are ONE prefix and are judged identically. ``/`` and
-    ``/{local}/`` both reach the whole local tree. Any other absolute prefix
-    names another namespace — a foreign peer (§8.7.2's ``/{peerD}/`` scope) or
-    no peer at all — and holds none of the paths auto-version writes, which
-    are this peer's.
-
-    ⛔ **T8 row 8 (a).** The check used to strip slashes off the string as
-    written, so ``/{local}/system/`` became ``{local}/system`` — which
-    encompasses no ``system/…`` path — and took ``auto_version`` with no
-    excludes at all. The runtime reads this same function, so a spelling the
-    validator judges is the spelling the engine runs.
+    ⛔ **SA-PY-120, ruled by H-6.** This judged a prefix in "the local frame",
+    which read ``/`` as this peer's root. But under ``/`` a local history write
+    has the subject ``{local}/system/history/x`` — every address begins with a
+    peer id — so ``system/history/*`` and §6.1's ``system/*`` shorthand cover
+    nothing there. The version-root builder already used that subject, so a
+    ``/`` config the validator accepted versioned the engine's own writes:
+    one config, two frames. Now there is one frame, the prefix's.
     """
-    if not prefix.startswith("/"):
-        slash = prefix.find("/")
-        first = prefix if slash < 0 else prefix[:slash]
-        if first == local_peer_id or is_peer_id(first):
-            prefix = "/" + prefix
-        else:
-            return prefix.strip("/")
-    rest = prefix[1:]
-    if rest.strip("/") == "":
-        return ""
-    namespace, _, tail = rest.partition("/")
-    if namespace != local_peer_id:
-        return None
-    return tail.strip("/")
-
-
-def _required_subtree_in_frame(frame: str, required_path: str) -> str | None:
-    """Where ``required_path`` (local-root-relative, e.g. ``system/history/``)
-    sits in the frame of a prefix at ``frame`` — the frame §2.4 writes
-    ``exclude`` in, and the one ``glob_match`` is run in at runtime.
-
-    ``None`` when the prefix does not encompass it. ``""`` when the prefix lies
-    INSIDE it, so that everything under the prefix is engine state.
-    """
-    if frame == "":
-        return required_path
-    if required_path.startswith(frame + "/"):
-        return required_path[len(frame) + 1:]
-    if (frame + "/").startswith(required_path):
+    if required_abs.startswith(prefix_abs):
+        return required_abs[len(prefix_abs):]
+    if prefix_abs.startswith(required_abs):
         return ""
     return None
 
@@ -333,12 +303,14 @@ def missing_required_excludes(
     the correctly framed ``history/*``. The "validated" config then versioned
     every ``system/history`` and ``system/clock`` write.
     """
-    frame = local_frame_prefix(prefix, local_peer_id)
-    if frame is None:
-        return []
+    prefix_abs = resolve_prefix(prefix, local_peer_id)
+    if not prefix_abs.endswith("/"):
+        prefix_abs += "/"
     missing: list[str] = []
     for req in required:
-        in_frame = _required_subtree_in_frame(frame, req)
+        # H-6 rule 1: the required set is five subtrees OF THE LOCAL
+        # NAMESPACE. A prefix in another namespace encompasses none of them.
+        in_frame = _required_subtree_in_frame(prefix_abs, f"/{local_peer_id}/{req}")
         if in_frame is None or _exclude_covers(excludes, in_frame):
             continue
         missing.append(in_frame + "*" if in_frame else "*")
@@ -354,9 +326,9 @@ def validate_revision_config(
     `auto_version: true` whose prefix encompasses a required-exclude path
     MUST have that path in the exclude list. This is fail-closed.
 
-    ``local_peer_id`` is not optional: a prefix is judged in this peer's frame
-    (:func:`local_frame_prefix`), and a peer-qualified spelling cannot be
-    judged without knowing which peer is local.
+    ``local_peer_id`` is not optional: the required subtrees are this peer's
+    (H-6 rule 1), so a prefix cannot be judged without knowing which peer is
+    local.
     """
     errors: list[str] = []
     if not config_data.get("auto_version"):
@@ -703,7 +675,7 @@ def compute_versioned_bindings(
     SA-PY-11. Patterns without metacharacters behave identically, which is
     every pattern either implementation currently ships.
     """
-    full_prefix = tree.normalize_uri(prefix)
+    full_prefix = resolve_prefix(prefix, tree.local_peer_id)
     exclude = list((config or {}).get("exclude") or [])
     exclude_types = list((config or {}).get("exclude_types") or [])
 
@@ -835,7 +807,7 @@ def _apply_bindings_to_tree(
     """
     tree = ctx.emit_pathway.entity_tree
     emit = ctx.emit_pathway
-    full_prefix = tree.normalize_uri(prefix)
+    full_prefix = resolve_prefix(prefix, tree.local_peer_id)
 
     current_data_paths = set()
     for uri in tree.list_prefix(full_prefix):
@@ -1405,7 +1377,7 @@ def _remove_path(ctx: HandlerContext, path: str) -> None:
 
 def _list_prefix(ctx: HandlerContext, prefix: str) -> list[str]:
     tree = ctx.emit_pathway.entity_tree
-    full_prefix = tree.normalize_uri(prefix)
+    full_prefix = resolve_prefix(prefix, tree.local_peer_id)
     uris = tree.list_prefix(full_prefix)
     return [uri[len(full_prefix):] for uri in uris]
 
@@ -1823,7 +1795,7 @@ async def _handle_status(
 
     # Scan for keep-both paths
     keep_both_paths: list[str] = []
-    full_prefix = tree.normalize_uri(prefix)
+    full_prefix = resolve_prefix(prefix, tree.local_peer_id)
     for uri in tree.list_prefix(full_prefix):
         relative = uri[len(full_prefix):]
         if ".keep-both-" in relative:
@@ -2529,7 +2501,7 @@ async def _handle_checkout(
     # absent from the target version's trie. Skip source-side markers
     # (they represented a delete in source; absence in target = same).
     pathway = ctx.emit_pathway
-    full_prefix = pathway.entity_tree.normalize_uri(prefix)
+    full_prefix = resolve_prefix(prefix, pathway.entity_tree.local_peer_id)
     removed_force = 0
     for relative in source_bindings.keys() - version_bindings.keys():
         if is_deletion_marker(source_bindings[relative]):
@@ -3740,6 +3712,30 @@ async def _handle_config_set(
     if not prefix:
         return _error_response(400, "config/invalid-prefix", "config prefix must not be empty")
 
+    # H-5 rule 4 (TREE §3.4.1a): a prefix that does not end with `/` is
+    # refused where it is configured, so `/{p}` and `/{p}/` never both name
+    # a tracked root.
+    if not isinstance(prefix, str) or not prefix.endswith("/"):
+        return _error_response(
+            400, "invalid_params",
+            f"config prefix must end with '/' (use '/' for the universal "
+            f"tree); got {prefix!r}",
+        )
+
+    # H-2 V7: one request, one address. A `prefix` param, if present, MUST
+    # resolve to the same absolute path as `config.data.prefix`.
+    params_prefix = params.get("prefix")
+    if params_prefix is not None and (
+        not isinstance(params_prefix, str)
+        or resolve_prefix(params_prefix, ctx.local_peer_id)
+        != resolve_prefix(prefix, ctx.local_peer_id)
+    ):
+        return _error_response(
+            400, "config/invalid-prefix",
+            f"params `prefix` {params_prefix!r} does not resolve to the same "
+            f"absolute path as config.data.prefix {prefix!r} (§4.4.17 V7)",
+        )
+
     cfg_ph = _compute_prefix_hash(ctx, prefix)
     config_path = _config_path_for_prefix(cfg_ph)
 
@@ -4084,9 +4080,18 @@ async def _handle_config_delete(
 ) -> dict[str, Any]:
     """Handle prefix-config delete action (§4.4.17). Merge-config delete
     goes through the separate `merge-config` operation (§4.4.18)."""
-    del_prefix = params.get("prefix", name)
-    if not del_prefix:
-        return _error_response(400, "config/missing-prefix", "prefix required for delete")
+    # H-2 D1: the address is `prefix`, and it is required. `name` is a label
+    # and addresses nothing.
+    #
+    # ⛔ **This fell back to `name` as the prefix** — one of the three
+    # invented addresses §3.1 names. §4.4.17's own example (`name:
+    # "my-project"`, prefix `project/`) could not round-trip through it.
+    del_prefix = params.get("prefix")
+    if not isinstance(del_prefix, str) or not del_prefix:
+        return _error_response(
+            400, "config/invalid-prefix",
+            "`prefix` is required on delete and must be a path (§4.4.17 D1)",
+        )
     del_ph = _compute_prefix_hash(ctx, del_prefix)
     config_path = _config_path_for_prefix(del_ph)
 

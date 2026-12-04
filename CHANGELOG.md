@@ -40,13 +40,47 @@ for added surface or a breaking change, and the patch for fixes.
 _Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.31`** — the fold of the post-`0.8.3.30` B, C and
 D lines and the eighteen extension revisions that carry the signature companion's items 1–60, among them ATTESTATION
 1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30 — plus proposal **`POST-0.8.3.31-A` DRAFT 2** (X-12, X-2, X-10′,
-T-1b) and the **identity/attestation/quorum repair set's §7** (R-1 through R-6 and §9.2's scoping; its other 27
-findings still held); wire identifier `entity-core/1.0`, V7 §8.4). **Two named exceptions**, both CONTINUATION:
-§3.6b's onward-dispatch authority and one of v1.30's three authority endings are not built (below)._
+T-1b) and the **identity/attestation/quorum repair set's §7** (R-1 through R-6, §9.2's scoping, and §7.6's stored
+`configure` record; its other findings still held), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
+DRAFT 3** (H-1, H-2, H-5, H-6; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
+V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**Cut B — the application tier's ask of the core, and the identity/continuation rulings that came with it (go `-07-d`, arch
+`-07-a` §2/§4 and `-07-b` §2/§3). Track T8 is B-7…B-10 and the chain check; T10 is B-3…B-6:**
+
+- ⛔⛔ **SECURITY (denial of service). IDENTITY's chain check was 2^N in the chain's length** (§3.6 step 5, read
+  literally): each link's verification walked and verified its own chain again, and a 32-attestation chain did not finish
+  in 300 s. Anyone who may create attestations could build one from keys it holds. Each completed verdict is now kept for
+  one top-level verification: 32 links verify in under half a second, 33 are refused.
+- ⛔⛔ **SECURITY (escalation). A controller cap outlived the caller who configured it** (repair set §7.6): the §6.3 arrival
+  mint re-minted from the persisted `controller_grants` as the peer's own act, after the caller's token was revoked.
+  `peer_config` now records the caller's link (`minted_under`, `expires_at`), keeps the caller's chain, and a dead link
+  mints nothing at configure or at any arrival. The controller cap carries no `parent` and no `minted_under`, and expires
+  no later than the record.
+- ⛔⛔ **SECURITY (escalation). `identity:create_quorum` copied a caller's `controller_grants` onto a fresh `peer_config`,
+  bounded by nothing**, and the arrival mint read them. It now writes `trusts_quorum` only (§6.0).
+- ⛔ **SECURITY (retention). A removed continuation's authority chain stayed held, and `keep`-able, for the peer's
+  lifetime.** Only exhaustion released it. Now one hold runs continuously across the bind (E-14): the install's hold
+  until the bind commits, then the bound continuation's reliance, ended by any removal or replacement. A failed
+  re-install leaves the old chain held.
+- **A configured foreign prefix now versions** (H-5 rule 1): it used to be accepted and never fire. **A tracked root is
+  keyed by its absolute prefix** (`project/` → `system/tree/root/{self}/project`), and a tracking or revision config
+  whose prefix lacks its trailing `/` is `400 invalid_params`.
+- **Under `/`, the required excludes are the local namespace's** (H-6, ruling `SA-PY-120`): `system/*` covers nothing
+  there and is refused, and `{local}/system/*` is accepted. Validator, version-root builder and dispatch read one subject.
+- **A prefix is armed with its revision config, not before it exists.** A config set through `revision:config` used to
+  run with no excludes at all; under `/` the peer then versioned its own writes and fed itself.
+- **A revision config delete is addressed by `prefix`** (H-2): it used to fall back to `name`, and a missing `prefix` is
+  now `400 config/invalid-prefix`. A `set` whose `prefix` param disagrees with its config is refused (V7).
+- **A continuation's advance presents its stored capability at the target's path check**, not the trigger's (§3.6b).
+- **A cross-peer dispatch carries `deliver_to` and a `deliver_token` granted to the servicing peer**, which delivers the
+  result (§3.6 step 4, §3.6a). A wildcard `deliver_to` mints nothing.
+- **A typed decode refuses an entity of another type** (B-5): `tree:merge` names a forwarded error rather than answering
+  `404 snapshot_not_found`, and a blob's chunks must be chunks.
 
 **A mint is judged in the frame its grant was written in, `keep` answers only what the caller could read, and a
 continuation's stored authority is verified — T8, "cut A" (go `-06-b`, `-06-d`, `-07-a`):**
@@ -89,9 +123,9 @@ continuation's stored authority is verified — T8, "cut A" (go `-06-b`, `-06-d`
 - **The attestation chain walk accepts 32 attestations, not 33, may not be raised above 32, and re-explores an
   attestation only at a smaller depth** (ATTESTATION §5.1/§9.1 as folded, `POST-0.8.3.31-A` X-10′). It was one step
   past the cohort, and its path-local visited set was exponential in depth.
-- **Not built, named:** CONTINUATION §3.6b (the onward dispatch still presents the trigger's capability); v1.30's *"any
-  other removal or replacement"* ending for a continuation's retained chain (the two exhaustion endings release); and
-  `SA-PY-120` (a `/` revision prefix's excludes are read in two frames).
+- **Named as not built at cut A, and all three built in cut B (above):** CONTINUATION §3.6b; v1.30's *"any other removal
+  or replacement"* ending for a continuation's retained chain; and `SA-PY-120` (a `/` revision prefix's excludes were
+  read in two frames).
 
 > The line this replaces cited the post-`0.8.3.29` DRAFT 3 amendment, the C DRAFT 11 / D DRAFT 4 lines and
 > companion DRAFT 18 as drafts; all of them are now `0.8.3.31`'s folded text (arch `-06-a` §1).

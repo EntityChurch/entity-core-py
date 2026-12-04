@@ -1344,12 +1344,13 @@ class TestConfig:
         config_data = {
             "prefix": "/",
             "auto_version": True,
+            # H-6: under `/` the required subtrees are the local namespace's.
             "exclude": [
-                "system/revision/*",
-                "system/tree/root/*",
-                "system/tree/tracking-config/*",
-                "system/history/*",
-                "system/clock/*",
+                "test-peer/system/revision/*",
+                "test-peer/system/tree/root/*",
+                "test-peer/system/tree/tracking-config/*",
+                "test-peer/system/history/*",
+                "test-peer/system/clock/*",
             ],
         }
         result = await revision_handler(

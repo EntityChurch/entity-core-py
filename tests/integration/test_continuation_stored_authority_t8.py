@@ -175,15 +175,12 @@ async def _install(peer, installer: Keypair, presented: dict, path: str, cont: d
 def _trigger_cap(peer) -> dict:
     """What the delivery that triggers the advance carries.
 
-    ⚠ **It covers the onward write, deliberately.** This peer's onward
-    dispatch still reads the TRIGGER's capability at the target handler's
-    §6.3 path check (§3.6b's *"the dispatch_capability is the caller
-    capability of the advance"* is not built here yet), so a trigger that
-    did not cover it would refuse every row below at the tree and no row
-    could tell a verified stored capability from an unverified one. With
-    the trigger covering it, the dispatcher's level-1 check — the one that
-    reads the STORED capability — is the only thing left between the
-    continuation and the write, which is the hole these rows are about."""
+    ⚠ **It covers the onward write, deliberately.** Written when this peer's
+    onward dispatch read the TRIGGER's capability at the target's §6.3 path
+    check. §3.6b is built now (B-10), so the trigger no longer reaches the
+    target at all, and :class:`TestTheAdvanceRunsUnderItsStoredCapability`
+    drives a trigger that covers nothing. Kept covering, so these rows still
+    isolate the level-1 check on the stored capability."""
     return {
         "grants": [_tree_put_grant(peer.peer_id)],
         "granter": _id_hash(peer.keypair),
@@ -191,14 +188,15 @@ def _trigger_cap(peer) -> dict:
     }
 
 
-async def _advance(peer, presented: dict, path: str, params: dict | None = None):
+async def _advance(peer, presented: dict, path: str, params: dict | None = None,
+                   *, trigger: dict | None = None):
     """A reactive advance (a delivery reaching the continuation): no
     ``advance`` capability is asked of the trigger, and the continuation
     dispatches under its stored one."""
     return await peer._dispatch_local_execute(
         "system/continuation", "advance", {"data": params or {}},
         presented, None, None, [path],
-        propagated_caller_capability=_trigger_cap(peer),
+        propagated_caller_capability=trigger if trigger is not None else _trigger_cap(peer),
         reactive_trigger=True,
     )
 
@@ -452,6 +450,37 @@ class TestTheStoredDispatchCapabilityIsVerified:
 # ---------------------------------------------------------------------------
 
 
+class TestTheAdvanceRunsUnderItsStoredCapability:
+    """B-10, CONTINUATION §3.6b: the advance's `dispatch_capability` is the
+    caller capability at the target's path check, not the trigger's."""
+
+    @pytest.mark.asyncio
+    async def test_a_trigger_that_covers_nothing_does_not_stop_a_covered_advance(self):
+        peer, host = _peer()
+        installer = Keypair.generate()
+        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer)
+        path = "system/continuation/t8/b10"
+        res = await _install(
+            peer, installer, _installer_cap(host, installer), path,
+            _forward(leaf.compute_hash(), remaining_executions=3),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+
+        nothing = {
+            "grants": [_tree_put_grant(peer.peer_id, prefix="elsewhere/*")],
+            "granter": _id_hash(peer.keypair),
+            "grantee": _id_hash(peer.keypair),
+        }
+        adv = await _advance(peer, _installer_cap(host, installer), path, trigger=nothing)
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+        assert adv.result["data"]["dispatch_status"] == 200, (
+            "§3.6b: the target's path check read the trigger's capability",
+            adv.result,
+        )
+        assert _landed(peer)
+
+
 def _receive_grant(resource: str) -> dict:
     return {
         "handlers": {"include": ["system/inbox"]},
@@ -504,6 +533,18 @@ class TestTheResultDeliverTokenIsBounded:
         )
         assert res.status == 200, (res.status, res.code, res.error)
         assert _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_a_wildcard_deliver_to_is_not_one_path(self):
+        """B-9, §3.6a: *"exactly one handler, one path, and one operation."*
+        The installer holds `receive` on every inbox, so the bound alone
+        admitted this, and the token named a pattern."""
+        peer, _, _, _, path, res = await self._install_with_deliver_to(
+            "system/inbox/*", [_receive_grant("system/inbox/*")],
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code == "scope_exceeds_authority", res.code
+        assert not _bound(peer, path)
 
     @pytest.mark.asyncio
     async def test_x12_arm_a_a_foreign_leaf_does_not_cover_our_inbox(self):
@@ -617,3 +658,150 @@ class TestTheMintStopsAtTheWindow:
         )
         assert token is not None
         assert isinstance(token.data.get("expires_at"), int)
+
+
+class TestOneHoldContinuousAcrossTheBind:
+    """B-8, E-14 (arch `ROUTING-2026-11-07-b-…` §2 Q3): the install's
+    retention holds the chain until its bind commits, the bound continuation
+    holds it from then, and the bound hold ends on ANY removal or replacement
+    of the binding.
+
+    ⛔ **A plain removal released nothing here.** Only exhaustion (either reap)
+    called the release, so a continuation unbound by `tree:put` left its
+    chain held for the peer's lifetime.
+    """
+
+    async def _installed(self, name: str, **extra):
+        peer, host = _peer()
+        installer = Keypair.generate()
+        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer)
+        path = f"system/continuation/t8/{name}"
+        res = await _install(
+            peer, installer, _installer_cap(host, installer), path,
+            _forward(leaf.compute_hash(), remaining_executions=3, **extra),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+        return peer, host, installer, path, root, leaf
+
+    @pytest.mark.asyncio
+    async def test_the_chain_is_held_and_its_signatures_kept_after_install(self):
+        peer, _h, installer, _p, root, leaf = await self._installed("b8-held")
+        assert peer.emit_pathway.is_held(root.compute_hash())
+        assert peer.emit_pathway.is_held(leaf.compute_hash())
+        # The pre-bind hold is what let keep store the installer's signature.
+        sig_at = invariant_signature_path(installer.peer_id, leaf.compute_hash())
+        assert _bound(peer, sig_at), "the chain signature was not kept"
+
+    @pytest.mark.asyncio
+    async def test_a_plain_removal_releases_the_chain(self):
+        peer, _h, _i, path, root, leaf = await self._installed("b8-removed")
+        peer.emit_pathway.delete(path, EmitContext.bootstrap())
+        assert not peer.emit_pathway.is_held(leaf.compute_hash())
+        assert not peer.emit_pathway.is_held(root.compute_hash())
+
+    @pytest.mark.asyncio
+    async def test_a_replacement_by_another_entity_releases_the_chain(self):
+        peer, _h, _i, path, _root, leaf = await self._installed("b8-replaced")
+        peer.emit_pathway.emit(
+            path, Entity(type="app/not-a-continuation", data={"v": 1}),
+            EmitContext.bootstrap(),
+        )
+        assert not peer.emit_pathway.is_held(leaf.compute_hash())
+
+    @pytest.mark.asyncio
+    async def test_a_state_only_rebinding_keeps_the_chain_held(self):
+        """The guide: a rebinding that changes only state releases nothing —
+        an advance decrements `remaining_executions` and rebinds."""
+        peer, host, installer, path, root, leaf = await self._installed("b8-state")
+        adv = await _advance(peer, _installer_cap(host, installer), path)
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+        assert _bound(peer, path), "the advance should leave 2 executions"
+        assert peer.emit_pathway.is_held(leaf.compute_hash())
+        assert peer.emit_pathway.is_held(root.compute_hash())
+
+
+class TestACrossPeerDispatchCarriesItsDelivery:
+    """B-9 on the wire, CONTINUATION §3.6 step 4 + §3.6a *Transport*: a
+    cross-peer dispatch carries `deliver_to` and a `deliver_token` granted to
+    the servicing peer, its chain in `included`, and the servicing peer
+    delivers.
+
+    ⛔ **go's gate found this one; no row here could.** This seat delivered
+    the result itself after the reply, so the dispatched EXECUTE carried no
+    `deliver_to` at all (`continuations.deliver_token_names_one_handler_path_
+    operation`: *"P never dispatched the continuation's EXECUTE with
+    deliver_to"*). The row captures what the host hands the wire.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_dispatched_execute_carries_a_token_for_the_servicing_peer(
+        self, monkeypatch,
+    ):
+        from entity_core.handlers.context import ExecuteResult
+        from entity_core.protocol.signature_binding import signed_by
+
+        peer, host = _peer()
+        installer = Keypair.generate()
+        servicing = Keypair.generate()
+        peer.content_store.put(create_identity_entity(servicing))
+        echo = {
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": [f"/{servicing.peer_id}/data/*"]},
+            "operations": {"include": ["get"]},
+        }
+        # §4.2 case 3: rooted at the target peer, granted on to the host.
+        root, root_sig = _cap(servicing, grantee=_id_hash(installer), grants=[echo])
+        leaf, leaf_sig = _cap(installer, grantee=_id_hash(host), grants=[echo],
+                              parent=root.compute_hash())
+        inbox = "system/inbox/t8-b9-wire"
+        path = "system/continuation/t8/b9-wire"
+        res = await _install(
+            peer, installer,
+            _installer_cap(host, installer, [_receive_grant(inbox)]), path,
+            {
+                "target": f"entity://{servicing.peer_id}/system/tree",
+                "operation": "get",
+                "resource": {"targets": [f"/{servicing.peer_id}/data/x"]},
+                "dispatch_capability": leaf.compute_hash(),
+                "deliver_to": {"uri": inbox, "operation": "receive"},
+                "remaining_executions": 1,
+            },
+            _included(root, root_sig, leaf, leaf_sig,
+                      create_identity_entity(installer),
+                      create_identity_entity(servicing)),
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+
+        sent: dict = {}
+
+        async def _capture(uri, operation, params, resource_targets=None, **kw):
+            sent.update(kw, uri=uri)
+            return ExecuteResult(status=202, result={"type": "system/protocol/status", "data": {}})
+
+        monkeypatch.setattr(peer, "_remote_execute", _capture)
+        adv = await _advance(peer, _installer_cap(host, installer), path)
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+
+        delivery = sent.get("result_delivery")
+        assert delivery is not None, "the cross-peer EXECUTE carried no deliver_to"
+        assert delivery["deliver_to"]["uri"] == inbox
+        token = delivery["token"]
+        grants = token["data"]["grants"]
+        assert len(grants) == 1
+        assert grants[0]["handlers"]["include"] == ["system/inbox"]
+        assert grants[0]["resources"]["include"] == [f"/{host.peer_id}/{inbox}"]
+        assert grants[0]["operations"]["include"] == ["receive"]
+        assert token["data"]["granter"] == _id_hash(host)
+        assert token["data"]["grantee"] == _id_hash(servicing), (
+            "§3.6a: the grantee is the servicing peer, the delivery's author"
+        )
+        sigs = [e for e in delivery["chain"] if e["type"] == "system/signature"]
+        assert len(sigs) == 1
+        host_identity = create_identity_entity(host)
+        assert signed_by(
+            Entity.from_dict(token).compute_hash(), _id_hash(host),
+            lambda h: host_identity.data if h == _id_hash(host) else None,
+            included={Entity.from_dict(sigs[0]).compute_hash(): sigs[0]},
+        ), "the host's signature over the token does not verify"
+        assert not _bound(peer, inbox), "the host delivered as well (double delivery)"

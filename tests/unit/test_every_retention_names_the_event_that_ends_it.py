@@ -99,11 +99,37 @@ KINDS_ENDING_WHEN_THEIR_AUTHORITY_IS_UNBOUND = {
         "unbinds it, a plain `tree:put` removal unbinds it, and a `register` "
         "at the same pattern replaces what it relies on"
     ),
+    "identity-peer-config": (
+        "the record at `system/identity/peer-config` — repair set §7.6 makes "
+        "it the stored authority a caller's configure leaves, and an arrival "
+        "mint reads its `minted_under` from durable state. Its removal ends "
+        "it; a re-configure replaces what it relies on, and one as the "
+        "peer's own act relies on nothing (`release_chain_proof`)"
+    ),
     "capability-policy": (
         "the entry at `system/capability/policy/{peer_pattern}` — its removal "
         "(CAP-3) unbinds it, a `configure` at the same key replaces what it "
         "relies on, and §6.9a.1's canonicalization MOVES it rather than ending "
         "it (`Retentions.rename`)"
+    ),
+}
+
+#: Retentions held by **one hold, continuous across the bind** — E-14 (arch
+#: `ROUTING-2026-11-07-b-…` §2 Q3): the operation's retention holds the target
+#: until its bind commits, the bound authority's reliance holds it from then,
+#: an exit without the bind releases, and the bound hold ends on ANY removal
+#: or replacement of the binding.
+#:
+#: ⛔ **`continuation` was an end-event kind only**, so a plain `tree:put`
+#: removal of an installed continuation released nothing, and its chain stayed
+#: held — and `keep`-able — for the peer's lifetime. It could not take
+#: `retain_while_bound`, because its chain is kept BEFORE the bind, and that
+#: predicate answers *not held* there. The structural row: the site declares a
+#: predicate of its own and retains inside `hold_until_bound`.
+KINDS_HELD_ACROSS_THE_BIND = {
+    "continuation": (
+        "the continuation bound at the install path, whose "
+        "`dispatch_capability` chain holds the link"
     ),
 }
 
@@ -639,3 +665,24 @@ def test_the_core_s_own_retention_is_the_one_without_an_operation() -> None:
         "the missing end event must stay stated at the site; an undocumented "
         "unreleased retention is indistinguishable from a bug"
     )
+
+
+@pytest.mark.parametrize("kind", sorted(KINDS_HELD_ACROSS_THE_BIND))
+def test_a_kind_held_across_its_bind_declares_both_holds(kind: str) -> None:
+    """E-14: one hold, continuous across the bind. Each site that creates the
+    retention declares the bound hold (`register_reliance_once`) and keeps
+    its chain inside the pre-bind hold (`hold_until_bound`)."""
+    sites = {
+        path: source for path, source in _sources().items()
+        if kind in _effect_kinds(source, "effect_at")
+    }
+    assert sites, f"{kind}: no site creates this retention"
+    for path, source in sites.items():
+        assert f'register_reliance_once(ctx, "{kind}"' in source, (
+            f"{kind}: at {path} no bound hold is declared, so a plain removal "
+            f"of {KINDS_HELD_ACROSS_THE_BIND[kind]} releases nothing"
+        )
+        assert "with hold_until_bound(" in source, (
+            f"{kind}: at {path} the chain is kept outside the pre-bind hold, "
+            f"so the bound predicate answers not-held and keep stores nothing"
+        )

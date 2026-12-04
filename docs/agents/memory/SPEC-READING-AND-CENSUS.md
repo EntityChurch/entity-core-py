@@ -10,6 +10,17 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⛔ **LIVE, NOT FIXED: `EntityTree.normalize_uri` SNIFFS A PEER ID, AND §5.4 `canonicalize` DOES NOT.**
+  *2026-11-07, found building cut B. No enforcement point yet, and the sweep is owed.*
+  §5.4: a path without a leading `/` is peer-relative, **whatever its first segment looks like**. The storage tree's
+  `normalize_uri` (v7.18 R5) reads a peer-id-shaped first segment as absolute, so `{X}/d/a` is `/{X}/d/a` to storage
+  and `/{self}/{X}/d/a` to the capability layer. Dispatch admits resources through `canonicalize`, so the main roads
+  agree, but **any handler that derives a path and stores it through `normalize_uri` can authorize in one frame and
+  write in the other** (176 call sites). go's `tree_root_key_absolute` row sends exactly this spelling. Cut B's prefix
+  code reads through `root_tracker.resolve_prefix` (§5.4's rule) and no longer touches it.
+  ⚠ **And it misled our own cut-A reading**: T8 row 8 treated `{local}/system/` as a spelling of `/{local}/system/`.
+  That was this function talking, not the text.
+
 - ⭐⭐ **A MUST ON A FIELD'S *VALUE* IS NOT A MUST ON ITS *PRESENCE*, AND THE BINDING SENTENCE
   READS LIKE A COMPLETE RULE — BECAUSE IT IS, FOR THE CASE IT IS ABOUT.**
   *2026-11-05, `SA-PY-117`, go's `P-G-05f-2`. Enforcement point:

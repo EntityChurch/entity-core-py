@@ -3958,6 +3958,10 @@ def type_system_identity_peer_config() -> Entity:
                     "optional": True,
                 },
                 "metadata": {"type_ref": "primitive/any", "optional": True},
+                # Repair set §7.6 rule 1: the caller's link, at a caller's
+                # request only (core §6.2 rules 2 and 3).
+                "minted_under": {"type_ref": "system/hash", "optional": True},
+                "expires_at": {"type_ref": "primitive/uint", "optional": True},
             },
         },
     )

@@ -267,17 +267,22 @@ class TestOrderingHooks:
 
 
 class TestTrackedRootPath:
+    """H-5 rule 3: a tracked root is keyed by its ABSOLUTE prefix."""
+
     def test_universal_tree_prefix(self):
-        assert _root_binding_path("/") == "system/tree/root"
+        assert _root_binding_path("/", "self") == "system/tree/root"
 
     def test_peer_relative_subtree(self):
-        assert _root_binding_path("project/") == "system/tree/root/project"
+        assert _root_binding_path("project/", "self") == "system/tree/root/self/project"
 
     def test_nested_subtree(self):
-        assert _root_binding_path("project/src/") == "system/tree/root/project/src"
+        assert (
+            _root_binding_path("project/src/", "self")
+            == "system/tree/root/self/project/src"
+        )
 
     def test_peer_qualified(self):
-        assert _root_binding_path("/alice/data/") == "system/tree/root/alice/data"
+        assert _root_binding_path("/alice/data/", "self") == "system/tree/root/alice/data"
 
     def test_tracking_config_accepts_slash(self):
         config = TrackingConfig.from_dict({"prefix": "/", "enabled": True})
@@ -343,12 +348,21 @@ class TestValidateRevisionConfig:
         for req in REQUIRED_EXCLUDE_PATHS:
             assert req.rstrip("/") in joined
 
-    def test_universal_tree_with_system_shorthand(self):
-        # `system/**` covers all required paths.
+    def test_universal_tree_with_system_shorthand_is_refused(self):
+        """H-6: under `/` the subject is `{local}/system/…`, so `system/*`
+        covers nothing (REV-REQEXCL-UNIVERSAL)."""
         errors = _validate({
             "prefix": "/",
             "auto_version": True,
             "exclude": ["system/*"],
+        })
+        assert errors
+
+    def test_universal_tree_with_the_local_shorthand(self):
+        errors = _validate({
+            "prefix": "/",
+            "auto_version": True,
+            "exclude": ["test-peer/system/*"],
         })
         assert errors == []
 
@@ -357,11 +371,11 @@ class TestValidateRevisionConfig:
             "prefix": "/",
             "auto_version": True,
             "exclude": [
-                "system/revision/*",
-                "system/tree/root/*",
-                "system/tree/tracking-config/*",
-                "system/history/*",
-                "system/clock/*",
+                "test-peer/system/revision/*",
+                "test-peer/system/tree/root/*",
+                "test-peer/system/tree/tracking-config/*",
+                "test-peer/system/history/*",
+                "test-peer/system/clock/*",
             ],
         })
         assert errors == []
@@ -371,15 +385,15 @@ class TestValidateRevisionConfig:
             "prefix": "/",
             "auto_version": True,
             "exclude": [
-                "system/revision/*",
-                "system/tree/tracking-config/*",
-                "system/history/*",
-                "system/clock/*",
-                # omit system/tree/root/**
+                "test-peer/system/revision/*",
+                "test-peer/system/tree/tracking-config/*",
+                "test-peer/system/history/*",
+                "test-peer/system/clock/*",
+                # omit the tree/root subtree
             ],
         })
         assert errors
-        assert "system/tree/root" in errors[0]
+        assert "test-peer/system/tree/root/*" in errors[0]
 
     def test_application_prefix_doesnt_need_system_excludes(self):
         # A tracked prefix distinct from system/** is self-excluding.

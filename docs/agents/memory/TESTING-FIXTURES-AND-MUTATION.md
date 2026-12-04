@@ -10,6 +10,31 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **SECOND INSTANCE, DIFFERENT SHAPE — PROMOTION TO A DISCIPLINE IS OWED, AND IT NEEDS A MECHANICAL CHECK FIRST: A FIXTURE THAT SETS UP THE DURABLE STATE A BEHAVIOUR DEPENDS ON
+  CANNOT TEST WHETHER THE BEHAVIOUR ESTABLISHES IT.**
+  *2026-11-07, B-7. First instance: K-38 (`keep_callers_chain`'s docstring). Enforcement point: every row that drives a
+  mint at a caller's request presents the caller's token in `included` only, and asserts
+  `content_store.get(token) is None` before the call — `TestAWireCallersTokenIsKept` is the pattern.*
+  B-7's in-process rows put the caller's token in the content store to build the fixture. The feature then read the
+  record's `minted_under` from that same store and passed, while at a real peer the token arrives request-scoped
+  (R-1), nobody kept it, and **every caller-requested record read as dead**. go's wire row caught it on its **control
+  arm** (the live caller), exactly as K-38's rows did. Two instances, two features, one shape: the ladder says promote, and §3 says a discipline with no enforcement point does not count, so the owed step is a gate — e.g. one that fails a caller-request mint row whose token is in the store before the call.
+
+- ⭐ **A ROW WHOSE SUBJECT KEY EQUALS A FIXTURE'S OWN KEY PASSES FOR THE FIXTURE'S REASON.**
+  *2026-11-07, B-7. Enforcement point: the mutation check, which is what caught it.*
+  `_world(seed)` created its first controller at `seed + 1`; the "late arriving" controller was also `seed + 1`, so it
+  was the same key and the cap the row found was configure's own. The revoked row failed for a reason that looked like
+  a code defect, and **its control passed vacuously**. Found by a debug assertion that the predicate saw the revocation
+  (it did), which forced the question *"then who minted this?"*. ⚠ **Seeds in a helper are part of the fixture's
+  namespace**: offset row seeds past every seed the helper takes.
+
+- ⭐ **AN IN-PROCESS ROW THAT WRITES CONFIG IN A DIFFERENT ORDER FROM THE HANDLER CANNOT SEE AN ORDERING DEFECT.**
+  *2026-11-07, B-4′. Enforcement point:
+  `test_a_config_set_through_the_handler_runs_with_its_excludes`, which drives `revision:config` itself.*
+  Every auto-version row wrote the revision config and then the tracking config. The handler writes them the other way
+  round (§6.1's order), and auto-version armed on the tracking config, before the revision config existed, with no
+  excludes. The cohort gate's first `/` row hung the peer. **Drive the operation, not its effects.**
+
 - ⭐ **A DEFENCE GATED TWICE CANNOT BE MUTATION-CHECKED BY REMOVING ONE GATE — AND THE
   SPEC'S OWN ROW SHAPE MAY NOT REACH THE GATE AT ALL.**
   *Candidate, 2026-11-07 (T8, T-1b / E9). Enforcement point:

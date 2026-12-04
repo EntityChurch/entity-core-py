@@ -18,8 +18,20 @@ Two defects, both in ``validate_revision_config``:
     ``system/clock`` write, and the correctly framed ``history/*`` was refused
     ``config/missing-required-exclude``.
 
-Every spelling of the same tree is judged identically: ``system/``,
-``/{local}/system/`` and ``{local}/system/``; ``/`` and ``/{local}/``.
+Every spelling of the same tree is judged identically: ``system/`` and
+``/{local}/system/``.
+
+⚠ **Cut B (H-6, ruling SA-PY-120) moved two verdicts this file used to pin.**
+
+- ``/`` and ``/{local}/`` are **not** one frame. Under ``/`` the subject is
+  ``{local}/system/history/x``, so the root-framed list covers nothing there,
+  and the covering forms are ``{local}/system/history/*``, ``{local}/system/*``,
+  ``{local}/*`` or ``*`` (REV-REQEXCL-UNIVERSAL).
+- ``{local}/system/`` is **not** a spelling of ``/{local}/system/``. §5.4
+  ``canonicalize`` makes every path without a leading ``/`` peer-relative,
+  whatever its first segment looks like, so it is ``/{local}/{local}/system/``,
+  which encompasses no engine path. The old equivalence was this seat's
+  reading, never the text's.
 """
 
 from __future__ import annotations
@@ -69,8 +81,10 @@ SYSTEM_FRAMED = [
     "clock/*",
 ]
 
-SYSTEM_SPELLINGS = ["system/", f"/{LOCAL}/system/", f"{LOCAL}/system/"]
-ROOT_SPELLINGS = ["/", f"/{LOCAL}/"]
+SYSTEM_SPELLINGS = ["system/", f"/{LOCAL}/system/"]
+ROOT_SPELLINGS = [f"/{LOCAL}/"]
+#: The §6.1 list in the frame of `/`: the local namespace's five subtrees.
+UNIVERSAL_FRAMED = [f"{LOCAL}/{p}" for p in ROOT_FRAMED]
 
 
 def _validate(prefix: str, exclude: list[str] | None) -> list[str]:
@@ -85,7 +99,7 @@ def _validate(prefix: str, exclude: list[str] | None) -> list[str]:
 # =============================================================================
 
 
-@pytest.mark.parametrize("prefix", SYSTEM_SPELLINGS + ROOT_SPELLINGS)
+@pytest.mark.parametrize("prefix", SYSTEM_SPELLINGS + ROOT_SPELLINGS + ["/"])
 def test_every_spelling_without_the_required_excludes_is_refused(prefix):
     assert _validate(prefix, None), prefix
 
@@ -113,6 +127,26 @@ def test_a_root_prefix_takes_the_root_framed_list(prefix):
     assert _validate(prefix, SYSTEM_FRAMED)
 
 
+class TestUnderTheUniversalPrefix:
+    """REV-REQEXCL-UNIVERSAL (H-6 §3b.3)."""
+
+    def test_the_root_framed_shorthand_covers_nothing(self):
+        assert _validate("/", ["system/*"])
+        assert _validate("/", ROOT_FRAMED)
+
+    @pytest.mark.parametrize("exclude", [
+        UNIVERSAL_FRAMED, [f"{LOCAL}/system/*"], [f"{LOCAL}/*"], ["*"],
+    ])
+    def test_the_local_namespaces_subtrees_are_the_covering_forms(self, exclude):
+        assert _validate("/", exclude) == []
+
+
+def test_a_peer_id_shaped_first_segment_is_still_peer_relative():
+    """§5.4: `{local}/system/` is `/{local}/{local}/system/`, under no engine
+    subtree, so it needs no exclude."""
+    assert _validate(f"{LOCAL}/system/", None) == []
+
+
 @pytest.mark.parametrize("exclude", [None, SYSTEM_FRAMED, ROOT_FRAMED])
 def test_system_without_its_trailing_slash_is_refused(exclude):
     """`auto_version` requires a prefix ending in `/` here, and the runtime
@@ -128,7 +162,7 @@ def test_a_prefix_inside_an_engine_subtree_needs_everything_excluded():
     assert _validate("system/history/", ["*"]) == []
 
 
-@pytest.mark.parametrize("prefix", [f"/{OTHER}/system/", f"{OTHER}/", "/system/"])
+@pytest.mark.parametrize("prefix", [f"/{OTHER}/system/", f"/{OTHER}/", "/system/"])
 def test_a_prefix_outside_the_local_tree_reaches_no_engine_path(prefix):
     """§6.1's list is the paths auto-version itself writes, which are this
     peer's. A foreign namespace (§8.7.2's `/{peerD}/` scope) — or an
@@ -178,9 +212,10 @@ async def _set(prefix: str, exclude: list[str] | None) -> dict:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "prefix,refused_with",
-    [(p, None) for p in SYSTEM_SPELLINGS + ROOT_SPELLINGS]
+    [(p, None) for p in SYSTEM_SPELLINGS + ROOT_SPELLINGS + ["/"]]
     + [(p, ROOT_FRAMED) for p in SYSTEM_SPELLINGS]
-    + [(p, SYSTEM_FRAMED) for p in ROOT_SPELLINGS],
+    + [(p, SYSTEM_FRAMED) for p in ROOT_SPELLINGS]
+    + [("/", ["system/*"]), ("/", ROOT_FRAMED)],
 )
 async def test_config_set_refuses_missing_required_exclude(prefix, refused_with):
     result = await _set(prefix, refused_with)
@@ -192,7 +227,8 @@ async def test_config_set_refuses_missing_required_exclude(prefix, refused_with)
 @pytest.mark.parametrize(
     "prefix,exclude",
     [(p, SYSTEM_FRAMED) for p in SYSTEM_SPELLINGS]
-    + [(p, ROOT_FRAMED) for p in ROOT_SPELLINGS],
+    + [(p, ROOT_FRAMED) for p in ROOT_SPELLINGS]
+    + [("/", [f"{LOCAL}/system/*"])],
 )
 async def test_config_set_accepts_the_correctly_framed_excludes(prefix, exclude):
     result = await _set(prefix, exclude)
@@ -294,3 +330,83 @@ def test_a_prefix_naming_no_local_tree_never_fires_on_local_writes(peer):
     emit.emit("system/history/t1", Entity(type="test/transition", data={"n": 1}))
     emit.emit("system/app/setting", Entity(type="test/blob", data={"v": 1}))
     assert _versions(content_store) == before
+
+
+def test_an_accepted_universal_config_does_not_version_the_engine(peer):
+    """REV-REQEXCL-UNIVERSAL's runtime arm, with its control: under `/` with
+    `{local}/system/*`, a put at `/{local}/system/history/x` does not advance
+    the head, and a put outside it does — and the version root the builder
+    emits holds no engine path. One subject for validator, builder, dispatch
+    (H-6 rule 3)."""
+    kp, emit, content_store = peer
+    local = kp.peer_id
+    _start(kp, emit, "/", [f"{local}/system/*"])
+
+    before = _versions(content_store)
+    emit.emit("system/history/t1", Entity(type="test/transition", data={"n": 1}))
+    assert _versions(content_store) == before, "an engine write emitted a version"
+
+    emit.emit("app/setting", Entity(type="test/blob", data={"v": 1}))
+    assert _versions(content_store) == before + 1
+    bindings = _head_bindings(emit, content_store, "/")
+    assert f"{local}/app/setting" in bindings
+    assert not [p for p in bindings if p.startswith(f"{local}/system/")], (
+        f"the version root commits to engine state: {sorted(bindings)}"
+    )
+
+
+def test_a_foreign_prefix_fires_on_a_write_into_its_namespace(peer):
+    """H-5 rule 1: a configured prefix matches writes to its absolute paths,
+    in whatever namespace it names. This seat stored a foreign prefix and
+    never versioned under it. The head is in this peer's own namespace."""
+    kp, emit, content_store = peer
+    _start(kp, emit, f"/{OTHER}/data/", [])
+
+    before = _versions(content_store)
+    emit.emit(f"/{OTHER}/data/x", Entity(type="test/blob", data={"v": 1}))
+    assert _versions(content_store) == before + 1
+    bindings = _head_bindings(emit, content_store, f"/{OTHER}/data/")
+    assert "x" in bindings
+
+
+@pytest.mark.asyncio
+async def test_a_config_set_through_the_handler_runs_with_its_excludes(peer):
+    """The gate found this, not a row: `rev_reqexcl_universal` hung pass 1's
+    peer. `config` writes the tracking config FIRST (§6.1's ordering), and
+    auto-version loaded the prefix's config on that event — before the
+    revision config existed — so it armed with no excludes and was never
+    told otherwise. Under `/` that versions the engine's own writes, each
+    version's head write is history the next one versions, and the peer
+    feeds itself. Every other row here writes the revision config first."""
+    kp, emit, content_store = peer
+    local = kp.peer_id
+    ctx_ext = ExtensionContext(keypair=kp, emit_pathway=emit)
+    RootTrackerExtension().initialize(ctx_ext)
+    AutoVersionExtension().initialize(ctx_ext)
+    permissive = {"grants": [{
+        "handlers": {"include": ["*"]},
+        "resources": {"include": ["*"]},
+        "operations": {"include": ["*"]},
+    }]}
+    hctx = HandlerContext(
+        local_peer_id=local, remote_peer_id=local,
+        handler_grant=permissive, caller_capability=permissive,
+        emit_pathway=emit, handler_pattern="system/revision",
+    )
+    result = await revision_handler(
+        "system/revision", "config",
+        {"data": {"name": "u", "action": "set", "config": {
+            "prefix": "/", "auto_version": True,
+            "exclude": [f"{local}/system/*"],
+        }}},
+        hctx,
+    )
+    assert result["status"] == 200, result
+
+    before = _versions(content_store)
+    emit.emit("system/history/t1", Entity(type="test/transition", data={"n": 1}))
+    assert _versions(content_store) == before, (
+        "the handler-armed config ran without the excludes it was set with"
+    )
+    emit.emit("app/setting", Entity(type="test/blob", data={"v": 1}))
+    assert _versions(content_store) == before + 1

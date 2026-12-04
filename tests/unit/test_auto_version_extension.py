@@ -277,7 +277,9 @@ class TestSelfGuard:
     ):
         _put_tracking_config(emit, "univ", "/")
         _put_revision_config(
-            emit, "/", auto_version=True, exclude=["system/*"],
+            emit, "/", auto_version=True,
+            # H-6: under `/` the local engine subtree is `{local}/system/*`.
+            exclude=[f"{emit.entity_tree.local_peer_id}/system/*"],
         )
         _setup_peer(emit, keypair)
 
@@ -529,7 +531,7 @@ class TestTheVersionRootIsExcludeFiltered:
         head = _read_head(emit, "project/")
         version = content_store.get(head)
         tracked = emit.entity_tree.get(
-            emit.entity_tree.normalize_uri(_root_binding_path("project/"))
+            emit.entity_tree.normalize_uri(_root_binding_path("project/", emit.entity_tree.local_peer_id))
         )
         assert version.data["root"] == tracked
 

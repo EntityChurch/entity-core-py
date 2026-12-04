@@ -41,6 +41,7 @@ from entity_handlers._common import (
 from entity_handlers._common import unresolvable_tree_path as _unresolvable_tree_path
 from entity_handlers.attestation import keep_arriving_signatures
 from entity_handlers.manifest import error_response as _error_response
+from entity_handlers.root_tracker import TRACKING_CONFIG_TYPE
 
 logger = logging.getLogger(__name__)
 
@@ -645,6 +646,18 @@ async def _handle_put(
         entity, admission_error = _admit_put_entity(entity_data)
         if admission_error is not None:
             return admission_error
+        # H-5 rule 4 (§3.4.1a): a tracking config whose prefix does not end
+        # with `/` is refused where it is configured — here, since tracking
+        # is configured by `put`. It used to be stored, and the tracker then
+        # ignored it, so the caller saw a 200 for a prefix nothing tracked.
+        if entity.type == TRACKING_CONFIG_TYPE:
+            tc_prefix = entity.data.get("prefix") if isinstance(entity.data, dict) else None
+            if not isinstance(tc_prefix, str) or not tc_prefix.endswith("/"):
+                return _error_response(
+                    400, "invalid_params",
+                    "a tracking config's prefix must end with '/' (use '/' "
+                    f"for the universal tree); got {tc_prefix!r}",
+                )
 
     # CAS check (V7 §3.9, three cases; the zero-hash case is v7.50 CAS-create).
     # Applies to both write and remove. ABSENT (None) → unconditional.
@@ -1132,6 +1145,21 @@ def _apply_prefix(
     return relative_path
 
 
+def _not_a(field: str, value: Any, expected: str) -> str:
+    """Name what arrived in place of ``expected`` — the upstream step's own
+    code, when what arrived is a forwarded error."""
+    kind = value.get("type") if isinstance(value, dict) else type(value).__name__
+    msg = f"{field} is a {kind!r}, not {expected}"
+    if isinstance(value, dict) and kind == "system/protocol/error":
+        data = value.get("data") if isinstance(value.get("data"), dict) else {}
+        if data.get("code"):
+            msg += (
+                f" — the upstream step answered {data.get('code')}: "
+                f"{data.get('message', '')}"
+            )
+    return msg
+
+
 async def _handle_merge(
     params: dict[str, Any],
     ctx: HandlerContext,
@@ -1167,11 +1195,38 @@ async def _handle_merge(
     # If source_envelope is provided, ingest its entities and use root as source.
     # Accepts either a raw envelope or an entity wrapping an envelope
     # (from continuation chains where extract result is wrapped as entity).
+    #
+    # ⛔ **B-5 (cut B): a typed decode refuses an entity of another type.** A
+    # continuation step with no `on_error` forwards an error result
+    # (CONTINUATION §3.4), so a refused `tree:extract` reaches merge as a
+    # `system/protocol/error`. In `source` it was not a hash, resolved to
+    # nothing, and answered `404 snapshot_not_found`; in `source_envelope` it
+    # answered `missing root`. Either way the upstream refusal was hidden. go
+    # found the same mask (`2dd8606`); the answer is go's, `400 invalid_params`
+    # naming what arrived.
+    if source_hash is not None and not isinstance(source_hash, (bytes, bytearray)):
+        return _error_response(
+            400, "invalid_params", _not_a("source", source_hash, "a snapshot hash"),
+        )
     if source_envelope is not None:
+        if not isinstance(source_envelope, dict):
+            return _error_response(
+                400, "invalid_params", "source_envelope must be an envelope",
+            )
         env_data = source_envelope
-        # If it's an entity wrapping an envelope, unwrap to get envelope data.
-        if isinstance(env_data, dict) and env_data.get("type") in ("system/envelope", "system/protocol/envelope"):
-            env_data = env_data.get("data", {})
+        # §5.4: entity-wrapped `{type, data, …}` or raw `{root, included}`.
+        # A typed one must BE an envelope.
+        if "type" in env_data:
+            if env_data.get("type") not in ("system/envelope", "system/protocol/envelope"):
+                return _error_response(
+                    400, "invalid_params",
+                    _not_a("source_envelope", env_data, '"system/protocol/envelope"'),
+                )
+            env_data = env_data.get("data") or {}
+            if not isinstance(env_data, dict):
+                return _error_response(
+                    400, "invalid_params", "source_envelope data is not an envelope",
+                )
 
         root_entity = env_data.get("root")
         included = env_data.get("included", {})
@@ -1179,6 +1234,24 @@ async def _handle_merge(
 
         if root_entity is None:
             return _error_response(400, "invalid_params", "source_envelope missing root")
+        # Step 1 before the type, as `put` orders admission: an entity that
+        # does not decode is `invalid_request`, and only one that does is
+        # judged by what it is.
+        root_error = validate_entity_structure(root_entity)
+        if root_error is not None:
+            return _error_response(
+                400,
+                "invalid_request",
+                f"source_envelope root does not decode: {root_error}",
+            )
+        # Judged before anything is ingested: a root that is not a snapshot
+        # used to be stored, with every `included` member, and then refused.
+        if root_entity.get("type") != "system/tree/snapshot":
+            root_type = root_entity.get("type")
+            return _error_response(
+                400, "invalid_params",
+                f'source_envelope root is a {root_type!r}, not a "system/tree/snapshot"',
+            )
 
         # Ingest all included entities into content store.
         #
@@ -1202,13 +1275,6 @@ async def _handle_merge(
                 cs.put(ent)
 
         # Store the root (snapshot) entity and use its hash as source.
-        root_error = validate_entity_structure(root_entity)
-        if root_error is not None:
-            return _error_response(
-                400,
-                "invalid_request",
-                f"source_envelope root does not decode: {root_error}",
-            )
         root_ent = Entity.from_dict(root_entity)
         source_hash = cs.put(root_ent)
 

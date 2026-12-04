@@ -14,6 +14,19 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⭐⭐ **A RELAY'S PER-SEAT COLUMN IS A READING OF THE SEAT IT MEASURED. TWO OF CUT B'S WERE WRONG ABOUT US, IN THE
+  FLATTERING DIRECTION.**
+  *2026-11-07, cut B. Enforcement point: `tests/unit/test_cut_b_a_config_is_addressed_by_its_prefix.py` and
+  `test_a_foreign_prefix_fires_on_a_write_into_its_namespace`.*
+  Arch's and go's cut B tables said, for py, *"H-2's address is already conformant"*, and listed H-5's *"a configured
+  foreign prefix fires"* for **rust only**. Both came from what had been measured, which was not us: rust's no-fire was
+  measured at go, and nobody had read our delete. **Both were live here.** The delete fell back to `name` (one of the
+  three invented addresses the proposal's own §3.1 names), and our auto-version hook returned for every path outside the
+  local namespace.
+  ⭐ **The rule: build every MUST in the cut's text against our source, and read the per-seat column as a hint about
+  where to look first, never as a waiver.** A column entry that says *"already conformant"* or omits us is a claim
+  about our seat that nobody has checked. Route the correction (we asked arch to confirm H-5 binds every seat).
+
 - ⭐⭐ **A PACKET WE WERE ONLY `cc:` ON, COMPARING TWO OTHER SEATS, CARRIED A LIVE DEFECT OF
   OURS — AND IT IS THE INVERSE OF EVERY OTHER ENTRY IN THIS FILE.**
   *2026-11-05, rust `ROUTING-2026-11-05-d` §2 (`A-R38-1`). Enforcement point:

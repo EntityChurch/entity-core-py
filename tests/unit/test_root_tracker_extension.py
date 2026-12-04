@@ -101,7 +101,7 @@ def _read_root(emit: EmitPathway, prefix: str) -> bytes | None:
 
     Per §3.4.1 the binding IS the trie root hash directly (no wrapper).
     """
-    binding_path = _root_binding_path(prefix)
+    binding_path = _root_binding_path(prefix, emit.entity_tree.local_peer_id)
     return emit.entity_tree.get(emit.entity_tree.normalize_uri(binding_path))
 
 
@@ -111,11 +111,21 @@ def _read_root(emit: EmitPathway, prefix: str) -> bytes | None:
 
 
 class TestPathHelpers:
-    def test_root_binding_path_strips_trailing_slash(self):
-        assert _root_binding_path("data/users/") == "system/tree/root/data/users"
+    def test_root_binding_path_is_keyed_by_the_absolute_prefix(self):
+        """H-5 rule 3: resolve to absolute, then strip."""
+        assert (
+            _root_binding_path("data/users/", "peer")
+            == "system/tree/root/peer/data/users"
+        )
 
     def test_root_binding_path_empty_prefix(self):
-        assert _root_binding_path("/") == ROOT_BINDING_PREFIX.rstrip("/")
+        assert _root_binding_path("/", "peer") == ROOT_BINDING_PREFIX.rstrip("/")
+
+    def test_a_relative_and_an_absolute_spelling_are_two_roots(self):
+        """`{X}/d/` means `/{self}/{X}/d/` (§5.4), never `/{X}/d/`."""
+        x = "2KKgGpr2WEKEgvoLYnj81mNx7gRwBiPEEgNHbEE8qhfV9w"
+        assert _root_binding_path(f"{x}/d/", "peer") == f"system/tree/root/peer/{x}/d"
+        assert _root_binding_path(f"/{x}/d/", "peer") == f"system/tree/root/{x}/d"
 
     def test_self_guard_matches_root_paths(self):
         assert _is_root_binding_path("/peer/system/tree/root/x", "peer")
@@ -198,7 +208,7 @@ class TestRootMaintenance:
         _initialize(emit, keypair)
         _put_config(emit, "users", "data/users/")
 
-        binding_path = _root_binding_path("data/users/")
+        binding_path = _root_binding_path("data/users/", emit.entity_tree.local_peer_id)
         binding_hash = emit.entity_tree.get(
             emit.entity_tree.normalize_uri(binding_path)
         )
@@ -225,7 +235,7 @@ class TestHotReload:
 
         _put_config(emit, "users", "data/users/", enabled=False)
 
-        binding_path = _root_binding_path("data/users/")
+        binding_path = _root_binding_path("data/users/", emit.entity_tree.local_peer_id)
         assert (
             emit.entity_tree.get(emit.entity_tree.normalize_uri(binding_path)) is None
         )
@@ -238,7 +248,7 @@ class TestHotReload:
 
         _put(emit, "data/users/charlie", "c")
 
-        binding_path = _root_binding_path("data/users/")
+        binding_path = _root_binding_path("data/users/", emit.entity_tree.local_peer_id)
         assert (
             emit.entity_tree.get(emit.entity_tree.normalize_uri(binding_path)) is None
         )
@@ -256,7 +266,7 @@ class TestStartupDiscovery:
         _put(emit, "data/users/bob", "b")
         _put_config(emit, "users", "data/users/", enabled=True)
         # Sanity: root not yet present
-        binding_path = _root_binding_path("data/users/")
+        binding_path = _root_binding_path("data/users/", emit.entity_tree.local_peer_id)
         assert (
             emit.entity_tree.get(emit.entity_tree.normalize_uri(binding_path)) is None
         )
@@ -274,7 +284,7 @@ class TestStartupDiscovery:
 
         _initialize(emit, keypair)
 
-        binding_path = _root_binding_path("data/x/")
+        binding_path = _root_binding_path("data/x/", emit.entity_tree.local_peer_id)
         assert (
             emit.entity_tree.get(emit.entity_tree.normalize_uri(binding_path)) is None
         )
@@ -407,7 +417,7 @@ class TestValidatorParity:
         _initialize(emit, keypair)
         _put_config(emit, "users", "data/users/")
         binding = emit.entity_tree.get(
-            emit.entity_tree.normalize_uri(_root_binding_path("data/users/"))
+            emit.entity_tree.normalize_uri(_root_binding_path("data/users/", emit.entity_tree.local_peer_id))
         )
         assert binding is not None
 
@@ -446,7 +456,7 @@ class TestValidatorParity:
         _put_config(emit, "users", "data/users/", enabled=False)
         assert (
             emit.entity_tree.get(
-                emit.entity_tree.normalize_uri(_root_binding_path("data/users/"))
+                emit.entity_tree.normalize_uri(_root_binding_path("data/users/", emit.entity_tree.local_peer_id))
             )
             is None
         )

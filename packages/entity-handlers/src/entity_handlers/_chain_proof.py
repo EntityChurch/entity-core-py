@@ -45,6 +45,7 @@ we have already committed to. Confusing the two is silent.
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from typing import Any
 
 from entity_core.handlers.context import HandlerContext
@@ -65,6 +66,9 @@ __all__ = [
     "release_chain_proof",
     "request_entity",
     "retain_while_bound",
+    "hold_until_bound",
+    "is_pre_bind",
+    "register_reliance_once",
 ]
 
 #: Effect kinds whose reliance predicate is already installed on a pathway.
@@ -113,6 +117,57 @@ def retain_while_bound(ctx: HandlerContext, kind: str) -> None:
         kind, make_bound_authority_reliance(pathway),
     )
     installed.add(kind)
+
+
+def register_reliance_once(ctx: HandlerContext, kind: str, factory) -> None:
+    """Install ``factory(pathway)`` as *kind*'s reliance predicate, once per
+    pathway — :func:`retain_while_bound` for a predicate of the kind's own."""
+    pathway = ctx.emit_pathway
+    installed = getattr(pathway, _RELIANCE_INSTALLED, None)
+    if installed is None:
+        installed = set()
+        setattr(pathway, _RELIANCE_INSTALLED, installed)
+    if kind in installed:
+        return
+    pathway.retentions.register_reliance(kind, factory(pathway))
+    installed.add(kind)
+
+
+#: Effects whose operation has retained its chain and not yet committed its
+#: bind. Held on the pathway for the same reason as `_RELIANCE_INSTALLED`.
+_PRE_BIND = "_pre_bind_effects"
+
+
+def is_pre_bind(pathway, effect: Effect) -> bool:
+    """Is ``effect``'s operation between its retain and its bind?"""
+    return effect in getattr(pathway, _PRE_BIND, ())
+
+
+@contextmanager
+def hold_until_bound(ctx: HandlerContext, effect: Effect):
+    """The operation's hold, from its retain until its bind commits — E-14.
+
+    > *"One hold, continuous across the bind. The operation's retention holds
+    > the target until its bind commits, and from then the bound authority's
+    > reliance holds it. An exit without the bind releases it."* (arch
+    > `ROUTING-2026-11-07-b-…` §2 Q3)
+
+    A reliance predicate that reads the binding answers *not held* before the
+    bind exists, so `keep` inside the operation would refuse every chain
+    signature (`404 target_not_held`). Inside this block a reliance predicate
+    that consults :func:`is_pre_bind` answers *held*; after it, the binding
+    decides.
+    """
+    pathway = ctx.emit_pathway
+    pending = getattr(pathway, _PRE_BIND, None)
+    if pending is None:
+        pending = set()
+        setattr(pathway, _PRE_BIND, pending)
+    pending.add(effect)
+    try:
+        yield
+    finally:
+        pending.discard(effect)
 
 
 def effect_at(ctx: HandlerContext, kind: str, path: str) -> Effect:
@@ -221,7 +276,8 @@ def keep_callers_chain(ctx: HandlerContext, effect: Effect) -> None:
 
 def persist_chain_proof(
     ctx: HandlerContext, chain: list[dict[str, Any]], effect: Effect,
-) -> None:
+    *, reset: bool = True,
+) -> list[bytes]:
     """Keep what a **deferred** verification of ``chain`` will need, under
     ``effect``.
 
@@ -321,8 +377,12 @@ def persist_chain_proof(
     # ⚠ Scoped to THIS effect. A link a second effect also retains — the
     # two-keeper case, a COMPUTE install and a SUBSCRIPTION relying on one
     # delegated link — is untouched.
-    if held:
+    #
+    # ``reset=False`` is for an operation that binds AFTER this call: it runs
+    # the reset itself once its write has committed (E-14).
+    if held and reset:
         pathway.retentions.reset(effect, held)
+    return held
 
 
 def make_bound_authority_reliance(pathway):

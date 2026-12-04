@@ -59,15 +59,48 @@ class TrackingConfig:
         return cls(prefix=prefix, enabled=bool(data.get("enabled", False)))
 
 
-def _root_binding_path(prefix: str) -> str:
+def resolve_prefix(prefix: str, local_peer_id: str) -> str:
+    """A configured prefix, resolved to absolute (`ENTITY-CORE-PROTOCOL` §5.4).
+
+    The one resolution every engine reads a prefix through — the tracked-root
+    key here, and auto-version's dispatch, validator and version-root builder
+    (H-6 rule 3: *"one reading, both engines"*), and the prefix's `{H}`.
+    It is §5.4 `canonicalize`'s rule: absolute passes through, and anything
+    else is this peer's, **whatever its first segment looks like**.
+
+    ⚠ **Not `EntityTree.normalize_uri`**, which reads a peer-id-shaped first
+    segment as absolute (v7.18 R5). go's `tree_root_key_absolute` row writes
+    `{X}/d/` with X a real peer id and expects `/{self}/{X}/d/`, which is
+    §5.4's answer. The kernel-wide difference is logged, not changed here.
+    """
+    if prefix.startswith("/"):
+        return prefix
+    return f"/{local_peer_id}/{prefix}"
+
+
+def normalize_prefix_key(prefix: str, local_peer_id: str) -> str:
+    """EXTENSION-TREE §3.4.1's canonical form P, as H-5 rule 3 defines it.
+
+    *"Resolve `prefix` to absolute, then strip the leading and trailing
+    `/`."* So `"project/"` → `"{self}/project"`.
+
+    ⛔ **This stripped the prefix as written**, so a peer-relative `{X}/data/`
+    (which means `/{self}/{X}/data/`) and an absolute `/{X}/data/` were keyed
+    at one `system/tree/root/{X}/data`, and `project/` lived at
+    `system/tree/root/project`, a path no other seat reads.
+    """
+    return resolve_prefix(prefix, local_peer_id).strip("/")
+
+
+def _root_binding_path(prefix: str, local_peer_id: str) -> str:
     """Storage path for the tracked root hash, per EXTENSION-TREE §3.4.1.
 
-    Strip leading AND trailing "/" to compute canonical form P:
+    `system/tree/root/` + :func:`normalize_prefix_key`:
       - `"/"` (universal tree) → P = "" → `system/tree/root`
-      - `"project/"` → P = "project" → `system/tree/root/project`
+      - `"project/"` → P = "{self}/project" → `system/tree/root/{self}/project`
       - `"/alice/data/"` → P = "alice/data" → `system/tree/root/alice/data`
     """
-    canonical = prefix.strip("/")
+    canonical = normalize_prefix_key(prefix, local_peer_id)
     if not canonical:
         return ROOT_BINDING_PREFIX.rstrip("/")
     return f"{ROOT_BINDING_PREFIX}{canonical}"
@@ -97,13 +130,11 @@ class _ConfigIndex:
 
     def absolute_prefix(self, prefix: str) -> str:
         """Convert a peer-relative tracked prefix to an absolute URI prefix."""
-        if prefix.startswith("/"):
-            return prefix
-        return f"/{self._local_peer_id}/{prefix}"
+        return resolve_prefix(prefix, self._local_peer_id)
 
 
 def _absolute_prefix(prefix: str, local_peer_id: str) -> str:
-    return prefix if prefix.startswith("/") else f"/{local_peer_id}/{prefix}"
+    return resolve_prefix(prefix, local_peer_id)
 
 
 def _read_current_root(
@@ -115,7 +146,7 @@ def _read_current_root(
     Per §3.4.1 the binding at `system/tree/root/{prefix}` is the trie
     root node's hash directly — there is no wrapping entity.
     """
-    binding_path = _root_binding_path(prefix)
+    binding_path = _root_binding_path(prefix, emit.entity_tree.local_peer_id)
     return emit.entity_tree.get(emit.entity_tree.normalize_uri(binding_path))
 
 
@@ -135,7 +166,7 @@ def _write_root(emit: EmitPathway, prefix: str, root_hash: bytes) -> None:
             root_hash.hex() if isinstance(root_hash, bytes) else root_hash,
         )
         return
-    emit.emit(_root_binding_path(prefix), trie_node, EmitContext.bootstrap())
+    emit.emit(_root_binding_path(prefix, emit.entity_tree.local_peer_id), trie_node, EmitContext.bootstrap())
 
 
 def _initial_build_for_prefix(
@@ -196,7 +227,7 @@ def _remove_root_for_prefix(
     prefix: str,
 ) -> None:
     """Remove the root binding for a no-longer-tracked prefix."""
-    emit.delete(_root_binding_path(prefix), EmitContext.bootstrap())
+    emit.delete(_root_binding_path(prefix, emit.entity_tree.local_peer_id), EmitContext.bootstrap())
 
 
 class _ConfigWatcher:

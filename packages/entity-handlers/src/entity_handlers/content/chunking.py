@@ -77,11 +77,16 @@ class BlobBuildResult:
 # -----------------------------------------------------------------------------
 
 
+#: B-5: a blob's `chunks` name entities of this type, and a decode refuses
+#: any other — whose `payload` would otherwise be written to disk.
+CHUNK_TYPE = "system/content/chunk"
+
+
 def _chunk_entity(payload: bytes) -> Entity:
     """Construct a ``system/content/chunk`` entity. Hash falls out of
     construction via ``Entity.compute_hash`` on demand.
     """
-    return Entity(type="system/content/chunk", data={"payload": payload})
+    return Entity(type=CHUNK_TYPE, data={"payload": payload})
 
 
 def _blob_entity(
@@ -220,8 +225,8 @@ def persist(result: BlobBuildResult, store: ContentStore) -> Hash:
 class ContentVerificationError(Exception):
     """Raised when a blob fails the §3.3 verification gate.
 
-    ``reason`` is one of: ``"missing_chunk"``, ``"empty_chunk"``,
-    ``"size_mismatch"``. The optional ``chunk_hash`` identifies the
+    ``reason`` is one of: ``"missing_chunk"``, ``"not_a_chunk"``,
+    ``"empty_chunk"``, ``"size_mismatch"``. The optional ``chunk_hash`` identifies the
     offending chunk for ``"missing_chunk"`` / ``"empty_chunk"``.
     """
 
@@ -255,6 +260,8 @@ def verify_content(blob: Entity, store: ContentStore) -> None:
         chunk = store.get(chunk_hash)
         if chunk is None:
             raise ContentVerificationError("missing_chunk", chunk_hash=chunk_hash)
+        if chunk.type != CHUNK_TYPE:
+            raise ContentVerificationError("not_a_chunk", chunk_hash=chunk_hash)
         payload = chunk.data.get("payload", b"")
         if len(payload) == 0:
             raise ContentVerificationError("empty_chunk", chunk_hash=chunk_hash)
@@ -307,6 +314,8 @@ def reassemble_content(blob_hash: Hash, store: ContentStore) -> bytes:
         chunk = store.get(chunk_hash)
         if chunk is None:
             raise ContentReassemblyError("missing_chunk", missing_hash=chunk_hash)
+        if chunk.type != CHUNK_TYPE:
+            raise ContentReassemblyError("not_a_chunk", missing_hash=chunk_hash)
         parts.append(chunk.data["payload"])
     return b"".join(parts)
 
@@ -340,6 +349,8 @@ def stream_reassemble(
             raise ContentReassemblyError(
                 "missing_chunk", missing_hash=chunk_hash
             )
+        if chunk.type != CHUNK_TYPE:
+            raise ContentReassemblyError("not_a_chunk", missing_hash=chunk_hash)
         yield chunk.data["payload"]
 
 

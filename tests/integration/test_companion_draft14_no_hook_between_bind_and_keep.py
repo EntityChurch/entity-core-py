@@ -98,6 +98,9 @@ NOT_READERS_OF_A_BOUND_STATEMENT = {
         "snapshots a tracked path on write.",
     "revision/auto-version/config-watcher":
         "pattern-scoped to the tracking-config prefix.",
+    "revision/auto-version/revision-config-watcher":
+        "acts only on `system/revision/{H}/config` writes, and reads the "
+        "revision config there; it reads no signature and no attestation.",
     "clock/advancement":
         "advances the logical clock; it reads no entity content.",
     "subscription/index-updater":

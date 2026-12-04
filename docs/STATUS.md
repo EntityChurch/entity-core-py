@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-07 at `6138 passed, 81 skipped in 212.10s`, exit 0.** The skips are
+measured 2026-11-07 (cut B) at `6181 passed, 81 skipped in 151.33s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -50,12 +50,45 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
+## Cut B: the application tier's ask of the core, the identity and continuation rulings, and three defects only the cohort gate could see (2026-11-07, `POST-0.8.3.31-A` + H-proposal DRAFT 3 + repair set §7.6)
+
+**This seat's cut B is built at `a4db6e3`**, as go relayed it (`-07-d`, from arch `-07-a` §2/§4 and `-07-b` §2/§3), and go's
+gate passes every cut B row and all four fold checks here. One red remains, which we read as a row precondition at go.
+
+| item | track | verdict here | state |
+|---|---|---|---|
+| G-07d-2 — IDENTITY §3.6's chain check | T8 | **2^N, go's shape**: a 32-link chain did not finish in 300 s | built — one verdict per link per verification |
+| B-7 — §7.6, the stored `configure` record | T8 | **the arrival mint ignored a revoked caller**, and `create_quorum` seeded unbounded grants | built, and the caller's chain is kept (the gate's control arm found that it was not) |
+| B-8 — E-14, one hold across the bind | T8 | **a removal released nothing** | built |
+| B-9 — §3.6a one handler/path/op, §3.6 step 4 | T8 | the shape held; **a wildcard passed, and a cross-peer dispatch carried no `deliver_to`** | built — the servicing peer delivers |
+| B-10 — §3.6b advance authority | T8 | the target's check read the trigger's capability | built |
+| B-3 — H-1, H-2 | T10 | no collector here; **H-2 was not conformant** (a `name` fallback, D1's code, no V7) | built |
+| B-4 — H-5 | T10 | **a foreign prefix never fired**; root keyed as written; no slash refusal | built |
+| B-4′ — H-6 (`SA-PY-120`) | T10 | validator and builder in two frames under `/`; **a handler-set config armed with no excludes** (the gate hung) | built |
+| B-5 — typed decode | T10 | merge masked a forwarded error as `404`; chunks unchecked | built |
+| B-6 — A-57 | T10 | not present: no reconcile path exists | — |
+
+**Measured** (go's oracle, frozen at `27a9313`): pass 1 `1861 · 1844 P · 15 W · 1 F · 1 S`, 1b exit 0, 2/3/4 `0 F`,
+6 `1855 · 1 F · 1 S`, **7 exit 0**, 7b exit 0; 5 and 8 not run. The F is
+`authz_mint_foreign_granter_subset_identity_configure`, which snapshots `peer_config` before its own `create_quorum`.
+
+**Found, not fixed, named:** `EntityTree.normalize_uri` reads a peer-id-shaped first segment as absolute, and §5.4
+does not (176 call sites, unmeasured); py-to-py result delivery back over a socket is unmeasured; DISCOVERY's
+`grace_window` reap is dead code.
+
+⭐ **The round's lesson is the cohort gate's control arms.** Two of the three defects it found were features our own
+rows passed for the wrong reason: one fixture wrote config in the opposite order from the handler, and one put the
+caller's token in the store itself. The second is the K-38 shape again, so it is now a ratified discipline
+(`docs/agents/memory/TESTING-FIXTURES-AND-MUTATION.md`).
+
+Packet: `ROUTING-2026-11-07-b-entity-core-go-entity-system-architecture-cut-b-is-built-at-py-the-chain-check-was-2-to-the-n-here-a-foreign-prefix-never-fired-and-h-2-was-not-conformant`.
+
 ## T8 "cut A": a mint is judged in its grant's frame, `keep` answers only what the caller could read, and a continuation's stored authority is verified (2026-11-07, `0.8.3.31` + `POST-0.8.3.31-A` DRAFT 2)
 
 **The core is folded (`0.8.3.31` and eighteen extensions) and this seat has built its whole cut A**: arch's audit item
 I-2, the sweep to the folded text, go's six extension classes, the four items of `POST-0.8.3.31-A` DRAFT 2, and rows
-7–8 — routed by go as one release (`-06-b`, `-06-d`, `-07-a`). **Cut B (T10, the application tier) is deliberately not
-started**: it comes to this seat from go after cut A's three-seat gate.
+7–8 — routed by go as one release (`-06-b`, `-06-d`, `-07-a`). **Cut B followed once go's three-seat gate closed cut A**
+(above).
 
 | what | verdict here | state |
 |---|---|---|
@@ -71,9 +104,8 @@ started**: it comes to this seat from go after cut A's three-seat gate.
 | row 8 — REVISION required excludes | **wrong frame, both spellings** | built |
 | row 9 — manifest vs dispatch | separate lists | answered, nothing to build in this cut |
 
-**Not built, named:** CONTINUATION §3.6b; one v1.30 ending (a plain removal of a continuation's binding does not release
-its retained chain — a pre-bind retention and a while-bound one are two effects here, and the text names one);
-`SA-PY-120`.
+**Named as not built at cut A, all three built in cut B (above):** CONTINUATION §3.6b; one v1.30 ending (a plain removal
+of a continuation's binding did not release its retained chain; E-14 ruled it one hold across the bind); `SA-PY-120`.
 
 ⭐ **The round's lesson is the gate it produced.** Six mint sites each called a correct primitive and omitted two
 arguments that defaulted to the local frame. `tests/unit/test_every_handler_subset_check_names_its_frames.py` now fails

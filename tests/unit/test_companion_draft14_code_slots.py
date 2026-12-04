@@ -135,7 +135,20 @@ IDENTITY_TABLE = {
 #: ledger has produced for filing a judgement call instead of quietly picking
 #: one: three independent peers each invented a local spelling, and the ledger
 #: is what made ours visible enough to be ruled on.
-BORROWED: dict[tuple[str, int, str], str] = {}
+BORROWED: dict[tuple[str, int, str], str] = {
+    # ⚠ **Argued, and routed (cut B, B-7).** Repair set §7.6 rule 1 has a
+    # caller-requested `configure` record `expires_at` per *"core §6.2 rules 2
+    # and 3"*, and rule 2 carries revision 15 ruling 5: *"a peer never stores a
+    # grant that is already empty"* — `403 capability_expired`. The dispatcher
+    # admits a link up to `end + S` (§5.5), so a token inside its skew window
+    # reaches `configure` and would write a record born dead and mint caps
+    # already expired. IDENTITY's §6 table has no row for it; the ask to add
+    # one is in this seat's cut B packet. Delete this entry when it lands.
+    ("identity", 403, "capability_expired"): (
+        "core §6.2 rule 2's born-empty refusal, which repair set §7.6 rule 1 "
+        "imports; IDENTITY §6 has no row yet (routed)"
+    ),
+}
 
 
 def _emissions(module: str) -> list[tuple[int, str, int]]:

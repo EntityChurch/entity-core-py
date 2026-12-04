@@ -33,7 +33,15 @@ deleting the thing.**
 
 ## SA-PY-120 — REVISION §6.1 writes `/`'s required excludes root-relative, §2.4 makes a `/` prefix's paths peer-qualified, and this seat's two engines read them in different frames
 
-**Status:** **open, and it is a live inconsistency HERE, not only a text question.** Found
+**Status:** **ruled 2026-11-07, built** — H-6 (REVISION 3.17 proposal DRAFT 3 §3b; arch
+`ROUTING-2026-11-07-b-…` §2 Q2): the required set is five subtrees of the **local
+namespace**, judged by `glob_match` on the prefix-relative subject, with one subject for
+validator, builder and dispatch. So under `/` the covering forms are
+`{local}/system/history/*`, `{local}/system/*`, `{local}/*` or `*`, and `system/*` covers
+nothing. **The builder was right; the validator and the dispatch gate moved.** Built as cut
+B's B-4′, rows in `tests/unit/test_revision_required_excludes_are_judged_in_the_prefix_frame.py`.
+
+**Was:** **open, and it is a live inconsistency HERE, not only a text question.** Found
 by T8's row-8 build (2026-11-07), deliberately not changed in that commit because the fix
 moves version-root hashes and the text does not say which frame is right.
 
@@ -57,7 +65,14 @@ config changes.
 
 ## SA-PY-119 — IDENTITY §6.0a gives `configure`'s controller cap a `parent`, and core rule 3's `minted_under` makes any such mint unpresentable
 
-**Status:** **open — we believe it is arch's already-open §3 item; filed so this seat's
+**Status:** **ruled 2026-11-07, built** — repair set §7.6 (arch
+`ROUTING-2026-11-07-b-…` §2 Q1): `peer_config` carries `minted_under` and `expires_at`, the
+controller cap carries neither link and expires no later than the record, and every mint that
+reads the record refuses on a dead link, §6.3's arrival mint included. Built as cut B's B-7;
+rows in `tests/integration/test_identity_r76_configure_is_a_stored_record.py`. The text below
+is the question as filed.
+
+**Was:** **open — we believe it is arch's already-open §3 item; filed so this seat's
 interim is traceable.** go reads it the same way and builds the same interim (go
 `ext/identity/configure.go` `handleConfigure`: *"whether rules 2 and 3 reach the extension
 mints is arch's open §3 item, so go builds rule 1 here"*).

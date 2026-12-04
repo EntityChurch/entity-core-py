@@ -359,6 +359,7 @@ class HandlerContext:
         propagated_author_identity_hash: bytes | None = None,
         dispatch_capability_entity: dict[str, Any] | None = None,
         dispatch_capability_chain: list[dict[str, Any]] | None = None,
+        result_delivery: dict[str, Any] | None = None,
     ) -> ExecuteResult:
         """Execute operation using a specific stored capability.
 
@@ -415,6 +416,9 @@ class HandlerContext:
             propagated_author_identity_hash=propagated_author_identity_hash,
             dispatch_capability_entity=dispatch_capability_entity,
             dispatch_capability_chain=dispatch_capability_chain,
+            # Only when set: a dispatcher that predates it (test doubles
+            # included) is called exactly as before.
+            **({"result_delivery": result_delivery} if result_delivery else {}),
         )
 
     async def deliver_async(

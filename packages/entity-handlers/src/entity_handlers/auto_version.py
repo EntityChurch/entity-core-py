@@ -47,7 +47,6 @@ from entity_handlers.revision import (
     _head_path,
     _matches_any_glob,
     compute_versioned_bindings,
-    local_frame_prefix,
     sorted_parents,
     validate_revision_config,
 )
@@ -55,6 +54,7 @@ from entity_handlers.root_tracker import (
     ROOT_BINDING_PREFIX,
     TRACKING_CONFIG_PREFIX,
     _root_binding_path,
+    resolve_prefix,
 )
 
 if TYPE_CHECKING:
@@ -69,7 +69,7 @@ TRACKING_CONFIG_TYPE = "system/tree/tracking-config"
 
 def _prefix_hash_from_emit(emit: EmitPathway, prefix: str) -> str:
     """Compute hash-addressed prefix segment from an EmitPathway."""
-    absolute = emit.entity_tree.normalize_uri(prefix)
+    absolute = resolve_prefix(prefix, emit.entity_tree.local_peer_id)
     return compute_ecf_hash({"type": "system/tree/path", "data": absolute}).hex()
 
 
@@ -97,10 +97,6 @@ def _parse_config(data: dict) -> _AutoVersionConfig | None:
         exclude=list(data.get("exclude") or []),
         exclude_types=list(data.get("exclude_types") or []),
     )
-
-
-def _absolute_prefix(prefix: str, local_peer_id: str) -> str:
-    return prefix if prefix.startswith("/") else f"/{local_peer_id}/{prefix}"
 
 
 def _exclude_matches(patterns: list[str], relative_path: str) -> bool:
@@ -171,6 +167,7 @@ class _ConfigWatcher:
 
         if event.kind == ChangeKind.DELETED:
             ext._configs.pop(key, None)
+            ext._tracked.pop(key, None)
             return
 
         if event.entity is None or event.entity.type != TRACKING_CONFIG_TYPE:
@@ -181,13 +178,45 @@ class _ConfigWatcher:
 
         if not enabled or not prefix:
             ext._configs.pop(key, None)
+            ext._tracked.pop(key, None)
             return
 
-        config = _load_revision_config(ext._emit, prefix)
-        if config is None:
-            return
+        ext._tracked[key] = prefix
+        ext._arm(key, prefix)
 
-        ext._configs[key] = config
+
+class _RevisionConfigWatcher:
+    """Re-arms a tracked prefix when its revision config is written or removed.
+
+    ⛔ **The gate found what this closes** (`auto_version.rev_reqexcl_universal`
+    hung pass 1's peer). `revision:config` writes the tracking config FIRST
+    (§6.1's ordering), and the prefix was armed on that event — before its
+    revision config existed. A missing config read as *auto-version on, no
+    excludes*, and nothing re-read it, so every handler-set config ran without
+    the excludes it was set with. Under `/` that versions the engine's own
+    writes and the peer feeds itself.
+    """
+
+    def __init__(self, ext: AutoVersionExtension) -> None:
+        self._ext = ext
+
+    def on_change_sync(self, event: ChangeEvent) -> None:
+        try:
+            self._handle(event)
+        except Exception:
+            logger.exception("AutoVersion revision-config watcher failed on %s", event.uri)
+
+    def _handle(self, event: ChangeEvent) -> None:
+        ext = self._ext
+        root = f"/{ext._peer_id}/system/revision/"
+        if ext._emit is None or not event.uri.startswith(root):
+            return
+        if not event.uri.endswith("/config") or event.uri.count("/") != root.count("/") + 1:
+            return
+        ph = event.uri[len(root):-len("/config")]
+        for key, prefix in list(ext._tracked.items()):
+            if _prefix_hash_from_emit(ext._emit, prefix) == ph:
+                ext._arm(key, prefix)
 
 
 def _load_revision_config(emit: EmitPathway, prefix: str) -> _AutoVersionConfig | None:
@@ -196,11 +225,14 @@ def _load_revision_config(emit: EmitPathway, prefix: str) -> _AutoVersionConfig 
     config_path = _config_path_for_prefix(ph)
     uri = emit.entity_tree.normalize_uri(config_path)
     h = emit.entity_tree.get(uri)
+    # No revision config: not armed. This used to read as auto-version ON
+    # with no excludes, which is what a handler-set config ran with between
+    # its two writes, and after them (see `_RevisionConfigWatcher`).
     if h is None:
-        return _AutoVersionConfig(prefix=prefix, auto_version=True, exclude=[], exclude_types=[])
+        return None
     entity = emit.content_store.get(h)
     if entity is None or entity.type != REVISION_CONFIG_TYPE:
-        return _AutoVersionConfig(prefix=prefix, auto_version=True, exclude=[], exclude_types=[])
+        return None
     config = _parse_config(entity.data)
     if config is None:
         return None
@@ -229,21 +261,25 @@ class _TreeWriteHook:
         if ext._emit is None:
             return
 
-        # Strip the peer prefix to get the logical path.
+        # Self-guard: never re-trigger on our own engine paths. The engine
+        # writes only this peer's namespace, so only a local path can be one.
+        #
+        # ⛔ **This also returned for every path outside the local namespace**,
+        # so a configured foreign prefix (§8.7.2's `/{peerD}/` scope) was
+        # stored and never versioned — the reading H-5 rule 1 calls
+        # non-conformant: *"a configured prefix matches writes to its absolute
+        # paths, in whatever namespace it names, by any road."*
         peer_prefix = f"/{ext._peer_id}/"
-        if not event.uri.startswith(peer_prefix):
-            return
-        relative = event.uri[len(peer_prefix):]
-
-        # Self-guard: never re-trigger on our own engine paths.
-        if _is_engine_write(relative):
+        if event.uri.startswith(peer_prefix) and _is_engine_write(
+            event.uri[len(peer_prefix):],
+        ):
             return
 
         # Snapshot configs (copy to avoid mutation during iteration).
         for config in list(ext._configs.values()):
             if not config.auto_version:
                 continue
-            ext._fire_for_config(config, relative, event)
+            ext._fire_for_config(config, event)
 
 
 class AutoVersionExtension(Extension):
@@ -251,9 +287,13 @@ class AutoVersionExtension(Extension):
 
     def __init__(self) -> None:
         self._configs: dict[str, _AutoVersionConfig] = {}
+        #: Every enabled tracking config, armed or not, so a revision config
+        #: written after it can arm it.
+        self._tracked: dict[str, str] = {}
         self._emit: EmitPathway | None = None
         self._peer_id: str = ""
         self._config_watcher: _ConfigWatcher | None = None
+        self._revision_config_watcher: _RevisionConfigWatcher | None = None
         self._tree_write_hook: _TreeWriteHook | None = None
 
     def initialize(self, ctx: ExtensionContext) -> None:
@@ -269,6 +309,12 @@ class AutoVersionExtension(Extension):
             self._config_watcher,
             pattern=f"/{ctx.peer_id}/{TRACKING_CONFIG_PREFIX}*",
             name="revision/auto-version/config-watcher",
+        )
+
+        self._revision_config_watcher = _RevisionConfigWatcher(self)
+        ctx.emit_pathway._add_internal_hook(
+            self._revision_config_watcher,
+            name="revision/auto-version/revision-config-watcher",
         )
 
         self._tree_write_hook = _TreeWriteHook(self)
@@ -296,9 +342,19 @@ class AutoVersionExtension(Extension):
                 continue
             marker = f"/{TRACKING_CONFIG_PREFIX}"
             key = uri.split(marker, 1)[-1]
-            config = _load_revision_config(self._emit, prefix)
-            if config is not None:
-                self._configs[key] = config
+            self._tracked[key] = prefix
+            self._arm(key, prefix)
+
+    def _arm(self, key: str, prefix: str) -> None:
+        """Arm ``key`` with its prefix's current revision config, or disarm it
+        when there is none (or it does not validate)."""
+        if self._emit is None:
+            return
+        config = _load_revision_config(self._emit, prefix)
+        if config is None:
+            self._configs.pop(key, None)
+        else:
+            self._configs[key] = config
 
     def shutdown(self) -> None:
         if self._emit is not None:
@@ -306,9 +362,13 @@ class AutoVersionExtension(Extension):
                 self._emit._remove_internal_hook(self._tree_write_hook)
             if self._config_watcher is not None:
                 self._emit._remove_internal_hook(self._config_watcher)
+            if self._revision_config_watcher is not None:
+                self._emit._remove_internal_hook(self._revision_config_watcher)
         self._configs.clear()
+        self._tracked.clear()
         self._tree_write_hook = None
         self._config_watcher = None
+        self._revision_config_watcher = None
 
     # -------------------------------------------------------------------------
     # Per-write algorithm (§6.1)
@@ -317,7 +377,6 @@ class AutoVersionExtension(Extension):
     def _fire_for_config(
         self,
         config: _AutoVersionConfig,
-        event_relative_path: str,
         event: ChangeEvent,
     ) -> None:
         """Produce a version entry for one tracked config, if applicable."""
@@ -325,32 +384,26 @@ class AutoVersionExtension(Extension):
         if emit is None:
             return
 
-        # The prefix in the local frame — the SAME function the config-write
-        # check judges it with (§6.1, T8 row 8). Stripping slashes off the
-        # string as written read `/{local}/system/` as `{local}/system`, which
-        # no local event path starts with, and read `/system/` — a namespace
-        # named `system`, which the validator rightly passes with no excludes —
-        # as this peer's own `system/`. A prefix outside the local tree does
-        # not fire on local writes.
-        canonical = local_frame_prefix(config.prefix, self._peer_id)
-        if canonical is None:
+        # The subject is the event's path relative to the ABSOLUTE prefix —
+        # the subject `compute_versioned_bindings` filters on and the one the
+        # config validator judges (H-6 rule 3: *"a config the validator
+        # accepted is the config the runtime runs"*). Under `/` that is
+        # `{local}/system/history/x`, never `system/history/x` (SA-PY-120).
+        prefix_abs = resolve_prefix(config.prefix, self._peer_id)
+        if not prefix_abs.endswith("/"):
             return
-
-        # Does this event's path fall under the tracked prefix?
-        if canonical:
-            if not event_relative_path.startswith(canonical + "/"):
-                return
-            path_in_prefix = event_relative_path[len(canonical) + 1:]
-        else:
-            # Universal tree
-            path_in_prefix = event_relative_path
+        if not event.uri.startswith(prefix_abs):
+            return
+        path_in_prefix = event.uri[len(prefix_abs):]
+        if not path_in_prefix:
+            return
 
         # Match exclude patterns against the in-prefix path.
         if _exclude_matches(config.exclude, path_in_prefix):
             return
 
         # Read tracked root via canonical storage path (§6B).
-        root_binding_path = _root_binding_path(config.prefix)
+        root_binding_path = _root_binding_path(config.prefix, self._peer_id)
         root_uri = emit.entity_tree.normalize_uri(root_binding_path)
         tracked_root = emit.entity_tree.get(root_uri)
 
@@ -399,7 +452,7 @@ class AutoVersionExtension(Extension):
             version_root = tracked_root
 
         # Compute hash-addressed prefix segment (§3.1).
-        absolute_prefix = emit.entity_tree.normalize_uri(config.prefix)
+        absolute_prefix = resolve_prefix(config.prefix, self._peer_id)
         ph = compute_ecf_hash({"type": "system/tree/path", "data": absolute_prefix}).hex()
 
         # Read current head.
