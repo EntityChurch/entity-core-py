@@ -589,3 +589,62 @@ def test_only_decoy_granter_signatures_are_still_refused() -> None:
     ]
     with pytest.raises(ReentryGrantError, match="does not verify"):
         accept_reentry_grant(envelope, granter_hash)
+
+
+async def test_the_acceptor_carries_the_grant_when_it_wields(pair, monkeypatch):
+    """SIGNALING carriage, step 1 (arch `-20-e` §5, ext §13.2; go `-20-e` §1,
+    GR-20e-1): *"every acceptor carries the reciprocal grant, its signature and
+    the granter's identity when it wields."* Step 2 — the dialer stops
+    resolving a grant by reference — is safe only once this holds at every
+    seat, so this row reads the frame AS THE DIALER RECEIVES IT and asks for
+    all three in its `included`, recomputing each rather than trusting a
+    claimed `content_hash`."""
+    from entity_core.peer.connection import Connection
+
+    dialer, dialer_kp, acceptor, acceptor_kp = pair
+    acceptor.mark_rendezvous_establishment(dialer_kp.peer_id)
+    await dialer.establish_via_rendezvous(acceptor_kp.peer_id)
+    cap = await _installed_grant(
+        acceptor, dialer_kp.peer_id, RECIPROCAL_GRANT_VECTOR_FLOOR,
+    )
+    assert cap is not None
+    cap_hash = normalize_hash(cap["content_hash"])
+    granter_hash = normalize_hash(cap["data"]["granter"])
+
+    received = []
+    original = Connection._dispatch_inbound_execute
+
+    def _record(self, env):
+        received.append(env)
+        return original(self, env)
+
+    monkeypatch.setattr(Connection, "_dispatch_inbound_execute", _record)
+
+    owner_policy = (
+        f"system/capability/policy/{dialer._get_local_identity_hash().hex()}"
+    )
+    result = await asyncio.wait_for(
+        acceptor._remote_execute(
+            f"entity://{dialer_kp.peer_id}/system/tree", "get",
+            {"data": {"path": owner_policy, "mode": "hash"}},
+            resource_targets=[owner_policy],
+        ),
+        timeout=10.0,
+    )
+    assert result.status == 200, result.error
+    assert len(received) == 1, "the wield never reached the dialer's reader"
+
+    env = received[0]
+    assert normalize_hash(env.root["data"]["capability"]) == cap_hash
+    carried = {}
+    for e in env.included:
+        ent, _ = Entity.from_wire_dict(e)
+        carried[ent.compute_hash()] = ent
+    assert cap_hash in carried, "the wielded grant itself is not carried"
+    assert granter_hash in carried, "the granter's identity is not carried"
+    assert any(
+        ent.type == "system/signature"
+        and normalize_hash(ent.data.get("target")) == cap_hash
+        and normalize_hash(ent.data.get("signer")) == granter_hash
+        for ent in carried.values()
+    ), "the granter's signature over the grant is not carried"

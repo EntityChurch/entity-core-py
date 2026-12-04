@@ -958,6 +958,9 @@ def type_system_capability_token() -> Entity:
                 # and neither half is safe without the other.
                 "minted_under": {"type_ref": "system/hash", "optional": True},
                 "created_at": {"type_ref": "primitive/uint"},
+                # -K §3.6 (Amendments 2–4): 16 bytes from a CSPRNG on every
+                # token minted at runtime, chosen by the minter. Read by no one.
+                "nonce": {"type_ref": "primitive/bytes", "optional": True},
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
                 "not_before": {"type_ref": "primitive/uint", "optional": True},
                 "delegation_caveats": {"type_ref": "system/capability/delegation-caveats", "optional": True},

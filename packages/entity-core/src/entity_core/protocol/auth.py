@@ -749,8 +749,6 @@ def verify_request_integrity(
             candidates.append(bound)
         return candidates
 
-    from entity_core.capability.revocation import marker_exists
-
     chain_result = verify_capability_chain(
         capability_dict,
         lookup,
@@ -761,14 +759,9 @@ def verify_request_integrity(
         defer_validity=defer_validity_and_revocation,
         # -K §5.5: required at the chain walk, so required here — see
         # `verify_capability_chain`'s parameter. The wire path passes the
-        # local tree's reader; `None` is relaxed root trust.
+        # local tree's reader; `None` is relaxed root trust. The walk only
+        # REPORTS a missing record; it is applied below, after revocation.
         holds_issuance_record=holds_issuance_record,
-        # -K DRAFT 2 §3.3: a recordless root that is marked answers
-        # `capability_revoked`. The markers are the revocation context's tree.
-        link_is_marked=(
-            (lambda h: marker_exists(revocation_ctx.entity_tree, h))
-            if revocation_ctx is not None else None
-        ),
     )
     if not chain_result.valid:
         return VerificationResult(
@@ -802,6 +795,28 @@ def verify_request_integrity(
             if deferred_error is None:
                 deferred_error = "Capability revoked"
                 deferred_error_code = "revoked"
+
+    # ⭐ **-K DRAFT 3 §3.3 / §5.5: the record is its own step, IMMEDIATELY
+    # AFTER revocation.** chain → scope → validity → revocation → record, so
+    # a revoked root answers `capability_revoked`, an expired one
+    # `capability_expired` and an out-of-scope one scope's code whether or
+    # not its record is held — no earlier step's code depends on record
+    # state the caller cannot see (keystone F277, F278). Deferred like the
+    # two before it, so the dispatcher applies it after scope.
+    if chain_result.record_missing:
+        record_error = (
+            "Root capability has no issuance record at this peer (-K §5.1): "
+            "it was issued before a restart, or its record was dropped. The "
+            "holder re-establishes"
+        )
+        if not defer_validity_and_revocation:
+            return VerificationResult(
+                valid=False,
+                error=f"Capability chain invalid: {record_error}",
+            )
+        if deferred_error is None:
+            deferred_error = record_error
+            deferred_error_code = "capability_denied"
 
     return VerificationResult(
         valid=True,

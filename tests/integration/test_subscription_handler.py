@@ -67,6 +67,8 @@ def _make_ctx(
         caller_capability={"grantee": author_hash, "grants": []},
         emit_pathway=emit_pathway,
         remote_identity_hash=author_hash,
+        # The pattern is the EXECUTE resource (§2.3, §3), never a param.
+        resource_targets=["data/*"],
     )
 
 
@@ -84,7 +86,6 @@ def _subscribe_params(deliver_token_hash: bytes, *, deliver_uri: str) -> dict:
             "deliver_to": {"uri": deliver_uri, "operation": "receive"},
             "deliver_token": deliver_token_hash,
             "events": ["created"],
-            "pattern": "data/*",
         },
     }
 
@@ -319,6 +320,7 @@ class TestIncludePayloadReadAuth:
             emit_pathway=emit_pathway,
             remote_identity_hash=HASH_AUTHOR,
             handler_pattern=SUBSCRIPTION_HANDLER_PATTERN,
+            resource_targets=["data/*"],
         )
 
     def _persisted_include_payload(self, emit_pathway, subscription_id: str) -> bool:
@@ -375,3 +377,52 @@ class TestIncludePayloadReadAuth:
         assert resp["status"] == 200, resp
         sid = resp["result"]["data"]["subscription_id"]
         assert self._persisted_include_payload(emit_pathway, sid) is False
+
+
+class TestThePatternIsTheResourceNeverAParam:
+    """G-20c-3 (go `-20-c` §2 item 1): SUBSCRIPTION §2.3 / §3 — *"the
+    subscription pattern is carried in `resource` — the same field that
+    authorizes the operation at dispatch time."* The handler read
+    `params.pattern` first, which no authorization covered, so a caller whose
+    grant reached one path subscribed to any other."""
+
+    async def _subscribe(self, *, resource_targets, extra_params):
+        content_store, emit_pathway, keypair = _build_pathway()
+        deliver_uri = "entity://author-peer/inbox"
+        token_hash = content_store.put(
+            _make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri))
+        ctx = _make_ctx(
+            content_store=content_store, emit_pathway=emit_pathway,
+            author_hash=HASH_AUTHOR, keypair=keypair,
+        )
+        ctx.resource_targets = resource_targets
+        params = _subscribe_params(token_hash, deliver_uri=deliver_uri)
+        params["data"].update(extra_params)
+        return await subscription_handler(
+            SUBSCRIPTION_HANDLER_PATTERN, "subscribe", params, ctx)
+
+    @pytest.mark.asyncio
+    async def test_a_params_pattern_outside_the_resource_is_ignored(self):
+        r = await self._subscribe(
+            resource_targets=["data/public/*"],
+            extra_params={"pattern": "data/secret/*"},
+        )
+        assert r["status"] == 200, r
+        assert r["result"]["data"]["pattern"] == "data/public/*", (
+            "the subscription took its pattern from params, which dispatch "
+            "never authorized"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_params_pattern_with_no_resource_is_path_required(self):
+        r = await self._subscribe(
+            resource_targets=None, extra_params={"pattern": "data/secret/*"})
+        assert r["status"] == 400, r
+        assert r["result"]["data"]["code"] == "path_required"
+
+    @pytest.mark.asyncio
+    async def test_two_resource_targets_are_ambiguous(self):
+        r = await self._subscribe(
+            resource_targets=["data/a/*", "data/b/*"], extra_params={})
+        assert r["status"] == 400, r
+        assert r["result"]["data"]["code"] == "ambiguous_resource"

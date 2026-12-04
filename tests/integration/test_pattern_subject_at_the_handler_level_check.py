@@ -172,13 +172,14 @@ def peer():
     return p
 
 
-def _ctx(peer, caller: dict) -> HandlerContext:
+def _ctx(peer, caller: dict, resource_targets: list[str] | None = None) -> HandlerContext:
     return HandlerContext(
         local_peer_id=peer.keypair.peer_id,
         remote_peer_id="test-remote",
         handler_grant=OPEN,
         caller_capability=caller,
         emit_pathway=peer.emit_pathway,
+        resource_targets=resource_targets,
     )
 
 
@@ -204,12 +205,11 @@ def _deliver_token(peer) -> bytes:
 async def _subscribe(peer, caller: dict, pattern: str) -> dict:
     handler = peer.handlers.find_handler("system/subscription")
     return await handler("system/subscription", "subscribe", {"data": {
-        "pattern": pattern,
         "events": ["created", "updated"],
         "deliver_to": {"uri": "system/inbox/probe", "operation": "receive"},
         "deliver_token": _deliver_token(peer),
         "include_payload": True,
-    }}, _ctx(peer, caller))
+    }}, _ctx(peer, caller, [pattern]))
 
 
 class TestIncludePayloadOnASpanningPattern:

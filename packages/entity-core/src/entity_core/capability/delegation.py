@@ -64,6 +64,13 @@ class DelegationResult:
     # presented outside its scope got a different code at different seats.
     deferred_error: str | None = None
     deferred_error_code: str | None = None
+    # -K DRAFT 3 §3.3 / §5.5: **the record is its own step, immediately after
+    # revocation**, so the chain walk only REPORTS it. ``True`` when the
+    # caller supplied a record reader and this peer holds no issuance record
+    # of the root. ``valid`` stays the chain's verdict alone; every caller
+    # that passes a reader applies this as ``capability_denied`` after its
+    # revocation check (``tests/integration/test_k_draft3.py`` gates that).
+    record_missing: bool = False
 
 
 # Type alias for entity lookup function
@@ -655,7 +662,6 @@ def verify_capability_chain(
     defer_validity: bool = False,
     *,
     holds_issuance_record: Callable[[bytes], bool] | None,
-    link_is_marked: Callable[[bytes], bool] | None = None,
 ) -> DelegationResult:
     """Verify a capability's full chain per V7 §5.5.
 
@@ -712,22 +718,21 @@ def verify_capability_chain(
             not be handed a chain whose validity was never judged.
         holds_issuance_record: **Required, and deliberately without a
             default** (core -K §5.5 *Root trust*). Answers whether this peer
-            holds its issuance record of the root's content hash; a root with
-            none is refused ``403 capability_denied``. ``None`` means the
-            record check is **relaxed with root trust**, which is legal only
-            where the chain is checked in another peer's frame (§1.4's
-            presented-authority arm, under -I): the record is the issuer's.
-            Every other caller states its frame — a default would let the
-            next caller skip the check by not knowing it exists.
-        link_is_marked: Whether this peer holds a revocation marker for a
-            link's content hash. Read **only** when the issuance record is
-            missing (-K DRAFT 2 §3.3 / §5.5): a root with no record answers
-            ``capability_revoked`` (``error_code="revoked"``) when any link of
-            its chain is marked, because a peer that holds the marker knows.
-            ``None`` leaves that refusal at ``capability_denied`` — the code
-            go's DRAFT 2 build found hard-coded at two of its three roads.
-            Every production caller passes it;
-            ``tests/unit/test_k_draft2_revoked_pin.py`` gates that.
+            holds its issuance record of the root's content hash. ``None``
+            means the record check is **relaxed with root trust**, which is
+            legal only where the chain is checked in another peer's frame
+            (§1.4's presented-authority arm, under -I): the record is the
+            issuer's. Every other caller states its frame — a default would
+            let the next caller skip the check by not knowing it exists.
+
+            ⚠ **The walk does not refuse on it** (-K DRAFT 3): a missing
+            record is carried out as ``record_missing`` and the caller
+            applies it after revocation. DRAFT 2 refused here, inside the
+            chain step, and needed a marker pin to keep a revoked root's
+            code; with the record checked in the chain step, an expired root
+            answered ``capability_denied`` once its record was dropped
+            (keystone F277) and an out-of-scope revoked root's code depended
+            on record state the caller cannot see (F278). The pin is gone.
 
     Returns:
         DelegationResult indicating chain validity.
@@ -739,6 +744,7 @@ def verify_capability_chain(
 
     deferred_error: str | None = None
     deferred_error_code: str | None = None
+    record_missing = False
 
     # Phase 1: collect the full chain via the unified walker. Reachability
     # and max-depth are handled here — we never look at signatures or
@@ -1285,41 +1291,13 @@ def verify_capability_chain(
                         chain_depth=depth,
                     )
             # -K §5.5 (both branches): **and the local peer holds its
-            # issuance record of the root.** Checked here, in the chain step,
-            # so it runs before revocation — which is why nothing may unbind a
-            # record on `revoke` (go's R3: a revoked root then answers
-            # `capability_denied`, not `capability_revoked`).
+            # issuance record of the root** — reported, not refused. DRAFT 3
+            # makes the record its own step immediately after revocation, so
+            # no earlier step's code depends on it; see `record_missing`.
             if holds_issuance_record is not None and (
                 not current_hash or not holds_issuance_record(bytes(current_hash))
             ):
-                # -K DRAFT 2 §3.3, the pin: **the record check yields to a held
-                # marker.** A marked root whose record was dropped (by a sweep,
-                # an eviction, a loss) is still a revoked root, and §3.3's code
-                # discipline surfaces revocation as `capability_revoked`. The
-                # chain is fully collected here, so every link is in hand.
-                if link_is_marked is not None and any(
-                    h and link_is_marked(bytes(h))
-                    for h in (_normalize_hash(c.get("content_hash")) for c in chain)
-                ):
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            "Capability revoked: a link of the chain carries a "
-                            "revocation marker, and the root's issuance record "
-                            "is not held (-K §5.5)"
-                        ),
-                        chain_depth=depth,
-                        error_code="revoked",
-                    )
-                return DelegationResult(
-                    valid=False,
-                    error=(
-                        "Root capability has no issuance record at this peer "
-                        "(-K §5.1): it was issued before a restart, or its "
-                        "record was dropped. The holder re-establishes"
-                    ),
-                    chain_depth=depth,
-                )
+                record_missing = True
             continue
 
         # Non-root level — verify delegation against parent at chain[depth+1].
@@ -1399,6 +1377,7 @@ def verify_capability_chain(
         chain_depth=last_index,
         deferred_error=deferred_error,
         deferred_error_code=deferred_error_code,
+        record_missing=record_missing,
     )
 
 

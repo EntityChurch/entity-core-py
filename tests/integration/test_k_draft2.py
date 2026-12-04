@@ -79,11 +79,12 @@ def _drop(peer, h: bytes) -> None:
 
 
 class TestAMarkedRootAnswersRevokedWithoutItsRecord:
-    """DRAFT 2 §3.3, the pin: the record check yields to a held marker.
+    """go's validator row ``authz.authz_revoked_record_dropped_still_revoked``.
 
-    go's validator row ``authz.authz_revoked_record_dropped_still_revoked``.
-    Without the pin this answered ``capability_denied``: the chain step, where
-    the record check sits, runs before revocation (§6.5)."""
+    DRAFT 2 met it with a pin (the record check yields to a held marker).
+    DRAFT 3 deletes the pin and moves the record to its own step after
+    revocation, so the row still holds and now holds by order — see
+    ``test_k_draft3.py``."""
 
     @pytest.mark.asyncio
     async def test_on_the_wire(self) -> None:
@@ -126,7 +127,7 @@ class TestAMarkedRootAnswersRevokedWithoutItsRecord:
         assert verdict()[0] == "capability_revoked"
 
     def test_an_unmarked_root_without_its_record_is_still_denied(self) -> None:
-        """The pin's twin: it narrows `denied` to the marked case only."""
+        """The twin: an unmarked root with no record is refused at the record step."""
         peer = _server(Keypair.generate())
         client = create_identity_entity(Keypair.generate())
         cap, granter, sig = create_capability_token(peer.keypair, client, TREE_GET)
@@ -271,33 +272,3 @@ class TestARecordEndsAfterItsRootDoes:
         peer = _server(Keypair.generate())
         assert peer._sweep_expired_issuance_records() == 0
         assert peer.entity_tree.list_prefix(ISSUED_ROOT + "/")
-
-
-class TestEveryRecordingRootTrustCallerPassesTheMarkerCheck:
-    """The enforcement point for the pin. go found `capability_denied` hard-coded
-    at two of its three roads, so a caller that checks the record and not the
-    marker is the shape to refuse: every production `verify_capability_chain`
-    call that passes a record check also passes `link_is_marked`."""
-
-    def test_no_caller_checks_the_record_without_the_marker(self) -> None:
-        import pathlib
-        import re
-
-        root = pathlib.Path(__file__).resolve().parents[2] / "packages"
-        calls = 0
-        missing = []
-        for path in root.rglob("*.py"):
-            text = path.read_text(encoding="utf-8")
-            for m in re.finditer(r"verify_capability_chain\(\n", text):
-                depth, i = 1, m.end()
-                while depth:
-                    depth += {"(": 1, ")": -1}.get(text[i], 0)
-                    i += 1
-                args = text[m.end():i]
-                if "holds_issuance_record=" not in args or "holds_issuance_record=None" in args:
-                    continue
-                calls += 1
-                if "link_is_marked=" not in args:
-                    missing.append(f"{path.name}:{text[:m.start()].count(chr(10)) + 1}")
-        assert calls >= 2, calls  # auth.py and standing.py
-        assert not missing, missing

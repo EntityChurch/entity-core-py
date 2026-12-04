@@ -840,21 +840,13 @@ def _mint_unrevoked(
 ) -> tuple[_Entity, _Entity, _Entity]:
     """Mint a connection capability whose hash is not already revoked.
 
-    ⛔ **A fresh mint can be born revoked**, and that is not a race — it is
-    arithmetic. The token's bytes are `{grants, granter, grantee, created_at,
-    expires_at}`; reconnect inside the same millisecond as a revoked token
-    and every field matches, so the content hash matches, so the marker that
-    revoked the old one names the new one. go found it below its own reuse
-    layer (R9-3) and steps `created_at` until no marker names the result.
-
-    ⭐ **We step BACKWARD, and go steps forward.** Forward is the obvious
-    direction and it can mint a token that is **not yet valid**: `created_at`
-    = `F + 1` fails S-8's *started* test for a millisecond, and the declared
-    skew is what saves it rather than the design. Backward is strictly in the
-    past, so the token is valid the instant it exists, and the only thing it
-    shortens is the token's own life by a millisecond. The value of
-    `created_at` is local policy either way, so the divergence is unobservable
-    — it is reported to go as a finding, not built as a disagreement.
+    ⛔ **A fresh mint can be born revoked** when its bytes reproduce a revoked
+    token's (R9-3). This stepped `created_at` backward until no marker named
+    the result; under -K Amendments 2–4 every attempt draws a fresh nonce
+    instead (`create_capability_token`'s default), **and the clock is never
+    stepped** — a nonce-bearing collision is negligible, so a loop that keeps
+    colliding is a fault, and it refuses after ``attempts`` rather than
+    returning its last candidate (go `-20-c` §3 item 6; rust's loop did).
     """
     created = now_ms
     for _ in range(max(1, attempts)):
@@ -868,7 +860,6 @@ def _mint_unrevoked(
         )
         if hash_is_revoked is None or not hash_is_revoked(triple[0].compute_hash()):
             return triple
-        created -= 1
     # Every attempt collided with a revoked hash. Returning the last one
     # would hand back a token the peer refuses; the honest outcome is to
     # fail the handshake, because a connection whose capability is revoked

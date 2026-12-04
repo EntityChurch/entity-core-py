@@ -446,6 +446,8 @@ class CapabilityToken:
     parent: Hash | None = None  # V4: bytes; None for multi-sig (M3)
     delegation_caveats: DelegationCaveats | None = None  # V4: flat struct, not array
     created_at: int | None = None
+    # -K §3.6: optional, carried verbatim so a token round-trips its bytes.
+    nonce: bytes | None = None
 
     TYPE = "system/capability/token"
 
@@ -473,6 +475,8 @@ class CapabilityToken:
         # V4: Include created_at (required per spec)
         if self.created_at is not None:
             data["created_at"] = self.created_at
+        if self.nonce is not None:
+            data["nonce"] = self.nonce
         # Optional fields - only include if set
         if self.not_before is not None:
             data["not_before"] = self.not_before
@@ -513,6 +517,7 @@ class CapabilityToken:
             parent=data.get("parent"),  # V4: bytes or None
             delegation_caveats=delegation_caveats,
             created_at=data.get("created_at"),
+            nonce=data.get("nonce"),
         )
 
     def validate_structure(self) -> None:

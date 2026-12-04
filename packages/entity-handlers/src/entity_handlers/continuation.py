@@ -2935,7 +2935,13 @@ def _mint_result_deliver_token(
         end = window_end
     if end <= now:
         return None
-    data: dict[str, Any] = {"grants": [grant], "created_at": now, "expires_at": end}
+    from entity_core.capability.nonce import draw_nonce
+
+    # -K §3.4 (Amendments 2–4): a token minted at runtime carries a nonce.
+    data: dict[str, Any] = {
+        "grants": [grant], "created_at": now, "expires_at": end,
+        "nonce": draw_nonce(),
+    }
     if ctx.keypair is not None:
         from entity_core.protocol.auth import create_identity_entity
 

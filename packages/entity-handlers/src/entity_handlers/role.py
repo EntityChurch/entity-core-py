@@ -101,6 +101,7 @@ import copy
 from typing import Any
 
 from entity_core.capability.checking import NEVER_MATCH
+from entity_core.capability.nonce import draw_nonce
 from entity_core.capability.revocation import write_revocation_marker
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
@@ -1061,6 +1062,10 @@ def _issue_role_derived_token_pathway(
         "granter": granter_hash,
         "grantee": grantee_hash,
         "created_at": _now_ms(),
+        # -K Amendment 4: a child this peer delegates at runtime from a
+        # configured root, with fields fixed by the parent, re-mints the same
+        # bytes after a restart without this — a revoked child live again.
+        "nonce": draw_nonce(),
     }
     if parent_hash is not None:
         cap_data["parent"] = parent_hash

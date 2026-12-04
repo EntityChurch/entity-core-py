@@ -42,6 +42,7 @@ from typing import Any
 
 from entity_core.capability.checking import grant_readable, unmatchable_scope_pattern
 from entity_core.capability.delegation import is_attenuated, mint_within_presented
+from entity_core.capability.nonce import draw_nonce
 from entity_core.capability.record_lifetime import (
     PolicyMatch,
     match_policy_entry,
@@ -357,6 +358,9 @@ def _mint_token(
         "granter": granter_hash,
         "grantee": grantee_hash,
         "created_at": now,
+        # -K §3.4 (Amendments 2–4): the minter chooses the nonce, never the
+        # request — nothing below reads one from params.
+        "nonce": draw_nonce(),
     }
     if expires_at is not None:
         cap_data["expires_at"] = expires_at

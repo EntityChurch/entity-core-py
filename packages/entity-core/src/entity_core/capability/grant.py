@@ -17,6 +17,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from entity_core.capability.nonce import draw_nonce
 from entity_core.capability.token import (
     CapabilityScope,
     CapabilityToken,
@@ -27,6 +28,9 @@ from entity_core.crypto.identity import Keypair
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import Hash
+
+#: `create_capability_token`'s default: draw a fresh -K nonce.
+DRAW_NONCE: object = object()
 
 #: `expires_at` is a `primitive/uint` and every other implementation decodes it
 #: as a 64-bit unsigned integer. Python's arbitrary-precision ints mean the
@@ -43,6 +47,7 @@ def create_capability_token(
     *,
     algorithm: int | None = None,
     now_ms: int | None = None,
+    nonce: bytes | None | object = DRAW_NONCE,
 ) -> tuple[Entity, Entity, Entity]:
     """Create a capability token with supporting entities.
 
@@ -62,6 +67,9 @@ def create_capability_token(
             not: §4.5a item 1a floor-pins ``system/peer`` unconditionally, and
             it is the named exception the chain's self-consistency reads
             around. ``None`` → process-global default.
+
+        nonce: -K §3.4. Drawn fresh by default; pass ``None`` only for a
+            mint that is not a runtime mint.
 
     Returns:
         Tuple of (capability_entity, granter_identity, signature_entity).
@@ -111,6 +119,14 @@ def create_capability_token(
         "grantee": grantee_hash,  # V4: bytes
         "created_at": now_ms,
     }
+    # -K §3.4 (Amendments 2–4): a token minted at runtime carries a fresh
+    # nonce, chosen here and never by a request. `nonce=None` is only for a
+    # mint that is not a runtime mint (a deterministic vector, a configured
+    # grant re-derived at every start); the default draws.
+    if nonce is DRAW_NONCE:
+        cap_data["nonce"] = draw_nonce()
+    elif nonce is not None:
+        cap_data["nonce"] = bytes(nonce)  # type: ignore[arg-type]
     # V4: Optional fields are omitted, not set to None.
     #
     # This is the **kernel's** mint path — `entity_handlers/capability.py` has

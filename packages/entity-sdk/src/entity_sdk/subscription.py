@@ -246,8 +246,10 @@ async def subscribe(
     if not pattern:
         raise BadRequest(400, "missing_pattern", "pattern is required")
 
+    # The pattern travels as the EXECUTE `resource`, the field dispatch
+    # authorizes (§2.3, §3) — `system/subscription/request` has no `pattern`
+    # member, and a peer reading one from params is the G-20c-3 leak.
     data: dict[str, Any] = {
-        "pattern": pattern,
         "deliver_to": {"uri": deliver_to, "operation": deliver_operation},
         "deliver_token": deliver_token,
     }
@@ -265,6 +267,7 @@ async def subscribe(
         SUBSCRIPTION_PATTERN,
         "subscribe",
         {"type": SUBSCRIBE_REQUEST_TYPE, "data": data},
+        resource_targets=[pattern],
     )
     body = _data_of(result)
     return SubscriptionInfo(

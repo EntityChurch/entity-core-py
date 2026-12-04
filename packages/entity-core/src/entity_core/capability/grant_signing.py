@@ -106,6 +106,13 @@ def build_signed_handler_grant(
         grant_data["not_before"] = not_before
     if minted_under is not None:
         grant_data["minted_under"] = bytes(minted_under)
+        # -K §3.4 (Amendments 2–4): a grant minted at a caller's request is a
+        # runtime mint and carries a nonce. The peer's own handler grants
+        # (no `minted_under`) are configured — re-derived at every start —
+        # and MAY omit it (Amendment 3).
+        from entity_core.capability.nonce import draw_nonce
+
+        grant_data["nonce"] = draw_nonce()
 
     grant_entity = Entity(type="system/capability/token", data=grant_data)
 

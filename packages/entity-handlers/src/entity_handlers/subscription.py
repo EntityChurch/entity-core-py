@@ -488,7 +488,7 @@ async def _handle_subscribe(
     """Handle subscribe operation - create a subscription.
 
     Per EXTENSION-SUBSCRIPTION.md §3.1:
-    - Pattern comes from params.pattern (or resource_targets for V7 compat)
+    - Pattern is the single effective resource target (§2.3, §3 step 3a)
     - Validates deliver_token exists and grants inbox access
     - Applies server limits (can tighten, not loosen)
     - Creates SubscriptionEntity at system/subscription/{id}
@@ -506,12 +506,29 @@ async def _handle_subscribe(
     except (KeyError, TypeError) as e:
         return _error_response(400, "invalid_request", f"Invalid subscribe request: {e}")
 
-    # Get pattern from params (per spec §3.1) or resource_targets (V7 compat)
-    pattern = params.get("pattern")
-    if pattern is None and ctx.resource_targets:
-        pattern = ctx.resource_targets[0]
-    if pattern is None:
-        return _error_response(400, "missing_pattern", "Pattern is required")
+    # ⛔ **The pattern is the EFFECTIVE resource target, never `params`** —
+    # §2.3 / §3: *"the subscription pattern is carried in `resource` — the same
+    # field that authorizes the operation at dispatch time"*, and step 3a reads
+    # `effective_targets(ctx.resource, local_peer_id)`. This read
+    # `params.pattern` first, which no authorization covered, so a caller
+    # whose grant reached one path received lean notifications for any path
+    # (go `-20-c` §2 item 1, G-20c-3). `params.pattern` is not a member of
+    # `system/subscription/request` and is ignored like any unknown member.
+    #
+    # Not `require_single_resource_target`: that helper refuses a pattern
+    # subject, and subscribe is the one operation whose subject is one (§2.1).
+    effective = list(ctx.resource_targets or [])
+    if not effective:
+        return _error_response(
+            400, "path_required",
+            "subscribe requires a resource target (the subscription pattern)",
+        )
+    if len(effective) != 1:
+        return _error_response(
+            400, "ambiguous_resource",
+            "subscribe requires exactly one resource target (the subscription pattern)",
+        )
+    pattern = effective[0]
 
     # include_payload read-authorization (EXTENSION-SUBSCRIPTION §2.3 v3.13):
     # subscribing is distinct from reading. A caller may hold `subscribe`

@@ -185,7 +185,7 @@ def peer():
     return p
 
 
-def _ctx(peer, caller: dict, handler_pattern: str) -> HandlerContext:
+def _ctx(peer, caller: dict, handler_pattern: str, resource_targets: list[str] | None = None) -> HandlerContext:
     """A context carrying the handler_pattern **the wire dispatch supplies**
     (``peer.py`` sets it on both dispatch sites). Passing it is the whole
     difference between this class and every other in-process row."""
@@ -196,6 +196,7 @@ def _ctx(peer, caller: dict, handler_pattern: str) -> HandlerContext:
         caller_capability=caller,
         emit_pathway=peer.emit_pathway,
         handler_pattern=handler_pattern,
+        resource_targets=resource_targets,
     )
 
 
@@ -212,12 +213,11 @@ def _deliver_token(peer) -> bytes:
 async def _subscribe(peer, caller: dict, pattern: str) -> dict:
     handler = peer.handlers.find_handler("system/subscription")
     return await handler("system/subscription", "subscribe", {"data": {
-        "pattern": pattern,
         "events": ["created", "updated"],
         "deliver_to": {"uri": "system/inbox/probe", "operation": "receive"},
         "deliver_token": _deliver_token(peer),
         "include_payload": True,
-    }}, _ctx(peer, caller, "system/subscription"))
+    }}, _ctx(peer, caller, "system/subscription", [pattern]))
 
 
 def _code(r: dict) -> str | None:

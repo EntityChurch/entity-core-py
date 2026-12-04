@@ -49,6 +49,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from entity_core.capability.nonce import draw_nonce, terms_of
 from entity_core.capability.issuance import holds_issuance_record, record_issuance
 from entity_core.capability.delegation import mint_within_presented
 from entity_core.capability.revocation import (
@@ -2841,7 +2842,9 @@ def _issue_local_peer_to_controller_cap(
     # configure — the startup ceremony's own act above all, which no link or
     # expiry ever ends — leaves one more live cap in the index.
     for g in granted:
-        same = {k: v for k, v in g.cap.data.items() if k != "created_at"}
+        # -K Amendment 3: a term comparison ignores the nonce as well as the
+        # mint time — both are the minter's, neither is a term.
+        same = terms_of(g.cap.data)
         # -K §5.1: and only while its issuance record is held — a cap this
         # peer no longer honors is not "the cap already granted".
         if (
@@ -2861,6 +2864,10 @@ def _issue_local_peer_to_controller_cap(
             "granter": granter_hash,
             "grantee": controller_hash,
             "created_at": created_at,
+            # -K §3.4 (Amendments 2–4): drawn per attempt, so a retry is new
+            # bytes without the clock. The `created_at` step below stays
+            # until IDENTITY takes the -K fold (§12.2's companion edit).
+            "nonce": draw_nonce(),
         }
         if expires_at is not None:
             cap_data["expires_at"] = expires_at
