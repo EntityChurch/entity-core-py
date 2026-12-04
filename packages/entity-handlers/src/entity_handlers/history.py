@@ -595,7 +595,15 @@ class HistoryExtension(Extension):
             ctx: HandlerContext,
         ) -> dict[str, Any]:
             if ext._config_index is None:
-                return _error_response(503, "not_initialized", "History extension not yet initialized")
+                # X-10: 503's default `code` is `service_unavailable`.
+                # `not_initialized` is in no specification's code set, and
+                # §3.3's Default-code force has made an undefined spelling
+                # non-conformant since `0.8.2.7`. The cause stays in the
+                # message, which is where a caller reads it anyway.
+                return _error_response(
+                    503, "service_unavailable",
+                    "History extension not yet initialized",
+                )
 
             params_data = params.get("data", params) if isinstance(params, dict) else {}
 

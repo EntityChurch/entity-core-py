@@ -229,8 +229,13 @@ class TestP6TheBoundaryReAdjudicatesTheDecoder:
         failure mode a receive-path validator must not have.
         """
         refusal = classify_undecodable_frame(b"\x82\x01", "premature end of stream")
-        assert type(refusal) is FramingError
+        assert not isinstance(refusal, NonCanonicalEcfError)
+        assert isinstance(refusal, FramingError)
         assert (refusal.status, refusal.code) == (400, "invalid_request")
+        # X-9 made this arm a `MalformedFrameError` so it can CORRELATE when
+        # the id is readable. A truncated frame has none, and the empty id is
+        # the thing that matters here, not the class.
+        assert getattr(refusal, "request_id", None) is None
 
     def test_the_refusal_IS_CORRELATED_so_the_caller_can_receive_it(self):
         """⭐ 0.8.3.23's lesson, applied to the new member.
@@ -490,3 +495,80 @@ class TestTheGateRunsBeforeEveryWalk:
         enforce_receive_depth_bound(_nest(4))  # within the bound: returns
         with pytest.raises(FrameTooDeepError):
             enforce_receive_depth_bound(_nest(MAX_RECEIVE_NESTING_DEPTH + 1))
+
+
+class TestTheRefusalPathIsBehindTheBoundToo:
+    """`entity-core-rust`'s §4 grep, answered at this seat.
+
+    rust found a **pre-authentication process abort**: its bounded walker
+    refused a deep frame correctly, and `decode_envelope_root` — a second,
+    **unbounded** recursive walker, run on a frame that had *just been
+    refused*, to recover the `request_id` for §4.11's coded refusal — then
+    overflowed the stack. 50 000 nested array heads, one byte per level, so
+    the sender pays nothing. *The unbounded walker sat downstream of the
+    bounded walker's error path, which is the one place a reader asking "is
+    the walk bounded?" does not look.* rust asked go and py to check for a
+    third walker, and specifically for one on another walker's refusal path.
+
+    ⭐ **This round added exactly that shape here** —
+    `framing._prefix_correlation_id`, which decodes a refused frame pair by
+    pair to correlate X-9's refusal (`cbor2`'s decoder recurses in C). It is
+    safe, and the reason is P-7's design rather than care: §4.10(d)'s bound
+    is enforced **at the boundary, before the first walk**, not per walker,
+    so every later walk — including ones added afterwards on a refusal path
+    — inherits it. That is what *"at or before EVERY walk is satisfied by
+    running first, and that is the only way to satisfy it that survives the
+    next walk being added"* buys, and this is the first time it has been
+    collected.
+
+    Pinned at all three ingresses, because the property belongs to the
+    boundary and two of the three are unreachable by every probe in the
+    ecosystem.
+    """
+
+    @pytest.mark.parametrize("ingress", [
+        "protocol/framing.py", "peer/http_server.py", "peer/http_client.py",
+    ])
+    def test_no_walk_precedes_the_bound_at_any_ingress(self, ingress):
+        import pathlib
+
+        core = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "packages" / "entity-core" / "src" / "entity_core"
+        )
+        src = (core / ingress).read_text(encoding="utf-8")
+        calls = [
+            i for i in range(len(src))
+            if src.startswith("enforce_receive_depth_bound(", i)
+            and not src[:i].rstrip().endswith("def")
+        ]
+        assert calls, f"{ingress} has no depth gate"
+        gate = min(calls)
+        # Every walker this file can reach on the receive path, refusal
+        # walkers included. A name added here that runs before the gate is
+        # the regression rust paid for.
+        for walker in (
+            "ecf_decode(", "canonical_ecf_violation(", "wellformedness_violation(",
+            "contains_cbor_tag(", "_best_effort_correlation_id(",
+            "_prefix_correlation_id(", "_py_decoder.loads(", "decoder.decode(",
+        ):
+            first = src.find(walker)
+            if first == -1:
+                continue
+            assert gate < first, (
+                f"{ingress}: `{walker}` walks the received bytes before the "
+                f"§4.10(d) bound is enforced. rust's §4 is what this row is "
+                f"for: a walker on a REFUSAL path is still a walker, and the "
+                f"one that recurses in C aborts the process instead of "
+                f"raising"
+            )
+
+    def test_the_correlation_reader_is_never_reached_past_the_bound(self):
+        """The behavioural half: a frame past the bound raises before the
+        correlation reader runs, so the reader never sees sender-chosen
+        depth."""
+        from entity_core.protocol.framing import enforce_receive_depth_bound
+
+        deep = _nest(MAX_RECEIVE_NESTING_DEPTH + 1)
+        with pytest.raises(FrameTooDeepError):
+            enforce_receive_depth_bound(deep)

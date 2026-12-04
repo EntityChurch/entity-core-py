@@ -11,6 +11,91 @@ commit that adopted it.
 
 ---
 
+## SA-PY-73 — §7.4's peer-id varints: minimality is unruled, and one seat refuses a value at decode that §7.4's decode does not reject
+
+**Status:** 🟡 **Open — filed 2026-10-06, while fixing the defect behind go's `C-15`.** No
+input can currently tell the two readings apart on the wire, which is why this is a filing
+rather than a divergence.
+
+**Sections:** `ENTITY-CORE-PROTOCOL` §7.4 (`derive_peer_id` / `decode_peer_id`), §1.5 (the
+`key_type` and `hash_type` registries), v7.67 §5 (the integer value 255 is reserved)
+
+**The ask, in two sentences:** §7.4's `decode_peer_id` returns *does-not-decode* when *"either
+varint is malformed"* and does not say whether a **non-minimal** encoding (`0x80 0x00` for `0`)
+is malformed; and it says in terms that decode *"does NOT check the form: `is_canonical_peer_id`
+does that"*, while `entity-core-go`'s `readVarintU8` refuses the integer value `0xFF` at decode
+on v7.67 §5's reserved-code rule, which is a form fact. Both are one-line answers; neither
+changes any outcome today.
+
+### What we did, and why
+
+**Non-minimal: accept.** go accepts it (`readVarintU8` takes `b[1] <= 0x01` with no minimality
+test), §7.4 does not name minimality among its malformed cases, and a stricter decoder here
+would refuse a string a sibling peer admits — which is a cohort partition created by a reading,
+not by a rule. Pinned as a row with its reasoning in
+`tests/unit/test_peer_id_varint_7_4.py::test_a_non_minimal_varint_is_accepted_and_that_matches_go`.
+
+**`0xFF` at decode: do not refuse.** We let it decode and fail the form predicate, because §7.4
+is explicit that decode is form-agnostic. The outcomes coincide: `0xFF` is in neither
+`ALLOCATED_KEY_TYPES` nor the canonical-form table, so `is_canonical_peer_id` is false either
+way and the §5.4 path guard leaves the segment addressable under §1.4 either way. **Recorded
+because it is a divergence that currently has no observable, not because it bites.**
+
+### Why it is worth a sentence upstream anyway
+
+The §7.4 varint is the one place in this protocol where a code's **encoding** is variable-width,
+and this round proved the surface is not theoretical: both py's encoder and its decoder spelled
+the prefix fixed-width, every code below `0x80` agreed, and the single allocated code above it
+(`0xFE`) produced a **cross-peer authority split on one signed grant** — go's `C-15`, red here
+only. A registry that one day allocates a second code above `0x7F` will re-run this, and the two
+unruled questions above are exactly what a second implementer has to guess.
+
+---
+
+## SA-PY-72 — `EXTENSION-REVISION` and `EXTENSION-TREE` raise 409s and 503s their own code tables do not define
+
+**Status:** 🟡 **Open — filed 2026-10-06, adopting X-10's defaults in the meantime.**
+`entity-core-go` reached the `branch_exists` half independently and has already asked arch
+(`ROUTING-2026-10-05-e` §0 line 6); this entry is py's input to that ask plus the three sites it
+does not name.
+
+**Sections:** `ENTITY-CORE-PROTOCOL` §3.3 (the Default-code force, `0.8.2.7`/`0.8.2.9`, and
+X-10's four defaults) · `EXTENSION-REVISION` §4.4 (which defines `tag_exists`,
+`stale_expected_hash` and `config/concurrent-modification` and no branch or push code) ·
+`EXTENSION-TREE` (which defines no 503 row at all)
+
+**The ask, in one sentence:** four handler conditions have a real, distinct, caller-actionable
+cause and **no defined code to carry it**, so under §3.3 they all collapse into the status
+default and the caller loses the distinction — `409 branch_exists`, `409` push-behind,
+`409` push-diverged, and tree's `503` cascade-depth bound.
+
+`EXTENSION-DISCOVERY` §3.1 is the worked example of the alternative: it owns
+`discovery_scan_overflow` outright, with the status mapping stated, and that code is kept here
+unchanged. The three surfaces above want the same treatment or an explicit ruling that the
+default is enough.
+
+### What we did in the meantime
+
+Every one takes X-10's default (`conflict` / `service_unavailable`) with the cause preserved in
+the `message`. Held by `tests/unit/test_status_code_hygiene_x10.py`, whose allowlist carries
+each code's spec home — so if a REVISION-owned spelling is ruled, the entry that adopts it has
+to name the table it came from.
+
+### ⭐ And a method finding for the cohort, which is the part worth routing
+
+go censused all three ground-up trees by **searching each spelling as a whole word across both
+spec repos** and keeping the ones that hit. That method has a false-negative mode and it fired
+here: **`diverged` hits.** `EXTENSION-REVISION` uses the word repeatedly — as a *relationship
+value in a push result* — and never as a 409 `code`. A spelling that exists in the prose as
+something else passes the search and is still undefined as a code, and the same method would
+bless any error code named after a domain noun (`behind`, `conflict`, `pending`, …). **What
+survives a text search is a candidate; what settles it is finding the code in a code table.**
+go's census missed `diverged`, `discovery_scan_failed` and `discovery_announce_failed` at this
+seat for that reason, and the first two of those are the ones a reader would most expect to be
+defined, because each sits beside a genuinely defined sibling.
+
+---
+
 ## SA-PY-71 — the mis-keyed-RESOLVED-`included` check cannot select a resolved entry, so it is a coin against mechanism (b)
 
 **Status:** 🟡 **Open — filed 2026-10-05. A harness finding against

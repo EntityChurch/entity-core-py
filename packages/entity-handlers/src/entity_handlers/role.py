@@ -1959,7 +1959,9 @@ async def _handle_delegate(
     )
     if parent_link is None:
         return _error(
-            409, "delegator_no_derived_cap",
+            # X-10 — `EXTENSION-ROLE` defines no 409 code; 409's default
+            # is `conflict` (§3.3).
+            409, "conflict",
             "delegator's role-derived cap not found "
             "(an :assign or :re-derive may be required to mint it first)",
         )

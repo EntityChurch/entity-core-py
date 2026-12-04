@@ -2238,7 +2238,14 @@ async def _handle_branch(
 
         bp = _branch_path(ph,name)
         if _get_hash_at_path(ctx, bp) is not None:
-            return _error_response(409, "branch_exists", f"Branch already exists: {name}")
+            # X-10 — 409's default `code` is `conflict`. `EXTENSION-REVISION`
+            # defines `tag_exists` and defines no branch code, so there is
+            # nothing narrower to emit. `entity-core-go` emits `conflict` here
+            # too and has asked arch for a REVISION-owned spelling; until it
+            # is ruled, the two ground-up seats agree.
+            return _error_response(
+                409, "conflict", f"Branch already exists: {name}",
+            )
 
         if from_ref:
             start_hash = from_ref
@@ -3439,12 +3446,25 @@ async def _handle_push(
             }
 
         if relationship == VersionRelationship.BEHIND:
-            return _error_response(409, "non_fast_forward",
-                                   "Push rejected - local is behind remote. Fetch and merge first.")
+            # X-10 — `non_fast_forward` is in no spec code set; 409's
+            # default is `conflict` (§3.3).
+            return _error_response(
+                409, "conflict",
+                "Push rejected (non-fast-forward) - local is behind remote. "
+                "Fetch and merge first.",
+            )
 
         if relationship == VersionRelationship.DIVERGED and not force:
-            return _error_response(409, "diverged",
-                                   "Push rejected - histories have diverged. Use force or fetch+merge first.")
+            # X-10, and this one go's whole-word search could not find:
+            # `diverged` DOES appear in `EXTENSION-REVISION`, as a
+            # **relationship value** in a push *result*, never as a 409 code.
+            # A spelling that exists in the prose as something else passes a
+            # text search and is still undefined as a code.
+            return _error_response(
+                409, "conflict",
+                "Push rejected (diverged) - histories have diverged. Use "
+                "force or fetch+merge first.",
+            )
 
     # Walk local history to find versions to push
     versions_to_push: list[bytes] = []

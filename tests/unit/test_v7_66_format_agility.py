@@ -149,10 +149,22 @@ def test_legacy_mint_1_no_live_api_path_for_legacy_sha256_form() -> None:
 
 def test_agility_decode_1_decoder_accepts_0xfe_first_byte() -> None:
     """V7 v7.66 §4.4 surface 1 — wire-format multikey decoder accepts
-    key_type=0xFE first byte without panic or hardcoded-Ed25519 reject."""
-    raw = bytes([KEY_TYPE_TEST_SYNTHETIC, HASH_TYPE_SHA256]) + hashlib.sha256(
-        EXPERIMENTAL_TEST_PUBKEY
-    ).digest()
+    key_type=0xFE first byte without panic or hardcoded-Ed25519 reject.
+
+    ⛔ **This vector asserted the wrong BYTES until the post-`0.8.3.24`
+    round.** It framed the prefix as ``bytes([0xFE, 0x01])``, and §7.4's
+    framing is ``varint(key_type) || varint(hash_type)`` — for `0xFE` that is
+    the three bytes `FE 01 01`. The assertion passed because the decoder had
+    the same defect, which is what a test written from the implementation
+    rather than from the text buys. `entity-core-go` measured the
+    consequence on the wire (`C-15`); see
+    `tests/unit/test_peer_id_varint_7_4.py`.
+    """
+    raw = (
+        bytes([0xFE, 0x01])                      # varint(0xFE)
+        + bytes([HASH_TYPE_SHA256])              # varint(0x01)
+        + hashlib.sha256(EXPERIMENTAL_TEST_PUBKEY).digest()
+    )
     pid = base58.b58encode(raw).decode("ascii")
 
     kt, ht, digest = decode_peer_id(pid)

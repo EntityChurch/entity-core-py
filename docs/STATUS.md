@@ -49,6 +49,118 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 
 ## Where we left off
 
+> **py built the post-`0.8.3.24` proposal (revision 1), and two of go's four reds were ONE
+> encoding defect (2026-10-05).** Eight commits, `ae3746e`..`b7f8e89`. Baseline `0625978`.
+> Relayed to this seat as go's `ROUTING-2026-10-05-e`; the proposal is
+> `entity-core-protocol` `dev` @ `49c9055`, spec text unchanged at `0.8.3.24` / ECF 1.11.
+>
+> **The citable number is `1702 · 1685 P · 16 W · 0 F · 1 S @ core-go `0e258ce`` —
+> `REAL_EXIT=0`, all eight `validate-complete.sh python` passes exit 0.** Baseline as go
+> measured us: `1685 · 6 F`. **All four of go's reds are closed** and all twelve of its new
+> `C-13`…`C-18` rows PASS. Canonical gate `make test`: **5248 passed, 58 skipped in 158.42s**,
+> exit 0. Local bare suite 5244 passed.
+>
+> ⭐ **THE HEADLINE IS AN ENCODING, AND OUR OWN CONFORMANCE EMITTER HAD IT RIGHT THE WHOLE
+> TIME.** §7.4 is `Base58(varint(key_type) ‖ varint(hash_type) ‖ digest)`; this peer wrote
+> `bytes([key_type, hash_type])` and read `data[0], data[1]`. The two framings agree on **every
+> code below `0x80`** — Ed25519, Ed448, every reserved code through `0x0A`, both allocated
+> `hash_type`s — and §1.5 allocates exactly one above it: `0xFE`, whose varint is two bytes. So
+> go's `C-15` input decoded here with a **33-byte digest** where §1.5 declares 32,
+> `is_canonical_peer_id` was false, and **the whole received grant was void: `403` where go and
+> rust answer `200`** — a cross-peer authority split on one signed grant, which is the harm X-5
+> exists to remove, arriving through the encoding rather than through the predicate.
+> **`conformance/emit.py:_multicodec_varint` has been correct since it was written.** One repo,
+> two derivations of one encoding, and the one that drifted is the one **no cohort probe
+> drives**: vectors are compared as bytes, the peer's decoder only over the wire. They are
+> pinned against each other now, over all 256 codes.
+>
+> ⛔ **Four fixtures spelled the prefix fixed-width and agreed with the defective decoder** —
+> including `AGILITY-DECODE-1`, which is a *vector*, and `tests/peer_ids.py`'s own *"a canonical
+> `0xFE` peer-id is 47 characters"* constant, a second witness sitting in the fixture library.
+> **A test written from the implementation rather than from the text cannot witness this
+> class.**
+>
+> ⚠ **And go's code read scored us CLEAN on a row we failed.** Their §2 inferred from our
+> `ALLOCATED_KEY_TYPES` that py has no X-5 defect — true, and true *because `0x03` is below
+> `0x7F`*. **A code read of a predicate cannot see a defect in the encoding its operands arrive
+> in.** The one sentence that did find it was go's *"one place to look is the two-byte varint
+> for `0xFE` in your decode path"*, written about a red they could not diagnose.
+>
+> **The other three defects:**
+>
+> * ⭐ **X-6 / C-16 — this peer COMPLETED THE HANDSHAKE on a 33-byte digest.** `0.8.3.24` added
+>   the digest-length half to `in_declared_form` and wired it into `is_canonical_peer_id` and
+>   the §5.4 path guard; the handshake — the most literal *"a peer-id is presented"* site in the
+>   protocol — kept the two **code** checks it already had and never called the predicate. **A
+>   rule added to a predicate does not reach a call site that does not call it**, and the two
+>   correct-looking code checks sitting right there is what makes the gap read as covered. The
+>   cost is not the code: a 33-byte "Ed25519 identity" digest is not a public key, so the
+>   connection recorded a remote identity naming no peer and every later byte-equality
+>   comparison against it was undefined. Same gate now on `authenticate`, which no cohort row
+>   drives.
+> * ⭐ **X-9 / C-18 — two defects, and the stray break was the worse: `cbor2` DECODES it.** A
+>   break in a value position becomes a sentinel object rather than an exception, so the frame
+>   was admitted and the unsigned EXECUTE inside it answered `401 authentication_failed` — an
+>   authentication verdict about bytes that are not CBOR. **This falsifies the sentence this
+>   module was built on**: *"the walker is silent on well-formedness so `cbor2` stays the single
+>   authority."* `.24` found `cbor2` refuses a **superset** of not-well-formed (P-6); this is
+>   the other half — it also **accepts** bytes that are not well-formed. The authority is
+>   `cbor2` for bytes it rejects and the walker for bytes it accepts; **neither alone is the
+>   partition.** The AI-31 half was one branch serving a rule true of four majors out of six,
+>   living in the argument reader, which cannot see the major. Both refusals are now
+>   **correlated** — the complete root precedes the malformation, so the id is available, and an
+>   uncorrelated refusal is received as a `TimeoutError`.
+> * **The `handlers` dimension at L4, and here the two errors do NOT cancel.** `grant_subset`
+>   matched path-scope patterns raw. go found it by code read and reports no escalation at its
+>   seat *because its dispatch matches raw too* — mint and dispatch agreeing on a wrong answer.
+>   Here §5.2 canonicalizes correctly, so a parent scoped to **this** peer's handlers was judged
+>   to cover a child scoped to **another peer's** while dispatch would refuse it: §5.10's
+>   verdict split, live, between two gates in one peer, and **invisible to every probe** because
+>   no probe mints a delegation and then dispatches under it.
+>
+> **X-10 — eight undefined status codes here, not go's five**, now on the ruled defaults with an
+> allowlist gate carrying each code's spec home. ⭐ **The three go missed are a finding about
+> the census METHOD**: it searched each spelling as a whole word across both spec repos, and
+> **`diverged` hits** — `EXTENSION-REVISION` uses it as a *relationship value in a push result*,
+> never as a 409 code. *What survives a text search is a candidate; what settles it is finding
+> the code in a code table.* Filed **`SA-PY-72`** (four conditions with a real cause and no
+> defined code; `EXTENSION-DISCOVERY` §3.1 is the worked alternative) and **`SA-PY-73`** (§7.4's
+> varint: is a non-minimal encoding malformed, and may decode refuse a reserved value when §7.4
+> says decode checks no form).
+>
+> **Reported as measured, no code movement:** **X-2** — py already evaluates the address before
+> `verify_request` in every state, confirmed by code read and by go's three `C-13` rows, now
+> pinned locally because the existing foreign-namespace family presents a *verifiable* request
+> and cannot see the order at all. **X-7** — conformant on every input before and after; the
+> order is now a MUST so the code states the ruled order rather than an equivalent one, with a
+> row asserting the premise it rests on over every allocated `key_type`. **X-4** — we had the
+> gap and fixed it; no probe in this cohort can see an initiator, so it is held by a local
+> rogue-responder test and nothing else.
+>
+> ⭐ **rust's `cc:` packet carried the most actionable paragraph of the round, and it landed on
+> code written this session.** rust hit a **pre-authentication process abort**: an unbounded
+> walker reached from a *bounded* walker's refusal path. X-9's correlation reader is exactly
+> that shape here — and it is safe because §4.10(d)'s bound sits **at the boundary, ahead of
+> every walk**, not per walker. **That is the first time P-7's design choice has been
+> collected**, and it is now a source-order gate naming every walker the receive path can reach,
+> at all three ingresses.
+>
+> **Routed:** `ROUTING-2026-10-05-b` to go (consolidator), cc arch, rust and keystone.
+>
+> ⚠ **Still owed:** rust's §6.3 (*"strict admission has emptied the byte-fidelity fixture
+> class"*) is **not walked at this seat**. And the SHA-384 home surface — 45 failures, bisected
+> pre-existing — is unchanged and still the next unit.
+>
+> ⚠ **The probe peer on `127.0.0.1:18471` is STILL listening** — a leftover from the
+> 2026-10-05 `preadmission_refusal` measurements, and this box's fleet policy denies process
+> kills to agent seats. **Operator: it needs reaping.** It did not interfere with this round's
+> validator run (`19451`/`19401`, clean pre-flight), and the standing remedy is the one already
+> ratified: *a process an agent cannot reap must reap itself* — set
+> `ENTITY_PEER_MAX_LIFETIME` on every hand-started peer.
+
+<details>
+<summary>Previously (2026-10-05): built to 0.8.3.24, and the SHA-384 gate had never been run against us</summary>
+
 > **py is built to `0.8.3.24` + `ENTITY-CBOR-ENCODING` 1.11 (2026-10-05).** Six commits,
 > `9b7ca88`..HEAD. Baseline `79883d5`. The fold is landed upstream
 > (`entity-core-protocol` `2df3768`), relayed to this seat as go's
@@ -175,6 +287,9 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 > ⚠ **A probe peer of mine is still listening on `127.0.0.1:18471`** — started to measure the
 > `preadmission_refusal` category five times, and this box's fleet policy denies process kills
 > to agent seats. **Operator: it needs reaping.** Validator ports 18451/18401 are clean.
+
+
+</details>
 
 <details>
 <summary>Previously (2026-10-02): built to 0.8.3.23, and the first gate run was 15 failures</summary>

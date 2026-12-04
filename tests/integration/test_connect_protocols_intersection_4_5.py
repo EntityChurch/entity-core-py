@@ -463,12 +463,19 @@ class TestTheHelloSideKeyTypeGate:
     ) -> None:
         import base58
 
-        from entity_core.crypto.identity import HASH_TYPE_SHA256
+        from entity_core.crypto.identity import (
+            HASH_TYPE_SHA256,
+            encode_peer_id_varint,
+        )
 
         keypair = Keypair.generate()
         digest = hashlib.sha256(keypair.public_key_bytes()).digest()
+        # §7.4: `varint(0xFD)` is two bytes. A fixed-width spelling does not
+        # decode, which makes this row measure step 4 rather than step 7.
         bad_peer_id = base58.b58encode(
-            bytes([0xFD, HASH_TYPE_SHA256]) + digest
+            encode_peer_id_varint(0xFD)
+            + encode_peer_id_varint(HASH_TYPE_SHA256)
+            + digest
         ).decode()
 
         reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
@@ -534,12 +541,19 @@ class TestTheHelloSideKeyTypeGate:
         """
         import base58
 
-        from entity_core.crypto.identity import HASH_TYPE_SHA256
+        from entity_core.crypto.identity import (
+            HASH_TYPE_SHA256,
+            encode_peer_id_varint,
+        )
 
         keypair = Keypair.generate()
         digest = hashlib.sha256(keypair.public_key_bytes()).digest()
+        # §7.4: `varint(0xFD)` is two bytes. A fixed-width spelling does not
+        # decode, which makes this row measure step 4 rather than step 7.
         bad_peer_id = base58.b58encode(
-            bytes([0xFD, HASH_TYPE_SHA256]) + digest
+            encode_peer_id_varint(0xFD)
+            + encode_peer_id_varint(HASH_TYPE_SHA256)
+            + digest
         ).decode()
 
         reader, writer = await asyncio.open_connection("127.0.0.1", PORT)

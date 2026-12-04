@@ -14,6 +14,25 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⭐ **A SIBLING'S CODE READ OF OUR PREDICATE CANNOT SEE A DEFECT IN THE ENCODING ITS OPERANDS
+  ARRIVE IN — AND IT SCORED US CLEAN ON A ROW WE FAILED.**
+  *2026-10-05, go's `ROUTING-2026-10-05-e` §2. The fifteenth axis of this file's law, and the
+  first where the claim is about a predicate rather than about behaviour.*
+  go read `ALLOCATED_KEY_TYPES` in our tree, correctly saw `0x03`, and concluded py has no X-5
+  defect. The conclusion was right. **The reasoning could not contain the hazard**: the
+  ML-DSA-65 row passes here *because `0x03` is below `0x7F`*, and the sibling row in the same
+  check family — a declared-form `0xFE` id — **failed**, because our §7.4 varint framing was
+  fixed-width. Two rows differing only in which allocated code they name; one read covered both.
+  **The law in this shape: a code read of a predicate is scoped to the predicate's inputs as
+  written, and says nothing about the path by which its operands are produced.** When a
+  counterpart clears you by reading a function, ask what the function's arguments went through
+  first.
+  ⭐ **And the most valuable line in the packet was a guess they flagged as a guess.** go could
+  not diagnose our `C-15` red and wrote one sentence — *"one place to look is the two-byte
+  varint for `0xFE` in your decode path"* — which was the entire defect. **When you report a red
+  you cannot diagnose, write down where you would look.** It costs a sentence; here it was the
+  difference between fixing a predicate and fixing an encoding.
+
 - **An exculpation names a COMPONENT, and you have two — the one it names and the one that
   makes the artifact everyone else blesses against.** ***RATIFIED 2026-09-16*** *— fourteenth
   axis of the hearsay law, and the second time a premise saying **you already comply** shipped

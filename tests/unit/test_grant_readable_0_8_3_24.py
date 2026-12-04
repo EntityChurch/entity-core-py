@@ -602,8 +602,19 @@ def _peer_id(key_type: int, hash_type: int, digest: bytes) -> str:
     The mint path refuses to *construct* a non-canonical form (§1.5 *"MUST NOT
     construct one"*), which is correct and makes it useless for driving the
     receive-side predicate. A wire peer does not go through our mint.
+
+    ⚠ Assembled through §7.4's **varint** framing, not fixed-width bytes —
+    the two agree for every code below `0x80` (which is every caller here)
+    and the fixed-width spelling is what produced go's `C-15` red. See
+    `tests/unit/test_peer_id_varint_7_4.py`.
     """
-    return base58.b58encode(bytes([key_type, hash_type]) + digest).decode("ascii")
+    from entity_core.crypto.identity import encode_peer_id_varint
+
+    return base58.b58encode(
+        encode_peer_id_varint(key_type)
+        + encode_peer_id_varint(hash_type)
+        + digest
+    ).decode("ascii")
 
 
 class TestDeclaredForm:
@@ -958,3 +969,92 @@ class TestP8ThePolicyPeerPatternCodes:
             "`invalid_peer_pattern` is in no spec code set (P-8, 0.8.3.24) "
             f"and must have no emission site: {offenders}"
         )
+
+
+class TestX7TheClassificationOrder:
+    """X-7 (post-`0.8.3.24`) — `configure` classifies in ONE stated order.
+
+    §6.2 listed three forms and two refusal codes and gave no order for
+    deciding which form a value is *attempting*, so two conformant peers
+    could answer different codes to one string. The ruled order is:
+
+        1. `default` · 2. `is_canonical_peer_id` · 3. all-lowercase-hex
+        (`00` + 64 hex ⇒ accept, else `invalid_request`) ·
+        4. `decode_peer_id` decodes ⇒ `unsupported_key_type` ·
+        5. otherwise `invalid_request`.
+
+    ⭐ **This seat already answered the ruled code on every input, and these
+    rows exist because that is not the same as implementing the order.** We
+    ran hex before Base58; X-7 runs Base58 first. The two cannot disagree
+    under the current allocations — no canonical form in §1.5's table is 66
+    characters long — so the delta is zero today and is one allocation away
+    from not being. `entity-core-go` measured the four `poldf_c17_*` rows
+    against this peer: all PASS, before and after.
+    """
+
+    @staticmethod
+    def _verdict(pattern):
+        from entity_handlers.capability import classify_peer_pattern
+
+        return classify_peer_pattern(pattern)
+
+    def test_c17_the_sha384_width_hex_string_is_invalid_request(self):
+        """go's `poldf_c17_sha384_width_hex_refused`: `"ab"×49`.
+
+        98 lowercase hex characters — the SHA-384 width. X-1: the policy key
+        is a `system/peer` identity hash and §4.5a item 1a floor-authors
+        identities on **every** home, so 66 is the only width that can ever
+        match and any other hex entry is a policy the operator believes is in
+        force when it is not. Step 3, `invalid_request` — **not** step 4's
+        `unsupported_key_type`, even though the string also Base58-decodes.
+        """
+        assert self._verdict("ab" * 49) == "invalid_request"
+
+    def test_c17_a_44_character_base58_peer_id_is_unsupported_key_type(self):
+        """go's second C-17 input: `Base58(varint(0x01) ‖ varint(0x00) ‖ 31 B)`.
+
+        It decodes, in a form §1.5 does not admit (a 31-byte Ed25519 digest),
+        which is step 4. keystone answers `invalid_request` here because it
+        classifies by `is_peer_id`'s 46-character path-segment floor — and
+        X-7 rules `is_peer_id` out at this surface: it is a §5.4 path-segment
+        pre-filter, not a form test.
+        """
+        short = _peer_id(0x01, 0x00, b"\xab" * 31)
+        assert self._verdict(short) == "unsupported_key_type"
+
+    def test_c17_a_66_character_hex_not_starting_00_is_invalid_request(self):
+        """The fourth C-17 input. Right width, wrong format code: `01` names
+        ECFv1-SHA-384, and an identity hash is authored at the floor."""
+        assert self._verdict("01" + "ab" * 32) == "invalid_request"
+
+    def test_step_2_precedes_step_3_and_cannot_be_shadowed(self):
+        """X-7's own argument, asserted rather than trusted.
+
+        The order is safe *because* no canonical peer-id is 66 lowercase-hex
+        characters. If a future allocation produced one, step 3 would claim
+        it and the order would start to matter — so this row states the
+        premise the ordering rests on, over every allocated `key_type`.
+        """
+        from entity_core.crypto.identity import (
+            ALLOCATED_KEY_TYPES,
+            DECLARED_FORM_FOR_KEY_TYPE,
+        )
+
+        for key_type in sorted(ALLOCATED_KEY_TYPES):
+            hash_type, length = DECLARED_FORM_FOR_KEY_TYPE[key_type]
+            peer_id = _peer_id(key_type, hash_type, b"\xab" * length)
+            assert self._verdict(peer_id) == "ok"
+            is_hex_66 = (
+                len(peer_id) == 66
+                and all(c in "0123456789abcdef" for c in peer_id)
+            )
+            assert not is_hex_66, (
+                f"key_type {key_type:#04x} mints a 66-character all-hex "
+                "peer-id, so §6.2's hex form and Base58 form now overlap and "
+                "X-7's ordering argument no longer holds — this needs routing"
+            )
+
+    def test_a_value_carrying_a_slash_fails_at_step_5(self):
+        """X-7: *"a value carrying a `/` fails step 5, because `/` is neither
+        a hex digit nor a Base58 character."*"""
+        assert self._verdict("00ab/cd") == "invalid_request"

@@ -229,3 +229,115 @@ class TestWhatIsNotGated:
             f"a peer-relative uri was refused {int(relative.status)}; it "
             f"canonicalizes to the local peer"
         )
+
+
+class TestX2TheAddressIsReadBeforeVerifyRequestOnAnESTABLISHEDConnection:
+    """X-2 / `C-13` (proposal POST-0.8.3.24) — and py already has it.
+
+    §6.5's established-connection branch, as drawn, runs *verify request
+    integrity* first and canonicalizes after. Every prose home of the gate
+    says the opposite (§6.5's own note, §4.7's *"authentication state cannot
+    change the answer"*, and the proposal that drew §4.7's table), and X-2
+    moves the pseudocode's address block above the connection-state fork so
+    both states share one gate.
+
+    **`entity-core-rust` transcribed the ladder as drawn and went red on all
+    three of go's `C-13` rows**; it is holding the reorder for this ruling.
+    go, keystone's five and this peer all run address-first in every state —
+    `_handle_execute` canonicalizes, validates the path and tests the peer
+    segment before it builds `verify_ctx`.
+
+    ⚠ **Measured by go against this tree and PASS on all three rows**; these
+    are the local rows that keep it that way. The existing foreign-namespace
+    family presents a *verifiable* request, so it cannot see the order at
+    all: the discriminator is a frame that fails **both** the address and
+    verification, and nothing writes one by accident.
+
+    Under the ladder as drawn the gate is unreachable for exactly the inputs
+    it exists to catch — a misrouted request typically carries a capability
+    naming the peer it was meant for, so it is independently refusable — and
+    `401`/`403` there name a remedy (authenticate, obtain authority) that
+    cannot make the request succeed at any authentication state.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_foreign_namespace_request_that_fails_verification_is_400(self):
+        """go's `established_foreign_namespace_bad_signature_address_first`.
+
+        `authenticated=False` is the unverifiable half: on a local namespace
+        the same frame is an auth-class refusal, which is the control.
+        """
+        async with _Peer(_wildcard_peers()) as p:
+            foreign = await p.conn.execute(
+                f"entity://{FOREIGN}/system/tree", "get",
+                {"data": {"path": "app/anything"}}, authenticated=False,
+            )
+            local = await p.conn.execute(
+                f"entity://{p.server.peer_id}/system/tree", "get",
+                {"data": {"path": "app/anything"}}, authenticated=False,
+            )
+
+        assert int(local.status) == 401, (
+            f"the control failed: an unverifiable request into our OWN "
+            f"namespace answered {int(local.status)}, so a 400 on the "
+            f"foreign one would not be attributable to the address gate"
+        )
+        assert int(foreign.status) == 400, (
+            f"an unverifiable request into a FOREIGN namespace answered "
+            f"{int(foreign.status)}; X-2 makes the address gate precede "
+            f"`verify_request` in every connection state, so it is 400 and "
+            f"never 401"
+        )
+        assert foreign.result["data"]["code"] == "invalid_request"
+
+    @pytest.mark.asyncio
+    async def test_a_foreign_namespace_request_with_an_unreadable_grant_is_400(self):
+        """go's `established_foreign_namespace_unreadable_grant_address_first`.
+
+        An unreadable grant fails §5.6 attenuation *inside* `verify_request`,
+        which is how rust's row answered `403 capability_denied`. The address
+        is a property of the frame; the grant is a property of the sender.
+        """
+        async with _Peer(_wildcard_peers()) as p:
+            unreadable = {
+                "type": "system/capability",
+                "data": {
+                    "grants": [{
+                        "handlers": {"include": ["*"]},
+                        # `include` is not an array of text strings, so the
+                        # grant is unreadable (§5.2 `grant_readable`).
+                        "resources": {"include": "not-an-array"},
+                        "operations": {"include": ["*"]},
+                    }],
+                },
+            }
+            foreign = await p.conn.execute(
+                f"entity://{FOREIGN}/system/tree", "get",
+                {"data": {"path": "app/anything"}},
+                capability_override=unreadable,
+            )
+
+        assert int(foreign.status) == 400, (
+            f"answered {int(foreign.status)}; the address refusal does not "
+            f"depend on the capability, so it cannot become a 403"
+        )
+        assert foreign.result["data"]["code"] == "invalid_request"
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_path_that_fails_verification_is_400_invalid_path(self):
+        """go's `established_invalid_path_bad_signature_address_first`.
+
+        The second address row, and it keeps its own code: §3.3 names
+        `invalid_path` *"where one applies"*, and this is where.
+        """
+        async with _Peer(_wildcard_peers()) as p:
+            response = await p.conn.execute(
+                "entity://../escape", "get",
+                {"data": {"path": "app/anything"}}, authenticated=False,
+            )
+
+        assert int(response.status) == 400, (
+            f"answered {int(response.status)}; `validate_absolute_path` is "
+            f"part of the same gate and runs ahead of verification"
+        )
+        assert response.result["data"]["code"] == "invalid_path"

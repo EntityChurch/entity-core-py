@@ -601,7 +601,12 @@ async def _handle_put(
 
     if emit_result.status >= 500:
         return _error_response(
-            503, "cascade_depth_exceeded",
+            # X-10 — 503's default code. `cascade_depth_exceeded` is in no
+            # spec code set and `EXTENSION-TREE` defines no 503 row at all, so
+            # unlike DISCOVERY's `discovery_scan_overflow` there is no
+            # extension-owned spelling to use. Routed as an ask: this surface
+            # wants a TREE-owned code.
+            503, "service_unavailable",
             "Write refused: cascade depth limit exceeded",
         )
 

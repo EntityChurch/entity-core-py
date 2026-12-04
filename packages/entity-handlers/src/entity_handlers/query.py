@@ -799,7 +799,9 @@ class QueryExtension(Extension):
                     "result": {
                         "type": "system/protocol/error",
                         "data": {
-                            "code": "not_initialized",
+                            # X-10 — 503's default code; `not_initialized`
+                            # is in no spec code set (§3.3).
+                            "code": "service_unavailable",
                             "message": "Query extension not yet initialized",
                         },
                     },

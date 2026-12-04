@@ -72,7 +72,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from entity_core.crypto.identity import Keypair
+from entity_core.crypto.identity import Keypair, is_canonical_peer_id
 from entity_core.handlers.connect import (
     ConnectError,
     connect_refusal,
@@ -844,6 +844,38 @@ class Connection:
                     "is failed and the connection closed, with no coded frame "
                     "(§4.7, 0.8.3.24: a rule only one end checks lets two "
                     "permissive peers agree on a defect)",
+                )
+
+            # ⭐ **X-4 (proposal POST-0.8.3.24) — and the response `peer_id`
+            # must be a peer-id, not merely present and a string.**
+            #
+            # §1.5: a value in any other form *"is **not a peer-id**.
+            # Implementations … MUST refuse one **wherever a peer-id is
+            # presented**: in a `peer_id` field (§4.6, §4.7 step 7)"*. The
+            # response `hello`'s `peer_id` is a `peer_id` field. P-4 above
+            # brought this leg under §3.8's **membership** rules and left its
+            # **form** unchecked, so a responder could hand us a 33-byte
+            # "Ed25519" digest, or a SHA-256-form spelling, and we would
+            # record it as the connection's remote identity — after which
+            # every byte-equality comparison against it is undefined.
+            #
+            # ⚠ **No probe in this cohort can see this and that is structural,
+            # not an oversight in the check set**: every prober dials, so our
+            # initiator is never the thing under test. C-8 is the vector and
+            # it needs a responder-side harness nobody has built; the
+            # proposal marks it *authored, not yet exercised*. This is
+            # therefore held by a local socket test and nothing else, which
+            # is worth knowing when reading a green gate.
+            #
+            # No coded frame, same as the membership arm: §4.7 — *"it is
+            # answering no request."*
+            if not is_canonical_peer_id(their_peer_id):
+                raise ConnectError(
+                    f"responder's hello `peer_id` {their_peer_id!r} is not a "
+                    "peer-id in the one form §1.5 admits — the handshake is "
+                    "failed and the connection closed, with no coded frame "
+                    "(§1.5, §4.7, X-4). A rule only one end of a handshake "
+                    "checks lets two permissive peers agree on a defect.",
                 )
 
             # Verify expected peer ID if provided

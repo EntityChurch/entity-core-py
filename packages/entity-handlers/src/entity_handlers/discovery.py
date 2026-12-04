@@ -689,7 +689,10 @@ class DiscoveryExtension(Extension):
             # §3.3: backends MUST NOT silently return zero on an unparseable
             # filter — surface as an error code, not an empty result.
             logger.warning("discovery: scan failed on %s: %s", backend_name, exc)
-            return _error(503, "discovery_scan_failed", str(exc))
+            # X-10 — `discovery_scan_overflow` IS defined by
+            # `EXTENSION-DISCOVERY` §3.1 and is kept; `discovery_scan_failed`
+            # is not, and takes 503's default (§3.3).
+            return _error(503, "service_unavailable", f"scan failed: {exc}")
 
         st = self._state.setdefault(backend_name, _BackendState())
         candidates: list[bytes] = []
@@ -785,7 +788,8 @@ class DiscoveryExtension(Extension):
         try:
             session = await backend.announce(profile_ref, txt)
         except Exception as exc:
-            return _error(503, "discovery_announce_failed", str(exc))
+            # X-10 — not a DISCOVERY-defined code; 503's default (§3.3).
+            return _error(503, "service_unavailable", f"announce failed: {exc}")
         st = self._state.setdefault(backend_name, _BackendState())
         st.announces[profile_ref] = session
         return _ok("system/protocol/ack", {"announced": True})

@@ -415,12 +415,15 @@ def handle_connect_hello(
     from entity_core.crypto.identity import (
         UnsupportedKeyTypeError,
         decode_peer_id as _decode_peer_id_hello,
+        in_declared_form as _in_declared_form_hello,
         validate_supported_hash_type as _validate_hash_type_hello,
         validate_supported_key_type as _validate_key_type_hello,
     )
 
     try:
-        _hello_key_type, _hello_hash_type, _ = _decode_peer_id_hello(remote_peer_id)
+        _hello_key_type, _hello_hash_type, _hello_digest = _decode_peer_id_hello(
+            remote_peer_id,
+        )
     except Exception as exc:
         raise ConnectError(
             f"peer_id {remote_peer_id!r} does not decode as a peer-id: {exc} "
@@ -559,6 +562,41 @@ def handle_connect_hello(
         _validate_hash_type_hello(_hello_hash_type, _hello_key_type)
     except UnsupportedKeyTypeError as exc:
         raise ConnectError(str(exc), code="unsupported_key_type") from exc
+
+    # ⛔ **X-6 (proposal POST-0.8.3.24, C-16) — and the DIGEST LENGTH, which
+    # had no gate at any peer-id field. This peer COMPLETED the handshake on
+    # `Base58(varint(0x01) ‖ varint(0x00) ‖ 33 B)`.**
+    #
+    # The two checks above ask *which codes*; §1.5's form is codes **and**
+    # length — *"a digest of any other length names no key"* (0.8.3.24,
+    # `in_declared_form`). `0.8.3.24` landed that predicate and wired it into
+    # the §5.4 path guard and `is_canonical_peer_id`; the handshake, where a
+    # `peer_id` is most literally *"presented"*, kept the two code checks it
+    # already had. A rule added to the predicate does not reach a call site
+    # that never called the predicate.
+    #
+    # Why it is step 7 and `unsupported_key_type`, not step 4: the value
+    # **decodes** (§7.4's decode is form-agnostic by design), so it is not
+    # structure. X-6: *"a value that decodes in a form §1.5 does not admit,
+    # including a wrong digest length, is step 7."* `entity-core-go` had the
+    # same defect and fixed it this round (`766d51c`); keystone's five answer
+    # `invalid_request`.
+    #
+    # ⚠ What it cost here is worse than a code: a 33-byte "Ed25519 identity"
+    # digest is not a public key, so the connection recorded a remote
+    # identity that names no peer, and every later byte-equality comparison
+    # against it — `peers` scopes, grant targets, the §4.6 step 3 binding —
+    # was being made against a string §1.5 says is not a peer-id.
+    if not _in_declared_form_hello(
+        _hello_key_type, _hello_hash_type, _hello_digest,
+    ):
+        raise ConnectError(
+            f"hello `peer_id` {remote_peer_id!r} decodes with a "
+            f"{len(_hello_digest)}-byte digest; §1.5's declared form for "
+            f"key_type {_hello_key_type:#04x} fixes the length, and a digest "
+            "of any other length names no key (§4.7 step 7, X-6)",
+            code="unsupported_key_type",
+        )
 
     # Accept-set (§4.5): key_type is identity-bound — our own key_type MUST be
     # in the initiator's advertised verify-set (mutual verifiability). The
@@ -784,6 +822,7 @@ def handle_connect_authenticate(
         UnsupportedKeyTypeError,
         _peer_id_from_bytes,
         decode_peer_id as _decode_peer_id,
+        in_declared_form,
         validate_supported_hash_type,
         validate_supported_key_type,
     )
@@ -795,7 +834,9 @@ def handle_connect_authenticate(
     # reaches the wrong row: step 3 is about **which key**, and these bytes
     # never named one.
     try:
-        presented_key_type, presented_hash_type, _ = _decode_peer_id(remote_peer_id)
+        presented_key_type, presented_hash_type, presented_digest = _decode_peer_id(
+            remote_peer_id,
+        )
     except Exception as exc:
         raise ConnectError(
             f"peer_id {remote_peer_id!r} does not decode as a peer-id: {exc} "
@@ -835,6 +876,22 @@ def handle_connect_authenticate(
         validate_supported_hash_type(presented_hash_type, presented_key_type)
     except UnsupportedKeyTypeError as exc:
         raise ConnectError(str(exc), code="unsupported_key_type") from exc
+
+    # Step 0, the LENGTH half (X-6, proposal POST-0.8.3.24). §1.5's form is
+    # codes **and** digest length, and `authenticate` is the other `peer_id`
+    # field §1.5 names — see the long note at the `hello` site. Ordered with
+    # the other key-type facts, ahead of the nonce and the signature, because
+    # a value that names no key cannot be the subject of either.
+    if not in_declared_form(
+        presented_key_type, presented_hash_type, presented_digest,
+    ):
+        raise ConnectError(
+            f"authenticate `peer_id` {remote_peer_id!r} decodes with a "
+            f"{len(presented_digest)}-byte digest; §1.5's declared form for "
+            f"key_type {presented_key_type:#04x} fixes the length "
+            "(§4.6 step 0 / §4.7 step 7, X-6)",
+            code="unsupported_key_type",
+        )
 
     # Step 1 — nonce echo, the MISMATCH arm. A live nonce exists (the state
     # check admitted this frame) and the presented one differs: that is "a

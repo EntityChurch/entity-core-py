@@ -68,7 +68,7 @@ def fixture_peer_id(label: str) -> str:
 
 
 def longer_than_46_peer_id() -> str:
-    """A canonical peer-id of **47** characters, for §5.4's floor-not-equality.
+    """A canonical peer-id of **48** characters, for §5.4's floor-not-equality.
 
     §5.4 sets 46 as a *minimum*: *"Future algorithms (larger keys, longer
     hashes) produce longer peer IDs. 46 is the minimum — no supported algorithm
@@ -85,9 +85,13 @@ def longer_than_46_peer_id() -> str:
     exactly 46 characters: 34 bytes with a leading ``0x01``. So the only way to
     witness §5.4's floor under the current allocations is a **different
     `key_type`** — here the experimental-test cryptosystem (``0xFE``), whose
-    leading byte pushes the Base58 encoding of the same 34 bytes to 47. That
-    the witness must change `key_type` to exist is worth knowing: a seat with
-    no non-Ed25519 allocation cannot test this rule at all.
+    §7.4 varint is **two** bytes, making 35 bytes in all and 48 Base58
+    characters. It was 47 until the varint defect behind go's `C-15` was
+    fixed (`tests/unit/test_peer_id_varint_7_4.py`), which is a second, quiet
+    witness to the same bug: this fixture's own length constant was measuring
+    the wrong encoding. That the witness must change `key_type` to exist is
+    worth knowing — a seat with no non-Ed25519 allocation cannot test this
+    rule at all.
     """
     from entity_core.crypto.identity import (
         KEY_TYPE_TEST_SYNTHETIC,
@@ -97,6 +101,6 @@ def longer_than_46_peer_id() -> str:
     peer_id = peer_id_from_public_key_bytes(
         b"\xaa" * 64, key_type=KEY_TYPE_TEST_SYNTHETIC,
     )
-    assert len(peer_id) == 47, f"expected a 47-char id, got {len(peer_id)}"
+    assert len(peer_id) == 48, f"expected a 48-char id, got {len(peer_id)}"
     assert is_canonical_peer_id(peer_id)
     return peer_id

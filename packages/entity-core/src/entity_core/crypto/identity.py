@@ -537,21 +537,106 @@ def _peer_id_from_bytes(
         digest = hashlib.sha256(public_key_bytes).digest()
     else:
         raise ValueError(f"unsupported hash_type: {hash_type:#x}")
-    data = bytes([key_type, hash_type]) + digest
+    data = encode_peer_id_varint(key_type) + encode_peer_id_varint(hash_type) + digest
     return base58.b58encode(data).decode("ascii")
+
+
+def encode_peer_id_varint(value: int) -> bytes:
+    """§7.4 ``varint(code)`` — the LEB128 encoding of a peer-id code.
+
+    ⛔ **This existed nowhere and both halves of §7.4 were written as fixed
+    bytes.** §7.4's encoding is ``Base58(varint(key_type) || varint(hash_type)
+    || digest)``, and this module assembled ``bytes([key_type, hash_type])``
+    instead. The two agree on every code below `0x80` and disagree on every
+    code above it — so the defect was invisible for the whole Ed25519 /
+    Ed448 line and became observable the moment a peer-id named `0xFE`, whose
+    varint is **two** bytes (`0xFE 0x01`).
+
+    What it cost, measured: `entity-core-go`'s `C-15`
+    (`peers_exclude_experimental_id_readable`) sends a declared-form `0xFE`
+    id in a received grant's `peers.exclude`. go and rust read it as a
+    peer-id; py decoded it as ``(0xFE, 0x01, 0x01‖digest)`` — a 33-byte digest
+    where §1.5 declares 32 — so `is_canonical_peer_id` was false, the scope
+    was unreadable and **the whole grant was voided**: `403` where the cohort
+    answers `200`. That is a cross-peer authority split on one signed grant,
+    which is the exact harm X-5 exists to remove, arriving through the
+    encoding rather than through the predicate.
+
+    ⚠ **The conformance emitter had this right the whole time**
+    (`conformance/emit.py:_multicodec_varint`, authored for §7.3's format
+    codes). One repo, two derivations of one encoding, and the one that no
+    cohort probe drove is the one that drifted — the emitter's vectors never
+    reached the peer's decoder.
+
+    Codes are `uint8` at this surface (§1.5), so the encoding is one byte
+    below `0x80` and two above it; the second byte is `0x01`.
+    """
+    if not 0 <= value <= 0xFF:
+        raise ValueError(
+            f"peer-id code {value} is out of the uint8 range §1.5 allocates",
+        )
+    if value < 0x80:
+        return bytes([value])
+    return bytes([(value & 0x7F) | 0x80, value >> 7])
+
+
+def _read_peer_id_varint(data: bytes, pos: int) -> tuple[int, int]:
+    """Read one §7.4 varint at ``pos``; return ``(value, next_pos)``.
+
+    Raises ``ValueError`` for *"the varint is malformed"* — §7.4's own
+    does-not-decode condition. Malformed here means: nothing to read, a
+    continuation bit with no following byte, or a value that does not fit the
+    `uint8` range §1.5 allocates (a continuation past the second byte, or a
+    second byte above `0x01`).
+
+    ⚠ **A non-minimal two-byte encoding of a small value (`0x80 0x00` for
+    `0`) is ACCEPTED, and that is deliberate**: `entity-core-go`'s
+    `readVarintU8` accepts it, §7.4 does not name minimality among its
+    malformed cases, and a stricter decoder here would refuse a string a
+    sibling peer admits. Routed as an observation rather than settled
+    locally.
+    """
+    if pos >= len(data):
+        raise ValueError("peer_id varint is empty (§7.4: does not decode)")
+    first = data[pos]
+    if first < 0x80:
+        return first, pos + 1
+    if pos + 1 >= len(data):
+        raise ValueError(
+            "peer_id varint is truncated: the continuation bit is set and no "
+            "byte follows (§7.4: does not decode)",
+        )
+    second = data[pos + 1]
+    if second >= 0x80:
+        raise ValueError(
+            "peer_id varint continues past the second byte; §1.5's codes are "
+            "uint8 (§7.4: does not decode)",
+        )
+    if second > 0x01:
+        raise ValueError(
+            f"peer_id varint second byte {second:#04x} exceeds the uint8 "
+            "range §1.5 allocates (§7.4: does not decode)",
+        )
+    return (first & 0x7F) | (second << 7), pos + 2
 
 
 def decode_peer_id(peer_id: str) -> tuple[int, int, bytes]:
     """Decode a Base58 PeerID into ``(key_type, hash_type, digest)`` per §7.4.
 
-    Raises ``ValueError`` on Base58-decode failure or truncated framing.
+    *"``bytes = base58_decode(p)``; ``(key_type, rest) = read_varint(bytes)``;
+    ``(hash_type, digest) = read_varint(rest)``; if either varint is
+    malformed, or digest is empty: return does-not-decode."*
+
+    Raises ``ValueError`` on Base58-decode failure or a malformed varint.
     Does NOT validate the digest length against the key_type — that is
-    `derive_peer_from_peer_id`'s job (length-agnostic decoder per PIM-5).
+    `is_canonical_peer_id` / `in_declared_form`'s job (§7.4: *"It does NOT
+    check the form"*). An **empty** digest is returned as ``b""`` rather than
+    raised, structurally, and every form predicate fails closed on it.
     """
     data = base58.b58decode(peer_id)
-    if len(data) < 2:
-        raise ValueError(f"peer_id too short: {len(data)} bytes")
-    return data[0], data[1], data[2:]
+    key_type, pos = _read_peer_id_varint(data, 0)
+    hash_type, pos = _read_peer_id_varint(data, pos)
+    return key_type, hash_type, data[pos:]
 
 
 def peer_id_from_identity_entity(id_ent: dict) -> str:

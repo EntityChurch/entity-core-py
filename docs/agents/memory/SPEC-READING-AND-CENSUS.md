@@ -10,6 +10,45 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐ **A RULE ADDED TO A PREDICATE DOES NOT REACH A CALL SITE THAT DOES NOT CALL THE
+  PREDICATE — AND TWO CORRECT-LOOKING NEIGHBOURS ARE WHAT MAKE THE GAP READ AS COVERED.**
+  *2026-10-05, post-`0.8.3.24` X-6 / C-16. Enforcement point:
+  `handlers/connect.py`'s `in_declared_form` gates at `hello` and `authenticate`, driven by
+  `tests/integration/test_peer_id_form_at_the_handshake_x4_x6.py`.*
+  `0.8.3.24` added the digest-**length** half to `in_declared_form` and wired that predicate
+  into `is_canonical_peer_id` and the §5.4 path guard. The **handshake** — the most literal
+  *"a peer-id is presented"* site in the protocol — kept the two `key_type` / `hash_type`
+  **code** checks it already had and never called the predicate. This peer **completed the
+  handshake** on a 33-byte Ed25519 digest, recording a remote identity that names no peer, after
+  which every byte-equality comparison against it was undefined.
+  **The review failure mode is the specific part.** The two code checks sitting right there,
+  both correct, both citing §4.7 step 7, are what make a reader tick the site off. *A call site
+  that enforces two thirds of a rule reads as enforcing it.* **When a predicate gains a clause,
+  census its call sites by SUBJECT — "everywhere a peer-id is presented" — not by searching for
+  the predicate's name**, which by construction misses the sites that never called it.
+  ⚠ Same unit problem as the `included`-ingress census (`DR-5`) and the `403` code census: the
+  thing to enumerate is the *surface the rule governs*, never the *callers of the function that
+  implements it*.
+
+- ⭐ **A WHOLE-WORD SEARCH FOR AN ERROR CODE HAS A FALSE-NEGATIVE MODE: THE WORD EXISTS IN THE
+  PROSE AS SOMETHING ELSE.**
+  *2026-10-05, post-`0.8.3.24` X-10, correcting `entity-core-go`'s cohort census. Enforcement
+  point: `tests/unit/test_status_code_hygiene_x10.py`, whose allowlist carries each code's
+  **spec home** rather than a boolean.*
+  go censused all three ground-up trees for undefined `code` spellings by searching each one as
+  a whole word across both spec repos and keeping the ones that hit. It found five here. There
+  were **eight**, and the one worth the entry is `409 diverged`: **`diverged` hits** —
+  `EXTENSION-REVISION` uses it repeatedly, as a *relationship value in a push result*
+  (`{status: "diverged"}`), and never as a code. The same method blesses any error code named
+  after a domain noun (`behind`, `pending`, `stale`). The other two misses were one remove away:
+  `discovery_scan_failed` and `discovery_announce_failed` each sit beside
+  `discovery_scan_overflow`, which **is** defined — *a defined sibling makes an undefined code
+  read as owned.*
+  **What survives a text search is a candidate; what settles it is finding the code in a code
+  TABLE.** Make the artifact carry the table reference, not the verdict: an allowlist entry that
+  says `"EXTENSION-DISCOVERY §3.1"` cannot be added without opening the table, and one that says
+  `True` can.
+
 - ⭐ **"ALLOCATED" AND "HAS A DECLARED FORM" ARE DIFFERENT QUESTIONS, AND THEY GATE DIFFERENT
   RULES.**
   *2026-10-05, `0.8.3.24` P-3 / U-1. Enforcement point:

@@ -54,6 +54,7 @@ import pytest
 from entity_core.crypto.identity import (
     HASH_TYPE_SHA256,
     Keypair,
+    encode_peer_id_varint,
 )
 from entity_core.handlers.connect import ADVERTISED_PROTOCOLS
 from entity_core.peer import Peer, PeerBuilder
@@ -328,8 +329,14 @@ class TestKeyTypesAreStepSeven:
         """
         keypair = Keypair.generate()
         digest = hashlib.sha256(keypair.public_key_bytes()).digest()
+        # §7.4 framing: `varint(0xFD)` is TWO bytes. Spelled fixed-width
+        # (`bytes([0xFD, 0x01])`) this value does not decode at all and the
+        # row measures step 4 instead of steps 6/7 — see
+        # `tests/unit/test_peer_id_varint_7_4.py`.
         bad_peer_id = base58.b58encode(
-            bytes([0xFD, HASH_TYPE_SHA256]) + digest
+            encode_peer_id_varint(0xFD)
+            + encode_peer_id_varint(HASH_TYPE_SHA256)
+            + digest
         ).decode()
 
         reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
@@ -386,8 +393,14 @@ class TestTheProofOfPossessionStepsAreOrdered:
         """
         keypair = Keypair.generate()
         digest = hashlib.sha256(keypair.public_key_bytes()).digest()
+        # §7.4 framing: `varint(0xFD)` is TWO bytes. Spelled fixed-width
+        # (`bytes([0xFD, 0x01])`) this value does not decode at all and the
+        # row measures step 4 instead of steps 6/7 — see
+        # `tests/unit/test_peer_id_varint_7_4.py`.
         bad_peer_id = base58.b58encode(
-            bytes([0xFD, HASH_TYPE_SHA256]) + digest
+            encode_peer_id_varint(0xFD)
+            + encode_peer_id_varint(HASH_TYPE_SHA256)
+            + digest
         ).decode()
 
         # The hello must be admitted, so it carries a conformant peer_id; the

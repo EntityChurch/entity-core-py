@@ -16,6 +16,7 @@ from typing import Any
 from entity_core.conformance.strict import (
     canonical_ecf_violation,
     nesting_depth_violation,
+    wellformedness_violation,
 )
 from entity_core.protocol.envelope import Envelope
 from entity_core.utils.ecf import (
@@ -157,6 +158,42 @@ class FrameTooDeepError(FramingError):
     status = 400
     code = "invalid_request"
     stream_synchronized = True
+
+
+class MalformedFrameError(FramingError):
+    """`cbor2` accepted the frame and RFC 8949 §3 does not (X-9, C-18).
+
+    **400** ``invalid_request``, correlated, stream synchronized — the
+    payload was consumed whole, so the next read starts on a frame boundary.
+
+    .. rubric:: The member that needed a class of its own
+
+    Every other `FramingError` here means *the decoder refused these bytes*.
+    This one means the opposite: the decoder **accepted** bytes that are not
+    well-formed CBOR, so no amount of care in `classify_undecodable_frame`
+    could ever reach it — that function only runs on a decode failure.
+
+    One input is known and it is go's `C-18` row: a break (`0xff`) in a value
+    position, which `cbor2` decodes to its ``break_marker`` sentinel. The
+    frame was admitted, dispatched, and refused `401 authentication_failed`.
+    A second is a frame with trailing bytes after a complete item, which
+    `cbor2.loads` ignores.
+
+    ⚠ **Correlated, unlike the generic framing arm.** The complete EXECUTE
+    root precedes the malformation, so §4.11's *"where the id is available"*
+    is satisfied — and an uncorrelated refusal of a frame whose id was
+    sitting in the bytes is received by the sender as a timeout, which §4.11
+    counts as a drop. That failure was measured once already while landing
+    `0.8.3.23`; it does not need measuring twice.
+    """
+
+    status = 400
+    code = "invalid_request"
+    stream_synchronized = True
+
+    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+        super().__init__(message)
+        self.request_id = request_id
 
 
 class NonCanonicalEcfError(FramingError):
@@ -770,7 +807,58 @@ def _best_effort_correlation_id(payload: bytes) -> str | None:
 
         return _correlation_id(_py_decoder.loads(payload, str_errors="replace"))
     except Exception:
+        return _prefix_correlation_id(payload)
+
+
+def _prefix_correlation_id(payload: bytes) -> str | None:
+    """The `request_id` of a frame whose COMPLETE ROOT precedes the defect.
+
+    ⭐ **X-9 / C-18 — the arm that makes the refusal receivable.** go's two
+    `C-18` frames are ``{"root": <complete EXECUTE>, "included": <bad>}``:
+    the malformation is in the *second* pair, so no whole-payload decode can
+    succeed and the `request_id` is nonetheless sitting in bytes already
+    read. §4.11 asks for correlation *"where the id is available"*, and it
+    is; go's row fails a peer that refuses correctly and uncorrelated,
+    because the sender then blocks to its own deadline.
+
+    Reads the map header itself and then decodes pair by pair, keeping what
+    completed and stopping at the first failure. ⚠ **Nothing here is
+    admitted**: the caller has already decided to refuse, the result never
+    becomes an `Envelope`, is never hashed and never reaches a handler. Its
+    only consumer is the `request_id` string.
+
+    Scoped to a small definite-length map, which is every frame this
+    protocol defines (`root`, `included`) — a wider tolerant parser would be
+    a second decoder, and a second decoder on a receive path is the thing
+    §1.8 and `admit_decoded_frame` both exist to avoid.
+    """
+    if not payload:
         return None
+    head = payload[0]
+    if head >> 5 != 5 or (head & 0x1F) >= 24:
+        return None
+    try:
+        from io import BytesIO
+
+        from cbor2 import _decoder as _py_decoder
+
+        decoder = _py_decoder.CBORDecoder(
+            BytesIO(payload[1:]), str_errors="replace",
+        )
+    except Exception:
+        return None
+    pairs: dict[Any, Any] = {}
+    for _ in range(head & 0x1F):
+        try:
+            key = decoder.decode()
+            value = decoder.decode()
+        except Exception:
+            break
+        try:
+            pairs[key] = value
+        except TypeError:  # an unhashable key — not our frame shape
+            break
+    return _correlation_id(pairs)
 
 
 def classify_undecodable_frame(payload: bytes, reason: str) -> FramingError:
@@ -818,7 +906,17 @@ def classify_undecodable_frame(payload: bytes, reason: str) -> FramingError:
             f"strict decoder reported: {reason}",
             request_id=_best_effort_correlation_id(payload),
         )
-    return FramingError(f"Invalid CBOR payload: {reason}")
+    # X-9 / C-18: `invalid_request`, and **correlated where the id is
+    # available**. This returned a bare `FramingError`, which the serve loop
+    # answers with an empty `request_id` — right for a truncated frame, where
+    # there is nothing to read, and wrong for go's C-18 frames, whose
+    # complete EXECUTE root precedes the malformation. The best-effort reader
+    # returns `None` when there really is no id, so the truncated arm is
+    # unchanged.
+    return MalformedFrameError(
+        f"Invalid CBOR payload: {reason}",
+        request_id=_best_effort_correlation_id(payload),
+    )
 
 
 def admit_decoded_frame(
@@ -924,6 +1022,37 @@ def admit_decoded_frame(
     # start refusing frames our own encoder produced — which is the one
     # failure mode a receive-path validator must not have.
     if raw is not None:
+        # ⭐ **X-9 (post-`0.8.3.24`, C-18) — WELL-FORMEDNESS FIRST, because
+        # `cbor2` accepting the frame is not evidence that it is CBOR.**
+        #
+        # The comment above says *"the payload reaching here has already
+        # decoded"*, and that was taken to mean *"so it is well-formed"*. It
+        # does not: a break (`0xff`) in a value position decodes to `cbor2`'s
+        # ``break_marker`` sentinel rather than raising, so go's
+        # `preadmission_stray_break_...` frame was **admitted here**, carried
+        # on to dispatch, and refused `401 authentication_failed` — an
+        # authentication verdict about bytes RFC 8949 §3 says are not CBOR.
+        # The walker knew the whole time (`_MalformedError`); nothing asked
+        # it, because `canonical_ecf_violation` swallows that arm by design.
+        #
+        # Ordered before the canonical check: §4.7 partitions on
+        # well-formedness first, and the remedies differ — *"your bytes are
+        # not CBOR"* is not *"re-encode canonically"*.
+        #
+        # ⚠ **Correlated.** Same argument as the member below and the same
+        # measured failure behind it: the complete EXECUTE root precedes the
+        # malformation, so the id IS available, and a refusal without it is
+        # received as a `TimeoutError` rather than a `400`.
+        malformation = wellformedness_violation(raw)
+        if malformation is not None:
+            raise MalformedFrameError(
+                f"frame is not well-formed CBOR: {malformation} "
+                "(RFC 8949 §3 / ENTITY-CBOR-ENCODING §9.2's well-formedness "
+                "line, X-9) — `cbor2` accepted these bytes and they are not "
+                "CBOR",
+                request_id=_correlation_id(data),
+            )
+
         violation = canonical_ecf_violation(raw)
         if violation is not None:
             raise NonCanonicalEcfError(

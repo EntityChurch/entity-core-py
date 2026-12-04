@@ -10,6 +10,76 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⭐⭐ **AND `cbor2` ALSO *ACCEPTS* BYTES THAT ARE NOT WELL-FORMED, SO IT IS AN ORACLE IN
+  NEITHER DIRECTION.**
+  *2026-10-05, post-`0.8.3.24` X-9 / C-18. Enforcement point:
+  `conformance.strict.wellformedness_violation`, called first in
+  `protocol.framing.admit_decoded_frame`; rows in
+  `tests/integration/test_wellformedness_and_correlation_x9.py`.*
+  The entry below records the superset half (P-6: `cbor2` refuses invalid UTF-8, which is a
+  canonical-form member) and the remedy — re-adjudicate the decoder's verdict with the walker.
+  **This is the subset half, and it was worth a `401`.** `cbor2` decodes a break (`0xff`) in a
+  value position to a ``break_marker`` **sentinel object** instead of raising, so go's C-18
+  frame was *admitted*, dispatched, and refused `401 authentication_failed` — an authentication
+  verdict about bytes RFC 8949 §3 says are not CBOR. §4.11 arm (a1) and the walker both had the
+  break right; **neither ran**, because the module's design sentence was *"the walker is
+  deliberately silent on well-formedness so `cbor2` stays the single authority."*
+  **The corrected partition, which is the durable part:** `cbor2` is the authority for bytes it
+  **rejects** (re-adjudicated by `canonical_ecf_violation`), and the walker is the authority for
+  bytes it **accepts**. Neither alone is the partition. The same arm also closes trailing bytes
+  after a complete item, which `cbor2.loads` silently ignores and an older comment in this file's
+  subject left *"to the decoder and the length prefix"* — measured, neither refuses it.
+  ⚠ **Generalizes past CBOR:** a parser library's accept/reject boundary is its own, and is
+  never the specification's. Any rule of the form *"if the library parsed it, it is well-formed"*
+  is an assumption about a dependency wearing the costume of a protocol statement.
+
+- **A STATUS-BLIND REFUSAL ON A REFUSAL PATH: THE SECOND WALKER IS THE ONE NOBODY BOUNDS.**
+  *2026-10-05, answering `entity-core-rust`'s `ROUTING-2026-10-05-a` §4. Enforcement point:
+  `tests/integration/test_ecf_members_and_depth_bound_0_8_3_24.py::TestTheRefusalPathIsBehindTheBoundToo`,
+  a source-order gate naming every receive-path walker at all three ingresses.*
+  rust had a **pre-authentication process abort**: its bounded walker refused a deep frame
+  correctly, and an **unbounded** second walker — reached from that refusal's own error path, to
+  recover a `request_id` for §4.11 — overflowed the stack on 50 000 nested array heads, one byte
+  per level. *The unbounded walker sat downstream of the bounded walker's error path, which is
+  the one place a reader asking "is the walk bounded?" does not look.*
+  ⭐ **py added exactly that shape this session and did not acquire the defect**, because
+  §4.10(d)'s bound is enforced **at the boundary, before the first walk**, rather than per
+  walker — so X-9's correlation reader (which runs `cbor2`'s C-recursive decoder over a frame
+  that has just been refused) inherited it for free. **This is the first collection on a design
+  choice banked at `0.8.3.24`**: *"at or before EVERY walk is satisfied by running first, and
+  that is the only way to satisfy it that survives the next walk being added."* A per-walk bound
+  would have had to be argued for again here, by someone adding a refusal-path reader, which is
+  not when anyone is thinking about stack depth.
+
+- ⭐⭐ **A VARIABLE-WIDTH ENCODING AGREES WITH A FIXED-WIDTH ONE UNTIL THE FIRST VALUE ABOVE
+  `0x7F`, AND THEN IT IS A CROSS-PEER AUTHORITY SPLIT.**
+  *2026-10-05, post-`0.8.3.24`. Enforcement point:
+  `crypto.identity.encode_peer_id_varint` / `_read_peer_id_varint`, with
+  `tests/unit/test_peer_id_varint_7_4.py` pinning the encoder against the conformance emitter
+  over all 256 codes.*
+  §7.4 is `Base58(varint(key_type) ‖ varint(hash_type) ‖ digest)`. This peer wrote
+  `bytes([key_type, hash_type])` and read `data[0], data[1]`. **Every code the ecosystem
+  actually uses is below `0x80`, where the two framings are byte-identical** — Ed25519 `0x01`,
+  Ed448 `0x02`, every reserved code through `0x0A`, both allocated `hash_type`s — so the defect
+  was unreachable for the whole life of the repo. §1.5 allocates exactly one code above it,
+  `0xFE`, and go's `C-15` sends one: it decoded here with a **33-byte digest** where §1.5
+  declares 32, `is_canonical_peer_id` was false, `scope_readable` was false, and **the entire
+  received grant was void — `403` where go and rust answer `200`.** One signed grant, two
+  authority verdicts.
+  ⭐ **AND THE CONFORMANCE EMITTER HAD IT RIGHT THE WHOLE TIME.** `conformance/emit.py`'s
+  `_multicodec_varint` has encoded §7.3's format codes as LEB128 since it was written, and
+  `_emit_peer_id` uses it. **One repo, two derivations of one encoding, and the one that
+  drifted is the one no cohort probe drives**: vectors are compared as bytes by whoever consumes
+  them, the peer's decoder is reachable only over the wire, and nothing had ever compared the
+  two to each other. That comparison is now a test and it is three lines.
+  **The general rule: wherever this repo encodes a wire value twice — once to emit a vector and
+  once to speak the protocol — pin the two against each other over the whole input domain.**
+  The emitter is written from the spec text and the peer is written from the surrounding code,
+  so they fail in different directions and the disagreement is free to find.
+  ⚠ **The second witness was in the fixture library and said so in a number.**
+  `tests/peer_ids.py` asserted *"a canonical `0xFE` peer-id is 47 characters"*. It is 48. A
+  fixture helper carrying a measured constant is a test of the encoder nobody reads as one.
+
 - ⭐⭐ **`cbor2` REFUSES A SUPERSET OF "NOT WELL-FORMED", AND THE OVERFLOW IS A
   `non_canonical_ecf` MEMBER.**
   *2026-10-05, `0.8.3.24` P-6. Enforcement point:

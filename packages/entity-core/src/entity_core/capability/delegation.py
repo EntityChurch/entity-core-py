@@ -1238,8 +1238,48 @@ def grant_subset(
     parent_resources = get_scope(parent_grant, "resources")
     parent_operations = get_scope(parent_grant, "operations")
 
-    # Handlers: child's include must be covered by parent's include
-    if not scope_includes_subset(child_handlers.include, parent_handlers.include):
+    # Handlers: child's include must be covered by parent's include, with
+    # **both operands canonicalized against `local_peer_id`** (§3.6 types
+    # `handlers` as `path-scope`; §5.6's `pattern_covers` is
+    # ``matches_pattern(canonicalize(inner, local), canonicalize(outer,
+    # local))``).
+    #
+    # ⛔ **This compared raw strings, and `entity-core-go` found it by code
+    # read** (`ROUTING-2026-10-05-e` §2; arch's proposal §3 rules raw matching
+    # non-conformant). go had the identical defect and fixed it at `142ac6b`.
+    # Three shapes move, and the third is the one that matters:
+    #
+    #   | child | parent | §5.6 | raw |
+    #   |---|---|---|---|
+    #   | `/{local}/system/tree` | `system/tree` | covered | **not** covered |
+    #   | `interior` | `/*/interior` | covered | **not** covered |
+    #   | `/{P2}/system/tree` | `*` | **not** covered | **covered** |
+    #
+    # The first two are fail-closed — a delegation refused that the text
+    # allows. The third is **wider than the text**: `pattern_covers` answers
+    # `True` for a bare `*` parent before any canonicalization, so a parent
+    # grant scoped to *this peer's* handlers was judged to cover a child
+    # scoped to **another peer's**. go found no escalation at its own seat
+    # because its dispatch matched raw too, so the two errors cancelled;
+    # ours do not cancel — §5.2's `matches_scope` here canonicalizes
+    # correctly, so the mint-time verdict and the dispatch-time verdict
+    # disagreed, which is §5.10's split.
+    #
+    # The frame is `local_peer_id`, not the granter's: §5.6's pseudocode
+    # passes `local_peer_id` to both sides on every dimension. (`resources`
+    # below uses a per-granter frame under §PR-8, which is a separate reading
+    # this repo holds and has routed; `handlers` has no such clause.)
+    if local_peer_id:
+        child_handlers_include = [
+            canonicalize(h, local_peer_id) for h in child_handlers.include
+        ]
+        parent_handlers_include = [
+            canonicalize(h, local_peer_id) for h in parent_handlers.include
+        ]
+    else:
+        child_handlers_include = list(child_handlers.include)
+        parent_handlers_include = list(parent_handlers.include)
+    if not scope_includes_subset(child_handlers_include, parent_handlers_include):
         return False
 
     # Operations: `system/capability/id-scope` (§3.6), so the includes are
@@ -1279,10 +1319,24 @@ def grant_subset(
     # Excludes: child must inherit all of parent's excludes for each scope
     # Per spec §5.6: Per-grant exclude inheritance
 
-    # Handler excludes
+    # Handler excludes — the parent side canonicalizes too (the child side is
+    # canonicalized inside `scope_exclude_inherited`). ⚠ **An exclude
+    # comparison with one raw operand is the fail-OPEN half of the defect
+    # above**: a parent exclude of `/{local}/system/tree` was never judged
+    # inherited by a child excluding `system/tree`, which refuses a legal
+    # delegation — and, in the mirror, `0.8.3.24`'s `handlers`-frame finding
+    # at this seat showed the same one-sided canonicalization carving out
+    # nothing at all when the sides were swapped.
     if parent_handlers.exclude:
         for parent_exclude in parent_handlers.exclude:
-            if not scope_exclude_inherited(parent_exclude, child_handlers, local_peer_id):
+            canonical_parent_exclude = (
+                canonicalize(parent_exclude, local_peer_id)
+                if local_peer_id
+                else parent_exclude
+            )
+            if not scope_exclude_inherited(
+                canonical_parent_exclude, child_handlers, local_peer_id,
+            ):
                 return False
 
     # Resource excludes — parent canonicalizes against parent_granter_peer_id,

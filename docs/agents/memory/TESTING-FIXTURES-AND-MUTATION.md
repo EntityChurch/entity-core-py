@@ -10,6 +10,25 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A FIXTURE WRITTEN FROM THE IMPLEMENTATION AGREES WITH THE IMPLEMENTATION'S DEFECT, AND
+  A FIXTURE HELPER'S MEASURED CONSTANT IS A TEST NOBODY READS AS ONE.**
+  *2026-10-05, post-`0.8.3.24`, found while fixing §7.4's peer-id varint. Enforcement point:
+  `tests/unit/test_peer_id_varint_7_4.py`, which assembles its inputs from the spec text and
+  pins the encoder against the conformance emitter over all 256 codes.*
+  Four fixtures here spelled §7.4's peer-id prefix as `bytes([key_type, hash_type])` — the same
+  fixed-width framing the decoder used — so each asserted the defect and passed. One of them was
+  **`AGILITY-DECODE-1`, a conformance vector**, whose whole job is to be independent of the
+  implementation.
+  ⭐ **The second witness was a number in a fixture helper.** `tests/peer_ids.py`'s
+  `longer_than_46_peer_id()` asserted *"a canonical `0xFE` peer-id is 47 characters"*, with a
+  paragraph explaining why. It is 48. **A helper carrying a measured constant about the system
+  under test is a test of that system, and it is in the one file nobody re-derives** — it reads
+  as scaffolding, so its assertion is read as a sanity check rather than as a claim.
+  **Two rules.** Build a wire fixture by transcribing the spec's own assembly expression, never
+  by calling the mint path you are testing or by copying the shape beside it. And when a defect
+  is found, **grep the fixture library for constants about the thing that changed** — the suite
+  will tell you which ones were wrong, but only if you look for them as claims.
+
 - ⭐⭐ **A CHECK THAT FLIPS RUN TO RUN WILL BE READ AS A CODE CHANGE, AND THE COHORT RECORD KEEPS
   THE SECOND DRAW.**
   *2026-10-05, `SA-PY-71`. Enforcement point:

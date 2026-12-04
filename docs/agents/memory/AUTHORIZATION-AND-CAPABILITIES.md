@@ -10,6 +10,32 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐ **A DIMENSION CAN BE TYPED CORRECTLY AT THE MATCHER AND RAW AT THE SUBSET CHECK, AND THEN
+  THE MINT AND THE DISPATCH DISAGREE ABOUT THE SAME PAIR OF GRANTS.**
+  *2026-10-05, post-`0.8.3.24`; found by `entity-core-go` by code read. Enforcement point:
+  `capability.delegation.grant_subset`, with
+  `tests/unit/test_handlers_dimension_canonicalizes_l4.py` driving all three shapes plus the
+  id-scope controls.*
+  §3.6 types `handlers` as path-scope, so §5.6's `pattern_covers` is
+  `matches_pattern(canonicalize(inner, local), canonicalize(outer, local))` — **both operands**.
+  §5.2's `matches_scope` did that here; `grant_subset` compared raw strings, and the exclude arm
+  canonicalized the child side only. Two of the three shapes are fail-closed; one is **wider
+  than the text** — `pattern_covers` returns true for a bare `*` parent *before any
+  canonicalization*, so a parent scoped to **this** peer's handlers covered a child scoped to
+  **another peer's**.
+  ⭐ **go had the identical defect and reports no escalation, because its dispatch matches raw
+  too** — two wrong answers that agree. **Here they did not cancel**, so the delegation gate and
+  the dispatch gate disagreed about the same pair: §5.10's verdict split, live, inside one peer.
+  **A consistency bug can be invisible at one seat and a live split at another, purely because
+  the second seat fixed the other half first.** Partial correctness is the dangerous state, not
+  the safe one.
+  ⚠ **And no probe can see it**, because no cohort check mints a delegation and then dispatches
+  under the minted token in the same check. The gate is local and has to be.
+  **The frame is `local_peer_id` on every dimension in §5.6's pseudocode.** `resources` uses a
+  per-granter frame here under §PR-8, which is a separate reading this repo holds and has
+  routed; do not generalize the per-granter frame to `handlers`, and do not generalize the
+  canonicalization to `operations` or `peers` — one dimension further is F40.
+
 - ⭐⭐ **A DIMENSION THAT IS *MISSING* IS A FAIL-OPEN WHEREVER THE DIMENSION IS NOT
   CONSULTED — AND NO MATCHER-LEVEL TEST CAN SEE IT.**
   *2026-10-05, `0.8.3.24` G-2. Enforcement point:

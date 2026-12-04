@@ -260,7 +260,12 @@ async def test_scan_unparseable_filter_surfaces_error_not_empty(ext, peer, backe
     backend.scan_raises = ValueError("bad filter")
     resp = await _call(ext, peer, "scan", {"backend": "fake", "filter": {"x": 1}})
     assert resp["status"] == 503
-    assert resp["result"]["data"]["code"] == "discovery_scan_failed"
+    # X-10 (post-`0.8.3.24`): `discovery_scan_failed` is in no spec code set,
+    # so it takes 503's default. Its sibling `discovery_scan_overflow` IS
+    # defined by `EXTENSION-DISCOVERY` §3.1 and keeps its spelling — the two
+    # sitting side by side is what made the undefined one look defined.
+    assert resp["result"]["data"]["code"] == "service_unavailable"
+    assert "scan failed" in resp["result"]["data"]["message"]
 
 
 async def test_browse_arrive_and_depart(ext, peer, backend):

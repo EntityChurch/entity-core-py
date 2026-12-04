@@ -224,6 +224,64 @@ def canonical_ecf_violation(data: bytes) -> str | None:
     return None
 
 
+def wellformedness_violation(data: bytes) -> str | None:
+    """The RFC 8949 §3 rule ``data`` breaks, or ``None``.
+
+    The companion to :func:`canonical_ecf_violation`, and the two partition
+    ECF §9.2's two codes: not well-formed → `400 invalid_request`; well-formed
+    and not ECF → `400 non_canonical_ecf`.
+
+    .. rubric:: ⛔ Why this exists: `cbor2` is not a well-formedness oracle in
+       EITHER direction
+
+    This module's docstring said the walker is *"deliberately silent on
+    well-formedness so `cbor2` stays the single authority"*. `0.8.3.24` found
+    that `cbor2` refuses a **superset** of not-well-formed (invalid UTF-8 —
+    P-6, fixed by re-adjudicating its verdict with the canonical walker). The
+    post-`0.8.3.24` round found the other half: it also **accepts a value
+    that is not well-formed**. A break (`0xff`) in a value position decodes
+    to `cbor2`'s ``break_marker`` sentinel instead of raising, so a frame
+    carrying one was *admitted*, dispatched, and refused `401
+    authentication_failed` — an authentication verdict about bytes that are
+    not CBOR (`entity-core-go`'s `preadmission_stray_break_...` row).
+
+    So the authority is: `cbor2` for bytes it rejects (re-adjudicated by
+    :func:`canonical_ecf_violation`), and **this walker for bytes it
+    accepts**. Neither alone is the partition.
+
+    .. rubric:: ⚠ The scan reports the FIRST defect, and that is the stated
+       limit
+
+    `_scan` stops at the first thing it finds, so a frame that is *both*
+    non-canonical (early) and not well-formed (late) is reported here as
+    ``None`` and takes `non_canonical_ecf`. Both are a `400` refusal of the
+    same frame and the caller re-encodes either way; a scanner that could
+    order them would have to parse indefinite-length containers and tag
+    bodies this walker deliberately refuses to parse. Stated rather than
+    hidden.
+    """
+    try:
+        end = _scan(data)
+    except _MalformedError as exc:
+        return str(exc)
+    except (IndexError, struct.error) as exc:
+        return f"truncated: {exc}"
+    except _NonCanonicalError:
+        return None
+    if end != len(data):
+        # A length-prefixed frame carries exactly one item. Trailing bytes
+        # mean the sender's framing and ours disagree about where this frame
+        # ends, which no canonical-form remedy addresses. `canonical_ecf_
+        # violation` leaves this case *"to the decoder and the length
+        # prefix"*; measured, neither refuses it — `cbor2.loads` stops at the
+        # first complete item and ignores the rest.
+        return (
+            f"{len(data) - end} trailing byte(s) after a complete item; a "
+            "frame carries exactly one"
+        )
+    return None
+
+
 class _NonCanonicalError(Exception):
     """A canonical-FORM violation — one of ECF §9.2's members. `400
     non_canonical_ecf`."""
@@ -303,6 +361,32 @@ def _read_one(data: bytes, pos: int) -> tuple[int, tuple[str, int] | None]:
     pos += 1
     major = initial >> 5
     info = initial & 0x1F
+
+    # ⭐ **X-9 (proposal POST-0.8.3.24, C-18) — additional-information 31 is
+    # TWO different facts depending on the major type, and this walker had
+    # one branch for both.**
+    #
+    # RFC 8949 §3 gives AI 31 a meaning on majors 2, 3, 4 and 5 — the
+    # indefinite-length encoding, which is well-formed CBOR and merely not
+    # canonical. On majors **0, 1 and 6** it has no meaning at all: the bytes
+    # are **not well-formed**, which is `invalid_request`, not
+    # `non_canonical_ecf`. ECF §9.2's well-formedness line names them
+    # explicitly under X-9.
+    #
+    # The single branch lived in `_read_arg`, which cannot see the major —
+    # so every AI-31 head answered *"indefinite-length encoding forbidden in
+    # ECF"*, i.e. *"re-encode canonically"* about bytes no decoder may accept.
+    # Measured by `entity-core-go`'s `preadmission_ai31_major0_...` row
+    # against this peer: `400 non_canonical_ecf`, want `400 invalid_request`.
+    #
+    # Ordered ahead of the tag arm below on purpose: `0xdf` is an AI-31 tag
+    # head, and *not well-formed* is the earlier fact about it — the frame
+    # never gets as far as being a tag that ECF forbids.
+    if info == 31 and major in (0, 1, 6):
+        raise _MalformedError(
+            f"additional-information 31 on major type {major} is not "
+            "well-formed CBOR (RFC 8949 §3; ENTITY-CBOR-ENCODING §9.2)",
+        )
 
     # Major type 6 (tag) — forbidden in ECF at ANY position (§6.3). Since
     # 0.8.3.23 that explicitly includes the envelope, an entity wrapper, and a

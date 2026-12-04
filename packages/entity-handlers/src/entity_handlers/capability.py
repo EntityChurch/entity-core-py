@@ -623,33 +623,54 @@ def classify_peer_pattern(pattern: Any) -> str:
         # The empty string is named by §6.2 as a *"none of the three forms"*
         # input. A non-string never had a form at all.
         return _PatternVerdict.INVALID_REQUEST
+
+    # ⭐ **X-7 (proposal POST-0.8.3.24) rules ONE classification order, and
+    # these five steps are it, in its numbering:**
+    #
+    #   1. the literal `default`;
+    #   2. `is_canonical_peer_id(p)` → the Base58 form;
+    #   3. every character a lowercase hex digit → the hex form if it is `00`
+    #      followed by 64 hex digits, otherwise `400 invalid_request`;
+    #   4. `decode_peer_id(p)` decodes → `400 unsupported_key_type`;
+    #   5. anything else → `400 invalid_request`.
+    #
+    # ⚠ **This is a re-ordering with no behavioural delta at this seat, and
+    # saying so is the point.** We ran hex-then-Base58 (§6.2's old informal
+    # *"hex, then Base58, then `default`"*); X-7 puts canonical-peer-id
+    # first. The two cannot disagree — X-7's own argument is that no
+    # canonical form in §1.5's table is 66 characters long, so step 3 can
+    # never shadow step 2 — and every input in the C-17 row set already
+    # answered the ruled code here (go measured four `poldf_c17_*` rows
+    # against this peer: all PASS). The order is now a `[MUST]`, so the code
+    # states the ruled order rather than an equivalent one: *an
+    # implementation that agrees on every tested input and is arranged
+    # differently is one allocation away from disagreeing.*
     if pattern == "default":
         return _PatternVerdict.OK
 
-    # §6.2 form 1 — the canonical identity-hash hex, at the floor width.
+    # Step 2 — the Base58 form.
+    if is_canonical_peer_id(pattern):
+        return _PatternVerdict.OK
+
+    # Step 3 — the hex form. X-1 / U-2: the width is **66, on every home**,
+    # because the key is a `system/peer` identity hash and §4.5a item 1a
+    # floor-authors identities unconditionally. `validate_hash` is what makes
+    # *"`00` followed by 64 hex digits"* a content-hash check rather than a
+    # character count.
     is_hex_shaped = all(c in "0123456789abcdef" for c in pattern)
-    if is_hex_shaped and len(pattern) == _POLICY_HEX_PATTERN_CHARS:
+    if is_hex_shaped:
+        if len(pattern) != _POLICY_HEX_PATTERN_CHARS:
+            return _PatternVerdict.INVALID_REQUEST
         try:
             validate_hash(bytes.fromhex(pattern))
-            return _PatternVerdict.OK
         except ValueError:
             # The right width and not a valid content_hash: still a hex-form
             # attempt, so §6.2's hex clause governs.
             return _PatternVerdict.INVALID_REQUEST
-
-    # §6.2 form 2 — a Base58 peer-id, in the one form §1.5 admits.
-    if is_canonical_peer_id(pattern):
         return _PatternVerdict.OK
 
-    # A refusal. Which code depends on whether this was a peer-id at all.
-    #
-    # ⚠ The hex branch is tested BEFORE this and a hex-shaped value of the
-    # wrong width lands here only if it is also Base58-decodable — so the
-    # ordering below keeps §6.2's *"a partial prefix … or a hex string of any
-    # length other than"* clause answering `invalid_request`, which is what it
-    # names.
-    if is_hex_shaped:
-        return _PatternVerdict.INVALID_REQUEST
+    # Steps 4 and 5 — it is not `default`, not a peer-id, and not hex. Which
+    # refusal depends on whether it decodes as a peer-id at all.
     if not set(pattern) <= _BASE58_ALPHABET:
         # A `/`, a `*`, an uppercase `O`/`I`, a space: never a Base58 attempt.
         return _PatternVerdict.INVALID_REQUEST

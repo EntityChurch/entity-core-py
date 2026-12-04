@@ -127,7 +127,12 @@ def test_pim5_length_agnostic_decoder_with_synthetic_key_type() -> None:
     with a 256-byte synthetic digest MUST round-trip cleanly to verify
     the decoder is length-agnostic for future long-key types."""
     synthetic_digest = bytes(range(256))  # 256 bytes
-    data = bytes([KEY_TYPE_TEST_SYNTHETIC, HASH_TYPE_IDENTITY]) + synthetic_digest
+    # §7.4 framing: `varint(0xFE)` is TWO bytes (`FE 01`), `varint(0x00)` one.
+    # This fixture spelled the prefix `bytes([0xFE, 0x00])` and agreed with a
+    # decoder that had the same defect — see `test_peer_id_varint_7_4.py`.
+    data = (
+        bytes([0xFE, 0x01]) + bytes([HASH_TYPE_IDENTITY]) + synthetic_digest
+    )
     pid = base58.b58encode(data).decode("ascii")
 
     kt, ht, digest = decode_peer_id(pid)

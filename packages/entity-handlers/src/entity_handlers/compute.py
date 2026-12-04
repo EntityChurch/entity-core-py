@@ -4400,7 +4400,8 @@ class ComputeExtension(Extension):
                 return {
                     "status": 503,
                     "result": {"type": "system/protocol/error", "data": {
-                        "code": "not_initialized",
+                        # X-10 — 503's default code (§3.3).
+                        "code": "service_unavailable",
                         "message": "Compute extension not initialized",
                     }},
                 }
