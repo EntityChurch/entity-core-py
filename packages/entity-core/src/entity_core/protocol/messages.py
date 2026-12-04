@@ -930,7 +930,7 @@ class ExecuteResponse:
         emitting a more specific 400 subcode pass it explicitly: §3.3's
         enumerated set is ``invalid_path``, ``invalid_params``,
         ``unexpected_params``, ``chain_depth_exceeded``,
-        ``signature_path_conflict``, plus the §4.7 connect-error codes
+        ``signature_unverified`` (§6.2 `keep`), plus the §4.7 connect-error codes
         (``unsupported_key_type``, ``incompatible_protocol``, …).
 
         **This default was ``"bad_request"`` until 2026-09-02 — a code in no

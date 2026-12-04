@@ -146,25 +146,39 @@ async def test_the_binding_does_not_grow_with_traffic(
 
 
 @pytest.mark.asyncio
-async def test_a_non_root_signature_in_the_same_envelope_is_still_bound(
+async def test_the_control_is_now_the_content_store_and_not_a_pointer(
     server_peer: Peer,
 ) -> None:
-    """**The control**, and `0.8.3.18`'s own vector names it: *"an `included`
-    capability's signature in the same envelope is bound."*
+    """**The control**, and under post-`0.8.3.30` C it moved one layer down.
 
-    Without it, this file is satisfied by a peer that stopped ingesting
-    signatures altogether — a far worse regression than the one being fixed,
-    because *"a capability whose signature is only held in memory leaves
-    every chain rooted at it unverifiable locally"* (§6.5's 0.8.2.19
-    paragraph). The rule is narrow on purpose: **only** the signature whose
-    target is the root.
+    ⛔ **It used to be a POINTER row**, and `0.8.3.18`'s own vector named it:
+    *"an `included` capability's signature in the same envelope is bound."*
+    The control existed because without it this file would be satisfied by a
+    peer that had stopped ingesting signatures altogether — which `0.8.2.19`
+    called a far worse regression, since *"a capability whose signature is
+    only held in memory leaves every chain rooted at it unverifiable
+    locally."*
 
-    Driven directly against `_bind_envelope_signatures` with a
-    two-signature envelope rather than through a handshake, because the
-    discrimination is the whole point and an end-to-end driver cannot put
-    both signatures in one envelope on demand. Here the root-targeting one
-    and the other-targeting one differ in exactly the field the rule reads,
-    and nothing else.
+    C item 3 removes auto-binding, so **neither** signature reaches a pointer
+    now, and the discrimination the old row drove no longer exists at that
+    layer. What `0.8.3.18` still rules is observable one layer down: the
+    envelope's own signature is skipped **in the content store** as well as in
+    the tree, *"so every peer holds the same post-state for one envelope"* —
+    and a non-root signature is stored there.
+
+    ⚠ **The regression `0.8.2.19` feared is now closed by a different
+    mechanism**, which is why losing this row's old form costs nothing: a
+    capability this peer *holds* has its links' signatures kept through
+    `keep` (C §3a, §3b), and
+    `tests/integration/test_carrying_persists_nothing.py` drives that row and
+    its control. A signature over a non-capability, by a key nobody asked
+    about, is nobody's to keep.
+
+    Driven directly against the receipt path with a two-signature envelope
+    rather than through a handshake, because the discrimination is the whole
+    point and an end-to-end driver cannot put both signatures in one envelope
+    on demand. The root-targeting one and the other-targeting one differ in
+    exactly the field the rule reads, and nothing else.
     """
     signer = Keypair.generate()
     identity = create_identity_entity(signer)
@@ -175,7 +189,7 @@ async def test_a_non_root_signature_in_the_same_envelope_is_still_bound(
     root_hash = root.compute_hash()
     root_sig = create_signature_entity(signer, root_hash, identity_hash)
 
-    # Any other entity in the same envelope. Its signature MUST be bound.
+    # Any other entity in the same envelope.
     other = Entity(type="primitive/any", data={"v": 1})
     other_hash = other.compute_hash()
     other_sig = create_signature_entity(signer, other_hash, identity_hash)
@@ -189,24 +203,24 @@ async def test_a_non_root_signature_in_the_same_envelope_is_still_bound(
             other_sig.to_dict(),
         ],
     )
-    server_peer._bind_envelope_signatures(envelope)
+    server_peer.ingest_received_envelope(envelope)
 
+    store = server_peer.content_store
+    assert store.has(other_sig.compute_hash()), (
+        "a non-root signature in the envelope was not stored; §1.5 provenance "
+        "stores what a received envelope carried, and 0.8.3.18 removes ONLY "
+        "the signature whose target is the envelope root"
+    )
+    assert not store.has(root_sig.compute_hash()), (
+        "the envelope's OWN signature was stored; it is consumed from "
+        "`included` by verify_request and dereferenced by nothing after it, "
+        "and storing it leaves one entry per request (§4.10(b))"
+    )
+
+    # And neither reaches a pointer: carrying persists nothing, without
+    # exception (C item 3).
     tree = server_peer.entity_tree
-    root_path = tree.normalize_uri(
-        invariant_signature_path(signer.peer_id, root_hash)
-    )
-    other_path = tree.normalize_uri(
-        invariant_signature_path(signer.peer_id, other_hash)
-    )
-
-    assert tree.get(other_path) is not None, (
-        f"a non-root signature in the envelope was not bound at {other_path}; "
-        f"0.8.3.18 removes ONLY the signature whose target is the envelope "
-        f"root, and dropping the rest leaves every chain rooted at that "
-        f"entity unverifiable locally (§6.5, 0.8.2.19)"
-    )
-    assert tree.get(root_path) is None, (
-        f"the envelope's OWN signature was bound at {root_path}; it is "
-        f"consumed from `included` by verify_request and dereferenced by "
-        f"nothing after it"
-    )
+    for target in (root_hash, other_hash):
+        assert tree.get(
+            tree.normalize_uri(invariant_signature_path(signer.peer_id, target))
+        ) is None

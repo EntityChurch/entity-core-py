@@ -25,6 +25,7 @@ from entity_core.protocol.auth import (
     create_signature_entity,
 )
 from entity_core.protocol.entity import Entity
+from entity_core.utils.path import invariant_signature_path
 from entity_core.protocol.messages import compute_content_hash
 
 from entity_core.storage.emit import EmitContext
@@ -105,10 +106,17 @@ def _seed_inbox_relay(peer, declaring_keypair, relays, *, expires_at=None, sign=
     """Author a destination's *signed* inbox-relay declaration into this relay's
     tree (the relay-as-always-on-holder, §3.5/§3.1).
 
-    The declaration is signed by ``declaring_keypair`` at the V7 §5.2 invariant
-    pointer ``system/signature/{hex(decl_hash)}`` — the forged-redirection
-    defense (SIG-1) requires it. Pass ``sign=False`` to seed an unsigned decl
-    (which the resolver must now reject). Returns the declaring peer_id.
+    ⛔ **The signature goes at the DECLARING peer's pointer, and this fixture
+    wrote the relay's own.** `system/signature/{hex}` is peer-relative, so it
+    normalizes into the local peer's namespace — a slot claiming *this relay*
+    signed the destination's declaration. The resolver read the same wrong
+    slot, so the pair agreed and every row passed; companion item 21 is
+    explicit that *"every peer-relative `system/signature/{hex(...)}` in these
+    sites becomes the absolute form"*, and a holder that serves a declaration
+    keeps the signature **with** it, at the signer's pointer.
+
+    Pass ``sign=False`` to seed an unsigned decl (which the resolver must
+    reject). Returns the declaring peer_id.
     """
     declaring_peer = declaring_keypair.peer_id
     decl = make_inbox_relay(relays=relays, expires_at=expires_at)
@@ -117,14 +125,17 @@ def _seed_inbox_relay(peer, declaring_keypair, relays, *, expires_at=None, sign=
     )
     if sign:
         decl_hash = decl.compute_hash()
-        signer_hash = create_identity_entity(declaring_keypair).compute_hash()
+        identity = create_identity_entity(declaring_keypair)
+        peer.content_store.put(identity)
         sig = create_signature_entity(
             declaring_keypair,
             target_hash=decl_hash,
-            signer_identity_hash=signer_hash,
+            signer_identity_hash=identity.compute_hash(),
         )
         peer.emit_pathway.emit(
-            f"system/signature/{decl_hash.hex()}", sig, EmitContext.bootstrap()
+            invariant_signature_path(declaring_peer, decl_hash),
+            sig,
+            EmitContext.bootstrap(),
         )
     return declaring_peer
 
@@ -480,21 +491,34 @@ async def test_forged_inbox_relay_decl_rejected_falls_back_to_default(peer):
     forged_ns = "FORGED-NAMESPACE-XYZ"
     me = peer.keypair.peer_id
 
-    # Author the decl + a signature by the WRONG keypair (an attacker's), at
-    # the destination's invariant pointer in this relay's tree.
+    # Author the decl + a signature by the WRONG keypair (an attacker's),
+    # **at the destination's pointer** — the slot the resolver actually reads.
+    #
+    # ⚠ **The forged signature's `signer` is relabelled to name the
+    # DESTINATION**, and that is what keeps this row about the math. A forged
+    # signature filed under the attacker's own name is refused by the
+    # *locator* (nothing at the destination's pointer, nothing in `included`
+    # by that signer), which is fail-closed for the wrong reason. Relabelled,
+    # it sits exactly where a genuine declaration's signature would and is
+    # refused because the bytes do not verify under the destination's key —
+    # which is the defence INBOX-RELAY-SIG-1 names.
     wrong_kp = Keypair.generate()
     decl = make_inbox_relay(relays=[{"relay": me, "namespace": forged_ns, "priority": 10}])
     peer.emit_pathway.emit(
         inbox_relay_storage_path(dest), decl, EmitContext.bootstrap()
     )
     decl_hash = decl.compute_hash()
+    dest_identity = create_identity_entity(dest_kp)
+    peer.content_store.put(dest_identity)
     forged_sig = create_signature_entity(
         wrong_kp,
         target_hash=decl_hash,
-        signer_identity_hash=create_identity_entity(wrong_kp).compute_hash(),
+        signer_identity_hash=dest_identity.compute_hash(),
     )
     peer.emit_pathway.emit(
-        f"system/signature/{decl_hash.hex()}", forged_sig, EmitContext.bootstrap()
+        invariant_signature_path(dest, decl_hash),
+        forged_sig,
+        EmitContext.bootstrap(),
     )
 
     _, inner_hash, included = _inner_entity()

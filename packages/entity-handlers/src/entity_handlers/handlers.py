@@ -20,7 +20,11 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.types.registry import _normalize_pattern
-from entity_handlers._chain_proof import persist_chain_proof, request_entity
+from entity_handlers._chain_proof import (
+    effect_at,
+    keep_callers_chain,
+    release_chain_proof,
+)
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import require_single_resource_target
 
@@ -47,85 +51,6 @@ def _grants_subset(
     return result.valid, result.error
 
 
-def _persist_callers_chain(ctx: HandlerContext) -> None:
-    """Keep what a later read of the caller's capability will need (S-15/S-10).
-
-    > *"The token's chain is persisted so the reader can answer after the
-    > request (S-10)."*
-
-    ⭐ **Without this, S-15 rule 3 is a bound that refuses everything.** Rule
-    3 records the presented capability's hash as `parent`, and dispatch then
-    reads that `parent` **from durable state** — deliberately, because a
-    `parent` a caller could satisfy by carrying it is a parent that bounds
-    nothing. But an inbound EXECUTE's `included` is request-scoped and
-    persists nothing (S-10), so the token the caller presented is gone the
-    moment the request ends: the next dispatch finds the `parent`
-    unresolvable, treats it as revoked, and the handler never runs again.
-
-    ⛔ **That is exactly how the cohort gate caught it here.** Both K-38 rows
-    failed on their **positive controls** — *"the handler answered
-    403/permission_denied BEFORE its token was revoked, want 200"* — so the
-    rule was enforcing, the mint was right, and the feature was inert. The
-    local suite could not see it: its K-38 rows persist the caller token
-    themselves to build the fixture, which is the one thing a wire caller
-    does not do. **A fixture that sets up the durable state the behaviour
-    depends on cannot test whether the behaviour establishes it.**
-    """
-    # ⚠ **Start from the HASH, not from `ctx.caller_capability`.** On the
-    # wire the dispatcher sets that field to the capability entity's **bare
-    # `data` dict** (`capability_data = verification.capability_entity.data`),
-    # not to `{type, data}`. Walking the bare dict finds no `data.parent`, so
-    # the chain collapses to one link, and `Entity.from_dict` on it builds an
-    # entity with **no type** — whose content hash is therefore not the hash
-    # recorded as `parent`. The peer then persists a wrong-hash entity and the
-    # real `parent` still resolves to nothing.
-    #
-    # ⛔ **This is the second time the same cause reddened the same two gate
-    # rows**, and the first fix (persisting the links at all) was necessary
-    # and not sufficient. The local row that was supposed to cover it built
-    # its fixture with `token.to_dict(include_hash=True)` — the entity shape —
-    # so it exercised a shape the dispatcher never produces. **A fixture that
-    # hands a handler a better-formed value than the wire does is not a test
-    # of the wire path.**
-    cap_hash = ctx.caller_capability_hash
-    if not cap_hash:
-        return
-    from entity_core.capability.delegation import (
-        ChainCollectStatus,
-        collect_authority_chain,
-    )
-
-    def _lookup(h: bytes) -> dict[str, Any] | None:
-        ent = request_entity(ctx, h)
-        return ent.to_dict(include_hash=True) if ent is not None else None
-
-    leaf = _lookup(bytes(cap_hash))
-    if leaf is None:
-        return
-
-    try:
-        collected = collect_authority_chain(leaf, _lookup)
-    except Exception:  # noqa: BLE001 — a failed walk persists nothing
-        return
-    if collected.status != ChainCollectStatus.OK or not collected.chain:
-        return
-
-    # ⚠ **The LINK ENTITIES themselves, and `persist_chain_proof` does not do
-    # it.** That function persists what *verifying* a link needs — each
-    # party's `system/peer` and each verified signature — and
-    # `EXTENSION-CONTINUATION`'s `install` stores the link it was handed
-    # separately, so the gap was invisible until a second caller appeared.
-    # Without this the `parent` hash resolves to nothing and S-15 rule 3
-    # refuses the handler on every later dispatch, revoked or not.
-    for link_dict in collected.chain:
-        try:
-            link = Entity.from_dict(link_dict)
-        except Exception:  # noqa: BLE001 — skip a link we cannot decode
-            continue
-        if ctx.emit_pathway.content_store.get(link.compute_hash()) is None:
-            ctx.emit_pathway.put_content_only(link)
-
-    persist_chain_proof(ctx, collected.chain)
 
 
 HANDLERS_HANDLER_PATTERN = "system/handler"
@@ -507,12 +432,16 @@ async def _handle_register(
                 ),
             )
         )
+    grant_path = f"system/capability/grants/{storage_pattern}"
     if at_a_callers_request:
         # S-15: *"the token's chain is persisted so the reader can answer
         # after the request."* Before the grant is bound, so a partial write
         # cannot leave a grant whose parent is unreadable.
-        _persist_callers_chain(ctx)
-    grant_path = f"system/capability/grants/{storage_pattern}"
+        #
+        # The retention is named by the grant it is for (companion item 20),
+        # and `unregister` releases it: *"an extension that declares a
+        # retention names the event that ends it."*
+        keep_callers_chain(ctx, effect_at(ctx, "handler-grant", grant_path))
 
     emit_ctx = EmitContext.bootstrap()
     ep = ctx.emit_pathway
@@ -665,9 +594,10 @@ async def _handle_unregister(
     # of keystone's five M1 peers had the same shape.
     #
     # ⚠ **The S-7 reservation that used to stand in front of this is gone**
-    # (revisions 12/14 — see `entity_core.storage.reserved`), and the
-    # reservation was never the guard here anyway: it lived in the *tree
-    # handler*, and this path writes through the emit pathway directly. The
+    # (revisions 12/14, and post-`0.8.3.30` C removed the last of it — no
+    # path in this tree is grow-only), and the reservation was never the
+    # guard here anyway: it lived in the *tree handler*, and this path writes
+    # through the emit pathway directly. The
     # authority the caller presents is over `system/handler/*`; it is not
     # write authority over the revocation store, which A-52 says is granted
     # *"as you would grant administration"*.
@@ -692,6 +622,20 @@ async def _handle_unregister(
     ep.delete(storage_pattern, emit_ctx)
     ep.delete(interface_path, emit_ctx)
     ep.delete(grant_path, emit_ctx)
+
+    # ⭐ **The authority ends here, so its retention does** (companion item 6
+    # `[MUST]`: *"an extension that declares a retention names the event that
+    # ends it"*). `register` retained the caller's chain under this grant's
+    # path so S-15 rule 3 could read `minted_under` after the request; with
+    # the grant unbound nothing reads it again, and a retention with no end is
+    # a target held forever — and so is every signature over it.
+    #
+    # ⚠ **`unregister` still removes NO signature** (§6.2, unchanged above).
+    # Releasing a retention is not removing a kept signature: two parties that
+    # keep one signature keep one entry, and neither can remove it from under
+    # the other. What this does is stop *this* keeper holding the chain, and a
+    # chain a second effect also retains stays held.
+    release_chain_proof(ctx, effect_at(ctx, "handler-grant", grant_path))
 
     return {
         "status": 200,

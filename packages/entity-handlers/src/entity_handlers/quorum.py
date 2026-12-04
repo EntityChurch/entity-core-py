@@ -35,7 +35,6 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Callable
 
-from entity_core.capability.delegation import find_signature_by_signer
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
@@ -49,8 +48,7 @@ from entity_handlers._common import (
 )
 from entity_handlers.attestation import (
     ATTESTATION_TYPE,
-    _verify_one_signature,
-    collect_signatures_for,
+    signed_by_signer,
     find_attestations_targeting,
     find_live_head,
     make_attestation,
@@ -593,8 +591,6 @@ def verify_k_of_n_signatures(
     """
     if threshold <= 0:
         return True
-    if included is None:
-        included = collect_signatures_for(ctx, entity_hash)
     identity_resolver = make_peer_resolver(ctx)
 
     seen: set[bytes] = set()
@@ -624,13 +620,15 @@ def verify_k_of_n_signatures(
         for key in slot_keys:
             if key in seen:
                 continue
-            sig = find_signature_by_signer(entity_hash, key, included)
-            if sig is None:
-                continue
-            id_data = identity_resolver(key)
-            if id_data is None:
-                continue
-            if _verify_one_signature(entity_hash, key, sig, id_data):
+            # §4.1's K-of-N is a verification **by a named signer** per slot,
+            # so the shared read recipe is the whole of it: every candidate in
+            # `included` located by `target` and `signer`, then the signer's
+            # pointer with no field compared, each verified over the hash
+            # asked about under the key the slot names (companion item 1).
+            if signed_by_signer(
+                ctx, entity_hash, key,
+                included=included, resolver=identity_resolver,
+            ):
                 seen.add(key)
                 signed.add(key)
                 slot_signed = True
@@ -1028,7 +1026,6 @@ async def _handle_verify(
     # K-of-N decision; just fills in the diagnostic.
     signed_by: list[bytes] = []
     if valid:
-        included = collect_signatures_for(ctx, entity_hash)
         identity_resolver = make_peer_resolver(ctx)
         for candidate in signers:
             out = resolver(candidate, ctx) if resolver else candidate
@@ -1038,13 +1035,9 @@ async def _handle_verify(
             elif isinstance(out, list):
                 keys = [b for b in out if isinstance(b, bytes)]
             for key in keys:
-                sig = find_signature_by_signer(entity_hash, key, included)
-                if sig is None:
-                    continue
-                id_data = identity_resolver(key)
-                if id_data is None:
-                    continue
-                if _verify_one_signature(entity_hash, key, sig, id_data):
+                if signed_by_signer(
+                    ctx, entity_hash, key, resolver=identity_resolver,
+                ):
                     if key not in signed_by:
                         signed_by.append(key)
                     break

@@ -395,8 +395,12 @@ def verify_session_proof(
         sig_data = candidate.get("data")
         if not isinstance(sig_data, dict):
             continue
-        if sig_data.get("algorithm") != key_type:
-            continue
+        # ⛔ **This was a HARD refusal on a field the signature does not
+        # cover, and it is the one that would have broken interop outright**
+        # (C item 7a): a counterpart that has removed the member sends a
+        # signature with no `algorithm`, `!= key_type` is then true of it, and
+        # every honest session proof is refused. The verifier is dispatched
+        # from the presented identity's `key_type` and from nothing else.
         sig_bytes = sig_data.get("signature")
         if not isinstance(sig_bytes, (bytes, bytearray)):
             continue

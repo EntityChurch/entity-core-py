@@ -64,7 +64,8 @@ class TestSignAndVerify:
         assert signature.type == "system/signature"
         assert signature.data["target"] == grant.compute_hash()
         assert signature.data["signer"] == grant.data["granter"]
-        assert signature.data["algorithm"] == "ed25519"
+        # Core C item 7a — three members, and `algorithm` is not one.
+        assert set(signature.data) == {"target", "signer", "signature"}
 
 
 # ============================================================================
@@ -155,16 +156,36 @@ class TestVerifyRejections:
             verify_handler_grant(grant, tampered, identity, identity_hash)
         assert "verification" in exc.value.message.lower()
 
-    def test_rejects_unsupported_algorithm(self):
+    def test_a_leftover_algorithm_member_is_ignored(self):
+        """⛔ **This row INVERTED, and the inversion is the finding.**
+
+        It asserted that a signature declaring `algorithm: "rsa"` is refused —
+        and the refusal was reachable by a third party, because `algorithm`
+        sits outside the signature bytes. Anyone holding a genuine signature
+        could rewrite the member and turn a valid grant into
+        `unsupported_signature_algorithm` (F174). The field is now removed
+        (core C item 7a), and a received one is MUST-ignored.
+
+        So the input that used to prove a defence now proves there is nothing
+        there to trip: the grant verifies, with the member present and any
+        value in it.
+        """
         kp, identity, identity_hash = self._setup()
         grant, signature, _ = build_signed_handler_grant(kp, [])
-        bad_alg = Entity(type="system/signature", data={
+        with_leftover = Entity(type="system/signature", data={
             **signature.data,
             "algorithm": "rsa",
         })
-        with pytest.raises(GrantValidationError) as exc:
-            verify_handler_grant(grant, bad_alg, identity, identity_hash)
-        assert "algorithm" in exc.value.message.lower()
+        verify_handler_grant(grant, with_leftover, identity, identity_hash)
+        # And the control: nothing about the leftover made it pass. The same
+        # entity with tampered BYTES is still refused.
+        tampered = Entity(type="system/signature", data={
+            **signature.data,
+            "algorithm": "rsa",
+            "signature": b"\x00" * 64,
+        })
+        with pytest.raises(GrantValidationError):
+            verify_handler_grant(grant, tampered, identity, identity_hash)
 
     def test_rejects_expired_grant(self):
         """⚠ The fixture was an **inverted interval**, not an expired grant.

@@ -192,7 +192,6 @@ def verify_handler_grant(
     sig_data = signature_entity.data
     sig_target = sig_data.get("target")
     sig_signer = sig_data.get("signer")
-    sig_algorithm = sig_data.get("algorithm")
     sig_bytes = sig_data.get("signature")
 
     if sig_target != grant_entity.compute_hash():
@@ -230,19 +229,14 @@ def verify_handler_grant(
             "Granter identity has no public key",
         )
 
-    # V7 v7.67 Phase 2 — the signature's `algorithm` MUST match the granter's
-    # key_type (both entity-data strings), and the verifier dispatches on that
-    # key_type. A mismatch is the cohort blocker symptom
-    # ("unsupported_signature_algorithm: signature algorithm X does not match
-    # granter key_type Y").
+    # ⛔ **The signature's `algorithm` is NOT compared against the granter's
+    # `key_type`, because the field no longer exists** (C item 7a). The
+    # verifier is dispatched from the granter's own `key_type` and from
+    # nothing else — which is what this check was approximating, with an extra
+    # refusal arm that a third party could trip: `algorithm` is outside the
+    # signature bytes, so rewriting it on a genuine signature turned a valid
+    # grant into `unsupported_signature_algorithm` (F174).
     granter_key_type = granter_identity.data.get("key_type", "ed25519")
-    if sig_algorithm != granter_key_type:
-        raise GrantValidationError(
-            "permission_denied",
-            f"unsupported_signature_algorithm: signature algorithm "
-            f"{sig_algorithm!r} does not match granter key_type "
-            f"{granter_key_type!r}",
-        )
     try:
         granter_key_type_byte = key_type_byte_from_entity_data(granter_key_type)
     except UnsupportedKeyTypeError as exc:

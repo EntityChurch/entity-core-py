@@ -52,8 +52,16 @@ def test_store_included_entities_skips_malformed(peer):
     assert peer.content_store.get(good_hash) is not None
 
 
-def test_bind_envelope_signatures_skips_malformed(peer):
-    """Malformed signature/peer entries don't crash signature binding."""
+def test_receipt_skips_malformed_included_entries(peer):
+    """A malformed `included` entry does not crash the receipt path.
+
+    The function this drove was `_bind_envelope_signatures`; under
+    post-`0.8.3.30` C item 3 nothing carried is bound, and what is left at the
+    receipt point is `ingest_received_envelope` — store the entities, then keep
+    a held capability's link signatures. The robustness property is unchanged
+    and is the one that matters here: an unexpected wire shape is skipped, not
+    raised, because raising would fail the request it rode with.
+    """
     env = Envelope(
         root={"type": "system/protocol/execute", "data": {}},
         included=[
@@ -65,7 +73,7 @@ def test_bind_envelope_signatures_skips_malformed(peer):
         ],
     )
     # Must not raise.
-    peer._bind_envelope_signatures(env)
+    peer.ingest_received_envelope(env)
 
 
 @pytest.mark.asyncio

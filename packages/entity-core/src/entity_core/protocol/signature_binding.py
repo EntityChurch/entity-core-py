@@ -1,55 +1,56 @@
-"""S-10 — a signature is bound only after it verifies. Proposal `POST-0.8.3.25`.
+"""Core §3.5's read recipe — **the fields locate, the math judges.**
 
-> **Edit, §3.5, *Signature storage*, add `[MUST]`:** *"A signature is bound at
-> its invariant pointer only after it verifies. A slot holding a signature
-> that does not verify is reclaimed by one that does; a verified binding is
-> never displaced."*
+Post-`0.8.3.30` C, items 1, 2 and 2a:
 
-.. rubric:: The defect, concretely
+> *"To find whether Peer B signed an entity with content hash H: construct path
+> `bob_id/system/signature/{hex(H)}`, get the entity at the path, and verify its
+> `signature` bytes over H under B's key, dispatched from B's `key_type`. **The
+> fields locate; the math judges.** At a pointer no field of the entity is
+> compared, its `type` included: the path already names B and H, and the bytes
+> verify over H under B's key or they do not. … In `included`, a candidate is a
+> `system/signature` whose `target` is H and whose `signer` is B, and nothing
+> else carried is one."*
 
-Landed §3.5 said **where** an `included` signature is stored and not that it
-is verified first. This seat bound first-writer-wins: `_bind_envelope_signatures`
-wrote whatever arrived to `/{signer}/system/signature/{target}` and, on a
-conflict, logged `signature_path_conflict` and **kept the incumbent**. So any
-peer that learns a target hash could:
+.. rubric:: Why each place has exactly ONE locator, and they are different
 
-1. plant junk at the genuine signer's slot — the signer's `system/peer` is
-   public, so the path is constructible by anyone — and
-2. **suppress the genuine signature delivered afterwards**, because
-   first-writer-wins.
+**At a pointer the path is the locator.** It already names B and H, so there is
+nothing left for a field to decide — and `target`, `signer` and the removed
+`algorithm` all sit **outside** the signature bytes, so anyone holding the
+entity can rewrite them. A comparison against a field a third party controls
+can only refuse a genuine signature and can never admit a false one, which the
+math already refuses. That asymmetry is the whole argument, and F173 is what
+the comparisons cost: P's own signature bytes, `signer` relabelled by a passer-by,
+read at P's pointer as *"P did not sign T"*.
 
-go measured it on the wire:
-`security.signature_junk_does_not_suppress_genuine` — *"junk bound, genuine
-bound, then junk displaced the verified one (`200`)"*.
+**In `included` the fields are the locator**, because there is no path. A reader
+that instead verified every carried signature against every key it needs would
+find a relabel that a field-filtering reader does not, and the two would answer
+one chain `200` and `403`; it would also verify a number of pairs the caller
+chooses. A relabel carried in `included` is a signature filed under the wrong
+name, and the holder that has it can carry the honest copy.
 
-And once statements count only when signed (S-10's other half), suppressing a
-signed **revocation** revives what it revoked. That is why this is a
-revocation-adjacent defect and not a storage-hygiene one.
+.. rubric:: Not found is not unsigned
 
-.. rubric:: Why the conflict arm re-verifies the incumbent
+An empty path, or bytes that do not verify, means **B's signature was not found
+there** — never *B did not sign*. A reader that needs it looks in what it holds
+or asks for the same path at B or at any peer holding B's tree. Which of those
+a caller does is the caller's operation's business, which is why nothing here
+returns a verdict about B's conduct.
 
-S-10's two sentences are a pair, and the pair needs a decision procedure for
-*"a signature is already here and a different one has arrived."* First-writer
-cannot answer it (that is the defect) and last-writer cannot either (it hands
-the slot to whoever speaks last). The rule is **verified beats unverified**, so
-the incumbent's validity has to be known at conflict time. It is not recorded
-anywhere, so it is recomputed: read the bound signature and verify it. A
-verified incumbent stands; an unverified one is reclaimed.
+.. rubric:: ⛔ What this module used to be
 
-That makes the slot's state a function of the signatures themselves rather
-than of arrival order — which is the same property S-10's equivocation rule
-buys for `seq` (*"the one with the bytewise-lower content hash is current"*,
-because a first-seen rule leaves consumers that saw them in different orders
-disagreeing).
-
-.. rubric:: What go found when it built this, and what to expect
-
-go's §2.2: putting verify-before-bind at its single tree-bind choke point
-*"immediately refused four of go's own flows"*, each of which had filed a
-signature under the **wrong signer's** invariant pointer. **A gate going red
-on flows that passed is the check starting to work.** The equivalent sweep
-here is :func:`bind_verified_signature`'s rejection log plus
-`test_s10_verify_before_bind.py`'s census of every caller.
+S-10's signature slots: *"a signature is bound only after it verifies; a slot
+holding one that does not verify is reclaimed by one that does; **a verified
+binding is never displaced**"*, plus `0.8.3.30`'s write rule
+(`400 signature_path_conflict`), its *held* pointer and the term *signature
+slot*. **All of it is withdrawn.** Each rule answered a real finding and each
+assumed the rule before it; F173 is what the stack produced, and three drafts
+of *fix what a pointer may hold* each closed one free field while the next
+review found another. Nothing is permanent at a pointer, so a planted entity
+suppresses nothing and arrival order decides nothing. A write under
+`system/signature/` is governed by capability like any other path, and the one
+way a party other than the peer stores a signature is
+:func:`keep_signature` (§6.2, `system/signature:keep`).
 """
 
 from __future__ import annotations
@@ -65,12 +66,23 @@ from entity_core.utils.path import invariant_signature_path
 
 logger = logging.getLogger(__name__)
 
+#: The key types whose verification this specification states **exactly** —
+#: C item 7's fourth sentence. A key type is verifiable only once that is
+#: true, so an allocated one whose verification is not yet stated (ML-DSA-65)
+#: addresses and is addressed and verifies nothing. One tuple, so a second
+#: list cannot drift from the advertised set.
+VERIFIABLE_KEY_TYPE_BYTES: tuple[int, ...] = (0x01, 0x02)
+
 __all__ = [
-    "SignatureBindOutcome",
+    "VERIFIABLE_KEY_TYPE_BYTES",
+    "KeepOutcome",
+    "keep_signature",
+    "pointer_candidate",
+    "signature_bytes_verify",
     "signature_entity_verifies",
     "signature_verifies",
     "signatures_over",
-    "bind_verified_signature",
+    "signed_by",
 ]
 
 
@@ -79,18 +91,23 @@ def signatures_over(
     signer_hash: bytes,
     included: Any,
 ) -> list[dict[str, Any]]:
-    """EVERY `system/signature` in *included* over *target_hash* by *signer_hash*.
+    """Every candidate in *included* — a `system/signature` whose `target` is
+    *target_hash* and whose `signer` is *signer_hash*, **and nothing else**.
 
     Plural, and that is the whole point: a locator that returns **one**
-    candidate cannot be used correctly, because the first match may be the
-    one that does not verify (§5.2 `find_signature_by_signer`, 0.8.3.29).
+    candidate cannot be used correctly, because the first match may be the one
+    that does not verify (§5.2 `signature_verifies`, F159).
 
-    *included* is a hash→entity mapping or an iterable of entity dicts —
-    both shapes are in use, and the keys are not read here: a signature is
-    located by its `data.target` and `data.signer`, never by the key that
-    labels it. (Every key is bound at the receive boundary, §1.8 item 1, so
-    nothing is gained by reading one and a site that did would not work for
-    a content-store lookup.)
+    ⚠ **`included` is where the fields ARE the locator** (C item 2), so the
+    three tests here are not the field comparisons item 2 removes — they are
+    what makes the candidate set bounded and makes two readers agree on what
+    they found. The `type` test belongs to the same job.
+
+    *included* is a hash→entity mapping or an iterable of entity dicts — both
+    shapes are in use, and the keys are not read: a signature is located by its
+    `data`, never by the key that labels it. (Every key is bound at the receive
+    boundary, §1.8 item 1, so nothing is gained by reading one and a site that
+    did would not work for a content-store lookup.)
     """
     entries = included.values() if isinstance(included, dict) else (included or [])
     target = _as_hash(target_hash)
@@ -112,41 +129,189 @@ def signatures_over(
     return out
 
 
+def pointer_candidate(
+    target_hash: bytes,
+    signer_peer_id: str,
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+) -> dict[str, Any] | None:
+    """Whatever sits at `/{signer_peer_id}/system/signature/{hex(target)}`.
+
+    ⛔ **NO FIELD IS COMPARED, the `type` included** (C item 2). The path
+    already names the signer and the target; the only question left is whether
+    the `signature` bytes verify, and that is :func:`signature_bytes_verify`'s.
+
+    Returning the entity rather than a verdict is deliberate: *not found here*
+    and *does not verify* are the same outcome for a reader, and neither is a
+    finding about the signer.
+    """
+    if not signer_peer_id:
+        return None
+    bound = entity_tree.get(
+        entity_tree.normalize_uri(
+            invariant_signature_path(signer_peer_id, bytes(target_hash)),
+        ),
+    )
+    if not isinstance(bound, (bytes, bytearray)) or not bound:
+        return None
+    stored = content_store.get(bytes(bound))
+    if stored is None:
+        return None
+    return stored.to_dict()
+
+
+def signature_bytes_verify(
+    candidate: dict[str, Any] | Entity | None,
+    target_hash: bytes,
+    public_key: bytes,
+    key_type_byte: int,
+) -> bool:
+    """Do *candidate*'s `signature` bytes verify over *target_hash* under this key?
+
+    **The math, and nothing else.** The key is the EXPECTED signer's (C item
+    2a): *"a verifier verifies a signature under the key of the identity it
+    expects — the EXECUTE's `author`, a capability's `granter`, the signer an
+    extension names — never under a key a signature entity names or carries."*
+    The hash is the one the reader is asking about, never the candidate's own
+    `target`.
+
+    ``candidate`` may be an entity with no `signature` bytes at all, which is
+    *not found here* and answers ``False`` like any other non-verification.
+    """
+    from entity_core.crypto.signing import verify_for_key_type
+
+    if candidate is None:
+        return False
+    raw = candidate.to_dict() if isinstance(candidate, Entity) else candidate
+    if not isinstance(raw, dict):
+        return False
+    data = raw.get("data")
+    if not isinstance(data, dict):
+        return False
+    signature_bytes = data.get("signature")
+    if not isinstance(signature_bytes, (bytes, bytearray)) or not signature_bytes:
+        return False
+    try:
+        return verify_for_key_type(
+            key_type_byte,
+            bytes(public_key),
+            bytes(target_hash),
+            bytes(signature_bytes),
+        )
+    except Exception:
+        # An unverifiable key type, or a key the primitive will not load. Both
+        # are *not verified*, and a read recipe raising would make every
+        # caller's refusal depend on which arm it caught.
+        return False
+
+
+def _key_of(identity: Any) -> tuple[bytes, int] | None:
+    """``(public_key, key_type_byte)`` from a `system/peer`, or ``None``.
+
+    Accepts the two shapes in use: a full entity dict (`{"type":…, "data":…}`)
+    and a bare `data` map.
+    """
+    from entity_core.crypto.identity import key_type_byte_from_entity_data
+
+    if not isinstance(identity, dict):
+        return None
+    data = identity.get("data") if "data" in identity else identity
+    if not isinstance(data, dict):
+        return None
+    public_key = data.get("public_key")
+    if not isinstance(public_key, (bytes, bytearray)) or not public_key:
+        return None
+    try:
+        key_type_byte = key_type_byte_from_entity_data(
+            data.get("key_type", "ed25519"),
+        )
+    except ValueError:
+        return None
+    return bytes(public_key), key_type_byte
+
+
+def signed_by(
+    target_hash: bytes,
+    signer_hash: bytes,
+    identity_for: Any,
+    *,
+    included: Any = None,
+    entity_tree: EntityTree | None = None,
+    content_store: ContentStore | None = None,
+) -> bool:
+    """Core §3.5's read recipe, whole: did *signer_hash* sign *target_hash*?
+
+    The two places a candidate can be, each with its own locator:
+
+    1. **`included`** — every `system/signature` whose `target` and `signer`
+       name what is asked, and nothing else carried.
+    2. **The invariant pointer** — whatever is bound there, with no field
+       compared.
+
+    Every candidate is verified the same way: its bytes, over the hash asked
+    about, under the key of the signer asked about. ``False`` means **not
+    found**, which is not a finding that the signer did not sign; what a
+    caller does next is its own operation's business.
+
+    The tree and store are optional because several callers have only an
+    envelope (a pre-establishment check, a locator injected for a chain walk).
+    A missing one narrows where it looks and changes nothing about what counts.
+    """
+    identity = identity_for(bytes(signer_hash))
+    key = _key_of(identity)
+    if key is None:
+        return False
+    public_key, key_type_byte = key
+
+    for candidate in signatures_over(target_hash, signer_hash, included):
+        if signature_bytes_verify(candidate, target_hash, public_key, key_type_byte):
+            return True
+
+    if entity_tree is not None and content_store is not None:
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+
+        identity_data = identity.get("data") if "data" in identity else identity
+        signer_peer_id = peer_id_from_identity_entity({"data": identity_data})
+        candidate = pointer_candidate(
+            target_hash, signer_peer_id, entity_tree, content_store,
+        )
+        if signature_bytes_verify(candidate, target_hash, public_key, key_type_byte):
+            return True
+    return False
+
+
 def signature_verifies(
     target_hash: bytes,
     signer_hash: bytes,
     included: Any,
     identity_for: Any,
 ) -> bool:
-    """§5.2 `signature_verifies` — **F159**, and it is a security rule.
+    """§5.2 `signature_verifies` — the `included`-only half of the recipe.
 
-    > *"True when ANY signature in `included` with this target AND this
-    > signer verifies; signatures by other signers, and ones by this signer
-    > that do not verify, are ignored."* (0.8.3.29)
+    > *"True when ANY signature in `included` with this target AND this signer
+    > verifies; signatures by other signers, and ones by this signer that do
+    > not verify, are ignored."* (0.8.3.29)
 
-    ⛔ **The defect this exists to make unrepresentable is a lookup that
-    takes the first signature it finds and then verifies only that one.**
-    `included` is outside the signed root, so anyone who can add to it — a
-    carrier of a carried request, anyone on the path over a binding that is
-    not secure — plants a signature that is found first. If it names
-    another signer, a by-target lookup fails the signer test; if it names
-    the right signer and does not verify, a by-signer lookup fails the
-    verify. **Either way an honest request is denied.**
+    ⛔ **The defect this exists to make unrepresentable is a lookup that takes
+    the first signature it finds and then verifies only that one.** `included`
+    is outside the signed root, so anyone who can add to it — a carrier of a
+    carried request, anyone on the path over a binding that is not secure —
+    plants a signature that is found first. If it names another signer, a
+    by-target lookup fails the signer test; if it names the right signer and
+    does not verify, a by-signer lookup fails the verify. **Either way an
+    honest request is denied.**
 
     ⚠ **At THIS seat the planted signature wins every time, not half the
-    time.** go reads `included` in Go's randomized map order, so its decoys
-    denied an honest chain about half the time and every honest test still
-    passed (go `13352ad`). Python preserves the wire map's order, which is
-    ECF §1.3 key order — so an attacker who grinds a decoy whose
-    `content_hash` sorts below the real signature's is **deterministic**.
-    A single decoy is a reliable remote denial, not a coin.
+    time.** The reference implementation reads `included` in a randomized map
+    order, so its decoys denied an honest chain about half the time and every
+    honest test still passed. Python preserves the wire map's order, which is
+    ECF §1.3 key order — so an attacker who grinds a decoy whose `content_hash`
+    sorts below the real signature's is **deterministic**. A single decoy is a
+    reliable remote denial, not a coin.
 
     Order-independent and fail-closed: no verifying signature is ``False``.
     """
-    for signature in signatures_over(target_hash, signer_hash, included):
-        if signature_entity_verifies(signature, identity_for):
-            return True
-    return False
+    return signed_by(target_hash, signer_hash, identity_for, included=included)
 
 
 def _as_hash(value: Any) -> bytes | None:
@@ -160,53 +325,25 @@ def _as_hash(value: Any) -> bytes | None:
     return bytes(normalized) if normalized else None
 
 
-@dataclass(frozen=True)
-class SignatureBindOutcome:
-    """What happened to one bind attempt.
-
-    Three outcomes rather than a boolean, because *"refused: it does not
-    verify"* and *"refused: a verified signature is already here"* are
-    different facts and only the first is a caller error.
-    """
-
-    bound: bool
-    reason: str
-    path: str | None = None
-
-
 def signature_entity_verifies(
     signature: dict[str, Any] | Entity,
     identity_for: Any,
 ) -> bool:
-    """Does this ONE `system/signature` verify against the key its `signer` names?
+    """Does this one `system/signature` verify under the key its OWN `signer` names?
 
-    ⚠ **Not the predicate a verification decision is made with** — that is
-    :func:`signature_verifies`, which quantifies over `included`. This
-    function judges a signature someone else selected, and selecting one is
-    exactly what F159 forbids. It kept the name `signature_verifies` until
-    0.8.3.29, which is the trap: a reader greps the spec's predicate name
-    and lands on the single-signature test.
+    ⚠ **This is the `keep` form, and it is the ONE place reading the entity's
+    own fields is the rule rather than the defect.** C item 3c: *"the fields
+    locate: the pointer and the key are the ones `signer` and `target` name"*,
+    and §6's row says so in terms — a relabel presented to `keep` answers `400
+    signature_unverified`, *"because `keep` locates by the fields, so it
+    verifies against the signer and target they name."* A caller asking the
+    peer to store a signature is naming which signature; a reader asking
+    whether B signed H is not.
 
-    The two honest callers are :func:`signature_verifies`, which calls it
-    per candidate, and :func:`bind_verified_signature`, whose subject is
-    one signature the caller named on purpose.
-
-    ``identity_for`` resolves an identity hash to a `system/peer` entity dict
-    (or ``None``). It is injected because the two call sites resolve
-    differently — envelope ingest prefers the envelope's own `included`, the
-    conflict arm reads the content store — and a function that picked one
-    would be wrong at the other.
-
-    Verification is dispatched on the **identity entity's** ``key_type``, not
-    on a field of the signature: a signature's ``algorithm`` is the key type
-    (`"ed25519"`), and writing the identity entity's *type* (`"system/peer"`)
-    there is a mistake go made at seven sites including a fixture generator
-    (go `-06-g` §2.4). Reading the key type from the key removes the field
-    from the trust path entirely.
+    ⛔ **Every OTHER caller wants :func:`signed_by`**, which verifies under the
+    key of the signer it expects (C item 2a). Reading the entity's `signer` to
+    choose the key is how a relabel picks the verifier.
     """
-    from entity_core.crypto.identity import key_type_byte_from_entity_data
-    from entity_core.crypto.signing import verify_for_key_type
-
     sig_dict = signature.to_dict() if isinstance(signature, Entity) else signature
     if not isinstance(sig_dict, dict) or sig_dict.get("type") != "system/signature":
         return False
@@ -214,175 +351,204 @@ def signature_entity_verifies(
 
     target = sig_data.get("target")
     signer = sig_data.get("signer")
-    signature_bytes = sig_data.get("signature")
     if not isinstance(target, (bytes, bytearray)) or not target:
         return False
     if not isinstance(signer, (bytes, bytearray)) or not signer:
         return False
-    if not isinstance(signature_bytes, (bytes, bytearray)):
-        return False
 
-    identity = identity_for(bytes(signer))
-    if not isinstance(identity, dict):
+    key = _key_of(identity_for(bytes(signer)))
+    if key is None:
         return False
-    identity_data = identity.get("data") if "data" in identity else identity
-    if not isinstance(identity_data, dict):
-        return False
-
-    public_key = identity_data.get("public_key")
-    if not isinstance(public_key, (bytes, bytearray)):
-        return False
-
-    try:
-        key_type_byte = key_type_byte_from_entity_data(
-            identity_data.get("key_type", "ed25519"),
-        )
-    except ValueError:
-        return False
-
-    return verify_for_key_type(
-        key_type_byte, bytes(public_key), bytes(target), bytes(signature_bytes),
+    public_key, key_type_byte = key
+    return signature_bytes_verify(
+        sig_dict, bytes(target), public_key, key_type_byte,
     )
 
 
-def bind_verified_signature(
-    signature: Entity,
-    signer_peer_id: str,
-    target_hash: bytes,
+@dataclass(frozen=True)
+class KeepOutcome:
+    """What `system/signature:keep` did — C item 3c's `keep-result`, plus why.
+
+    ``stored`` is ``False`` both when a verifying signature was already at the
+    pointer (the operation succeeded and changed nothing) and when the request
+    was refused; ``code`` is what separates them. A refusal carries the §3.3
+    code the ordered check list reached, and nothing else: a caller that
+    learns *which* of its forgeries was closer has been told something.
+    """
+
+    stored: bool
+    path: str | None = None
+    code: str | None = None
+    detail: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.code is None
+
+
+def keep_signature(
+    signature: dict[str, Any] | Entity,
+    identity: dict[str, Any],
     entity_tree: EntityTree,
     content_store: ContentStore,
-    identity_for: Any,
-) -> SignatureBindOutcome:
-    """Bind ``signature`` at its invariant pointer, if S-10 allows it.
+    *,
+    is_held: Any,
+) -> KeepOutcome:
+    """`system/signature:keep` — C item 3c. The one way a signature is stored.
 
-    The order is the rule: **verify, then look at the slot.** Checking the
-    slot first and verifying only on conflict would bind an unverified
-    signature into an empty slot, which is the whole defect — the junk
-    arrives first precisely because the attacker chooses when to send it.
+    > *"`keep` stores a signature at its invariant pointer, and stores nothing
+    > that does not verify `[MUST]`."*
 
-    .. rubric:: A binding carries its signer with it (rev 7 R-1)
+    **It checks in this order, and answers the first that fails**, which is
+    itself a rule and not an implementation detail:
 
-    On a successful bind the signature **and its signer's `system/peer`** go
-    into the content store. Before R-1 that was redundant: envelope ingestion
-    had stored every included entity a moment earlier. Now it is not — an
-    inbound EXECUTE's `included` is request-scoped, so a handler that binds a
-    signature as its own authorized effect is the only thing putting it
-    anywhere, and **a bound signature whose signer cannot be resolved later
-    verifies at nobody.** That is the second half of go's R-1 fix, and the
-    reason it belongs here rather than at each handler is that the rule is
-    *"any signature bound through a handler"*.
+    1. the request against `keep-request`, `identity` against `system/peer`
+       → ``invalid_params``;
+    2. `identity` is the identity `signer` names, in the floor shape
+       → ``signature_unverified``;
+    3. its `key_type` is one the peer verifies → ``unsupported_key_type``;
+    4. the bytes verify → ``signature_unverified``;
+    5. the peer holds the entity `target` names → ``target_not_held``.
+
+    ⚠ **Every check that reads only the request comes before the one that reads
+    the peer's state**, so only a caller already holding a genuine signature
+    over T learns whether this peer holds T. Checking *held* first is cheaper
+    and hands a caller with a junk signature a probe of the peer's tree.
+
+    ⛔ **`identity` is judged AS CARRIED** — its members as received, and the
+    `content_hash` of the `system/peer` entity whose `data` is that map. A
+    handler that decodes it into a fixed shape, drops a member it does not
+    model, rebuilds the two-member identity and hashes *that* gets `signer`,
+    and so accepts what a handler reading the map refuses. The identity it
+    would then store is not the one that arrived.
+
+    ``is_held(hash) -> bool`` answers *is this target held* — bound at a path,
+    or retained by an effect a specification declares. It is injected because
+    *held* is the peer's state and this function is the rule; and it must never
+    consult the `keep` request's own `included`, nor content-store presence,
+    whose collection timing is implementation-defined (§6.3) and would make two
+    conformant peers answer one request `200` and `404`.
     """
-    path = invariant_signature_path(signer_peer_id, target_hash)
+    from entity_core.crypto.identity import peer_id_from_identity_entity
 
-    if not signature_entity_verifies(signature, identity_for):
-        return SignatureBindOutcome(
-            bound=False,
-            reason="signature does not verify against its `signer`'s key",
-            path=path,
+    sig_dict = signature.to_dict() if isinstance(signature, Entity) else signature
+    if not isinstance(sig_dict, dict):
+        return KeepOutcome(False, None, "invalid_params", "`signature` is not an entity")
+    sig_data = sig_dict.get("data")
+    if not isinstance(sig_data, dict):
+        return KeepOutcome(False, None, "invalid_params", "`signature` has no `data`")
+
+    target = sig_data.get("target")
+    signer = sig_data.get("signer")
+    if not isinstance(target, (bytes, bytearray)) or not target:
+        return KeepOutcome(
+            False, None, "invalid_params", "`signature.target` is not a hash",
+        )
+    if not isinstance(signer, (bytes, bytearray)) or not signer:
+        return KeepOutcome(
+            False, None, "invalid_params", "`signature.signer` is not a hash",
+        )
+    if not isinstance(sig_data.get("signature"), (bytes, bytearray)):
+        return KeepOutcome(
+            False, None, "invalid_params", "`signature.signature` is not bytes",
         )
 
-    sig_hash = signature.compute_hash()
-    full = entity_tree.normalize_uri(path)
-    existing = entity_tree.get(full)
+    # (1) `identity` against `system/peer`: both members, of the right kinds.
+    # A missing `key_type` is a structural failure of the request, not a
+    # verification failure — §6's own row says `invalid_params` for it.
+    if not isinstance(identity, dict):
+        return KeepOutcome(
+            False, None, "invalid_params", "`identity` is required",
+        )
+    if not isinstance(identity.get("public_key"), (bytes, bytearray)):
+        return KeepOutcome(
+            False, None, "invalid_params", "`identity.public_key` is not bytes",
+        )
+    if not isinstance(identity.get("key_type"), str):
+        return KeepOutcome(
+            False, None, "invalid_params", "`identity.key_type` is not a string",
+        )
 
-    def _persist() -> None:
-        if not content_store.has(sig_hash):
-            content_store.put(signature)
-        signer = (signature.data or {}).get("signer")
-        if not isinstance(signer, (bytes, bytearray)) or not signer:
-            return
-        if content_store.has(bytes(signer)):
-            return
-        identity = identity_for(bytes(signer))
-        if not isinstance(identity, dict):
-            return
-        identity_data = identity.get("data") if "data" in identity else identity
-        if isinstance(identity_data, dict):
-            content_store.put(Entity(type="system/peer", data=identity_data))
+    # (2) `identity` is the identity `signer` names, judged AS CARRIED: the
+    # hash of the `system/peer` entity whose `data` is this map, and exactly
+    # the two floor members. A third member fails both halves.
+    carried_hash = Entity(type="system/peer", data=dict(identity)).compute_hash()
+    if carried_hash != bytes(signer):
+        return KeepOutcome(
+            False, None, "signature_unverified",
+            "`identity` as carried does not hash to `signature.signer`",
+        )
+    if set(identity) != {"public_key", "key_type"}:
+        return KeepOutcome(
+            False, None, "signature_unverified",
+            "`identity` is not exactly `{public_key, key_type}` (§3.5)",
+        )
 
-    if existing is None:
-        entity_tree.set_reclaiming_reserved(full, sig_hash)
-        _persist()
-        return SignatureBindOutcome(bound=True, reason="first binding", path=path)
+    # (3) a key type this peer verifies — §1.5's code, not a verification
+    # failure. ML-DSA-65 is allocated and its verification is not stated.
+    key = _key_of(identity)
+    if key is None:
+        return KeepOutcome(
+            False, None, "unsupported_key_type",
+            f"this peer states no verification for {identity.get('key_type')!r}",
+        )
+    public_key, key_type_byte = key
+    if key_type_byte not in VERIFIABLE_KEY_TYPE_BYTES:
+        return KeepOutcome(
+            False, None, "unsupported_key_type",
+            f"this peer states no verification for {identity.get('key_type')!r}",
+        )
 
-    if bytes(existing) == sig_hash:
-        _persist()
-        return SignatureBindOutcome(bound=True, reason="idempotent", path=path)
-
-    # Conflict. S-10: verified beats unverified, and a verified binding is
-    # never displaced.
-    #
-    # ⭐ **The occupant is judged by ITS OWN signer, and that is the half
-    # `entity-core-rust` had wrong (go's R-1, 2026-10-21).** rust asked
-    # whether `existing.signer == sig.signer` — the **carried** signature's
-    # signer hash — so the same key under a second `system/peer` named a
-    # different signer hash, derived the same slot, and the verified occupant
-    # read as *unverified* and was reclaimed. **go had the same shape, found
-    # by its own F167 row.** This seat resolves the incumbent's own signer,
-    # which is why neither packet reported it here.
-    #
-    # ⚠ **go's P-3, and it is the line this seat was missing: verifying is
-    # not occupying.** *"Your occupant judgment uses the occupant's own
-    # signer (good), but never checks that signer derives the slot's
-    # peer_id."* A signature that verifies under some key is a verified
-    # signature **somewhere** — at the slot its own signer derives. One
-    # sitting at another peer's slot verifies and belongs to no slot here, so
-    # treating it as the protected incumbent gives *"a verified binding is
-    # never displaced"* to a binding that was never valid at this path, and
-    # the honest signature is then locked out for good. The same question
-    # asked at bind time is `test_s10_verify_before_bind.py`'s stranger row;
-    # this is it asked at **conflict** time, where only the store answers.
-    incumbent = content_store.get(bytes(existing))
-
-    def _resolve_identity(h: bytes) -> Any:
-        stored = content_store.get(h)
-        return stored.to_dict() if stored is not None else identity_for(h)
-
-    incumbent_occupies_this_slot = False
-    if incumbent is not None and signature_entity_verifies(
-        incumbent.to_dict(), _resolve_identity,
+    # (4) the bytes verify, strictly, over the target the fields name.
+    if not signature_bytes_verify(
+        sig_dict, bytes(target), public_key, key_type_byte,
     ):
-        from entity_core.crypto.identity import peer_id_from_identity_entity
-
-        incumbent_signer = (incumbent.data or {}).get("signer")
-        incumbent_identity = (
-            _resolve_identity(bytes(incumbent_signer))
-            if isinstance(incumbent_signer, (bytes, bytearray))
-            and incumbent_signer
-            else None
-        )
-        if isinstance(incumbent_identity, dict):
-            identity_data = (
-                incumbent_identity.get("data")
-                if "data" in incumbent_identity
-                else incumbent_identity
-            )
-            if isinstance(identity_data, dict):
-                incumbent_occupies_this_slot = (
-                    peer_id_from_identity_entity({"data": identity_data})
-                    == signer_peer_id
-                )
-    incumbent_verifies = incumbent_occupies_this_slot
-    if incumbent_verifies:
-        return SignatureBindOutcome(
-            bound=False,
-            reason=(
-                "a verified signature by this slot's own peer is already "
-                "bound here and is never displaced (S-10)"
-            ),
-            path=path,
+        return KeepOutcome(
+            False, None, "signature_unverified",
+            "the signature does not verify over `target` under `identity`'s key",
         )
 
-    logger.info(
-        "S-10 reclaim: %s held a signature that does not verify, or whose "
-        "own signer does not derive this slot's peer (%s), replaced by %s",
-        path,
-        bytes(existing).hex()[:16],
-        sig_hash.hex()[:16],
+    # (5) and only now, the peer's own state.
+    if not is_held(bytes(target)):
+        return KeepOutcome(
+            False, None, "target_not_held",
+            "this peer does not hold the entity `target` names",
+        )
+
+    signer_peer_id = peer_id_from_identity_entity({"data": dict(identity)})
+    if not signer_peer_id:
+        return KeepOutcome(
+            False, None, "signature_unverified",
+            "`identity` derives no peer_id",
+        )
+    path = invariant_signature_path(signer_peer_id, bytes(target))
+    full = entity_tree.normalize_uri(path)
+
+    # ⚠ **The identity is stored whether or not the signature is**, because a
+    # reader at the pointer verifies under the key of the identity the pointer
+    # names, and for a SHA-256-form key type the identity is the only source of
+    # that key. A signature kept without it passes `keep` and fails at every
+    # later reader that has not met the signer.
+    identity_entity = Entity(type="system/peer", data=dict(identity))
+    if not content_store.has(identity_entity.compute_hash()):
+        content_store.put(identity_entity)
+
+    existing = entity_tree.get(full)
+    if isinstance(existing, (bytes, bytearray)) and existing:
+        incumbent = content_store.get(bytes(existing))
+        if signature_bytes_verify(
+            incumbent, bytes(target), public_key, key_type_byte,
+        ):
+            # A verifying signature is already there. Nothing in this protocol
+            # reads a difference between two signatures at a pointer that both
+            # verify, so the operation succeeded and changed nothing.
+            return KeepOutcome(False, path)
+
+    sig_entity = (
+        signature if isinstance(signature, Entity) else Entity.from_dict(sig_dict)
     )
-    entity_tree.set_reclaiming_reserved(full, sig_hash)
-    _persist()
-    return SignatureBindOutcome(
-        bound=True, reason="reclaimed a slot holding an unverified signature",
-        path=path,
-    )
+    sig_hash = sig_entity.compute_hash()
+    if not content_store.has(sig_hash):
+        content_store.put(sig_entity)
+    entity_tree.set(full, sig_hash)
+    return KeepOutcome(True, path)

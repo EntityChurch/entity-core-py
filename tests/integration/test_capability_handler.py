@@ -166,7 +166,10 @@ async def test_request_token_signed_by_peer(peer) -> None:
         if e["type"] == "system/signature" and e["data"].get("target") == token_hash
     ]
     assert len(matches) == 1
-    assert matches[0].data["algorithm"] == "ed25519"
+    # Core C item 7a: `system/signature` has three members and `algorithm` is
+    # not one of them. A field outside the signature bytes that a reader acts
+    # on is behaviour a third party controls (F174).
+    assert set(matches[0].data) == {"target", "signer", "signature"}
     assert any(e["type"] == "system/peer" for e in included.values())
 
 

@@ -628,6 +628,7 @@ class PeerBuilder:
         # ruling: an advertised grant SHALL reference a
         # registered handler).
         self.with_capability_handler()
+        self.with_signature_handler()
 
         # Only add if not already registered
         patterns = {h.pattern for h in self._state.handlers}
@@ -716,6 +717,40 @@ class PeerBuilder:
                 handler=capability_handler,
                 priority=111,  # spec-required, alongside handlers handler
                 name="capability",
+            )
+        )
+        return self
+
+    def with_signature_handler(self) -> PeerBuilder:
+        """Register the §6.2 `system/signature` handler — post-`0.8.3.30` C.
+
+        One operation, `keep`, and it is the only way a party **other than the
+        peer** stores a signature at an invariant pointer. §6.2 requires it
+        *"of a peer that hosts any handler that keeps a signature"* — and this
+        peer hosts several: the registry issuer, the role-derived mint, the
+        published-root publisher, the relay advertiser, and every handler that
+        stores authority for later.
+
+        ⛔ **No handler grant is created for it**, and the manifest declares no
+        `internal_scope` for the same reason: the store at the pointer is the
+        peer's own write under `keep`'s contract (§6.8), so *"no grant over any
+        `system/signature/` path is issued for it, to this handler or to any
+        other."*
+
+        Idempotent — does nothing if already registered.
+        """
+        from entity_handlers import SIGNATURE_HANDLER_PATTERN, signature_handler
+
+        patterns = {h.pattern for h in self._state.handlers}
+        if SIGNATURE_HANDLER_PATTERN in patterns:
+            return self
+
+        self._state.handlers.append(
+            _HandlerConfig(
+                pattern=SIGNATURE_HANDLER_PATTERN,
+                handler=signature_handler,
+                priority=111,  # spec-required, alongside the capability handler
+                name="signature",
             )
         )
         return self

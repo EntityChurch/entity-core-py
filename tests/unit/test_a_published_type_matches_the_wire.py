@@ -71,6 +71,16 @@ WRITERS: dict[str, tuple[str, frozenset[str]]] = {
             "visited", "chain_depth",
         }),
     ),
+    # ⛔ **Added when `algorithm` was removed** (core C item 7a), and this is
+    # the entry that makes the removal a ratchet rather than a one-time edit:
+    # the declaration now has three members, so a writer that puts the field
+    # back fails here before any peer sees it. *"A field no reader may act on
+    # is kept only as a trap"* — one reference build acted on it after the
+    # draft said not to.
+    "system/signature": (
+        "protocol/auth.py::create_signature_entity",
+        frozenset({"target", "signer", "signature"}),
+    ),
     "system/peer/status": (
         "peer/liveness.py::write_peer_status",
         frozenset({

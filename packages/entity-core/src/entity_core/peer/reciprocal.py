@@ -446,13 +446,11 @@ def _verify_granter_signature(
         signature = sig_data.get("signature")
         if not isinstance(signature, (bytes, bytearray)):
             continue
-        # ⚠ **`algorithm` is a condition on the CANDIDATE, not on the
-        # grant.** Judging it outside the quantifier is the same defect in a
-        # second coat: a decoy declaring another algorithm would refuse a
-        # grant the honest signature discharges.
-        algorithm = sig_data.get("algorithm")
-        if algorithm is not None and algorithm != key_type:
-            continue
+        # ⛔ **The `algorithm` condition is GONE, not merely moved inside the
+        # quantifier** (C item 7a). Keeping it as a per-candidate filter was
+        # the right half of the fix and still read a field the signature does
+        # not cover: a third party rewriting it made a candidate invisible,
+        # and with one candidate that is a refusal of a genuine grant.
         if verify_for_key_type(
             key_type_byte, bytes(public_key), cap_hash, bytes(signature),
         ):

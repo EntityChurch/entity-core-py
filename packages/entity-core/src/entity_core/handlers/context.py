@@ -570,6 +570,50 @@ class HandlerContext:
             return self.handler_grant
         return {"grants": self.serve_bound_grants}
 
+    def keep_signature(self, signature: Any, identity: Any) -> Any:
+        """`system/signature:keep`, reached through the execution context.
+
+        Core §6.2 (C item 3c): *"A handler in the peer's own process MAY reach
+        `keep` through its execution context (§6.8); **the contract is the
+        same.**"* And companion item 6 `[MUST]`: *"an extension stores a
+        signature at an invariant pointer only through
+        `system/signature:keep`, **its own signatures included**, and declares
+        no scope that writes under any `system/signature/` path."*
+
+        ⛔ **Why a handler of the peer's own goes through it too.** A grant
+        over `/*/system/signature/*` is a write into every namespace that
+        verifies nothing, whoever holds it; held by a handler, it reaches
+        whatever that handler is made to write. That is the same unbounded
+        write C removed auto-binding for. The authority is on the operation,
+        and reaching the operation through the context needs no grant over any
+        path at all.
+
+        ⚠ **The target must already be HELD.** `keep` answers `404
+        target_not_held` otherwise, so a site that keeps a signature before
+        binding the thing it signs stores nothing and reads as success. *"Bind
+        what is referenced before the reference that makes it reachable, or a
+        reader can see a head whose signature is not there yet."*
+
+        Returns the :class:`~entity_core.protocol.signature_binding.KeepOutcome`,
+        so a caller that must distinguish *stored*, *already there* and
+        *refused* can; most callers only log a refusal.
+        """
+        from entity_core.protocol.signature_binding import keep_signature
+
+        pathway = self.emit_pathway
+        identity_data = identity
+        if isinstance(identity, dict) and "data" in identity:
+            identity_data = identity.get("data")
+        if hasattr(identity_data, "data"):
+            identity_data = identity_data.data
+        return keep_signature(
+            signature,
+            dict(identity_data) if isinstance(identity_data, dict) else {},
+            pathway.entity_tree,
+            pathway.content_store,
+            is_held=pathway.is_held,
+        )
+
     def resolve_carried(self, content_hash: Any) -> Any:
         """Resolve a hash **the caller supplied** — request view, then store.
 

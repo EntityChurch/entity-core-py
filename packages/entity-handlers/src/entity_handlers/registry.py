@@ -46,7 +46,6 @@ from typing import Any
 
 from entity_core.capability.checking import check_handler_scope
 from entity_core.crypto.identity import decode_peer_id, peer_id_from_identity_entity
-from entity_core.crypto.signing import public_key_from_bytes, verify_signature
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
@@ -665,21 +664,52 @@ def _fill_chain_backend_ids(config: dict[str, Any], local_peer_id: str) -> dict[
 # ===========================================================================
 
 
-def _find_signature_for(ctx: HandlerContext, target_hash: bytes) -> Entity | None:
-    """Locate a ``system/signature`` over ``target_hash`` — invariant
-    pointer first (``system/signature/{hex}``), then a tree scan
-    (target-matching). Refless per V7 §5.2 / §989."""
-    by_pointer = _get_entity(ctx, f"system/signature/{target_hash.hex()}")
-    if by_pointer is not None and by_pointer.type == "system/signature":
-        if _normalize_hash(by_pointer.data.get("target")) == target_hash:
-            return by_pointer
+def _signature_candidates_for(
+    ctx: HandlerContext, target_hash: bytes,
+) -> list[Entity]:
+    """EVERY `system/signature` over ``target_hash`` this peer can see.
+
+    ⛔ **Plural, and no field compared at a pointer** — core §3.5 (C item 2),
+    and two defects left with the singular version:
+
+    * It returned the **first** match, so one junk candidate denied a genuine
+      signature behind it (F159).
+    * At the pointer it compared `sig.data.target` against the hash asked
+      about. The path already names the target, and the field is outside the
+      signature bytes — so a relabel of the issuer's *own* genuine signature
+      read as *"not signed"* (F173). A pointer comparison can only refuse a
+      genuine signature; it can never admit a false one, which the math
+      already refuses.
+
+    ⚠ **The tree scan is kept and it is wider than the read recipe.** The
+    recipe locates by `(signer, target)`, and this peer does not know the
+    issuer until it has verified — `EXTENSION-REGISTRY` §5's own order is
+    *verify the binding's signature*, then §2.1 step 3 *the signer MUST be the
+    pinned registry*. The pin check is the expected-signer check, applied
+    after; a relabelled `signer` resolves a different key and the bytes then
+    fail, and a genuine signature by a non-pinned key fails
+    `issuer_not_pinned`. So the width costs candidates, not authority.
+    """
+    out: list[Entity] = []
+    seen: set[bytes] = set()
+
+    def _add(ent: Entity | None) -> None:
+        if ent is None or ent.type != "system/signature":
+            return
+        h = ent.compute_hash()
+        if h in seen:
+            return
+        seen.add(h)
+        out.append(ent)
+
+    _add(_get_entity(ctx, f"system/signature/{target_hash.hex()}"))
     for _uri, h in ctx.emit_pathway.entity_tree.all_bindings():
         ent = ctx.emit_pathway.content_store.get(h)
         if ent is None or ent.type != "system/signature":
             continue
         if _normalize_hash(ent.data.get("target")) == target_hash:
-            return ent
-    return None
+            _add(ent)
+    return out
 
 
 def _bundled(ctx: HandlerContext, h: bytes) -> Entity | None:
@@ -757,22 +787,31 @@ def _verify_signature_over(ctx: HandlerContext, target_hash: bytes) -> tuple[boo
     """Verify a target-matched signature over ``target_hash``. Returns
     ``(ok, signer_hash)`` — signer_hash is the authenticating identity, used
     by the revocation check to confirm same-authority."""
-    sig = _find_signature_for(ctx, target_hash)
-    if sig is None:
-        return False, None
-    signer = _normalize_hash(sig.data.get("signer"))
-    sig_bytes = sig.data.get("signature")
-    if signer is None or not isinstance(sig_bytes, bytes):
-        return False, None
-    resolved = _resolve_pubkey(ctx, signer)
-    if resolved is None:
-        return False, signer
-    pub, _kt = resolved
-    try:
-        ok = verify_signature(public_key_from_bytes(pub), target_hash, sig_bytes)
-    except Exception:
-        return False, signer
-    return ok, signer
+    from entity_core.crypto.identity import key_type_byte_from_entity_data
+    from entity_core.protocol.signature_binding import signature_bytes_verify
+
+    last_signer: bytes | None = None
+    for sig in _signature_candidates_for(ctx, target_hash):
+        signer = _normalize_hash(sig.data.get("signer"))
+        if signer is None:
+            continue
+        last_signer = signer
+        resolved = _resolve_pubkey(ctx, signer)
+        if resolved is None:
+            continue
+        pub, kt = resolved
+        try:
+            key_type_byte = key_type_byte_from_entity_data(kt)
+        except ValueError:
+            continue
+        # Over the hash asked about, under the key the candidate's signer
+        # names — strictly (§7.3). **Every** candidate is tried, so one
+        # junk entity cannot deny a genuine signature behind it.
+        if signature_bytes_verify(
+            sig.to_dict(), target_hash, pub, key_type_byte,
+        ):
+            return True, signer
+    return False, last_signer
 
 
 def _is_revoked(
@@ -1089,15 +1128,29 @@ async def _peer_issued_resolve(
         return None, None
 
     emit_ctx = EmitContext.from_handler_grant(ctx, _OP_RESOLVE)
-    # Pull the binding's signature (invariant pointer) into the local store so
-    # the shared verify can find it. The pinned registry IDENTITY is NOT
-    # fetched — it is the local trust root (verify uses the pinned key only;
-    # a binding whose signer isn't the pin fails `issuer_not_pinned`).
-    sig_hash = await reader.tree_get(f"system/signature/{binding_hash.hex()}")
-    if sig_hash is not None:
-        sig = await reader.content_get(sig_hash)
-        if sig is not None and sig.type == "system/signature":
-            ctx.emit_pathway.emit(f"system/signature/{binding_hash.hex()}", sig, emit_ctx)
+
+    # 2a. Cache the binding at the universal location (it becomes a precede).
+    #
+    # ⛔ **This used to be step 4, AFTER the signature was pulled, and
+    # reordering it is what `keep` forced.** `keep` refuses a target that is
+    # not held, and a binding that has only been *fetched* is not held — it is
+    # content in the store for no declared reason, which core C item 3c
+    # excludes by name because collection is implementation-defined. So the
+    # signature could not be kept, the fallback put it in the content store,
+    # and the lookup — which reads the pointer and the tree — could not see
+    # it. Every peer-issued resolve answered `chain_exhausted`.
+    #
+    # ⭐ **The rule is the same one `keep` states for the publisher, read from
+    # the other end: bind what is referenced before the reference that makes
+    # it reachable.** Here the signature references the binding, so the
+    # binding binds first.
+    ctx.emit_pathway.emit(BINDING_PREFIX + binding_hash.hex(), fetched, emit_ctx)
+
+    # 2b. Keep the binding's signature at ITS SIGNER'S pointer so the shared
+    # verify can find it. The pinned registry IDENTITY is the local trust root
+    # (verify uses the pinned key only; a binding whose signer isn't the pin
+    # fails `issuer_not_pinned`).
+    await _cache_remote_signature(ctx, reader, binding_hash)
 
     # 3. the by-target revocation index (EXTENSION-REGISTRY §6a.6, normative)
     # — an O(1) index lookup, not a scan.
@@ -1118,14 +1171,7 @@ async def _peer_issued_resolve(
             ctx.emit_pathway.emit(
                 REVOCATION_BY_TARGET_PREFIX + binding_hash.hex(), rev, emit_ctx,
             )
-            rev_sig_hash = await reader.tree_get(f"system/signature/{rev_hash.hex()}")
-            if rev_sig_hash is not None:
-                rev_sig = await reader.content_get(rev_sig_hash)
-                if rev_sig is not None and rev_sig.type == "system/signature":
-                    ctx.emit_pathway.emit(f"system/signature/{rev_hash.hex()}", rev_sig, emit_ctx)
-
-    # 4. cache the binding at the universal location (it becomes a precede).
-    ctx.emit_pathway.emit(BINDING_PREFIX + binding_hash.hex(), fetched, emit_ctx)
+            await _cache_remote_signature(ctx, reader, rev_hash)
 
     ta = _trust_anchor_for_kind("peer-issued", backend_id)
     return _binding_to_result(fetched, ta, backend_id), fetched
@@ -1578,54 +1624,152 @@ async def _handle_list(ctx: HandlerContext, params: dict[str, Any]) -> dict[str,
 # backends, settled with that proposal — never invented a second time here.
 
 
-def _find_signature_anywhere(ctx: HandlerContext, target_hash: bytes) -> Entity | None:
-    """Locate a ``system/signature`` over ``target_hash`` — tree first (the
-    resolve-path lookup: invariant pointer + target-matching scan), then the
-    content store. A live `register-request` carries its signature in the
-    request envelope's ``included`` (stored on receipt per V7 §1.5), so it
-    lands in the content store, not the tree — **except on an in-process
-    dispatch, where there is no receive step and the bundle is only
-    ``ctx.included``.** See :func:`_bundled`."""
-    sig = _find_signature_for(ctx, target_hash)
-    if sig is not None:
-        return sig
-    for _h, ent in ctx.emit_pathway.content_store.iter_all():
-        if ent.type != "system/signature":
+async def _cache_remote_signature(
+    ctx: HandlerContext, reader: Any, target_hash: bytes,
+) -> None:
+    """Pull a remote issuer's signature over ``target_hash`` and keep it here.
+
+    Companion item 21, as DRAFT 8 restates it: *"a holder that serves the
+    statement keeps the signature with it (`system/signature:keep`) and serves
+    the two together"* — and `-26-d`'s table names REGISTRY's binding cache,
+    *"on the side that resolved it"*, as one of the sites that must go through
+    `keep`.
+
+    ⛔ **Two defects, and the first is the one that would have cost a cohort
+    row.** This emitted the fetched signature at a **peer-relative**
+    `system/signature/{hex}`, which normalizes into the LOCAL peer's
+    namespace — so a remote registry's signature was filed at a pointer
+    claiming *this* peer signed the binding. Companion item 21: *"every
+    peer-relative `system/signature/{hex(...)}` in these sites becomes the
+    absolute form."* And second, it verified nothing before storing, where
+    `keep` verifies first.
+
+    ⚠ **The statement is bound by the caller before this runs**, which is what
+    makes the target *held*; and when the issuer's identity cannot be resolved
+    the signature still goes into the content store, because losing it would
+    turn a resolvable name into an unverifiable one. A reader that finds no
+    pointer looks in what it holds (companion §0).
+    """
+    sig_hash = await reader.tree_get(f"system/signature/{target_hash.hex()}")
+    if sig_hash is None:
+        return
+    sig = await reader.content_get(sig_hash)
+    if sig is None or sig.type != "system/signature":
+        return
+    signer = _normalize_hash(sig.data.get("signer"))
+    identity = _entity_anywhere(ctx, signer) if signer is not None else None
+    if identity is None and signer is not None:
+        fetched = await reader.content_get(signer)
+        if fetched is not None and fetched.type == "system/peer":
+            ctx.emit_pathway.content_store.put(fetched)
+            identity = fetched
+    if identity is None or identity.type != "system/peer":
+        ctx.emit_pathway.content_store.put(sig)
+        return
+    outcome = ctx.keep_signature(sig, identity)
+    if not outcome.ok:
+        # Keep it resolvable even when the pointer write is refused: a
+        # candidate in the store is still a candidate (companion §0).
+        ctx.emit_pathway.content_store.put(sig)
+        logger.debug(
+            "a resolved binding's signature was not kept at %s: %s (%s)",
+            outcome.path, outcome.detail, outcome.code,
+        )
+
+
+def _keep_issuer_signature(
+    ctx: HandlerContext, signature: Entity, identity: Entity,
+) -> None:
+    """Keep the registry issuer's own signature, through `keep`.
+
+    Companion item 25 `[MUST]`: the sites marked *kept already* keep through
+    `keep` too, and `EXTENSION-REGISTRY` §6a.3a's issuer is named first. Each
+    site's *"store the signature at the invariant pointer"* becomes *"keep
+    it"* — and the difference that matters is that `keep` verifies before it
+    stores, where an `emit` at the pointer verified nothing at all.
+
+    ⚠ **Call it AFTER the statement is bound.** `keep` refuses a target that
+    is not held, so keeping first stores nothing and reports success.
+    """
+    outcome = ctx.keep_signature(signature, identity)
+    if not outcome.ok:
+        logger.warning(
+            "the registry issuer's own signature was not kept at %s: %s (%s)",
+            outcome.path, outcome.detail, outcome.code,
+        )
+
+
+def _identity_hash_for_peer_id(
+    ctx: HandlerContext, peer_id: str,
+) -> tuple[bytes, dict[str, Any]] | None:
+    """``(identity hash, identity data)`` for ``peer_id``, or ``None``.
+
+    The request's `included` first, because §6a.9's proof travels as the
+    `system/peer` **and** the `system/signature` together; then the local
+    store, because a public key is not a secret and resolving one locally
+    cannot forge anything. Only the **signature** is `included`-only (item 11).
+    """
+    for h, raw in (ctx.included or {}).items():
+        if not isinstance(raw, dict) or raw.get("type") != "system/peer":
             continue
-        if _normalize_hash(ent.data.get("target")) == target_hash:
-            return ent
-    for h in (ctx.included or {}):
-        ent = _bundled(ctx, h)
-        if ent is None or ent.type != "system/signature":
+        try:
+            if peer_id_from_identity_entity(raw) == peer_id:
+                data = raw.get("data")
+                if isinstance(data, dict):
+                    return bytes(h), data
+        except Exception:  # noqa: BLE001
             continue
-        if _normalize_hash(ent.data.get("target")) == target_hash:
-            return ent
+    for h, ent in ctx.emit_pathway.content_store.iter_all():
+        if ent.type != "system/peer":
+            continue
+        try:
+            if peer_id_from_identity_entity(ent.to_dict()) == peer_id:
+                return bytes(h), dict(ent.data or {})
+        except Exception:  # noqa: BLE001
+            continue
     return None
 
 
-def _verify_proof_by(ctx: HandlerContext, target_hash: bytes, expected_peer_id: str) -> bool:
-    """Layer-1 ownership proof (§6a.9): a ``system/signature`` over
-    ``target_hash`` whose signer resolves to ``expected_peer_id`` and verifies
-    cryptographically. Binds the request to the key it claims to control."""
+def _verify_proof_by(
+    ctx: HandlerContext, target_hash: bytes, expected_peer_id: str,
+) -> bool:
+    """Layer-1 ownership proof (§6a.9) — **read from `included` only**.
+
+    Companion item 11 `[MUST]`: *"the ownership proof travels with the request,
+    and the issuer reads it from `included` only."* The proof is a signature
+    over the `register-request` (and over each `renew-request` and
+    `revoke-request`), and the issuer holds **none of those before they
+    arrive** — so `keep` cannot have stored the proof ahead of the request
+    (its target is not held), and the only way a copy could sit at a pointer
+    here is if a registrant had been granted a write under
+    `system/signature/`, which core C item 3c says a peer SHOULD NOT grant.
+
+    ⛔ **This read four roads and three of them are exactly those writes:** the
+    invariant pointer, a target-matching tree scan, the whole content store,
+    then `included`. **One road, not two:** an issuer that also read its
+    pointer would accept a request another issuer refuses.
+
+    The key is the **expected** signer's — `target_peer_id`'s — never one the
+    signature entity names (core C item 2a); candidates are located by
+    `target` and `signer`, and every one is verified, so a decoy cannot deny
+    the honest proof. A request that carries none answers `401`, as an
+    unverifiable proof already did. Nobody keeps the proof: it is consumed
+    within the operation, like the envelope's own signature.
+    """
+    from entity_core.protocol.signature_binding import signed_by
+
     if not isinstance(expected_peer_id, str) or not expected_peer_id:
         return False
-    sig = _find_signature_anywhere(ctx, target_hash)
-    if sig is None:
-        return False
-    signer = _normalize_hash(sig.data.get("signer"))
-    sig_bytes = sig.data.get("signature")
-    if signer is None or not isinstance(sig_bytes, bytes):
-        return False
-    if _signer_peer_id(ctx, signer) != expected_peer_id:
-        return False
-    resolved = _resolve_pubkey(ctx, signer)
+    resolved = _identity_hash_for_peer_id(ctx, expected_peer_id)
     if resolved is None:
         return False
-    pub, _kt = resolved
-    try:
-        return verify_signature(public_key_from_bytes(pub), target_hash, sig_bytes)
-    except Exception:
-        return False
+    signer_hash, identity_data = resolved
+    return signed_by(
+        target_hash,
+        signer_hash,
+        lambda _h: identity_data,
+        included=ctx.included or {},
+    )
 
 
 def _request_hash(req_type: str, data: dict[str, Any]) -> bytes:
@@ -1822,7 +1966,9 @@ def _issue_binding(
     sig = create_signature_entity(ctx.keypair, bh, ident.compute_hash())
     emit_ctx = EmitContext.from_handler_grant(ctx, "register")
     ctx.emit_pathway.emit(BINDING_PREFIX + bh.hex(), binding, emit_ctx)
-    ctx.emit_pathway.emit(f"system/signature/{bh.hex()}", sig, emit_ctx)
+    # §6a.3a's issuer keeps its own signature **through `keep`** (companion
+    # item 25 `[MUST]`), after the binding is bound so the target is held.
+    _keep_issuer_signature(ctx, sig, ident)
     ctx.emit_pathway.emit(BY_NAME_POINTER_PREFIX + nfc_name, binding, emit_ctx)
     return bh
 
@@ -1840,7 +1986,7 @@ def _emit_revocation(ctx: HandlerContext, binding_hash: bytes, reason: Any) -> b
     sig = create_signature_entity(ctx.keypair, rh, ident.compute_hash())
     emit_ctx = EmitContext.from_handler_grant(ctx, "revoke")
     ctx.emit_pathway.emit(REVOCATION_PREFIX + rh.hex(), rev, emit_ctx)
-    ctx.emit_pathway.emit(f"system/signature/{rh.hex()}", sig, emit_ctx)
+    _keep_issuer_signature(ctx, sig, ident)
     ctx.emit_pathway.emit(REVOCATION_BY_TARGET_PREFIX + binding_hash.hex(), rev, emit_ctx)
     return rh
 

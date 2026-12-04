@@ -32,7 +32,6 @@ from entity_core.protocol.framing import (
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.entity_tree import EntityTree
-from entity_core.storage.reserved import GrowOnlyError
 from entity_core.types.deletion_marker import is_deletion_marker
 from entity_core.utils.ecf import Hash, hash_to_display, is_zero_hash
 from entity_core.utils.path import validate_path_chars
@@ -124,167 +123,6 @@ def caller_can_read(ctx: HandlerContext, request_prefix: str, relative: str) -> 
     return ctx.check_caller_permission(
         "get", request_prefix + relative, handler_pattern=TREE_HANDLER_PATTERN,
     )
-
-
-def _put_signature_through_s10(
-    ctx: HandlerContext, full_uri: str, entity: Entity,
-) -> dict[str, Any] | None:
-    """Route a signature write at an invariant pointer through S-10.
-
-    Returns a response when this write IS such a signature (bound, or
-    refused), and ``None`` when it is an ordinary `tree:put` the caller
-    should continue with.
-
-    The discriminator is the **path**, not the entity type: an entity of type
-    `system/signature` written somewhere that is not a signature slot is an
-    ordinary write (a fixture, an archive), and a non-signature entity
-    written *at* a slot is refused below because it cannot verify.
-
-    .. rubric:: Every refusal here is `400 signature_path_conflict` (D-17)
-
-    **The code moved, not the behaviour.** These refusals answered `403
-    permission_denied` (and `400 invalid_request` for a missing field), and
-    `signature_path_conflict` sat in §3.3's 400 code list with **no section
-    defining it** — so every reference build picked its own answer and the
-    three differed. D-17 (post-0.8.3.29 DRAFT 2, F166) gives the code its home
-    in §3.5 and rules it for the whole class:
-
-        *"An operation that binds an entity at a path the caller names binds a
-        `system/signature` at a signature slot `/{p}/system/signature/{hex(t)}`
-        only when the signature's `target` is `t`, its `signer` derives `p`
-        (§7.4), and it verifies. Otherwise — a different signer or target, a
-        signature that does not verify, an entity that is not a
-        `system/signature`, or a slot already holding a different signature
-        that verifies — the operation binds nothing, at that path or any
-        other, and answers `400 signature_path_conflict`."*
-
-    ⚠ **Why `403 permission_denied` was the wrong fact, and not merely the
-    wrong spelling.** §3.3 gives that code one meaning: *the executing
-    handler's own grant is missing or fails §6.8.* Nothing about the handler's
-    grant fails here — the caller's bytes and the slot disagree, which depends
-    only on the request and on what the slot already holds. That is a `400`.
-    A caller reading `permission_denied` is told to go and fix a grant.
-
-    ⚠ **The `400 invalid_request` arms move too, and they are the ones that
-    look like they should not.** A signature with no `target` reads as
-    structurally invalid, and `invalid_request` is §3.3's default for that.
-    But D-17's rule is stated as a positive condition with one `Otherwise` —
-    a slot takes this signature only when `target` *is* `t` — and an absent
-    `target` fails that condition like any other value that is not `t`. One
-    class, one code; splitting it by *which* field was wrong is how a caller
-    gets two remedies for one fact.
-    """
-    from entity_core.protocol.signature_binding import bind_verified_signature
-    from entity_core.storage.reserved import SIGNATURE_SLOT_SEGMENT
-
-    if SIGNATURE_SLOT_SEGMENT not in f"/{full_uri.strip('/')}":
-        return None
-
-    sig_data = entity.data if isinstance(entity.data, dict) else {}
-    target = sig_data.get("target")
-    signer = sig_data.get("signer")
-    if entity.type != "system/signature":
-        return _error_response(
-            400, "signature_path_conflict",
-            "a signature slot holds only a `system/signature` (§3.5, D-17); "
-            f"got {entity.type}",
-        )
-    if not isinstance(target, (bytes, bytearray)) or not target:
-        return _error_response(
-            400, "signature_path_conflict",
-            "the signature has no `target`, so it is not the signature this "
-            "slot takes (§3.5, D-17)",
-        )
-    if not isinstance(signer, (bytes, bytearray)) or not signer:
-        return _error_response(
-            400, "signature_path_conflict",
-            "the signature has no `signer`, so no slot derives from it "
-            "(§3.5, D-17)",
-        )
-
-    store = ctx.emit_pathway.content_store
-
-    def _identity_for(h: bytes) -> dict[str, Any] | None:
-        included = ctx.included or {}
-        raw = included.get(h)
-        if isinstance(raw, dict):
-            return raw
-        stored = store.get(h)
-        return stored.to_dict() if stored is not None else None
-
-    # The slot's own namespace names the signer, and the caller chose the
-    # path — so the peer-id is taken from the signer's resolved identity, not
-    # from the URI. A path naming one peer and a `signer` naming another must
-    # not bind under the path's spelling.
-    from entity_core.crypto.identity import peer_id_from_identity_entity
-
-    identity = _identity_for(bytes(signer))
-    if identity is None:
-        return _error_response(
-            400, "signature_path_conflict",
-            "the signature's `signer` does not resolve to a known key, so "
-            "the signature cannot verify (§3.5: verify before bind; D-17)",
-        )
-    signer_peer_id = peer_id_from_identity_entity(identity)
-    if not signer_peer_id:
-        return _error_response(
-            400, "signature_path_conflict",
-            "the signature's `signer` names no key, so no slot derives from "
-            "it (§3.5, D-17)",
-        )
-
-    # ⛔ **AND A MISMATCH IS A REFUSAL, NOT A REDIRECT.** The paragraph above
-    # is right that the peer-id comes from the signer and never from the URI,
-    # and it was discharged by handing the derived path to
-    # `bind_verified_signature` — which binds there and **answers `200`**. So
-    # a caller putting a stranger's signature at the destination's slot got
-    # *"bound"* for a path that stayed empty, and the one artifact saying
-    # otherwise was the `path` field of a success.
-    #
-    # Nothing was mis-bound: the signature landed at the stranger's own slot
-    # and a resolver reading the destination's slot never found it, which is
-    # why every local row stayed green and why the security property held.
-    # What was wrong is the **answer**. §4658 binds a signature at *"the §3.5
-    # invariant pointer … deriving `signer_peer_id` from the signer's
-    # `(public_key, key_type)`"* — one slot per (signer, target) — so a `put`
-    # naming any other slot is a request this operation cannot perform, and
-    # go's gate asserts the refusal (`odr3`'s `plantForgedSignature`).
-    #
-    # ⚠ **Compared as the WHOLE path, not just the peer segment**, which
-    # costs nothing and also refuses a signature over target T filed at the
-    # slot for target T' — the same smuggle through the other segment.
-    from entity_core.utils.path import invariant_signature_path
-
-    canonical = ctx.emit_pathway.entity_tree.normalize_uri(
-        invariant_signature_path(signer_peer_id, bytes(target)),
-    )
-    if ctx.emit_pathway.entity_tree.normalize_uri(full_uri) != canonical:
-        return _error_response(
-            400, "signature_path_conflict",
-            "a signature binds only at its signer's slot (§3.5, D-17): this "
-            f"one belongs at {canonical}, the write named a different slot, "
-            "and nothing is bound at either",
-        )
-
-    store.put(entity)
-    outcome = bind_verified_signature(
-        entity, signer_peer_id, bytes(target),
-        ctx.emit_pathway.entity_tree, store, _identity_for,
-    )
-    if not outcome.bound:
-        # D-17's remaining two inputs: a signature that does not verify, and a
-        # slot already holding a different signature that verifies. Same
-        # class, same code — see this function's docstring.
-        return _error_response(
-            400, "signature_path_conflict", outcome.reason,
-        )
-    return {
-        "status": 200,
-        "result": {
-            "type": "system/protocol/status",
-            "data": {"status": "bound", "path": outcome.path},
-        },
-    }
 
 
 async def tree_handler(
@@ -678,17 +516,43 @@ async def _handle_put(
     # (PROPOSAL-PEER-MANIFEST §4, "on every tree-root change") keeps
     # advertising a root that still commits to the deleted binding.
     if entity_data is None:
-        try:
-            ctx.emit_pathway.delete(
-                full_uri, EmitContext.from_handler_context(ctx, "put")
+        # ⚠ **The `GrowOnlyError` arm that stood here is gone with the
+        # reservation** (post-`0.8.3.30` C items 1 and 6): no path in this
+        # tree is grow-only, so an unbind raises nothing and `403
+        # permission_denied` has no condition to answer here. The caller's
+        # authority over the path is the only bound, and it is checked above.
+        #
+        # ⛔ **A removal answers for the binding it names** — post-`0.8.3.30`
+        # D item 2, F191. This answered `200 {removed: true}` whether or not
+        # anything was there, which says the caller's operation happened when
+        # it did not. §3.3's table is the complete set of statuses and has no
+        # success code for *nothing was there*; `404 not_found` is the domain
+        # outcome its own row describes (*"the requested entity, binding or
+        # hash is absent"*), and it is what `get` answers for the same path.
+        #
+        # ⭐ **The order is the part worth stating, and D's text has it the
+        # other way round.** D §2 item 2 puts the `expected_hash`
+        # precondition before the path check; this peer checks the path first
+        # (above), which the reference implementation also does and has asked
+        # arch to rule. The reason is a leak: under D's order a caller that
+        # may NOT write `P` can send the zero hash and learn whether `P` is
+        # bound, because it gets `409` for a bound path and `403` for an
+        # unbound one. Every D row passes under either order, so the leak is
+        # the only discriminator and this is the direction that closes it.
+        #
+        # So `expected_hash` has already run: a non-zero hash on an unbound
+        # path answered `409 hash_mismatch` and the zero hash on a bound one
+        # answered `409` too, which is why *"the zero hash never removes
+        # anything."*
+        if ctx.emit_pathway.entity_tree.get(full_uri) is None:
+            return _error_response(
+                404, "not_found",
+                f"no binding at {request_path}, so the removal removed "
+                f"nothing and the tree is unchanged (§6.3)",
             )
-        except GrowOnlyError as exc:
-            # S-7's grow-only reservation, ruled `403 permission_denied`.
-            # This is the arm `revocation_marker_delete_refused` drives: a
-            # `tree:put` with a null entity aimed at a marker. Without the
-            # mapping it reached the wire as `500 internal_error` — the
-            # refusal was correct and reported as a crash.
-            return _error_response(403, "permission_denied", str(exc))
+        ctx.emit_pathway.delete(
+            full_uri, EmitContext.from_handler_context(ctx, "put")
+        )
         return {
             "status": 200,
             "result": {
@@ -768,41 +632,32 @@ async def _handle_put(
     entity, _ = Entity.from_wire_dict(entity_data)
     emit_ctx = EmitContext.from_handler_context(ctx, "put")
 
-    # ⭐ **A `tree:put` of a `system/signature` at an invariant pointer goes
-    # through S-10's decision, not straight into the tree.**
+    # ⛔ **A `tree:put` under `system/signature/` is an ORDINARY write.**
     #
-    # The slot is under S-7's grow-only reservation, so a plain `emit` would
-    # raise `GrowOnlyError` on the second write — which is right for a
-    # marker and **wrong here**: S-10 says *"a slot holding a signature that
-    # does not verify is reclaimed by one that does."* Refusing the second
-    # write unconditionally is the junk-suppresses-genuine defect with the
-    # polarity flipped, and go measured exactly that: the junk was accepted
-    # `200` and the **genuine** signature behind it answered `500` from the
-    # unmapped reservation error (`signature_junk_does_not_suppress_
-    # genuine`).
+    # This is where the whole slot model used to sit: a path-keyed detour that
+    # refused a write unless the entity was a `system/signature` whose
+    # `target` was `t` and whose `signer` derived `p` and which verified and
+    # whose slot was not already held — every refusal `400
+    # signature_path_conflict` (D-17). Post-`0.8.3.30` C removes it, item by
+    # item: `signature_path_conflict` raises on no condition (item 6), nothing
+    # is permanent at a pointer (item 1), and *"what sits there is governed
+    # like any other path: a peer decides what its own tree holds, and a write
+    # by another party is a write under the capability it was granted."*
     #
-    # So: verify, then bind, reclaiming an unverified incumbent. A signature
-    # that does not verify is refused here rather than bound — which is also
-    # what makes the junk-first arm honest instead of merely survivable.
-    signature_outcome = _put_signature_through_s10(ctx, full_uri, entity)
-    if signature_outcome is not None:
-        return signature_outcome
+    # ⚠ **The three drafts that tried to fix what a pointer may hold are what
+    # justifies deleting rather than tightening.** Each closed one free field
+    # and the next review found another, because the predicate was defending a
+    # permanence rule that should not exist. With no comparison at all, a
+    # relabel at B's pointer simply *is* B's signature over H — F173 has
+    # nothing left to act on — and a reader that finds junk there treats it as
+    # *not found here* and looks further.
+    #
+    # The one way a party other than the peer stores a signature is
+    # `system/signature:keep`, which verifies before it stores (§6.2). A peer
+    # SHOULD NOT grant tree write under any `system/signature/` path, its own
+    # handlers included — and that is a grant-issuance rule, not a check here.
 
-    try:
-        emit_result = ctx.emit_pathway.emit(full_uri, entity, emit_ctx)
-    except GrowOnlyError as exc:
-        # S-7's reservation, ruled `403 permission_denied` (go `-06-f` §4).
-        #
-        # ⚠ **It reached the wire as `500 internal_error` until this arm
-        # existed.** The refusal was correct — the marker was not deleted and
-        # the token stayed revoked — and the *code* was an unhandled Python
-        # exception, which is indistinguishable from a crash to every
-        # instrument the cohort has. go scored the row WARN for the code
-        # alone (`revocation_marker_delete_refused`: *"marker delete refused
-        # and the token stays revoked, but answered 500"*). A refusal
-        # delivered as a 500 is a correct security property reported as a
-        # fault.
-        return _error_response(403, "permission_denied", str(exc))
+    emit_result = ctx.emit_pathway.emit(full_uri, entity, emit_ctx)
 
     if emit_result.status >= 500:
         return _error_response(

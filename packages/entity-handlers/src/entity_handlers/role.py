@@ -109,8 +109,8 @@ from entity_core.protocol.auth import (
     create_signature_entity,
 )
 from entity_core.protocol.entity import Entity
+from entity_core.protocol.signature_binding import keep_signature
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext, EmitPathway
-from entity_core.utils.path import invariant_signature_path
 from entity_handlers._common import (
     error_response as _error,
 )
@@ -1098,14 +1098,29 @@ def _issue_role_derived_token_pathway(
     # cross-peer continuation chain (§4.3), so its signature MUST be
     # discoverable at the invariant pointer path — the sole canonical
     # location (EXTENSION-ROLE pins no signature path; it inherits V7
-    # §3.5). The legacy `{storage_path}/signature` sibling is removed
-    # outright (Amendment 7: no production reader, clean break, no
-    # dual-write per the project no-backward-compat policy).
-    pathway.emit(
-        invariant_signature_path(keypair.peer_id, cap_hash),
+    # §3.5).
+    #
+    # ⛔ **Through `keep`, not through `emit` at the pointer** — companion
+    # item 25 `[MUST]` names `EXTENSION-ROLE` §5.1's local peer by name:
+    # *"each keeper is the peer itself or a handler of the peer's own, which
+    # core C item 3c says keeps through `keep` as well."* Each site's *"store
+    # the signature at the invariant pointer"* becomes *"keep it"*. The
+    # difference that matters: `keep` verifies before it stores, and this did
+    # not verify at all.
+    #
+    # The token is bound on the line above, so the target is **held**.
+    outcome = keep_signature(
         signature_entity,
-        emit_ctx,
+        dict(granter_identity.data or {}),
+        pathway.entity_tree,
+        pathway.content_store,
+        is_held=pathway.is_held,
     )
+    if not outcome.ok:
+        raise RuntimeError(
+            f"the role-derived token's signature was not kept: "
+            f"{outcome.detail} ({outcome.code})",
+        )
     return cap_hash
 
 

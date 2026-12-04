@@ -187,22 +187,28 @@ async def test_a_floor_identitys_signatures_are_bound_nowhere(peer):
 
 
 @pytest.mark.asyncio
-async def test_a_tree_put_binds_the_entity_and_its_carried_signature(peer):
-    """Rev 9's positive control — K-34's new arm, and go's
-    `carriage_tree_put_binds_signed_entity`.
+async def test_a_tree_put_does_not_bind_the_signature_its_included_carried(peer):
+    """⛔ **K-34's binding arm INVERTED, and C §6 retires it by name.**
 
-    *"Nothing is bound"* passes trivially on a peer that binds nothing ever,
-    so the negative rows need an arm that fails if the mechanism is simply
-    absent. Under revisions 7 and 8 that arm was *"the same signature binds
-    under a chain the operator chose"*; revision 9 withdrew the chosen set,
-    and the arm with it.
+    > *"Retired: every row asserting `400 signature_path_conflict`, a held
+    > pointer, or **that a carried signature is bound by the operation that
+    > carries it (S-10's K-34 binding half)**."*
 
-    The replacement is the rule that **replaced** it: *"an operation that
-    binds an entity also binds the verified signatures its `included` carries
-    over that entity — the caller's capability for the operation authorizes
-    both."* So a `tree:put` of a signed entity, carrying its signature, binds
-    both; and **a re-carry leaves the slot unchanged**, which is the half that
-    keeps a busy connection from rewriting a slot per request.
+    This row asserted exactly that: *"an operation that binds an entity also
+    binds the verified signatures its `included` carries over that entity —
+    the caller's capability for the operation authorizes both."* C item 3
+    removes the bullet, and corrects its reason while doing so. The capability
+    for the operation does **not** authorize both: a carried signature by
+    signer S lands at `/{S}/system/signature/…`, in S's namespace, for any S
+    the caller can mint a key for. Scoping it to signatures over the entity
+    the operation binds does not help, because the caller picks the entity
+    *and* the signers.
+
+    ⚠ **The negative rows above still need an arm that fails if the mechanism
+    is simply absent**, and this is no longer it. That arm is now *the holder
+    of a capability keeps its links' signatures* (C §3a), driven in
+    `tests/integration/test_carrying_persists_nothing.py`, where a `keep`
+    actually happens and its control actually fails.
     """
     conn = await _connect()
     try:
@@ -225,38 +231,17 @@ async def test_a_tree_put_binds_the_entity_and_its_carried_signature(peer):
         )
         assert put.status == 200, f"{put.status}: {put.result}"
 
-        assert _bound(peer, conn.keypair, target_hash), (
-            "a `tree:put` bound the entity, so the signature its `included` "
-            "carried over that entity is bound too (S-10, rev 9): the "
-            "caller's capability for `put` authorizes both"
-        )
-
-        slot = peer.entity_tree.get(
-            invariant_signature_path(
-                conn.keypair.peer_id, target_hash,
-            ),
-        )
-
-        # A re-carry is not a write: the slot is unchanged.
-        again = await asyncio.wait_for(
-            conn.execute(
-                uri=f"entity://{peer.keypair.peer_id}/system/tree",
-                operation="put",
-                params={
-                    "type": "primitive/any",
-                    "data": {"path": path, "entity": target.to_dict()},
-                },
-                resource={"targets": [path]},
-                included=[sig, identity],
-            ),
-            timeout=5.0,
-        )
-        assert again.status == 200, f"{again.status}: {again.result}"
+        # The ENTITY is bound — the operation did what it was asked.
         assert peer.entity_tree.get(
-            invariant_signature_path(conn.keypair.peer_id, target_hash),
-        ) == slot, (
-            "a re-carried signature already bound must leave the slot "
-            "unchanged (K-34): a verified binding is never displaced"
+            peer.entity_tree.normalize_uri(path)
+        ) == target_hash
+
+        # The SIGNATURE is not, and nothing about the `put` authorized it.
+        assert not _bound(peer, conn.keypair, target_hash), (
+            "a `tree:put` bound the signature its `included` carried — "
+            "carrying persists nothing, without exception (C item 3), and "
+            "the write would be into the signer's namespace rather than "
+            "anywhere the caller's capability reaches"
         )
     finally:
         conn.close()

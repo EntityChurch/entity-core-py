@@ -740,22 +740,75 @@ def matches_id_scope(
     return True
 
 
-def extract_peer(uri_or_path: str, local_peer_id: str) -> str:
-    """The peer a dispatch targets — V7 §5.2 ``extract_peer``.
+#: The pseudocode terminal :func:`extract_peer` returns for a uri that targets
+#: NO peer — post-`0.8.3.30` D item 1. A value like `NEVER_MATCH`, never on the
+#: wire, and **not a peer-id**, so §3.6's id-scope rule (*"a comparand that is
+#: not a peer-id satisfies no grant `[MUST]`"*) refuses it.
+#:
+#: ⚠ **Deliberately not the local peer and not the raw authority.** D §3
+#: rejects both: the local fallback *"reads a malformed authority as local"*,
+#: which every unscoped grant then covers; and returning `X` itself *"calls a
+#: string that is not a peer a target"* and leaves the function disagreeing
+#: with dispatch. Two implementations in the cohort did each.
+NO_PEER = "\x00NO_PEER"
 
-    ``entity://{R}/system/tree`` and ``/{R}/system/tree`` both target R;
-    a peer-relative path targets the local peer, because that is what
-    :func:`canonicalize` resolves it to.
+
+def dispatch_path(uri_or_path: str, local_peer_id: str) -> str | None:
+    """The dispatch chain, as one function — post-`0.8.3.30` D item 1.
+
+    `normalize`, then `canonicalize`, then `validate_absolute_path`. Returns
+    the canonical absolute path, or ``None`` when the chain refuses it.
+
+    ⭐ **It exists so that there is exactly ONE parser of a uri.** D's §1:
+    *"Two parsers of one uri are how the disagreement arose. With one,
+    `extract_peer` and the dispatch chain cannot disagree, whatever input they
+    are given."*
     """
-    canonical = canonicalize(uri_or_path, local_peer_id)
-    if not canonical.startswith("/"):
-        # Reserved / ambiguous prefixes pass through canonicalize unchanged
-        # (see its docstring). They name no peer; treat them as local so the
-        # peers dimension neither grants nor invents authority here — the
-        # path itself is rejected downstream by validate_absolute_path.
-        return local_peer_id
+    canonical = canonicalize(normalize(uri_or_path), local_peer_id)
+    from entity_core.utils.path import validate_absolute_path
+
+    if validate_absolute_path(canonical) is not None:
+        return None
+    return canonical
+
+
+def extract_peer(uri_or_path: str, local_peer_id: str) -> str:
+    """The peer a uri targets — §5.2 ``extract_peer``, replaced by D item 1.
+
+    > ```
+    > extract_peer(uri, local_peer_id):
+    >   canonical = dispatch_path(uri, local_peer_id)
+    >   if canonical is error: return NO_PEER
+    >   return split(canonical[1:], "/")[0]
+    > ```
+
+    ``entity://{R}/system/tree`` and ``/{R}/system/tree`` both target R; a
+    peer-relative path targets the local peer, because canonicalization
+    qualifies it with ``local_peer_id``.
+
+    ⛔ **`entity://X/p` where `X` is not a peer_id targets NO peer, and this
+    function used to answer *the local peer* for it** (F195). §1.4's grammar
+    is `"entity://" peer_id "/" path`, and the dispatch chain already refuses
+    anything else — `canonicalize` leaves an absolute path alone and
+    `validate_absolute_path` refuses a first segment that is not a peer_id,
+    `400 invalid_path`. **The one place that read it differently was here**,
+    which took the raw uri, split a first segment the text never defines, and
+    fell back to local. So the address check and the permission check
+    disagreed about one input.
+
+    **Why the fallback is wrong rather than merely odd.** It exists for
+    *peer-relative* input: `system/tree` names the local tree. A
+    fully-qualified uri is written precisely to name a peer, so a fallback
+    there substitutes a target the caller did not write — and on internal
+    dispatch that is the class Dimension 4 exists for: a sub-dispatch naming a
+    malformed foreign authority was checked against the **local** peer's
+    scope, which every unscoped grant covers.
+    """
+    canonical = dispatch_path(uri_or_path, local_peer_id)
+    if canonical is None:
+        return NO_PEER
     segment = canonical[1:].split("/", 1)[0]
-    return segment or local_peer_id
+    return segment or NO_PEER
 
 
 def peers_scope_readable(peers_scope: dict[str, Any] | Any) -> bool:

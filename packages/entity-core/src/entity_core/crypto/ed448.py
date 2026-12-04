@@ -98,8 +98,21 @@ def ed448_public_key_from_bytes(key_bytes: bytes) -> Ed448PublicKey:
 def verify_ed448_signature(
     public_key: Ed448PublicKey, message: bytes, signature: bytes,
 ) -> bool:
-    """Verify an Ed448 signature. Returns ``True`` on valid, ``False`` on
-    ``InvalidSignature``."""
+    """Verify an Ed448 signature **strictly** — core §7.3 / RFC 8032 §5.2.7.
+
+    The same four refusals as Ed25519, with Ed448's cofactor of 4; see
+    :mod:`entity_core.crypto.strict`. Returns ``True`` on valid, ``False`` on
+    ``InvalidSignature`` or on any refusal the strict set names.
+    """
+    from entity_core.crypto.strict import ed448_strict_prechecks
+
+    try:
+        raw = _public_key_bytes(public_key)
+    except Exception:  # pragma: no cover — a key object with no raw form
+        raw = b""
+    if ed448_strict_prechecks(raw, signature) is not None:
+        return False
+
     try:
         public_key.verify(signature, message)
         return True

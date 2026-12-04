@@ -38,7 +38,7 @@ from tests.integration.test_registry import (  # reuse the pinned harness
     _emit_issuer_policy,
     _emit_resolver_config,
     _register_data,
-    _sign_into_store,
+    _carry_proof,
     peer,  # noqa: F401 — pytest fixture
 )
 
@@ -251,8 +251,8 @@ class TestNameConstraintsGrammar:
     async def _register(peer, name, *, nonce):
         kp = Keypair.generate()
         data = _register_data(kp.peer_id, name, nonce=nonce)
-        _sign_into_store(peer, kp, "system/registry/register-request", data)
-        return await _call(peer, "register-request", data)
+        _proof = _carry_proof(peer, kp, "system/registry/register-request", data)
+        return await _call(peer, "register-request", data, included=_proof)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("constraint,admitted,refused", [
@@ -443,9 +443,9 @@ class TestClamp:
         _emit_issuer_policy(peer, "open", default_ttl=_DAY, max_ttl=_DAY)
         kp = Keypair.generate()
         data = _register_data(kp.peer_id, "greedy.lab", requested_ttl=_YEAR)
-        _sign_into_store(peer, kp, "system/registry/register-request", data)
+        _proof = _carry_proof(peer, kp, "system/registry/register-request", data)
 
-        r = await _call(peer, "register-request", data)
+        r = await _call(peer, "register-request", data, included=_proof)
         assert r["status"] == 200, "a request above the ceiling was refused, not clamped"
         assert _binding(peer, r["result"]["data"]["binding_hash"]).data["ttl"] == _DAY
 
@@ -456,13 +456,13 @@ class TestClamp:
         _emit_issuer_policy(peer, "open", default_ttl=_DAY, max_ttl=_DAY)
         kp = Keypair.generate()
         data = _register_data(kp.peer_id, "renewer.lab")
-        _sign_into_store(peer, kp, "system/registry/register-request", data)
-        bh = (await _call(peer, "register-request", data))["result"]["data"]["binding_hash"]
+        _proof = _carry_proof(peer, kp, "system/registry/register-request", data)
+        bh = (await _call(peer, "register-request", data, included=_proof))["result"]["data"]["binding_hash"]
 
         renew = {"binding_hash": bh, "ttl": _YEAR,
                  "nonce": b"\x33" * 16, "issued_at": int(_time.time() * 1000)}
-        _sign_into_store(peer, kp, "system/registry/renew-request", renew)
-        r = await _call(peer, "renew-request", renew)
+        _proof = _carry_proof(peer, kp, "system/registry/renew-request", renew)
+        r = await _call(peer, "renew-request", renew, included=_proof)
         assert r["status"] == 200
         assert _binding(peer, r["result"]["data"]["binding_hash"]).data["ttl"] == _DAY
 
@@ -473,8 +473,8 @@ class TestClamp:
         _emit_issuer_policy(peer, "open", default_ttl=_DAY, max_ttl=_YEAR)
         kp = Keypair.generate()
         data = _register_data(kp.peer_id, "modest.lab", requested_ttl=60_000)
-        _sign_into_store(peer, kp, "system/registry/register-request", data)
-        r = await _call(peer, "register-request", data)
+        _proof = _carry_proof(peer, kp, "system/registry/register-request", data)
+        r = await _call(peer, "register-request", data, included=_proof)
         assert _binding(peer, r["result"]["data"]["binding_hash"]).data["ttl"] == 60_000
 
     @pytest.mark.asyncio
@@ -486,9 +486,9 @@ class TestClamp:
         _emit_issuer_policy(peer, "manual", default_ttl=_DAY, max_ttl=_DAY)
         kp = Keypair.generate()
         data = _register_data(kp.peer_id, "queued.lab", requested_ttl=_YEAR)
-        _sign_into_store(peer, kp, "system/registry/register-request", data)
+        _proof = _carry_proof(peer, kp, "system/registry/register-request", data)
 
-        r = await _call(peer, "register-request", data)
+        r = await _call(peer, "register-request", data, included=_proof)
         assert r["status"] == 202
         ph = bytes(r["result"]["data"]["pending_hash"])
         assert peer.content_store.get(ph).data["requested_ttl"] == _DAY
@@ -525,8 +525,8 @@ async def _renew(peer, kp, bh, *, ttl=None, nonce=b"\x44" * 16):  # noqa: F811
             "issued_at": int(_time.time() * 1000)}
     if ttl is not None:
         data["ttl"] = ttl
-    _sign_into_store(peer, kp, "system/registry/renew-request", data)
-    return await _call(peer, "renew-request", data)
+    _proof = _carry_proof(peer, kp, "system/registry/renew-request", data)
+    return await _call(peer, "renew-request", data, included=_proof)
 
 
 class TestRenewCascade:

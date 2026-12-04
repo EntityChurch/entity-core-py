@@ -172,7 +172,6 @@ from entity_core.protocol.bounds import (
     TTL_EXHAUSTED_MESSAGE,
     Bounds,
 )
-from entity_core.protocol.carriage import carriage_scope
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import recv_envelope, send_envelope
@@ -1152,19 +1151,25 @@ class Peer:
         # every peer honours automatically belongs to `EXTENSION-IDENTITY` if
         # anywhere. `_live_sessions` is kept below: it is now plain connection
         # bookkeeping rather than S-9's instrument.
-        # S-10 (rev 9) — *"an operation that binds an entity also binds the
-        # verified signatures its `included` carries over that entity."*
-        # Inline on every write, scoped to the request being dispatched; see
-        # `entity_core.protocol.carriage` for why the scope is a contextvar
-        # and not a parameter threaded through every handler.
-        from entity_core.protocol.carriage import CarriageBindingHook
-
-        peer._carriage_hook = CarriageBindingHook(peer)
-        peer.emit_pathway._add_internal_hook(
-            peer._carriage_hook,
-            pattern=None,
-            name="protocol/carriage-signature-binding",
-        )
+        # ⛔ **The CARRIAGE BINDING HOOK IS GONE with §6.5's auto-binding
+        # bullet** (post-`0.8.3.30` C item 3). It implemented S-10 rev 9's
+        # *"an operation that binds an entity also binds the verified
+        # signatures its `included` carries over that entity — the caller's
+        # capability for the operation authorizes both"* as an emit consumer,
+        # inline on every write, scoped to the request by a contextvar.
+        #
+        # C removes the bullet and corrects its reason: the caller's
+        # capability for the operation does **not** authorize both. A carried
+        # signature by signer S lands in S's namespace, for any S the caller
+        # can mint a key for, outside every bound keyed to the caller's grant
+        # — and scoping it to signatures over the entity the operation binds
+        # does not bound it, because the caller picks the entity too.
+        #
+        # ⚠ **An emit consumer was the right place for the rule it had**, and
+        # that is what makes its removal worth a note rather than a deletion:
+        # it covered every write path by construction, which is the property a
+        # threaded parameter would have lost silently. Nothing replaces it,
+        # because nothing carried is kept any more.
         # ⚠ **S-9's authority-promotion watcher is GONE with S-9** (revision
         # 12). It watched the four places authority is conferred so a cached
         # key revocation stopped being evictable once it had something here
@@ -2568,8 +2573,8 @@ class Peer:
 
         from entity_core.peer.published_root import (
             PUBLISHED_ROOT_TYPE,
+            PublishedRootError,
             build_published_root,
-            published_root_signature_path,
         )
         from entity_core.storage.trie import build_trie
 
@@ -2628,12 +2633,46 @@ class Peer:
         # `LivePublishedRootScope._ANCHOR_RETENTION`. The ordering closes the
         # window at the publisher; retention covers the consumer that was
         # already mid-cycle when the head moved. Neither subsumes the other.
-        self.emit_pathway.emit(
-            published_root_signature_path(pr_entity.compute_hash()),
-            sig_entity,
-            ctx,
-        )
-        self.emit_pathway.emit("system/peer/published-root", pr_entity, ctx)
+        # ⭐ **And the signature goes through `keep`, which is what forced the
+        # retention below** (companion item 25 `[MUST]`: TREE §3.3a's publisher
+        # is one of the *kept already* sites that must now keep through
+        # `system/signature:keep`).
+        #
+        # `keep` refuses a target that is not held — and the published-root is
+        # not bound yet, deliberately, per the ordering above. So the order
+        # needs a retention rather than a reordering: retain the root, keep the
+        # signature, bind the root, release. That is exactly the shape the
+        # reference implementation has asked arch to word into item 25: *"keep
+        # the publisher's signature before the head binds … retain the
+        # statement until its binding holds it, then release."*
+        from entity_core.protocol.signature_binding import keep_signature
+        from entity_core.storage.retention import Effect
+
+        pr_hash = pr_entity.compute_hash()
+        if not self.content_store.has(pr_hash):
+            self.content_store.put(pr_entity)
+        spanning = Effect("published-root-publish", "system/peer/published-root")
+        self.emit_pathway.retentions.retain(pr_hash, spanning)
+        try:
+            from entity_core.protocol.auth import create_identity_entity
+
+            identity = create_identity_entity(self.keypair)
+            outcome = keep_signature(
+                sig_entity,
+                dict(identity.data or {}),
+                self.emit_pathway.entity_tree,
+                self.content_store,
+                is_held=self.emit_pathway.is_held,
+            )
+            if not outcome.ok:
+                raise PublishedRootError(
+                    "invalid_published_root",
+                    f"the published-root's own signature was not kept: "
+                    f"{outcome.detail} ({outcome.code})",
+                )
+            self.emit_pathway.emit("system/peer/published-root", pr_entity, ctx)
+        finally:
+            self.emit_pathway.retentions.release(spanning)
         return pr_entity
 
     def enable_root_republish(self) -> PublishedRootRepublisher:
@@ -2769,7 +2808,7 @@ class Peer:
         # request-scoped and **nothing** is ingested from it.
         if msg_type != Execute.TYPE:
             self._store_included_entities(envelope)
-            self._bind_envelope_signatures(envelope)
+            self._keep_received_capability_chains(envelope)
 
         if msg_type != Execute.TYPE:
             # HTTP transport accepts only EXECUTE; respond with a clean error.
@@ -3186,10 +3225,10 @@ class Peer:
         it is a property of the envelope, not of a surface `[MUST]`."*
 
         The two steps are the ones the inbound EXECUTE path has always run:
-        store the entities (§1.5 provenance), then bind signature entities at
-        the §3.5 invariant pointer paths. This method exists so the *response*
-        path runs the same algorithm with the same idempotency and the same
-        `signature_path_conflict` semantics, rather than a second copy.
+        store the entities (§1.5 provenance), then — under post-`0.8.3.30` C
+        — keep a **held capability's** link signatures, which is all that is
+        left of the second step. This method exists so the *response* path
+        runs one algorithm rather than a second copy of it.
 
         .. rubric:: What was unbound here, and why it is invisible until it
            is not
@@ -3215,7 +3254,7 @@ class Peer:
         unbound.
         """
         self._store_included_entities(envelope)
-        self._bind_envelope_signatures(envelope)
+        self._keep_received_capability_chains(envelope)
 
     @staticmethod
     def _envelope_own_signature_hashes(envelope: Envelope) -> set[bytes]:
@@ -3374,135 +3413,142 @@ class Peer:
         """
         return
 
-    def _bind_envelope_signatures(
-        self, envelope: Envelope, *,
-        ingest_revocations: bool = True,
-    ) -> None:
-        """Per EXTENSION-IDENTITY v3.3 §6.2 (SI-11): bind signatures
-        from envelope.included at V7 invariant pointer paths
-        `/{signer_peer_id}/system/signature/{target_hash_hex}` BEFORE
-        any handler body executes.
+    def _keep_received_capability_chains(self, envelope: Envelope) -> None:
+        """§6.5's auto-binding bullet is GONE; this is what replaces it.
 
-        This is the dispatcher-level ingestion point. By happening here
-        (right after `_store_included_entities`, before `_handle_execute`)
-        every handler — substrate (`system/attestation:verify`,
-        `system/quorum:verify`) and consumer (`system/identity:*`) —
-        observes ingested signatures via the standard
-        `find_signature_by_signer` lookup at the V7 invariant path.
+        ⛔ **The removed rule:** *"an operation that binds an entity binds the
+        verified signatures `included` carries over it."* C item 3 removes it
+        outright rather than making it a MAY, and the reason is not storage
+        hygiene: **auto-binding wrote at paths the caller's capability does not
+        cover.** A carried signature by signer S lands at
+        `/{S}/system/signature/…` — in S's namespace, for any S the caller can
+        mint a key for, outside every bound keyed to the caller's grant. A
+        `put` of the same bytes is bounded by the capability that admits it;
+        auto-binding had no capability behind it at all. Scoping it to
+        signatures over the entity the operation binds does not help, because
+        the caller picks both the entity and the signers.
 
-        Idempotent on identical content_hash; conflicts (same path,
-        differing content_hash) are logged and skipped — the downstream
-        validator surfaces the resulting signature mismatch.
+        **What the core still owes is one row, and only one** (C §3a, §3b):
+        *"The holder of a capability keeps its links' signatures while it holds
+        the capability, so that it can bundle them when the chain leaves it."*
+        That is this peer holding a capability it solicited — through
+        `capability:request`, `capability:delegate` or the handshake — and
+        intending to **present it onward** in a sub-dispatch. The links are
+        retained as this peer's own effect and each granter signature goes
+        through `system/signature:keep`, which verifies before it stores and
+        stores the signer's identity with it.
 
-        Args:
-            envelope: The received envelope with included entities.
+        ⚠ **Nothing else from `included` is kept.** Not an arbitrary carried
+        signature, not a signature by a signer this peer never heard of, not
+        the envelope's own signature (which `verify_request` consumes and
+        nothing dereferences after it). A party that needs any of those keeps
+        them as its own effect, which is what `keep` is for.
+
+        ⚠ **The retention's declared end is the capability's own expiry or
+        revocation** (`EXTENSION-NETWORK` §6.6, informative). **No sweeper
+        runs it here**, so in practice a held capability's links last the
+        peer's lifetime. That is stated rather than left to be discovered: a
+        retention whose end never fires is a target held forever, and so is
+        every signature over it.
         """
+        from entity_core.capability.delegation import (
+            ChainCollectStatus,
+            collect_authority_chain,
+        )
+        from entity_core.protocol.signature_binding import (
+            keep_signature,
+            signatures_over,
+        )
+        from entity_core.storage.retention import Effect
 
-        # Build a hash → identity_data index from envelope.included.
-        # Identities may also be in content store from earlier envelopes
-        # on this connection; we fall back to that if needed.
-        #
-        # §6.5 (0.8.3.18) — **except the envelope's own signature.** Every
-        # signed EXECUTE used to leave a permanent
-        # `system/signature/{hex(execute hash)}` binding that nothing could
-        # ever look up (the request hash is unique per request), i.e. one
-        # tree entry per request forever. §4.10(b) forbids exactly that.
-        own_signatures = self._envelope_own_signature_hashes(envelope)
-        identity_index: dict[bytes, dict[str, Any]] = {}
-        signature_entities: list[Entity] = []
+        carried: dict[bytes, dict[str, Any]] = {}
+        capabilities: list[tuple[bytes, dict[str, Any]]] = []
         for entity_dict in envelope.included:
-            etype = entity_dict.get("type")
-            if etype not in ("system/peer", "system/signature"):
+            if not isinstance(entity_dict, dict):
                 continue
             try:
                 entity = Entity.from_dict(entity_dict)
             except (KeyError, TypeError):
                 continue
-            if etype == "system/peer":
-                identity_index[entity.compute_hash()] = entity.data
-            elif entity.compute_hash() not in own_signatures:
-                signature_entities.append(entity)
+            entity_hash = entity.compute_hash()
+            carried[entity_hash] = entity.to_dict(include_hash=True)
+            # ⚠ **Both spellings.** A capability is authored as
+            # `system/capability/token` by every local mint here and as
+            # `system/capability` by the connect handshake and the grant
+            # surface, and a filter on one of them keeps nothing for the
+            # other — which is the dialer's connect capability, i.e. exactly
+            # the chain a presented-authority sub-dispatch depends on most.
+            if entity.type in ("system/capability", "system/capability/token"):
+                capabilities.append((entity_hash, carried[entity_hash]))
 
-        if not signature_entities:
+        if not capabilities:
             return
 
-        # ⭐ **S-10 — verify, THEN bind.** This loop bound first-writer-wins
-        # and verified nothing, so any peer that learned a target hash could
-        # plant junk at the genuine signer's slot (the path is constructible
-        # from a public `system/peer`) and the genuine signature arriving
-        # afterwards was logged as a `signature_path_conflict` and **dropped**.
-        # go measured it: `security.signature_junk_does_not_suppress_genuine`.
-        # Once statements count only when signed, suppressing a signed
-        # revocation revives what it revoked.
-        #
-        # The decision procedure now lives in
-        # `entity_core.protocol.signature_binding`: verified beats unverified,
-        # and a verified binding is never displaced. Expect this to go red on
-        # flows that previously "passed" — go's did, at four sites, each
-        # filing a signature under the wrong signer's pointer.
-        from entity_core.protocol.signature_binding import bind_verified_signature
+        def _lookup(h: bytes) -> dict[str, Any] | None:
+            found = carried.get(bytes(h))
+            if found is not None:
+                return found
+            stored = self.content_store.get(bytes(h))
+            return stored.to_dict(include_hash=True) if stored is not None else None
 
-        def _identity_for(signer_hash: bytes) -> dict[str, Any] | None:
-            """Envelope `included` first, then the content store.
-
-            The envelope is preferred because a signature and the identity it
-            is by usually arrive together, and a store lookup would otherwise
-            resolve a *stale* key for a peer whose entity we already hold.
-            """
-            data = identity_index.get(signer_hash)
-            if data is not None:
-                return {"data": data}
-            stored = self.content_store.get(signer_hash)
+        def _identity_data(h: bytes) -> dict[str, Any] | None:
+            found = carried.get(bytes(h))
+            if isinstance(found, dict) and found.get("type") == "system/peer":
+                data = found.get("data")
+                return dict(data) if isinstance(data, dict) else None
+            stored = self.content_store.get(bytes(h))
             if stored is not None and stored.type == "system/peer":
-                return {"data": stored.data}
+                return dict(stored.data or {})
             return None
 
-        for sig_entity in signature_entities:
-            # Best-effort, per-signature: a malformed signature/identity entry
-            # (an unexpected wire shape) is logged and skipped — it MUST NOT
-            # crash ingestion or fail the request it rode with; the downstream
-            # validator surfaces any real signature problem as a clean 4xx.
+        pathway = self.emit_pathway
+        for leaf_hash, leaf in capabilities:
             try:
-                sig_data = sig_entity.data
-                target = _normalize_hash_value(sig_data.get("target"))
-                signer = _normalize_hash_value(sig_data.get("signer"))
-                if target is None or signer is None:
+                collected = collect_authority_chain(leaf, _lookup)
+            except Exception:  # noqa: BLE001 — a failed walk keeps nothing
+                continue
+            if collected.status != ChainCollectStatus.OK or not collected.chain:
+                continue
+            effect = Effect("held-capability", leaf_hash.hex())
+            for link_dict in collected.chain:
+                try:
+                    link = Entity.from_dict(link_dict)
+                except Exception:  # noqa: BLE001
                     continue
+                link_hash = link.compute_hash()
+                if self.content_store.get(link_hash) is None:
+                    self.content_store.put(link)
+                pathway.retentions.retain(link_hash, effect)
 
-                identity = _identity_for(signer)
-                if identity is None:
-                    continue
-                # v7.65 §2: peer_id no longer in entity data — derive from pubkey
-                from entity_core.crypto.identity import peer_id_from_identity_entity
-                signer_peer_id = peer_id_from_identity_entity(identity)
-                if not signer_peer_id:
-                    continue
+                granter = (link.data or {}).get("granter")
+                signers: list[bytes] = []
+                from entity_core.capability.token import get_multi_granter
 
-                outcome = bind_verified_signature(
-                    sig_entity,
-                    signer_peer_id,
-                    target,
-                    self.emit_pathway.entity_tree,
-                    self.content_store,
-                    _identity_for,
-                )
-                if not outcome.bound:
-                    logger.warning(
-                        "S-10 refused a signature binding at %s: %s",
-                        outcome.path, outcome.reason,
-                    )
-            except Exception as e:
-                logger.warning("skipping malformed envelope signature: %s", e)
+                multi = get_multi_granter(granter)
+                if multi is not None:
+                    signers = [
+                        bytes(x) for x in multi.signers
+                        if isinstance(x, (bytes, bytearray)) and x
+                    ]
+                elif isinstance(granter, (bytes, bytearray)) and granter:
+                    signers = [bytes(granter)]
 
-        # ⚠ **S-9's whole ingestion path stood here and is GONE** (revision
-        # 12). A peer-key revocation was accepted from the `included` of any
-        # envelope, verified, filed into one of three tiers by whether the
-        # key had authority here, promoted out of the cache when it gained
-        # some, and it ended every live session with that key. With S-9
-        # withdrawn there is no such statement: `_ingest_peer_revocations`,
-        # `_verified_carried_chains`, `promote_cached_key_revocations`,
-        # `_key_has_authority_here`, `_key_has_bound_statements` and
-        # `_end_sessions_for_key` all go with it.
+                for signer in signers:
+                    identity = _identity_data(signer)
+                    if identity is None:
+                        continue
+                    for candidate in signatures_over(link_hash, signer, carried):
+                        outcome = keep_signature(
+                            candidate, identity, pathway.entity_tree,
+                            self.content_store, is_held=pathway.is_held,
+                        )
+                        if outcome.ok:
+                            break
+                        logger.debug(
+                            "did not keep a held capability's link signature "
+                            "at %s: %s (%s)",
+                            outcome.path, outcome.detail, outcome.code,
+                        )
 
     async def _establish_channel(
         self,
@@ -4208,7 +4254,7 @@ class Peer:
                         # signatures at V7 invariant pointer paths so
                         # substrate ops see them regardless of arrival path.
                         self._store_included_entities(envelope)
-                        self._bind_envelope_signatures(envelope)
+                        self._keep_received_capability_chains(envelope)
 
                     if msg_type == Execute.TYPE:
                         data = envelope.root.get("data", {})
@@ -5972,7 +6018,7 @@ class Peer:
             # of the store.
             if envelope.root.get("type", "") != Execute.TYPE:
                 self._store_included_entities(envelope)
-                self._bind_envelope_signatures(envelope)
+                self._keep_received_capability_chains(envelope)
             await self._run_handler_task(envelope, conn_state, writer)
 
         endpoint.inbound_dispatcher = _serve
@@ -7079,7 +7125,7 @@ class Peer:
         )
         from entity_core.capability.token import is_multi_granter
         from entity_core.crypto.identity import peer_id_from_identity_entity
-        from entity_core.utils.ecf import hash_equals, normalize_hash
+        from entity_core.utils.ecf import normalize_hash
 
         cap_data = capability.get("data")
         if not isinstance(cap_data, dict):
@@ -9336,8 +9382,7 @@ class Peer:
             # S-10 rev 9: every write this handler makes — and every write a
             # handler it sub-dispatches to makes — binds the signatures this
             # request carries over the entity it binds (K-34).
-            with carriage_scope(ctx.included):
-                result = await handler(path, operation, params, ctx)
+            result = await handler(path, operation, params, ctx)
             status = result.pop("status", 200)
             # A replication-class accepted verdict reports 202 (accepted;
             # completes asynchronously) over a 2xx handler status; it
@@ -9423,8 +9468,7 @@ class Peer:
             # **inherited by this task from the dispatcher that created it**,
             # so re-entering the scope here is what keeps the async-delivery
             # path from being the one that binds nothing.
-            with carriage_scope(ctx.included):
-                result = await handler(path, operation, params, ctx)
+            result = await handler(path, operation, params, ctx)
             status = result.pop("status", 200)
             logger.debug(
                 "[dispatch:async] handler completed: status=%d request=%s",
@@ -9499,6 +9543,37 @@ class Peer:
         Returns:
             ExecuteResult with status and result/error.
         """
+        # ⛔ **An ADDRESS THAT NAMES NO PEER IS REFUSED, before local versus
+        # outbound is decided** — post-`0.8.3.30` D item 1 (F195).
+        #
+        # `entity://X/p` where `X` is not a peer_id is not a URI: §1.4's
+        # grammar is `"entity://" peer_id "/" path`. `extract_peer` used to
+        # answer *the local peer* for it, so **a sub-dispatch naming a
+        # malformed foreign authority was checked against the local peer's
+        # scope, which every unscoped grant covers.** That is the class
+        # Dimension 4 exists for, and it is fail-open wherever the request is
+        # then also routed locally.
+        #
+        # ⚠ **The refusal goes HERE, in front of the routing decision**, and
+        # not inside either arm. D: *"a sub-dispatch at `entity://X/…` where X
+        # is not a peer_id → `400 invalid_path` before you decide local versus
+        # outbound. Nothing is dispatched."* Behind the decision it would be
+        # two checks that have to agree, which is the two-parsers shape the
+        # whole ruling removes.
+        from entity_core.capability.checking import NO_PEER, extract_peer
+
+        if extract_peer(uri, self.peer_id) == NO_PEER:
+            return ExecuteResult(
+                status=400,
+                error=(
+                    f"the sub-dispatch uri {uri!r} targets no peer: its "
+                    f"authority is not a peer_id, so §1.4's grammar does not "
+                    f"admit it and the dispatch chain refuses it (§5.4). "
+                    f"Nothing was dispatched."
+                ),
+                code="invalid_path",
+            )
+
         # Route remote URIs through outbound connection pool
         if self._is_remote_uri(uri):
             logger.debug("[dispatch:remote] uri=%s op=%s", uri, operation)
@@ -9902,8 +9977,7 @@ class Peer:
         )
 
         try:
-            with carriage_scope(ctx.included):
-                result = await handler(path, operation, params or {}, ctx)
+            result = await handler(path, operation, params or {}, ctx)
             status = result.pop("status", 200)
             if status >= 400:
                 error_info = result.get("error", "")

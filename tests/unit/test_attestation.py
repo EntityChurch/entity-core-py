@@ -27,6 +27,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
+from entity_handlers._common import normalize_hash as _normalize_hash
 from entity_handlers.attestation import (
     ATTESTATION_TYPE,
     KIND_REVOCATION,
@@ -147,10 +148,29 @@ def _signed_att(
 
 
 class TestDefaultFindAuthorizing:
-    """Cross-impl test vectors per §5.1."""
+    """Cross-impl test vectors per §5.1 — **restated by companion item 16.**
+
+    ⛔ **`default_find_authorizing` returns a LIST now, and the change is not
+    cosmetic: returning one candidate is a remote denial of a genuine chain.**
+    Any party able to bind its own **correctly signed** attestation about a
+    controller, with a content hash below the genuine one, made that
+    controller's chain fail — the walk committed to the lower hash and then
+    could not terminate. ⚠ Verification alone does not stop that, because the
+    attacker's attestation verifies perfectly; **only the existential walk
+    does.**
+
+    So the tie-break these rows were written around is gone as a *selection*
+    and survives as an *order*: ascending `content_hash`, so two peers holding
+    one graph try the candidates in the same order and agree on which chain
+    they return when more than one terminates.
+
+    > *"**TV-A3, TV-A5 and TV-A11** become: the walk returns the chain through
+    > the lowest-hash candidate **that terminates** … **TV-A8** becomes: an
+    > attestation whose signature does not verify is not a candidate."*
+    """
 
     def test_tv_a1_single_live_attestation(self):
-        """TV-A1: single live attestation at peer P → return it."""
+        """TV-A1: single live attestation at peer P → the one-element list."""
         ctx = _make_ctx()
         signer_kp = Keypair.generate()
         signer_h = _bind_identity(ctx.pathway, signer_kp)
@@ -162,18 +182,23 @@ class TestDefaultFindAuthorizing:
         )
 
         result = default_find_authorizing(peer_h, ctx.handler)
-        assert result is not None
-        assert result.compute_hash() == att.compute_hash()
+        assert [e.compute_hash() for e in result] == [att.compute_hash()]
 
     def test_tv_a2_no_attestations(self):
-        """TV-A2: no attestations targeting P → null."""
+        """TV-A2: no attestations targeting P → the empty list."""
         ctx = _make_ctx()
         peer_h = b"\x00" + b"P" * 32
-        assert default_find_authorizing(peer_h, ctx.handler) is None
+        assert default_find_authorizing(peer_h, ctx.handler) == []
 
-    def test_tv_a3_three_distinct_chains_tiebreak_by_lowest_hash(self):
-        """TV-A3: three live attestations targeting P, distinct chains
-        → lowest content_hash wins."""
+    def test_tv_a3_three_distinct_chains_are_all_candidates_in_hash_order(self):
+        """TV-A3 restated: three live attestations → **all three**, ordered.
+
+        ⛔ **It asserted *"lowest content_hash wins"*.** Under item 16 nothing
+        wins at this layer: the walk decides, and *"a chain is valid if one
+        exists; the walk does not get to pick a candidate that cannot
+        terminate."* The lowest hash is still **first**, which is what keeps
+        two peers' answers equal.
+        """
         ctx = _make_ctx()
         peer_h = b"\x00" + b"P" * 32
 
@@ -181,19 +206,22 @@ class TestDefaultFindAuthorizing:
         for i in range(3):
             kp = Keypair.from_seed(bytes([i + 1]) * 32)
             h = _bind_identity(ctx.pathway, kp)
-            att = _signed_att(
+            atts.append(_signed_att(
                 ctx.pathway, kp, h,
                 attested=peer_h, properties={"kind": "x", "n": i},
-            )
-            atts.append(att)
+            ))
 
-        expected = min(atts, key=lambda a: a.compute_hash())
         result = default_find_authorizing(peer_h, ctx.handler)
-        assert result is not None
-        assert result.compute_hash() == expected.compute_hash()
+        assert [e.compute_hash() for e in result] == sorted(
+            a.compute_hash() for a in atts
+        )
 
     def test_tv_a4_supersedes_chain_returns_live_head(self):
-        """TV-A4: A→A'→A'' all live, peer=A.attested → A'' (live head)."""
+        """TV-A4: A→A'→A'' all live, peer=A.attested → A'' (live head).
+
+        One head, so one candidate — the supersession walk still collapses the
+        chain before the candidate list is built.
+        """
         ctx = _make_ctx()
         kp = Keypair.from_seed(b"\x10" * 32)
         signer_h = _bind_identity(ctx.pathway, kp)
@@ -213,12 +241,10 @@ class TestDefaultFindAuthorizing:
         )
 
         result = default_find_authorizing(peer_h, ctx.handler)
-        assert result is not None
-        assert result.compute_hash() == a2.compute_hash()
+        assert [e.compute_hash() for e in result] == [a2.compute_hash()]
 
-    def test_tv_a5_two_chains_compare_heads(self):
-        """TV-A5: chain {A, A'} (A' supersedes A) and singleton {B}, both
-        target P → tie-break by lowest content_hash on heads (A', B)."""
+    def test_tv_a5_two_chains_offer_both_heads_in_hash_order(self):
+        """TV-A5 restated: chain {A, A'} and singleton {B} → both heads."""
         ctx = _make_ctx()
         kp1 = Keypair.from_seed(b"\x21" * 32)
         kp2 = Keypair.from_seed(b"\x22" * 32)
@@ -235,17 +261,15 @@ class TestDefaultFindAuthorizing:
             properties={"kind": "x", "v": 1}, supersedes=a0.compute_hash(),
         )
         b = _signed_att(
-            ctx.pathway, kp2, h2, attested=peer_h,
-            properties={"kind": "x"},
+            ctx.pathway, kp2, h2, attested=peer_h, properties={"kind": "x"},
         )
 
-        expected = min([a1, b], key=lambda e: e.compute_hash())
         result = default_find_authorizing(peer_h, ctx.handler)
-        assert result is not None
-        assert result.compute_hash() == expected.compute_hash()
+        assert [e.compute_hash() for e in result] == sorted(
+            [a1.compute_hash(), b.compute_hash()]
+        )
 
-    def test_tv_a6_expired_attestation_returns_null(self):
-        """TV-A6: expired attestation is not live → null."""
+    def test_tv_a6_expired_attestation_is_no_candidate(self):
         ctx = _make_ctx()
         kp = Keypair.from_seed(b"\x30" * 32)
         h = _bind_identity(ctx.pathway, kp)
@@ -256,10 +280,15 @@ class TestDefaultFindAuthorizing:
             properties={"kind": "x"}, expires_at=1,  # very old
         )
 
-        assert default_find_authorizing(peer_h, ctx.handler) is None
+        assert default_find_authorizing(peer_h, ctx.handler) == []
 
-    def test_tv_a7_self_revoked_returns_null(self):
-        """TV-A7: A targets P; self-revocation R targets A → null."""
+    def test_tv_a7_self_revoked_is_no_candidate(self):
+        """TV-A7: A targets P; a **signed** self-revocation R targets A → none.
+
+        ⚠ **The revocation has to be signed now**, and asserting that is the
+        point of the sibling row below: an unsigned one counts for nothing
+        (item 15).
+        """
         ctx = _make_ctx()
         kp = Keypair.from_seed(b"\x40" * 32)
         h = _bind_identity(ctx.pathway, kp)
@@ -268,60 +297,58 @@ class TestDefaultFindAuthorizing:
         a = _signed_att(
             ctx.pathway, kp, h, attested=peer_h, properties={"kind": "x"},
         )
-        # Self-revocation: same `attesting`, attested=A's hash.
         _signed_att(
             ctx.pathway, kp, h,
             attested=a.compute_hash(),
             properties={"kind": KIND_REVOCATION},
         )
 
-        assert default_find_authorizing(peer_h, ctx.handler) is None
+        assert default_find_authorizing(peer_h, ctx.handler) == []
 
-    def test_tv_a8_invalid_signature_returned_substrate_is_sig_agnostic(self):
-        """TV-A8 (revised v1.1 / SI-1): substrate stays sig-agnostic.
+    def test_tv_a8_an_attestation_whose_signature_does_not_verify_is_no_candidate(
+        self,
+    ):
+        """⛔ **TV-A8 INVERTED** — companion item 16, and item 15 underneath it.
 
-        A targets P; A's signature is invalid (raw tree:put bypassed
-        :create validation) → returns A. Consumers layer signature
-        validation per topology; identity_verify_cert rejects with
-        invalid_signature at the topology-dispatch step (TV-I-A8)."""
+        It asserted the opposite, under SI-1: *"the substrate stays
+        sig-agnostic … liveness does NOT include signature validation … returns
+        A."* §5.1's note telling consumers to pass a custom
+        `find_authorizing_fn` for signature awareness is deleted with it.
+
+        **The substrate does not choose the authority policy, and it never
+        counts an unverified statement.** A consumer MAY narrow `admissible`;
+        it may not widen it back to *anything bound*.
+        """
         ctx = _make_ctx()
         kp = Keypair.from_seed(b"\x50" * 32)
         h = _bind_identity(ctx.pathway, kp)
         peer_h = b"\x00" + b"P" * 32
 
-        # Build attestation but bind WITHOUT a valid signature.
         att = make_attestation(
             attesting=h, attested=peer_h, properties={"kind": "x"},
         )
         _bind_attestation(ctx.pathway, att)
-        # Bind an INVALID signature (for a different target).
+        # A signature over a DIFFERENT target: present, and not this one's.
         wrong_target = bytes([0x00] + [0xFF] * 32)
         _bind_signature(ctx.pathway, kp, h, wrong_target)
 
-        result = default_find_authorizing(peer_h, ctx.handler)
-        assert result is not None
-        assert result.compute_hash() == att.compute_hash()
+        assert default_find_authorizing(peer_h, ctx.handler) == []
 
-    def test_tv_a9_as_of_before_not_before_returns_null(self):
-        """TV-A9: as_of is before A's not_before — but default_find_authorizing
-        doesn't take as_of; instead, set not_before in the future and verify
-        is_attestation_live filters it out."""
+    def test_tv_a9_a_not_yet_valid_attestation_is_no_candidate(self):
         ctx = _make_ctx()
         kp = Keypair.from_seed(b"\x60" * 32)
         h = _bind_identity(ctx.pathway, kp)
         peer_h = b"\x00" + b"P" * 32
 
-        future_ms = 10**18  # year ~33658
         _signed_att(
             ctx.pathway, kp, h, attested=peer_h,
-            properties={"kind": "x"}, not_before=future_ms,
+            properties={"kind": "x"}, not_before=10**18,
         )
 
-        assert default_find_authorizing(peer_h, ctx.handler) is None
+        assert default_find_authorizing(peer_h, ctx.handler) == []
 
     def test_tv_a10_kind_agnostic_default(self):
-        """TV-A10: A targets P with `properties.kind = "reputation"` —
-        default behavior is kind-agnostic; returns A."""
+        """TV-A10: the default is kind-agnostic — one candidate, any kind."""
         ctx = _make_ctx()
         kp = Keypair.from_seed(b"\x70" * 32)
         h = _bind_identity(ctx.pathway, kp)
@@ -333,14 +360,19 @@ class TestDefaultFindAuthorizing:
         )
 
         result = default_find_authorizing(peer_h, ctx.handler)
-        assert result is not None
-        assert result.compute_hash() == att.compute_hash()
+        assert [e.compute_hash() for e in result] == [att.compute_hash()]
 
-    def test_tv_a11_multi_context_custom_find_authorizing(self):
-        """TV-A11: peer P is target of two unrelated live attestations
-        (different `attesting`, different `kind`). Default tie-break is
-        by content_hash; a custom find_authorizing_fn filtering by
-        `kind` returns the consumer-intended chain."""
+    def test_tv_a11_a_multi_context_peer_needs_no_custom_finder(self):
+        """⭐ **TV-A11 restated, and the *multi-context peers* note is
+        RESOLVED rather than advised around.**
+
+        It asserted that the default tie-breaks by hash and that a consumer
+        *"SHOULD pass a custom `find_authorizing_fn`"* filtering by its own
+        context. Under item 16 both candidates are offered, **and the walk
+        through the wrong identity simply does not terminate, so the walk moves
+        to the next candidate.** A consumer may still narrow — identity does,
+        by `kind` — but it no longer has to in order to be correct.
+        """
         ctx = _make_ctx()
         kp_a = Keypair.from_seed(b"\xAA" * 32)
         kp_b = Keypair.from_seed(b"\xBB" * 32)
@@ -357,16 +389,17 @@ class TestDefaultFindAuthorizing:
             properties={"kind": "identity-cert", "function": "agent"},
         )
 
-        # Default behavior: deterministic tie-break.
-        default = default_find_authorizing(peer_h, ctx.handler)
-        assert default is not None
-        assert default.compute_hash() in (a1.compute_hash(), b1.compute_hash())
-        assert default.compute_hash() == min(
-            a1.compute_hash(), b1.compute_hash(),
-        )
+        result = default_find_authorizing(peer_h, ctx.handler)
+        assert [e.compute_hash() for e in result] == sorted(
+            [a1.compute_hash(), b1.compute_hash()]
+        ), "both are candidates, and the lowest hash is merely FIRST"
 
-        # Custom finder filters by `function` to return controller chain.
-        def controller_only(attest_target: bytes, c: HandlerContext) -> Entity | None:
+        # A consumer narrowing by its own context is still permitted, and now
+        # returns a list rather than choosing one.
+        def controller_only(
+            attest_target: bytes, c: HandlerContext,
+        ) -> list[Entity]:
+            out = []
             for cand in find_attestations_targeting(
                 attest_target, lambda _a, _c: True, c,
             ):
@@ -375,14 +408,160 @@ class TestDefaultFindAuthorizing:
                     continue
                 if not is_attestation_live(cand, c):
                     continue
-                if not verify_attestation_signature(cand, c):
-                    continue
-                return cand
-            return None
+                out.append(cand)
+            return sorted(out, key=lambda e: e.compute_hash())
 
-        result = controller_only(peer_h, ctx.handler)
-        assert result is not None
-        assert result.compute_hash() == a1.compute_hash()
+        narrowed = controller_only(peer_h, ctx.handler)
+        assert [e.compute_hash() for e in narrowed] == [a1.compute_hash()]
+
+
+class TestLivenessCountsOnlyVerifiedStatements:
+    """Companion items 15 and 16 — the rows the §4 list names.
+
+    ⛔ **Each of these inputs KILLED a live statement before.** §4.3 said
+    *"signature validation is not part of liveness"*, so an entity naming
+    `supersedes: X` — signed by nobody, or signed by anyone — ended X. And the
+    consequence compounds: a normative predecessor-revival rule brings back
+    what a revoked successor had superseded, so an unsigned self-revocation of
+    a successor **revives the rotated-away predecessor and its key.**
+    """
+
+    def test_an_unsigned_supersession_does_not_kill(self):
+        ctx = _make_ctx()
+        kp = Keypair.from_seed(b"\x81" * 32)
+        h = _bind_identity(ctx.pathway, kp)
+        peer_h = b"\x00" + b"S" * 32
+
+        a = _signed_att(
+            ctx.pathway, kp, h, attested=peer_h, properties={"kind": "x"},
+        )
+        unsigned = make_attestation(
+            attesting=h, attested=peer_h, properties={"kind": "x", "v": 1},
+            supersedes=a.compute_hash(),
+        )
+        _bind_attestation(ctx.pathway, unsigned)
+
+        assert is_attestation_live(a, ctx.handler)
+
+        # Control: the same successor, signed by A's `attesting`, kills it.
+        signed = _signed_att(
+            ctx.pathway, kp, h, attested=peer_h,
+            properties={"kind": "x", "v": 2}, supersedes=a.compute_hash(),
+        )
+        assert signed is not None
+        assert not is_attestation_live(a, ctx.handler)
+
+    def test_a_foreign_supersession_does_not_kill(self):
+        """⚠ **Correctly signed, by the wrong party.**
+
+        This is why item 15 needs TWO checks and not one: the successor is
+        verified as *its own* `attesting` party's statement — perfectly valid —
+        and is still not the statement of the party entitled to supersede. A
+        reader that ran only `admissible` would accept it.
+        """
+        ctx = _make_ctx()
+        owner = Keypair.from_seed(b"\x91" * 32)
+        stranger = Keypair.from_seed(b"\x92" * 32)
+        owner_h = _bind_identity(ctx.pathway, owner)
+        stranger_h = _bind_identity(ctx.pathway, stranger)
+        peer_h = b"\x00" + b"F" * 32
+
+        a = _signed_att(
+            ctx.pathway, owner, owner_h, attested=peer_h,
+            properties={"kind": "x"},
+        )
+        foreign = _signed_att(
+            ctx.pathway, stranger, stranger_h, attested=peer_h,
+            properties={"kind": "x", "v": 1}, supersedes=a.compute_hash(),
+        )
+        assert verify_attestation_signature(foreign, ctx.handler), (
+            "the precondition: the forgery is a genuine statement by someone"
+        )
+        assert is_attestation_live(a, ctx.handler)
+
+    def test_an_unsigned_self_revocation_does_not_kill(self):
+        """And `rev.attesting == att.attesting` is the field comparison that
+        *locates* the revocation and decides nothing on its own."""
+        ctx = _make_ctx()
+        kp = Keypair.from_seed(b"\xA1" * 32)
+        h = _bind_identity(ctx.pathway, kp)
+        peer_h = b"\x00" + b"R" * 32
+
+        a = _signed_att(
+            ctx.pathway, kp, h, attested=peer_h, properties={"kind": "x"},
+        )
+        unsigned_rev = make_attestation(
+            attesting=h, attested=a.compute_hash(),
+            properties={"kind": KIND_REVOCATION},
+        )
+        _bind_attestation(ctx.pathway, unsigned_rev)
+        assert _normalize_hash(unsigned_rev.data["attesting"]) == h, (
+            "the precondition: it names the right revoker"
+        )
+
+        assert is_attestation_live(a, ctx.handler)
+
+    def test_the_walk_is_existential(self):
+        """⭐ **The row item 16 exists for.**
+
+        A controller with its genuine chain to the quorum, plus a correctly
+        signed attestation about it by an unrelated key with a **lower**
+        `content_hash` → the walk returns the genuine chain. Under a
+        lowest-hash *pick*, the decoy was chosen and the walk failed.
+
+        ⚠ **The decoy's hash being lower is a precondition, asserted** — a
+        decoy that happened to sort above the genuine candidate would make this
+        row pass with no walk at all.
+        """
+        ctx = _make_ctx()
+        quorum = Keypair.from_seed(b"\xB1" * 32)
+        quorum_h = _bind_identity(ctx.pathway, quorum)
+        controller = Keypair.from_seed(b"\xB2" * 32)
+        controller_h = _bind_identity(ctx.pathway, controller)
+        leaf_h = b"\x00" + b"L" * 32
+
+        # The genuine two-link chain: quorum → controller → leaf.
+        genuine_root = _signed_att(
+            ctx.pathway, quorum, quorum_h, attested=controller_h,
+            properties={"kind": "x", "role": "root"},
+        )
+        leaf = _signed_att(
+            ctx.pathway, controller, controller_h, attested=leaf_h,
+            properties={"kind": "x"},
+        )
+
+        # Decoys about the controller, by unrelated keys, until one sorts
+        # below the genuine root. Each is correctly signed.
+        decoys = []
+        for i in range(40):
+            kp = Keypair.from_seed(bytes([0xC0 + (i % 16)]) * 31 + bytes([i]))
+            kh = _bind_identity(ctx.pathway, kp)
+            decoys.append(_signed_att(
+                ctx.pathway, kp, kh, attested=controller_h,
+                properties={"kind": "x", "n": i},
+            ))
+        lower = [
+            d for d in decoys
+            if d.compute_hash() < genuine_root.compute_hash()
+        ]
+        assert lower, "precondition: at least one decoy sorts below the genuine root"
+
+        def terminates(att: Entity, c: HandlerContext) -> bool:
+            return _normalize_hash(att.data.get("attesting")) == quorum_h
+
+        chain = walk_attesting_chain(leaf, terminates, ctx.handler)
+        assert chain is not None, (
+            "a lowest-hash PICK would have taken a decoy and failed here"
+        )
+        assert chain[-1].compute_hash() == genuine_root.compute_hash()
+
+        # Control: remove the genuine root and no chain exists.
+        ctx.pathway.entity_tree.remove(
+            ctx.pathway.entity_tree.normalize_uri(
+                _att_path(genuine_root.compute_hash())
+            ),
+        )
+        assert walk_attesting_chain(leaf, terminates, ctx.handler) is None
 
 
 # ---------------------------------------------------------------------------

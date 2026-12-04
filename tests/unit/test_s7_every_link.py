@@ -37,7 +37,6 @@ from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
-from entity_core.storage.reserved import GrowOnlyError
 
 
 def _chain(depth: int, *, expiries: list[int | None] | None = None):
@@ -273,26 +272,35 @@ def test_a_marker_may_be_overwritten():
     assert tree.get(path) == other.compute_hash()
 
 
-def test_a_signature_slot_is_still_grow_only():
-    """**S-10's half of the reservation survives**, and it is the only half.
+def test_nothing_in_this_tree_is_grow_only_any_more():
+    """⛔ **This row INVERTED, and it was the reservation's last member.**
 
-    > *"A signature is bound at its invariant pointer only after it verifies.
-    > A slot holding one that does not verify is reclaimed by one that does;
-    > **a verified binding is never displaced**."*
+    It asserted S-10: *"a signature is bound at its invariant pointer only
+    after it verifies … **a verified binding is never displaced**"* — an
+    overwrite at a signature pointer raised, and so did an unbind.
 
-    The four revocation stores left the reservation at revisions 12/14; the
-    signature slots did not, and keeping the two straight is the point of
-    this row sitting beside the two above.
+    Post-`0.8.3.30` C withdraws the permanence outright (items 1, 6). Four of
+    the five reserved subtrees went at revisions 12/14; the signature pointers
+    were the fifth, and they go here. *"Nothing is permanent at a pointer, and
+    nothing in this protocol reads a difference between two signatures there
+    that both verify."* So **arrival order decides nothing** — which is the
+    property the reservation was buying and the reason F173 could exist: a
+    relabelled copy that reached the pointer first could never be replaced.
+
+    What replaces it is not a weaker write rule but a different question: a
+    reader verifies what it finds, and a non-verifying entity is *not found
+    here*.
     """
     store, tree, _ = _chain(1)
     slot = "alice/system/signature/" + "ab" * 32
     first = b"\x00" + b"\x01" * 32
+    second = b"\x00" + b"\x02" * 32
     tree.set(slot, first)
-    tree.set(slot, first)  # idempotent redelivery: allowed
-    with pytest.raises(GrowOnlyError):
-        tree.set(slot, b"\x00" + b"\x02" * 32)
-    with pytest.raises(GrowOnlyError):
-        tree.remove(slot)
+    tree.set(slot, first)
+    tree.set(slot, second)
+    assert tree.get(slot) == second
+    assert tree.remove(slot) == second
+    assert tree.get(slot) is None
 
 
 # ---------------------------------------------------------------------------

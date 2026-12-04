@@ -182,19 +182,26 @@ class Peer:
 
 @dataclass
 class Signature:
-    """Cryptographic signature entity.
+    """Cryptographic signature entity — core §3.5.
 
-    Per spec section 6.2:
+    Three members, and the removal of the fourth is the rule:
+
     - target: Content hash of signed entity (system/hash)
-    - algorithm: Signature algorithm (e.g., "ed25519")
     - signature: Signature bytes (base64 encoded in Python)
     - signer: Hash of signer's identity entity (system/hash)
+
+    ⛔ **There is no `algorithm` member** (C item 7a). The verifier is
+    dispatched from the **signer's** `key_type`, which the signer's identity
+    binds; a field on the signature entity is outside the signature bytes, so
+    anyone holding the entity can rewrite it (F174). `target` and `signer` are
+    outside the bytes too — they *locate* a candidate in `included` and decide
+    nothing, and at an invariant pointer the path is the locator and no field
+    is compared at all (§3.5, *the fields locate; the math judges*).
     """
 
     TYPE_NAME = "system/signature"
 
     target: Hash
-    algorithm: str
     signature: WireBytes
     signer: Hash
 
@@ -1813,6 +1820,48 @@ def type_system_handler_register_result() -> Entity:
             "fields": {
                 "pattern": {"type_ref": "system/tree/path"},
                 "grant": {"type_ref": "system/capability/token"},
+            },
+        },
+    )
+
+
+def type_system_signature_keep_request() -> Entity:
+    """`system/signature/keep-request` — core §6.2, post-`0.8.3.30` C item 3c.
+
+    Two members, both required. `identity` is the `system/peer` whose content
+    hash is the signature's `signer`, and it travels with the request because
+    **`signer` is a hash**: a hash yields no peer_id and no key, even for an
+    identity-form key type. Without it the handler could only look the signer
+    up in what the peer happens to hold, so one request would be kept at a
+    peer that had met the signer and refused at one that had not.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/signature/keep-request",
+            "fields": {
+                "signature": {"type_ref": "system/signature"},
+                "identity": {"type_ref": "system/peer"},
+            },
+        },
+    )
+
+
+def type_system_signature_keep_result() -> Entity:
+    """`system/signature/keep-result` — core §6.2, C item 3c.
+
+    `stored` is ``false`` when a signature that verifies was **already** at
+    the pointer: the operation succeeded and changed nothing, because nothing
+    in this protocol reads a difference between two signatures there that both
+    verify.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/signature/keep-result",
+            "fields": {
+                "path": {"type_ref": "primitive/string"},
+                "stored": {"type_ref": "primitive/bool"},
             },
         },
     )
@@ -7724,6 +7773,8 @@ ALL_TYPE_DEFINITIONS = [
     type_system_handler_interface,
     type_system_handler_register_request,
     type_system_handler_register_result,
+    type_system_signature_keep_request,
+    type_system_signature_keep_result,
     # Resource types
     type_system_bounds,
     type_system_callback_spec,

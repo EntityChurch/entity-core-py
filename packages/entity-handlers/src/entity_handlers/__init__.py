@@ -58,6 +58,10 @@ from entity_handlers.capability import (
     capability_handler,
     CAPABILITY_HANDLER_PATTERN,
 )
+from entity_handlers.signature import (
+    signature_handler,
+    SIGNATURE_HANDLER_PATTERN,
+)
 from entity_handlers.conformance import (
     EchoHandler,
     DispatchOutboundHandler,
@@ -268,6 +272,8 @@ __all__ = [
     # Capability handler (V7 §6.2 — system/capability request/delegate/revoke)
     "capability_handler",
     "CAPABILITY_HANDLER_PATTERN",
+    "signature_handler",
+    "SIGNATURE_HANDLER_PATTERN",
     "CAPABILITY_HANDLER_MANIFEST",
     # Conformance test handlers (GUIDE-CONFORMANCE §7a — opt-in only)
     "EchoHandler",

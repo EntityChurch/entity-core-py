@@ -53,7 +53,6 @@ from entity_core.protocol.auth import (
 )
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-from entity_core.utils.path import invariant_signature_path
 from entity_handlers._common import (
     error_response as _error,
 )
@@ -79,8 +78,8 @@ from entity_handlers.attestation import (
     find_attestations_targeting,
     find_revocations_for,
     is_attestation_live,
+    keep_entitled_signatures,
     make_attestation,
-    make_peer_resolver,
     verify_attestation_signature,
     verify_specific_signer,
     walk_attesting_chain,
@@ -624,26 +623,93 @@ def identity_is_quorum_link(att: Entity, ctx: HandlerContext) -> bool:
     return is_quorum_id(attesting, ctx)
 
 
+def _identity_structure_ok(att: Entity) -> bool:
+    """Step 1 of `identity_verify_cert`, on its own — shape only.
+
+    Extracted because item 18 makes it half of identity's `admissible`, and a
+    second copy of these predicates is a second chance for the two to drift.
+    """
+    if att.type != ATTESTATION_TYPE:
+        return False
+    props = att.data.get("properties") or {}
+    kind = props.get("kind")
+    if kind != KIND_IDENTITY_CERT and kind not in IDENTITY_LIFECYCLE_KINDS:
+        return False
+    if kind == KIND_IDENTITY_CERT:
+        function = props.get("function")
+        if not isinstance(function, str) or not function:
+            return False
+        if props.get("mode") not in ALL_MODES:
+            return False
+        if props.get("mode") == MODE_PER_RELATIONSHIP:
+            if _normalize_hash(props.get("contact_id")) is None:
+                return False
+    if kind in IDENTITY_LIFECYCLE_KINDS:
+        if _normalize_hash(props.get("target_cert")) is None:
+            return False
+    return True
+
+
+def _identity_admissible(ctx: HandlerContext) -> Any:
+    """IDENTITY's `admissible` — companion item 18 `[MUST]`.
+
+    > *"Step 2 calls `is_attestation_live` with identity's `admissible`: steps
+    > 1 and 4 of `identity_verify_cert` applied to the candidate (structure,
+    > then topology-appropriate signature)."*
+
+    ⚠ **A NARROWING of the substrate default, never a widening.** The default
+    is *verified as its own `attesting` party's*, which is single-signature;
+    identity's topologies are single, dual and K-of-N, so the substrate default
+    would **refuse** a correctly K-of-N-signed quorum statement. Narrowing to
+    the topology-appropriate check is what §4.3 permits (*"a consumer MAY
+    narrow it, never widen it"*) — and it is still a verification, which is
+    the property that makes narrowing safe.
+
+    ⛔ **Steps 2, 3 and 5 are deliberately NOT part of it.** Including liveness
+    would recurse (liveness is what calls this), and including the chain walk
+    would make every candidate's admissibility depend on a walk that is itself
+    looking for admissible candidates. The signature and the shape are the two
+    questions that can be asked of a candidate alone.
+    """
+    def admissible(att: Entity) -> bool:
+        if not _identity_structure_ok(att):
+            return False
+        return _identity_topology_signature_ok(att, ctx)
+
+    return admissible
+
+
 def _identity_find_authorizing(
     peer_hash: bytes, ctx: HandlerContext,
-) -> Entity | None:
-    """Identity-specific chain-walk hook (per §5.1 "Multi-context peers
-    note"): find the live identity-cert attesting `peer_hash`, filtering
-    by `kind == identity-cert` and skipping the substrate's single-sig
-    pre-check. Topology-aware signature validation happens later when
-    `identity_verify_cert` recursively validates each link.
+) -> list[Entity]:
+    """Identity-specific chain-walk hook: **every** live identity-cert
+    attesting `peer_hash`, in ascending `content_hash` order.
+
+    Filters by `kind == identity-cert`, which is the narrowing §5.1's
+    *multi-context peers* note asked for, and which a consumer MAY still do.
+
+    ⛔ **It returned `min(live)` — one candidate — and that is companion item
+    16's defect.** Any party able to bind its own correctly signed cert about
+    this peer, with a lower content hash, made the genuine chain fail: the walk
+    committed to the lower hash and could not terminate. Returning the list
+    lets the walk try the next one.
+
+    ⚠ **Liveness here passes IDENTITY's own `admissible`** — steps 1 and 4 of
+    `identity_verify_cert` — rather than the substrate default, per item 18's
+    *"step 5's walk passes identity's `admissible`, so the walk can only
+    traverse links identity would accept."*
     """
     candidates = find_attestations_targeting(
         peer_hash,
         lambda a, _c: (a.data.get("properties") or {}).get("kind") == KIND_IDENTITY_CERT,
         ctx,
     )
-    live = [c for c in candidates if is_attestation_live(c, ctx)]
-    if not live:
-        return None
-    if len(live) == 1:
-        return live[0]
-    return min(live, key=lambda c: c.compute_hash())
+    admissible = _identity_admissible(ctx)
+    live = [
+        c for c in candidates
+        if admissible(c) and is_attestation_live(c, ctx, admissible=admissible)
+    ]
+    return sorted(live, key=lambda c: c.compute_hash())
 
 
 def identity_is_authorized_revoker(
@@ -655,6 +721,7 @@ def identity_is_authorized_revoker(
     chain = walk_attesting_chain(
         target_cert, identity_is_quorum_link, ctx,
         find_authorizing_fn=_identity_find_authorizing,
+        admissible=_identity_admissible(ctx),
     )
     if chain is None:
         return False
@@ -743,24 +810,94 @@ def identity_verify_cert(
         if _normalize_hash(props.get("target_cert")) is None:
             return False, "missing_target_cert"
 
-    # Generic liveness (no sig check here — topology dispatch is the
-    # sole signature authority because K-of-N and dual-sig don't fit
-    # the substrate's single-sig default).
-    if not is_attestation_live(att, ctx):
+    # Step 2 — generic liveness, with IDENTITY's own `admissible`
+    # (companion item 18 `[MUST]`). No signature check of `att` itself here:
+    # topology dispatch below is the sole signature authority, because K-of-N
+    # and dual-sig do not fit the substrate's single-sig default.
+    admissible = _identity_admissible(ctx)
+    if not is_attestation_live(att, ctx, admissible=admissible):
         return False, "not_live"
 
-    # Authority-revocation (identity-specific authority rules).
+    # Step 3 — authority revocation.
+    #
+    # ⛔ **THIS ACCEPTED A LIVE REVOCATION WHOSE SIGNATURE NOBODY CHECKED,
+    # FROM A REVOKER NAMED BY A FIELD** (companion item 18's *"the case it
+    # closes"*). `rev.attesting` is a field anyone can write, so binding an
+    # unsigned revocation naming the chain's quorum killed any certificate
+    # whose hash is public — a remote denial with no key involved.
+    #
+    # It now counts only when **verified as its `attesting` party's
+    # statement** — K-of-N under QUORUM §4.1 when that party is a quorum —
+    # **and** `identity_is_authorized_revoker` holds.
+    #
+    # ⚠ **A revocation is not an identity kind**, so steps 1 and 4 do not
+    # apply to it and identity adds no topology for it: `identity_topology_for`
+    # has no case for a revocation, and item 18 read literally through
+    # identity's own `admissible` would therefore refuse **every** revocation.
+    # That is why the verification here is the substrate's
+    # `verify_attestation_signature` (*verified as its own `attesting`'s*,
+    # which is K-of-N for a quorum) rather than identity's narrowing — the
+    # correction DRAFT 4 made to this very item.
     for rev in find_revocations_for(att.compute_hash(), ctx):
-        if not is_attestation_live(rev, ctx):
-            continue
         revoker = _normalize_hash(rev.data.get("attesting"))
         if revoker is None:
+            continue
+        if not verify_attestation_signature(rev, ctx):
+            continue
+        if not is_attestation_live(rev, ctx):
             continue
         if identity_is_authorized_revoker(revoker, att, ctx):
             return False, "authority_revoked"
 
-    # Topology dispatch + validation. Topology dispatch determines
-    # which signature validator runs (single / dual / K-of-N).
+    # Topology dispatch + validation (step 4) — now one function, because
+    # item 18 makes it half of identity's `admissible` too.
+    ok, reason = _identity_topology_signature(att, ctx)
+    if not ok:
+        return False, reason
+
+    # Chain walk back to quorum (step 5; skipped for top-level certs,
+    # lifecycle events, and dual-sig — for those `identity_is_quorum_link`
+    # either holds or does not apply).
+    topology = identity_topology_for(att, ctx)
+    if (
+        topology is not None
+        and topology.mode == TOPOLOGY_SINGLE
+        and not identity_is_quorum_link(att, ctx)
+    ):
+        chain = walk_attesting_chain(
+            att, identity_is_quorum_link, ctx,
+            find_authorizing_fn=_identity_find_authorizing,
+            admissible=_identity_admissible(ctx),
+        )
+        if chain is None:
+            return False, "chain_to_quorum_not_found"
+        # Verify each link (skip self at index 0).
+        for link in chain[1:]:
+            link_ok, link_reason = identity_verify_cert(link, ctx)
+            if not link_ok:
+                return False, f"chain_link_invalid:{link_reason}"
+
+    return True, None
+
+
+def _identity_topology_signature_ok(att: Entity, ctx: HandlerContext) -> bool:
+    """:func:`_identity_topology_signature`, as a bare predicate."""
+    ok, _reason = _identity_topology_signature(att, ctx)
+    return ok
+
+
+def _identity_topology_signature(
+    att: Entity, ctx: HandlerContext,
+) -> tuple[bool, str | None]:
+    """Step 4 — topology dispatch decides which signature validator runs.
+
+    Single, dual, or K-of-N. **This is the sole signature authority for an
+    identity statement**, because K-of-N and dual-sig do not fit the
+    substrate's single-signature default.
+    """
+    props = att.data.get("properties") or {}
+    kind = props.get("kind")
+
     topology = identity_topology_for(att, ctx)
     if topology is None:
         return False, "topology_dispatch_failed"
@@ -813,22 +950,6 @@ def identity_verify_cert(
 
     else:
         return False, "unknown_topology"
-
-    # Chain walk back to quorum (skip for top-level certs, lifecycle
-    # events, and dual-sig — for those `identity_is_quorum_link` either
-    # holds or doesn't apply).
-    if not identity_is_quorum_link(att, ctx) and topology.mode == TOPOLOGY_SINGLE:
-        chain = walk_attesting_chain(
-            att, identity_is_quorum_link, ctx,
-            find_authorizing_fn=_identity_find_authorizing,
-        )
-        if chain is None:
-            return False, "chain_to_quorum_not_found"
-        # Verify each link (skip self at index 0).
-        for link in chain[1:]:
-            ok, reason = identity_verify_cert(link, ctx)
-            if not ok:
-                return False, f"chain_link_invalid:{reason}"
 
     return True, None
 
@@ -1141,8 +1262,21 @@ def _emit_signed_cap(
             "granter identity entity is missing public_key; cannot bind cap "
             "signature at V7 invariant pointer",
         )
-    sig_path = invariant_signature_path(granter_peer_id, cap_hash)
-    pathway.emit(sig_path, signature_entity, emit_ctx)
+    # ⛔ **Through `keep`, never through `emit` at the pointer** (companion
+    # item 6 `[MUST]`, item 25): *"an extension stores a signature at an
+    # invariant pointer only through `system/signature:keep`, its own
+    # signatures included."* This wrote the path directly, which is the
+    # unbounded cross-namespace write core C removed auto-binding for — and
+    # unlike `keep` it verified nothing before storing.
+    #
+    # The cap is already bound above, so the target is **held**; keeping it
+    # before the bind would answer `404 target_not_held` and store nothing.
+    outcome = ctx.keep_signature(signature_entity, granter_identity)
+    if not outcome.ok:
+        raise RuntimeError(
+            f"the granter signature over the issued cap was not kept: "
+            f"{outcome.detail} ({outcome.code})",
+        )
     return cap_hash
 
 
@@ -1422,92 +1556,59 @@ def register_identity_resolved_resolver(ctx: HandlerContext) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _ingest_envelope_signatures(
-    ctx: HandlerContext, params: Any,
-) -> dict[str, Any] | None:
-    """Per IDENTITY §6.2 v3.3: extract `system/signature` (and supporting
-    `system/identity`) entities from `envelope.included` (or, in the
-    handler-call shape, an `included` field in params), persist to the
-    content store, and bind each signature at its V7 invariant pointer
-    path before validation runs.
+def _store_carried_identities(ctx: HandlerContext, params: Any) -> None:
+    """Put the `system/peer` entities a request carries into the content store.
 
-    Idempotent on identical content_hash; rejects path conflicts (same
-    path, different content_hash) with `signature_path_conflict`.
+    ⛔ **This is all that is left of IDENTITY §6.2's *signature ingestion*,
+    and the rest of it was the dispatcher's removed auto-binding in a second
+    place.** §6.2 said *"signatures arriving in `envelope.included` are bound
+    at V7 invariant pointer paths by the dispatcher"*, and this function did
+    exactly that before validation ran, with a `400 signature_path_conflict`
+    arm on top. Post-`0.8.3.30` C removes all three: there is no auto-binding
+    (item 3), no write rule, and `signature_path_conflict` raises on no
+    condition (item 6).
 
-    Returns an error response on conflict, or None on success / no work.
+    **A reader does not need a signature bound to find it** — companion §0: a
+    candidate is found in the request's `included`, then at the signer's
+    pointer, then by asking. So the pre-bind served nothing a reader needs. The
+    signatures a statement's creation *keeps* are its **entitled signers'**,
+    kept by the operation that binds the statement, after it binds it
+    (:func:`~entity_handlers.attestation.keep_entitled_signatures`).
+
+    Identities are a different question and are still stored here: they are
+    content, not a pointer write, and the resolver needs them to recover a
+    signer's key. Content-store presence is not *held* and confers nothing.
+    """
+    if not isinstance(params, dict):
+        return
+    included = params.get("included")
+    if included is None and "data" in params and isinstance(params["data"], dict):
+        included = params["data"].get("included")
+    if not included or not isinstance(included, (list, dict)):
+        return
+    entities = list(included.values()) if isinstance(included, dict) else list(included)
+    for ent in entities:
+        if not isinstance(ent, dict) or ent.get("type") != "system/peer":
+            continue
+        try:
+            ctx.emit_pathway.content_store.put(Entity.from_dict(ent))
+        except (KeyError, TypeError):
+            continue
+
+
+def _carried_included(params: Any) -> Any:
+    """The `included` a handler-call shape passes in `params`, or ``None``.
+
+    The wire shape puts it on the envelope and the dispatcher exposes it as
+    `ctx.included`; a direct handler call has no envelope, so the two sources
+    are both consulted by the keep below.
     """
     if not isinstance(params, dict):
         return None
     included = params.get("included")
     if included is None and "data" in params and isinstance(params["data"], dict):
         included = params["data"].get("included")
-    if not included or not isinstance(included, (list, dict)):
-        return None
-
-    entities = list(included.values()) if isinstance(included, dict) else list(included)
-
-    # First pass: ingest all V7 peer-keypair entities (the resolver
-    # needs these to recover signer_peer_id from signature.signer).
-    for ent in entities:
-        if not isinstance(ent, dict):
-            continue
-        if ent.get("type") != "system/peer":
-            continue
-        try:
-            entity = Entity.from_dict(ent)
-        except (KeyError, TypeError):
-            continue
-        ctx.emit_pathway.content_store.put(entity)
-
-    # Build a resolver from current tree state (post-ingest) so we can
-    # look up signer peer_id for each signature.
-    identity_resolver = make_peer_resolver(ctx)
-
-    # Second pass: bind signatures at V7 invariant pointer paths.
-    for ent in entities:
-        if not isinstance(ent, dict):
-            continue
-        if ent.get("type") != "system/signature":
-            continue
-        try:
-            sig_entity = Entity.from_dict(ent)
-        except (KeyError, TypeError):
-            continue
-        sig_data = sig_entity.data
-        if not isinstance(sig_data, dict):
-            continue
-        target = _normalize_hash(sig_data.get("target"))
-        signer = _normalize_hash(sig_data.get("signer"))
-        if target is None or signer is None:
-            continue
-
-        # Recover signer_peer_id from the system/peer entity at
-        # signature.signer. v7.65 §2: peer_id no longer in data — derive
-        # canonical wire form from pubkey.
-        identity_data = identity_resolver(signer)
-        if identity_data is None:
-            continue
-        from entity_core.crypto.identity import peer_id_from_identity_entity
-        signer_peer_id = peer_id_from_identity_entity({"data": identity_data})
-        if not signer_peer_id:
-            continue
-
-        sig_hash = sig_entity.compute_hash()
-        path = invariant_signature_path(signer_peer_id, target)
-        full = ctx.emit_pathway.entity_tree.normalize_uri(path)
-        existing = ctx.emit_pathway.entity_tree.get(full)
-        if existing is not None and existing != sig_hash:
-            return _error(
-                400, "signature_path_conflict",
-                f"existing signature at {path!r} differs from envelope-ingested",
-            )
-        if existing == sig_hash:
-            continue  # idempotent
-        ctx.emit_pathway.content_store.put(sig_entity)
-        emit_ctx = EmitContext.from_handler_grant(ctx, "ingest")
-        ctx.emit_pathway.emit_hash(path, sig_hash, emit_ctx)
-
-    return None
+    return included
 
 
 # ---------------------------------------------------------------------------
@@ -1818,11 +1919,10 @@ async def _handle_attestation_write(
     not_before?, expires_at?}`. There is no envelope-wrapped
     `{attestation: <entity>}` form."""
 
-    # Per IDENTITY §6.2 v3.3 / SI-11: ingest signatures from envelope.included
-    # before validation runs. Path conflicts are reported as 400.
-    err = _ingest_envelope_signatures(ctx, params)
-    if err is not None:
-        return err
+    # The carried identities go to the content store so the resolver can
+    # recover a signer's key; nothing is bound, and no signature is kept
+    # before the statement it is over exists (core C items 3 and 3c).
+    _store_carried_identities(ctx, params)
 
     data = _params_data(params)
     attesting = _normalize_hash(data.get("attesting"))
@@ -1978,6 +2078,13 @@ async def _handle_attestation_write(
         ctx, _OP_SUPERSEDE_ATTESTATION if supersede else _OP_CREATE_ATTESTATION,
     )
     ctx.emit_pathway.emit(expected_path, att, emit_ctx)
+
+    # ⭐ **Now that the statement is bound, the creating operation keeps its
+    # ENTITLED signers' signatures and nothing else** (companion items 2, 23).
+    # After the bind, not before: `keep` answers `404 target_not_held` for a
+    # target the request merely carries, so keeping first stores nothing and
+    # reports success.
+    keep_entitled_signatures(ctx, att, included=_carried_included(params))
 
     # Local state-update side effects (cap issue/revoke). Safe pre-validation
     # because these caps are local-only — if the cert later proves invalid,
@@ -2310,11 +2417,8 @@ async def handle_process_attestation(
     2b. On success, dispatch side effects in deterministic order per kind.
     3. quorum-publish caching for arriving quorum-publish attestations.
     """
-    # Per IDENTITY §6.2 v3.3 / SI-11: ingest envelope signatures before
-    # validation.
-    err = _ingest_envelope_signatures(ctx, params)
-    if err is not None:
-        return err
+    # As at `create`: identities to the content store, nothing bound.
+    _store_carried_identities(ctx, params)
 
     data = _params_data(params)
     raw = data.get("attestation") or data

@@ -67,39 +67,21 @@ class EntityTree:
     def set(self, uri: str, h: Hash) -> None:
         """Map URI to hash.
 
-        Refuses an overwrite under the S-7 grow-only reservation
-        (:mod:`entity_core.storage.reserved`): a revocation record is an
-        authority only if it cannot be displaced, and this is one of the two
-        places every bind passes.
+        ⛔ **No path in this tree is grow-only any more** (post-`0.8.3.30` C
+        items 1 and 6). The signature slots were the last reservation standing:
+        *"a verified binding is never displaced"*, plus a write rule answering
+        `400 signature_path_conflict`. Both are withdrawn with the permanence
+        they defended — **nothing is permanent at a pointer**, so arrival order
+        decides nothing, a planted entity suppresses nothing, and a write under
+        `system/signature/` is governed by capability like any other path.
+
+        A peer decides what its own tree holds. What a reader believes is
+        decided by verifying what it finds there
+        (:mod:`entity_core.protocol.signature_binding`).
 
         Args:
             uri: The URI (will be normalized).
             h: The content hash bytes.
-
-        Raises:
-            GrowOnlyError: the write would displace a reserved record.
-        """
-        from entity_core.storage.reserved import GrowOnlyError, grow_only_refusal
-
-        full_uri = self.normalize_uri(uri)
-        reason = grow_only_refusal(full_uri, self._tree.get(full_uri), h)
-        if reason is not None:
-            raise GrowOnlyError(full_uri, reason)
-        self._tree[full_uri] = h
-
-    def set_reclaiming_reserved(self, uri: str, h: Hash) -> None:
-        """``set``, bypassing the reservation. **Two callers, both S-10.**
-
-        S-10: *"a slot holding a signature that does not verify is reclaimed
-        by one that does; a verified binding is never displaced."* The
-        reclaim is a legitimate overwrite of a reserved path, and the caller
-        is the one that established the incumbent never verified — this
-        function cannot re-derive that, so it does not try.
-
-        ⚠ Every use is a hole in the reservation. The two that exist are in
-        :mod:`entity_core.protocol.signature_binding`, and
-        `test_s10_verify_before_bind.py` asserts the caller list, because the
-        third use is how the reservation stops meaning anything.
         """
         self._tree[self.normalize_uri(uri)] = h
 
@@ -118,29 +100,15 @@ class EntityTree:
     def remove(self, uri: str) -> Hash | None:
         """Remove mapping, return old hash if any.
 
-        Refuses an unbind under the S-7 grow-only reservation. This is the
-        path that made *"revocation is a tree operation: `put(path, null)`"*
-        reversible, and the row that drives it is
-        `security.revocation_marker_delete_refused` — a `tree:put` delete of a
-        marker that this seat answered `200` to.
+        Unreserved, for the reason in :meth:`set`.
 
         Args:
             uri: The URI to remove (will be normalized).
 
         Returns:
             The previous hash bytes if it existed, None otherwise.
-
-        Raises:
-            GrowOnlyError: the URI holds a reserved record.
         """
-        from entity_core.storage.reserved import GrowOnlyError, grow_only_refusal
-
-        full_uri = self.normalize_uri(uri)
-        previous = self._tree.get(full_uri)
-        reason = grow_only_refusal(full_uri, previous, None)
-        if reason is not None:
-            raise GrowOnlyError(full_uri, reason)
-        return self._tree.pop(full_uri, None)
+        return self._tree.pop(self.normalize_uri(uri), None)
 
     def all_bindings(self) -> list[tuple[str, bytes]]:
         """Return all (uri, hash) bindings in the tree.

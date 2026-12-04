@@ -27,10 +27,9 @@ Attestation validation MUST NOT call `verify_capability_chain`.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any, Callable, Iterator
 
-from entity_core.capability.delegation import find_signature_by_signer
-from entity_core.crypto.signing import public_key_from_bytes, verify_signature
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
@@ -76,8 +75,12 @@ AttestationPredicate = Callable[[Entity, HandlerContext], bool]
 # Terminate predicate for walk_attesting_chain (§5.1).
 TerminatePredicate = Callable[[Entity, HandlerContext], bool]
 
-# Authorization-finder hook for walk_attesting_chain (§5.1).
-FindAuthorizingFn = Callable[[bytes, HandlerContext], "Entity | None"]
+# Authorization-finder hook for walk_attesting_chain (§5.1). **A LIST**
+# since companion item 16: the walk is existential, so the hook offers every
+# candidate and the walk decides which chain terminates. A hook returning a
+# single entity is still accepted at the call site, because a consumer's own
+# filter legitimately has one answer — but it may no longer *choose*.
+FindAuthorizingFn = Callable[[bytes, HandlerContext], "list[Entity] | Entity | None"]
 
 
 # =============================================================================
@@ -171,84 +174,123 @@ def make_peer_resolver(ctx: HandlerContext) -> PeerResolver:
     return resolve
 
 
-def collect_signatures_for(
-    ctx: HandlerContext, target_hash: bytes,
-) -> list[dict[str, Any]]:
-    """Every `system/signature` over ``target_hash`` this dispatch can see.
-
-    **The request's `included` and the tree-bound slots**, in that order.
-    Per V7 signatures live at signer-relative paths matching the invariant
-    pointer pattern; any bound signature entity targeting ``target_hash``
-    counts, and the caller re-verifies each one against the signer's own
-    resolved identity — so widening where they are *found* widens nothing
-    about what is *believed*.
-
-    ⭐ **The `included` half is core rev 7 R-1, and it is what makes the rule
-    usable.** *"Request-scoped means a handler in the same request still
-    finds them at the pointer (through `ctx`)"* — and that is landed §6.5's
-    own promise, which R-1 keeps while removing the permanent binding. A
-    tree-only scan answers *"no signature supplied"* for a signature the
-    request is carrying, and the caller sees an attestation it just signed
-    reported invalid.
-    """
-    sigs: list[dict[str, Any]] = []
-    seen: set[bytes] = set()
-    for h, raw in _request_view(ctx).items():
-        if not isinstance(raw, dict) or raw.get("type") != "system/signature":
-            continue
-        sig_target = (raw.get("data") or {}).get("target")
-        if isinstance(sig_target, (bytes, bytearray)) and bytes(sig_target) == target_hash:
-            sigs.append(raw)
-            seen.add(bytes(h))
-    for _uri, h in ctx.emit_pathway.entity_tree.all_bindings():
-        if h in seen:
-            continue
-        entity = ctx.emit_pathway.content_store.get(h)
-        if entity is None or entity.type != "system/signature":
-            continue
-        sig_target = entity.data.get("target")
-        if isinstance(sig_target, bytes) and sig_target == target_hash:
-            sigs.append(entity.to_dict())
-            seen.add(h)
-    return sigs
-
-
-def _verify_one_signature(
+def signed_by_signer(
+    ctx: HandlerContext,
     target_hash: bytes,
     signer_hash: bytes,
-    signature_entity: dict[str, Any],
-    identity_data: dict[str, Any],
+    *,
+    included: Any = None,
+    resolver: PeerResolver | None = None,
 ) -> bool:
-    """Cryptographically verify one signature entity over `target_hash`."""
-    sig_data = signature_entity.get("data") if isinstance(signature_entity, dict) else None
-    if not isinstance(sig_data, dict):
-        return False
+    """§4.0's shared lookup — **the fields locate, the math judges** (F178).
 
-    if _normalize_hash(sig_data.get("target")) != target_hash:
-        return False
-    if _normalize_hash(sig_data.get("signer")) != signer_hash:
-        return False
-    if sig_data.get("algorithm") != "ed25519":
-        return False
+    > *"`find_signature_by_signer(target_hash, signer_hash, ctx)` returns the
+    > first candidate, from `included` (located by `target` and `signer`) and
+    > then the pointer `/{signer_peer_id}/system/signature/{hex(target_hash)}`,
+    > whose bytes verify over `target_hash` under the signer's key, dispatched
+    > from `key_type`. **At the pointer no field is compared.** If none
+    > qualifies, the result is *not found*."*
 
-    sig_bytes = sig_data.get("signature")
-    if not isinstance(sig_bytes, bytes):
-        return False
+    ⛔ **Three defects left with the function this replaces**, and each had a
+    different cause:
 
-    pub_bytes = identity_data.get("public_key")
-    if not isinstance(pub_bytes, bytes):
-        return False
+    1. **F178.** The old pair collected candidates from a whole-tree scan
+       filtered on `sig.target == target_hash`, then compared `target` and
+       `signer` again before verifying. The comparisons can only refuse a
+       **genuine** signature — a relabel of P's own bytes at P's pointer read
+       as *"P did not sign"* — and can never admit a false one, which the math
+       already refuses.
+    2. **A single candidate.** `find_signature_by_signer` returns the *first*
+       match, so one decoy carried alongside an honest signature denied the
+       honest one (F159). `included` is outside the signed root, and at this
+       seat the order is the wire map's, so grinding a decoy that sorts first
+       is deterministic rather than a coin.
+    3. **A whole-tree scan is not a pointer read.** Any bound signature
+       anywhere counted, so a signature a caller was authorized to `put` at a
+       path of its own choosing was as good as one at the signer's pointer.
 
-    try:
-        public_key = public_key_from_bytes(pub_bytes)
-        return verify_signature(public_key, target_hash, sig_bytes)
-    except Exception:
-        return False
+    ``False`` is **not found**, never *the signer did not sign* — the caller's
+    own operation decides whether that is a refusal or a reason to fetch.
+    """
+    from entity_core.protocol.signature_binding import signed_by
+
+    if resolver is None:
+        resolver = make_peer_resolver(ctx)
+    if included is None:
+        included = _request_view(ctx)
+    return signed_by(
+        target_hash,
+        signer_hash,
+        resolver,
+        included=included,
+        entity_tree=ctx.emit_pathway.entity_tree,
+        content_store=ctx.emit_pathway.content_store,
+    )
 
 
 # =============================================================================
 # Signature validation (§4.1, §4.2)
 # =============================================================================
+
+
+#: Statements whose party-verification is already in progress on this stack.
+#: See :func:`verified_as_party` for why a guard is needed at all.
+_VERIFYING: ContextVar[frozenset] = ContextVar("_VERIFYING", default=frozenset())
+
+
+def verified_as_party(
+    statement: Entity,
+    party: bytes,
+    ctx: HandlerContext,
+    *,
+    included: Any = None,
+    resolver: PeerResolver | None = None,
+) -> bool:
+    """Is ``statement`` verified as ``party``'s statement?
+
+    > *"ATTESTATION's default `admissible`, **which is K-of-N under QUORUM
+    > §4.1 when that party is a quorum**."* (companion item 18)
+
+    A plain party signs for itself; a **quorum** signs K-of-N over its member
+    set. Both are *"verified as this party's statement"*, and conflating them
+    with the single-signature form refuses every quorum statement — because a
+    quorum has no key and no signature names it as `signer`.
+
+    ⚠ **The re-entrancy guard is not defensive clutter.** Resolving a quorum's
+    current signer set walks that quorum's own live update attestations, whose
+    `attesting` is the quorum — so asking *"is this update verified as the
+    quorum's?"* can ask for the signer set that the walk is in the middle of
+    resolving. On re-entry this falls back to the single-signature form, which
+    is what the code did before quorums were recognised here, so the fallback
+    is a known-good answer rather than a guess.
+    """
+    key = (statement.compute_hash(), bytes(party))
+    in_progress = _VERIFYING.get()
+    if key in in_progress:
+        return verify_specific_signer(
+            statement, party, ctx, included=included, resolver=resolver,
+        )
+
+    token = _VERIFYING.set(in_progress | {key})
+    try:
+        try:
+            from entity_handlers.quorum import current_signer_set, is_quorum_id
+
+            if is_quorum_id(party, ctx):
+                signers, threshold, _mode = current_signer_set(party, ctx)
+                from entity_handlers.quorum import verify_k_of_n_signatures
+
+                return verify_k_of_n_signatures(
+                    statement.compute_hash(), signers, threshold, ctx,
+                    included=included,
+                )
+        except Exception:  # noqa: BLE001 — not a quorum, or unresolvable
+            pass
+        return verify_specific_signer(
+            statement, party, ctx, included=included, resolver=resolver,
+        )
+    finally:
+        _VERIFYING.reset(token)
 
 
 def verify_attestation_signature(
@@ -258,13 +300,17 @@ def verify_attestation_signature(
     included: list[dict[str, Any]] | dict[bytes, dict[str, Any]] | None = None,
     resolver: PeerResolver | None = None,
 ) -> bool:
-    """Default single-sig validation per §4.1: validates that `att` is
-    signed by `att.attesting`. Locates the signature via the V7 invariant
-    pointer pattern (signer-relative `system/signature/{target_hex}`)."""
+    """§4.1 — is `att` its `attesting` party's statement?
+
+    Reads the signature through :func:`signed_by_signer`, and verifies over
+    **the hash the caller asks about** — `att`'s own content hash — never over
+    a `target` field a holder can rewrite (companion item 1). When `attesting`
+    is a quorum this is K-of-N (:func:`verified_as_party`).
+    """
     attesting = _normalize_hash(att.data.get("attesting"))
     if attesting is None:
         return False
-    return verify_specific_signer(
+    return verified_as_party(
         att, attesting, ctx, included=included, resolver=resolver,
     )
 
@@ -277,23 +323,144 @@ def verify_specific_signer(
     included: list[dict[str, Any]] | dict[bytes, dict[str, Any]] | None = None,
     resolver: PeerResolver | None = None,
 ) -> bool:
-    """Per §4.2: verify `att` carries a valid signature from
-    `expected_signer`. Used by consumers composing multi-sig topologies
-    (dual-sig, etc.) without baking multi-sig semantics into the
-    primitive."""
-    target_hash = att.compute_hash()
-    if included is None:
-        included = collect_signatures_for(ctx, target_hash)
-    if resolver is None:
-        resolver = make_peer_resolver(ctx)
+    """Per §4.2: is `att` ``expected_signer``'s statement?
 
-    sig = find_signature_by_signer(target_hash, expected_signer, included)
-    if sig is None:
-        return False
-    identity_data = resolver(expected_signer)
-    if identity_data is None:
-        return False
-    return _verify_one_signature(target_hash, expected_signer, sig, identity_data)
+    The key is the **expected** signer's (core C item 2a), never one a
+    signature entity names or carries.
+    """
+    return signed_by_signer(
+        ctx,
+        att.compute_hash(),
+        expected_signer,
+        included=included,
+        resolver=resolver,
+    )
+
+
+def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
+    """The signers a statement's own type entitles — companion §0.
+
+    > *"**The entitled signers are the set in effect for the statement**: for
+    > an attestation, its `attesting` party; when that party is a quorum, the
+    > signer set the quorum's specification says validates this statement,
+    > which for a superseding `quorum-publish` is the **previous** publish's
+    > `properties.signers` (`EXTENSION-QUORUM` §3.3), not the current set."*
+
+    ⭐ **This is the bound that lets a creating operation keep anything at
+    all.** Core C removed auto-binding because it wrote at paths the caller's
+    capability does not reach — a signature by any key the caller mints lands
+    in that key's namespace. A creating operation is different on both axes:
+    **who** is only the signers the statement's type entitles, which the
+    caller does not choose, and **what** is only signatures over the statement
+    the operation binds. So one statement brings at most its entitled signers'
+    signatures, and the growth is bounded by the capability to create
+    statements — the same bound as the statements themselves.
+
+    ⚠ **`keep` cannot tell an entitled signer from any other**, so the bound on
+    *who* is this function's and nobody else's.
+    """
+    data = att.data if isinstance(att.data, dict) else {}
+    attesting = _normalize_hash(data.get("attesting"))
+    if attesting is None:
+        return []
+
+    props = data.get("properties") if isinstance(data.get("properties"), dict) else {}
+    if props.get("kind") == "quorum-publish":
+        supersedes = _normalize_hash(data.get("supersedes"))
+        if supersedes is not None:
+            # ⭐ **The PREVIOUS publish's snapshot, not the current set**
+            # (QUORUM §3.3) — the set that validates *this* statement. A
+            # superseding publish signed by the set it installs would be a
+            # quorum authorising its own replacement.
+            previous = ctx.emit_pathway.content_store.get(supersedes)
+            if previous is not None:
+                prev_props = previous.data.get("properties") or {}
+                raw = prev_props.get("signers") or []
+                members = [
+                    h for h in (_normalize_hash(x) for x in raw) if h is not None
+                ]
+                if members:
+                    return members
+
+    # ⚠ **Whether `attesting` is a quorum is a question about the PARTY, not
+    # about the statement's kind.** Scoping this to `quorum-publish` kept
+    # nothing for an identity cert attested by a quorum — the K-of-N case that
+    # `EXTENSION-IDENTITY` is built on — because the entitled signers are the
+    # quorum's members and the only signer the attestation NAMES is the quorum.
+    try:
+        from entity_handlers.quorum import current_signer_set
+
+        members, _threshold, _mode = current_signer_set(attesting, ctx)
+        if members:
+            # The quorum itself stays in the set: a party may also sign
+            # directly, and `keep` cannot admit a signature that does not
+            # verify under the key it is given either way.
+            return [*members, attesting]
+    except Exception:  # noqa: BLE001 — not a quorum, or unresolvable. Either
+        # way the party the statement names is the only entitled signer, and a
+        # reader still verifies what it finds.
+        pass
+    return [attesting]
+
+
+def keep_entitled_signatures(
+    ctx: HandlerContext,
+    att: Entity,
+    *,
+    included: Any = None,
+) -> None:
+    """A creating operation keeps its statement's entitled signatures.
+
+    Companion items 2 and 23 `[MUST]`: *"`attestation:create` (and
+    `:supersede`, `:revoke`) keeps the signatures of the entitled signers
+    carried with it, **and nothing else**; a signature gathered after create is
+    kept by the operation that receives it."*
+
+    ⛔ **Call this AFTER the statement is bound.** `keep` answers `404
+    target_not_held` for a target the request merely carries, so keeping first
+    stores nothing and reports success. That ordering is also the rule for a
+    synced statement: *"the synced statement is bound before its signatures
+    are kept."*
+
+    ⚠ **This replaces IDENTITY §6.2's *signature ingestion*, which bound every
+    carried signature before validation ran.** That was the dispatcher's
+    removed auto-binding in a second place, with the same defect — the caller
+    chose both the entity and the signers — plus a `400
+    signature_path_conflict` arm on a code that now raises on no condition.
+    """
+    from entity_core.protocol.signature_binding import (
+        keep_signature,
+        signatures_over,
+    )
+
+    target = att.compute_hash()
+    carried: dict[bytes, dict[str, Any]] = {}
+    for source in (_request_view(ctx), included):
+        if isinstance(source, dict):
+            for key, value in source.items():
+                if isinstance(value, dict):
+                    carried[bytes(key) if isinstance(key, (bytes, bytearray)) else key] = value
+        elif isinstance(source, list):
+            for value in source:
+                if isinstance(value, dict):
+                    try:
+                        carried[Entity.from_dict(value).compute_hash()] = value
+                    except Exception:  # noqa: BLE001
+                        continue
+
+    resolver = make_peer_resolver(ctx)
+    pathway = ctx.emit_pathway
+    for signer in entitled_signers_for(ctx, att):
+        identity_data = resolver(signer)
+        if identity_data is None:
+            continue
+        for candidate in signatures_over(target, signer, carried):
+            outcome = keep_signature(
+                candidate, dict(identity_data), pathway.entity_tree,
+                pathway.content_store, is_held=pathway.is_held,
+            )
+            if outcome.ok:
+                break
 
 
 # =============================================================================
@@ -416,14 +583,52 @@ def _is_temporally_invalid(att: Entity, now: int) -> bool:
     return False
 
 
+#: ``admissible(att) -> bool`` — does this statement count at all?
+Admissible = Callable[[Entity], bool]
+
+
+def default_admissible(ctx: HandlerContext) -> Admissible:
+    """§4.3's default `admissible` — *the statement is verified as its
+    `attesting` party's* (§4.0's lookup).
+
+    > *"**The substrate does not choose the authority policy, and it never
+    > counts an unverified statement.**"*
+
+    A consumer MAY **narrow** this and never widen it: identity passes steps 1
+    and 4 of `identity_verify_cert`, a quorum consumer passes K-of-N. Narrowing
+    is safe because every narrowing still requires verification; widening would
+    reintroduce the hole below.
+    """
+    def admissible(att: Entity) -> bool:
+        return verify_attestation_signature(att, ctx)
+
+    return admissible
+
+
 def _is_self_revoked(
     att: Entity,
     ctx: HandlerContext,
     now: int,
     in_progress: frozenset[bytes],
+    admissible: Admissible,
 ) -> bool:
     """Self-revocation only — a non-self revoker is consumer-supplied
-    authority and not handled at this layer."""
+    authority and not handled at this layer.
+
+    ⛔ **A self-revocation now counts only if it is VERIFIED as
+    `att.attesting`'s statement** (companion item 15 `[MUST]`). The
+    `rev.attesting == att.attesting` test below is a **field comparison and
+    decides nothing on its own** — `attesting` is a field anyone can write, so
+    an unsigned revocation naming the right party killed the statement it
+    named.
+
+    ⚠ **And the consequence was worse than one dead certificate**, which is why
+    this is a security fix and not hygiene: a normative predecessor-revival rule
+    brings back what a revoked successor had superseded. So an unsigned
+    self-revocation of a successor **revives the rotated-away predecessor, and
+    its key.** Predecessor revival itself stays; only the party entitled to
+    revoke the successor can now trigger it.
+    """
     self_hash = att.compute_hash()
     self_attesting = _normalize_hash(att.data.get("attesting"))
     for rev in find_revocations_for(self_hash, ctx):
@@ -431,7 +636,13 @@ def _is_self_revoked(
             continue
         if rev.compute_hash() in in_progress:
             continue
-        if _is_live(rev, ctx, now, in_progress | {rev.compute_hash()}):
+        if not admissible(rev):
+            continue
+        if self_attesting is not None and not verify_specific_signer(
+            rev, self_attesting, ctx,
+        ):
+            continue
+        if _is_live(rev, ctx, now, in_progress | {rev.compute_hash()}, admissible):
             return True
     return False
 
@@ -441,13 +652,36 @@ def _is_terminally_dead(
     ctx: HandlerContext,
     now: int,
     in_progress: frozenset[bytes],
+    admissible: Admissible,
 ) -> bool:
     """Dead from expiration or self-revocation — supersession excluded."""
     if _is_temporally_invalid(att, now):
         return True
-    if _is_self_revoked(att, ctx, now, in_progress):
+    if _is_self_revoked(att, ctx, now, in_progress, admissible):
         return True
     return False
+
+
+def _entitled_to_supersede(
+    superseded: Entity, successor: Entity, ctx: HandlerContext,
+) -> bool:
+    """Is ``successor`` the statement of a party entitled to supersede?
+
+    > *"by default the superseded attestation's own `attesting` (as
+    > `:supersede`'s wrapper already requires, §6.2); a consumer names any
+    > other (QUORUM's previous signer set, §3.3)."*
+
+    ⚠ **Note which `attesting` is read: the SUPERSEDED one's.** A successor
+    verified as its *own* `attesting` is a correctly signed statement by
+    whoever made it — which is not the same as a statement by the party whose
+    certificate it claims to replace. Both checks are required and they are
+    different; running only the first is how *foreign supersession* kills a
+    statement (companion §4's row).
+    """
+    entitled = _normalize_hash(superseded.data.get("attesting"))
+    if entitled is None:
+        return False
+    return verified_as_party(successor, entitled, ctx)
 
 
 def _is_superseded(
@@ -455,18 +689,33 @@ def _is_superseded(
     ctx: HandlerContext,
     now: int,
     in_progress: frozenset[bytes],
+    admissible: Admissible,
 ) -> bool:
     """True iff some direct successor is itself non-terminally-dead, OR
-    a transitive descendant past a dead direct successor is."""
+    a transitive descendant past a dead direct successor is.
+
+    ⛔ **A successor counts only when it is ADMISSIBLE and entitled**
+    (companion item 15). §4.3's *"signature validation is not part of
+    liveness"* is deleted: an **unsigned** entity naming `supersedes: X`
+    killed X, which is a one-entity remote denial of any certificate whose
+    hash is public.
+
+    ⚠ **A non-admissible successor is skipped, not treated as dead**, and the
+    difference is load-bearing: *dead* would let the walk continue **past** it
+    to its own descendants, so a forged link in the middle of a chain would
+    still be able to carry a kill from below. Skipping it cuts the branch.
+    """
     self_hash = att.compute_hash()
     for s in find_attestations_with_supersedes(self_hash, ctx):
         sh = s.compute_hash()
         if sh in in_progress:
             continue
+        if not admissible(s) or not _entitled_to_supersede(att, s, ctx):
+            continue
         new_in_progress = in_progress | {sh}
-        if not _is_terminally_dead(s, ctx, now, new_in_progress):
+        if not _is_terminally_dead(s, ctx, now, new_in_progress, admissible):
             return True
-        if _is_superseded(s, ctx, now, new_in_progress):
+        if _is_superseded(s, ctx, now, new_in_progress, admissible):
             return True
     return False
 
@@ -476,10 +725,11 @@ def _is_live(
     ctx: HandlerContext,
     now: int,
     in_progress: frozenset[bytes],
+    admissible: Admissible,
 ) -> bool:
-    if _is_terminally_dead(att, ctx, now, in_progress):
+    if _is_terminally_dead(att, ctx, now, in_progress, admissible):
         return False
-    if _is_superseded(att, ctx, now, in_progress):
+    if _is_superseded(att, ctx, now, in_progress, admissible):
         return False
     return True
 
@@ -489,16 +739,55 @@ def is_attestation_live(
     ctx: HandlerContext,
     *,
     as_of: int | None = None,
+    admissible: Admissible | None = None,
 ) -> bool:
     """Per §4.3: composite check — not expired, not superseded by a live
-    descendant, not self-revoked. Self-revocation only at this layer;
-    consumers apply authority-revocation rules separately (§4.4).
+    admissible descendant, not self-revoked by an admissible revocation.
 
     `as_of` (epoch ms) supports time-traveling validation for cap-chain
     historical state.
+
+    ``admissible`` defaults to :func:`default_admissible`. ⚠ **The subject's
+    own signature is NOT checked here** — `att`'s liveness is a question about
+    what else exists, and `:create` deliberately does not validate a signature
+    (§6.1), so a consumer that wants *"is this a verified statement AND live"*
+    asks both questions. What item 15 rules is that the statements which
+    **change** the answer — a successor, a revocation — count only when
+    verified.
     """
     now = as_of if as_of is not None else _now_ms()
-    return _is_live(att, ctx, now, frozenset({att.compute_hash()}))
+    predicate = admissible if admissible is not None else default_admissible(ctx)
+    return _is_live(att, ctx, now, frozenset({att.compute_hash()}), predicate)
+
+
+def has_live_transitive_descendant(
+    att: Entity,
+    ctx: HandlerContext,
+    *,
+    as_of: int | None = None,
+    admissible: Admissible | None = None,
+) -> bool:
+    """§4.3's supersession limb on its own, with the same ``admissible``."""
+    now = as_of if as_of is not None else _now_ms()
+    predicate = admissible if admissible is not None else default_admissible(ctx)
+    return _is_superseded(
+        att, ctx, now, frozenset({att.compute_hash()}), predicate,
+    )
+
+
+def is_self_revoked(
+    att: Entity,
+    ctx: HandlerContext,
+    *,
+    as_of: int | None = None,
+    admissible: Admissible | None = None,
+) -> bool:
+    """§4.3's self-revocation limb on its own, with the same ``admissible``."""
+    now = as_of if as_of is not None else _now_ms()
+    predicate = admissible if admissible is not None else default_admissible(ctx)
+    return _is_self_revoked(
+        att, ctx, now, frozenset({att.compute_hash()}), predicate,
+    )
 
 
 # =============================================================================
@@ -536,6 +825,7 @@ def find_live_head(
     ctx: HandlerContext,
     *,
     as_of: int | None = None,
+    admissible: Admissible | None = None,
 ) -> Entity | None:
     """Per §5.3: walk supersedes-chain forward to the current live head.
     Returns the most recent live attestation in the chain, or None if
@@ -554,7 +844,10 @@ def find_live_head(
             candidates.append(s)
             queue.append(s)
 
-    alive = [c for c in candidates if is_attestation_live(c, ctx, as_of=as_of)]
+    alive = [
+        c for c in candidates
+        if is_attestation_live(c, ctx, as_of=as_of, admissible=admissible)
+    ]
     if not alive:
         return None
     return max(
@@ -566,36 +859,48 @@ def find_live_head(
 def default_find_authorizing(
     peer_hash: bytes,
     ctx: HandlerContext,
-) -> Entity | None:
-    """Per §5.1 (v1.1): returns the attestation that authorizes
-    `peer_hash` within the attestation graph, or None.
+    *,
+    admissible: Admissible | None = None,
+) -> list[Entity]:
+    """§5.1 — **every** admissible live head targeting ``peer_hash``, in
+    ascending `content_hash` order.
 
-    Per SI-1: the substrate stays signature-agnostic. Liveness does NOT
-    include signature validation. Consumers requiring signature-aware
-    authorization SHOULD pass a custom `find_authorizing_fn` that layers
-    topology-appropriate signature validation, OR validate via the
-    consumer's orchestration entry point (e.g., identity's
-    `identity_verify_cert`) downstream of the chain walk.
+    ⛔ **It used to return the LOWEST-HASH head alone, and that is a remote
+    denial of a genuine chain** (companion item 16 `[MUST]`). Any party able to
+    bind its **own correctly signed** attestation about a controller, with a
+    content hash below the genuine one, made that controller's chain fail —
+    because the walk committed to the lower hash and then could not terminate.
+    ⚠ **Verification alone does not stop that**, which is why item 16 is a
+    separate ruling from item 15: the attacker's attestation verifies
+    perfectly. **Only the existential walk stops it.**
 
-    Algorithm:
-    1. find_attestations_targeting(peer_hash, ...).
-    2. Filter to those that are live (per is_attestation_live).
-    3. Resolve each to its live head via find_live_head.
-    4. Tie-break by lowest content_hash when multiple distinct heads
-       remain (§5.1 normative).
+    §5.1's own note — *"liveness does NOT include signature validation …
+    consumers SHOULD pass a custom `find_authorizing_fn`"* — is deleted: the
+    default now verifies.
+
+    ⭐ **And the *multi-context peers* note is resolved rather than advised
+    around.** It said a consumer expecting a peer with several contexts SHOULD
+    filter by its own. With an existential walk, the walk through the wrong
+    identity simply does not terminate and the walk moves to the next
+    candidate.
+
+    The order is ascending `content_hash` so that two peers holding the same
+    graph try the candidates in the same order and agree on which chain they
+    return when more than one terminates.
     """
+    predicate = admissible if admissible is not None else default_admissible(ctx)
     candidates = find_attestations_targeting(peer_hash, lambda _a, _c: True, ctx)
     if not candidates:
-        return None
-
-    live = [att for att in candidates if is_attestation_live(att, ctx)]
-    if not live:
-        return None
+        return []
 
     heads: list[Entity] = []
     seen_hashes: set[bytes] = set()
-    for att in live:
-        head = find_live_head(att, ctx)
+    for att in candidates:
+        if not predicate(att):
+            continue
+        if not is_attestation_live(att, ctx, admissible=predicate):
+            continue
+        head = find_live_head(att, ctx, admissible=predicate)
         if head is None:
             continue
         h = head.compute_hash()
@@ -604,11 +909,7 @@ def default_find_authorizing(
         seen_hashes.add(h)
         heads.append(head)
 
-    if not heads:
-        return None
-    if len(heads) == 1:
-        return heads[0]
-    return min(heads, key=lambda a: a.compute_hash())
+    return sorted(heads, key=lambda a: a.compute_hash())
 
 
 def walk_attesting_chain(
@@ -618,44 +919,58 @@ def walk_attesting_chain(
     *,
     find_authorizing_fn: FindAuthorizingFn | None = None,
     max_depth: int = DEFAULT_MAX_DEPTH,
+    admissible: Admissible | None = None,
 ) -> list[Entity] | None:
-    """Per §5.1: walk back via `attesting` until `terminate_predicate`
-    matches. Returns [start, ..., terminating_attestation] or None when
-    the chain doesn't terminate within `max_depth`.
+    """§5.1: walk back via `attesting` until `terminate_predicate` matches.
 
-    The chain link is: each step, look up the attestation that
-    authorizes `current.attesting` itself (via `find_authorizing_fn`,
-    defaulting to `default_find_authorizing`). Consumers expecting
-    multi-context peers SHOULD pass a custom `find_authorizing_fn` that
-    filters by their own context (kind, storage path) — see §5.1
-    "Multi-context peers note".
+    > *"`walk_attesting_chain` tries them **in that order, depth-first, and
+    > returns the first chain that reaches `terminate_predicate`** … **A chain
+    > is valid if one exists; the walk does not get to pick a candidate that
+    > cannot terminate.**"*
+
+    Returns `[start, …, terminating_attestation]`, or ``None`` when no chain
+    terminates within ``max_depth``.
+
+    ⚠ **The visited set is per-branch, not global.** A hash already on the
+    *current* path is a cycle and cuts that branch; a hash reached on an
+    abandoned branch must stay available, because two candidates can
+    legitimately share an ancestor and a global set would make the second
+    branch look cyclic. That distinction is the one a breadth-first rewrite of
+    this loses.
     """
+    predicate = admissible if admissible is not None else default_admissible(ctx)
     if find_authorizing_fn is None:
-        find_authorizing_fn = default_find_authorizing
+        def find_authorizing_fn(  # noqa: E306 — the default, inline
+            peer_hash: bytes, c: HandlerContext,
+        ) -> list[Entity]:
+            return default_find_authorizing(peer_hash, c, admissible=predicate)
 
-    chain: list[Entity] = [start]
-    current = start
-    visited: set[bytes] = {current.compute_hash()}
-    depth = 0
-
-    while depth < max_depth:
+    def _walk(
+        current: Entity, chain: list[Entity], on_path: frozenset[bytes],
+        depth: int,
+    ) -> list[Entity] | None:
         if terminate_predicate(current, ctx):
             return chain
+        if depth >= max_depth:
+            return None
         attesting = _normalize_hash(current.data.get("attesting"))
         if attesting is None:
             return None
-        parent = find_authorizing_fn(attesting, ctx)
-        if parent is None:
-            return None
-        h = parent.compute_hash()
-        if h in visited:
-            return None  # cycle
-        visited.add(h)
-        chain.append(parent)
-        current = parent
-        depth += 1
+        parents = find_authorizing_fn(attesting, ctx)
+        if isinstance(parents, Entity):  # a consumer hook returning one
+            parents = [parents]
+        for parent in parents or []:
+            h = parent.compute_hash()
+            if h in on_path:
+                continue  # a cycle on THIS branch
+            found = _walk(
+                parent, [*chain, parent], on_path | {h}, depth + 1,
+            )
+            if found is not None:
+                return found
+        return None
 
-    return None
+    return _walk(start, [start], frozenset({start.compute_hash()}), 0)
 
 
 # =============================================================================
@@ -904,7 +1219,14 @@ __all__ = [
     "FindAuthorizingFn",
     # Resolver / sig helpers (consumer-reusable)
     "make_peer_resolver",
-    "collect_signatures_for",
+    "signed_by_signer",
+    "verified_as_party",
+    "Admissible",
+    "default_admissible",
+    "has_live_transitive_descendant",
+    "is_self_revoked",
+    "entitled_signers_for",
+    "keep_entitled_signatures",
     # Validators
     "verify_attestation_signature",
     "verify_specific_signer",

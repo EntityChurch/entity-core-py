@@ -284,6 +284,7 @@ class InternalHook(Protocol):
 # Import storage classes after other definitions to avoid circular imports
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
+from entity_core.storage.retention import Retentions
 
 
 def _pattern_matches(pattern: str, uri: str) -> bool:
@@ -362,6 +363,11 @@ class EmitPathway:
         """
         self._content_store = content_store
         self._entity_tree = entity_tree
+        # *Held* — core §6.2's input to `system/signature:keep` (C item 3c).
+        # A binding plus the declared retentions, and NOT content-store
+        # presence: collection is implementation-defined, so a presence test
+        # makes two conformant peers answer one `keep` `200` and `404`.
+        self._retentions = Retentions()
         self._subscriptions: list[_Subscription] = []
         self._internal_hooks: list[_InternalHookEntry] = []
         # Cascade depth: shared counter per SYSTEM-COMPOSITION §3.1
@@ -376,6 +382,25 @@ class EmitPathway:
         # Per SYSTEM-COMPOSITION §3.4: supplementary mechanism to prevent
         # chain_id from accumulating N×32 total depth across N peers.
         self._chain_cascade_depth: dict[str, int] = {}
+
+    @property
+    def retentions(self) -> Retentions:
+        """The peer's declared retentions. See :mod:`entity_core.storage.retention`."""
+        return self._retentions
+
+    def is_held(self, content_hash: bytes) -> bool:
+        """Is this entity **held** — core §6.2's sense, and only that one.
+
+        Bound at a path in this peer's tree, or retained by an effect a
+        specification declares. Content in the store for no declared reason is
+        not held, and neither is anything a request merely carried.
+        """
+        if not content_hash:
+            return False
+        target = bytes(content_hash)
+        if self._entity_tree.paths_for_hash(target):
+            return True
+        return self._retentions.is_retained(target)
 
     # Cascade depth thresholds per SYSTEM-COMPOSITION §3.2
     SUBSCRIPTION_SUPPRESS_DEPTH = 8

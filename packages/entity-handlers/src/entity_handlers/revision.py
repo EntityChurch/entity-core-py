@@ -712,10 +712,26 @@ def _is_reserved(uri: str) -> bool:
     an overwrite, so without this skip a checkout across a marker would
     **fail the whole operation** rather than leave the subtree alone — the
     difference between "excluded" and "refused".
-    """
-    from entity_core.storage.reserved import is_grow_only
 
-    return is_grow_only(uri)
+    ⛔ **Under post-`0.8.3.30` C the REASON above is withdrawn and the rule
+    is not, so the exclusion stands and the gap is filed.** There is no
+    permanence at a pointer to displace, and the companion's TREE §5.4 note
+    says in terms that *"a merge is a write under the caller's capability; it
+    does not verify a signature it writes at an invariant pointer, and it does
+    not need to — a reader verifies what it reads there. Two peers can hold
+    different entities at one pointer that both verify … and that is not a
+    disagreement about what was signed."* That removes every argument rev 6
+    #10 gave. But rev 6 #10 is landed normative text and C amends §3.3, §3.5,
+    §6.2, §6.5, §6.8 and §7.3 without touching it, so withdrawing it here
+    would be settling a spec question locally. Filed as `SA-PY-100`; the
+    conservative read is kept until it is ruled.
+
+    ⚠ **Four of the five reserved subtrees are already gone** (revisions
+    12/14), so the signature pointers are the whole of this set now.
+    """
+    from entity_core.utils.path import is_invariant_signature_path
+
+    return is_invariant_signature_path(uri)
 
 
 def _apply_bindings_to_tree(

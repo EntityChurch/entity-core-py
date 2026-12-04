@@ -245,9 +245,8 @@ def verify_response(
     for sig_data in signatures:
         if sig_data.get("signer") != identity_hash:
             continue
-        algorithm = sig_data.get("algorithm")
-        if algorithm is not None and algorithm != key_type:
-            continue
+        # `algorithm` is not read: the field is removed (C item 7a) and the
+        # verifier is dispatched from `identity_hash`'s own `key_type`.
         sig_bytes = sig_data.get("signature")
         if not isinstance(sig_bytes, (bytes, bytearray)):
             continue

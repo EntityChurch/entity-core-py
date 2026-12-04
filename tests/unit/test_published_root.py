@@ -583,22 +583,31 @@ class TestTheSignatureIsBoundBeforeTheHead:
                 "consumer served this head cannot verify it"
             )
 
-    def test_the_source_emits_the_signature_before_the_head(self):
-        """Structural: two correct-looking emits read fine in either order.
+    def test_the_source_keeps_the_signature_before_the_head_and_releases(self):
+        """Structural: three correct-looking statements read fine in any order.
 
         A behavioural row alone does not protect this — someone tidying the
-        two adjacent `emit(...)` calls reintroduces the window, and the
-        cascade-timing row is the only thing that would catch it. Pin the
-        order at the source so the reason survives the refactor.
+        adjacent calls reintroduces the window, and the cascade-timing row is
+        the only thing that would catch it. Pin the order at the source so the
+        reason survives the refactor.
+
+        ⭐ **Three statements now, not two, and the third is the one that is
+        easiest to lose.** `keep` refuses a target that is not held, and the
+        published-root is deliberately not bound yet — so the order is retain,
+        keep, bind, **release**. A missing release holds the root for the
+        peer's lifetime, and nothing observable fails.
         """
         import inspect
 
         from entity_core.peer.peer import Peer
 
         src = inspect.getsource(Peer.publish_root)
-        sig_at = src.index("published_root_signature_path(")
+        retain_at = src.index("retentions.retain(")
+        keep_at = src.index("keep_signature(")
         head_at = src.index('emit_pathway.emit("system/peer/published-root"')
-        assert sig_at < head_at, (
-            "publish_root must bind the signature before the head "
-            "(see the ORDER IS LOAD-BEARING comment at the call site)"
+        release_at = src.index("retentions.release(")
+        assert retain_at < keep_at < head_at < release_at, (
+            "publish_root must retain the root, keep its signature, bind the "
+            "head, then release (see the ORDER IS LOAD-BEARING comment at the "
+            "call site)"
         )

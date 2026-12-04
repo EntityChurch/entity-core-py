@@ -827,6 +827,26 @@ CAPABILITY_HANDLER_MANIFEST = build_handler_manifest(
     },
 )
 
+SIGNATURE_HANDLER_MANIFEST = build_handler_manifest(
+    name="signature",
+    pattern="system/signature",
+    operations={
+        # Core §6.2 (post-`0.8.3.30` C item 3c) — the one operation through
+        # which a party other than the peer stores a signature.
+        "keep": {
+            "input_type": "system/signature/keep-request",
+            "output_type": "system/signature/keep-result",
+        },
+    },
+    # ⛔ **No `internal_scope`, and that is the rule rather than an omission.**
+    # C item 3c: *"The store at the pointer is the peer's own write, made under
+    # `keep`'s contract (§6.8, peer-level writes), so **no grant over any
+    # `system/signature/` path is issued for it, to this handler or to any
+    # other.**"* A declared scope here would become a handler grant over
+    # `/*/system/signature/*` — a write into every namespace that verifies
+    # nothing, which is what auto-binding was removed for.
+)
+
 SUBSTITUTE_HTTP_HANDLER_MANIFEST = build_handler_manifest(
     name="substitute-http",
     pattern="system/substitute/http",
@@ -1005,6 +1025,7 @@ ALL_HANDLER_MANIFESTS = [
     TREE_HANDLER_MANIFEST,
     HANDLERS_HANDLER_MANIFEST,  # V7 §6.2 system/handler register/unregister
     CAPABILITY_HANDLER_MANIFEST,  # V7 §6.2 system/capability request/delegate/revoke
+    SIGNATURE_HANDLER_MANIFEST,  # V7 §6.2 system/signature keep (post-0.8.3.30 C)
     CONTINUATION_HANDLER_MANIFEST,  # V7.8 continuation handler
     INBOX_HANDLER_MANIFEST,  # V7.8 inbox handler
     SUBSCRIPTION_HANDLER_MANIFEST,

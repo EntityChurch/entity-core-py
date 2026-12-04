@@ -440,3 +440,33 @@ def invariant_signature_path(signer_peer_id: str, target_hash: bytes) -> str:
     hex is lowercase and includes the format-code prefix.
     """
     return f"{signer_peer_id}/system/signature/{target_hash.hex()}"
+
+
+#: The segment that makes a path an invariant signature pointer. Keyed by
+#: target hash under a *signer's* namespace rather than sitting under one fixed
+#: prefix, hence a segment test rather than a prefix test.
+SIGNATURE_POINTER_SEGMENT = "system/signature/"
+
+
+def is_invariant_signature_path(uri: str) -> bool:
+    """Is ``uri`` an invariant signature pointer?
+
+    ⚠ **A pure PATH test, carrying no permanence and no write rule.** Both are
+    withdrawn (post-`0.8.3.30` C items 1 and 6): nothing is permanent at a
+    pointer, a write under `system/signature/` is governed by capability like
+    any other path, and `400 signature_path_conflict` raises on no condition.
+    This predicate exists for the one caller that still needs to *recognise* a
+    pointer — `EXTENSION-REVISION`'s checkout/revert/merge exclusion — and
+    replaced a module whose name asserted the rules that are gone.
+
+    Takes a normalized or peer-relative URI. The test is on **segment
+    boundaries**, so a sibling subtree whose name merely starts with
+    `system/signature` does not inherit it.
+    """
+    if not uri:
+        return False
+    normalized = uri.strip("/")
+    return (
+        normalized.startswith(SIGNATURE_POINTER_SEGMENT)
+        or f"/{SIGNATURE_POINTER_SEGMENT}" in f"/{normalized}"
+    )

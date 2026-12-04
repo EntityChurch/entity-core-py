@@ -31,12 +31,81 @@ deleting the thing.**
 
 ---
 
+## SA-PY-100 — `EXTENSION-REVISION`'s signature-pointer exclusion has lost every argument for it, and core C does not amend the rule
+
+**Status:** open — filed 2026-10-29, built conservatively (the exclusion stands).
+
+**Sources.** Core post-`0.8.3.25` revision 6 item #10 (rust's A-1, widened by arch);
+`PROPOSAL-POST-0.8.3.30-C` §2 items 1 and 6; the extension companion's item 14
+(`EXTENSION-TREE` §5.4, informative).
+
+### The collision, in four lines
+
+1. Revision 6 #10 says checkout, revert and merge **exclude every reserved subtree** — the
+   four revocation stores *"and the signature slots"* — and leave each as it is.
+2. Its stated reason is permanence: *"a checkout that restored an older slot would displace a
+   verified binding (S-10)."* And arch widened it past rust's signature-only scope precisely
+   so that *"a merge cannot bind the other branch's signatures, and two peers would then hold
+   different slots after the same merge."*
+3. **C withdraws both halves of that reason.** There is no permanence at a pointer to
+   displace, and the companion's §5.4 note says in terms that a merge *"does not verify a
+   signature it writes at an invariant pointer, and it does not need to … Two peers can hold
+   different entities at one pointer that both verify … and that is not a disagreement about
+   what was signed."*
+4. **But C amends §3.3, §3.5, §6.2, §6.5, §6.8 and §7.3, and does not touch revision 6 #10.**
+   Four of its five reserved subtrees already went at revisions 12/14, so the signature
+   pointers are the whole of the set now — an exclusion whose only member is governed by a
+   rule that no longer exists.
+
+### What we did
+
+**Kept the exclusion**, and moved the path predicate it needs out of the module whose name
+asserted the withdrawn rules (`storage/reserved.py`, deleted) into
+`utils/path.py::is_invariant_signature_path`, which carries no permanence and no write rule.
+Withdrawing a landed normative rule because its justification evaporated is settling a spec
+question locally, which is the thing this file exists instead of.
+
+### What upstream could rule
+
+1. **Withdraw revision 6 #10's signature-pointer member**, leaving the item with no members
+   and retiring it. Cheapest, and it is what C's own reasoning implies.
+2. **Keep it with a new reason.** There may be one — a revision operation that rewrites a
+   pointer is a write a reader will verify anyway, but it is also a write *the revision
+   caller* makes into another peer's namespace, which is the shape item 3 removed
+   auto-binding for. If that is the reason, it is worth stating, because it is a different
+   argument from the one the item carries.
+3. **Route it through `keep`.** A revision operation that wants to restore a pointer could
+   `keep` the signature instead of binding it, which verifies first and refuses an unheld
+   target — consistent with companion item 6's `[MUST]` that *every* pointer write goes
+   through `keep`, which arguably already settles this and simply has not been read against
+   revision 6 #10.
+
+**(3) is our reading of what the companion already requires**, and we would adopt it the day
+it is confirmed. We have no stake beyond wanting one answer rather than two.
+
+---
+
 ## SA-PY-99 — a slot binds a signature by key, the read recipe checks it by hash, and `signer` is not in the signed bytes
 
-**Status:** open — **not ours, and not filed by us.** `entity-core-keystone` found it and
-routed it as **F173** (`ROUTING-2026-10-21-a` §4, to arch); arch has not ruled, and the
-operator's direction is that the current cycle closes first. Logged here because it is live at
-this seat, it is reachable, and the next session must not re-derive it.
+**Status:** ⭐ **CLOSED 2026-10-29 by `PROPOSAL-POST-0.8.3.30-C`, and closed by DELETING the
+mechanism rather than by ruling the question.**
+
+This asked which of two readings of a signature slot was right. C's answer is that the slot
+is not a thing: there is no write rule, no held pointer, no permanence, and **nothing compares
+a field at a pointer at all**. So *"`signer` is not in the signed bytes"* stops being a
+problem to mitigate and becomes the reason no reader may act on it — a relabel at B's pointer
+simply **is** B's signature over H.
+
+⚠ **Third time a filing of ours has been answered by a deletion**, and the pattern this file
+already names held again: *the hole was in a mechanism nobody had designed whole.* Three
+drafts of *fix what a pointer may hold* each closed one free field and the next review found
+another. The question worth asking earlier was not *which field is normative* but *why does a
+pointer decide anything*.
+
+Adopted in the commit that built C and D (`feat(signature,c,d)!`). Historical text follows.
+
+**Originally filed as:** open — **not ours, and not filed by us.** `entity-core-keystone`
+found it and routed it as **F173** (`ROUTING-2026-10-21-a` §4, to arch).
 
 **Sources.** `ENTITY-CORE-PROTOCOL` §3.5 (*Signature storage*, and the *"did B sign H?"* read
 recipe) and §6.5 (*Signature binding*); `system/signature`'s four members.

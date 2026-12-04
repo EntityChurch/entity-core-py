@@ -2512,7 +2512,25 @@ class TestRevokeAttestation:
         # non-live; it's not unbound).
         target_full = ctx.pathway.entity_tree.normalize_uri(target_path)
         assert ctx.pathway.entity_tree.get(target_full) == att.compute_hash()
-        # Liveness predicate now returns False (self-revocation fires).
+        # ⛔ **The revocation does not count until it is SIGNED** (companion
+        # item 15 `[MUST]`), and this row asserted the opposite: *"liveness
+        # predicate now returns False (self-revocation fires)."*
+        #
+        # It fired on a field. `rev.attesting == att.attesting` locates a
+        # revocation and decides nothing on its own, so an unsigned entity
+        # naming the right party killed any certificate whose hash is public —
+        # and because a normative predecessor-revival rule brings back what a
+        # revoked successor superseded, an unsigned revocation of a successor
+        # **revives the rotated-away predecessor and its key.**
+        #
+        # The handler deliberately mints the revocation **unsigned** and
+        # returns its hash so the caller can sign it (the result field is
+        # named for that: *"downstream callers re-sign / verify against
+        # it"*). So the two states are now observable separately, and both
+        # are asserted.
+        assert is_attestation_live(att, ctx.handler) is True
+
+        _bind_signature(ctx.pathway, ctrl_kp, ctrl_h, revocation_hash)
         assert is_attestation_live(att, ctx.handler) is False
 
     def test_revoke_carries_reason_into_revocation_props(self):

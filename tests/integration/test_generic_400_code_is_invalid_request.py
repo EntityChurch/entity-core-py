@@ -69,7 +69,12 @@ SECTION_3_3_SPECIFIC_400 = frozenset(
         "invalid_params",
         "unexpected_params",
         "chain_depth_exceeded",
-        "signature_path_conflict",
+        # ⛔ **`signature_path_conflict` LEFT the set** (post-`0.8.3.30` C item
+        # 6: *"removed from the code set. No condition raises it."*) and
+        # `signature_unverified` joined it (item 3c, `system/signature:keep`).
+        # The two moves are one change: the write rule that raised the first
+        # is replaced by the operation that raises the second.
+        "signature_unverified",
     }
 )
 

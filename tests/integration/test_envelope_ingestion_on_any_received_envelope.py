@@ -235,9 +235,17 @@ class TestTheRuleIsStatedOverEnvelopesNotSurfaces:
 
     def test_one_sink_serves_every_receipt_point(self):
         """`Peer.ingest_received_envelope` is the single implementation, and
-        it runs BOTH steps. A second copy that stores without binding is the
-        half-fix; a second copy that does both is the two-representations
-        bug waiting for the two to drift.
+        it runs BOTH steps. A second copy that stores without keeping is the
+        half-fix; a second copy that does both is the two-representations bug
+        waiting for the two to drift.
+
+        ⚠ **The second step changed its name and narrowed its scope.** It was
+        `_bind_envelope_signatures`, which bound every carried signature at
+        its signer's pointer — post-`0.8.3.30` C item 3 removes that bullet,
+        because it wrote into any namespace the caller could mint a key for.
+        What is left is the one row the core still owes (§3a, §3b): the holder
+        of a capability keeps its **links'** signatures while it holds the
+        capability. Same sink, same two steps, a much smaller second one.
         """
         import inspect
 
@@ -245,8 +253,8 @@ class TestTheRuleIsStatedOverEnvelopesNotSurfaces:
 
         src = inspect.getsource(Peer.ingest_received_envelope)
         assert "_store_included_entities" in src
-        assert "_bind_envelope_signatures" in src, (
-            "the shared ingestion sink no longer binds signatures at the "
-            "§3.5 invariant pointer — storing alone leaves them unreachable "
-            "to chain-bundle collection"
+        assert "_keep_received_capability_chains" in src, (
+            "the shared ingestion sink no longer keeps a held capability's "
+            "link signatures — storing alone leaves them unreachable to "
+            "chain-bundle collection, which resolves them at the pointer"
         )

@@ -84,7 +84,25 @@ PRESENTATION_PACKAGES = {"entity_cli"}
 # with the generic `with_handler()` / `with_extension()` hooks and no knowledge
 # of its own extensions' names.
 UPWARD_IMPORT_LEDGER: dict[tuple[str, str, str], int] = {
-    ("entity_core", "entity_handlers", "peer/builder.py"): 35,
+    # ⚠ **36, up from 35, and the bump is argued rather than nudged.** The
+    # ledger is a ratchet — it may shrink, never grow — and this entry grew by
+    # one when `with_signature_handler()` landed for core §6.2's
+    # `system/signature:keep` (post-`0.8.3.30` C item 3c).
+    #
+    # The collision is between two of this repo's own rules, and neither is
+    # wrong: *Adding a handler requires a `with_X_handler()` method on
+    # `PeerBuilder` and that method called from `with_all_handlers()`* — and
+    # `PeerBuilder` lives in `entity-core`, so a standard handler cannot be
+    # registered without one more function-local import of `entity_handlers`
+    # in this file. Every one of the 35 before it is the same shape, in the
+    # same file, retired by the same build-order step.
+    #
+    # So this is a 36th instance of an already-ledgered class, not a new kind
+    # of violation, and it is recorded here rather than quietly accommodated.
+    # The alternative — registering the handler outside `with_all_handlers()` —
+    # would keep the number flat and make the handler invisible to every peer
+    # the gate measures, which is the worse of the two.
+    ("entity_core", "entity_handlers", "peer/builder.py"): 36,
     ("entity_core", "entity_handlers", "peer/peer.py"): 2,
 }
 

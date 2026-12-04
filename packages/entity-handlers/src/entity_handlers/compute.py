@@ -44,6 +44,11 @@ from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.utils.ecf import ecf_encode, is_hash_ref
+from entity_handlers._chain_proof import (
+    effect_at,
+    keep_callers_chain,
+    release_chain_proof,
+)
 from entity_handlers._common import require_single_resource_target
 
 if TYPE_CHECKING:
@@ -3803,6 +3808,26 @@ async def _handle_install(
     )
     ep.emit(subgraph_path, subgraph_entity, EmitContext(source="handler"))
 
+    # ⭐ **Stored authority keeps its CHAIN, not just its leaf** — companion
+    # item 20 `[MUST]`, which names §3.3 by name: *"**stores only the leaf**
+    # (`ctx.content_store.put(ctx.caller_capability)`), and §7.2
+    # re-evaluation dispatches through `verify_request`, which needs the
+    # chain."*
+    #
+    # ⛔ **So a re-evaluation of a delegated installation verified at nobody.**
+    # The leaf above resolves, its `parent` does not, and the chain walk reads
+    # that as revoked. Invisible in process, where the install and the
+    # re-evaluation share one store either way, and invisible to any row whose
+    # fixture persists the chain itself.
+    #
+    # The links are retained under this installation's effect, so **the
+    # authority ends at §3.4's uninstall** and its signatures last exactly
+    # that long. Keeping the signature before the subgraph binds would answer
+    # `404 target_not_held`, so this is after the emit.
+    keep_callers_chain(
+        handler_ctx, effect_at(handler_ctx, "compute", subgraph_path),
+    )
+
     # Phase 4: Register dependencies (relative paths resolved against root_path)
     tree_deps = walk_tree_lookups(expression, eval_ctx, root_path)
     dep_entry = DepEntry(expression_uri=root_path, subgraph_path=subgraph_path)
@@ -3879,6 +3904,11 @@ async def _handle_uninstall(
         ep.entity_tree.normalize_uri(subgraph_path),
     )
     ep.entity_tree.remove(subgraph_path)
+    # §3.4 is the event that ends a compute installation's authority
+    # (companion item 20), so its retention of the caller's chain ends here.
+    release_chain_proof(
+        handler_ctx, effect_at(handler_ctx, "compute", subgraph_path),
+    )
 
     return {"status": 200, "result": {"type": "system/protocol/status", "data": {"status": "ok"}}}
 

@@ -216,13 +216,19 @@ def create_signature_entity(
         type="system/signature",
         data={
             "target": target_hash,  # V4: bytes
-            # V7 v7.67 Phase 2 — algorithm tracks the signing keypair's actual
-            # key_type, not a hardcoded "ed25519". The cap-chain verifier
-            # cross-checks this against the granter's system/peer.key_type
-            # (see capability/grant_signing.py); a stale literal here is what
-            # makes an Ed448 peer's grants self-verify as
-            # unsupported_signature_algorithm.
-            "algorithm": keypair.key_type,
+            # ⛔ **`algorithm` is GONE from `system/signature`** (core §3.5,
+            # post-`0.8.3.30` C item 7a). The verifier is the SIGNER'S
+            # `key_type`, which the signer's identity binds — and the
+            # signature does not cover this field, so anyone holding the
+            # entity can rewrite it. Any behaviour keyed to it is behaviour a
+            # third party controls (F174). It was kept as an ignored field for
+            # one draft and a reference build acted on it anyway, which is why
+            # the field is removed rather than deprecated: *"a field no reader
+            # may act on is kept only as a trap."*
+            #
+            # A received `system/signature` that still carries the member is
+            # decoded under the core's MUST-ignore rule for unknown members,
+            # and nothing reads it.
             "signature": signature,  # V4: raw bytes
             "signer": signer_identity_hash,  # V4: bytes - content hash of identity entity
         },

@@ -699,15 +699,34 @@ def _register_data(target_peer_id, name, *, transports=None, requested_ttl=None,
     }
 
 
-def _sign_into_store(peer, signer_kp, req_type, data):
-    """Place a layer-1 signature over Entity(req_type, data) by ``signer_kp``
-    into the content store, with the signer's identity — the shape that arrives
-    in the request envelope's ``included``."""
+def _carry_proof(peer, signer_kp, req_type, data):
+    """The layer-1 ownership proof, in the shape it actually arrives in.
+
+    ⛔ **This was `_sign_into_store`, and its own docstring said *"the shape
+    that arrives in the request envelope's `included`"* while it put the
+    signature in the CONTENT STORE.** Companion item 11 `[MUST]`: *"the
+    ownership proof travels with the request, and the issuer reads it from
+    `included` only."* An issuer holds no request before it arrives, so a
+    proof it finds anywhere else got there by a write under
+    `system/signature/` that core C says a peer SHOULD NOT grant — and an
+    issuer that read two roads would accept a request another issuer refuses.
+
+    ⚠ **So every row in this file was exercising a road the rule removes**, and
+    the fixture's own comment is what made that invisible. A fixture that says
+    it is the wire shape and is not is worth more than one defect.
+
+    The signer's **identity** still goes into the content store: only the
+    signature is `included`-only, because a public key is not a secret and
+    resolving one locally cannot forge anything.
+    """
     rh = Entity(type=req_type, data=data).compute_hash()
     identity = create_identity_entity(signer_kp)
     peer.content_store.put(identity)
     sig = create_signature_entity(signer_kp, rh, identity.compute_hash())
-    peer.content_store.put(sig)
+    return {
+        identity.compute_hash(): identity.to_dict(),
+        sig.compute_hash(): sig.to_dict(),
+    }
 
 
 @pytest.mark.asyncio
@@ -715,8 +734,8 @@ async def test_reg_register_no_policy_disabled(peer):
     """A curated/static registry (no issuer-policy) rejects live registration."""
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "billslab.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    r = await _call(peer, "register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
     assert r["status"] == 403
     assert r["result"]["data"]["code"] == "registration_disabled"
 
@@ -730,8 +749,8 @@ async def test_reg_register_proof_1(peer):
     attacker_kp = Keypair.generate()
     # Request claims reg_kp's peer-id but is signed by the attacker.
     data = _register_data(reg_kp.peer_id, "billslab.com")
-    _sign_into_store(peer, attacker_kp, "system/registry/register-request", data)
-    r = await _call(peer, "register-request", data)
+    _proof = _carry_proof(peer, attacker_kp, "system/registry/register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
     # 401: layer-1 is authentication (proof of key control), so a failure there
     # is "you did not prove it", not "policy says no" (403 not_entitled).
     assert r["status"] == 401
@@ -749,7 +768,7 @@ async def test_reg_register_wholly_unsigned_rejected_401(peer):
     _emit_issuer_policy(peer, "open")
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "unsigned.com")
-    # deliberately no _sign_into_store
+    # deliberately no proof carried — that is the whole test
     r = await _call(peer, "register-request", data)
     assert r["status"] == 401
     assert r["result"]["data"]["code"] == "signature_invalid"
@@ -765,9 +784,9 @@ async def test_reg_register_open_issues_and_resolves(peer):
     _peerissued_config(peer, peer.keypair)  # the registry resolves its own names
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "billslab.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
 
-    r = await _call(peer, "register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
     assert r["status"] == 200
     assert r["result"]["type"] == "system/registry/register-result"
     assert r["result"]["data"]["status"] == "bound"
@@ -785,12 +804,12 @@ async def test_reg_register_open_name_taken(peer):
     _emit_issuer_policy(peer, "open")
     first_kp, second_kp = Keypair.generate(), Keypair.generate()
     d1 = _register_data(first_kp.peer_id, "shared.com")
-    _sign_into_store(peer, first_kp, "system/registry/register-request", d1)
-    assert (await _call(peer, "register-request", d1))["status"] == 200
+    _proof = _carry_proof(peer, first_kp, "system/registry/register-request", d1)
+    assert (await _call(peer, "register-request", d1, included=_proof))["status"] == 200
 
     d2 = _register_data(second_kp.peer_id, "shared.com")
-    _sign_into_store(peer, second_kp, "system/registry/register-request", d2)
-    r = await _call(peer, "register-request", d2)
+    _proof = _carry_proof(peer, second_kp, "system/registry/register-request", d2)
+    r = await _call(peer, "register-request", d2, included=_proof)
     assert r["status"] == 409
     assert r["result"]["data"]["code"] == "name_taken"
 
@@ -806,15 +825,15 @@ async def test_reg_register_policy_1(peer):
 
     # Outsider → not_entitled.
     d_out = _register_data(outsider_kp.peer_id, "denied.com")
-    _sign_into_store(peer, outsider_kp, "system/registry/register-request", d_out)
-    r_out = await _call(peer, "register-request", d_out)
+    _proof = _carry_proof(peer, outsider_kp, "system/registry/register-request", d_out)
+    r_out = await _call(peer, "register-request", d_out, included=_proof)
     assert r_out["status"] == 403
     assert r_out["result"]["data"]["code"] == "not_entitled"
 
     # Allow-listed → issued + resolvable.
     d_in = _register_data(listed_kp.peer_id, "allowed.com")
-    _sign_into_store(peer, listed_kp, "system/registry/register-request", d_in)
-    r_in = await _call(peer, "register-request", d_in)
+    _proof = _carry_proof(peer, listed_kp, "system/registry/register-request", d_in)
+    r_in = await _call(peer, "register-request", d_in, included=_proof)
     assert r_in["status"] == 200
     resolved = (await _call(peer, "resolve", {"name": "allowed.com"}))["result"]["data"]
     assert resolved["status"] == "resolved"
@@ -828,12 +847,12 @@ async def test_reg_register_name_constraints(peer):
     _emit_issuer_policy(peer, "open", name_constraints="*.lab")
     reg_kp = Keypair.generate()
     bad = _register_data(reg_kp.peer_id, "billslab.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", bad)
-    assert (await _call(peer, "register-request", bad))["result"]["data"]["code"] == "not_entitled"
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", bad)
+    assert (await _call(peer, "register-request", bad, included=_proof))["result"]["data"]["code"] == "not_entitled"
 
     good = _register_data(reg_kp.peer_id, "bills.lab")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", good)
-    assert (await _call(peer, "register-request", good))["status"] == 200
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", good)
+    assert (await _call(peer, "register-request", good, included=_proof))["status"] == 200
 
 
 @pytest.mark.asyncio
@@ -843,10 +862,10 @@ async def test_reg_register_replay_1(peer):
     _emit_issuer_policy(peer, "open")
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "billslab.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
 
-    assert (await _call(peer, "register-request", data))["status"] == 200
-    replay = await _call(peer, "register-request", data)
+    assert (await _call(peer, "register-request", data, included=_proof))["status"] == 200
+    replay = await _call(peer, "register-request", data, included=_proof)
     # R-1: **409**, not 403. A repeat is a state conflict — the receiver
     # already holds a record of this request — which is the class S-5 gives
     # `duplicate_request_id` for the same reason. 403 said *you are not
@@ -861,8 +880,8 @@ async def test_reg_register_stale_request(peer):
     _emit_issuer_policy(peer, "open")
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "billslab.com", issued_at=1000)  # 1970
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    r = await _call(peer, "register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
     # R-1: **401**, not 403. S-5 puts `stale_request` on §3.3's 401 row — a
     # request outside its lifetime failed *authentication* as a signed
     # statement rather than being authorized and refused, and the remedy
@@ -900,8 +919,8 @@ async def test_reg_register_domain_control_unsupported(peer):
     _emit_issuer_policy(peer, "domain-control")
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "billslab.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    r = await _call(peer, "register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
     assert (r["status"], r["result"]["data"]["code"]) == (501, "unsupported_mode")
     assert "domain-control" in r["result"]["data"]["message"]
 
@@ -914,9 +933,9 @@ async def test_reg_register_manual_queue_then_approve(peer):
     _peerissued_config(peer, peer.keypair)
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "queued.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
 
-    r = await _call(peer, "register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
     # 202 accepted-for-review, not 200 done: manual mode's whole point is that
     # nothing was signed yet.
     assert r["status"] == 202
@@ -996,11 +1015,12 @@ async def test_reg_decision_by_a_remote_holding_the_cap_is_allowed(peer):
 
 
 def _queue(peer, target_kp, name, *, nonce=b"\x11" * 16, requested_ttl=None):
-    """Build + sign a manual-mode request."""
+    """Build a manual-mode request and the proof that travels with it."""
     data = _register_data(target_kp.peer_id, name, nonce=nonce,
                           requested_ttl=requested_ttl)
-    _sign_into_store(peer, target_kp, "system/registry/register-request", data)
-    return data
+    return data, _carry_proof(
+        peer, target_kp, "system/registry/register-request", data,
+    )
 
 
 async def _queue_call(peer, target_kp, name, *, nonce=b"\x11" * 16, requested_ttl=None):
@@ -1017,8 +1037,10 @@ async def _queue_call(peer, target_kp, name, *, nonce=b"\x11" * 16, requested_tt
     the same terms — but a test that varies only the nonce is asserting a
     distinctness the schema does not provide, and fails whenever both calls land
     in one millisecond."""
-    r = await _call(peer, "register-request",
-                    _queue(peer, target_kp, name, nonce=nonce, requested_ttl=requested_ttl))
+    data, proof = _queue(
+        peer, target_kp, name, nonce=nonce, requested_ttl=requested_ttl,
+    )
+    r = await _call(peer, "register-request", data, included=proof)
     assert r["status"] == 202, r
     return r["result"]["data"]["pending_hash"]
 
@@ -1040,10 +1062,10 @@ async def test_reg_pending_handle_resolves_to_a_pending_binding(peer):
     nothing fetchable was indistinguishable from a conformant one."""
     _emit_issuer_policy(peer, "manual")
     reg_kp = Keypair.generate()
-    data = _queue(peer, reg_kp, "queued.com")
+    data, proof = _queue(peer, reg_kp, "queued.com")
     request_hash = Entity(type="system/registry/register-request", data=data).compute_hash()
 
-    r = await _call(peer, "register-request", data)
+    r = await _call(peer, "register-request", data, included=proof)
     ph = r["result"]["data"]["pending_hash"]
 
     # Distinct from the request's own hash — a handle the client can already
@@ -1249,8 +1271,8 @@ async def test_reg_revoke_request_by_registrant(peer):
     _peerissued_config(peer, peer.keypair)
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "gone.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    binding_hash = (await _call(peer, "register-request", data))["result"]["data"]["binding_hash"]
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    binding_hash = (await _call(peer, "register-request", data, included=_proof))["result"]["data"]["binding_hash"]
     assert (await _call(peer, "resolve", {"name": "gone.com"}))["result"]["data"]["status"] == "resolved"
 
     # The ratified §6a.9 revoke schema is `{binding_hash, reason}` and nothing
@@ -1259,8 +1281,8 @@ async def test_reg_revoke_request_by_registrant(peer):
     # used to be sent here, which would have hashed to a request no sibling
     # authors — the signed hash covers `{type, data}` as written.
     revoke_data = {"binding_hash": binding_hash, "reason": "rotation"}
-    _sign_into_store(peer, reg_kp, "system/registry/revoke-request", revoke_data)
-    r = await _call(peer, "revoke-request", revoke_data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/revoke-request", revoke_data)
+    r = await _call(peer, "revoke-request", revoke_data, included=_proof)
     assert r["status"] == 200 and r["result"]["data"]["revoked"] is True
 
     assert (await _call(peer, "resolve", {"name": "gone.com"}))["result"]["data"]["status"] == "chain_exhausted"
@@ -1274,13 +1296,13 @@ async def test_reg_renew_request_supersedes(peer):
     _peerissued_config(peer, peer.keypair)
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "renew.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    binding_hash = (await _call(peer, "register-request", data))["result"]["data"]["binding_hash"]
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    binding_hash = (await _call(peer, "register-request", data, included=_proof))["result"]["data"]["binding_hash"]
 
     renew_data = {"binding_hash": binding_hash, "ttl": 999999,
                   "nonce": b"\x22" * 16, "issued_at": int(_time.time() * 1000)}
-    _sign_into_store(peer, reg_kp, "system/registry/renew-request", renew_data)
-    r = await _call(peer, "renew-request", renew_data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/renew-request", renew_data)
+    r = await _call(peer, "renew-request", renew_data, included=_proof)
     assert r["status"] == 200
     new_hash = r["result"]["data"]["binding_hash"]
     assert new_hash != binding_hash
@@ -1352,9 +1374,9 @@ async def test_reg_null_ttl_stored_policy_fails_closed_403(peer, mode):
     _emit_issuer_policy(peer, mode, default_ttl=None)
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "nullttl.lab")   # no requested_ttl
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
 
-    r = await _call(peer, "register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
 
     assert r["status"] == 403, f"{mode}: a null-ttl binding path was not refused"
     assert r["result"]["data"]["code"] == "policy_rejected"
@@ -1384,9 +1406,9 @@ async def test_reg_a_request_carrying_its_own_ttl_survives_the_null_policy(peer)
     _peerissued_config(peer, peer.keypair)
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "hasttl.lab", requested_ttl=60_000)
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
 
-    r = await _call(peer, "register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
 
     assert r["status"] == 200, "a request carrying its own ttl was refused"
     assert (await _call(peer, "resolve", {"name": "hasttl.lab"}))["result"]["data"]["status"] == "resolved"
@@ -1476,8 +1498,8 @@ async def test_reg_unsigned_revoke_refused_401(peer):
     _peerissued_config(peer, peer.keypair)
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "keepme.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    binding_hash = (await _call(peer, "register-request", data))["result"]["data"]["binding_hash"]
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    binding_hash = (await _call(peer, "register-request", data, included=_proof))["result"]["data"]["binding_hash"]
 
     # No _sign_into_store for the revoke — that is the whole test.
     r = await _call(peer, "revoke-request", {"binding_hash": binding_hash,
@@ -1501,10 +1523,10 @@ async def test_reg_unsigned_renew_refused_401(peer):
     _peerissued_config(peer, peer.keypair)
     reg_kp = Keypair.generate()
     data = _register_data(reg_kp.peer_id, "renewme.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    binding_hash = (await _call(peer, "register-request", data))["result"]["data"]["binding_hash"]
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    binding_hash = (await _call(peer, "register-request", data, included=_proof))["result"]["data"]["binding_hash"]
 
-    r = await _call(peer, "renew-request", {"binding_hash": binding_hash, "ttl": 999999})
+    r = await _call(peer, "renew-request", {"binding_hash": binding_hash, "ttl": 999999}, included=_proof)
     assert r["status"] == 401
     assert r["result"]["data"]["code"] == "signature_invalid"
 
@@ -1539,8 +1561,8 @@ async def test_layer1_row_is_401_signature_invalid_at_all_three_sites(peer):
 
     # A live binding to aim the revoke/renew at (register signed; those two not).
     data = _register_data(reg_kp.peer_id, "threesites.com")
-    _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
-    binding_hash = (await _call(peer, "register-request", data))["result"]["data"]["binding_hash"]
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    binding_hash = (await _call(peer, "register-request", data, included=_proof))["result"]["data"]["binding_hash"]
 
     answers = {
         "register-request": await _call(

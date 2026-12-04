@@ -109,7 +109,9 @@ from entity_core.utils.ecf import Hash, is_hash_ref
 from entity_core.utils.path import invariant_signature_path, sanitize_path_segment
 from entity_handlers._chain_proof import (
     find_request_signature,
+    effect_at,
     persist_chain_proof,
+    release_chain_proof,
     request_entity,
 )
 from entity_handlers._common import (
@@ -641,7 +643,17 @@ async def _handle_install(
     # go's gate caught it as `convergence.bisync_a_to_b` the moment R-1
     # landed; a local suite cannot see it, because in-process the install and
     # the advance share one store either way.
-    persist_chain_proof(ctx, auth.chain)
+    # ⛔ **CONTINUATION was the site that showed why content-store presence
+    # is not *held*.** §3.2 step 5 persists each link and its signature to the
+    # content store and calls that keeping them — but collection is
+    # implementation-defined (§6.3), the step reaches no pointer, and a
+    # signature at no pointer verifies at nobody. Under companion DRAFT 8 the
+    # links are RETAINED under this install's effect and each signature goes
+    # through `system/signature:keep`.
+    #
+    # The authority ends when the continuation does — `abandon`, or its last
+    # execution when `remaining_executions` reaches zero — and both release.
+    persist_chain_proof(ctx, auth.chain, effect_at(ctx, "continuation", install_path))
 
     # Step 5: persist the continuation entity (params is the entity data).
     # §4.1: round_id/round_started_at_ms are synthesized bookkeeping, added
@@ -1345,6 +1357,8 @@ async def _advance_forward(
         if new_remaining <= 0:
             # Exhausted - delete continuation
             ctx.emit_pathway.delete(full_uri, emit_ctx)
+            # The authority ends at the last execution (companion item 20).
+            release_chain_proof(ctx, effect_at(ctx, "continuation", full_uri))
         else:
             # Update with decremented count
             new_cont_data = dict(cont_data)
@@ -1723,6 +1737,9 @@ def _age_join_after_fire(
 
     if remaining is not None and remaining - 1 <= 0:
         ctx.emit_pathway.delete(full_uri, emit_ctx)
+        # Exhaustion is the join's end too — the other half of the same event
+        # (companion item 20); a fire-partial reap reaches here, not §3.3.
+        release_chain_proof(ctx, effect_at(ctx, "continuation", full_uri))
         return None
 
     new_cont_data = dict(cont_data)
@@ -3135,6 +3152,15 @@ async def _handle_abandon(
     # Delete suspended entity
     emit_ctx = EmitContext.from_handler_grant(ctx, "abandon")
     ctx.emit_pathway.delete(full_uri, emit_ctx)
+    # ⚠ **No retention is released here, and the reason is worth stating.**
+    # Companion item 20 names `abandon` as an end of a continuation's
+    # authority — but in this implementation `abandon` (like `resume`) takes a
+    # `system/continuation/suspended/{chain_id}` record, which the depth brake
+    # wrote, and the installed continuation stays bound at its own path. So
+    # there is no install retention at this path to release, and a
+    # `release_chain_proof` here would match nothing while reading exactly
+    # like one that worked. The ends that DO fire are the two exhaustion
+    # deletes of the continuation binding itself.
 
     return {
         "status": 200,

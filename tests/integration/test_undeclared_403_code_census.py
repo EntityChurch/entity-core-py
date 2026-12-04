@@ -72,21 +72,23 @@ DEFINED = {
         "ENTITY-CORE-PROTOCOL §5.2a / §3.3 — the 403 row's declared default; "
         "EXTENSION-TREE Appendix A (`merge`) and EXTENSION-REVISION §8 spell "
         "the handler-level path refusal with it",
-    # S-7's grow-only reservation, ruled (go `-06-f` §4, §10.2): *"the tree
-    # handler refuses, for **every** caller, a `put` or delete that would
-    # unbind or overwrite an entry under `system/capability/revocations/`
-    # (`403 permission_denied`)."*
+    # ⛔ **`permission_denied` IS GONE from this ledger, and the ledger's own
+    # rule is what removed it.** It was here for S-7's grow-only reservation:
+    # *"the tree handler refuses, for **every** caller, a `put` or delete that
+    # would unbind or overwrite an entry under
+    # `system/capability/revocations/` (`403 permission_denied`)."* Revisions
+    # 12/14 deleted four of the five reserved subtrees and post-`0.8.3.30` C
+    # deleted the fifth, so **no condition in this tree raises it any more**.
     #
-    # ⚠ §3.3's 403 paragraph puts `permission_denied` **outside** the
-    # `capability_denied` default on purpose, and the two are not synonyms —
-    # `capability_denied` is *a coverage check ran and denied*,
-    # `permission_denied` is *the handler holds no credential to check*. The
-    # reservation is the second: it refuses **every** caller, including one
-    # whose capability covers the path, so no coverage question is being
-    # answered.
-    "permission_denied":
-        "ENTITY-CORE-PROTOCOL §3.3's 403 paragraph; the S-7 grow-only "
-        "reservation's code (post-0.8.3.25 rev 4, go `-06-f` §4)",
+    # The rule below is *"exempt from the row but no longer emitted → drop the
+    # entry rather than leaving a carve-out with nothing under it"*, and the
+    # row that enforces it is what caught this. An exemption nobody reaches is
+    # a hole waiting for a future emitter to fall into, exempted in advance.
+    #
+    # ⚠ The distinction it recorded is still true of §3.3 and is kept here as
+    # prose: `capability_denied` is *a coverage check ran and denied*,
+    # `permission_denied` is *the handler holds no credential to check*. If a
+    # condition of the second kind ever returns, it earns its entry then.
     # Rule 2's born-empty refusal (revision 15 ruling 5): *"A mint whose
     # `expires_at` would not be later than its `created_at` (the mint time) is
     # refused, **403 `capability_expired`**; a peer never stores a grant that

@@ -20,8 +20,13 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from entity_core.capability.delegation import (
+    ChainCollectStatus,
+    check_creator_authority,
+)
+from entity_core.handlers.context import HandlerContext
 from entity_core.peer.extensions import Extension, ExtensionContext
-from entity_core.protocol.delivery import InboxNotification, DeliverySpec
+from entity_core.protocol.delivery import DeliverySpec, InboxNotification
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import (
     AsyncChangeListener,
@@ -30,12 +35,12 @@ from entity_core.storage.emit import (
     EmitContext,
     InternalHook,
 )
-from entity_core.capability.delegation import (
-    ChainCollectStatus,
-    check_creator_authority,
-)
-from entity_core.handlers.context import HandlerContext
 from entity_core.utils.ecf import Hash, hash_equals
+from entity_handlers._chain_proof import (
+    effect_at,
+    persist_chain_proof,
+    release_chain_proof,
+)
 from entity_handlers.manifest import error_response as _error_response
 
 if TYPE_CHECKING:
@@ -615,7 +620,8 @@ async def _handle_subscribe(
 
     # Persist deliver_token + full authority chain so future async
     # notification dispatch can resolve the cap by hash. Walker already
-    # collected the chain; no re-walk.
+    # collected the chain; no re-walk. The signatures are kept below, once the
+    # subscription is bound.
     for chain_dict in auth.chain:
         chain_entity = Entity.from_dict(chain_dict)
         if not ctx.emit_pathway.content_store.has(chain_entity.compute_hash()):
@@ -701,6 +707,19 @@ async def _handle_subscribe(
 
     emit_ctx = EmitContext.from_handler_grant(ctx, "subscribe")
     content_hash = ctx.emit_pathway.emit(full_uri, subscription_entity, emit_ctx).hash
+
+    # ⭐ **§3.1 step 2b stores the chain; item 20 adds its SIGNATURES** — and
+    # §4.2 then carries them in the delivery's `included`, which it can only do
+    # if this peer kept them. The links are retained under this
+    # subscription's effect, so **the authority ends when the subscription
+    # does**: `unsubscribe`, or any end §3 gives it.
+    #
+    # ⚠ **After the bind**, because `keep` refuses a target that is not held.
+    # And the chain here is the DELIVER TOKEN'S, not the caller's grant — the
+    # token is what a later delivery wields, so that is the authority with a
+    # lifetime to declare.
+    chain_effect = effect_at(ctx, "subscription", full_uri)
+    persist_chain_proof(ctx, list(auth.chain), chain_effect)
 
     return {
         "status": 200,
@@ -836,6 +855,9 @@ async def _handle_unsubscribe(
     # Delete subscription (put null per spec §3.2)
     emit_ctx = EmitContext.from_handler_grant(ctx, "unsubscribe")
     ctx.emit_pathway.delete(full_uri, emit_ctx)
+    # `unsubscribe` is the end companion item 20 names for a subscription's
+    # authority, so its retention of the deliver token's chain ends here.
+    release_chain_proof(ctx, effect_at(ctx, "subscription", full_uri))
 
     return {
         "status": 200,

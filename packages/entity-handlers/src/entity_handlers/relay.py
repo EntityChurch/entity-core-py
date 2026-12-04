@@ -47,6 +47,7 @@ from typing import Any
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from entity_core.protocol.signature_binding import signed_by
 from entity_core.utils.ecf import ecf_encode as _ecf_encode
 from entity_handlers._common import (
     error_response as _error,
@@ -723,11 +724,19 @@ def publish_advertise(
     relay, not the operation that happened to publish). Two authoring paths
     would be two advertise shapes, and the shape is signed.
 
-    Signature at the V7 §5.2 invariant pointer, bound BEFORE the advertise
-    itself: a reader that can see the advertise can always resolve the
-    signature that makes it trustworthy. The reverse order leaves a window in
-    which the published ceiling is unverifiable, which is precisely the state a
+    ⭐ **Signature kept BEFORE the advertise binds, and that order is now a
+    rule with a mechanism.** *"Bind what is referenced before the reference
+    that makes it reachable, or a reader can see a head whose signature is not
+    there yet"* (`-26-d` §3, which the reference implementation has asked arch
+    to word into companion item 25). The reverse order leaves a window in which
+    the published ceiling is unverifiable, which is precisely the state a
     forger wants.
+
+    ⚠ **But `keep` refuses a target that is not held**, and the advertise is
+    not bound yet — so the order needs a retention, not a reordering: retain
+    the statement, keep its signature, bind the statement, release. The
+    retention exists only to span those three lines, which is why it is
+    released immediately rather than named as a lifetime.
     """
     advertise = make_advertise(
         modes=modes,
@@ -738,20 +747,43 @@ def publish_advertise(
     )
     adv_hash = advertise.compute_hash()
 
+    storage_path = f"{ADVERTISE_PREFIX}{local_peer_id}"
+    full_uri = emit_pathway.entity_tree.normalize_uri(storage_path)
+
     if keypair is not None:
         from entity_core.protocol.auth import (
             create_identity_entity,
             create_signature_entity,
         )
+        from entity_core.protocol.signature_binding import keep_signature
+        from entity_core.storage.retention import Effect
 
-        signer_hash = create_identity_entity(keypair).compute_hash()
-        signature = create_signature_entity(keypair, adv_hash, signer_hash)
-        emit_pathway.emit(
-            f"system/signature/{adv_hash.hex()}", signature, emit_ctx
+        identity = create_identity_entity(keypair)
+        signature = create_signature_entity(
+            keypair, adv_hash, identity.compute_hash(),
         )
+        emit_pathway.content_store.put(advertise)
+        spanning = Effect("relay-advertise-publish", full_uri)
+        emit_pathway.retentions.retain(adv_hash, spanning)
+        try:
+            outcome = keep_signature(
+                signature, dict(identity.data or {}),
+                emit_pathway.entity_tree, emit_pathway.content_store,
+                is_held=emit_pathway.is_held,
+            )
+            if not outcome.ok:
+                raise RuntimeError(
+                    f"the relay advertisement's own signature was not kept: "
+                    f"{outcome.detail} ({outcome.code})",
+                )
+            bound_hash = emit_pathway.emit(full_uri, advertise, emit_ctx).hash
+        finally:
+            # The binding now holds the advertise, so the spanning retention
+            # has done its job. A release that did not run would hold the
+            # advertise for the peer's lifetime.
+            emit_pathway.retentions.release(spanning)
+        return storage_path, bound_hash
 
-    storage_path = f"{ADVERTISE_PREFIX}{local_peer_id}"
-    full_uri = emit_pathway.entity_tree.normalize_uri(storage_path)
     bound_hash = emit_pathway.emit(full_uri, advertise, emit_ctx).hash
     return storage_path, bound_hash
 
@@ -1206,12 +1238,12 @@ def _verify_inbox_relay_signature(
 ) -> bool:
     """§3.5 + V7 §5.2 forged-redirection defense (INBOX-RELAY-SIG-1).
 
-    A declaration is honored only when its V7 §5.2 invariant-pointer signature
-    (``system/signature/{hex(decl_hash)}``) verifies against the *destination
-    peer's own* key. Fail-closed on every error: missing signature, wrong
-    target, wrong signer, algorithm mismatch, or a failed cryptographic check
-    all return ``False`` (→ the declaration is ignored, default convention
-    applies). Mirrors Go ``peerwiring.TreeInboxRelayResolver.Resolve``.
+    A declaration is honored only when a signature over it verifies under the
+    *destination peer's own* key — found in the request's `included` or at the
+    destination's invariant pointer `/{destination}/system/signature/{hex}`.
+    Fail-closed: no candidate verifies → ``False`` (→ the declaration is
+    ignored, default convention applies). Mirrors Go
+    ``peerwiring.TreeInboxRelayResolver.Resolve``.
 
     The destination's ``(public_key, key_type)`` is recovered from its
     identity-multihash peer_id (V7 §7.4). SHA-256-form peer_ids (where the
@@ -1222,7 +1254,6 @@ def _verify_inbox_relay_signature(
         KEY_TYPE_BYTE_TO_ENTITY_DATA,
         derive_peer_from_peer_id,
     )
-    from entity_core.crypto.signing import verify_for_key_type
     from entity_core.protocol.auth import compute_peer_identity_hash
 
     # 1. Recover the destination's (pubkey, key_type) from its peer_id.
@@ -1234,42 +1265,43 @@ def _verify_inbox_relay_signature(
     if kt_str is None:
         return False
 
-    # 2. Locate the §5.2 invariant-pointer signature for the declaration.
+    # 2.-5. **The fields locate; the math judges** (core §3.5, C item 2;
+    #       companion items 1 and 10).
+    #
+    # ⛔ **Three field comparisons stood here and all three could only refuse
+    # a GENUINE signature.** `target`, `signer` and `algorithm` are outside
+    # the signature bytes, so a third party holding the declaration's
+    # signature rewrote any of them and this returned `False` — a
+    # forged-redirection fence that fired on the honest declaration (F173,
+    # F174). None of them could admit a false signature: the math refuses
+    # that, and the key here is the **destination's**, recovered from its
+    # `peer_id` and never from a field (C item 2a), which is the defence the
+    # `signer` comparison was standing in for.
+    #
+    # ⚠ **And the pointer was the WRONG NAMESPACE.** It read a peer-relative
+    # `system/signature/{hex}`, which normalizes into the LOCAL peer's
+    # namespace — a slot that claims *this* peer signed the destination's
+    # declaration. Companion item 21: *"every peer-relative
+    # `system/signature/{hex(...)}` in these sites becomes the absolute
+    # form."* It worked only where the destination happened to be the local
+    # peer. A relay that holds another peer's declaration keeps the signature
+    # with it, at the destination's own pointer (item 21: *"a holder that
+    # serves a declaration — REGISTRY, the relay, a cache — serves its
+    # signature"*), and `included` is consulted first for a request that
+    # carries it.
     decl_hash = decl_ent.compute_hash()
-    sig_ent = _get_entity(
-        ctx,
-        ctx.emit_pathway.entity_tree.normalize_uri(
-            f"system/signature/{decl_hash.hex()}"
-        ),
+    identity_data = {"public_key": pubkey, "key_type": kt_str}
+    identity_hash = compute_peer_identity_hash(
+        public_key=pubkey, key_type=kt_str,
     )
-    if sig_ent is None or sig_ent.type != "system/signature":
-        return False
-    sd = sig_ent.data if isinstance(sig_ent.data, dict) else {}
-
-    # 3. Signature MUST target this declaration.
-    if sd.get("target") != decl_hash:
-        return False
-
-    # 4. Signer MUST be the destination's canonical identity hash. This is the
-    #    forged-redirection fence: a declaration signed by a look-alike key has
-    #    a different identity hash and is rejected here.
-    dest_identity_hash = compute_peer_identity_hash(
-        public_key=pubkey, key_type=kt_str
+    return signed_by(
+        decl_hash,
+        identity_hash,
+        lambda _h: identity_data,
+        included=getattr(ctx, "included", None) or {},
+        entity_tree=ctx.emit_pathway.entity_tree,
+        content_store=ctx.emit_pathway.content_store,
     )
-    if sd.get("signer") != dest_identity_hash:
-        return False
-
-    # 5. Algorithm matches the destination's key_type; crypto verify against
-    #    the declaration hash, fail-closed.
-    if sd.get("algorithm") != kt_str:
-        return False
-    sig_bytes = sd.get("signature")
-    if not isinstance(sig_bytes, bytes):
-        return False
-    try:
-        return verify_for_key_type(kt_byte, pubkey, decl_hash, sig_bytes)
-    except Exception:
-        return False
 
 
 def _disable_default_fallback(ctx: HandlerContext) -> bool:
