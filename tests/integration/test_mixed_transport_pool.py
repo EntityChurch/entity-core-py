@@ -28,7 +28,6 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
-from entity_core.peer.http_client import HttpConnection
 
 
 @pytest.fixture
@@ -145,43 +144,20 @@ class TestMultiProfileDial:
             await client._remote_pool.close_all()
 
     @pytest.mark.asyncio
-    async def test_falls_through_to_http_when_tcp_unreachable(
-        self, dual_transport_server
-    ):
-        """A peer with a stale TCP profile (port closed) and a working
-        HTTP profile: the resolver walks past the TCP failure and
-        successfully dials HTTP."""
-        server, _tcp_bind, http_bind = dual_transport_server
-        client_kp = Keypair.generate()
-        client = (
-            PeerBuilder()
-            .with_keypair(client_kp)
-            .with_all_handlers()
-            # Deliberately point TCP at a closed port.
-            .with_remote_peer(
-                server.peer_id, "127.0.0.1:1",
-                public_key=server.keypair.public_key_bytes(),
-            )
-            .with_remote_peer_http(
-                server.peer_id, f"http://{http_bind[0]}:{http_bind[1]}/entity",
-                public_key=server.keypair.public_key_bytes(),
-            )
-            .build()
-        )
-
-        conn = await client._remote_pool.get_connection(server.peer_id)
-        try:
-            assert isinstance(conn, HttpConnection), (
-                f"TCP fallthrough should land on HttpConnection; got "
-                f"{type(conn).__name__}"
-            )
-        finally:
-            await client._remote_pool.close_all()
-
-
-class TestReconnectAfterEviction:
-    """The pool re-dials after eviction; transport choice is consistent
-    on the second connect."""
+    # ⛔ **The HTTP fall-through row is deleted with the surface it dialed**
+    # (0.8.3.26). It gave a peer a stale TCP profile and a working HTTP one
+    # and asserted that the resolver walked past the TCP failure and dialed
+    # HTTP — and live `http` carries no session, so there is nothing to dial:
+    # §4.0 admits no plaintext connection, and `EXTENSION-NETWORK` §6.5.2c
+    # has no conformant definition at this revision (proposal B's C-16, owned
+    # by the channel and replay proposals; the replay proposal is held).
+    #
+    # ⚠ **The resolver behaviour it was written for is NOT withdrawn** and is
+    # still driven by the TCP rows in this class: *walk past a profile that
+    # fails, try the next*. What is gone is one of the two transports it had
+    # to walk between. A second **conformant** binding — `tls13`, or a
+    # WebSocket profile — restores the multi-profile case, and this comment is
+    # where to re-add the row when one exists.
 
     @pytest.mark.asyncio
     async def test_evict_then_redial_reuses_same_transport(

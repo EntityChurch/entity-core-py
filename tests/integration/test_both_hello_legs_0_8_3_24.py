@@ -47,16 +47,18 @@ import pytest
 
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
-    HELLO_REQUIRED_MEMBERS,
     ConnectError,
-    hello_membership_defect,
+    create_connect_authenticate_execute,
 )
 from entity_core.peer.connection import Connection
 from entity_core.primitives import Uint
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
+from entity_core.protocol.first_frame import (
+    HELLO_REQUIRED_MEMBERS,
+    hello_membership_defect,
+)
 from entity_core.protocol.framing import recv_envelope, send_envelope
-from entity_core.protocol.messages import ExecuteResponse
 from entity_core.utils.ecf import ALG_ECFV1_SHA256
 
 PORT = 19099
@@ -97,8 +99,15 @@ class _RogueResponder:
     agree with the code under test by construction.
     """
 
-    def __init__(self, hello_data: dict) -> None:
-        self.hello_data = hello_data
+    def __init__(self, hello_data: dict, keypair: Keypair | None = None) -> None:
+        self.keypair = keypair or Keypair.generate()
+        # §4.7 checks the proof's `peer_id` against the hello's, and both
+        # against the included identity, BEFORE §3.8 membership — so a rogue
+        # whose hello named someone else would be refused for that instead,
+        # and the membership row would pass having measured the wrong rule.
+        self.hello_data = {**hello_data}
+        if self.hello_data.get("peer_id") not in (None, _ABSENT):
+            self.hello_data["peer_id"] = self.keypair.peer_id
         self.server: asyncio.Server | None = None
         self.saw_second_frame = False
 
@@ -113,24 +122,57 @@ class _RogueResponder:
             await self.server.wait_closed()
 
     async def _serve(self, reader, writer) -> None:
+        """Complete §4.0's exchange, then send a rogue **first frame**.
+
+        ⚠ **The channel has to be real.** The rogue used to answer a `hello`
+        EXECUTE on a bare socket; a dialer now refuses anything that is not
+        a conformant flight 2 long before it looks at a hello, so a rogue
+        that skipped the exchange would exercise the channel's refusal and
+        this class would measure nothing while staying green.
+        """
+        from entity_core.channel.ecs import EcsHandshake
+        from entity_core.protocol.session_proof import (
+            ROLE_RESPONDER,
+            build_session_proof,
+        )
+        from entity_core.protocol.session_transport import SessionStream
+
         try:
-            envelope = await recv_envelope(reader)
-            request_id = envelope.root.get("data", {}).get("request_id", "")
+            head = await reader.readexactly(5)
+            body = bytearray()
+            for _ in range(head[4]):
+                ln = await reader.readexactly(1)
+                body += ln + await reader.readexactly(ln[0])
+            offer = bytes(head) + bytes(body)
+            handshake = EcsHandshake(initiator=False, offer=offer)
+            m1_len = int.from_bytes(await reader.readexactly(2), "big")
+            handshake.read_m1(await reader.readexactly(m1_len))
+            m2 = handshake.write_m2()
+            writer.write(b"\x00" + len(m2).to_bytes(2, "big") + m2)
+            await writer.drain()
+            stream = SessionStream(reader, writer, handshake)
+
+            # The rogue part: a hello whose membership is under test, with an
+            # otherwise **sound** proof — so the only thing wrong with the
+            # frame is the declaration, and the refusal attributes.
             hello_entity = Entity(
                 type="system/protocol/connect/hello",
                 data=self.hello_data,
                 hash_algorithm=ALG_ECFV1_SHA256,
             )
-            response = ExecuteResponse(
-                request_id=request_id,
-                status=Uint(200),
-                result=hello_entity.to_dict(),
+            proof = build_session_proof(
+                self.keypair, ROLE_RESPONDER, handshake.binding, "ecs",
             )
-            await send_envelope(writer, Envelope(root=response.to_entity()))
+            await send_envelope(stream, Envelope(
+                root=hello_entity.to_dict(), included=proof.included(),
+            ))
+            await stream.drain()
+
             # If the initiator kept going it would send `authenticate` here.
-            # A conformant initiator must NOT: the handshake is already failed.
+            # A conformant initiator must NOT: the handshake is already
+            # failed.
             try:
-                await asyncio.wait_for(recv_envelope(reader), timeout=1.0)
+                await asyncio.wait_for(recv_envelope(stream), timeout=1.0)
                 self.saw_second_frame = True
             except Exception:
                 pass
@@ -151,20 +193,24 @@ class TestTheMembershipPredicate:
     def test_the_required_set_is_exactly_3_8s(self):
         """A member added or dropped here changes both legs at once, which is
         the reason the list has one home."""
-        assert HELLO_REQUIRED_MEMBERS == (
-            "peer_id", "nonce", "protocols", "timestamp",
-        )
+        # ⚠ **`nonce` LEFT this list with the session fold**, and the row
+        # is kept pinned to the exact tuple for that reason: a membership
+        # list that still required a field §3.8 no longer declares would
+        # refuse every conformant 0.8.3.26 responder while looking like a
+        # correctness check — a false *negative* on the strictest-looking
+        # predicate in the handshake.
+        assert HELLO_REQUIRED_MEMBERS == ("peer_id", "protocols", "timestamp")
 
     def test_a_conformant_hello_has_no_defect(self):
         assert hello_membership_defect(_hello_data()) is None
 
-    @pytest.mark.parametrize("member", ["peer_id", "nonce", "protocols", "timestamp"])
+    @pytest.mark.parametrize("member", ["peer_id", "protocols", "timestamp"])
     def test_each_required_member_is_required(self, member):
         defect = hello_membership_defect(_hello_data(**{member: _ABSENT}))
         assert defect is not None and member in defect
 
     @pytest.mark.parametrize("member", [
-        "hash_formats", "key_types", "compression", "encryption",
+        "nonce", "hash_formats", "key_types", "compression", "encryption",
     ])
     def test_the_optional_members_are_absent_legal(self, member):
         """§3.8 marks all four ``optional: true``. Requiring one would refuse a
@@ -221,7 +267,9 @@ class TestTheInitiatorRefusesOverTheWire:
                 await Connection.connect(
                     "127.0.0.1", PORT, Keypair.generate(),
                 )
-            assert "§3.8" in str(caught.value)
+            # §4.7's own wording now, since the refusal moved from a P-4
+            # check on a hello *response* to the ordered first-frame checks.
+            assert "§4.7" in str(caught.value)
             assert "timestamp" in str(caught.value)
         finally:
             await rogue.stop()
@@ -288,9 +336,9 @@ class TestTheInitiatorRefusesOverTheWire:
                     Connection.connect("127.0.0.1", PORT, Keypair.generate()),
                     timeout=5,
                 )
-            assert "§3.8" not in str(caught.value), (
-                "a conformant hello response must pass the P-4 gate; this "
-                f"failed at it instead: {caught.value}"
+            assert "malformed" not in str(caught.value), (
+                "a conformant first frame must pass the membership gate; "
+                f"this failed at it instead: {caught.value}"
             )
             assert rogue.saw_second_frame is True, (
                 "the initiator must have gone on to send `authenticate`"
@@ -305,94 +353,116 @@ class TestTheInitiatorRefusesOverTheWire:
 
 
 class TestBothLegsAreFloorAuthored:
-    """§4.7 `[MUST]` (0.8.3.14): *"both legs of `hello` are authored under the
-    floor, ECFv1-SHA-256 (`0x00`)"* — *"there is no active format yet, so the
-    value every party must read first is pinned."*
+    """§4.5a item 1b `[MUST]`: *"the responder's first frame and
+    `authenticate` cross before a format is negotiated, and are encoded
+    under ECFv1-SHA-256 for the same reason."*
 
     go's item 7, answered from our own build. go's defect was a **global
-    default** read at construction time; ours is a literal at both sites, and
-    these rows are what turn that reading into a measurement.
+    default** read at construction time; ours is a literal at both sites,
+    and these rows are what turn that reading into a measurement.
+
+    ⚠ **"Both legs of `hello`" is no longer the shape of the rule**, because
+    only the responder sends a hello. The two legs that must be floor-
+    authored are now the **first frame** and **`authenticate`** — which is
+    what 0.8.3.26 renumbered item 1b to say, and the property is identical:
+    the value every party must read first is pinned.
     """
 
-    def test_the_initiators_hello_is_floor_authored(self):
-        from entity_core.handlers.connect import create_connect_hello_execute
-
-        execute, _nonce = create_connect_hello_execute(Keypair.generate())
-        hello = execute.params
-        assert hello["content_hash"][0] == ALG_ECFV1_SHA256, (
-            "the outbound hello's format code must be the floor whatever this "
-            "peer's home format is"
+    def test_the_initiators_authenticate_is_floor_authored(self):
+        execute, _included = create_connect_authenticate_execute(
+            Keypair.generate(), bytes(32),
+        )
+        assert execute.params["content_hash"][0] == ALG_ECFV1_SHA256, (
+            "the outbound `authenticate`'s format code must be the floor "
+            "whatever this peer's home format is"
         )
 
-    def test_the_initiators_hello_format_IGNORES_the_process_default(self):
+    def test_the_initiators_leg_IGNORES_the_process_default(self):
         """⭐ go's exact defect, reproduced as a hostile condition.
 
         go authored its greeting at the **process default**, so a go peer
-        started `--hash-type sha384` was refused by every `0.8.3.14` responder,
-        its own included — and the SHA-384 gate would have caught it, but
-        nobody had run that gate since the rule landed. A row that moves the
-        default and re-reads the format is the cheap standing version of that
-        gate.
+        started `--hash-type sha384` was refused by every `0.8.3.14`
+        responder, its own included — and the SHA-384 gate would have caught
+        it, but nobody had run that gate since the rule landed. A row that
+        moves the default and re-reads the format is the cheap standing
+        version of that gate.
         """
-        from entity_core.handlers.connect import create_connect_hello_execute
         from entity_core.utils import ecf
 
         original = ecf._DEFAULT_HASH_ALGORITHM
         try:
             ecf._DEFAULT_HASH_ALGORITHM = 0x01  # a SHA-384 home
-            execute, _nonce = create_connect_hello_execute(Keypair.generate())
+            execute, _included = create_connect_authenticate_execute(
+                Keypair.generate(), bytes(32),
+            )
             assert execute.params["content_hash"][0] == ALG_ECFV1_SHA256, (
-                "the hello followed the process default — this is go's item 7 "
-                "at this seat, and it makes the peer undialable"
+                "the `authenticate` followed the process default — this is "
+                "go's item 7 at this seat, and it makes the peer undialable"
             )
         finally:
             ecf._DEFAULT_HASH_ALGORITHM = original
 
     def test_both_authoring_sites_pass_the_floor_as_a_LITERAL(self):
-        """A source assertion, because the property is about the *absence* of a
-        default read and no value can witness an absence.
+        """A source assertion, because the property is about the *absence* of
+        a default read and no value can witness an absence.
 
-        Both `hello` entities — the initiator's in `create_connect_hello_execute`
-        and the responder's in `handle_connect_hello` — must name the floor
-        rather than inherit it. `Entity`'s own `hash_algorithm` default is the
-        process default, so **omitting** the argument is precisely go's bug,
-        and omission is what a source check can see and a behavioural one
-        cannot (on a SHA-256 home the two are identical).
+        `Entity`'s own `hash_algorithm` default is the process default, so
+        **omitting** the argument is precisely go's bug — and omission is
+        what a source check can see and a behavioural one cannot (on a
+        SHA-256 home the two are identical).
+
+        ⚠ **The two sites moved with the rule.** The responder's hello is
+        built in `protocol/first_frame.py` and the initiator's
+        `authenticate` in `handlers/connect.py`, so this row reads both
+        files; a version that kept reading one would score a floor-authored
+        half as the whole.
         """
         import pathlib
         import re
 
-        source = (
+        root = (
             pathlib.Path(__file__).resolve().parents[2]
             / "packages" / "entity-core" / "src" / "entity_core"
-            / "handlers" / "connect.py"
-        ).read_text(encoding="utf-8")
-        hello_entities = re.findall(
-            r'Entity\(\s*type="system/protocol/connect/hello",.*?\n    \)',
-            source,
-            re.DOTALL,
         )
-        assert len(hello_entities) == 2, (
-            "expected exactly two hello-authoring sites (initiator and "
-            f"responder); found {len(hello_entities)}"
-        )
-        for block in hello_entities:
-            assert "hash_algorithm=ALG_ECFV1_SHA256" in block, (
-                "a hello authored without an explicit floor inherits the "
-                "process default, which is go's item 7"
+        sites = 0
+        for rel, pattern in (
+            ("protocol/first_frame.py", r"type=HELLO_TYPE"),
+            (
+                "handlers/connect.py",
+                r'type="system/protocol/connect/authenticate"',
+            ),
+        ):
+            source = (root / rel).read_text(encoding="utf-8")
+            blocks = re.findall(
+                r"Entity\(\s*" + pattern + r".*?\n    \)",
+                source,
+                re.DOTALL,
             )
+            assert blocks, f"no floor-authored entity found in {rel}"
+            for block in blocks:
+                assert "hash_algorithm=ALG_ECFV1_SHA256" in block, (
+                    f"an entity in {rel} is authored without an explicit "
+                    f"floor, so it inherits the process default — go's item 7"
+                )
+                sites += 1
+        assert sites >= 2, (
+            f"expected at least the two pre-negotiation authoring sites; "
+            f"found {sites}"
+        )
 
     @pytest.mark.asyncio
-    async def test_the_responders_hello_is_floor_authored_on_the_wire(self):
+    async def test_the_responders_first_frame_is_floor_authored_on_the_wire(
+        self,
+    ):
         """The responder leg, measured rather than read.
 
-        go's responder *also* authored its response under the negotiated
-        format. Here the response is read straight off a socket and its format
+        go's responder *also* authored its greeting under the negotiated
+        format. Here the frame is read straight off a session and its format
         byte inspected, so the claim does not depend on reading the right
         constant at the right call site.
         """
-        from entity_core.handlers.connect import create_connect_hello_execute
         from entity_core.peer.builder import PeerBuilder
+        from tests.session_helpers import open_channel
 
         peer = (
             PeerBuilder().with_keypair(Keypair.generate())
@@ -400,23 +470,15 @@ class TestBothLegsAreFloorAuthored:
         )
         await peer.start("127.0.0.1", PORT + 1)
         try:
-            reader, writer = await asyncio.open_connection("127.0.0.1", PORT + 1)
+            session = await open_channel("127.0.0.1", PORT + 1)
             try:
-                execute, _nonce = create_connect_hello_execute(Keypair.generate())
-                await send_envelope(writer, Envelope(root=execute.to_entity()))
-                response = await recv_envelope(reader)
-                hello = response.root["data"]["result"]
-                assert hello["type"] == "system/protocol/connect/hello"
-                assert hello["content_hash"][0] == ALG_ECFV1_SHA256
-                # And the hash really is the floor's, not merely labelled so.
-                assert len(hello["content_hash"]) == 33
+                assert session.first_frame.root["content_hash"][0] == (
+                    ALG_ECFV1_SHA256
+                ), (
+                    "the responder's first frame is not floor-authored, so an "
+                    "initiator cannot read it before negotiating"
+                )
             finally:
-                writer.close()
-                await writer.wait_closed()
+                await session.aclose()
         finally:
             await peer.stop()
-
-    def test_the_floor_is_the_format_code_zero(self):
-        """Pinned against the spec's literal rather than against our name for
-        it: §4.7 says *"ECFv1-SHA-256 (`0x00`)"*."""
-        assert ALG_ECFV1_SHA256 == 0x00

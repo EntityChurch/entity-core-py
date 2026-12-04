@@ -10,6 +10,39 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⭐⭐⭐ **A LAYER THAT REFUSES ITS CALLER INSTEAD OF DOING ITS OWN JOB IS A DEFECT WITH A
+  DOCSTRING DEFENDING IT — AND THE BOUND IT CITED WAS REAL.**
+  *2026-10-14, `SessionStream.write` and the `ecs` `len16` bound. Enforcement point:
+  `tests/unit/test_session_transport_layer_s.py::test_a_frame_larger_than_the_largest_data_body_spans_messages`,
+  which drives a frame over twice the largest `DATA` body through a socket pair and reads it
+  back byte for byte.*
+  Layer S put each `write()` call's bytes in **one** `DATA` message and let the binding raise
+  when the result exceeded `len16` (65,535). The comment said: *"one `write` is one `DATA`
+  message, and that is a choice with a bound attached: a caller handing over more than the
+  binding's largest body would otherwise be split silently, and a split frame is
+  indistinguishable from a sender that lost interest halfway. The binding refuses it
+  instead."*
+  **Every clause of that is true except the conclusion.** §4.0 answers the worry it raises — a
+  direction that ends with no `CLOSE` was **truncated** — and the arithmetic makes splitting
+  mandatory, not optional: a `DATA` body is *"bytes of the §1.6 frame stream"*, frames run to
+  ~4 GiB on a 4-byte prefix, and `ecs` carries 65,518 bytes per message.
+  ⛔ **Cost: the first response over the bound — a chunked `local/files` write at 66,285
+  bytes — raised inside the handler task and killed the session. 494 of 1,717 cohort checks
+  failed, ~450 of them cascades reading *"use of closed network connection"* on checks that
+  never ran.** Found on the first run of the gate against the session, and invisible to 5,454
+  local tests because **nothing local asks this peer for a response that large**.
+  ⭐ **The shape to recognise: a bound belonging to the layer BELOW, enforced by refusing the
+  layer ABOVE.** The binding's largest `DATA` body is the binding's business; the frame stream
+  is the core's. When a layer's limit appears as an exception in its caller's path, the
+  question is not *"is the limit right"* — it was — but *"whose job is the arithmetic"*. It is
+  now a declared number (`largest_data_body`) that layer S reads and splits to, which is also
+  what the channel proposal's §3 declaration list asks for.
+  ⚠ **And the same reasoning was wrong a second way**: a frame that spans messages means
+  message boundaries and frame boundaries do not line up, which is the entire reason §4.0 has a
+  *"`CLOSE` not on a frame boundary is malformed"* rule. The rule we had already built from
+  that sentence was evidence against the policy, in the same file.
+
+
 - ⭐⭐⭐ **PINNING A TYPE'S HASH FORMAT IN ITS CONSTRUCTOR FUNCTION PINS ONE ROUTE. THE PIN
   BELONGS IN THE ENTITY, OR THE OTHER ROUTES HASH UNDER THE PROCESS DEFAULT AND NOBODY
   NOTICES UNTIL THE DEFAULT IS NOT THE FLOOR.**

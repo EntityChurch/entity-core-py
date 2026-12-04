@@ -249,9 +249,14 @@ class TestBootstrapGrants:
         ep = peer.emit_pathway
         local_identity_hash = create_identity_entity(peer.keypair).compute_hash()
 
-        # The bootstrap handlers all live at known patterns. Pick the
-        # handlers handler itself.
-        grant_path = "system/capability/grants/system/handler"
+        # The bootstrap handlers all live at known patterns. Pick one that
+        # **declares an `internal_scope`**, because since B-2 a built-in whose
+        # declared scope is empty has no grant at all — and under F107
+        # `max_scope` is not a declaration, so `system/handler` (a serve-bound
+        # handler) is one of those. The fallback storage handler `*` declares
+        # its own scope — it delegates every operation to `system/tree`
+        # through `ctx.execute`, so that sub-dispatch needs its own authority.
+        grant_path = "system/capability/grants/*"
         grant_h = ep.entity_tree.get(grant_path)
         assert grant_h is not None
         grant = ep.content_store.get(grant_h)
@@ -274,9 +279,12 @@ class TestBootstrapGrants:
             .build()
         )
         # _get_handler_grant returns dict on success, None on failure.
-        grant_data = peer._get_handler_grant("system/handler")
+        grant_data = peer._get_handler_grant("*")
         assert grant_data is not None
         assert "grants" in grant_data
+        # And the serve-bound-only handlers hold none, which is B-2 rather
+        # than a seeding failure.
+        assert peer._get_handler_grant("system/handler") is None
 
 
 # ============================================================================
@@ -297,8 +305,10 @@ class TestForeignGranterRejection:
             .with_default_handlers()
             .build()
         )
-        # Sanity: B's own bootstrap grant validates.
-        assert peer_b._get_handler_grant("system/tree") is not None
+        # Sanity: B's own bootstrap grant validates. Read off a handler that
+        # declares its own scope — `system/tree` declares only a serve bound
+        # and therefore holds no grant since B-2.
+        assert peer_b._get_handler_grant("*") is not None
 
         # Now overwrite B's grant for system/tree with one signed by peer A.
         kp_a = Keypair.generate()
@@ -344,10 +354,22 @@ class TestRegisterEmitsSignedGrant:
         ctx.keypair = kp
         ctx.resource_targets = ["system/handler/local/foo"]
 
+        # ⚠ **The manifest declares a scope deliberately, since B-2.** This
+        # ctx is a `MagicMock`, so `caller_capability.get("grants")` is not a
+        # list and the register is read as the peer's **own act** — and B-2
+        # gives an own handler with an empty scope *no grant*, which is the
+        # one state this row cannot be written against. Declaring a scope
+        # keeps the row about what it is about: the granter and the signature
+        # on a grant the peer mints for itself.
         manifest = {"type": "system/handler/manifest", "data": {
             "pattern": "local/foo",
             "name": "foo",
             "operations": {"do": {}},
+            "internal_scope": [{
+                "handlers": {"include": ["system/tree"]},
+                "operations": {"include": ["get"]},
+                "resources": {"include": ["local/foo/*"]},
+            }],
         }}
         result = await handlers_handler(
             HANDLERS_HANDLER_PATTERN, "register",
@@ -379,10 +401,22 @@ class TestRegisterEmitsSignedGrant:
         ctx.keypair = None
         ctx.resource_targets = ["system/handler/local/foo"]
 
+        # ⚠ **The manifest declares a scope deliberately, since B-2.** This
+        # ctx is a `MagicMock`, so `caller_capability.get("grants")` is not a
+        # list and the register is read as the peer's **own act** — and B-2
+        # gives an own handler with an empty scope *no grant*, which is the
+        # one state this row cannot be written against. Declaring a scope
+        # keeps the row about what it is about: the granter and the signature
+        # on a grant the peer mints for itself.
         manifest = {"type": "system/handler/manifest", "data": {
             "pattern": "local/foo",
             "name": "foo",
             "operations": {"do": {}},
+            "internal_scope": [{
+                "handlers": {"include": ["system/tree"]},
+                "operations": {"include": ["get"]},
+                "resources": {"include": ["local/foo/*"]},
+            }],
         }}
         result = await handlers_handler(
             HANDLERS_HANDLER_PATTERN, "register",

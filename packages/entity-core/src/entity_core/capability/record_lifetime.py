@@ -39,6 +39,8 @@ the lifetime is the entry's `ttl_ms` whenever an entry applies, and no
 
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass
 from typing import Any
 
 from entity_core.storage.content_store import ContentStore
@@ -46,7 +48,9 @@ from entity_core.storage.entity_tree import EntityTree
 
 __all__ = [
     "POLICY_ROOT",
+    "PolicyMatch",
     "handshake_lifetime_ms",
+    "match_policy_entry",
     "policy_entry_is_live",
 ]
 
@@ -71,13 +75,20 @@ def policy_entry_is_live(
       is unrevoked and is itself valid. *"Revoking the configurer's token
       revokes what it configured."*
 
-    ⚠ **The fall-through is to `default`, and go holds F98 open on it.** The
-    text says an expired or failed entry *"falls through to `default`"*, and
-    keystone's F98 asks for the opposite: that it match and grant **nothing**,
-    so a restriction never lapses into the wider `default`. **go supports
-    F98's ask and holds the text's behaviour meanwhile; so do we**, because a
-    cohort split on an unruled point costs every seat a red row. If F98 is
-    taken, this predicate's callers change, not this predicate.
+    ⭐ **F98 is RULED (revision 15) and it changed this predicate's callers,
+    exactly as the note here predicted.** The question was what an expired or
+    parent-failed entry does next: the old text said it *"falls through to
+    `default`"*, and keystone's F98 asked for the opposite. The ruling is
+    F98's — *"it still matches and grants nothing"* — so **liveness is now
+    reported rather than acted on**: see :func:`match_policy_entry`, which
+    matches on whether an entry is *bound*, and :class:`PolicyMatch`, which
+    decides what a dead one contributes.
+
+    ⚠ **This predicate is unchanged, and that is the point.** Three callers
+    each read *"not live"* as *"not there"*, and because they then fell
+    through independently they disagreed about the consequence — the
+    handshake lapsed into `default`'s grants while `request` refused. The
+    repair belongs where the fall-through is, never here.
     """
     import time
 
@@ -119,29 +130,126 @@ def policy_entry_is_live(
     return True
 
 
-def _entry_at(
-    entity_tree: EntityTree, content_store: ContentStore, pattern: str,
-) -> dict[str, Any] | None:
-    """The policy entry bound at ``pattern``, if a mint may read it.
+@dataclass(frozen=True)
+class PolicyMatch:
+    """The policy entry a lookup **matched**, and whether it is live — F98.
 
-    An entry whose ``grants`` are empty is a **withdrawal** of authority
-    rather than a naming of a key, so it is not an entry a mint reads. Nor is
-    one that is expired or whose `parent` has failed — see
-    :func:`policy_entry_is_live`.
+    > *"An entry that is expired, or whose `parent` is expired or revoked,
+    > still matches and grants nothing: it suppresses the fallback exactly as
+    > an entry with empty `grants` does, so a restriction never lapses into
+    > `default`."* (§6.2 `configure`, 0.8.3.26)
+
+    **Matching and granting are two questions, and conflating them is the
+    defect F98 names.** A dead entry is still the operator's statement about
+    this identity: it matches, so the search stops; and it allows nothing, so
+    its `grants` contribute nothing. What it keeps are its *restrictions* —
+    the suppression of `default`, and its `ttl_ms`.
+
+    ⛔ **Why DRAFT 1 of B's C-9 was wrong, in one sentence** (keystone F100):
+    reading *"contributes nothing"* as dropping `ttl_ms` too leaves nothing to
+    supply a lifetime once `default` is suppressed, so by §4.4 the token has
+    **no** `expires_at` — the same entry alive gives a one-hour token and dead
+    gives an unbounded one. **The dead entry's lifetime is the withdrawal
+    latency the operator chose for that identity, so its death is when it
+    matters most.** Taking `ttl_ms` can only shorten a token, so this never
+    widens.
+
+    ⚠ **And the other direction is just as wrong**: go's reading, where the
+    past `expires_at` caps the token so it is born expired, makes a named
+    identity's floor *worse than a stranger's*. §6.2 caps *"a mint under a
+    **live** entry"*, and :attr:`expires_at_cap` is `None` for a dead one.
     """
-    bound = entity_tree.get(f"{POLICY_ROOT}/{pattern}")
-    if not isinstance(bound, (bytes, bytearray)) or not bound:
+
+    pattern: str
+    data: dict[str, Any]
+    live: bool
+
+    @property
+    def grants(self) -> list[Any]:
+        """What the entry contributes. **A dead entry contributes nothing.**"""
+        if not self.live:
+            return []
+        raw = self.data.get("grants")
+        return raw if isinstance(raw, list) else []
+
+    @property
+    def grants_are_malformed(self) -> bool:
+        """`grants` present and not an array — the caller answers `500`.
+
+        Read off the live entry only: a dead entry grants nothing whatever
+        its `grants` field says, so there is nothing to be malformed about.
+        """
+        return self.live and not isinstance(self.data.get("grants"), list)
+
+    @property
+    def ttl_ms(self) -> int | None:
+        """The entry's `ttl_ms`, alive or dead — a restriction, so it holds."""
+        ttl = self.data.get("ttl_ms")
+        if isinstance(ttl, int) and not isinstance(ttl, bool):
+            return ttl
         return None
-    entry = content_store.get(bytes(bound))
-    if entry is None:
+
+    @property
+    def expires_at_cap(self) -> int | None:
+        """The `expires_at` a mint under this entry takes, or ``None``.
+
+        §6.2: *"A mint under a **live** entry (`request`, the handshake,
+        `renew`) gives its token an `expires_at` no later than the entry's."*
+        A dead entry caps nothing, because it bounded what it granted and it
+        now grants nothing.
+        """
+        if not self.live:
+            return None
+        cap = self.data.get("expires_at")
+        if isinstance(cap, int) and not isinstance(cap, bool):
+            return cap
         return None
-    data = entry.data or {}
-    grants = data.get("grants")
-    if not isinstance(grants, list) or not grants:
-        return None
-    if not policy_entry_is_live(data, entity_tree, content_store):
-        return None
-    return data
+
+
+def match_policy_entry(
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+    patterns: list[str],
+    *,
+    include_default: bool = True,
+) -> PolicyMatch | None:
+    """The entry that matches, searching ``patterns`` then `default` — F98.
+
+    ``patterns`` are the spellings of one exact match, in precedence order
+    (the identity hash's hex, then a Base58 peer-id an operator may have
+    configured before first contact). The **first one bound to a readable
+    entry wins**, and `default` is reached only when none of them is bound.
+
+    ``None`` means *no entry covers this identity* — the floor alone.
+
+    ``include_default=False`` asks the narrower question *"did the operator
+    name this key"*, which `default` cannot answer because it names no one.
+
+    ⚠ **Liveness is reported, never used to keep searching.** Every caller
+    before F98 read a dead entry as absent and fell through, and the three
+    that did so in this tree disagreed about what happened next. One
+    derivation, three readers: a dead exact-match entry can no longer lapse
+    into `default` at the handshake while refusing at `request`.
+    """
+    searched = [*patterns, "default"] if include_default else list(patterns)
+    for pattern in searched:
+        if not pattern:
+            continue
+        bound = entity_tree.get(f"{POLICY_ROOT}/{pattern}")
+        if not isinstance(bound, (bytes, bytearray)) or not bound:
+            continue
+        entry = content_store.get(bytes(bound))
+        if entry is None:
+            continue
+        data = entry.data
+        if not isinstance(data, dict):
+            continue
+        return PolicyMatch(
+            pattern=pattern,
+            data=data,
+            live=policy_entry_is_live(data, entity_tree, content_store),
+        )
+    return None
 
 
 def _exact_match_patterns(
@@ -181,6 +289,7 @@ def handshake_lifetime_ms(
     *,
     peer_id: str | None = None,
     included: dict[bytes, dict[str, Any]] | None = None,
+    now_ms: int | None = None,
 ) -> int | None:
     """The `ttl_ms` of the policy entry a handshake mint for ``key_hash``
     falls under, or ``None`` for no ``expires_at`` (S-6).
@@ -209,6 +318,30 @@ def handshake_lifetime_ms(
     consults the policy table, so a lifetime derived from the assembled
     grants would miss an entry the operator plainly wrote — on exactly the
     peer a conformance run uses.
+
+    .. rubric:: A DEAD entry still supplies its `ttl_ms` — F98, ruled
+
+    Revision 15 settles what an expired entry (or one whose `parent` died)
+    does: it **matches**, so it suppresses `default`, and it keeps its
+    restrictions. ``ttl_ms`` is a restriction, so it still sets the lifetime
+    — see :class:`PolicyMatch`, where the two wrong readings are recorded.
+
+    .. rubric:: A LIVE entry's `expires_at` caps this mint too — §6.2
+
+    > *"A mint under a **live** entry (`request`, **the handshake**,
+    > `renew`) gives its token an `expires_at` no later than the entry's."*
+
+    ⛔ **The cap was built at `request` and nowhere else.** An entry with
+    `ttl_ms: 1 h` whose own authority expires in three minutes minted a
+    one-hour handshake token — three minutes of it covered by the authority
+    that configured the entry and fifty-seven not. §6.2 names all three
+    mints in one sentence and exactly one of them had the rule; go's
+    `c9_dead_entry_keeps_ttl_not_expiry` positive control is what reads it.
+
+    ⚠ **A dead entry caps nothing** (C-9), which is why this reads
+    :attr:`PolicyMatch.expires_at_cap` and not the field: capping on a past
+    `expires_at` mints a token born expired and makes a named identity's
+    floor worse than a stranger's.
     """
     if not key_hash:
         return None
@@ -217,18 +350,18 @@ def handshake_lifetime_ms(
     if peer_id and peer_id not in patterns:
         patterns.append(peer_id)
 
-    for pattern in patterns:
-        entry = _entry_at(entity_tree, content_store, pattern)
-        if entry is None:
-            continue
-        ttl = entry.get("ttl_ms")
-        if isinstance(ttl, int) and not isinstance(ttl, bool):
-            return ttl
+    match = match_policy_entry(entity_tree, content_store, patterns)
+    if match is None:
         return None
-
-    default_entry = _entry_at(entity_tree, content_store, "default")
-    if default_entry is not None:
-        ttl = default_entry.get("ttl_ms")
-        if isinstance(ttl, int) and not isinstance(ttl, bool):
-            return ttl
-    return None
+    ttl = match.ttl_ms
+    cap = match.expires_at_cap
+    if cap is None:
+        return ttl
+    # The entry's own expiry, handed back as the **lifetime** this caller
+    # adds to its own clock, because that is the shape all three call sites
+    # consume. `max(0, …)` is unreachable under a live entry; if it ever is
+    # reached, `0` is already this function's answer for *"mint nothing
+    # usable"* and §5.5's empty-interval arm refuses it.
+    now = int(time.time() * 1000) if now_ms is None else now_ms
+    remaining = max(0, cap - now)
+    return remaining if ttl is None else min(ttl, remaining)

@@ -87,15 +87,11 @@ there, and it is not §4.2's bullet.
 
 from __future__ import annotations
 
-import ast
 import asyncio
-import inspect
-from pathlib import Path
 
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.connect import ADVERTISED_PROTOCOLS
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.peer.http_client import (
@@ -106,14 +102,9 @@ from entity_core.peer.http_client import (
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
-from entity_core.utils.ecf import (
-    DEFAULT_ADVERTISED_KEY_TYPES,
-    default_advertised_hash_formats,
-)
-
 from tests.peer_ids import fixture_peer_id
+from tests.session_helpers import open_channel, open_established
 
 PORT = 19091
 
@@ -180,15 +171,35 @@ def _non_connect_execute(peer_id: str) -> Execute:
     )
 
 
-async def _send_before_handshake(execute: Execute) -> ExecuteResponse:
-    """Open a socket, send one frame, read one response. No hello, ever."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+async def _send_unauthenticated(execute: Execute) -> ExecuteResponse:
+    """One unauthenticated frame on an **established** session, one response.
+
+    ⛔ **CE-1's own surface is gone, and this is where its rules went.**
+    §4.2 (0.8.3.26): *"before establishment the responder accepts only
+    `authenticate` and what is pipelined behind it. Anything else ends the
+    session with no frame"* — so the pre-handshake input CE-1 was ruled for
+    is no longer answered at all, and §4.11 narrows its coded-frame
+    obligation to match.
+
+    **What CE-1 actually settled survives intact and is still measured
+    here**: an EXECUTE with no verified signer takes §5.2a's **auth** class
+    (`401 authentication_failed`, not a `403` and not a minted code), and
+    §4.7's address arms (`invalid_path`, foreign namespace) precede it. Those
+    are rules about an *unauthenticated request*, not about a *connection
+    state*, and on an established session the frame is exactly that: this
+    peer carries no author, so §5.2's signature step is what it fails.
+
+    ⭐ **The file's best row reads better than ever.** *"One peer, one input
+    class, two answers, split by a state that changes nothing about whether a
+    signer was verified"* — the two states now agree because there is only
+    one state that answers.
+    """
+    session, _first = await open_established("127.0.0.1", PORT)
     try:
-        await send_envelope(writer, Envelope(root=execute.to_entity()))
-        return ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+        await session.send(Envelope(root=execute.to_entity()))
+        return ExecuteResponse.from_entity((await session.recv()).root)
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await session.aclose()
 
 
 # --------------------------------------------------------------------------
@@ -202,7 +213,7 @@ class TestTheRuledPair:
         self, server_peer: Peer
     ) -> None:
         """CE-1 itself. Measured `403 capability_denied` at `827cbe3`."""
-        response = await _send_before_handshake(
+        response = await _send_unauthenticated(
             _non_connect_execute(server_peer.peer_id)
         )
         assert _pair(response) == RULED_PAIR, (
@@ -224,7 +235,7 @@ class TestTheRuledPair:
         pair in no table. The status is what carries the auth/authz class, and
         the class is the whole of what F32 decided.
         """
-        response = await _send_before_handshake(
+        response = await _send_unauthenticated(
             _non_connect_execute(server_peer.peer_id)
         )
         assert int(response.status) == 401, "auth-class, per §5.2a's discriminator"
@@ -282,7 +293,7 @@ class TestTheTwoStatesAgree:
         with itself about the same frame, which no cross-impl check can see
         because each half is individually plausible.
         """
-        before = await _send_before_handshake(
+        before = await _send_unauthenticated(
             _non_connect_execute(server_peer.peer_id)
         )
 
@@ -312,27 +323,35 @@ class TestTheChangeDidNotSmear:
     and one it fails by having deleted the authz class instead."""
 
     @pytest.mark.asyncio
-    async def test_a_pre_hello_ping_is_still_409(self, server_peer: Peer) -> None:
-        """§4.7 row 10's state-conflict arm, in the same state as CE-1.
+    async def test_a_ping_before_establishment_ends_the_session(
+        self, server_peer: Peer
+    ) -> None:
+        """⛔ **This asserted `409 connection_sequence_error` and both halves
+        are withdrawn.**
 
-        `ping` is a connect operation this peer implements, arriving in a state
-        that forbids it — `409 connection_sequence_error`, ruled at 0.8.2.4 and
-        landed here at `827cbe3`. It is pre-establishment and it is not 401,
-        which is the whole discriminator: §4.2's bullet is about EXECUTEs
-        targeting *any other path*, and `system/protocol/connect` is the sole
-        pre-authorized one.
+        The code is **retired** (§4.7: *"implementations MUST NOT emit
+        either"*), and the state it described no longer answers: §4.2 ends
+        the session with no frame for anything that is not `authenticate`.
+        `ping` is an operation this peer implements — which was the point of
+        the old row, since the alternative answer claimed we did not — and
+        that classification still holds at the established boundary, where
+        `ping` is **served**
+        (`test_an_unsigned_ping_on_an_established_connection_is_SERVED`).
         """
-        response = await _send_before_handshake(
-            Execute.create(
-                uri=f"entity://{server_peer.peer_id}/system/protocol/connect",
-                operation="ping",
-                params=Entity(
-                    type="system/network/ping",
-                    data={"timestamp": 1, "sequence": 1},
-                ).to_dict(),
+        session = await open_channel("127.0.0.1", PORT)
+        try:
+            await session.send(
+                Envelope(
+                    root=Execute.create(
+                        uri="system/protocol/connect", operation="ping",
+                        params={"timestamp": 1, "sequence": 1},
+                    ).to_entity(),
+                ),
             )
-        )
-        assert _pair(response) == (409, "connection_sequence_error")
+            with pytest.raises(Exception):
+                await asyncio.wait_for(session.recv(), timeout=2.0)
+        finally:
+            await session.aclose()
 
     @pytest.mark.asyncio
     async def test_an_unimplemented_connect_operation_is_still_not_401(
@@ -346,7 +365,7 @@ class TestTheChangeDidNotSmear:
         moved under it twice (`invalid_request` at 0.8.2.4, `501` here) and
         the discrimination is unchanged either way.
         """
-        response = await _send_before_handshake(
+        response = await _send_unauthenticated(
             Execute.create(
                 uri=f"entity://{server_peer.peer_id}/system/protocol/connect",
                 operation="nonesuch",
@@ -402,105 +421,43 @@ class TestTheChangeDidNotSmear:
 
 
 class TestBothBoundariesShareOneRefusal:
-    def test_every_pre_establishment_gate_calls_the_one_helper(self) -> None:
-        """Read the source, not the behaviour, and pin the *shape*.
+    """⛔ **The shared helper this class watched is gone with its rule.**
 
-        The behavioural rows above pass on a peer that hand-rolls the response
-        at each site and happens to spell both the same way today — which is
-        precisely the state §4.7 row 10 was in for months, until the two
-        boundaries were found classifying one predicate two different ways.
-        There the fix was a shared set; here it is a shared constructor, and
-        this row is what makes "shared" an invariant instead of a coincidence.
+    `_pre_establishment_refusal` built CE-1's `(401,
+    authentication_failed)` pair for **both** wire boundaries — the TCP frame
+    loop and the HTTP transport — because *"two hand-rolled copies of one
+    refusal is how §4.7 row 10 came to be classified two different ways at
+    two boundaries."*
 
-        The gate is `not conn_state.is_connected`. Every ``if``/``elif`` whose
-        test is that expression must reach ``_pre_establishment_refusal`` and
-        must not reach ``ExecuteResponse.forbidden``, which is where the 403
-        came from and which still correctly serves the authz sites.
+    §4.2 withdrew the answer, so there is no pair to share: before
+    establishment both boundaries end the session with no frame. And the HTTP
+    boundary is no longer a session boundary at all — live `http` has no
+    conformant definition at `0.8.3.26` (proposal B's C-16), so
+    `HttpConnection.connect` refuses by citation.
+
+    **The discipline is kept as a source assertion**, made against the thing
+    that is now shared — §4.2's disposition — rather than against a helper
+    that no longer exists.
+    """
+
+    def test_the_section_4_2_close_has_one_decision_site(self) -> None:
+        """One rule, one place, so the dispositions cannot drift.
+
+        The pre-establishment close is **raised** by the connect branch's
+        fall-through and **caught** by the message loop, so the loop is the
+        only thing that acts on it. A second site that closed on its own
+        would be the two-copies shape this class is named for.
         """
-        source = Path(inspect.getsourcefile(Peer)).read_text()
-        tree = ast.parse(source)
+        import inspect
 
-        gates: list[ast.If] = []
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.If):
-                continue
-            test = node.test
-            if (
-                isinstance(test, ast.UnaryOp)
-                and isinstance(test.op, ast.Not)
-                and isinstance(test.operand, ast.Attribute)
-                and test.operand.attr == "is_connected"
-            ):
-                gates.append(node)
+        from entity_core.peer import peer as peer_module
 
-        assert len(gates) == 2, (
-            "two boundaries carry this refusal — the TCP frame loop and the "
-            "HTTP transport. A third appearing without a shared refusal is the "
-            f"divergence this row exists to catch; found {len(gates)}"
+        source = inspect.getsource(peer_module)
+        assert source.count("_EndSessionWithNoFrame") == 3, (
+            "§4.2's disposition must have one definition, one raise and one "
+            "catch; a second raise-and-close pair is how one rule becomes "
+            "two answers"
         )
-
-        for gate in gates:
-            called = {
-                n.func.attr
-                for n in ast.walk(gate)
-                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-            } | {
-                n.func.id
-                for n in ast.walk(gate)
-                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-            }
-            assert "_pre_establishment_refusal" in called, (
-                f"the gate at line {gate.lineno} builds its own refusal; both "
-                "boundaries must share one so they cannot answer differently"
-            )
-            assert "forbidden" not in called, (
-                f"the gate at line {gate.lineno} still reaches "
-                "`ExecuteResponse.forbidden`, which hardcodes 403 "
-                "`capability_denied` — the pair CE-1 retired"
-            )
-
-    def test_the_helper_emits_the_pair_the_spec_declares(self) -> None:
-        """The helper's own pair, against §5.2a's literal rather than a call
-        site's expectation."""
-        from entity_core.peer.peer import _pre_establishment_refusal
-
-        response = _pre_establishment_refusal("req-1")
-        # Read pre-serialization: `result` gains its `data` nesting in
-        # `to_entity()`, which the wire rows above go through and this one does
-        # not. Asserting here as well as on the wire is deliberate — it is the
-        # helper's own contract, independent of either boundary calling it.
-        assert (int(response.status), response.result["code"]) == RULED_PAIR
-        assert response.request_id == "req-1", (
-            "the refusal must correlate: §4.1's every-EXECUTE-gets-a-response "
-            "is useless to a caller that cannot match it to its request"
-        )
-
-    def test_the_retired_codes_appear_nowhere(self) -> None:
-        """`connection_required` and `handshake_failed`, which 0.8.2.5 names
-        non-conformant by name.
-
-        Neither was ever ours — go minted the first, rust the second — and that
-        is exactly why this row is worth having: a code named non-conformant in
-        landed text is a thing a later reader could reach for while
-        "harmonising" with a sibling, and the ratchet costs one AST walk.
-        """
-        root = Path(__file__).resolve().parents[2] / "packages"
-        offenders = [
-            f"{path.relative_to(root)}:{node.lineno}"
-            for path in root.rglob("*.py")
-            for node in ast.walk(ast.parse(path.read_text()))
-            if isinstance(node, ast.Constant)
-            and node.value in ("connection_required", "handshake_failed")
-        ]
-        assert not offenders, (
-            "0.8.2.5: `Implementations MUST NOT emit connection_required or "
-            f"handshake_failed` — both are minted codes in no spec set: {offenders}"
-        )
-
-
-# --------------------------------------------------------------------------
-# The two rows arch reported as never driven against this seat
-# --------------------------------------------------------------------------
 
 
 class TestTheTwoRowsNobodyDrove:
@@ -538,7 +495,7 @@ class TestTheTwoRowsNobodyDrove:
         connection state is identical; the §1.4 canonicalization gate answers
         first, and that ordering is the ruling.
         """
-        response = await _send_before_handshake(
+        response = await _send_unauthenticated(
             Execute.create(
                 uri=f"entity://{FOREIGN_PEER_ID}/system/status",
                 operation="get",
@@ -562,13 +519,13 @@ class TestTheTwoRowsNobodyDrove:
         pair of answers shows the two gates are both present and correctly
         ordered.
         """
-        foreign = await _send_before_handshake(
+        foreign = await _send_unauthenticated(
             Execute.create(
                 uri=f"entity://{FOREIGN_PEER_ID}/system/status",
                 operation="get",
             )
         )
-        local = await _send_before_handshake(
+        local = await _send_unauthenticated(
             _non_connect_execute(server_peer.peer_id)
         )
         assert _pair(foreign) != _pair(local), (
@@ -634,7 +591,7 @@ class TestTheTwoRowsNobodyDrove:
         the foreign-namespace arm answering for an input that never reached a
         namespace.
         """
-        response = await _send_before_handshake(
+        response = await _send_unauthenticated(
             Execute.create(
                 uri=f"entity://{NOT_A_PEER_SEGMENT}/system/status",
                 operation="get",
@@ -674,7 +631,7 @@ class TestTheTwoRowsNobodyDrove:
             "the shape gate instead of the form gate"
         )
 
-        response = await _send_before_handshake(
+        response = await _send_unauthenticated(
             Execute.create(
                 uri=f"entity://{sha256_form}/system/status", operation="get",
             )
@@ -700,18 +657,18 @@ class TestTheTwoRowsNobodyDrove:
         the foreign arm happily claimed. Two answers for three inputs reads
         identically to two answers for two inputs.
         """
-        bad_path = await _send_before_handshake(
+        bad_path = await _send_unauthenticated(
             Execute.create(
                 uri=f"entity://{NOT_A_PEER_SEGMENT}/system/status",
                 operation="get",
             )
         )
-        foreign = await _send_before_handshake(
+        foreign = await _send_unauthenticated(
             Execute.create(
                 uri=f"entity://{FOREIGN_PEER_ID}/system/status", operation="get",
             )
         )
-        local = await _send_before_handshake(
+        local = await _send_unauthenticated(
             _non_connect_execute(server_peer.peer_id)
         )
         observed = [_pair(bad_path), _pair(foreign), _pair(local)]
@@ -823,69 +780,26 @@ class TestTheTwoRowsNobodyDrove:
             f"{(response.result or {}).get('data', {}).get('code', '')!r}"
         )
 
-    @pytest.mark.asyncio
-    async def test_a_post_hello_pre_authenticate_ping_is_still_409(
-        self, server_peer: Peer
-    ) -> None:
-        """The state the ruling does NOT cover, pinned so it stays deliberate.
+    def test_there_is_no_post_hello_pre_authenticate_state(self) -> None:
+        """⛔ **The state this row drove does not exist** (0.8.3.26).
 
-        Between `hello` and `authenticate` the connection is half-open: §4.7
-        row 10's ordering rule applies and `ping` *"requires an established
-        connection"*. This peer answers `409 connection_sequence_error`, which
-        is the same answer it gives pre-hello and is consistent with the row.
+        It sent a `ping` *after* the initiator's hello and *before* its
+        `authenticate`, to show that both pre-handshake phases answered the
+        same §4.7 row rather than one being special-cased. There is no
+        initiator hello, so there is one pre-establishment state and §4.2
+        gives it one disposition.
 
-        Recorded because it is the state the routed summary's wording reaches
-        and the ruling's argument does not, and because a later reader
-        "completing" Q2 could sweep it to 200 on the strength of that summary —
-        which would serve a keepalive on a connection whose peer has not proved
-        anything. **Routed to arch as the arm 0.8.2.6 leaves unstated.**
+        ⚠ **The finding is kept because the shape recurs**: *"a peer that
+        special-cased one phase and left the other on a different arm would
+        pass the routed row and still answer two codes for one rule."* The
+        row now asserts the **collapse**, so a future seat cannot quietly
+        re-introduce a second pre-establishment phase.
         """
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-        try:
-            keypair = Keypair.generate()
-            hello = Execute.create(
-                uri=f"entity://{server_peer.peer_id}/system/protocol/connect",
-                operation="hello",
-                params=Entity(
-                    type="system/protocol/connect/hello",
-                    data={
-                        "peer_id": keypair.peer_id,
-                        "nonce": b"\x11" * 32,
-                        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-                        # its VALUE, so a fixed past instant is the correct fixture.
-                        "timestamp": 1760000000000,
-                        "protocols": list(ADVERTISED_PROTOCOLS),
-                        "hash_formats": default_advertised_hash_formats(),
-                        "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
-                    },
-                ).to_dict(),
-            )
-            await send_envelope(writer, Envelope(root=hello.to_entity()))
-            hello_response = ExecuteResponse.from_entity(
-                (await asyncio.wait_for(recv_envelope(reader), timeout=5.0)).root
-            )
-            assert int(hello_response.status) == 200, (
-                "control: the hello must succeed, or this is the pre-hello "
-                f"state and the row below measures nothing new ({hello_response.status})"
-            )
+        from entity_core.handlers.connect import ConnectState
 
-            ping = Execute.create(
-                uri=f"entity://{server_peer.peer_id}/system/protocol/connect",
-                operation="ping",
-                params=Entity(
-                    type="system/network/ping",
-                    data={"timestamp": 1, "sequence": 1},
-                ).to_dict(),
-            )
-            await send_envelope(writer, Envelope(root=ping.to_entity()))
-            response = ExecuteResponse.from_entity(
-                (await asyncio.wait_for(recv_envelope(reader), timeout=5.0)).root
-            )
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-        assert _pair(response) == (409, "connection_sequence_error"), (
-            "the half-open state is §4.7 row 10's ordering rule, not Q2's "
-            f"pre-authorization rule; got {_pair(response)}"
+        assert ConnectState().phase == "awaiting_authenticate", (
+            "a connection's only pre-establishment phase is "
+            "`awaiting_authenticate`; a second one would re-open the "
+            "two-phases-one-rule divergence"
         )
+        assert ConnectState(phase="established").is_complete

@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 
 import base58
 import pytest
@@ -63,12 +62,12 @@ from entity_core.handlers.connect import (
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.primitives import Uint
-from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.utils.ecf import ALG_ECFV1_SHA256, default_advertised_hash_formats
+from tests.session_helpers import declare_over_the_wire, open_channel
 
 RESPONDER_PORT = 19121
 ROGUE_PORT = 19122
@@ -105,26 +104,35 @@ def _wrong_length_peer_id(digest_length: int = 33) -> str:
 
 
 def _hello_execute(target_peer_id: str, claimed_peer_id: str) -> Execute:
+    """The declaration presenting `claimed_peer_id`.
+
+    ⚠ **An `authenticate`, not a `hello`** (§4.5, 0.8.3.26). X-6's finding is
+    unchanged and its surface is the same one: *"the handshake, where a
+    `peer_id` is most literally presented"* — which is now this frame. The
+    `nonce` is gone, and the uri is peer-relative per §4.3.
+    """
     return Execute.create(
-        uri=f"entity://{target_peer_id}/{CONNECT_URI_PATH}",
-        operation="hello",
+        uri=CONNECT_URI_PATH,
+        operation="authenticate",
         params=Entity(
-            type="system/protocol/connect/hello",
+            type="system/protocol/connect/authenticate",
             data={
                 "peer_id": claimed_peer_id,
-                "nonce": os.urandom(32),
+                "public_key": b"\x01" * 32,
+                "key_type": "ed25519",
                 "timestamp": 1760000000000,
                 "protocols": list(ADVERTISED_PROTOCOLS),
                 "hash_formats": default_advertised_hash_formats(),
                 "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
             },
+            hash_algorithm=ALG_ECFV1_SHA256,
         ).to_dict(),
     )
 
 
-async def _send(writer, reader, execute: Execute, included: list[dict]):
-    await send_envelope(writer, Envelope(root=execute.to_entity(), included=included))
-    return ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+async def _send(session, execute: Execute, included: list[dict]):
+    await session.send(Envelope(root=execute.to_entity(), included=included))
+    return ExecuteResponse.from_entity((await session.recv()).root)
 
 
 # ---------------------------------------------------------------------------
@@ -139,16 +147,15 @@ class TestTheResponderRefusesAWrongLengthPeerId:
         self, server_peer: Peer,
     ) -> None:
         """C-16, verbatim. This peer answered `200` and established."""
-        reader, writer = await asyncio.open_connection("127.0.0.1", RESPONDER_PORT)
+        session = await open_channel("127.0.0.1", RESPONDER_PORT)
         try:
             response = await _send(
-                writer, reader,
+                session,
                 _hello_execute(server_peer.peer_id, _wrong_length_peer_id(33)),
                 [],
             )
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "unsupported_key_type"), (
             f"a hello carrying a 33-byte Ed25519 digest answered "
             f"{_pair(response)}; X-6 makes it §4.7 step 7 "
@@ -167,90 +174,67 @@ class TestTheResponderRefusesAWrongLengthPeerId:
         the **absence of a length check**, not a wrong constant — a row at
         33 alone passes against a peer that hardcodes `!= 33`.
         """
-        reader, writer = await asyncio.open_connection("127.0.0.1", RESPONDER_PORT)
+        session = await open_channel("127.0.0.1", RESPONDER_PORT)
         try:
             response = await _send(
-                writer, reader,
+                session,
                 _hello_execute(
                     server_peer.peer_id, _wrong_length_peer_id(digest_length),
                 ),
                 [],
             )
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "unsupported_key_type")
 
     @pytest.mark.asyncio
-    async def test_a_conformant_hello_still_establishes(
+    async def test_a_conformant_declaration_still_establishes(
         self, server_peer: Peer,
     ) -> None:
         """The positive control. A length gate with no control is a gate that
-        might be refusing everything, and the row above would not know."""
-        keypair = Keypair.generate()
-        reader, writer = await asyncio.open_connection("127.0.0.1", RESPONDER_PORT)
-        try:
-            response = await _send(
-                writer, reader,
-                _hello_execute(server_peer.peer_id, keypair.peer_id),
-                [],
-            )
-        finally:
-            writer.close()
-            await writer.wait_closed()
-        assert int(response.status) == 200, (
-            f"a conformant hello was refused {_pair(response)}"
+        might be refusing everything, and the rows above would not know.
+
+        ⚠ **It goes through the shared helper, which signs a real proof**:
+        `200` now needs §4.6 steps 1-3 as well as the declaration, so a
+        fixture with a placeholder `public_key` would answer `401` for every
+        input and the length rows above would all pass against a peer that
+        refuses everything — which is the exact failure a control exists to
+        catch.
+        """
+        status, code = await declare_over_the_wire(
+            "127.0.0.1", RESPONDER_PORT,
+        )
+        assert status == 200, (
+            f"a conformant declaration was refused ({status}, {code!r})"
         )
 
     @pytest.mark.asyncio
-    async def test_authenticate_with_a_wrong_length_peer_id_is_refused(
+    async def test_a_wrong_length_peer_id_in_the_declaration_is_refused(
         self, server_peer: Peer,
     ) -> None:
-        """The other `peer_id` field §1.5 names (§4.6, step 0).
+        """⚠ **The two `peer_id` fields §1.5 named have become one.**
 
-        Not driven by any cohort row — C-16 is the `hello` leg only — and it
-        is the leg where a bad value reaches the identity binding.
+        X-6 drove *both* legs — the `hello`'s `peer_id` and the
+        `authenticate`'s — because *"a rule added to a predicate does not
+        reach a call site that never called the predicate"* and the two legs
+        were two call sites. The initiator sends no hello, so there is one
+        field left on this surface, and the rows above are it.
+
+        **The finding's other half is still live and is still driven**: the
+        responder's own `peer_id`, in its first frame, is checked by the
+        *initiator* (§4.7), and
+        `test_session_proof_and_first_frame.py` holds that leg. So the
+        predicate still has two call sites; what changed is which side of
+        the wire each one is on.
         """
-        keypair = Keypair.generate()
-        reader, writer = await asyncio.open_connection("127.0.0.1", RESPONDER_PORT)
-        try:
-            hello = await _send(
-                writer, reader,
-                _hello_execute(server_peer.peer_id, keypair.peer_id),
-                [],
-            )
-            assert int(hello.status) == 200
-            nonce = hello.result["data"]["nonce"]
-
-            authenticate = Entity(
-                type="system/protocol/connect/authenticate",
-                data={
-                    "peer_id": _wrong_length_peer_id(33),
-                    "public_key": keypair.public_key_bytes(),
-                    "key_type": keypair.key_type,
-                    "nonce": nonce,
-                },
-            )
-            identity = create_identity_entity(keypair)
-            signature = create_signature_entity(
-                keypair, authenticate.compute_hash(), identity.compute_hash(),
-            )
-            response = await _send(
-                writer, reader,
-                Execute.create(
-                    uri=f"entity://{server_peer.peer_id}/{CONNECT_URI_PATH}",
-                    operation="authenticate",
-                    params=authenticate.to_dict(),
-                ),
-                [signature.to_dict(), identity.to_dict()],
-            )
-        finally:
-            writer.close()
-            await writer.wait_closed()
-        assert _pair(response) == (400, "unsupported_key_type"), (
-            f"an authenticate carrying a 33-byte digest answered "
-            f"{_pair(response)}; it is a key-type fact at §4.6 step 0, ahead "
-            f"of the nonce and the signature"
+        status, code = await declare_over_the_wire(
+            "127.0.0.1", RESPONDER_PORT,
+            claimed_peer_id=_wrong_length_peer_id(33),
+        )
+        assert (status, code) == (400, "unsupported_key_type"), (
+            f"a declaration whose `peer_id` carries a 33-byte digest "
+            f"answered ({status}, {code!r}); §1.5's declared form fixes the "
+            f"length and X-6 pins the step"
         )
 
 
@@ -267,8 +251,9 @@ class _RogueResponder:
     conformant initiator sends no `authenticate` after a failed handshake.
     """
 
-    def __init__(self, hello_data: dict) -> None:
+    def __init__(self, hello_data: dict, keypair: Keypair | None = None) -> None:
         self.hello_data = hello_data
+        self.keypair = keypair or Keypair.generate()
         self.server: asyncio.Server | None = None
         self.saw_second_frame = False
 
@@ -281,21 +266,53 @@ class _RogueResponder:
             await self.server.wait_closed()
 
     async def _serve(self, reader, writer) -> None:
+        """Complete §4.0's exchange, then send a rogue **first frame**.
+
+        ⚠ **The channel has to be real** (0.8.3.26): a dialer refuses
+        anything that is not a conformant flight 2 before it looks at a
+        hello, so a rogue that skipped the exchange would exercise the
+        channel's refusal and `saw_second_frame` would be False for a reason
+        that has nothing to do with X-4.
+        """
+        from entity_core.channel.ecs import EcsHandshake
+        from entity_core.protocol.session_proof import (
+            ROLE_RESPONDER,
+            build_session_proof,
+        )
+        from entity_core.protocol.session_transport import SessionStream
+
         try:
-            envelope = await recv_envelope(reader)
-            request_id = envelope.root.get("data", {}).get("request_id", "")
-            response = ExecuteResponse(
-                request_id=request_id,
-                status=Uint(200),
-                result=Entity(
+            head = await reader.readexactly(5)
+            body = bytearray()
+            for _ in range(head[4]):
+                ln = await reader.readexactly(1)
+                body += ln + await reader.readexactly(ln[0])
+            offer = bytes(head) + bytes(body)
+            handshake = EcsHandshake(initiator=False, offer=offer)
+            m1_len = int.from_bytes(await reader.readexactly(2), "big")
+            handshake.read_m1(await reader.readexactly(m1_len))
+            m2 = handshake.write_m2()
+            writer.write(b"\x00" + len(m2).to_bytes(2, "big") + m2)
+            await writer.drain()
+            stream = SessionStream(reader, writer, handshake)
+
+            # The rogue part: a hello whose `peer_id` is under test, with an
+            # otherwise sound proof over this channel — so the only thing
+            # wrong with the frame is the form of the id.
+            proof = build_session_proof(
+                self.keypair, ROLE_RESPONDER, handshake.binding, "ecs",
+            )
+            await send_envelope(stream, Envelope(
+                root=Entity(
                     type="system/protocol/connect/hello",
                     data=self.hello_data,
                     hash_algorithm=ALG_ECFV1_SHA256,
                 ).to_dict(),
-            )
-            await send_envelope(writer, Envelope(root=response.to_entity()))
+                included=proof.included(),
+            ))
+            await stream.drain()
             try:
-                await asyncio.wait_for(recv_envelope(reader), timeout=1.0)
+                await asyncio.wait_for(recv_envelope(stream), timeout=1.0)
                 self.saw_second_frame = True
             except Exception:
                 pass
@@ -352,7 +369,15 @@ class TestTheInitiatorRefusesANonCanonicalResponsePeerId:
                 await Connection.connect(
                     "127.0.0.1", ROGUE_PORT, Keypair.generate(),
                 )
-            assert "peer-id" in str(excinfo.value)
+            # §4.7's ordered checks reach the form arm by way of the
+            # derivation: an id whose digest length §1.5 does not admit does
+            # not derive from the included identity either, so the message
+            # names whichever of the two the ordering reaches first. Both are
+            # the same refusal — *"it names no peer"* — and both end the
+            # session with no frame, which is what the witness below holds.
+            assert "peer-id" in str(excinfo.value) or "peer_id" in str(
+                excinfo.value,
+            )
             await asyncio.sleep(0.05)
             assert not rogue.saw_second_frame, (
                 "the initiator sent `authenticate` after a response hello "

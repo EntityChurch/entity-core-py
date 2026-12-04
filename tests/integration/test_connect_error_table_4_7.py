@@ -46,23 +46,22 @@ the same read, one paragraph wider, is where the unnamed arms are.
 
 from __future__ import annotations
 
-import asyncio
-import os
-
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.connect import ADVERTISED_PROTOCOLS
+from entity_core.handlers.connect import ADVERTISED_PROTOCOLS, CONNECT_URI
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from entity_core.protocol.session_proof import PROOF_TYPE, ROLE_INITIATOR
 from entity_core.utils.ecf import (
+    ALG_ECFV1_SHA256,
     DEFAULT_ADVERTISED_KEY_TYPES,
     default_advertised_hash_formats,
 )
+from tests.session_helpers import open_channel, open_established
 
 PORT = 19087
 CONNECT_URI_PATH = "system/protocol/connect"
@@ -87,53 +86,57 @@ async def server_peer():
 # --------------------------------------------------------------------------
 
 
-def _hello_execute(peer_id: str, nonce: bytes) -> Execute:
-    return Execute.create(
-        uri=f"entity://{peer_id}/{CONNECT_URI_PATH}",
-        operation="hello",
-        params=Entity(
-            type="system/protocol/connect/hello",
-            data={
-                "peer_id": peer_id,
-                "nonce": nonce,
-                # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-                # its VALUE, so a fixed past instant is the correct fixture.
-                "timestamp": 1760000000000,
-                "protocols": list(ADVERTISED_PROTOCOLS),
-                "hash_formats": default_advertised_hash_formats(),
-                "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
-            },
-        ).to_dict(),
-    )
-
-
 def _authenticate_frames(
     keypair: Keypair,
-    their_nonce: bytes,
+    binding: bytes,
     *,
     claimed_peer_id: str | None = None,
     corrupt_signature: bool = False,
 ) -> tuple[Execute, list[dict]]:
-    """An authenticate EXECUTE plus its `included` set.
+    """An `authenticate` EXECUTE plus its `included` set.
 
     ``claimed_peer_id`` overrides the peer_id the frame claims while the
     `public_key` stays ``keypair``'s — the identity-spoofing shape §4.6 step 3
     exists to refuse. ``corrupt_signature`` flips a byte of the signature so it
     is well-formed and does not verify (step 2's *invalid* arm, distinct from
     its *absent* arm, which is built by dropping the signature from `included`).
+
+    ⚠ **The signature covers the PROOF, not the authenticate entity** (§4.6
+    step 2, 0.8.3.26), and the proof claims the same `peer_id` the frame
+    does — so a spoof row reaches **step 3** rather than being refused at
+    step 1 for a mismatch it is not about.
     """
+    claimed = claimed_peer_id or keypair.peer_id
     authenticate = Entity(
         type="system/protocol/connect/authenticate",
         data={
-            "peer_id": claimed_peer_id or keypair.peer_id,
+            "peer_id": claimed,
             "public_key": keypair.public_key_bytes(),
             "key_type": keypair.key_type,
-            "nonce": their_nonce,
+            # §3.8 requires both; §4.6 forbids refusing for `timestamp`'s
+            # VALUE, so a fixed past instant is the correct fixture.
+            "protocols": list(ADVERTISED_PROTOCOLS),
+            "timestamp": 1760000000000,
+            "hash_formats": default_advertised_hash_formats(),
+            "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
         },
+        hash_algorithm=ALG_ECFV1_SHA256,
     )
-    auth_hash = authenticate.compute_hash()
+    proof = Entity(
+        type=PROOF_TYPE,
+        data={
+            "role": ROLE_INITIATOR,
+            "peer_id": claimed,
+            "binding": bytes(binding),
+            "channel": "ecs",
+        },
+        hash_algorithm=ALG_ECFV1_SHA256,
+    )
     identity = create_identity_entity(keypair)
-    signature = create_signature_entity(keypair, auth_hash, identity.compute_hash())
+    signature = create_signature_entity(
+        keypair, proof.compute_hash(), identity.compute_hash(),
+        algorithm=ALG_ECFV1_SHA256,
+    )
 
     if corrupt_signature:
         raw = bytearray(signature.data["signature"])
@@ -141,47 +144,47 @@ def _authenticate_frames(
         signature = Entity(
             type=signature.type,
             data={**signature.data, "signature": bytes(raw)},
+            hash_algorithm=ALG_ECFV1_SHA256,
         )
 
+    # ⚠ **Peer-relative, per §4.3** — *"during connection setup, URIs are
+    # peer-relative because the remote peer's ID is not yet known."* This
+    # fixture addressed `entity://{OUR OWN peer_id}/…`, which names a
+    # **foreign namespace** to the responder: tolerated before
+    # establishment, and refused `400 invalid_request` by §4.7's address
+    # table on an established session. So the same frame meant two things
+    # depending on when it arrived, and only the established rows could see
+    # it.
     execute = Execute.create(
-        uri=f"entity://{keypair.peer_id}/{CONNECT_URI_PATH}",
+        uri=CONNECT_URI,
         operation="authenticate",
         params=authenticate.to_dict(),
     )
-    return execute, [signature.to_dict(), identity.to_dict()]
+    return execute, [signature.to_dict(), identity.to_dict(), proof.to_dict()]
 
 
-async def _drive(hello: Execute | None, *frames) -> ExecuteResponse:
-    """Send `hello` (if any), then each `(execute, included)` frame, and return
-    the response to the LAST one. The hello response is read and discarded —
-    it carries the responder's nonce, which the callers that need it fetch via
-    :func:`_hello_and_nonce` instead."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+async def _drive(*frames) -> ExecuteResponse:
+    """Establish the channel, send each `(execute, included)`, return the
+    response to the LAST one.
+
+    ⚠ **The `hello` parameter is gone.** It sent a `connect:hello` EXECUTE
+    and read its response for the nonce; there is no such operation and no
+    nonce. The channel is established instead, and the responder's first
+    frame — which is where its declaration now lives — is read by
+    `open_channel`.
+    """
+    session = await open_channel("127.0.0.1", PORT)
     try:
-        if hello is not None:
-            await send_envelope(writer, Envelope(root=hello.to_entity()))
-            await recv_envelope(reader)
         response = None
         for execute, included in frames:
-            await send_envelope(
-                writer, Envelope(root=execute.to_entity(), included=included)
+            await session.send(
+                Envelope(root=execute.to_entity(), included=included),
             )
-            response = ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+            response = ExecuteResponse.from_entity((await session.recv()).root)
         assert response is not None
         return response
     finally:
-        writer.close()
-        await writer.wait_closed()
-
-
-async def _hello_and_nonce(peer_id: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]:
-    """Complete the hello leg and return the responder's issued nonce — the
-    value an `authenticate` must echo (§4.6 step 1)."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-    await send_envelope(writer, Envelope(root=_hello_execute(peer_id, os.urandom(32)).to_entity()))
-    hello_response = await recv_envelope(reader)
-    issued = hello_response.root["data"]["result"]["data"]["nonce"]
-    return reader, writer, issued
+        await session.aclose()
 
 
 async def _authenticate_after_hello(
@@ -193,26 +196,33 @@ async def _authenticate_after_hello(
     omit_signature: bool = False,
     nonce_override: bytes | None = None,
 ) -> ExecuteResponse:
-    reader, writer, issued = await _hello_and_nonce(hello_peer_id or keypair.peer_id)
+    """One `authenticate` on an established channel.
+
+    ``hello_peer_id`` and ``nonce_override`` are accepted and **ignored**:
+    there is no initiator hello to carry a peer-id, and no issued nonce to
+    override. They are kept so the row that passed `nonce_override` still
+    reads as the row it is — see its own docstring for why it is now a
+    duplicate of the binding row.
+    """
+    session = await open_channel("127.0.0.1", PORT)
     try:
         execute, included = _authenticate_frames(
             keypair,
-            nonce_override if nonce_override is not None else issued,
+            session.binding,
             claimed_peer_id=claimed_peer_id,
             corrupt_signature=corrupt_signature,
         )
         if omit_signature:
-            # Keep the identity entity: dropping both would make this a frame
-            # with nothing in `included` at all, and the row is about a missing
-            # SIGNATURE specifically.
+            # Keep the identity and the proof: dropping all three would make
+            # this a frame with nothing in `included` at all, and the row is
+            # about a missing SIGNATURE specifically.
             included = [e for e in included if e.get("type") != "system/signature"]
-        await send_envelope(
-            writer, Envelope(root=execute.to_entity(), included=included)
+        await session.send(
+            Envelope(root=execute.to_entity(), included=included),
         )
-        return ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+        return ExecuteResponse.from_entity((await session.recv()).root)
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await session.aclose()
 
 
 def _pair(response: ExecuteResponse) -> tuple[int, str]:
@@ -238,20 +248,18 @@ def _connect_execute(peer_id: str, operation: str, request_id: str) -> Execute:
     )
 
 
-async def _established(keypair: Keypair) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """A completed handshake, socket left open, so the rows below can drive
-    connect operations in the ESTABLISHED state — the second of the two states
-    §4.7 row 10 says it covers."""
-    reader, writer, issued = await _hello_and_nonce(keypair.peer_id)
-    execute, included = _authenticate_frames(keypair, issued)
-    await send_envelope(
-        writer, Envelope(root=execute.to_entity(), included=included)
-    )
-    response = ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+async def _established(keypair: Keypair):
+    """A completed handshake, session left open, so the rows below can drive
+    connect operations in the ESTABLISHED state — which is the **only** state
+    §4.7's operation rows still answer in (§4.2 ends the session with no frame
+    before establishment, and C-4 narrows step 2's *"in any state"* to match).
+    """
+    session, first = await open_established("127.0.0.1", PORT, keypair)
+    response = ExecuteResponse.from_entity(first.root)
     assert int(response.status) == 200, (
         f"the handshake these rows stand on did not complete: {_pair(response)}"
     )
-    return reader, writer
+    return session
 
 
 # --------------------------------------------------------------------------
@@ -324,22 +332,19 @@ class TestRow8IdentityMismatch:
             f"step-2 proof to the identity the caller claims"
         )
 
-    @pytest.mark.asyncio
-    async def test_a_hello_authenticate_peer_id_mismatch(self, server_peer: Peer):
-        """Row 8's second named input. The authenticate is internally
-        consistent (its peer_id DOES derive from its public_key) and disagrees
-        with the hello, so it reaches the equality check and not the derivation
-        check."""
-        first = Keypair.generate()
-        second = Keypair.generate()
-        response = await _authenticate_after_hello(
-            second, hello_peer_id=first.peer_id
-        )
-        assert _pair(response) == (401, "identity_mismatch"), (
-            f"an authenticate whose peer_id differs from the hello's answered "
-            f"{_pair(response)}; §4.7 row 8 names this input explicitly "
-            f"alongside the derivation failure and gives them one pair"
-        )
+    # ⛔ **Row 8's SECOND named input is gone** (0.8.3.26), and it is gone
+    # because the frame that carried the other half of the comparison is.
+    # *"`hello`/`authenticate` peer_id mismatch"* needed an initiator hello
+    # to disagree with; the initiator sends none, so `authenticate` is the
+    # first and only place it names itself and there is no earlier claim.
+    #
+    # ⚠ **Nothing is unguarded by the removal.** What tied the handshake to
+    # one key was the comparison *plus* the derivation; the derivation is
+    # above, and the proof's `binding` ties the frame to this channel. A
+    # peer that kept the comparison would be checking a field against a
+    # value it had just assigned from that same field — a tautology that
+    # reads like a check, which is worse than no check because it occupies
+    # the place one would go looking.
 
 
 # --------------------------------------------------------------------------
@@ -347,20 +352,83 @@ class TestRow8IdentityMismatch:
 # --------------------------------------------------------------------------
 
 
-class TestRow6InvalidNonce:
-    @pytest.mark.asyncio
-    async def test_a_post_hello_nonce_mismatch_is_401_invalid_nonce(self, server_peer: Peer):
-        """FM-1 pinned the pre-hello input of row 6 and carried the status
-        through `ConnectError`; the *mismatch* input is the same row, three
-        frames further down the same function, and was left at 400. A captured
-        authenticate replayed against a fresh nonce lands here."""
-        response = await _authenticate_after_hello(
-            Keypair.generate(), nonce_override=os.urandom(32)
+class TestRow6IsRetired:
+    """⛔ **Row 6 — `401 invalid_nonce` — is RETIRED** (§4.7, 0.8.3.26):
+    *"the session's binding `h` replaces the issued nonce … implementations
+    **MUST NOT emit** either."* (`connection_sequence_error` goes with it.)
+
+    The row it replaced is above, at `TestRow7AuthenticationFailed`: a
+    captured `authenticate` replayed against another session carries that
+    session's `binding` and fails §4.6 **step 1**. So the *input* row 6
+    existed for still has an answer, and it is a stronger one — the old
+    nonce bounded proof attempts per connection, while `h` makes the frame
+    unusable anywhere else at all.
+
+    These rows assert the **absence** of the codes, which is the only thing
+    a retirement can be measured by: a peer that still emits one is
+    non-conformant, and no positive row anywhere would notice.
+    """
+
+    def test_neither_retired_code_is_emitted_anywhere(self):
+        """A source census, because an absence has no wire witness.
+
+        Both spellings had **two** emission sites each in this tree — the
+        connect handler and the wire boundary — so a check that found one
+        would have left the peer answering two different codes to one input
+        depending on which boundary read the frame.
+        """
+        import pathlib
+        import re
+
+        root = (
+            pathlib.Path(__file__).resolve().parents[2]
+            / "packages" / "entity-core" / "src" / "entity_core"
         )
-        assert _pair(response) == (401, "invalid_nonce"), (
-            f"an authenticate echoing a nonce the peer never issued answered "
-            f"{_pair(response)}; §4.7 row 6 covers 'Nonce mismatch / absent / "
-            f"pre-hello' with one pair"
+        offenders = []
+        for path in root.rglob("*.py"):
+            for line_no, line in enumerate(
+                path.read_text(encoding="utf-8").splitlines(), 1,
+            ):
+                # A mention in prose is how the retirement is explained; an
+                # emission is `code="…"` or a quoted value in a response.
+                if re.search(
+                    r'code\s*=\s*"(invalid_nonce|connection_sequence_error)"',
+                    line,
+                ):
+                    offenders.append(f"{path.relative_to(root)}:{line_no}")
+        assert not offenders, (
+            f"§4.7 retires `invalid_nonce` and `connection_sequence_error` "
+            f"and says implementations MUST NOT emit either; found "
+            f"{offenders}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_proof_from_another_session_is_step_1_not_a_nonce_row(
+        self, server_peer: Peer,
+    ):
+        """The input row 6 was for, answered by the rule that replaced it.
+
+        The proof is built for a **different** binding — which is what a
+        captured frame replayed onto a fresh channel carries — and §4.6
+        step 1 refuses it as `401 authentication_failed`.
+        """
+        keypair = Keypair.generate()
+        session = await open_channel("127.0.0.1", PORT)
+        try:
+            execute, included = _authenticate_frames(
+                keypair, b"\x5a" * 32,  # not this channel's binding
+            )
+            await session.send(
+                Envelope(root=execute.to_entity(), included=included),
+            )
+            response = ExecuteResponse.from_entity((await session.recv()).root)
+        finally:
+            await session.aclose()
+
+        assert _pair(response) == (401, "authentication_failed"), (
+            f"a proof naming another session's binding answered "
+            f"{_pair(response)}; §4.6 step 1 pins "
+            f"(401, 'authentication_failed')"
         )
 
 
@@ -396,25 +464,19 @@ class TestRow10ConnectionSequenceError:
     failures.
     """
 
-    @pytest.mark.asyncio
-    async def test_a_second_hello_mid_handshake_is_409(self, server_peer: Peer):
-        """The state-conflict half.
-
-        Distinct from row 9 (`409 connection_already_established`), which is a
-        second hello *after* the handshake completes and is answered a frame
-        earlier at the wire boundary. Both are 409 now, which is the point —
-        two adjacent state rows at two different statuses was the inconsistency
-        the ruling removed.
-        """
-        keypair = Keypair.generate()
-        hello = _hello_execute(keypair.peer_id, os.urandom(32))
-        second = _hello_execute(keypair.peer_id, os.urandom(32))
-        response = await _drive(hello, (second, []))
-        assert _pair(response) == (409, "connection_sequence_error"), (
-            f"a second hello mid-handshake answered {_pair(response)}; the "
-            f"ruled pair is (409, 'connection_sequence_error') — a valid "
-            f"operation refused for the connection's STATE"
-        )
+    # ⛔ **The state-conflict half of row 10 has no input left.** It was a
+    # *second `hello` mid-handshake*, and both halves of that phrase are
+    # gone: `hello` is not an operation, and there is no mid-handshake state
+    # for one to arrive in (a connection is `awaiting_authenticate` from the
+    # moment its channel is up). `connection_sequence_error` is retired with
+    # it — see `TestRow6IsRetired`, which censuses both spellings.
+    #
+    # ⚠ **The surviving state row is §4.7 step 3's `409
+    # connection_already_established`**, driven in `test_connect.py`. The
+    # ruling this class carried — *"row 10 was one row describing two
+    # failures"* — still holds and is still worth having: the unimplemented
+    # half below is a `501`, and the state half is a `409`, which is exactly
+    # the split the merge would undo.
 
     @pytest.mark.asyncio
     async def test_an_unimplemented_connect_operation_is_501(
@@ -441,7 +503,7 @@ class TestRow10ConnectionSequenceError:
             operation="not-a-connect-operation",
             params={},
         )
-        response = await _drive(None, (execute, []))
+        response = await _drive((execute, []))
         assert _pair(response) == (501, "unsupported_operation"), (
             f"an unimplemented connect operation answered {_pair(response)}; "
             f"the ruled pair is (501, 'unsupported_operation') (0.8.3.10) — "
@@ -450,25 +512,19 @@ class TestRow10ConnectionSequenceError:
         )
 
     @pytest.mark.asyncio
-    async def test_the_two_halves_do_not_answer_the_same_thing(
-        self, server_peer: Peer
+    async def test_the_two_halves_still_do_not_answer_the_same_thing(
+        self, server_peer: Peer,
     ):
-        """The row that carries the ruling itself rather than either half.
+        """The row that carries the ruling rather than either half.
 
-        Both rows above pass against a peer that answers one pair for both
-        inputs — they just have to be *that* pair. This one fails such a peer,
-        because the finding is not "row 10 has these values", it is "row 10 was
-        one row describing two failures." A future seat that re-merges them
-        satisfies half the table and this row.
+        The *inputs* moved — the state conflict is now a second
+        `authenticate` on an established session rather than a second hello
+        mid-handshake — and the finding did not: row 10 described two
+        failures, and a seat that re-merges them satisfies half the table
+        and fails this row.
         """
-        keypair = Keypair.generate()
-        hello = _hello_execute(keypair.peer_id, os.urandom(32))
-        second = _hello_execute(keypair.peer_id, os.urandom(32))
-        state_conflict = _pair(await _drive(hello, (second, [])))
-
         unknown = _pair(
             await _drive(
-                None,
                 (
                     Execute(
                         request_id="row10-split",
@@ -481,9 +537,27 @@ class TestRow10ConnectionSequenceError:
             )
         )
 
+        session, first = await open_established(
+            "127.0.0.1", PORT, Keypair.generate(),
+        )
+        try:
+            execute, included = _authenticate_frames(
+                Keypair.generate(), session.binding,
+            )
+            await session.send(
+                Envelope(root=execute.to_entity(), included=included),
+            )
+            state_conflict = _pair(
+                ExecuteResponse.from_entity((await session.recv()).root),
+            )
+        finally:
+            await session.aclose()
+
+        assert state_conflict == (409, "connection_already_established")
+        assert unknown == (501, "unsupported_operation")
         assert state_conflict != unknown, (
-            f"both inputs answered {state_conflict}; row 10 names two distinct "
-            f"failures and collapsing them is what the ruling undid"
+            f"both inputs answered {state_conflict}; row 10 names two "
+            f"distinct failures and collapsing them is what the ruling undid"
         )
 
 
@@ -510,20 +584,33 @@ class TestTheRowsDoNotCollapse:
     """
 
     @pytest.mark.asyncio
-    async def test_three_inputs_three_codes(self, server_peer: Peer):
+    async def test_distinct_failures_keep_distinct_codes(
+        self, server_peer: Peer,
+    ):
+        """⚠ **Three inputs became two, and the third's absence is the
+        finding rather than a gap.**
+
+        The retired third input was a nonce mismatch (`401 invalid_nonce`).
+        Its replacement — a proof naming another session's binding — is
+        §4.6 **step 1**, which shares `authentication_failed` with step 2 by
+        design: §4.6 gives steps 1 and 2 one code on purpose, because a
+        verifier that distinguished them would tell a caller *which* half of
+        its proof failed.
+        
+        So what this row can still assert is what it was always for: the
+        codes do not **collapse**. A peer that answered one code to every
+        §4.6 failure would satisfy each row above and fail this one.
+        """
         bad_sig = await _authenticate_after_hello(
             Keypair.generate(), corrupt_signature=True
         )
         attacker, victim = Keypair.generate(), Keypair.generate()
         bad_identity = await _authenticate_after_hello(
-            attacker, hello_peer_id=victim.peer_id, claimed_peer_id=victim.peer_id
+            attacker, claimed_peer_id=victim.peer_id
         )
-        bad_nonce = await _authenticate_after_hello(
-            Keypair.generate(), nonce_override=os.urandom(32)
-        )
-        codes = [_pair(r)[1] for r in (bad_sig, bad_identity, bad_nonce)]
-        assert len(set(codes)) == 3, (
-            f"three distinct §4.6 failures produced codes {codes}; clients key "
+        codes = [_pair(r)[1] for r in (bad_sig, bad_identity)]
+        assert codes == ["authentication_failed", "identity_mismatch"], (
+            f"two distinct §4.6 failures produced codes {codes}; clients key "
             f"error handling off result.data.code, so collapsing them is the "
             f"exact non-conformance §4.7's preamble names"
         )
@@ -541,21 +628,21 @@ class TestTheRowsDoNotCollapse:
         an authentication verdict to a caller who never presented a claim.
         """
         keypair = Keypair.generate()
-        reader, writer, issued = await _hello_and_nonce(keypair.peer_id)
+        session = await open_channel("127.0.0.1", PORT)
         try:
             execute = Execute.create(
                 uri=f"entity://{keypair.peer_id}/{CONNECT_URI_PATH}",
                 operation="authenticate",
                 params=Entity(
                     type="system/protocol/connect/authenticate",
-                    data={"peer_id": keypair.peer_id, "nonce": issued},
+                    data={"peer_id": keypair.peer_id},
+                    hash_algorithm=ALG_ECFV1_SHA256,
                 ).to_dict(),
             )
-            await send_envelope(writer, Envelope(root=execute.to_entity()))
-            response = ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+            await session.send(Envelope(root=execute.to_entity()))
+            response = ExecuteResponse.from_entity((await session.recv()).root)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert int(response.status) == 400, (
             f"a structurally undecodable authenticate answered status "
             f"{int(response.status)}; §4.7 has no row for a frame that cannot "
@@ -606,61 +693,28 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
     why these two rows sit together: they are one finding.
     """
 
-    @pytest.mark.asyncio
-    async def test_a_ping_before_hello_is_409_connection_sequence_error(
-        self, server_peer: Peer
-    ):
-        """The routed row. `ping` is §5.1 keepalive — an operation this peer
-        implements, gated the inverse way from the handshake ops (it rides an
-        established connection), so pre-handshake it is a STATE conflict."""
-        response = await _drive(
-            None, (_connect_execute(server_peer.peer_id, "ping", "ping-prehello"), [])
-        )
-        assert _pair(response) == (409, "connection_sequence_error"), (
-            f"a pre-handshake ping answered {_pair(response)}; §4.7's "
-            f"out-of-order row pins (409, 'connection_sequence_error') for an "
-            f"operation the responder IMPLEMENTS arriving in a forbidden state"
-        )
-
-    @pytest.mark.asyncio
-    async def test_a_ping_mid_handshake_is_the_same_row(self, server_peer: Peer):
-        """The arm the probe does not drive: after hello, before authenticate.
-
-        §4.7's row is about the state forbidding the operation, not about which
-        forbidden state it is — a peer that special-cased the `awaiting_hello`
-        phase and left `awaiting_authenticate` on the unknown-operation arm
-        would pass the routed row and still answer two codes for one row.
-        """
-        keypair = Keypair.generate()
-        response = await _drive(
-            _hello_execute(keypair.peer_id, os.urandom(32)),
-            (_connect_execute(server_peer.peer_id, "ping", "ping-midhandshake"), []),
-        )
-        assert _pair(response) == (409, "connection_sequence_error"), (
-            f"a ping between hello and authenticate answered {_pair(response)}; "
-            f"both pre-handshake phases forbid it and both are the same row"
-        )
-
-    @pytest.mark.asyncio
-    async def test_a_renew_before_establishment_is_409(self, server_peer: Peer):
-        """S-6's own state row, and it needed no new branch to get it.
-
-        *"New operation `system/protocol/connect:renew`. On an established
-        session only (before: **409 `connection_sequence_error`**)."* Adding
-        `renew` to `IMPLEMENTED_CONNECT_OPERATIONS` is the whole of its state
-        handling — the pre-connect boundary's fall-through on that set
-        already answers the out-of-order row — which is the payoff of the
-        finding this class carries. The positive control is in
-        `test_s6_connect_renew.py`.
-        """
-        response = await _drive(
-            None,
-            (_connect_execute(server_peer.peer_id, "renew", "renew-prehello"), []),
-        )
-        assert _pair(response) == (409, "connection_sequence_error"), (
-            f"a pre-handshake renew answered {_pair(response)}; S-6 pins "
-            f"(409, 'connection_sequence_error') before establishment"
-        )
+    # ⛔ **The three pre-establishment rows are gone, and §4.2 is why.**
+    # They drove `ping` before hello, `ping` mid-handshake and `renew`
+    # before establishment, and each asserted `409
+    # connection_sequence_error` — a code that is retired, for a state that
+    # no longer answers anything: *"before establishment the responder
+    # accepts only `authenticate` and what is pipelined behind it. Anything
+    # else ends the session with no frame."*
+    #
+    # ⚠ **The FINDING this class carries survives all of that**, and it is
+    # worth restating because the rows that demonstrated it are gone: the
+    # two wire boundaries classified *"does this responder implement the
+    # operation"* two different ways, so one input got two codes depending
+    # on which boundary read it. Both still classify on
+    # `IMPLEMENTED_CONNECT_OPERATIONS`, and
+    # `test_the_two_boundaries_agree_on_which_operations_exist` below is the
+    # row that holds it — it is a source-level check, which is the only kind
+    # that can still see the agreement now that one of the two boundaries
+    # answers nothing.
+    #
+    # §4.2's silent close is driven in `test_connect.py`
+    # (`test_an_execute_before_establishment_ends_the_session_with_no_frame`)
+    # and in `test_pre_establishment_execute_ce1.py`.
 
     @pytest.mark.asyncio
     async def test_the_peer_actually_serves_ping_once_established(
@@ -677,20 +731,18 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         so, instead of the two above quietly asserting the wrong pair.
         """
         keypair = Keypair.generate()
-        reader, writer = await _established(keypair)
+        session = await _established(keypair)
         try:
-            await send_envelope(
-                writer,
+            await session.send(
                 Envelope(
                     root=_connect_execute(
                         server_peer.peer_id, "ping", "ping-established"
                     ).to_entity()
                 ),
             )
-            response = ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+            response = ExecuteResponse.from_entity((await session.recv()).root)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert int(response.status) == 200, (
             f"ping on an established connection answered "
             f"{int(response.status)}; the 409 rows above are only correct for a "
@@ -718,20 +770,18 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         cannot disagree about which operations exist — or now, about the code.
         """
         keypair = Keypair.generate()
-        reader, writer = await _established(keypair)
+        session = await _established(keypair)
         try:
-            await send_envelope(
-                writer,
+            await session.send(
                 Envelope(
                     root=_connect_execute(
                         server_peer.peer_id, "not-a-connect-operation", "unknown-established"
                     ).to_entity()
                 ),
             )
-            response = ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+            response = ExecuteResponse.from_entity((await session.recv()).root)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (501, "unsupported_operation"), (
             f"an unimplemented connect operation on an established connection "
             f"answered {_pair(response)}; the row says 'in any state' and the "
@@ -740,35 +790,37 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         )
 
     @pytest.mark.asyncio
-    async def test_a_hello_on_an_established_connection_is_still_row_9(
+    async def test_a_second_authenticate_on_an_established_session_is_row_9(
         self, server_peer: Peer
     ):
-        """Teeth for the row above, and the first in-tree drive of row 9.
+        """Teeth for the row above, and the only drive of row 9 in-tree.
 
-        `connection_already_established` is what the established branch is FOR;
-        routing unknown operations away from it must not empty it. A fix that
-        moved the whole established branch to 400 passes the row above and
-        fails this one — and nothing else in the suite watched row 9 on the
-        wire.
+        `connection_already_established` is what the established branch is
+        FOR; routing unknown operations away from it must not empty it. A fix
+        that moved the whole established branch to 501 passes the row above
+        and fails this one — and nothing else in the suite watches row 9 on
+        the wire.
+
+        ⚠ **The input is a second `authenticate`, not a second `hello`.**
+        `hello` is not an operation (so it is the `501` row above), and the
+        mid-handshake re-hello this row was once distinguished from is a
+        state that no longer exists. Row 9 now has exactly one input, which
+        is what §4.7 step 3 names.
         """
         keypair = Keypair.generate()
-        reader, writer = await _established(keypair)
+        session = await _established(keypair)
         try:
-            await send_envelope(
-                writer,
-                Envelope(
-                    root=_hello_execute(server_peer.peer_id, os.urandom(32)).to_entity()
-                ),
+            execute, included = _authenticate_frames(keypair, session.binding)
+            await session.send(
+                Envelope(root=execute.to_entity(), included=included),
             )
-            response = ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+            response = ExecuteResponse.from_entity((await session.recv()).root)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (409, "connection_already_established"), (
-            f"a second hello on an established connection answered "
-            f"{_pair(response)}; §4.7 row 9 pins "
-            f"(409, 'connection_already_established') — distinct from the "
-            f"mid-handshake re-hello, which is the out-of-order row"
+            f"a second `authenticate` on an established session answered "
+            f"{_pair(response)}; §4.7 step 3 pins "
+            f"(409, 'connection_already_established')"
         )
 
     @pytest.mark.asyncio
@@ -789,8 +841,13 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         from entity_core.handlers.connect import IMPLEMENTED_CONNECT_OPERATIONS
         from entity_core.peer import peer as peer_module
 
+        # ⛔ **`hello` LEFT this set** (0.8.3.26): the hello is the
+        # responder's first frame, not an operation, and §9's floor names the
+        # connection handler with *"`authenticate` and `renew`"*. A peer that
+        # kept serving it would offer a second, nonce-shaped authentication
+        # path beside the proof.
         assert IMPLEMENTED_CONNECT_OPERATIONS == {
-            "hello", "authenticate", "ping", "renew",
+            "authenticate", "ping", "renew",
         }, (
             "the connect surface changed; classify the new operation by adding "
             "it to IMPLEMENTED_CONNECT_OPERATIONS and give it a row here"

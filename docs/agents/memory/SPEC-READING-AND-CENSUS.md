@@ -10,6 +10,54 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐⭐ **A NORMATIVE SENTENCE WITH TWO VERBS GETS ONE VERB BUILT, AND THE HALF THAT GOES
+  MISSING IS ALWAYS THE SECOND ONE.**
+  *2026-10-14, the session's first cohort measurement. **Four instances in one round, in four
+  different shapes.** Enforcement point: when a rule's sentence has two clauses, **name a test
+  row for each clause separately** — and if you can only name one, the other is unbuilt.*
+  Every one of these passed its own local rows and every one was found by another
+  implementation's check set:
+  * *"a refused `authenticate` is **answered**, then the responder **drains and closes**"*
+    (§4.2) → we answered and drained. Seven of go's rows: *"answered 401/… but then: the
+    session stayed open past 5 s."*
+  * *"it answers what it admitted and **sends its own `CLOSE`**"* (§4.0 *Close* (3)) →
+    `SessionStream.send_close` had **no caller in `peer.py`**, so every session we ended was a
+    truncation at the counterparty.
+  * *"`audience` names the peer the request is for … §6.5's address gate refuses `audience` ≠
+    the local peer"* (§3.2) → we **emitted** it and checked its **absence**, and never compared
+    the value. A request signed for another peer was answered `200`.
+  * *"a mint under a live entry (`request`, **the handshake**, `renew`) gives its token an
+    `expires_at` no later than the entry's"* (§6.2) → built at `request`. One of three.
+  ⚠ **The common mechanism is that the first clause is the one with an observable**: an answer,
+  an emission, a mint. The second clause is a *consequence* — a close, a comparison, a cap —
+  and there is nothing on the wire to look at when it is missing, **so our own tests were
+  written against the first half and passed.**
+  ⭐ **The reading habit that catches it:** underline the verbs. *Answer* **and** *close*;
+  *name* **and** *refuse*; *mint* **and** *cap*. Four of our five session defects were one
+  underlined verb with no row.
+
+- ⭐⭐ **THE THIRD INSTANCE OF *"THE PUBLISHED TYPE IS A CLAIM NOBODY CHECKS"* — AND THE NEW
+  SHAPE IS A TYPE THAT WAS NEVER PUBLISHED AT ALL.**
+  *2026-10-14. See the next entry for instances one and two. Enforcement point:
+  `tests/unit/test_types.py::test_connect_authenticate_fields` and
+  `::test_connect_session_proof_fields` now assert the **whole field dict**, and
+  `types/canonical.py` carries `system/protocol/connect/session-proof`.*
+  Three census rows, one round, all read off the tree by go's §12.3 census:
+  * `connect/authenticate` still declared `nonce` (retired at 0.8.3.26) and **omitted
+    `protocols` and `timestamp`**, which our own responder *requires* — §4.7 step 4 refuses an
+    `authenticate` with no `protocols`, against a type saying it has no such field;
+  * **`connect/session-proof` was published nowhere.** The entity the whole handshake's
+    authentication rests on resolved `404`, and `types_all_present` scored a §9.5 core-floor
+    type missing. ⚠ **`types/canonical.py` calls itself *"intentionally explicit"*, which means
+    it only ever catches what somebody put in it**;
+  * `renew` was built, dispatched and tested, and **not advertised** in the connect manifest —
+    which is the only way a peer can discover it, because connect is not a registry handler. An
+    unadvertised operation is, to a conformant caller, an operation that does not exist.
+  ⛔ **And the unit row that should have caught the first one asserted a UNIVERSAL**: *"all
+  fields should NOT have `optional=True`"* — true of every wrong state the type was ever in.
+  See `TESTING-FIXTURES-AND-MUTATION.md` for that half.
+
+
 - ⭐⭐ **A FIELD'S ARRIVAL AND ITS DEPARTURE ARE TWO EDITS, IN THE SAME TWO PLACES, EVERY
   TIME — THE VERIFIER AND THE PUBLISHED TYPE.**
   *2026-10-12, core rev 12/14: the multi-granter `audience`, the marker's `revoked_by` and

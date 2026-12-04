@@ -77,12 +77,21 @@ class ConnectHello:
 
 @dataclass
 class ConnectAuthenticate:
-    """Connect authenticate params carried in EXECUTE.
+    """§3.8 `system/protocol/connect/authenticate` — the initiator's identity
+    and declarations.
 
-    - peer_id: Base58-encoded peer identifier
-    - public_key: Raw bytes (base64 encoded in Python)
-    - key_type: Key algorithm (e.g., "ed25519")
-    - nonce: Other peer's nonce (echoed back, base64 encoded in Python)
+    ⛔ **This declared `{peer_id, public_key, key_type, nonce}` and the wire
+    had moved on.** The nonce is retired (0.8.3.26) and `protocols` /
+    `timestamp` are **required** — our own responder refuses an
+    `authenticate` with no `protocols` (§4.7 step 4) while the type we
+    published said it had no such field. go's type census is what reads a
+    divergence like this: *"field `protocols`: REQUIRED locally but MISSING
+    remotely … field `nonce`: extra on remote."*
+
+    ⭐ **A published type is a claim about the wire, and nothing checks it
+    against the code that writes the wire.** The handshake worked throughout:
+    only a cross-impl census can see this class of defect, which is the
+    reason §12.3 exists.
     """
 
     TYPE_NAME = "system/protocol/connect/authenticate"
@@ -90,7 +99,36 @@ class ConnectAuthenticate:
     peer_id: PeerId
     public_key: WireBytes
     key_type: str
-    nonce: WireBytes
+    protocols: list[str]
+    timestamp: Uint
+    hash_formats: list[str] | None = None
+    key_types: list[str] | None = None
+    grant: dict[str, Any] | None = None
+
+
+@dataclass
+class ConnectSessionProof:
+    """§3.8 `system/protocol/connect/session-proof` — signed over its own
+    content hash by each peer's identity key (§4.6).
+
+    ⛔ **This type was not published at all**, so `types_all_present` scored
+    a §9.5 core-floor type missing and a consumer could not resolve the
+    entity the handshake's whole authentication rests on.
+
+    ⚠ **`channel` is NOT here, and that is K-1's state and not an
+    oversight.** The channel proposal adds it (*"the name of the binding the
+    value came from"*) and this peer **emits** it, but the proposal is
+    *"non-binding until folded"* and §3.8's landed declaration is these three
+    fields. Publishing a fourth would make this peer's type census disagree
+    with the specification it cites — see `K1_CHANNEL_REQUIRED` in
+    `protocol/session_proof.py` for the other half of the same hold.
+    """
+
+    TYPE_NAME = "system/protocol/connect/session-proof"
+
+    role: str
+    peer_id: PeerId
+    binding: WireBytes
 
 
 @dataclass
@@ -671,8 +709,58 @@ def type_system_protocol_connect_hello() -> Entity:
 
 
 def type_system_protocol_connect_authenticate() -> Entity:
-    """Type for connect authenticate message - generated from ConnectAuthenticate dataclass."""
-    return type_from_dataclass(ConnectAuthenticate, "system/protocol/connect/authenticate")
+    """§3.8 `system/protocol/connect/authenticate`, field for field.
+
+    ⚠ **Written out rather than reflected off `ConnectAuthenticate`, and the
+    reason is `grant`.** §3.8 types it `{type_ref: "system/capability/grant",
+    optional: true}`; the reflection layer maps a Python mapping to
+    `primitive/any`, so a dataclass could only produce a type that is
+    *nearly* §3.8 — and a type census compares field specs, not field names.
+    The dataclass stays as the shape's documentation.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/protocol/connect/authenticate",
+            "fields": {
+                "peer_id": {"type_ref": "system/peer-id"},
+                "public_key": {"type_ref": "primitive/bytes"},
+                "key_type": {"type_ref": "primitive/string"},
+                "protocols": {"array_of": {"type_ref": "primitive/string"}},
+                "timestamp": {"type_ref": "primitive/uint"},
+                "hash_formats": {
+                    "array_of": {"type_ref": "primitive/string"},
+                    "optional": True,
+                },
+                "key_types": {
+                    "array_of": {"type_ref": "primitive/string"},
+                    "optional": True,
+                },
+                "grant": {
+                    "type_ref": "system/capability/grant", "optional": True,
+                },
+            },
+        },
+    )
+
+
+def type_system_protocol_connect_session_proof() -> Entity:
+    """§3.8 `system/protocol/connect/session-proof` — a §9.5 core-floor type.
+
+    See :class:`ConnectSessionProof` for why `channel` (K-1) is not declared
+    here while this peer emits it.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/protocol/connect/session-proof",
+            "fields": {
+                "role": {"type_ref": "primitive/string"},
+                "peer_id": {"type_ref": "system/peer-id"},
+                "binding": {"type_ref": "primitive/bytes"},
+            },
+        },
+    )
 
 
 def type_system_protocol_resource_target() -> Entity:
@@ -7381,6 +7469,7 @@ ALL_TYPE_DEFINITIONS = [
     type_system_protocol_error,
     type_system_protocol_connect_hello,
     type_system_protocol_connect_authenticate,
+    type_system_protocol_connect_session_proof,
     type_system_protocol_resource_target,
     type_system_protocol_execute,
     type_system_protocol_execute_response,

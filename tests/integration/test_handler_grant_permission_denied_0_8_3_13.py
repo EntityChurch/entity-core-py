@@ -26,12 +26,24 @@ takes this branch, so the branch's wire code was never observed by anything —
 and an unobserved wire code is a coin flip that happens to have landed the
 same way in every local assertion.
 
-Reaching it needs the grant removed *after* build, which is what
-:func:`_strip_handler_grant` does. That is not a contrived state: §6.8's
-validation arm reaches the identical branch for a grant that is present and
-**fails** validation — a non-local granter, a signature that does not verify,
-an expired temporal bound — and those are states an attacker or a bad
-migration can produce on a live peer.
+.. rubric:: ⚠ B-2 moved this arm, and the file now drives the other half
+
+The row used to **unbind** the grant, because that was the cheap way to reach
+the branch. **B-2 (proposal B DRAFT 3) makes an absent grant mean something
+else**: an own handler with an empty declared scope has no grant at all, and
+*"§6.8 reads the absence as admitting nothing"* — the handler dispatches
+under an empty authority rather than being refused. Since F107 also rules
+that `max_scope` is not a declaration of scope, `system/*` (which serves
+`system/status`) is exactly such a handler, so the old fixture now describes
+the **normal** state of a conformant peer.
+
+So this file drives the arm that is still a refusal, and which the old
+docstring already named as the identical branch: a grant that is **present
+and fails validation** — a non-local granter, a signature that does not
+verify, an expired bound. Those are states an attacker or a bad migration can
+produce on a live peer, and they are the ones where *"the handler holds no
+valid credential"* is true. :func:`test_an_absent_grant_is_not_a_refusal`
+holds the other half, so the two cannot be conflated again.
 """
 
 from __future__ import annotations
@@ -46,30 +58,47 @@ from entity_core.protocol.auth import create_identity_entity
 PORT = 19094
 
 
-def _strip_handler_grant(peer: Peer, path: str) -> str:
-    """Unbind the grant of whichever handler serves ``path``, so §6.8's
-    resolution finds nothing — the *missing* arm of the same branch the
-    *invalid* arm reaches. Returns the pattern it stripped.
+def _corrupt_handler_grant(peer: Peer, path: str) -> str:
+    """Bind a grant that is **present and fails validation** at whichever
+    handler serves ``path``. Returns the pattern it corrupted.
+
+    The granter is a **foreign** identity, which §6.8's validation refuses
+    (*"handler grants must be locally issued"*, spec-gap §S2) — an invalid
+    credential, not an absent one, so it is the arm B-2 leaves as a refusal.
 
     The grant is keyed by the **handler's registered pattern**, not by the
-    request path: `system/status` is served by `system/*`, so a fixture that
-    unbinds `system/capability/grants/system/status` removes nothing, the
-    dispatch finds the real grant, and the request answers `200`. That is
-    how this fixture failed on its first run — a negative setup that
-    silently did nothing, which is the failure mode a stripping fixture is
-    most prone to. Resolving the pattern through the peer's own resolver is
-    what makes the strip provably the one dispatch will look for.
+    request path: `system/status` is served by `system/*`, so a fixture
+    writing to `system/capability/grants/system/status` touches nothing that
+    dispatch reads, the request answers `200`, and the row passes for the
+    wrong reason. That is how the strip-based version of this fixture failed
+    on its first run. Resolving the pattern through the peer's own resolver
+    is what makes the write provably the one dispatch will look for.
     """
+    from entity_core.capability.grant_signing import (
+        build_signed_handler_grant,
+        grant_signature_path,
+    )
+    from entity_core.storage.emit import EmitContext
+
     handler = peer._resolve_handler(path)
     assert handler is not None, f"no handler serves {path!r}"
-    uri = peer.entity_tree.normalize_uri(
-        f"system/capability/grants/{handler.pattern}"
+
+    # Signed by a key that is not this peer's: the signature itself verifies,
+    # so the refusal is about the granter rather than about the crypto.
+    stranger = Keypair.generate()
+    grant, signature, identity = build_signed_handler_grant(stranger, [])
+    emit_ctx = EmitContext.bootstrap()
+    peer.content_store.put(identity)
+    peer.emit_pathway.emit(
+        f"system/capability/grants/{handler.pattern}", grant, emit_ctx,
     )
-    assert peer.entity_tree.get(uri) is not None, (
-        f"no grant bound at {uri} to strip — the peer did not seed one, so "
-        f"the row below would pass for the wrong reason"
+    peer.emit_pathway.emit(
+        grant_signature_path(grant.compute_hash()), signature, emit_ctx,
     )
-    peer.entity_tree.remove(uri)
+    assert peer._get_handler_grant(handler.pattern) is None, (
+        "the corrupted grant still validated, so the row below would pass "
+        "for the wrong reason"
+    )
     return handler.pattern
 
 
@@ -85,7 +114,7 @@ async def server_peer():
 
 
 @pytest.mark.asyncio
-async def test_a_handler_with_no_grant_answers_permission_denied(
+async def test_a_handler_with_an_invalid_grant_answers_permission_denied(
     server_peer: Peer,
 ) -> None:
     """The row. `403 permission_denied` — **not** `capability_denied`.
@@ -96,7 +125,7 @@ async def test_a_handler_with_no_grant_answers_permission_denied(
     which cannot help, and hides a peer-side misconfiguration behind what
     looks like a routine authorization refusal.
     """
-    _strip_handler_grant(server_peer, "system/status")
+    _corrupt_handler_grant(server_peer, "system/status")
 
     keypair = Keypair.generate()
     conn = await Connection.connect("127.0.0.1", PORT, keypair)
@@ -112,10 +141,53 @@ async def test_a_handler_with_no_grant_answers_permission_denied(
     body = response.result or {}
     data = body.get("data") if isinstance(body.get("data"), dict) else body
     assert (int(response.status), data.get("code")) == (403, "permission_denied"), (
-        f"a handler whose own grant is missing answered "
+        f"a handler whose own grant fails validation answered "
         f"{(int(response.status), data.get('code'))}; §6.8's refusal is "
         f"`permission_denied` (0.8.3.13) — no coverage check ran, so there is "
         f"nothing for `capability_denied` to be about"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_absent_grant_is_not_a_refusal(server_peer: Peer) -> None:
+    """**B-2's other half: absence admits nothing, and is not a refusal.**
+
+    > *"A handler grant is mandatory at every dispatch — except an own
+    > handler with an empty scope, whose absence admits nothing."* (§6.8)
+
+    `system/*` serves `system/status` and declares only a `max_scope`, which
+    F107 rules is not a declaration of scope — so a conformant peer writes
+    **no grant** for it, and this request must still be served. The row
+    above and this one are the two halves of one branch, and conflating them
+    is a bug in either direction: refusing the absence breaks every
+    serve-bound handler on the peer (311 integration rows, measured), and
+    admitting an *invalid* grant as if it were absent turns a tampered grant
+    into a working handler.
+    """
+    pattern = server_peer._resolve_handler("system/status").pattern
+    assert server_peer.entity_tree.get(
+        server_peer.entity_tree.normalize_uri(
+            f"system/capability/grants/{pattern}",
+        ),
+    ) is None, (
+        f"{pattern} holds a grant, so this row is not driving the absent "
+        f"case at all"
+    )
+
+    keypair = Keypair.generate()
+    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    try:
+        response = await conn.execute(
+            uri=f"entity://{server_peer.peer_id}/system/status",
+            operation="get",
+        )
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+    assert int(response.status) == 200, (
+        f"a handler with no grant was refused {int(response.status)}; under "
+        f"B-2 the absence admits nothing but does not refuse the dispatch"
     )
 
 

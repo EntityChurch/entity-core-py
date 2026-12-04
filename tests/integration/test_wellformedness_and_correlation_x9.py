@@ -54,9 +54,9 @@ import pytest
 
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
-from entity_core.protocol.framing import recv_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.utils.ecf import ecf_encode
+from tests.session_helpers import open_established
 
 PORT = 19123
 
@@ -99,14 +99,21 @@ async def _send_raw(payload: bytes) -> tuple[int, str, str] | None:
 
     ``None`` is a bare close or a silent drop, which §4.11 names as the
     non-conformance and is never a pass.
+
+    ⚠ **Driven over an ESTABLISHED SESSION** (0.8.3.26), because §4.11's
+    coded-frame obligation is now scoped to one: *"this section's coded-frame
+    obligation applies on an established session, and to `authenticate` and
+    what is pipelined behind it."* Writing these bytes to a bare socket would
+    be writing an invalid flight 1 — the peer closes with no byte, `None`
+    comes back, and the row fails for a reason that has nothing to do with
+    well-formedness.
     """
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+    session, _first = await open_established("127.0.0.1", PORT)
     try:
-        writer.write(struct.pack(">I", len(payload)) + payload)
-        await writer.drain()
+        await session.send_raw(struct.pack(">I", len(payload)) + payload)
         try:
-            env = await asyncio.wait_for(recv_envelope(reader), timeout=5.0)
-        except (asyncio.IncompleteReadError, TimeoutError, Exception):
+            env = await asyncio.wait_for(session.recv(), timeout=5.0)
+        except Exception:
             return None
         response = ExecuteResponse.from_entity(env.root)
         body = response.result or {}
@@ -117,8 +124,8 @@ async def _send_raw(payload: bytes) -> tuple[int, str, str] | None:
             env.root.get("data", {}).get("request_id", ""),
         )
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await session.aclose()
+
 
 
 CASES = {

@@ -464,6 +464,9 @@ class RemoteConnectionPool:
             address=address,
             status="active",
             established_at=ts,
+            # §3.13: keyed by session, so a second session to the same peer
+            # does not overwrite the first's record (C-2).
+            session=session_obj.session_id,
         )
         liveness.write_peer_status(
             self._emit_pathway,
@@ -472,8 +475,17 @@ class RemoteConnectionPool:
             remote_identity_hash=session_obj.remote_identity_hash,
             status=liveness.STATUS_CONNECTED,
             connected_at=ts,
+            # ⭐ **C-2's second home: the `connection` field names the LIVE
+            # session** (*"its live session, absent when none is live, so it
+            # never points at a removed entry"*) — so the path carries the
+            # session segment, and the field is omitted when no entry was
+            # written. It read *"its most recent session"*, which with the
+            # entry now removed at close meant a reference to nothing.
             connection_ref=(
-                liveness.connection_path(session_obj.remote_identity_hash)
+                liveness.connection_path(
+                    session_obj.remote_identity_hash,
+                    session_obj.session_id,
+                )
                 if write_connection is not None else None
             ),
         )
@@ -526,11 +538,12 @@ class RemoteConnectionPool:
             last_seen=self._last_heard_ms.get(session_obj.remote_peer_id),
             failing_since=failing_since,
         )
-        liveness.mark_connection_closed(
+        liveness.remove_connection_entry(
             self._emit_pathway,
             self._content_store,
             self._entity_tree,
             session_obj.remote_identity_hash,
+            session=session_obj.session_id,
         )
 
     def _start_keepalive(self, peer_id: str, endpoint: "RemoteEndpoint") -> None:

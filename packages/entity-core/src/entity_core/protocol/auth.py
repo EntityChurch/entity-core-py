@@ -238,6 +238,7 @@ def create_authenticated_request(
     capability_chain: list[dict[str, Any]] | None = None,
     *,
     algorithm: int | None = None,
+    audience: str | None = None,
 ) -> AuthenticatedRequest:
     """Create a fully authenticated EXECUTE request.
 
@@ -272,6 +273,29 @@ def create_authenticated_request(
     # V4: Set author and capability in execute data (as bytes)
     execute.author = identity_hash
     execute.capability = capability_hash
+    # ⭐ **§3.2: `audience` is REQUIRED with `author`** (0.8.3.26), and it is
+    # set **here**, beside `author`, for the reason the spec ties them
+    # together: the field exists so *"a request taken off its session is
+    # valid at no other peer"*, and a builder that set the author without the
+    # audience would mint exactly the portable signed request the rule
+    # removes. One site sets both, so they cannot drift apart.
+    #
+    # ⚠ **The caller names it, and a FULLY-QUALIFIED uri can supply it.**
+    # The audience is the peer the request is *for*, and for a peer-relative
+    # uri that peer is *"implicitly the receiving peer"* (§4.3) — a fact the
+    # **sender** holds (it dialed them) and the entity cannot derive. So the
+    # connection passes it; deriving from the uri is only sound when the uri
+    # names a peer, and a derivation that silently produced `None` for the
+    # peer-relative case would make every such request refusable at the
+    # address gate (which is how this landed the first time).
+    if audience is not None:
+        execute.audience = audience
+    elif execute.audience is None:
+        from entity_core.capability.checking import extract_peer
+
+        derived = extract_peer(execute.uri or "", "")
+        if derived:
+            execute.audience = derived
 
     # Create a signable representation of the execute (with author/capability set)
     execute_wire = execute.to_entity(algorithm)

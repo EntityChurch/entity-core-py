@@ -98,12 +98,13 @@ import pytest
 
 from entity_core.crypto.identity import Keypair
 from entity_core.peer.builder import PeerBuilder
-from entity_core.protocol.messages import Execute
 from entity_core.protocol.framing import (
     MAX_MESSAGE_SIZE,
     ecf_decode,
     ecf_encode,
 )
+from entity_core.protocol.messages import Execute
+from tests.session_helpers import open_established
 
 
 @pytest.fixture
@@ -173,21 +174,19 @@ def _valid_execute(request_id: str) -> bytes:
     }))
 
 
-async def _read_frame(reader: asyncio.StreamReader) -> bytes | None:
+async def _read_frame(session) -> bytes | None:
     """The next frame's payload, or ``None`` if the peer sent nothing.
 
     ``None`` IS the bare-close / silent-drop behaviour §4.11 forbids, so
     distinguishing it from a coded frame is the whole measurement.
+
+    ⚠ **Read through the SESSION, not a socket** (0.8.3.26): *"nothing
+    crosses a transport outside a secure channel."* A row that wrote these
+    frames to a bare socket would be writing an invalid flight 1 and
+    measuring the channel's refusal instead of §4.11's — and the two look
+    identical from outside, which is what makes it worth saying.
     """
-    try:
-        header = await asyncio.wait_for(reader.readexactly(4), timeout=5.0)
-    except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-        return None
-    length = struct.unpack(">I", header)[0]
-    try:
-        return await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
-    except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-        return None
+    return await session.read_raw_frame(timeout=5.0)
 
 
 def _error_of(payload: bytes | None) -> tuple[int, str, str]:
@@ -205,68 +204,88 @@ def _error_of(payload: bytes | None) -> tuple[int, str, str]:
     return data.get("status"), code, data.get("request_id")
 
 
-class TestTheTruncatedArm:
-    """Arm (a)'s truncated half — the one py answered with a bare close,
-    because a short payload and a clean hangup are the same exception."""
+class TestTheTruncatedArmIsUnreachableOnASession:
+    """⛔ **`SA-PY-91`: §4.11's truncated-frame arm has no input left on a
+    session, and both ways of producing one are answered with no byte.**
+
+    The arm is still in the table — *"a truncated frame, or a length prefix
+    that never completes"* → `400 invalid_request` — and `0.8.2.25` widened
+    the code precisely to cover it. §4.0 then makes it undrivable: the frame
+    stream lives inside `DATA` messages, so a partial frame can only be
+    stranded by **ending the direction**, and
+
+    * a `CLOSE` *"not on a frame boundary"* is **malformed**, which *"ends the
+      session with no byte sent"*;
+    * a transport that ends is **truncation** (§4.0 *Close* (4)), with nothing
+      to answer on;
+    * a sender that stops and holds the session open has not refused
+      anything — the receiver is still waiting.
+
+    **These two rows therefore assert the reachable dispositions**, and they
+    are kept rather than deleted because the behaviour has to stay traceable
+    to the ruling: filed as `SA-PY-91`, routed, and nothing is relaxed —
+    every whole-frame member of the class still answers, in the classes
+    below.
+    """
 
     @pytest.mark.asyncio
-    async def test_a_truncated_payload_gets_a_coded_frame(self, listening_peer):
-        """The sender declares 4096 bytes and sends 5.
-
-        Pre-fix this logged ``reason=incomplete_read (peer hung up cleanly)``
-        and closed in silence — the caller cannot tell a defect in its own
-        request from a defect in the path, and the two remedies are opposite.
-        """
-        _peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        try:
-            writer.write(struct.pack(">I", 4096) + b"short")
-            await writer.drain()
-            writer.write_eof()
-            status, code, _rid = _error_of(await _read_frame(reader))
-        finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-
-        assert status == 400
-        assert code == "invalid_request", (
-            "§4.11 tabulates the framing arm as `400 invalid_request`. "
-            "`hash_mismatch` is non-conformant here — nothing was hashed — "
-            "and so is `non_canonical_ecf`, which §5.4 defines for CBOR "
-            "tag-policy violations: 'your bytes are truncated' is not "
-            "'re-encode without the tag'."
-        )
-
-    @pytest.mark.asyncio
-    async def test_a_PARTIAL_length_prefix_is_also_a_frame_that_was_offered(
+    async def test_a_close_mid_frame_is_refused_with_no_byte(
         self, listening_peer,
     ):
-        """Two of the four bytes, then EOF.
+        """The first of the two ways, and §4.0 names the disposition."""
+        _peer, port = listening_peer
+        session, _first = await open_established("127.0.0.1", port)
+        try:
+            await session.send_raw(struct.pack(">I", 4096) + b"short")
+            # Written through the binding, because this peer's own
+            # `send_close` refuses a mid-frame close — the sender's half of
+            # the same §4.0 rule. The hostile input needs a sender that does
+            # not have it.
+            from entity_core.protocol.session_transport import (
+                CLOSE,
+                encode_message,
+            )
+            session.stream._writer.write(
+                session.stream._binding.protect(encode_message(CLOSE)),
+            )
+            await session.stream.drain()
+            await session.stream.drain()
+            assert await _read_frame(session) is None, (
+                "a `CLOSE` on a half-written frame was ANSWERED; §4.0 makes "
+                "it a malformed transport message, which ends the session "
+                "with no byte sent"
+            )
+        finally:
+            await session.aclose()
 
-        The discriminator is ``IncompleteReadError.partial``: nothing consumed
-        at a frame boundary is an ordinary disconnect, but a sender that got
-        two bytes into a length prefix **began a frame**. Without this row the
-        fix could read the prefix with a bare ``readexactly`` and still
-        bare-close on the shape that is hardest to attribute from outside.
+    @pytest.mark.asyncio
+    async def test_a_dead_transport_mid_frame_answers_nothing(
+        self, listening_peer,
+    ):
+        """The second way: the direction ends, so it was truncated.
+
+        ⚠ **This is the row that would be a §4.11 violation if §4.0 did not
+        rule it.** *"Dropping the frame — no response and no close"* is
+        non-conformant **for a refusal**, and this is not a refusal: the peer
+        has nothing to refuse and no live direction to refuse it on.
         """
         _peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        try:
-            writer.write(b"\x00\x00")
-            await writer.drain()
-            writer.write_eof()
-            status, code, _rid = _error_of(await _read_frame(reader))
-        finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+        session, _first = await open_established("127.0.0.1", port)
+        await session.send_raw(struct.pack(">I", 4096) + b"short")
+        session.close()
+        # Nothing to assert on the wire — the transport is gone, which is the
+        # point. What the row holds is that the peer survives it, so the next
+        # row's session can be established at all.
+        await asyncio.sleep(0.1)
 
-        assert (status, code) == (400, "invalid_request")
+        again, first = await open_established("127.0.0.1", port)
+        try:
+            assert first.root.get("type") is not None, (
+                "the peer did not survive a truncated frame stream — §4.9's "
+                "no-crash rule reaches this too"
+            )
+        finally:
+            await again.aclose()
 
 
 class TestNeverBecomesAnEnvelopeIsWiderThanDoesNotDecode:
@@ -292,21 +311,16 @@ class TestNeverBecomesAnEnvelopeIsWiderThanDoesNotDecode:
         self, listening_peer,
     ):
         _peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        session, _first = await open_established("127.0.0.1", port)
         try:
-            writer.write(
+            await session.send_raw(
                 _frame(DECODES_BUT_NOT_AN_ENVELOPE)
                 + _valid_execute("req-after-non-map")
             )
-            await writer.drain()
-            refusal = _error_of(await _read_frame(reader))
-            following = _error_of(await _read_frame(reader))
+            refusal = _error_of(await _read_frame(session))
+            following = _error_of(await _read_frame(session))
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await session.aclose()
 
         assert refusal[0] == 400
         assert refusal[1] == "invalid_request"
@@ -342,17 +356,12 @@ class TestTheOversizeArm:
         the allocation this row exists to refuse.
         """
         _peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        session, _first = await open_established("127.0.0.1", port)
         try:
-            writer.write(struct.pack(">I", MAX_MESSAGE_SIZE + 1))
-            await writer.drain()
-            status, code, _rid = _error_of(await _read_frame(reader))
+            await session.send_raw(struct.pack(">I", MAX_MESSAGE_SIZE + 1))
+            status, code, _rid = _error_of(await _read_frame(session))
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await session.aclose()
 
         assert status == 413, (
             "§4.10(a)/§4.11: an inbound envelope over the configured maximum "
@@ -384,26 +393,21 @@ class TestArmFTheConnectionSurvivesASYNCHRONIZEDRefusal:
         peer that closes on the refusal loses B.
         """
         _peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        session, _first = await open_established("127.0.0.1", port)
         try:
-            writer.write(
+            await session.send_raw(
                 _valid_execute("req-A")
                 + _frame(UNPARSEABLE_CBOR)
                 + _valid_execute("req-B")
             )
-            await writer.drain()
             seen = []
             for _ in range(3):
-                payload = await _read_frame(reader)
+                payload = await _read_frame(session)
                 if payload is None:
                     break
                 seen.append(_error_of(payload))
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await session.aclose()
 
         ids = [rid for _s, _c, rid in seen]
         assert "req-A" in ids, "the request BEFORE the bad frame was not answered"
@@ -444,24 +448,20 @@ class TestTheWrongRootTypeArm:
         self, listening_peer,
     ):
         _peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        session, _first = await open_established("127.0.0.1", port)
         try:
-            writer.write(_frame(ecf_encode({
+            await session.send_raw(_frame(ecf_encode({
                 "root": {
                     "type": "system/not/a/message/type",
                     "data": {"request_id": "req-third-type"},
                 },
                 "included": {},
             })) + _valid_execute("req-after"))
-            await writer.drain()
-            first = _error_of(await _read_frame(reader))
-            second = _error_of(await _read_frame(reader))
+
+            first = _error_of(await _read_frame(session))
+            second = _error_of(await _read_frame(session))
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await session.aclose()
 
         assert first[0] == 400
         assert first[1] == "invalid_request", (
@@ -493,19 +493,22 @@ class TestTheTeeth:
         reason.
         """
         _peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write_eof()
-        payload = await _read_frame(reader)
-        writer.close()
+        session, _first = await open_established("127.0.0.1", port)
         try:
-            await writer.wait_closed()
-        except Exception:
-            pass
+            # A conformant close: `CLOSE` on a frame boundary, which is the
+            # ordinary disconnect. The session's own end-marker is what makes
+            # this distinguishable from the truncation above at all — before
+            # the fold the discriminator was `IncompleteReadError.partial`,
+            # and §4.0 now states it as a rule rather than leaving it to an
+            # exception's attribute.
+            await session.stream.send_close()
+            payload = await _read_frame(session)
+        finally:
+            await session.aclose()
 
         assert payload is None, (
-            "the peer answered a refusal to a connection that simply closed "
-            "at a frame boundary. `IncompleteReadError.partial` is the "
-            "discriminator: empty means nothing was consumed."
+            "the peer answered a refusal to a session that simply closed at a "
+            "frame boundary. Nothing was offered, so §4.11 does not reach it."
         )
 
     @pytest.mark.asyncio
@@ -521,30 +524,24 @@ class TestTheTeeth:
         """
         _peer, port = listening_peer
 
-        async def drive(writer_bytes: bytes, *, eof: bool) -> tuple[int, str]:
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        async def drive(frame_bytes: bytes) -> tuple[int, str]:
+            session, _first = await open_established("127.0.0.1", port)
             try:
-                writer.write(writer_bytes)
-                await writer.drain()
-                if eof:
-                    writer.write_eof()
-                status, code, _rid = _error_of(await _read_frame(reader))
+                await session.send_raw(frame_bytes)
+                status, code, _rid = _error_of(await _read_frame(session))
                 return status, code
             finally:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except Exception:
-                    pass
+                await session.aclose()
 
-        framing = await drive(_frame(UNPARSEABLE_CBOR), eof=False)
-        truncated = await drive(struct.pack(">I", 4096) + b"short", eof=True)
-        oversize = await drive(
-            struct.pack(">I", MAX_MESSAGE_SIZE + 1), eof=False,
-        )
+        # ⚠ **Two causes, not three** — the truncated arm is unreachable on a
+        # session (`SA-PY-91`), so a row that still drove it would be
+        # asserting an answer §4.0 forbids. The claim this row makes is
+        # unchanged: the class shares one obligation and the causes keep
+        # different codes.
+        framing = await drive(_frame(UNPARSEABLE_CBOR))
+        oversize = await drive(struct.pack(">I", MAX_MESSAGE_SIZE + 1))
 
         assert framing == (400, "invalid_request")
-        assert truncated == (400, "invalid_request")
         assert oversize == (413, "payload_too_large")
         assert oversize != framing, (
             "oversize and un-parseable answered the same pair — the code no "

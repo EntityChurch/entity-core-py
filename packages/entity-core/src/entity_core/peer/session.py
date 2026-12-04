@@ -25,8 +25,26 @@ class Session:
     remote_peer_id: str
     remote_public_key: bytes
     remote_identity_hash: bytes = field(default=b"", repr=False)
+    #: §3.13: *"`{session}` is the peer's local identifier for one
+    #: session"* — so `system/connection/{peer_id}/{session}` is keyed by it
+    #: and *"two peers MAY hold more than one session (§4.2)"* without one
+    #: record overwriting the other.
+    #:
+    #: ⚠ **Locally generated, never read off the wire.** The spec says
+    #: *local* identifier, and the alternative — deriving it from the
+    #: channel's binding value so both ends pick the same name — would make
+    #: a path name computable by anyone who watched the handshake, for a
+    #: convenience (correlating two peers' records) that no rule asks for.
+    session_id: str = field(default="")
 
-    def __post_init__(self) -> None:
+    def __post_init__(self) -> None:  # noqa: D105 — see below
+        if not self.session_id:
+            import secrets
+
+            self.session_id = secrets.token_hex(8)
+        self._derive_identity_hash()
+
+    def _derive_identity_hash(self) -> None:
         if not self.remote_identity_hash and self.remote_public_key:
             # V7 v7.65 §2: system/peer data = (public_key, key_type) only.
             # V7 v7.67 Phase 2 — the remote's key_type is decoded from its

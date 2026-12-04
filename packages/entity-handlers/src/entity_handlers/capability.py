@@ -42,6 +42,10 @@ from typing import Any
 
 from entity_core.capability.checking import grant_readable, unmatchable_scope_pattern
 from entity_core.capability.delegation import is_attenuated
+from entity_core.capability.record_lifetime import (
+    PolicyMatch,
+    match_policy_entry,
+)
 from entity_core.crypto.identity import is_canonical_peer_id
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
@@ -535,30 +539,13 @@ def _peer_hex_for(identity_hash: bytes | None) -> str | None:
     return identity_hash.hex()
 
 
-def _read_policy_entry(
-    ctx: HandlerContext, peer_hex: str,
-) -> dict[str, Any] | None:
-    """Read a policy entry's data dict from ``system/capability/policy/{peer_hex}``,
-    or None if absent."""
-    tree = ctx.emit_pathway.entity_tree
-    h = tree.get(_policy_path_for(peer_hex))
-    if h is None:
-        return None
-    entity = ctx.emit_pathway.content_store.get(h)
-    if entity is None:
-        return None
-    data = entity.data
-    if not isinstance(data, dict):
-        return None
-    # S-15 rules 2/3: *"a mint under an entry (`request`, the handshake,
-    # `renew`) refuses an expired or revoked entry as no entry."*
-    from entity_core.capability.record_lifetime import policy_entry_is_live
-
-    if not policy_entry_is_live(
-        data, ctx.emit_pathway.entity_tree, ctx.emit_pathway.content_store,
-    ):
-        return None
-    return data
+# ⚠ **`_read_policy_entry` is GONE** (F98, revision 15). It read one pattern
+# and answered `None` for *absent* and for *dead* alike, which is the
+# conflation F98 rules against: its caller then fell through to `default`, so
+# a lapsed ceiling was replaced by the baseline's. Reading a policy entry is
+# now one shared derivation — `record_lifetime.match_policy_entry` — because
+# this tree had three copies of the fall-through and they disagreed about the
+# consequence.
 
 
 # ⚠ **`_exact_policy_entry_names_caller` is GONE** (revision 11). It answered
@@ -573,7 +560,7 @@ def _resolve_policy_for_caller(
     ctx: HandlerContext,
     caller_id: bytes | None,
     caller_peer_id_base58: str | None = None,
-) -> dict[str, Any] | None:
+) -> PolicyMatch | None:
     """V7 §6.2 v7.64 dual-form policy resolution.
 
     Look up the policy entry in order:
@@ -591,23 +578,32 @@ def _resolve_policy_for_caller(
     canonicalization (§2.3) may upgrade the entry to hex; we do so when
     the public_key is locally derivable (identity-form PeerIDs) or
     cached in the local tree.
+
+    ⭐ **F98 (revision 15): the result is a MATCH, not an entry.** A dead
+    entry — expired, or `parent` revoked or expired — used to read as
+    absent here and fall through to `default`, which at this trigger point
+    means the operator's lapsed **ceiling** was replaced by the baseline's.
+    It now matches and grants nothing, so every non-empty `request` under it
+    fails subset-validation. `record_lifetime.match_policy_entry` is the one
+    derivation; `PolicyMatch` decides what a dead entry contributes.
     """
     peer_hex = _peer_hex_for(caller_id)
-    if peer_hex is not None:
-        specific = _read_policy_entry(ctx, peer_hex)
-        if specific is not None:
-            return specific
-    if caller_peer_id_base58:
-        base58_entry = _read_policy_entry(ctx, caller_peer_id_base58)
-        if base58_entry is not None:
-            _canonicalize_policy_entry(
-                ctx,
-                base58_pattern=caller_peer_id_base58,
-                hex_pattern=peer_hex,
-                entry=base58_entry,
-            )
-            return base58_entry
-    return _read_policy_entry(ctx, "default")
+    patterns = [p for p in (peer_hex, caller_peer_id_base58) if p]
+    match = match_policy_entry(
+        ctx.emit_pathway.entity_tree,
+        ctx.emit_pathway.content_store,
+        patterns,
+    )
+    if match is None:
+        return None
+    if match.pattern == caller_peer_id_base58 and match.pattern != peer_hex:
+        _canonicalize_policy_entry(
+            ctx,
+            base58_pattern=match.pattern,
+            hex_pattern=peer_hex,
+            entry=match.data,
+        )
+    return match
 
 
 def _canonicalize_policy_entry(
@@ -854,11 +850,16 @@ async def _handle_request(
         ctx, caller_id, caller_peer_id_base58=ctx.remote_peer_id,
     )
     if policy_entry is not None:
-        policy_grants = policy_entry.get("grants")
-        if not isinstance(policy_grants, list):
+        if policy_entry.grants_are_malformed:
             return _error(500, "internal_error",
                           "policy entry malformed: `grants` not an array")
-        ok, sub_err = _grants_subset(grants, policy_grants, ctx.local_peer_id)
+        # F98: a dead entry's contribution is `[]`, so the subset check
+        # below refuses every non-empty request under it. That is the
+        # withdrawal form's behaviour at this trigger point, reached by the
+        # entry *matching* rather than by falling through to `default`.
+        ok, sub_err = _grants_subset(
+            grants, policy_entry.grants, ctx.local_peer_id,
+        )
         if not ok:
             return _error(403, "scope_exceeds_authority",
                           f"request exceeds policy entry: {sub_err}")
@@ -888,11 +889,19 @@ async def _handle_request(
         expires_at = caller_expires
     # Policy entry ttl_ms further constrains lifetime (if present).
     if policy_entry is not None:
-        policy_ttl = policy_entry.get("ttl_ms")
-        if isinstance(policy_ttl, int):
+        policy_ttl = policy_entry.ttl_ms
+        if policy_ttl is not None:
             policy_expiry = _bounded_expiry(now, policy_ttl)
             if policy_expiry is not None:
                 expires_at = policy_expiry if expires_at is None else min(expires_at, policy_expiry)
+        # §6.2: *"A mint under a LIVE entry gives its token an `expires_at`
+        # no later than the entry's."* `expires_at_cap` is `None` for a dead
+        # entry, which is C-9's ruling and not an oversight: capping on a
+        # past `expires_at` would mint a token born expired, making a named
+        # identity's floor worse than a stranger's.
+        entry_cap = policy_entry.expires_at_cap
+        if entry_cap is not None:
+            expires_at = entry_cap if expires_at is None else min(expires_at, entry_cap)
     if ttl_ms is not None:
         # None = unrepresentable = contributes no ceiling (§5.6). Skipping the
         # term is the whole rule: assigning it would either mint an
@@ -900,6 +909,22 @@ async def _handle_request(
         req_expiry = _bounded_expiry(now, ttl_ms)
         if req_expiry is not None:
             expires_at = req_expiry if expires_at is None else min(expires_at, req_expiry)
+
+    # ⛔ **Rule 2's born-empty refusal does NOT belong here, and putting it
+    # here is the contradiction go found and withdrew in one day.**
+    #
+    # *Mints at a caller's request* opens *"`request` says so above (step 3),
+    # and this paragraph says it of **every other mint**"* — so rule 2
+    # governs `register`, `configure` and the extension mints, and `request`
+    # is governed by §5.6's CAP-6, which **describes `ttl_ms: 0` minting a
+    # token that expires immediately.** The two never meet.
+    #
+    # ⚠ This was built here first and four `test_cap6_*` integration rows
+    # went red, which is what the CAP-6 arithmetic exists to hold: a request
+    # for a zero or negative or overflowing lifetime is answered with a token
+    # whose interval the verifier then refuses, **not** with a refusal to
+    # mint. See `_handle_register` / `_handle_configure` for rule 2's real
+    # home.
 
     token, signature = _mint_token(
         keypair=ctx.keypair,
@@ -1338,6 +1363,29 @@ async def _handle_configure(
             entry_data["expires_at"] = caller_expires
         if ctx.caller_capability_hash:
             entry_data["parent"] = bytes(ctx.caller_capability_hash)
+
+        # ⭐ **Rule 2's born-empty refusal — revision 15 ruling 5.**
+        #
+        # > *"A mint whose `expires_at` would not be later than its
+        # > `created_at` (the mint time) is refused, **403
+        # > `capability_expired`**; a peer never stores a grant that is
+        # > already empty."*
+        #
+        # The configurer's token expiring this millisecond is the reachable
+        # case: rule 2 copies its `expires_at` onto the entry, so the entry
+        # would be written **dead on arrival** — and under F98 a dead entry
+        # matches and grants nothing, which means the write would silently
+        # withdraw the peer's `default` instead of configuring it. Refusing
+        # is the only answer that tells the operator the token was too old.
+        written_expiry = entry_data.get("expires_at")
+        if isinstance(written_expiry, int) and written_expiry <= _now_ms():
+            return _error(
+                403, "capability_expired",
+                f"the configuring capability expires at {written_expiry}, "
+                f"which is not later than now — the entry would be written "
+                f"dead (§6.2 Mints at a caller's request, rule 2); nothing "
+                f"is stored",
+            )
 
     if at_a_callers_request:
         # S-15, as at `register`: the configuring token's chain is persisted

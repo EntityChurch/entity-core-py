@@ -24,22 +24,11 @@ half only exists at the wire boundary.
 
 from __future__ import annotations
 
-import asyncio
-import os
-
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.connect import ADVERTISED_PROTOCOLS
 from entity_core.peer import PeerBuilder
-from entity_core.protocol.entity import Entity
-from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.framing import recv_envelope, send_envelope
-from entity_core.protocol.messages import Execute, ExecuteResponse
-from entity_core.utils.ecf import (
-    DEFAULT_ADVERTISED_KEY_TYPES,
-    default_advertised_hash_formats,
-)
+from tests.session_helpers import declare_over_the_wire
 
 CONNECT_URI_PATH = "system/protocol/connect"
 
@@ -62,38 +51,29 @@ async def server_peer():
     await peer.stop()
 
 
-def _hello(peer_id: str, timestamp: object, *, omit: bool = False) -> Execute:
-    data: dict = {
-        "peer_id": peer_id,
-        "nonce": os.urandom(32),
-        "protocols": list(ADVERTISED_PROTOCOLS),
-        "hash_formats": default_advertised_hash_formats(),
-        "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
-    }
-    if not omit:
-        data["timestamp"] = timestamp
-    return Execute.create(
-        uri=f"entity://{peer_id}/{CONNECT_URI_PATH}",
-        operation="hello",
-        params=Entity(type="system/protocol/connect/hello", data=data).to_dict(),
+async def _drive(bound, timestamp: object, *, omit: bool = False) -> tuple[int, str]:
+    """One declaration with `timestamp` under test; returns `(status, code)`.
+
+    ⚠ **The declaration moved from `hello` to `authenticate`** (§4.5,
+    0.8.3.26): the initiator sends no hello, so the `timestamp` rule this
+    file is about is exercised on the frame that carries its declaration,
+    and `nonce` went with the same revision. The rule is unchanged —
+    *"`timestamp` absent or not an unsigned integer is STRUCTURE"*, and
+    *"a responder MUST NOT refuse for its VALUE, including for clock
+    skew"* — and §4.7 step 4 says §3.8's declarations define membership
+    *"at every type-conformance level"*, so one arm covers both types.
+
+    ⚠ **It goes through the shared helper, which signs a real proof.** The
+    admit rows have to reach `200`, and `200` now needs §4.6 steps 1-3 to
+    pass as well — a fixture with a placeholder `public_key` would answer
+    `401` for every value and the *"never refused for its value"* rows
+    would all fail while the peer was behaving correctly.
+    """
+    _peer, host, port = bound
+    return await declare_over_the_wire(
+        host, port, timestamp=None if omit else timestamp,
     )
 
-
-async def _drive(bound, hello: Execute) -> tuple[int, str]:
-    """One hello over the wire; returns the responder's `(status, code)`."""
-    _peer, host, port = bound
-    reader, writer = await asyncio.open_connection(host, port)
-    try:
-        await send_envelope(writer, Envelope(root=hello.to_entity()))
-        env = await asyncio.wait_for(recv_envelope(reader), timeout=5.0)
-        response = ExecuteResponse.from_entity(env.root)
-        code = ""
-        if isinstance(response.result, dict):
-            code = response.result.get("data", {}).get("code", "")
-        return int(response.status), code
-    finally:
-        writer.close()
-        await writer.wait_closed()
 
 
 class TestAbsenceIsStructure:
@@ -101,7 +81,7 @@ class TestAbsenceIsStructure:
 
     async def test_an_absent_timestamp_is_400_invalid_request(self, server_peer):
         status, code = await _drive(
-            server_peer, _hello(server_peer[0].keypair.peer_id, None, omit=True),
+            server_peer, None, omit=True,
         )
         assert (status, code) == (400, "invalid_request"), (
             f"an absent `timestamp` answered {(status, code)}; §3.8 declares "
@@ -130,7 +110,7 @@ class TestAbsenceIsStructure:
         exactly one input and correct-looking everywhere else.
         """
         status, code = await _drive(
-            server_peer, _hello(server_peer[0].keypair.peer_id, bad),
+            server_peer, bad,
         )
         assert (status, code) == (400, "invalid_request"), (
             f"`timestamp` = {bad!r} ({type(bad).__name__}) answered "
@@ -162,7 +142,7 @@ class TestTheValueIsNeverARefusal:
     )
     async def test_any_representable_value_establishes(self, server_peer, ts):
         status, code = await _drive(
-            server_peer, _hello(server_peer[0].keypair.peer_id, ts),
+            server_peer, ts,
         )
         assert status == 200, (
             f"`timestamp` = {ts} answered {(status, code)}; §4.6 forbids "
@@ -178,11 +158,11 @@ class TestTheValueIsNeverARefusal:
         *"I validate the type"* from *"I validate the clock"*.
         """
         later = await _drive(
-            server_peer, _hello(server_peer[0].keypair.peer_id, 1_800_000_000_000),
+            server_peer, 1_800_000_000_000,
         )
         assert later[0] == 200, later
         earlier = await _drive(
-            server_peer, _hello(server_peer[0].keypair.peer_id, 1_700_000_000_000),
+            server_peer, 1_700_000_000_000,
         )
         assert earlier[0] == 200, (
             f"a hello carrying an EARLIER timestamp on a new connection "

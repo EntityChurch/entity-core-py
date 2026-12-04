@@ -28,14 +28,16 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
     ADVERTISED_PROTOCOLS,
+    DEFAULT_ADVERTISED_KEY_TYPES,
     ConnectError,
     ConnectState,
-    handle_connect_hello,
+    check_declarations,
 )
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.primitives import Uint
 from entity_core.protocol.entity import Entity
+from entity_core.protocol.first_frame import build_responder_first_frame
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     ALG_ECFV1_SHA384,
@@ -87,8 +89,14 @@ def _hello_params(
     # do better. Pinning it here keeps the fixture a conformant initiator;
     # what these vectors exercise is the format of everything **after** the
     # hello, which is the part negotiation decides.
+    # ⚠ **An `authenticate` entity, not a `hello`.** §4.5: the negotiation
+    # is computed from the responder's first-frame hello and the
+    # **initiator's `authenticate`**, so the declaration under test is this
+    # type. The fields and their rules are identical; only the carrier moved.
+    data.setdefault("public_key", b"\x01" * 32)
+    data.setdefault("key_type", "ed25519")
     return Entity(
-        type="system/protocol/connect/hello",
+        type="system/protocol/connect/authenticate",
         data=data,
         hash_algorithm=ALG_ECFV1_SHA256,
     ).to_dict()
@@ -100,26 +108,38 @@ def _hello_params(
 
 
 def test_negotiate_format_advertised():
-    """format_advertised: responder hello hash_formats non-empty + includes floor."""
+    """format_advertised: the responder's advertisement is non-empty + has the floor.
+
+    ⚠ **Read off the FIRST FRAME now** (§4.1), not off a hello response:
+    the responder declares unprompted at establishment, so what it
+    advertises is built by `build_responder_first_frame` and the
+    negotiation function only ever *consumes* a declaration.
+    """
     responder = Keypair.generate()
-    initiator = Keypair.generate()
-    _state, response = handle_connect_hello(
-        ConnectState(), _hello_params(initiator), responder, "req-1"
+    frame = build_responder_first_frame(
+        responder, bytes(32),
+        protocols=list(ADVERTISED_PROTOCOLS),
+        hash_formats=default_advertised_hash_formats(),
+        key_types=list(DEFAULT_ADVERTISED_KEY_TYPES),
+        now_ms=1_700_000_000_000,
     )
-    advertised = response.result["data"]["hash_formats"]
+    advertised = frame.root["data"]["hash_formats"]
     assert advertised, "responder MUST advertise hash_formats"
     assert "ecfv1-sha256" in advertised, "ecfv1-sha256 is the §4.5 floor"
     assert advertised == ["ecfv1-sha256"]  # SHA-256 home peer advertises floor only
 
 
 def test_negotiate_keytype_advertised():
-    """keytype_advertised: responder hello key_types non-empty + includes floor."""
+    """keytype_advertised: the responder's advertised verify-set has the floor."""
     responder = Keypair.generate()
-    initiator = Keypair.generate()
-    _state, response = handle_connect_hello(
-        ConnectState(), _hello_params(initiator), responder, "req-1"
+    frame = build_responder_first_frame(
+        responder, bytes(32),
+        protocols=list(ADVERTISED_PROTOCOLS),
+        hash_formats=default_advertised_hash_formats(),
+        key_types=list(DEFAULT_ADVERTISED_KEY_TYPES),
+        now_ms=1_700_000_000_000,
     )
-    advertised = response.result["data"]["key_types"]
+    advertised = frame.root["data"]["key_types"]
     assert advertised, "responder MUST advertise key_types"
     assert "ed25519" in advertised, "ed25519 is the §4.5 floor"
 
@@ -130,7 +150,7 @@ def test_negotiate_format_disjoint_reject():
     initiator = Keypair.generate()
     params = _hello_params(initiator, hash_formats=["ecfv1-fake-disjoint-format"])
     with pytest.raises(ConnectError) as exc:
-        handle_connect_hello(ConnectState(), params, responder, "req-1")
+        check_declarations(ConnectState(), params, responder)
     assert exc.value.code == "incompatible_hash_format"
 
 
@@ -141,7 +161,7 @@ def test_negotiate_keytype_disjoint_reject():
     initiator = Keypair.generate()
     params = _hello_params(initiator, key_types=["fake-disjoint-key-type"])
     with pytest.raises(ConnectError) as exc:
-        handle_connect_hello(ConnectState(), params, responder, "req-1")
+        check_declarations(ConnectState(), params, responder)
     assert exc.value.code == "unsupported_key_type"
 
 
@@ -152,22 +172,22 @@ def test_negotiate_active_format_first_match_initiator_order():
     initiator = Keypair.generate()
     # SHA-256 responder, initiator prefers SHA-384 → down to SHA-256.
     responder = Keypair.generate()
-    state, _ = handle_connect_hello(
-        ConnectState(),
+    state = ConnectState()
+    check_declarations(
+        state,
         _hello_params(initiator, hash_formats=["ecfv1-sha384", "ecfv1-sha256"]),
         responder,
-        "req-1",
     )
     assert state.active_hash_format == ALG_ECFV1_SHA256
 
     # SHA-384 responder, same initiator → SHA-384 (first match in initiator order).
     with _default_format(ALG_ECFV1_SHA384):
         assert default_advertised_hash_formats() == ["ecfv1-sha384", "ecfv1-sha256"]
-        state2, _ = handle_connect_hello(
-            ConnectState(),
+        state2 = ConnectState()
+        check_declarations(
+            state2,
             _hello_params(initiator, hash_formats=["ecfv1-sha384", "ecfv1-sha256"]),
             responder,
-            "req-2",
         )
         assert state2.active_hash_format == ALG_ECFV1_SHA384
 
@@ -181,7 +201,8 @@ def test_pre_v7_69_initiator_defaults_to_sha256():
     # strip the fields entirely to model a legacy peer
     params["data"].pop("hash_formats", None)
     params["data"].pop("key_types", None)
-    state, _ = handle_connect_hello(ConnectState(), params, responder, "req-1")
+    state = ConnectState()
+    check_declarations(state, params, responder)
     assert state.active_hash_format == ALG_ECFV1_SHA256
 
 
@@ -259,7 +280,7 @@ def test_sha384_home_responder_authors_downgraded_handshake_under_sha256():
     """
     from entity_core.capability.grant import create_full_access_grant
     from entity_core.handlers.connect import (
-        create_connect_authenticate_execute,
+    create_connect_authenticate_execute,
         handle_connect_authenticate,
     )
     from entity_core.protocol.envelope import Envelope
@@ -270,22 +291,35 @@ def test_sha384_home_responder_authors_downgraded_handshake_under_sha256():
 
         # Hello: SHA-256-only initiator → active SHA-256 (downgrade from the
         # responder's SHA-384 home).
-        state, _ = handle_connect_hello(
-            ConnectState(),
+        state = ConnectState(binding=bytes(32))
+        check_declarations(
+            state,
             _hello_params(client, hash_formats=["ecfv1-sha256"]),
             responder,
-            "r1",
         )
         assert state.active_hash_format == ALG_ECFV1_SHA256
 
         # Client authenticates under the negotiated active format (SHA-256).
-        auth_exec, sig_ent, id_ent = create_connect_authenticate_execute(
-            client, state.our_nonce, algorithm=ALG_ECFV1_SHA256,
+        # ⚠ **`authenticate` is authored at the FLOOR**, not under the
+        # negotiated active format (§4.5a item 1b): it crosses before the
+        # negotiation it carries has been evaluated. What the active format
+        # governs is everything **after** establishment — the grant the
+        # response mints, and its signature — which is what this row is
+        # actually about.
+        # The client is SHA-256-ONLY, and it has to say so **in this
+        # frame**: its declaration is the authenticate's, so a fixture that
+        # let the builder advertise this process's default would make the
+        # client a SHA-384 peer and negotiate no downgrade at all. That is
+        # the whole input of the row.
+        auth_exec, proof_included = create_connect_authenticate_execute(
+            client, state.binding,
+            algorithm=ALG_ECFV1_SHA256,
+            hash_formats=["ecfv1-sha256"],
         )
-        params = auth_exec.params  # the authenticate entity dict (SHA-256)
+        params = auth_exec.params  # the authenticate entity dict (floor)
         env = Envelope(
-            root=auth_exec.to_entity(ALG_ECFV1_SHA256),
-            included=[sig_ent.to_dict(), id_ent.to_dict()],
+            root=auth_exec.to_entity(),
+            included=proof_included,
         )
 
         _state2, _resp, _resp_env, (cap, granter_id, cap_sig), minted = (
@@ -305,7 +339,13 @@ def test_sha384_home_responder_authors_downgraded_handshake_under_sha256():
         assert cap.data["granter"][0] == ALG_ECFV1_SHA256
         # Grantee is the client's wire-authored identity, used verbatim per
         # §1.8 — never re-hashed under the responder's home format.
-        assert cap.data["grantee"] == id_ent.compute_hash()
+        # The client's identity is the one it carried in `included` — the
+        # proof's `signer` — read back rather than reconstructed, which is
+        # the §1.8 rail itself.
+        from entity_core.protocol.auth import create_peer_entity
+        assert cap.data["grantee"] == create_peer_entity(
+            client.public_key_bytes(), client.key_type,
+        ).compute_hash()
         assert cap.data["grantee"][0] == ALG_ECFV1_SHA256
 
 

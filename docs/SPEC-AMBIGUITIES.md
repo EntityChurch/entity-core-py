@@ -31,6 +31,134 @@ deleting the thing.**
 
 ---
 
+## SA-PY-92 — B-2 makes an absent handler grant legitimate; the entity-native proposal makes it fatal
+
+**Status:** 🔴 **Open, found by go's check set against our build, routed 2026-10-14.**
+
+**Sections:** proposal B DRAFT 3 **B-2** (as split) and **F107** · core §6.8 · the
+entity-native/compute proposal **§7.1** · go's `entity_native.missing_grant_fail_closed`.
+
+### The two rules
+
+**B-2, as split, with F107:** *"A handler your peer installs itself that declares no scope
+gets **no grant**. A handler installed by a caller's `register` **always** gets one, empty or
+not."* And §6.8 reads an absent grant as **an empty authority** — admitting nothing — rather
+than as a refusal, which is what lets a pure-functional handler run at all.
+
+**The entity-native proposal, §7.1:** *"the dispatcher MUST refuse to invoke an entity-native
+handler when its grant entity is absent"* — fail closed, because the state it protects
+against is **revocation, a partial snapshot restore, or storage corruption**, not a handler
+that declared nothing.
+
+### Why they collide in one place
+
+Both rules are about *the same observable*: a `system/handler` entity bound in the tree with
+no grant entity beside it. One says *run it with no authority*; the other says *refuse it*.
+
+They are reconcilable on one reading — **B-2's no-grant case is an *own* handler, and
+§7.1's is a *caller-installed* one**, which by B-2 always has a grant, so its absence can
+only be damage. That reading needs the dispatcher to know **who installed the handler**, and
+nothing in the entity records it: `register` writes the handler entity and the grant, and a
+direct tree write produces the same handler entity with no grant. The discriminator the
+reconciliation needs is not in the state.
+
+### What we did, and why it is not a settlement
+
+We built §7.1's gate, then **deleted it** on 2026-10-14 (`1ad17c7`) under B-2: §6.8's
+exception was the thing we had been missing, and removing the default self-grant had taken
+311 integration rows down for exactly this reason — a local re-derivation of a §6.8
+precondition that refused the handler class §6.8 exists to bless. **go's check set then
+scored the deletion as a failure** (`missing_grant_fail_closed`: *"expected 403 with no
+handler grant, got status 200"*), and it is right under §7.1.
+
+So we are on B-2's reading and **one row red, deliberately**. We are not settling it locally
+in either direction: whichever way it is ruled, one of the two documents needs a sentence.
+
+### What upstream could rule
+
+1. **Scope §7.1 to caller-installed handlers** and say so in B-2's own words — *"a handler
+   bound by `register` has a grant; its absence is damage and dispatch refuses it, while an
+   own handler that declares nothing has none and runs on an empty authority."* Needs an
+   installed-by discriminator the dispatcher can read, which today does not exist.
+2. **Keep §7.1 unconditional** and amend B-2/F107 so an own handler with no declared scope
+   also gets a (empty) grant entity — which is what this seat had before `SA-PY-90`, and
+   `SA-PY-90` is the reason it went: those grants were byte-identical, and a revocation
+   marker is keyed by hash, so one `revoke` named every no-scope handler at once.
+3. **Withdraw §7.1** as a rule the state cannot support, leaving §6.8's empty authority as
+   the only answer and the revocation/restore cases to the authority check itself.
+
+We have a stake only in (2) being costly: it re-opens `SA-PY-90` unless the empty grant
+carries something that distinguishes it per handler.
+
+---
+
+## SA-PY-91 — §4.11's truncated-frame arm is unreachable on a conformant session
+
+**Status:** 🔴 **Open, found while building the session, routed 2026-10-14.**
+
+**Sections:** §4.11 *Pre-admission refusals* (the framing row) · §4.0 *Transport messages*
+and *Close* · §1.6.
+
+### The two rules, and why they cannot both be driven
+
+§4.11 tabulates a framing arm and gives it a code:
+
+> *"**Framing — CBOR that never becomes an Envelope: un-parseable bytes, a truncated frame,
+> or a length prefix that never completes** → **400 `invalid_request`**"*
+
+and its own class obligation is that **every member answers**: *"a peer that refuses a frame
+pre-admission MUST put a coded EXECUTE_RESPONSE on the wire."* The truncated member is
+explicitly the one `0.8.2.25` widened the code to cover, and `0.8.2.26` then ruled that for
+it *"the close that follows is not a choice it made"* — the stream is desynchronized.
+
+**On a session the frame stream cannot be truncated without the session itself ending, and
+§4.0 gives both ways of ending it a disposition that answers nothing:**
+
+* the sender puts a partial frame in a `DATA` and then sends `CLOSE` — but a *"`CLOSE` … not
+  on a frame boundary"* is **malformed**, and a malformed transport message *"ends the session
+  with no byte sent"*;
+* the sender puts a partial frame in a `DATA` and the transport ends — that is **truncation**
+  (§4.0 *Close* (4)), and there is nothing to answer on;
+* the sender puts a partial frame in a `DATA` and keeps the session open — the receiver is
+  simply still waiting, which is not a refusal at all.
+
+So the member survives in the table with no input that reaches it. **Every other member of the
+class is unaffected**, because they are all whole frames: un-parseable CBOR, non-canonical ECF,
+a mis-keyed `included`, a bad root hash, a wrong root type, excessive nesting, and an oversize
+declaration all arrive complete inside one authenticated transport message and are answered as
+§4.11 requires.
+
+### Why this is worth a filing rather than a local note
+
+**It is a conformance-surface question, not an implementation one.** A check set that drives
+the truncated arm over a session is driving an input no conformant peer can be made to answer,
+so the row can only be satisfied by a peer that answers something §4.0 forbids. We would
+rather the cohort agree on which it is than have three seats each decide locally — and the
+shape is the one `0.8.2.26` already named for this very class: *"an omission from an
+enumeration is indistinguishable from a deliberate scope limit."*
+
+### What we propose
+
+**Scope the framing arm to the transport-message layer, where it is still reachable, and say
+so.** The analogous input on a session is a `len16` that declares more ciphertext than
+arrives, or a transport message that fails to decrypt — and §4.0 already rules those: *"ends
+the session with no byte sent."* So one sentence in §4.11 would settle it:
+
+> *"On a session the framing arm is reached only before establishment and is therefore a close
+> with no byte (§4.0); the frame-stream members of this class arrive whole inside a transport
+> message and answer as above."*
+
+### What we do in the meantime
+
+The two rows that drove the truncated arm (`test_preadmission_refusal_4_11.py`) are re-pointed
+at the **reachable** dispositions and say why, so the behaviour stays traceable: a partial
+frame followed by a `CLOSE` is refused as a malformed `CLOSE`, and a partial frame followed by
+a dead transport is a truncation. ⚠ **Nothing is relaxed** — the whole-frame members keep their
+coded answers, and `test_preadmission_refusal_4_11.py`'s remaining rows keep driving them over
+an established session.
+
+---
+
 ## SA-PY-89 — S-15 exempts "the peer's own acts" and names no discriminator a mint site can read
 
 **Status:** 🔴 **Open, built on a structural argument, and routed 2026-10-12.**

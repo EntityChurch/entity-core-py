@@ -10,6 +10,50 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐⭐ **A GREEN ROW WHOSE GREEN COMES FROM A DIFFERENT RULE IS NOT EVIDENCE — AND THE ONLY
+  REASON WE SAW IT WAS THAT IT HAD SEVEN SIBLINGS.**
+  *2026-10-14, go's `session_refused_authenticate_ends_session`. Enforcement point: none
+  possible as a check — this is a reading rule for a mixed result, and the habit it asks for is
+  **explain the green ones too, when their siblings are red**.*
+  §4.2 says *"a refused `authenticate` is answered, then the responder drains and closes."* We
+  had built the answer and the drain, never the close. go's seven `session_authenticate_*` rows
+  all failed with *"answered 401/… but then: the session stayed open past 5 s"* — and the one
+  row named for **exactly that rule** passed. It passed because it pipelines a `connect:renew`
+  behind the refusal, and a pre-establishment `renew` hits a different close path in our peer.
+  ⚠ **Had that row existed alone, it would have certified the rule as built**, in a check set
+  written by another implementation, against a peer that did not implement it. The siblings
+  were the instrument; the named row was the decoy.
+  ⭐ **What this changes in how we read a validator log:** when a family is mostly red, the
+  green member is the first thing to explain, not the last. *"This one works"* in a failing
+  family is a claim about a second mechanism, and nobody wrote it down.
+
+- ⭐⭐ **A ROW THAT ASSERTS A UNIVERSAL IS SATISFIED BY EVERY WRONG STATE THE SUBJECT CAN BE
+  IN.**
+  *2026-10-14. Enforcement point: `tests/unit/test_types.py::test_connect_authenticate_fields`
+  now asserts the **whole field dict** against §3.8, field for field.*
+  The row read: *"all fields should NOT have `optional=True`"* — and it looped over whatever
+  fields happened to be there. The type it guarded declared a **retired** field (`nonce`), was
+  **missing two required ones** (`protocols`, `timestamp`), and omitted three optional ones.
+  **The assertion was true in every one of those states**, and it is the only row that names
+  this type. A cross-impl census found it in one line.
+  **The habit: for a declaration, assert the declaration** — the whole dict, equality, against
+  the spec's own text. A quantifier over the fields you happen to have cannot see a field you
+  do not have.
+
+- ⭐⭐ **`except Exception` IN A PROBE HELPER REPORTS THE HELPER'S OWN BUG AS THE DEFECT THE
+  ROW WAS WRITTEN TO CATCH.**
+  *2026-10-14, writing the §4.10 (e)/(f) liveness probe. Enforcement point: the helper now
+  catches only `(TimeoutError, ConnectionError, IncompleteReadError)`, and the row says why.*
+  `_is_alive(session)` sent a frame, waited for an answer, and returned `False` on **any**
+  exception. A `NameError` in the helper (an import I had not added) made both rows fail with
+  *"an established session was closed by §4.10 (f)'s deadline"* — **the exact message they
+  print for the defect they exist to catch**, in a tree where no such defect existed.
+  ⚠ **A liveness probe's exception set is part of its assertion.** The transport's
+  end-of-direction errors mean *closed*; everything else means *this probe is broken*, and
+  collapsing the two makes a broken probe indistinguishable from a true finding — in the
+  direction that costs you a real investigation.
+
+
 - ⭐⭐⭐ **A FIXTURE THAT HANDS A HANDLER A BETTER-FORMED VALUE THAN THE WIRE DOES IS NOT A
   TEST OF THE WIRE PATH — AND IT PASSES.**
   *2026-10-12, core rev 14 S-15 rule 3 (K-38). Enforcement point:

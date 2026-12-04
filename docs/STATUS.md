@@ -37,8 +37,11 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-12 at `5372 passed, 58 skipped in 123.77s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
-implementation and skip cleanly without one — and `v0.8.0` ("Genesis") is cut as the initial public research-preview release.
+measured 2026-10-14 at `5435 passed, 75 skipped in 129.79s`, 0 failures.** The skips are
+`tests/interop/`, which need a live peer from another implementation and skip cleanly without
+one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
+cohort's ruling and the rows that only asserted that surface skip rather than lying — and
+`v0.8.0` ("Genesis") is cut as the initial public research-preview release.
 The next release is **0.9.0** — this package set's own version, which since 0.9.0 is deliberately
 **not** the protocol version it implements (0.8.3); at Genesis the two coincided because the
 package version was set to the protocol version of the day, and that was a starting condition
@@ -46,6 +49,90 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## The session is built, measured against the cohort gate, and it found five defects (2026-10-14)
+
+**Three commits: the `ecs` channel, the session above it, and C-2 + §4.10 + what the first gate
+run found.** The session is `0.8.3.26` §4 end to end — the Noise-based channel with ML-KEM-768
+(`kyber-py`, pure Python, chosen under this seat's own dependency rules), layer S's transport
+messages and close, layer A's session proof with K-1's `channel`, §4.2a's authorship rule,
+`audience`, and the nonce and its two codes **deleted**.
+
+**This round added C-2 and the pre-authentication bounds:**
+
+- **C-2** — `system/connection/{peer_id}/{session}` lives as long as its session: written at
+  establishment, **removed** at close or failure, and swept at boot because *"a crash is a
+  failure no close runs for."* `status` has no `"closed"` value and the writer raises on one;
+  `system/peer/status.connection` names the **live** session and is absent when none is.
+- **§4.10 (e), (f), (h)** — each finite and declared, each closing with no byte. (e) evicts the
+  **oldest** unauthenticated session, which is the arm an attacker cannot steer; (f) is a task
+  rather than a read timeout, because a caller sending a byte every nine seconds defeats a
+  per-read one; (h) has both limbs and **`connect:renew` counts against it** (`429
+  rate_limited`), which this repo had recorded as *"unbuilt, the line to come back to."*
+- **`--session`**, on by default, with `--no-session` **refusing** rather than serving
+  plaintext: §4.4's configuration-only outlet is deleted, so there is no plaintext path to flag.
+
+⛔ **THE FIRST SESSION GATE RUN WAS `494 F` OF 1,717, AND THE CAUSE WAS ONE LINE OF OURS.**
+`SessionStream.write` put each call's bytes in **one** `DATA` message and had the binding refuse
+anything larger — so the first response over 65,518 bytes (a chunked `local/files` write, 66,285
+bytes) raised inside the handler task and killed the session; ~450 of the failures were cascades
+on checks that never ran. §4.0 settles it — a `DATA` body is *"bytes of the §1.6 frame
+stream"* — and **nothing in the channel proposal says a frame may span messages**, which is now
+`CH-PY-4` in our review.
+
+**Five defects, all at one seam: our own writer's behaviour under a counterparty's load.**
+
+| # | defect | the rule |
+|---|---|---|
+| D-1 | a frame could not span `DATA` messages | §4.0 *Transport messages* |
+| D-2 | a refused `authenticate` was answered and the session **stayed open** | §4.2 *"drains and closes"* |
+| D-3 | `send_close` had **no caller** — every session we ended was a truncation | §4.0 *Close* (3)/(4) |
+| D-4 | `audience` was emitted and its absence checked; the **value was never compared** | §3.2, §6.5's address gate |
+| D-5 | (e)'s own bookkeeping leaked, so the bound evicted **live** sessions | §4.10 (e) |
+
+⚠ **And one of go's rows was green here for the wrong reason.**
+`session_refused_authenticate_ends_session` passed while its seven siblings failed, because the
+frame it pipelines behind the refusal happens to hit a different close path. **A green row whose
+green comes from another rule is not evidence** — the siblings are the only reason this was
+visible.
+
+⭐ **Two of our own integration rows asserted behaviour §4.2 forbids** — a second `authenticate`
+retried *on the refused session* — left over from `0.8.3.14`'s retirement of the nonce
+consumption rule. Both rewritten to retry on a fresh channel, which also corrects what bounds
+the attempts: not (f)/(g), which a new channel resets, but **(h)**.
+
+**Three census items the gate read off the tree**, each a claim about the wire that nothing
+local checks against the code that writes it: the published `connect/authenticate` type still
+declared `nonce` and omitted the required `protocols`/`timestamp`; `connect/session-proof` was
+**published nowhere**, so the entity the handshake's authentication rests on resolved `404`; and
+`renew` was built but **not advertised** in the connect manifest, which is the only way a peer
+can discover it. Plus §6.2's lifetime cap: *"a mint under a live entry (`request`, **the
+handshake**, `renew`)"* had the rule at `request` alone, so an entry whose authority died in
+three minutes minted a one-hour handshake token.
+
+**THE NUMBER.** `validate-complete.sh python`, go's check set at its **2026-10-14** tip (the
+exact commit is in `docs/status/TRACKER-entity-core-go.md`, which does not publish — see *Next*
+item 9 for why this file names a date and not a sha), ports `POLL_PORT=18451 PI_PORT=18401`:
+
+| | |
+|---|---|
+| pass 1, all surfaces, SHA-256 | **`1741 · 1721 P · 18 W · 1 F · 1 S`** |
+| pass 1b, core profile | **`853 · 725 P · 14 W · 0 F`, exit 0** |
+| passes 2, 3, 4 | **exit 0** |
+| passes ran | **5 of nine** — 5 and 6 are go-only/not-run-for-py, and **0/0b report NOT RUN** because the harness was run from a copy with no sibling spec trees beside it |
+| the one F | `missing_grant_fail_closed` — a **documented conflict**, `SA-PY-92`: the entity-native proposal §7.1 says an absent handler grant is fatal, B-2/F107 + §6.8 say it is an empty authority, and the two describe one observable. Filed, not patched |
+
+⛔ **And the harness cannot measure a session-only py peer at all.**
+`validate-complete.sh` keys `--temporary-plaintext` on the target's **language**
+(`if [ "$TYPE" != "go" ]`), so an encrypted-only peer is driven in plaintext: unmodified, the
+run is `35 total, FAIL`. The number above comes from a `/tmp` copy with that one line changed
+and `ENTITY_PYTHON_DIR` pointed here — go's tree is read-only to us and untouched. **The
+citable number is go's to produce**, which is why our packet reports a tip rather than a score.
+
+**Canonical gate `make test`: `5435 passed, 75 skipped`, exit 0.** Bare suite `5454 passed, 56
+skipped`. Ruff **722**, delta **−11**. Two packets out: `ROUTING-2026-10-14-a` (the build and
+the gate) and `-10-14-b` (channel DRAFT 2 reviewed — six findings, and rust's `CH-R6` answered:
+we refuse an oversize declaration **before** the payload read, pinned since 0.8.2.25).
 
 ## Revisions 11-14 of the post-`0.8.3.25` proposal are built (2026-10-12)
 
@@ -1868,18 +1955,27 @@ STANDING-MODEL work now on `dev`; those handoffs are the current record for it.)
    `now`/`bound` fields are already published and nothing writes them), and **K-21's discard,
    restart and crash-loop arms** — the clock seam is built and `discard` honestly answers
    `(0, R)` because there is nothing to give up.
-3. **§4.10(h)'s handshake rate bound**, now that `connect:renew` exists: renewal is the one
-   connect operation an established caller can repeat without limit, and it has nothing to
-   count against. It is S-1's pre-authentication-bounds half (K-26).
-4. **ML-KEM-768, clean-room from FIPS 203.** Arch ruled it allowed and said a third
-   independent implementation strengthens the vector set; no ML-KEM is reachable from this
-   stack at all, so it is the gate on S-1 and therefore on passes 5 and 6 ever running
-   against us.
-5. **§7.8's floor mechanism** (rev 6 #11). Neither seat has it.
-6. **Hold for the three filings** — `SA-PY-86` (rule the seam reading; go has the same ask
+3. ⛔ **`SA-PY-92`'s ruling — the one red on SHA-256.** The entity-native proposal §7.1 (an
+   absent handler grant is fatal) and B-2/F107 + §6.8 (an absent grant is an empty authority)
+   describe the **same observable**, and only one can be built. We are on B-2's reading with
+   `missing_grant_fail_closed` red by decision, filed rather than patched. The reconciling
+   reading needs a discriminator — *who installed this handler* — that nothing in the state
+   records.
+4. **Ruling 8: carried admission and the relay terminal hop** (go's `-10-13-a` §4). Unbuilt
+   here and now unblocked: it *"sits on top of"* the core session and the session is in. Under
+   §4.2a our relay is refused `401 not_session_author` the moment the session is on, so this is
+   the next protocol-facing item. go has not built it either.
+5. **rust's `CH-R4`** — after sending our own `CLOSE` a peer must keep delivering
+   **EXECUTE_RESPONSEs** for its own outstanding requests and discard only EXECUTEs. §9 has no
+   row for it; we will build it either way. ⚠ *"Discard everything after I closed"* is the
+   natural implementation and it loses a response a caller is still waiting on.
+6. **SHA-384, re-measured.** Skipped this round rather than reported stale; the two
+   long-standing `peer_issued` rows are untouched.
+7. **§7.8's floor mechanism** (rev 6 #11). Neither seat has it.
+8. **Hold for the three filings** — `SA-PY-86` (rule the seam reading; go has the same ask
    open as A-R10-1), `SA-PY-87` (the advertisement-filter divergence, which decides whether
    one operator act reaches the seams at both seats), `SA-PY-88` (informational).
-7. ⛔ **This file publishes and is written in internal SHAs — 118 of them a public reader
+9. ⛔ **This file publishes and is written in internal SHAs — 118 of them a public reader
    cannot resolve.** `python3 ../entity-system-arch-tools/spec-tool/cli.py pins --root .` says
    `299 unreachable` across 26 declared docs, 118 of them here; it was 291 before this round
    and **we added 8 without fixing the idiom.** [ADR-0012] Am. 1 is explicit: published commits
@@ -1889,7 +1985,7 @@ STANDING-MODEL work now on `dev`; those handoffs are the current record for it.)
    in this file and keep the SHAs in `docs/status/` (where nothing publishes), or stop
    declaring `docs/STATUS.md` and publish a written-for-a-stranger summary instead. **Decide
    before the next release cut**, because `--gate` would block it today.
-8. **Watch for arch deleting S-9's cache note.** go removes its own key cache next build
+10. **Watch for arch deleting S-9's cache note.** go removes its own key cache next build
    unless arch objects; we hold ours until the text lands, then follow — and the row to watch
    is `peer_revocation_carried_by_another_refuses_authenticate`.
 

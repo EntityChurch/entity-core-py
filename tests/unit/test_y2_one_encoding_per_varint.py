@@ -46,7 +46,7 @@ from entity_core.handlers.connect import (
     ADVERTISED_PROTOCOLS,
     ConnectError,
     ConnectState,
-    handle_connect_hello,
+    check_declarations,
 )
 from entity_core.primitives import Uint
 from entity_core.protocol.entity import Entity
@@ -189,20 +189,28 @@ def test_an_undecodable_hello_peer_id_is_step_4_invalid_request(label, raw):
     """
     peer_id = base58.b58encode(raw).decode("ascii")
     with pytest.raises(ConnectError) as excinfo:
-        handle_connect_hello(ConnectState(), _hello_params(peer_id), Keypair.generate())
+        check_declarations(ConnectState(), _hello_params(peer_id), Keypair.generate())
     assert excinfo.value.code == "invalid_request", (
         f"{label}: §4.7 step 4 pins `invalid_request`; got "
         f"{excinfo.value.code!r}"
     )
 
 
-def test_a_canonical_hello_peer_id_is_still_admitted():
-    """The positive control for the three rows above."""
+def test_a_canonical_peer_id_is_still_admitted():
+    """The positive control for the three rows above.
+
+    ⚠ A declaration check now **returns the active format** rather than a
+    hello response — the responder's own declaration went out unprompted in
+    its first frame — so *admitted* is *did not raise*, and the active
+    format is the thing it decides.
+    """
     initiator = Keypair.generate()
-    _state, response = handle_connect_hello(
-        ConnectState(), _hello_params(initiator.peer_id), Keypair.generate(), "req-1",
+    state = ConnectState()
+    active = check_declarations(
+        state, _hello_params(initiator.peer_id), Keypair.generate(),
     )
-    assert response.status == 200
+    assert active == ALG_ECFV1_SHA256
+    assert state.active_hash_format == ALG_ECFV1_SHA256
 
 
 def test_an_unallocated_but_minimal_key_type_keeps_its_own_code():
@@ -219,7 +227,7 @@ def test_an_unallocated_but_minimal_key_type_keeps_its_own_code():
     # It decodes: that is the premise of the row.
     assert decode_peer_id(peer_id) == (0x7E, 0x00, bytes(32))
     with pytest.raises(ConnectError) as excinfo:
-        handle_connect_hello(ConnectState(), _hello_params(peer_id), Keypair.generate())
+        check_declarations(ConnectState(), _hello_params(peer_id), Keypair.generate())
     assert excinfo.value.code == "unsupported_key_type", (
         "a minimal varint naming an unallocated key_type decodes, so it is "
         f"step 7 and not step 4; got {excinfo.value.code!r}"

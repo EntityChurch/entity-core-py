@@ -73,31 +73,35 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from entity_core.crypto.identity import Keypair, is_canonical_peer_id
+from entity_core.channel.ecs import EcsHandshake, build_offer
+from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
     ConnectError,
     DiscoveryDialRefusedError,
     connect_refusal,
     create_connect_authenticate_execute,
-    create_connect_hello_execute,
-    hello_membership_defect,
     verify_connect_authenticate_response,
 )
 from entity_core.peer.session import Session
 from entity_core.protocol.auth import create_authenticated_request
 from entity_core.protocol.bounds import Bounds
 from entity_core.protocol.envelope import Envelope
-from entity_core.utils.ecf import (
-    ALG_ECFV1_SHA256,
-    default_advertised_hash_formats,
-    negotiate_active_hash_format,
-)
+from entity_core.protocol.first_frame import first_frame_defect
 from entity_core.protocol.framing import (
     recv_envelope,
     send_envelope,
     send_raw_frame,
 )
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from entity_core.protocol.session_transport import (
+    SessionStream,
+    TruncatedSessionError,
+)
+from entity_core.utils.ecf import (
+    ALG_ECFV1_SHA256,
+    default_advertised_hash_formats,
+    negotiate_active_hash_format,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +114,7 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS: float = 60.0
 
 
 def _ingest_handshake_envelope(
-    sink: "Callable[[Envelope], None] | None", envelope: Envelope,
+    sink: Callable[[Envelope], None] | None, envelope: Envelope,
 ) -> None:
     """§6.5 ingestion for the two envelopes :meth:`Connection.connect` receives
     **before a Connection exists** (the hello response and the
@@ -166,7 +170,7 @@ class Connection:
     # "Reach-back serving" [MUST] — see the module docstring. Set by the
     # owning Peer when it dials; ``None`` on a bare Connection, which then
     # logs and drops an inbound EXECUTE as before (nothing to serve with).
-    inbound_dispatcher: "Callable[[Envelope], Awaitable[None]] | None" = None
+    inbound_dispatcher: Callable[[Envelope], Awaitable[None]] | None = None
     #: In-flight reach-back handler tasks, tracked so close() can cancel
     #: them and the GC cannot reap one mid-dispatch.
     _inbound_tasks: set[asyncio.Task[None]] = field(default_factory=set)
@@ -194,7 +198,7 @@ class Connection:
     #: Set by the owning ``Peer`` when it dials (and passed to :meth:`connect`
     #: so the handshake's own two responses are covered); ``None`` on a bare
     #: ``Connection``, which has no store to bind into.
-    envelope_ingest: "Callable[[Envelope], None] | None" = None
+    envelope_ingest: Callable[[Envelope], None] | None = None
 
     def _ingest(self, envelope: Envelope) -> None:
         """Run §6.5 ingestion over a **received** envelope, if the owner
@@ -265,7 +269,7 @@ class Connection:
         capability_override: dict[str, Any] | None = None,
         capability_chain_override: list[dict[str, Any]] | None = None,
         durability_request: dict[str, Any] | None = None,
-        bounds: "Bounds | None" = None,
+        bounds: Bounds | None = None,
         included: list[dict[str, Any]] | None = None,
     ) -> ExecuteResponse:
         """Send an EXECUTE request and wait for response.
@@ -355,6 +359,10 @@ class Connection:
                 wire_capability,
                 wire_capability_chain,
                 algorithm=self.active_hash_format,
+                # §3.2: `audience` is required with `author`, and for a
+                # peer-relative uri it is the RECEIVING peer (§4.3) — a fact
+                # only this side holds.
+                audience=self.session.remote_peer_id,
             )
             envelope = auth_request.to_envelope()
 
@@ -640,7 +648,24 @@ class Connection:
                     continue
                 if not fut.done():
                     fut.set_result(env)
-        except asyncio.IncompleteReadError:
+        except (asyncio.IncompleteReadError, TruncatedSessionError):
+            # ⚠ **A TRUNCATION belongs here, with the remote-initiated
+            # drop, and not with the reader errors below** (0.8.3.26).
+            #
+            # §4.0 *Close* (4): a transport that ends without a received
+            # `CLOSE` *"was truncated, and outstanding requests fail as
+            # `connection_broken`, outcome unknown"* — which is this arm's
+            # subject exactly. Before the session, an abrupt remote stop
+            # arrived as `IncompleteReadError`; it now arrives as
+            # `TruncatedSessionError`, and falling to the generic handler
+            # below left `self._closed` unset.
+            #
+            # ⛔ **The cost was observable and it was not the exception
+            # type**: the connection stayed nominally open, so the
+            # lifecycle demoted the peer straight to `disconnected` instead
+            # of `suspect`-with-an-escalation — a status a consumer acts on,
+            # read from a classification this layer got wrong.
+            #
             # Remote-initiated drop (EOF mid-frame or between frames): the
             # connection is dead. Mark it closed so the next execute()
             # fails fast at the write-lock check instead of waiting out
@@ -708,7 +733,31 @@ class Connection:
                 pass
 
     async def aclose(self) -> None:
-        """RemoteEndpoint protocol: close + wait. Used by RemoteConnectionPool."""
+        """RemoteEndpoint protocol: `CLOSE`, then close + wait.
+
+        ⭐ **§4.0 *Close* (4): a direction that ends without a `CLOSE` was
+        TRUNCATED**, and the counterparty's outstanding requests then fail
+        `connection_broken` *"outcome unknown"* rather than the *"not
+        admitted"* a clean close states. This is the dialer's half of the
+        rule; the responder's is in `Peer._handle_connection`'s `finally`.
+
+        ⚠ **It lives on `aclose` and not on `close`, and the split is the
+        point.** Sending `CLOSE` is a write and needs an await, so the
+        synchronous `close()` cannot do it — and should not: an abrupt
+        `close()` is how a caller *aborts*, which §4.0 already has a name
+        for. Every pooled teardown goes through here.
+        """
+        from entity_core.protocol.session_transport import SessionStream
+
+        writer = self.writer
+        if isinstance(writer, SessionStream) and not writer.close_sent:
+            try:
+                await writer.send_close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "no `CLOSE` sent on teardown (%s): this direction ends "
+                    "as a truncation (§4.0)", exc,
+                )
         self.close()
         await self.wait_closed()
 
@@ -732,7 +781,7 @@ class Connection:
         wait_for_capability: bool = True,
         *,
         established_via_rendezvous_key: bool = False,
-        envelope_ingest: "Callable[[Envelope], None] | None" = None,
+        envelope_ingest: Callable[[Envelope], None] | None = None,
         accept_identity: Callable[[str], Any] | None = None,
     ) -> Connection:
         """Connect to a peer and complete EXECUTE-based connect handshake.
@@ -781,151 +830,90 @@ class Connection:
         """
         reader, writer = await asyncio.open_connection(host, port)
         try:
-            # Step 1: Send our hello
-            hello_execute, our_nonce = create_connect_hello_execute(keypair)
-            await send_envelope(writer, Envelope(root=hello_execute.to_entity()))
+            # ------------------------------------------------------------
+            # §4.0 — the channel, FIRST. *"Every connection begins with a
+            # key exchange, and nothing crosses it in the clear."*
+            # ------------------------------------------------------------
+            offer = build_offer()
+            handshake = EcsHandshake(initiator=True, offer=offer)
+            m1 = handshake.write_m1()
+            writer.write(offer + len(m1).to_bytes(2, "big") + m1)
+            await writer.drain()
 
-            # Step 2: Receive their hello response
-            # Hello receives EXECUTE_RESPONSE with hello data as result
-            their_hello_env = await recv_envelope(reader)
-            _ingest_handshake_envelope(envelope_ingest, their_hello_env)
-            their_hello_root = their_hello_env.root
-            if their_hello_root.get("type") != ExecuteResponse.TYPE:
+            # Flight 2 is one discriminating byte, then `len16(M2) ‖ M2`.
+            #
+            # ⚠ **A retry `k` is refused here, and that is conformant rather
+            # than lazy.** This peer offers exactly one suite, so every
+            # `k` in `0x01`-`0x0F` names an `offer[k]` that does not exist —
+            # and §4.0 says *"the initiator … aborts on a `k` it did not
+            # offer"*. go's vector file makes the same point about its own
+            # `retry_k1` row: *"at this one-suite offer, `k = 1` names an
+            # `offer[1]` that does not exist, so an initiator MUST abort on
+            # it."* The prologue derivation is still exercised, by the
+            # vectors.
+            lead = await reader.readexactly(1)
+            if lead[0] == 0xFF:
                 raise ConnectError(
-                    f"Expected EXECUTE_RESPONSE hello, got {their_hello_root.get('type')}"
+                    "the responder supports no suite this peer offered "
+                    "(§4.0, `0xFF` then close)",
+                    code="incompatible_protocol",
                 )
+            if lead[0] != 0x00:
+                raise ConnectError(
+                    f"the responder answered flight 2 with {lead[0]:#04x}; "
+                    f"this peer offered one suite, so every retry index "
+                    f"names an offer it did not make (§4.0)",
+                )
+            m2_len = int.from_bytes(await reader.readexactly(2), "big")
+            handshake.read_m2(await reader.readexactly(m2_len))
 
-            # A refusal AT HELLO is a §4.7 row too, and this seam was reading
-            # the response as though it could only ever be a hello. Four of the
-            # table's rows refuse here — 1 `incompatible_protocol`,
-            # 2 `incompatible_hash_format`, 4 `unsupported_key_type`,
-            # 10's re-hello — and every one of them arrived as the structural
-            # complaint below, because a refusal carries no `peer_id`. So the
-            # dialer reported "Missing peer_id or nonce", which describes the
-            # response shape correctly and says nothing about the refusal, and
-            # dropped the remote's code and status on the floor.
-            #
-            # The authenticate seam forty lines down has run the extractor
-            # since the audit that added it; `connect_refusal`'s own docstring
-            # says both transports route their refusals through here. That was
-            # true of the seam the audit was looking at. This is the same
-            # concern with a second site, and the second site is the earlier
-            # one — measured by dialing an `entity-core-go` peer that refuses
-            # at hello, which reported `bad_request` for a refusal go had
-            # correctly coded `incompatible_protocol`.
-            their_hello_response = ExecuteResponse.from_entity(their_hello_root)
-            if their_hello_response.status != 200:
-                raise connect_refusal("Connect hello failed", their_hello_response)
+            # Everything above this line is bytes; everything below is the
+            # §1.6 frame stream, carried in `DATA` messages. `send_envelope`
+            # and `recv_envelope` do not know which.
+            stream = SessionStream(reader, writer, handshake)
+            binding = handshake.binding
 
-            their_hello_data = their_hello_root.get("data", {})
-            their_hello_result = their_hello_data.get("result", {})
-            # Result is a full entity (system/protocol/connect/hello) - data contains the actual fields
-            their_hello_result_data = their_hello_result.get("data", {})
-            their_peer_id = their_hello_result_data.get("peer_id", "")
-            their_nonce = their_hello_result_data.get("nonce", "")
+            # ------------------------------------------------------------
+            # §4.1 — the responder's first frame, and §4.7's checks on it.
+            # ------------------------------------------------------------
+            first = await recv_envelope(stream)
+            _ingest_handshake_envelope(envelope_ingest, first)
 
-            # ⭐ **P-4 (0.8.3.24) — the INITIATOR checks the response `hello`
-            # against §3.8 too.**
-            #
-            #   *"Both legs of `hello` are `hello` entities and §3.8 binds
-            #   each, so the responder's `hello` carries every member §3.8
-            #   declares without `optional: true`, `timestamp` included. An
-            #   initiator that receives a `hello` response failing §3.8's
-            #   declarations MUST treat the handshake as failed and close."*
-            #
-            # ⛔ **The reason this is a rule at all is in its last sentence:**
-            # *"A rule only one end of a handshake checks lets two permissive
-            # peers agree on a defect."* This initiator checked `peer_id` and
-            # `nonce` — the two values it needed for its own next step — and
-            # nothing else. `timestamp` in particular: `0.8.3.22` found the
-            # **responder** defaulting an absent `timestamp` to `0`, fixed that
-            # leg, and the initiator leg had no check of any kind, so a
-            # responder omitting it was still never told by us.
-            #
-            # ⚠ **No coded frame is owed and none is sent** — §4.7: *"it is
-            # answering no request."* The initiator raises and the `finally`
-            # below closes the socket. Emitting an EXECUTE_RESPONSE here would
-            # be a response to a response.
-            #
-            # Membership lives in `connect.hello_membership_defect`, shared
-            # with the responder's step-4 arms, so the two legs cannot drift on
-            # *which* members §3.8 requires.
-            defect = hello_membership_defect(their_hello_result_data)
+            # ⚠ **A discovery dial names no peer**, so the "is this who I
+            # dialed" check is not one anybody can make; the caller's
+            # decision below replaces it (§4.7, S-2).
+            dialed = expected_peer_id if accept_identity is None else None
+            defect = first_frame_defect(
+                first, dialed_peer_id=dialed, our_binding=binding,
+            )
             if defect is not None:
+                # **No coded frame, and none is owed** — §4.7: *"any failure
+                # ends the session with no frame: the initiator is answering
+                # no request."* Emitting one here would be a response to
+                # something that was not a request.
                 raise ConnectError(
-                    f"responder's hello fails §3.8: {defect} — the handshake "
-                    "is failed and the connection closed, with no coded frame "
-                    "(§4.7, 0.8.3.24: a rule only one end checks lets two "
-                    "permissive peers agree on a defect)",
+                    f"the responder's first frame was refused: {defect} "
+                    f"(§4.7; the session ends with no frame)",
                 )
 
-            # ⭐ **X-4 (proposal POST-0.8.3.24) — and the response `peer_id`
-            # must be a peer-id, not merely present and a string.**
-            #
-            # §1.5: a value in any other form *"is **not a peer-id**.
-            # Implementations … MUST refuse one **wherever a peer-id is
-            # presented**: in a `peer_id` field (§4.6, §4.7 step 7)"*. The
-            # response `hello`'s `peer_id` is a `peer_id` field. P-4 above
-            # brought this leg under §3.8's **membership** rules and left its
-            # **form** unchecked, so a responder could hand us a 33-byte
-            # "Ed25519" digest, or a SHA-256-form spelling, and we would
-            # record it as the connection's remote identity — after which
-            # every byte-equality comparison against it is undefined.
-            #
-            # ⚠ **No probe in this cohort can see this and that is structural,
-            # not an oversight in the check set**: every prober dials, so our
-            # initiator is never the thing under test. C-8 is the vector and
-            # it needs a responder-side harness nobody has built; the
-            # proposal marks it *authored, not yet exercised*. This is
-            # therefore held by a local socket test and nothing else, which
-            # is worth knowing when reading a green gate.
-            #
-            # No coded frame, same as the membership arm: §4.7 — *"it is
-            # answering no request."*
-            if not is_canonical_peer_id(their_peer_id):
-                raise ConnectError(
-                    f"responder's hello `peer_id` {their_peer_id!r} is not a "
-                    "peer-id in the one form §1.5 admits — the handshake is "
-                    "failed and the connection closed, with no coded frame "
-                    "(§1.5, §4.7, X-4). A rule only one end of a handshake "
-                    "checks lets two permissive peers agree on a defect.",
-                )
+            their_hello_result_data = first.root.get("data", {})
+            their_peer_id = their_hello_result_data.get("peer_id", "")
 
-            # Verify expected peer ID if provided
             if expected_peer_id and their_peer_id != expected_peer_id:
                 raise ConnectError(
-                    f"Expected peer {expected_peer_id}, got {their_peer_id}"
+                    f"peer ID mismatch: expected {expected_peer_id}, "
+                    f"got {their_peer_id}",
                 )
 
-            # ⭐ **A DISCOVERY DIAL decides here, on the `peer_id` it
-            # received** (S-2, rev 6 #6 — arch's ruling on `SA-PY-76`).
-            #
-            # > *"The decision is made on the `peer_id` received, after the
-            # > checks above pass `[MUST]`: a discovery dial carries a
-            # > decision the caller supplies — a callback, or a predicate
-            # > over `peer_id` — and an implementation evaluates it then,
-            # > never before the hello arrives. A refusal ends the session
-            # > with no frame."*
-            #
-            # We filed the two readings as `SA-PY-76` and argued that go's —
-            # acceptance given up front, as `AllowDiscovery` — makes the
-            # final MUST **vacuous**: *"MUST NOT send `authenticate` until
-            # the caller has accepted that identity"* constrains nothing if
-            # acceptance preceded the identity. Arch took the sequential
-            # reading and kept the MUST, so there is now a state in which it
-            # can be violated, and K-17 drives both branches.
-            #
-            # ⚠ **The decision sits here and not one line earlier.** Every
-            # check above is about whether the responder's hello is
-            # *well-formed* — §3.8 membership, §1.5's peer-id form, the hash
-            # format — and a caller asked to trust a malformed hello's
-            # `peer_id` is being asked about a value no conformant peer
-            # produced. *"After the checks above pass"* is the ruling's own
-            # ordering.
-            #
-            # A refusal raises and the `finally` closes the socket: **no
-            # frame**, which is exactly what K-17 observes at the responder
-            # (the absence of `authenticate` within a declared bound).
+            # ⭐ **A DISCOVERY DIAL decides HERE, on the `peer_id` it
+            # received** (S-2, arch's ruling on `SA-PY-76`): *"the decision
+            # is made on the `peer_id` received, after the checks above
+            # pass; an implementation never makes one implicitly, and MUST
+            # NOT send `authenticate` until the caller has accepted that
+            # identity."* We argued go's reading — acceptance given up
+            # front — makes that MUST vacuous; arch kept the sequential
+            # reading, so there is a state in which it can be violated and
+            # this is where it is not.
             if accept_identity is not None:
                 decision = accept_identity(their_peer_id)
                 if inspect.isawaitable(decision):
@@ -933,10 +921,9 @@ class Connection:
                 if not decision:
                     raise DiscoveryDialRefusedError(their_peer_id)
 
-            # V7 v7.69 §4.5 — compute the connection's active content_hash_format
-            # from the responder's advertised hello sets. We run the same
-            # first-match-in-initiator-order intersection the responder ran, so
-            # both converge on one active value (§4.5a) and author uniformly.
+            # §4.5 — the initiator computes the single active format from
+            # the two declarations, in ITS OWN preference order, and
+            # authors everything after establishment under it.
             our_hash_formats = default_advertised_hash_formats()
             their_hash_formats = (
                 their_hello_result_data.get("hash_formats") or ["ecfv1-sha256"]
@@ -951,27 +938,24 @@ class Connection:
                     code="incompatible_hash_format",
                 )
 
-            # Step 3: Send our authenticate (sign their nonce)
-            # Signature found via target-matching, not refs
-            # signer is identity hash, so identity entity must be included
-            authenticate_execute, signature_entity, identity_entity = create_connect_authenticate_execute(
-                keypair, their_nonce, algorithm=active_format,
+            # ------------------------------------------------------------
+            # §4.6 — `authenticate`: the initiator's declaration, its
+            # identity, and its proof over THIS channel's binding.
+            # ------------------------------------------------------------
+            authenticate_execute, proof_included = (
+                create_connect_authenticate_execute(
+                    keypair, binding, algorithm=active_format,
+                )
             )
-
-            # Send with signature and identity in included (found via target-matching)
             await send_envelope(
-                writer,
+                stream,
                 Envelope(
                     root=authenticate_execute.to_entity(),
-                    included=[
-                        signature_entity.to_dict(),
-                        identity_entity.to_dict(),
-                    ],
+                    included=proof_included,
                 ),
             )
 
-            # Step 4: Receive their authenticate response
-            authenticate_response_env = await recv_envelope(reader)
+            authenticate_response_env = await recv_envelope(stream)
             # D7 (0.8.2.18) — THE surface the ruling was written for: the
             # capability the acceptor mints here rides with its signature in
             # `included`, and a signature only held in memory leaves every
@@ -999,7 +983,6 @@ class Connection:
             remote_peer_id, remote_public_key_bytes, token_hash = verify_connect_authenticate_response(
                 response.result,
                 authenticate_response_env,
-                our_nonce,
                 expected_peer_id,
             )
 
@@ -1043,7 +1026,7 @@ class Connection:
             )
 
             conn = cls(
-                reader, writer, session, keypair, capability, capability_chain,
+                stream, stream, session, keypair, capability, capability_chain,
                 active_hash_format=active_format,
                 established_via_rendezvous_key=established_via_rendezvous_key,
                 remote_identity=remote_identity,

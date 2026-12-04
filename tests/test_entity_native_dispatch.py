@@ -304,27 +304,56 @@ class TestScopeInjection:
 # ============================================================================
 
 class TestFailClosedHandlerGrant:
-    """make_entity_native_handler enforces V7 §7.1: missing/empty handler
-    grant MUST yield permission_denied. The fallback full-access grant
-    returned by Peer._get_handler_grant when the grant entity is absent
-    cannot serve as the ceiling — that would invert the security model."""
+    """The §6.8 fail-closed property, and **where it is enforced**.
+
+    This class used to assert that the wrapper itself refuses a handler
+    whose grant entity is absent. **B-2 (proposal B DRAFT 3) makes absence
+    legitimate**: an own handler whose declared scope is empty has no grant,
+    and §6.8 reads the absence as *admitting nothing* rather than as a
+    refusal. So the wrapper's own presence gate is gone, and the property is
+    upheld at the one site that can tell *absent* from *bound and invalid* —
+    `Peer._authorize_handler_grant`.
+
+    ⚠ **That gate was wrong twice, in the same place, against the same
+    handler class.** First its emptiness half (pre-0.8.1, corrected by CAP-1
+    — see the next row), then its presence half here. Both times a §6.8
+    precondition was re-derived locally, and both times the local copy
+    refused the pure-functional entity-native handler §6.8 exists to bless.
+    """
 
     @pytest.mark.asyncio
-    async def test_missing_grant_hash_denied(self, setup):
+    async def test_an_absent_grant_hash_is_not_the_wrappers_refusal(self, setup):
+        """B-2: the wrapper runs; the authority it runs on is what binds.
+
+        The ctx below is the shape B-2 produces — no grant entity, so no
+        hash — and the handler must **run**. What keeps it safe is that the
+        authority is empty: the row after this one drives an impure
+        operation under it and requires the refusal to come from the per-op
+        capability check.
+
+        ⛔ **The trap this class was built around is still a trap**, and it
+        is now the dispatcher's to avoid: a *fallback full-access* grant
+        handed over because the entity was absent would invert the security
+        model. `_authorize_handler_grant` answers `{"grants": []}`, never a
+        wildcard — and `WILDCARD_CAP` is passed here deliberately to show
+        that this function does not manufacture one either.
+        """
         ext, cs, et, ep, keypair = setup
         et.set("app/foo/expr", _store_lit(cs, 99))
 
         wrapper = ext.make_entity_native_handler("app/foo/expr")
         ctx = _handler_ctx(
             ep, keypair.peer_id,
-            handler_grant_hash=None,  # grant entity absent in tree
-            handler_grant=WILDCARD_CAP,  # fallback full-access (the trap)
+            handler_grant_hash=None,  # grant entity absent in tree — B-2
+            handler_grant={"grants": []},  # the empty authority dispatch gives
         )
 
         result = await wrapper("app/foo", "compute", {}, ctx)
-        assert result["status"] == 403
-        assert result["result"]["data"]["code"] == "permission_denied"
-        assert "missing" in result["result"]["data"]["message"].lower()
+        assert result["status"] == 200, (
+            f"the wrapper refused a handler with no grant entity "
+            f"({result['status']}: {result['result']}); under B-2 that is "
+            f"the ordinary state of a pure-functional handler"
+        )
 
     @pytest.mark.asyncio
     async def test_an_empty_grant_is_valid_and_the_handler_runs(self, setup):

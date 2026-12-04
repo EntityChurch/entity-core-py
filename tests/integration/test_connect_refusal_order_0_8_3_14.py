@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 
 import base58
 import pytest
@@ -61,13 +60,19 @@ from entity_core.peer import Peer, PeerBuilder
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from entity_core.protocol.session_proof import PROOF_TYPE, ROLE_INITIATOR
+from entity_core.protocol.session_transport import (
+    SessionTransportError,
+    TruncatedSessionError,
+)
 from entity_core.utils.ecf import (
+    ALG_ECFV1_SHA256,
     ALG_ECFV1_SHA384,
     DEFAULT_ADVERTISED_KEY_TYPES,
     default_advertised_hash_formats,
 )
+from tests.session_helpers import open_channel
 
 PORT = 19093
 CONNECT_URI_PATH = "system/protocol/connect"
@@ -90,29 +95,49 @@ def _pair(response: ExecuteResponse) -> tuple[int, str]:
     return int(response.status), data.get("code", "")
 
 
-def _hello_execute(
+def _declaration_execute(
     peer_id: str,
-    nonce: bytes,
     *,
     protocols: list[str] | None = None,
+    hash_formats: list[str] | None = None,
+    key_types: list[str] | None = None,
+    key_type: str = "ed25519",
     hash_algorithm: int | None = None,
 ) -> Execute:
+    """A declaration whose §4.7 step is under test.
+
+    ⚠ **`authenticate`, not `hello`** (§4.5, 0.8.3.26): the initiator sends
+    no hello, so the declaration whose refusal ORDER this file is about rides
+    on `authenticate`. `nonce` is gone with the same revision.
+
+    It carries no proof deliberately: every row here is refused at step 4, 5,
+    6 or 7, all of which precede §4.6 steps 1-3 — so a proof would be
+    unreachable scenery, and leaving it out keeps the fixture honest about
+    which steps the row can possibly measure.
+    """
     return Execute.create(
-        uri=f"entity://{peer_id}/{CONNECT_URI_PATH}",
-        operation="hello",
+        uri=CONNECT_URI_PATH,
+        operation="authenticate",
         params=Entity(
-            type="system/protocol/connect/hello",
+            type="system/protocol/connect/authenticate",
             data={
                 "peer_id": peer_id,
-                "nonce": nonce,
-                # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-                # its VALUE, so a fixed past instant is the correct fixture.
+                "public_key": b"\x01" * 32,
+                "key_type": key_type,
+                # §3.8 requires `timestamp`; §4.6 forbids refusing for its
+                # VALUE, so a fixed past instant is the correct fixture.
                 "timestamp": 1760000000000,
                 "protocols": (
                     list(ADVERTISED_PROTOCOLS) if protocols is None else protocols
                 ),
-                "hash_formats": default_advertised_hash_formats(),
-                "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
+                "hash_formats": (
+                    default_advertised_hash_formats()
+                    if hash_formats is None else hash_formats
+                ),
+                "key_types": (
+                    list(DEFAULT_ADVERTISED_KEY_TYPES)
+                    if key_types is None else key_types
+                ),
             },
             hash_algorithm=hash_algorithm,
         ).to_dict(),
@@ -121,56 +146,87 @@ def _hello_execute(
 
 def _authenticate_execute(
     keypair: Keypair,
-    nonce: bytes | None,
+    binding: bytes,
     *,
     claimed_peer_id: str | None = None,
     key_type_override: str | None = None,
     corrupt_signature: bool = False,
+    omit_protocols: bool = False,
 ) -> tuple[Execute, list[dict]]:
-    """An `authenticate` plus its `included`.
+    """An `authenticate` plus its `included`, for the refusal-order rows.
 
-    ``nonce=None`` **omits the field entirely**, which is the input 0.8.3.14
-    moves to structure — distinct from a wrong nonce, and not reachable by
-    passing an empty value, because an empty value is a value.
+    ⚠ **`nonce` is gone** (0.8.3.26), and with it the input `0.8.3.14` moved
+    to structure. The equivalent structural input on this frame is an
+    **omitted declaration member** — `omit_protocols` — which is step 4 for
+    the same reason the absent nonce was: *"a missing field is structure,
+    whatever the field's subject matter."*
+
+    The signature covers the **session proof** (§4.6 step 2), and the proof
+    claims whatever `claimed_peer_id` claims, so a spoof row reaches step 3
+    rather than failing step 1 on a mismatch it is not about.
     """
+    claimed = claimed_peer_id or keypair.peer_id
     data: dict = {
-        "peer_id": claimed_peer_id or keypair.peer_id,
+        "peer_id": claimed,
         "public_key": keypair.public_key_bytes(),
         "key_type": key_type_override or keypair.key_type,
+        "timestamp": 1760000000000,
+        "hash_formats": default_advertised_hash_formats(),
+        "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
     }
-    if nonce is not None:
-        data["nonce"] = nonce
-    authenticate = Entity(type="system/protocol/connect/authenticate", data=data)
-    auth_hash = authenticate.compute_hash()
+    if not omit_protocols:
+        data["protocols"] = list(ADVERTISED_PROTOCOLS)
+    authenticate = Entity(
+        type="system/protocol/connect/authenticate",
+        data=data,
+        hash_algorithm=ALG_ECFV1_SHA256,
+    )
+    proof = Entity(
+        type=PROOF_TYPE,
+        data={
+            "role": ROLE_INITIATOR,
+            "peer_id": claimed,
+            "binding": bytes(binding),
+            "channel": "ecs",
+        },
+        hash_algorithm=ALG_ECFV1_SHA256,
+    )
     identity = create_identity_entity(keypair)
-    signature = create_signature_entity(keypair, auth_hash, identity.compute_hash())
+    signature = create_signature_entity(
+        keypair, proof.compute_hash(), identity.compute_hash(),
+        algorithm=ALG_ECFV1_SHA256,
+    )
     if corrupt_signature:
         raw = bytearray(signature.data["signature"])
         raw[0] ^= 0xFF
         signature = Entity(
             type=signature.type,
             data={**signature.data, "signature": bytes(raw)},
+            hash_algorithm=ALG_ECFV1_SHA256,
         )
     execute = Execute.create(
-        uri=f"entity://{keypair.peer_id}/{CONNECT_URI_PATH}",
+        uri=CONNECT_URI_PATH,
         operation="authenticate",
         params=authenticate.to_dict(),
     )
-    return execute, [signature.to_dict(), identity.to_dict()]
+    return execute, [signature.to_dict(), identity.to_dict(), proof.to_dict()]
 
 
-async def _open_and_hello(peer_id: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, bytes]:
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-    await send_envelope(
-        writer, Envelope(root=_hello_execute(peer_id, os.urandom(32)).to_entity())
-    )
-    hello_response = await recv_envelope(reader)
-    return reader, writer, hello_response.root["data"]["result"]["data"]["nonce"]
+async def _open_and_hello(peer_id: str):
+    """An established channel, and the binding every proof must name.
+
+    ⚠ **There is no initiator hello and no issued nonce** (0.8.3.26). What
+    the handshake's first leg supplies now is the channel's binding value,
+    which the responder's first frame is signed over and which every
+    `authenticate` carries.
+    """
+    session = await open_channel("127.0.0.1", PORT)
+    return session, session.binding
 
 
-async def _send(writer, reader, execute: Execute, included: list[dict]) -> ExecuteResponse:
-    await send_envelope(writer, Envelope(root=execute.to_entity(), included=included))
-    return ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+async def _send(session, execute: Execute, included: list[dict]) -> ExecuteResponse:
+    await session.send(Envelope(root=execute.to_entity(), included=included))
+    return ExecuteResponse.from_entity((await session.recv()).root)
 
 
 # ===========================================================================
@@ -197,15 +253,14 @@ class TestStructureIsStepFour:
         does not decode"*, and anything that decodes to an unallocated value is
         step 7's.
         """
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+        session = await open_channel("127.0.0.1", PORT)
         try:
             # Base58 rejects `0`, `O`, `I` and `l`; this decodes as nothing.
             response = await _send(
-                writer, reader, _hello_execute("0OIl-not-base58", os.urandom(32)), []
+                session, _declaration_execute("0OIl-not-base58"), []
             )
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "invalid_request"), (
             f"an undecodable hello peer_id answered {_pair(response)}; §4.7 "
             f"step 4 makes it structure"
@@ -231,48 +286,46 @@ class TestStructureIsStepFour:
         and no test whose two ends share a default can see it.
         """
         keypair = Keypair.generate()
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+        session = await open_channel("127.0.0.1", PORT)
         try:
             response = await _send(
-                writer,
-                reader,
-                _hello_execute(
-                    keypair.peer_id, os.urandom(32), hash_algorithm=ALG_ECFV1_SHA384,
+                session,
+                _declaration_execute(keypair.peer_id, hash_algorithm=ALG_ECFV1_SHA384,
                 ),
                 [],
             )
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "invalid_request"), (
             f"a SHA-384-authored hello answered {_pair(response)}; both legs "
             f"of hello MUST be authored at the floor"
         )
 
     @pytest.mark.asyncio
-    async def test_an_absent_nonce_field_is_invalid_request_not_invalid_nonce(
+    async def test_an_absent_declaration_member_is_invalid_request(
         self, server_peer: Peer
     ) -> None:
-        """§4.7's `invalid_nonce` row now says it in the row: *"an absent
-        `nonce` field is structure, step 4"* (0.8.3.14).
+        """⚠ **This was the absent `nonce` field, and the rule outlived it.**
 
-        This peer defaulted the field to `b""` and dropped it into the
-        mismatch comparison, answering `401 invalid_nonce`: a caller that
-        forgot a required field was told its **authentication** failed, and
-        the remedy that selects (*get a fresh nonce and retry*) is not the one
-        it needs (*send the field*).
+        `0.8.3.14` put an absent `nonce` on step 4 rather than on step 1,
+        because *"a caller that forgot a required field was told its
+        **authentication** failed, and the remedy that selects (get a fresh
+        nonce and retry) is not the one it needs (send the field)."* The
+        nonce is gone; **the rule is general** — a missing field is
+        structure, whatever the field's subject matter — so the row drives
+        the member that is still required, `protocols`.
         """
         keypair = Keypair.generate()
-        reader, writer, _issued = await _open_and_hello(keypair.peer_id)
+        session, binding = await _open_and_hello(keypair.peer_id)
         try:
-            execute, included = _authenticate_execute(keypair, None)
-            response = await _send(writer, reader, execute, included)
+            execute, included = _authenticate_execute(keypair, binding, omit_protocols=True)
+            response = await _send(session, execute, included)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "invalid_request"), (
-            f"an authenticate with no `nonce` field answered {_pair(response)}; "
-            f"an absent field is structure, not a nonce failure"
+            f"an authenticate with no `protocols` member answered "
+            f"{_pair(response)}; an absent field is structure (§4.7 step 4), "
+            f"not a negotiation failure"
         )
 
 
@@ -300,14 +353,13 @@ class TestKeyTypesAreStepSeven:
         digest = hashlib.sha256(keypair.public_key_bytes()).digest()
         bad_peer_id = base58.b58encode(bytes([0x01, 0x02]) + digest).decode()
 
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+        session = await open_channel("127.0.0.1", PORT)
         try:
             response = await _send(
-                writer, reader, _hello_execute(bad_peer_id, os.urandom(32)), []
+                session, _declaration_execute(bad_peer_id), []
             )
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "unsupported_key_type"), (
             f"a peer_id with hash_type 0x02 answered {_pair(response)}; the "
             f"value decodes, so it is not structure — it names something §1.5 "
@@ -339,29 +391,17 @@ class TestKeyTypesAreStepSeven:
             + digest
         ).decode()
 
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+        session = await open_channel("127.0.0.1", PORT)
         try:
-            execute = Execute.create(
-                uri=f"entity://{bad_peer_id}/{CONNECT_URI_PATH}",
-                operation="hello",
-                params=Entity(
-                    type="system/protocol/connect/hello",
-                    data={
-                        "peer_id": bad_peer_id,
-                        "nonce": os.urandom(32),
-                        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-                        # its VALUE, so a fixed past instant is the correct fixture.
-                        "timestamp": 1760000000000,
-                        "protocols": list(ADVERTISED_PROTOCOLS),
-                        "hash_formats": ["ecfv1-nonesuch"],
-                        "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
-                    },
-                ).to_dict(),
+            response = await _send(
+                session,
+                _declaration_execute(
+                    bad_peer_id, hash_formats=["ecfv1-nonesuch"],
+                ),
+                [],
             )
-            response = await _send(writer, reader, execute, [])
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "incompatible_hash_format"), (
             f"a hello failing both hash_formats and key types answered "
             f"{_pair(response)}; `hash_formats` is step 6 and key types step 7"
@@ -405,40 +445,50 @@ class TestTheProofOfPossessionStepsAreOrdered:
 
         # The hello must be admitted, so it carries a conformant peer_id; the
         # claim moves on the `authenticate`, which is where step 0 lives.
-        reader, writer, issued = await _open_and_hello(keypair.peer_id)
+        session, binding = await _open_and_hello(keypair.peer_id)
         try:
             execute, included = _authenticate_execute(
-                keypair, issued, claimed_peer_id=bad_peer_id, corrupt_signature=True,
+                keypair, binding, claimed_peer_id=bad_peer_id, corrupt_signature=True,
             )
-            response = await _send(writer, reader, execute, included)
+            response = await _send(session, execute, included)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (400, "unsupported_key_type"), (
             f"an authenticate failing step 0 and step 2 answered "
             f"{_pair(response)}; the lowest-numbered failing step is 0"
         )
 
     @pytest.mark.asyncio
-    async def test_a_stale_nonce_with_a_bad_signature_is_step_one(
+    async def test_a_foreign_binding_with_a_bad_signature_is_step_one(
         self, server_peer: Peer
     ) -> None:
-        """Step 1 outranks step 2. The control for the row above: without it,
-        a peer that simply answered step 0's code for everything scores green.
+        """Step 1 outranks step 2, and the step-1 input changed shape.
+
+        It was a **stale nonce**; it is now a proof naming **another
+        session's binding**, which is what a captured frame replayed onto a
+        fresh channel carries. The ordering claim is unchanged and so is the
+        control's job: without it, a peer answering step 0's code for
+        everything scores the row above green.
+
+        ⚠ **Steps 1 and 2 share one code** (`authentication_failed`), by
+        design — §4.6 gives them one so a verifier cannot tell a caller
+        *which half* of its proof failed. So this row asserts the pair and
+        its sibling asserts the same pair; what they separate is step 0's
+        code from theirs, and step 3's from both.
         """
         keypair = Keypair.generate()
-        reader, writer, _issued = await _open_and_hello(keypair.peer_id)
+        session, binding = await _open_and_hello(keypair.peer_id)
         try:
             execute, included = _authenticate_execute(
-                keypair, os.urandom(32), corrupt_signature=True,
+                keypair, b"\x5a" * 32, corrupt_signature=True,
             )
-            response = await _send(writer, reader, execute, included)
+            response = await _send(session, execute, included)
         finally:
-            writer.close()
-            await writer.wait_closed()
-        assert _pair(response) == (401, "invalid_nonce"), (
+            await session.aclose()
+        assert _pair(response) == (401, "authentication_failed"), (
             f"an authenticate failing step 1 and step 2 answered "
-            f"{_pair(response)}; the lowest-numbered failing step is 1"
+            f"{_pair(response)}; both are `authentication_failed`, and a "
+            f"different code here would mean a step above them answered"
         )
 
     @pytest.mark.asyncio
@@ -453,115 +503,142 @@ class TestTheProofOfPossessionStepsAreOrdered:
         """
         keypair = Keypair.generate()
         other = Keypair.generate()
-        reader, writer, issued = await _open_and_hello(keypair.peer_id)
+        session, binding = await _open_and_hello(keypair.peer_id)
         try:
             execute, included = _authenticate_execute(
-                keypair, issued, claimed_peer_id=other.peer_id,
+                keypair, binding, claimed_peer_id=other.peer_id,
                 corrupt_signature=True,
             )
-            response = await _send(writer, reader, execute, included)
+            response = await _send(session, execute, included)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
         assert _pair(response) == (401, "authentication_failed"), (
             f"an authenticate failing step 2 and step 3 answered "
             f"{_pair(response)}; the lowest-numbered failing step is 2"
         )
 
 
-class TestARefusedAuthenticateConsumesTheNonce:
-    """*"Every admitted `authenticate` on a connection holding a live nonce
-    consumes it, whether it is accepted or refused at any later step"*
-    `[MUST]` (0.8.3.14).
+class TestTheNonceConsumptionRuleIsRetired:
+    """⛔ **`0.8.3.14`'s consumption rule is gone with the nonce** (0.8.3.26).
 
-    One proof attempt per issued challenge. Before this, nothing consumed a
-    nonce on a refusal, so a caller had unlimited signature attempts against
-    one challenge — and the state the rule creates (*admitted, nonce gone, not
-    established*) had no name, so neither of its two exits had a probe.
+    It read: *"every admitted `authenticate` on a connection holding a live
+    nonce consumes it, whether it is accepted or refused at any later
+    step"* — one proof attempt per issued challenge, so a refused
+    `authenticate` followed by a valid one answered `401 invalid_nonce`, and
+    a second hello after it answered `409 connection_sequence_error`. **Both
+    codes are retired and both inputs are unreachable**: there is no issued
+    nonce to consume and no `hello` operation to send.
+
+    ⚠ **One property was lost and it is worth being explicit about, because
+    nothing replaces it directly**: the consumption rule bounded proof
+    attempts per connection. §4.6 does not reinstate a bound, and it does
+    not need to — a proof that does not verify cannot be made to verify by
+    retrying, since `h` is fixed for the channel's lifetime.
+
+    ⛔ **And the RETRY IS NOT ON THE SAME SESSION, which these two rows had
+    wrong.** They drove a second `authenticate` down the refused session and
+    asserted an answer — but §4.2 says *"a refused `authenticate` is
+    answered, then the responder **drains and closes**"*, and §4.6's status
+    paragraph says the same (*"the responder MUST emit the coded 401 … before
+    it drains and closes"*). A peer that answers a second proof on a refused
+    session is non-conformant, and at this seat it did, because the close was
+    the one half of §4.2 the session build left out — found by go's check
+    set, seven rows reading *"answered 401/… but then: the session stayed
+    open past 5 s"*.
+    **So a retry costs a fresh channel**, which also moves what bounds the
+    attempts: not §4.10 (f)/(g) — a new channel resets both — but **(h)**,
+    the handshake rate. The rows below drive the retry the conformant way
+    and the property they were written for survives it: there is no
+    consumed-challenge state, so a bad proof is refused on its own merits
+    every time and a corrected one establishes.
     """
 
     @pytest.mark.asyncio
-    async def test_a_valid_authenticate_after_a_refused_one_is_invalid_nonce(
+    async def test_a_refused_authenticate_is_retried_on_a_fresh_session(
         self, server_peer: Peer
     ) -> None:
-        """The headline vector. The second frame is **correct in every
-        respect** and is refused, because the challenge it answers is spent.
+        """No consumption, and no second chance on that session either.
 
-        It is also why §4.6 step 1's state arm is phrased over *the nonce* and
-        not over the connection's phase: the phase is unchanged between the
-        two frames.
+        The same corrupt frame on two sessions: both refused on their own
+        merits, identically. Under the old rule the second answered
+        `invalid_nonce` — a *different* refusal, which told the caller its
+        challenge was spent rather than that its proof was wrong.
         """
         keypair = Keypair.generate()
-        reader, writer, issued = await _open_and_hello(keypair.peer_id)
-        try:
-            bad, bad_included = _authenticate_execute(
-                keypair, issued, corrupt_signature=True,
-            )
-            first = await _send(writer, reader, bad, bad_included)
-            assert _pair(first) == (401, "authentication_failed"), (
-                f"the refusal that is supposed to consume the nonce answered "
-                f"{_pair(first)}; the row below means nothing if this one is "
-                f"not step 2"
-            )
+        pairs = []
+        for _ in range(2):
+            session, binding = await _open_and_hello(keypair.peer_id)
+            try:
+                execute, included = _authenticate_execute(
+                    keypair, binding, corrupt_signature=True,
+                )
+                pairs.append(_pair(await _send(session, execute, included)))
+            finally:
+                await session.aclose()
 
-            good, good_included = _authenticate_execute(keypair, issued)
-            second = await _send(writer, reader, good, good_included)
-        finally:
-            writer.close()
-            await writer.wait_closed()
-        assert _pair(second) == (401, "invalid_nonce"), (
-            f"a valid authenticate after a refused one answered "
-            f"{_pair(second)}; the refusal consumed the nonce, so the "
-            f"connection holds none and §4.6 step 1's state arm applies"
+        assert pairs[0] == (401, "authentication_failed")
+        assert pairs[1] == pairs[0], (
+            f"the retry answered {pairs[1]} where the first answered "
+            f"{pairs[0]}; with no nonce to consume, a bad proof is bad "
+            f"for the same reason every time"
         )
 
     @pytest.mark.asyncio
-    async def test_a_second_hello_after_a_refused_authenticate_is_sequence_error(
+    async def test_a_refused_session_is_closed_and_answers_nothing_more(
         self, server_peer: Peer
     ) -> None:
-        """§4.7's out-of-order row names this state in so many words:
-        *"a second `hello` … after a refused `authenticate` consumed the
-        nonce"* → `409 connection_sequence_error`.
+        """§4.2's *"drains and closes"*, and the retry that follows it.
 
-        The discriminator against row 9 is that the connection is **not
-        established** — nothing ever authenticated on it.
+        Two halves, and the first is the one that was missing: after the
+        coded refusal the responder **ends the session**, so a second proof
+        on it is answered by nothing at all. The caller's remedy is a new
+        channel — and there it establishes, which is the no-consumed-state
+        property the old rule's retirement was about.
         """
         keypair = Keypair.generate()
-        reader, writer, issued = await _open_and_hello(keypair.peer_id)
+        session, binding = await _open_and_hello(keypair.peer_id)
         try:
-            bad, bad_included = _authenticate_execute(
-                keypair, issued, corrupt_signature=True,
+            bad_execute, bad_included = _authenticate_execute(
+                keypair, binding, corrupt_signature=True,
             )
-            await _send(writer, reader, bad, bad_included)
-            response = await _send(
-                writer, reader, _hello_execute(keypair.peer_id, os.urandom(32)), [],
-            )
-        finally:
-            writer.close()
-            await writer.wait_closed()
-        assert _pair(response) == (409, "connection_sequence_error"), (
-            f"a second hello after a refused authenticate answered "
-            f"{_pair(response)}; the connection is not established, so it is "
-            f"the out-of-order row and not `connection_already_established`"
-        )
+            refused = await _send(session, bad_execute, bad_included)
+            assert _pair(refused) == (401, "authentication_failed")
 
-    @pytest.mark.asyncio
-    async def test_the_unspent_nonce_still_establishes(
-        self, server_peer: Peer
-    ) -> None:
-        """The control. Both rows above are satisfied by a peer that refuses
-        every `authenticate`; this one is not.
-        """
-        keypair = Keypair.generate()
-        reader, writer, issued = await _open_and_hello(keypair.peer_id)
-        try:
-            execute, included = _authenticate_execute(keypair, issued)
-            response = await _send(writer, reader, execute, included)
+            good_execute, good_included = _authenticate_execute(
+                keypair, binding,
+            )
+            # The expected set is the transport's end-of-direction errors:
+            # the responder closed, so this is a dead direction rather than
+            # a refusal. Naming them is what stops the row passing on a
+            # timeout from a session that is still open — which is the state
+            # it exists to catch.
+            # ⚠ **`TimeoutError` is NOT in the set, deliberately**: `_send`
+            # has no deadline, so a session that stayed open hangs this row
+            # rather than passing it. Admitting a timeout here would make
+            # the one state the row exists to catch indistinguishable from
+            # the close it asserts.
+            with pytest.raises((
+                TruncatedSessionError,
+                SessionTransportError,
+                asyncio.IncompleteReadError,
+                ConnectionError,
+                EOFError,
+            )):
+                await _send(session, good_execute, good_included)
         finally:
-            writer.close()
-            await writer.wait_closed()
-        assert int(response.status) == 200, (
-            f"a valid authenticate against a live nonce answered "
-            f"{_pair(response)}; consuming the nonce on admission must not "
-            f"consume it before the frame that spends it legitimately"
+            await session.aclose()
+
+        session, binding = await _open_and_hello(keypair.peer_id)
+        try:
+            good_execute, good_included = _authenticate_execute(
+                keypair, binding,
+            )
+            accepted = await _send(session, good_execute, good_included)
+        finally:
+            await session.aclose()
+
+        assert int(accepted.status) == 200, (
+            f"a correct `authenticate` on a fresh session after a refused "
+            f"one answered {int(accepted.status)}; with the nonce gone there "
+            f"is no consumed-challenge state to refuse it with"
         )

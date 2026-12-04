@@ -16,18 +16,17 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Any
 
-from entity_core.primitives import Uint, TreePath
+# Forward declaration for type hints
+from typing import TYPE_CHECKING, Any
+
+from entity_core.primitives import TreePath, Uint
 from entity_core.protocol.bounds import Bounds
 from entity_core.utils.ecf import (
     Hash,
     compute_ecf_hash,
     get_default_hash_algorithm,
 )
-
-# Forward declaration for type hints
-from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from entity_core.protocol.delivery import DeliverySpec
@@ -172,19 +171,39 @@ class Execute:
     # Authentication fields (in data per refless architecture)
     author: Hash | None = None  # Hash of author identity
     capability: Hash | None = None  # Hash of capability token
+    #: ⭐ **§3.2 `audience` — the peer this request is for, REQUIRED with
+    #: `author` (0.8.3.26), and this peer did not carry it at all.**
+    #:
+    #: > *"`audience` names the peer the request is for `[MUST]` … It is
+    #: > inside the signed entity, so a request taken off its session is
+    #: > valid at no other peer; §6.5's address gate refuses `audience` ≠ the
+    #: > local peer **`400 invalid_request`**."*
+    #:
+    #: ⛔ **It is the per-request half of the property the session gives per
+    #: connection**, and without it an authored EXECUTE this peer signs is
+    #: valid at **every** peer that does not check — so a counterpart that
+    #: relays or replays one elsewhere is presenting a correctly signed
+    #: request to a peer it was never for. The session makes the *carrier*
+    #: unforgeable; `audience` makes the *request* unportable. Having one
+    #: without the other is exactly the gap a reader of §4.2a alone would
+    #: not notice, because §4.2a is about the session.
+    #:
+    #: A `system/peer-id` string (§3.2's declaration), not a hash — the one
+    #: authentication field on this type that is not a `system/hash`.
+    audience: str | None = None
 
     # Resource authorization
     resource: ResourceTarget | None = None  # Resource targets for dispatch-level auth
 
     # V7.8 Inbox Extension: Async delivery
-    deliver_to: "DeliverySpec | None" = None  # Where to deliver async results
+    deliver_to: DeliverySpec | None = None  # Where to deliver async results
     deliver_token: Hash | None = None  # Capability authorizing inbox delivery
 
     # EXTENSION-DURABILITY §2: optional request-side durability marker.
     # Additive and independent of deliver_to — durability-unaware callers
     # never set it and are unaffected. The extension is exploratory and
     # optional; peers that don't install it are unaffected by this field.
-    durability_request: "DurabilityRequest | None" = None
+    durability_request: DurabilityRequest | None = None
 
     TYPE = "system/protocol/execute"
 
@@ -197,9 +216,9 @@ class Execute:
         stream: bool | None = None,
         bounds: Bounds | None = None,
         resource: ResourceTarget | None = None,
-        deliver_to: "DeliverySpec | None" = None,
+        deliver_to: DeliverySpec | None = None,
         deliver_token: Hash | None = None,
-        durability_request: "DurabilityRequest | None" = None,
+        durability_request: DurabilityRequest | None = None,
     ) -> Execute:
         """Create an EXECUTE with fresh request_id.
 
@@ -257,6 +276,8 @@ class Execute:
             data["author"] = self.author
         if self.capability:
             data["capability"] = self.capability
+        if self.audience:
+            data["audience"] = self.audience
         if self.resource is not None:
             data["resource"] = self.resource.to_dict()
         if self.deliver_to is not None:
@@ -298,6 +319,7 @@ class Execute:
             bounds=Bounds.from_dict(bounds_data) if bounds_data else None,
             author=data.get("author"),
             capability=data.get("capability"),
+            audience=data.get("audience"),
             resource=ResourceTarget.from_dict(resource_data) if resource_data else None,
             deliver_to=DeliverySpec.from_dict(deliver_to_data) if deliver_to_data else None,
             deliver_token=data.get("deliver_token"),
@@ -327,7 +349,7 @@ class ExecuteResponse:
     # EXTENSION-DURABILITY §5: the pinned durability field. Optional
     # and additive — present only when a durability/deliver_to request
     # was reconciled; durability-unaware consumers ignore it.
-    durability: "DurabilityResult | None" = None
+    durability: DurabilityResult | None = None
 
     # v3.6 F4-cycle wire-shape: the outer wire envelope's `included`
     # map, surfaced on the response object so wire-level consumers
@@ -550,7 +572,7 @@ class ExecuteResponse:
         cls,
         request_id: str,
         result: Any = None,
-        durability: "DurabilityResult | None" = None,
+        durability: DurabilityResult | None = None,
     ) -> ExecuteResponse:
         """Create a 202 Accepted response (EXTENSION-INBOX §7.1; reused
         by EXTENSION-DURABILITY §5 for the async-completion verdict).
@@ -570,7 +592,7 @@ class ExecuteResponse:
     def precondition_failed(
         cls,
         request_id: str,
-        durability: "DurabilityResult | None" = None,
+        durability: DurabilityResult | None = None,
         message: str = "Required durability precondition unmet",
     ) -> ExecuteResponse:
         """Create a 412 Precondition Failed response (EXTENSION-DURABILITY §5).

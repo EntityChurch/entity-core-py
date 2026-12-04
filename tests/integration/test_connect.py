@@ -4,13 +4,21 @@ import asyncio
 
 import pytest
 
+from entity_core.channel.ecs import EcsHandshake, build_offer
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.connect import ADVERTISED_PROTOCOLS, ConnectError
+from entity_core.handlers.connect import (
+    ADVERTISED_PROTOCOLS,
+    ConnectError,
+    create_connect_authenticate_execute,
+)
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.envelope import Envelope
+from entity_core.protocol.first_frame import build_responder_first_frame
 from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from entity_core.protocol.session_transport import SessionStream
+from tests.session_helpers import open_channel, open_established
 
 
 @pytest.fixture
@@ -41,10 +49,22 @@ async def test_python_to_python_connect(server_peer: Peer):
 
 @pytest.mark.asyncio
 async def test_expected_peer_id_verification(server_peer: Peer):
-    """Connection with wrong expected peer ID fails."""
+    """A dial that named another peer fails — and now fails EARLIER.
+
+    §4.7's ordered checks put *"the proof's `peer_id` is the peer it
+    dialed"* **second**, right after the root type, so the dial is refused
+    from the responder's first frame — before this peer has sent a single
+    identifying byte. It used to be refused after the hello exchange, by a
+    comparison in the dialer.
+
+    ⭐ **That ordering is the privacy property §4.1 exists for**: *"the
+    initiator authenticates the responder before it identifies itself."*
+    Under the old flow a wrong-peer dial still told the far end who was
+    dialing; now it does not.
+    """
     client_keypair = Keypair.generate()
 
-    with pytest.raises(ConnectError, match="Expected peer"):
+    with pytest.raises(ConnectError, match="this dial named"):
         await Connection.connect(
             "127.0.0.1",
             19000,
@@ -93,21 +113,34 @@ async def test_capability_received_via_connect(server_peer: Peer):
 
 
 @pytest.mark.asyncio
-async def test_connect_already_complete(server_peer: Peer):
-    """Sending connect after completion returns 409 conflict."""
+async def test_connect_hello_on_an_established_session_is_501(
+    server_peer: Peer,
+):
+    """⛔ **This row sent `connect:hello` and expected `409`.**
+
+    It is `501 unsupported_operation` now, and the change is the deletion
+    rather than a reclassification: §4.7 step 2 is *"a well-formed connect
+    operation the responder does not implement"*, and **`hello` is not an
+    operation any more** — §9's floor names the connection handler with
+    *"`authenticate` and `renew`"*. A `409` would say *"not in this
+    state"*, which is false: there is no state in which this peer serves
+    it.
+
+    ⚠ **C-4 narrows step 2's own wording** (proposal B): *"in any state"*
+    becomes *"on an established session"*, because before establishment
+    nothing can be answered as a request at all. This row drives the
+    established side, which is the half that keeps a code.
+    """
     client_keypair = Keypair.generate()
 
     conn = await Connection.connect("127.0.0.1", 19000, client_keypair)
 
     try:
-        # Try to send another connect hello - should get 409
-        # URI is system/protocol/connect
         execute = Execute.create(
             uri="system/protocol/connect",
             operation="hello",
             params={
                 "peer_id": client_keypair.peer_id,
-                "nonce": "test-nonce",
                 "protocols": list(ADVERTISED_PROTOCOLS),
                 "timestamp": 12345,
             },
@@ -116,57 +149,53 @@ async def test_connect_already_complete(server_peer: Peer):
 
         response_env = await conn.recv()
         response = ExecuteResponse.from_entity(response_env.root)
-        assert response.status == 409
+        assert response.status == 501
+        assert response.result["data"]["code"] == "unsupported_operation"
     finally:
         conn.close()
         await conn.wait_closed()
 
 
 @pytest.mark.asyncio
-async def test_replayed_authenticate_rejected_401_invalid_nonce(server_peer: Peer):
-    """0.8.1 RT-6 (§4.6 Hardening): the issued handshake nonce is single-use.
-    Replaying a second `authenticate` against an already-established
-    connection (same consumed nonce) MUST be rejected with 401
-    invalid_nonce, not a generic 409 state conflict."""
-    from entity_core.handlers.connect import (
-        create_connect_authenticate_execute,
-        create_connect_hello_execute,
+async def test_a_second_authenticate_is_409_not_a_nonce_failure(server_peer: Peer):
+    """⛔ **This row asserted `401 invalid_nonce` and that code is RETIRED.**
+
+    It was 0.8.1 RT-6: the issued handshake nonce was single-use, so a
+    replayed `authenticate` was a *nonce* failure rather than a state
+    conflict, and the distinction was load-bearing because a `409`
+    *"under-signals a replay"* (§4.6 Hardening).
+
+    0.8.3.26 removes the nonce — *"freshness of the exchange is `h`"* — and
+    **retires both `invalid_nonce` and `connection_sequence_error`:
+    implementations MUST NOT emit either.** With no nonce there is no
+    consumed-nonce state, so the two states collapse into one and §4.7 step
+    3 is the single answer: **`409 connection_already_established`**.
+
+    ⚠ **And the replay the old code half was protecting against is gone by
+    construction, not by a code.** The identical `authenticate` cannot be
+    replayed onto another session at all: its proof names *this* channel's
+    binding, and no other channel has that value. What is left here is only
+    the state conflict, which is what `409` is for.
+    """
+    session, first = await open_established(
+        "127.0.0.1", 19000, Keypair.generate(),
     )
-
-    client_keypair = Keypair.generate()
-    reader, writer = await asyncio.open_connection("127.0.0.1", 19000)
-
     try:
-        hello_execute, _our_nonce = create_connect_hello_execute(client_keypair)
-        await send_envelope(writer, Envelope(root=hello_execute.to_entity()))
+        assert ExecuteResponse.from_entity(first.root).status == 200
 
-        hello_response_env = await recv_envelope(reader)
-        hello_response = ExecuteResponse.from_entity(hello_response_env.root)
-        their_nonce = hello_response.result["data"]["nonce"]
-
-        authenticate_execute, sig_entity, identity_entity = create_connect_authenticate_execute(
-            client_keypair, their_nonce,
+        # The identical frame again, on the established session.
+        execute, included = create_connect_authenticate_execute(
+            Keypair.generate(), session.binding,
         )
-        auth_envelope = Envelope(
-            root=authenticate_execute.to_entity(),
-            included=[sig_entity.to_dict(), identity_entity.to_dict()],
+        await session.send(
+            Envelope(root=execute.to_entity(), included=included),
         )
+        replay = ExecuteResponse.from_entity((await session.recv()).root)
 
-        # First authenticate consumes the nonce and completes the connection.
-        await send_envelope(writer, auth_envelope)
-        first_response_env = await recv_envelope(reader)
-        first_response = ExecuteResponse.from_entity(first_response_env.root)
-        assert first_response.status == 200
-
-        # Replay the identical authenticate (same nonce, same signature).
-        await send_envelope(writer, auth_envelope)
-        replay_response_env = await recv_envelope(reader)
-        replay_response = ExecuteResponse.from_entity(replay_response_env.root)
-        assert replay_response.status == 401
-        assert replay_response.result["data"]["code"] == "invalid_nonce"
+        assert replay.status == 409
+        assert replay.result["data"]["code"] == "connection_already_established"
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await session.aclose()
 
 
 @pytest.mark.asyncio
@@ -191,25 +220,51 @@ async def test_dialer_refusal_carries_the_remotes_code_not_just_prose():
     extractor, and the peer under test refuses nothing at authenticate
     without a replay it cannot be made to perform through this API.
     """
-    from entity_core.handlers.connect import ConnectState, handle_connect_hello
-
     responder_kp = Keypair.generate()
 
     async def refuse_at_authenticate(reader, writer):
-        try:
-            state = ConnectState(phase="awaiting_hello")
-            hello_env = await recv_envelope(reader)
-            hello = Execute.from_entity(hello_env.root)
-            state, hello_response = handle_connect_hello(
-                state, hello.params, responder_kp, hello.request_id,
-            )
-            await send_envelope(writer, Envelope(root=hello_response.to_entity()))
+        """A responder that completes the channel and then refuses.
 
-            auth_env = await recv_envelope(reader)
+        ⚠ **It has to do the whole §4.0 exchange**, because a dialer now
+        refuses anything else before it ever sends `authenticate` — so a
+        stub that skipped the channel would exercise the dialer's
+        *first-frame* refusal rather than its refusal **extractor**, which
+        is what this row is about. That is the same shape as R-7 itself: the
+        instrument routing around the layer under test.
+        """
+        try:
+            handshake = EcsHandshake(initiator=False, offer=build_offer())
+            head = await reader.readexactly(5)
+            body = bytearray()
+            for _ in range(head[4]):
+                ln = await reader.readexactly(1)
+                body += ln + await reader.readexactly(ln[0])
+            offer = bytes(head) + bytes(body)
+            handshake = EcsHandshake(initiator=False, offer=offer)
+            m1_len = int.from_bytes(await reader.readexactly(2), "big")
+            handshake.read_m1(await reader.readexactly(m1_len))
+            m2 = handshake.write_m2()
+            writer.write(b"\x00" + len(m2).to_bytes(2, "big") + m2)
+            await writer.drain()
+
+            stream = SessionStream(reader, writer, handshake)
+            await send_envelope(stream, build_responder_first_frame(
+                responder_kp, handshake.binding,
+                protocols=list(ADVERTISED_PROTOCOLS),
+                now_ms=1_700_000_000_000,
+            ))
+            await stream.drain()
+
+            auth_env = await recv_envelope(stream)
             auth = Execute.from_entity(auth_env.root)
-            await send_envelope(writer, Envelope(root=ExecuteResponse.unauthorized(
-                auth.request_id, "nonce already consumed", code="invalid_nonce",
-            ).to_entity()))
+            await send_envelope(stream, Envelope(
+                root=ExecuteResponse.unauthorized(
+                    auth.request_id,
+                    "the proof did not verify",
+                    code="authentication_failed",
+                ).to_entity(),
+            ))
+            await stream.drain()
         except Exception:
             pass
         finally:
@@ -221,57 +276,78 @@ async def test_dialer_refusal_carries_the_remotes_code_not_just_prose():
         with pytest.raises(ConnectError) as exc:
             await Connection.connect("127.0.0.1", port, Keypair.generate())
         # The attributes a check can assert on...
-        assert exc.value.code == "invalid_nonce"
+        assert exc.value.code == "authentication_failed"
         assert exc.value.status == 401
         # ...and the message, so `match=` sees it without reaching in.
-        assert "invalid_nonce" in str(exc.value)
+        assert "authentication_failed" in str(exc.value)
     finally:
         server.close()
         await server.wait_closed()
 
 
 @pytest.mark.asyncio
-async def test_pre_connect_execute_rejected(server_peer: Peer):
-    """EXECUTE before connect is refused — `401 authentication_failed` (CE-1).
+async def test_an_execute_before_establishment_ends_the_session_with_no_frame(
+    server_peer: Peer,
+):
+    """⛔ **This row asserted `401 authentication_failed` and §4.2 withdrew
+    the answer.**
 
-    This row asserted a bare `403` and is re-pointed rather than deleted, so a
-    reader arriving from the old status learns where the refusal went. §4.2's
-    third pre-authorization bullet routes an EXECUTE with no verified signer to
-    §5.2a's **auth** class; F32 replaced this bullet's blanket 403 at 0.8.1 and
-    0.8.2.5 restates it under §4.7. The full row set, both wire boundaries, and
-    the controls that keep the authz class alive are in
-    `test_pre_establishment_execute_ce1.py` — this one stays because it is what
-    `test_connect.py` drives on the way past.
+    CE-1 was ruled at 0.8.2.5 and measured three-way on the wire: an EXECUTE
+    with no verified signer took §5.2a's **auth** class, `401`, replacing an
+    earlier blanket `403`. The session fold replaces the whole question:
 
-    Asserting the **pair**: a status-only row is what let the code half sit
-    unexamined here for the life of the file.
+    > *"Before establishment the responder accepts only `authenticate` and
+    > what is pipelined behind it (0.8.3.26). **Anything else ends the
+    > session with no frame.**"*
+
+    And §4.11 narrows its own coded-frame obligation to match — *"this
+    section's coded-frame obligation applies on an established session, and
+    to `authenticate` and what is pipelined behind it"* — because before the
+    responder's first frame nothing can be authenticated, and after it a
+    frame that is not `authenticate` is not a request this responder can
+    answer as one.
+
+    ⚠ **The channel still has to be established for this row to mean
+    anything.** Writing this frame to a bare socket would be an invalid
+    flight 1, and the peer would close with no byte for an entirely
+    different reason — passing the assertion while measuring nothing. That
+    is why `open_channel` exists.
     """
-    reader, writer = await asyncio.open_connection("127.0.0.1", 19000)
-
+    session = await open_channel("127.0.0.1", 19000)
     try:
-        # Send an EXECUTE without connecting first
         execute = Execute.create(
             uri=f"entity://{server_peer.peer_id}/system/status",
             operation="get",
         )
-        await send_envelope(writer, Envelope(root=execute.to_entity()))
+        await session.send(Envelope(root=execute.to_entity()))
 
-        response_env = await recv_envelope(reader)
-        response = ExecuteResponse.from_entity(response_env.root)
-        assert response.status == 401
-        assert response.result["data"]["code"] == "authentication_failed"
+        # No frame comes back, and the session ends.
+        with pytest.raises((asyncio.IncompleteReadError, Exception)):
+            await asyncio.wait_for(session.recv(), timeout=2.0)
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await session.aclose()
 
 
-def _forged_authenticate(victim_peer_id, signing_keypair, presented_pubkey, nonce):
-    """Build a forged AUTHENTICATE claiming ``victim_peer_id`` while presenting
-    ``presented_pubkey`` and signing with ``signing_keypair``. Returns
-    ``(params_dict, envelope)`` ready to feed ``handle_connect_authenticate``."""
-    from entity_core.protocol.auth import create_signature_entity
+def _forged_authenticate(
+    victim_peer_id, signing_keypair, presented_pubkey, binding,
+):
+    """A forged `authenticate`: claim ``victim_peer_id``, present
+    ``presented_pubkey``, and sign the proof with ``signing_keypair``.
+
+    Returns ``(params_dict, envelope)`` ready to feed
+    `handle_connect_authenticate`.
+
+    ⚠ **The forgery signs the PROOF now, not the authenticate entity**
+    (§4.6 step 2), and it claims the victim's id in the proof as well — so
+    every §4.6 check except step 3's derivation passes. That is what makes
+    it the right negative: a forgery that failed step 1 or 2 would be
+    refused for a reason that has nothing to do with the binding this row is
+    about.
+    """
+    from entity_core.protocol.auth import create_peer_entity, create_signature_entity
     from entity_core.protocol.entity import Entity
-    from entity_core.utils.ecf import normalize_hash
+    from entity_core.protocol.session_proof import PROOF_TYPE, ROLE_INITIATOR
+    from entity_core.utils.ecf import ALG_ECFV1_SHA256
 
     auth_entity = Entity(
         type="system/protocol/connect/authenticate",
@@ -279,12 +355,34 @@ def _forged_authenticate(victim_peer_id, signing_keypair, presented_pubkey, nonc
             "peer_id": victim_peer_id,
             "public_key": presented_pubkey,
             "key_type": "ed25519",
-            "nonce": nonce,
+            "protocols": list(ADVERTISED_PROTOCOLS),
+            "timestamp": 1_700_000_000_000,
         },
+        hash_algorithm=ALG_ECFV1_SHA256,
     )
-    auth_hash = normalize_hash(auth_entity.compute_hash())
-    sig_entity = create_signature_entity(signing_keypair, auth_hash)
-    envelope = Envelope(root=auth_entity.to_dict(), included=[sig_entity.to_dict()])
+    proof = Entity(
+        type=PROOF_TYPE,
+        data={
+            "role": ROLE_INITIATOR,
+            "peer_id": victim_peer_id,
+            "binding": bytes(binding),
+            "channel": "ecs",
+        },
+        hash_algorithm=ALG_ECFV1_SHA256,
+    )
+    identity = create_peer_entity(presented_pubkey, "ed25519")
+    sig_entity = create_signature_entity(
+        signing_keypair,
+        proof.compute_hash(),
+        identity.compute_hash(),
+        algorithm=ALG_ECFV1_SHA256,
+    )
+    envelope = Envelope(
+        root=auth_entity.to_dict(),
+        included=[
+            identity.to_dict(), proof.to_dict(), sig_entity.to_dict(),
+        ],
+    )
     return auth_entity.to_dict(), envelope
 
 
@@ -304,21 +402,17 @@ async def test_authenticate_rejects_peer_id_pubkey_spoof():
     server_keypair = Keypair.generate()
     victim_keypair = Keypair.generate()
     attacker_keypair = Keypair.generate()
-    nonce = b"\x11" * 32
+    binding = bytes(range(32))
 
-    state = ConnectState(
-        phase="awaiting_authenticate",
-        our_nonce=nonce,
-        their_nonce=b"\x22" * 32,
-        remote_peer_id=victim_keypair.peer_id,  # attacker claimed victim in hello too
-    )
+    state = ConnectState(binding=binding)
 
-    # Forged: claim victim's peer_id, present attacker's pubkey, sign w/ attacker key.
+    # Forged: claim victim's peer_id, present attacker's pubkey, sign the
+    # proof with the attacker's key.
     params, envelope = _forged_authenticate(
         victim_keypair.peer_id,
         attacker_keypair,
         attacker_keypair.public_key_bytes(),
-        nonce,
+        binding,
     )
 
     with pytest.raises(ConnectError, match="identity_mismatch"):
@@ -337,19 +431,14 @@ async def test_authenticate_accepts_bound_peer_id():
 
     server_keypair = Keypair.generate()
     client_keypair = Keypair.generate()
-    nonce = b"\x33" * 32
+    binding = bytes(range(32))
 
-    state = ConnectState(
-        phase="awaiting_authenticate",
-        our_nonce=nonce,
-        their_nonce=b"\x44" * 32,
-        remote_peer_id=client_keypair.peer_id,
-    )
+    state = ConnectState(binding=binding)
     params, envelope = _forged_authenticate(
         client_keypair.peer_id,
         client_keypair,
         client_keypair.public_key_bytes(),
-        nonce,
+        binding,
     )
 
     # Honest, properly-bound handshake completes without an identity_mismatch.
@@ -392,13 +481,29 @@ async def test_malformed_request_path_rejected_400_not_dropped(server_peer: Peer
 async def test_invalid_message_type_responds_400_and_keeps_socket(
     server_peer: Peer,
 ):
-    """Gap B (PROPOSAL §8.6): an unknown root message type
-    MUST be answered with a clean ExecuteResponse 400 and the connection
-    MUST stay open — the pre-fix behaviour (silent close) presented as a
-    broken pipe to cross-impl validators and is the gap-B fingerprint."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", 19000)
+    """Gap B (PROPOSAL §8.6): an unknown root message type MUST be answered
+    with a clean `ExecuteResponse` 400 and the connection MUST stay open —
+    the pre-fix behaviour (silent close) presented as a broken pipe to
+    cross-impl validators and is the gap-B fingerprint.
 
+    ⚠ **It is driven ON AN ESTABLISHED SESSION now, and that is §4.11's own
+    narrowing** (0.8.3.26): *"this section's coded-frame obligation applies
+    on an established session, and to `authenticate` and what is pipelined
+    behind it. Before the responder's first frame has been sent no frame can
+    be authenticated, so a refusal there is a close with no byte."*
+
+    So the pre-establishment version of this row no longer asserts a
+    conformant behaviour — it would assert the opposite of §4.2 — while the
+    **property** it was written for is unchanged and still a MUST: a
+    pre-admission refusal keeps the connection, because closing destroys
+    every admitted request multiplexed on it.
+    """
+    session, response = await open_established(
+        "127.0.0.1", 19000, Keypair.generate(),
+    )
     try:
+        assert ExecuteResponse.from_entity(response.root).status == 200
+
         from entity_core.protocol.messages import compute_content_hash
         real_hash = compute_content_hash("system/unknown/type", {"foo": "bar"})
         bad_entity = {
@@ -407,11 +512,21 @@ async def test_invalid_message_type_responds_400_and_keeps_socket(
             "content_hash": real_hash,
             "refs": {},
         }
-        await send_envelope(writer, Envelope(root=bad_entity))
+        await session.send(Envelope(root=bad_entity))
 
-        response_env = await asyncio.wait_for(recv_envelope(reader), timeout=2.0)
-        response = ExecuteResponse.from_entity(response_env.root)
-        assert response.status == 400
+        refusal = ExecuteResponse.from_entity(
+            (await asyncio.wait_for(session.recv(), timeout=2.0)).root,
+        )
+        assert refusal.status == 400
+
+        # …and the session is still usable, which is the half the status
+        # alone cannot show.
+        execute = Execute.create(
+            uri=f"entity://{server_peer.peer_id}/system/status",
+            operation="get",
+        )
+        await session.send(Envelope(root=execute.to_entity()))
+        after = await asyncio.wait_for(session.recv(), timeout=2.0)
+        assert after.root.get("type") == ExecuteResponse.TYPE
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await session.aclose()

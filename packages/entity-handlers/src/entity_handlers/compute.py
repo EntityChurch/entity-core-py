@@ -4469,38 +4469,39 @@ class ComputeExtension(Extension):
             params: dict[str, Any],
             ctx: HandlerContext,
         ) -> dict[str, Any]:
-            # §6.8 fail-closed: the handler grant MUST be **present** and
-            # pass validation. The dispatcher (`Peer._get_handler_grant`)
-            # already rejects missing or invalid grants before we get here;
-            # this is defense-in-depth against test paths and future call
-            # sites that bypass dispatch. `handler_grant_hash is None` ⇒ no
-            # grant entity in the tree. The code is §3.3's
-            # `permission_denied` and that is correct here — no credential,
-            # so no check can be evaluated (0.8.3.13).
-            if ctx.handler_grant_hash is None:
-                return _entity_native_error(
-                    403, ERR_PERMISSION_DENIED,
-                    f"Entity-native handler grant missing at "
-                    f"system/capability/grants/{ctx.handler_pattern}",
-                )
-            # ⚠ **A second check refused an EMPTY grant here, and it was
-            # non-conformant.** §6.8: *"A grant with an empty `grants` array
-            # (no scope entries) is a valid, signed grant for a
-            # pure-functional handler."* §6.2 item 1 says the same and names
-            # this exact error: the rule read *"present and non-empty"*
-            # until **0.8.1 CAP-1**, which corrected it because it
-            # *"contradicted §6.8 … and refused to dispatch the
-            # pure-functional entity-native handler §6.8 exists to bless."*
+            # ⛔ **A GRANT-PRESENCE GATE STOOD HERE AND B-2 MAKES IT WRONG —
+            # for the SECOND time in this function's history, in the same
+            # place, against the same handler class.**
             #
-            # So this was not a 0.8.3 miss — we carried the pre-0.8.1
-            # reading for the whole 0.8.2 line, and it made an entire
-            # legitimate handler class undispatchable on this peer. The
-            # ceiling model is satisfied by presence and validity:
-            # non-emptiness added no safety, because every impure operation
-            # in the handler still fails its own per-op capability check
-            # against an empty grant. `entity-core-rust` already allowed it;
-            # the divergence was ours (routed to us in arch's packet
-            # `2026-10-01-e` §2 item 2).
+            # It read `if ctx.handler_grant_hash is None: 403
+            # permission_denied`, as defense-in-depth for §6.8's
+            # fail-closed rule. Under B-2 (proposal B DRAFT 3) an own
+            # handler whose declared scope is empty **has no grant entity**,
+            # and §6.8 reads that absence as *admitting nothing* rather than
+            # as a refusal — so `handler_grant_hash is None` is now the
+            # ordinary state of exactly the pure-functional entity-native
+            # handler §6.8 exists to bless, and this gate refused all of
+            # them.
+            #
+            # ⚠ **The first time was the emptiness half of the same check.**
+            # The rule read *"present and non-empty"* until **0.8.1 CAP-1**
+            # corrected it, because it *"contradicted §6.8 … and refused to
+            # dispatch the pure-functional entity-native handler §6.8 exists
+            # to bless"* — and this peer carried the pre-0.8.1 reading for
+            # the whole 0.8.2 line while rust allowed it (arch
+            # `2026-10-01-e` §2 item 2). **Presence and emptiness are one
+            # question asked twice**, and a local re-derivation of a §6.8
+            # precondition is what made the same answer wrong twice.
+            #
+            # **What upholds §6.8 is the dispatcher, and only the
+            # dispatcher.** `Peer._authorize_handler_grant` is the single
+            # site that distinguishes *absent* (empty authority, dispatch
+            # proceeds) from *bound and invalid* (`403 permission_denied`,
+            # no dispatch) — a distinction this function cannot make,
+            # because by the time it runs both look like a `None` hash. The
+            # ceiling model is satisfied without it anyway: every impure
+            # operation in the handler body still fails its own per-op
+            # capability check against the empty authority below.
 
             # v3.19b N3: bind `params` as an entity value (Entity) so the
             # handler body navigates it by kind — `field(params,"x")` reads

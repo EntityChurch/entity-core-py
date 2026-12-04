@@ -56,7 +56,6 @@ wire, the row has to read the wire.** Every row below opens a socket.
 
 from __future__ import annotations
 
-import asyncio
 import struct
 
 import pytest
@@ -64,6 +63,7 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.peer.builder import PeerBuilder
 from entity_core.protocol.framing import ecf_decode, ecf_encode
+from tests.session_helpers import open_established
 
 
 @pytest.fixture
@@ -91,27 +91,15 @@ async def _send_frame_and_read(port: int, payload: bytes) -> bytes | None:
     ``None`` IS the pre-N4 behaviour, and distinguishing it from a coded frame
     is the whole measurement.
     """
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    # ⚠ **Over an ESTABLISHED SESSION** (0.8.3.26): §4.0 admits no plaintext
+    # frame, and §4.11 scopes the coded-frame obligation to a session. A bare
+    # socket here would measure the channel refusing an invalid flight 1.
+    session, _first = await open_established("127.0.0.1", port)
     try:
-        writer.write(struct.pack(">I", len(payload)) + payload)
-        await writer.drain()
-        try:
-            header = await asyncio.wait_for(reader.readexactly(4), timeout=5.0)
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-            return None
-        length = struct.unpack(">I", header)[0]
-        try:
-            return await asyncio.wait_for(
-                reader.readexactly(length), timeout=5.0,
-            )
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-            return None
+        await session.send_raw(struct.pack(">I", len(payload)) + payload)
+        return await session.read_raw_frame(timeout=5.0)
     finally:
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
+        await session.aclose()
 
 
 def _error_of(payload: bytes | None) -> tuple[int, str, str]:

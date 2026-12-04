@@ -116,6 +116,23 @@ CONNECT_HANDLER_MANIFEST = build_handler_manifest(
             "input_type": "system/network/ping",
             "output_type": "system/network/pong",
         },
+        # ⭐ **`renew` was built (S-6, §4.4) and never advertised** — go's
+        # `handler_connect_operations_match` reads it straight off the tree:
+        # *"missing required operations [renew] (has [authenticate hello
+        # ping])"*. §3.8's own note types it: *"connect:renew takes empty
+        # params and returns a `system/capability/grant`"*.
+        #
+        # ⚠ **This manifest is the ONLY way a peer can discover the
+        # operation**, because connect is not a registry handler (see the
+        # note above) — so an unadvertised `renew` is an operation a
+        # conformant caller has no way to learn about, which is the same
+        # outcome as not having built it. Amendment 12 §A5 is the rule:
+        # every op a handler dispatches on an established connection MUST
+        # appear in its operations manifest.
+        "renew": {
+            "input_type": "primitive/any",
+            "output_type": "system/capability/grant",
+        },
     },
 )
 TREE_HANDLER_MANIFEST = build_handler_manifest(

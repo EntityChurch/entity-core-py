@@ -793,18 +793,60 @@ class TestTypeFieldsContent:
         assert fields["encryption"]["optional"] is True
 
     def test_connect_authenticate_fields(self):
-        """system/protocol/connect/authenticate fields match protocol - all required."""
+        """§3.8 `system/protocol/connect/authenticate`, field for field.
+
+        ⛔ **This row said *"all fields are required"* and was the reason the
+        type could not be corrected without noticing.** The published type
+        declared `{peer_id, public_key, key_type, nonce}` — the nonce retired
+        at 0.8.3.26, `protocols` and `timestamp` required and absent, three
+        optional fields absent — and a row that only checks *"nothing here is
+        optional"* passes on every one of those states. go's §12.3 census is
+        what found it.
+        """
         entities = get_all_type_entities()
-        identify = next(
-            e for e in entities if e.data["name"] == "system/protocol/connect/authenticate"
+        authenticate = next(
+            e for e in entities
+            if e.data["name"] == "system/protocol/connect/authenticate"
         )
 
-        fields = identify.data["fields"]
-        # All fields should NOT have optional=True
-        for field_name, field_spec in fields.items():
-            assert "optional" not in field_spec or field_spec.get("optional") is False, (
-                f"{field_name} should be required"
-            )
+        assert authenticate.data["fields"] == {
+            "peer_id": {"type_ref": "system/peer-id"},
+            "public_key": {"type_ref": "primitive/bytes"},
+            "key_type": {"type_ref": "primitive/string"},
+            "protocols": {"array_of": {"type_ref": "primitive/string"}},
+            "timestamp": {"type_ref": "primitive/uint"},
+            "hash_formats": {
+                "array_of": {"type_ref": "primitive/string"},
+                "optional": True,
+            },
+            "key_types": {
+                "array_of": {"type_ref": "primitive/string"},
+                "optional": True,
+            },
+            "grant": {
+                "type_ref": "system/capability/grant", "optional": True,
+            },
+        }
+
+    def test_connect_session_proof_fields(self):
+        """§3.8 `system/protocol/connect/session-proof` — published at all.
+
+        It was not: a counterparty resolving the entity the handshake's
+        authentication rests on got a `404`, and go's `types_all_present`
+        scored a §9.5 core-floor type missing. `channel` (K-1) is emitted on
+        the wire and deliberately not declared here — the channel proposal
+        is non-binding until folded.
+        """
+        entities = get_all_type_entities()
+        proof = next(
+            e for e in entities
+            if e.data["name"] == "system/protocol/connect/session-proof"
+        )
+        assert proof.data["fields"] == {
+            "role": {"type_ref": "primitive/string"},
+            "peer_id": {"type_ref": "system/peer-id"},
+            "binding": {"type_ref": "primitive/bytes"},
+        }
 
     def test_execute_fields(self):
         """system/protocol/execute fields match TYPE-SYSTEM spec §9.4."""

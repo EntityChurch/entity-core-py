@@ -37,10 +37,17 @@ CORE_TYPE_PATHS: list[str] = [
     # Core types (§8) - 2 types
     "core/entity",
     "core/envelope",
-    # Protocol types (§9) - 6 types
+    # Protocol types (§9) - 7 types
     "system/protocol/envelope",
     "system/protocol/connect/hello",
     "system/protocol/connect/authenticate",
+    # ⭐ **§3.8's third connection type, and it was in neither list.** The
+    # session proof is the entity the whole handshake's authentication rests
+    # on; it was published nowhere, so a counterparty resolving it got a
+    # `404` and go's `types_all_present` scored a §9.5 core-floor type
+    # missing. A parity list that is *"intentionally explicit"* only
+    # catches what somebody put in it.
+    "system/protocol/connect/session-proof",
     "system/protocol/execute",
     "system/protocol/execute/response",
     "system/protocol/error",

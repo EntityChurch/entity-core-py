@@ -1366,7 +1366,18 @@ def grant_subset(
     child_granter_peer_id: str | None = None,
     parent_granter_peer_id: str | None = None,
 ) -> bool:
-    """Check if child grant is a proper subset of parent grant.
+    """Check if the child grant is a subset (**⊆**) of the parent grant.
+
+    ⚠ **Not a PROPER subset, and this docstring said *proper* for a year
+    while the code did the right thing** — revision 15 ruling 7 corrects the
+    landed text the same way (*"`⊆`. Landed 'proper subset' is corrected
+    editorially"*). A delegation that narrows nothing is valid: re-delegating
+    the same scope to another grantee is the ordinary case, and a proper
+    subset would refuse it. The behaviour here is unchanged, because the
+    matcher tests coverage rather than strict inclusion — equality passes.
+    **A comment that overstates a rule is how the next reader tightens
+    working code**, which is why this is worth correcting rather than
+    leaving.
 
     V4 Per-grant exclude inheritance per spec ss5.6:
     - Child handlers are subset of parent handlers
@@ -1404,7 +1415,7 @@ def grant_subset(
         local_peer_id: Local peer ID for path canonicalization.
 
     Returns:
-        True if child is a proper subset of parent.
+        True if the child is covered by the parent (⊆, equality included).
     """
     from entity_core.capability.checking import (
         canonicalize,

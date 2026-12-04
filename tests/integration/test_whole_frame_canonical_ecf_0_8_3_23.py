@@ -44,9 +44,10 @@ from entity_core.conformance.strict import (
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
-from entity_core.protocol.framing import Envelope, recv_envelope
+from entity_core.protocol.framing import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.utils.ecf import ecf_encode
+from tests.session_helpers import open_established
 
 
 @pytest.fixture
@@ -79,14 +80,18 @@ async def _send_raw(bound, payload: bytes) -> tuple[int, str] | None:
     named failure (*"indistinguishable from a network fault"*) and is never a
     pass.
     """
+    # ⚠ **Over an ESTABLISHED SESSION** (0.8.3.26): §4.11 scopes its
+    # coded-frame obligation to one, and §4.0 admits no plaintext frame at
+    # all. A bare socket would make every row here measure the channel's
+    # refusal of an invalid flight 1 — `None`, and a failure that looks
+    # exactly like the non-conformance the rows are written to catch.
     _peer, host, port = bound
-    reader, writer = await asyncio.open_connection(host, port)
+    session, _first = await open_established(host, port)
     try:
-        writer.write(struct.pack(">I", len(payload)) + payload)
-        await writer.drain()
+        await session.send_raw(struct.pack(">I", len(payload)) + payload)
         try:
-            env = await asyncio.wait_for(recv_envelope(reader), timeout=5.0)
-        except (asyncio.IncompleteReadError, TimeoutError):
+            env = await asyncio.wait_for(session.recv(), timeout=5.0)
+        except Exception:
             return None
         response = ExecuteResponse.from_entity(env.root)
         code = ""
@@ -94,8 +99,7 @@ async def _send_raw(bound, payload: bytes) -> tuple[int, str] | None:
             code = response.result.get("data", {}).get("code", "")
         return int(response.status), code
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await session.aclose()
 
 
 class TestTagsOutsideData:

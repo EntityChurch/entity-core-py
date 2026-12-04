@@ -1128,11 +1128,11 @@ class NetworkExtension(Extension):
                     status=liveness.STATUS_DISCONNECTED,
                     reason=liveness.REASON_LOCAL_RELEASE,
                 )
-                liveness.mark_connection_closed(
-                    ctx.emit_pathway,
-                    ctx.emit_pathway.content_store,
-                    tree,
-                    remote_hash,
+                # `release` ends every session with this peer, and the
+                # §3.13 path is keyed by session (C-2) — so the subtree
+                # goes, not one entry.
+                liveness.remove_all_connection_entries(
+                    ctx.emit_pathway, tree, remote_hash,
                 )
 
         return ok_response(
@@ -1229,11 +1229,9 @@ class NetworkExtension(Extension):
         peer.evict_remote_connection(peer_id)
         remote_hash = _remote_identity_hash(peer_id)
         if remote_hash:
-            liveness.mark_connection_closed(
-                ctx.emit_pathway,
-                ctx.emit_pathway.content_store,
-                ctx.emit_pathway.entity_tree,
-                remote_hash,
+            # `close` is by peer, and §3.13's path is by session (C-2).
+            liveness.remove_all_connection_entries(
+                ctx.emit_pathway, ctx.emit_pathway.entity_tree, remote_hash,
             )
 
         return ok_response("primitive/any", {"closed": True, "reason": reason})

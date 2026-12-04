@@ -6,132 +6,27 @@ round-trip against it from `HttpConnection`. Mirrors what validate-peer
 will do across impls.
 """
 
-from __future__ import annotations
-
-import asyncio
-import os
-import socket
-import sys
-import tempfile
-
-import pytest
-
-from entity_core.crypto.identity import Keypair
-from entity_core.peer.http_client import HttpConnection
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-async def _wait_for_port(host: str, port: int, *, timeout: float = 5.0) -> None:
-    deadline = asyncio.get_event_loop().time() + timeout
-    while asyncio.get_event_loop().time() < deadline:
-        try:
-            r, w = await asyncio.open_connection(host, port)
-            w.close()
-            await w.wait_closed()
-            return
-        except OSError:
-            await asyncio.sleep(0.05)
-    raise TimeoutError(f"port {host}:{port} did not open within {timeout}s")
-
-
-def _write_identity(tmpdir: str, name: str) -> Keypair:
-    """Materialize an identity at ~/.entity/identities/{name}{,.json} per
-    the `load_identity` reader's expected layout (PEM-like private key
-    + JSON metadata)."""
-    import base64
-    import json
-
-    from cryptography.hazmat.primitives import serialization
-
-    kp = Keypair.generate()
-    base = os.path.join(tmpdir, ".entity", "identities")
-    os.makedirs(base, exist_ok=True)
-
-    private_bytes = kp.private_key.private_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PrivateFormat.Raw,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    public_bytes = kp.public_key.public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-
-    # PEM-like format the loader parses: 3 lines (header, payload, footer).
-    pem = (
-        "-----BEGIN PRIVATE KEY-----\n"
-        + base64.b64encode(private_bytes).decode("ascii")
-        + "\n-----END PRIVATE KEY-----\n"
-    )
-    with open(os.path.join(base, name), "w") as f:
-        f.write(pem)
-    with open(os.path.join(base, f"{name}.json"), "w") as f:
-        json.dump(
-            {
-                "peer_id": kp.peer_id,
-                "public_key": base64.b64encode(public_bytes).decode("ascii"),
-            },
-            f,
-        )
-    return kp
-
-
-@pytest.mark.asyncio
-async def test_cli_http_addr_boots_listener_and_serves_status():
-    """End-to-end: spawn CLI with --http-addr, dial via HttpConnection."""
-
-    tcp_port = _free_port()
-    http_port = _free_port()
-
-    with tempfile.TemporaryDirectory() as tmp:
-        _write_identity(tmp, "default")
-        _write_identity(tmp, "admin")
-
-        env = os.environ.copy()
-        env["HOME"] = tmp
-
-        cmd = [
-            sys.executable, "-m", "entity_cli.main",
-            "start",
-            "--listen", f"127.0.0.1:{tcp_port}",
-            "--http-addr", f"127.0.0.1:{http_port}",
-            "--http-path", "/entity",
-            "--open-access",
-        ]
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            await _wait_for_port("127.0.0.1", http_port, timeout=8.0)
-
-            client_kp = Keypair.generate()
-            # Read the server peer's identity off the TCP handshake — the
-            # CLI prints the peer id at start. Simpler: do an HTTP connect
-            # without expected_peer_id and just confirm a 200 round-trip.
-            conn = await HttpConnection.connect(
-                f"http://127.0.0.1:{http_port}/entity",
-                client_kp,
-            )
-            try:
-                resp = await conn.execute(
-                    "system/status", "get", params={"data": {}},
-                )
-                assert resp.status == 200, f"status={resp.status} result={resp.result}"
-                data = resp.result.get("data", {}) if isinstance(resp.result, dict) else {}
-                assert data.get("status") == "ok"
-            finally:
-                await conn.close()
-        finally:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
+# ⛔ **EVERY ROW IN THIS MODULE IS WITHDRAWN** (0.8.3.26): it drove
+# the CLI's `--http-addr` listener serving EXECUTEs, and live `http` carries no session.
+#
+# §4.0: *"every connection begins with a key exchange, and nothing crosses it
+# in the clear … there is no plaintext mode."* A POST per request is not a
+# channel — there is no exchange for a session proof to bind to — and
+# `EXTENSION-NETWORK` §6.5.2c therefore has **no conformant definition** at
+# this revision. The cohort has ruled on it rather than left it open: it is
+# keystone's D-3 and proposal B's **C-16**, *"theirs: both"*, and the replay
+# proposal that would define what a POSTed request may be (a **carried**
+# request, verified on its own signature) **is held by the operator**.
+#
+# ⚠ **What this module tested is not lost, only its carrier.** Subscription
+# delivery and the CLI's own listener are driven over TCP by their own rows;
+# what cannot be driven is the HTTP transport underneath them. The rows come
+# back when the replay proposal lands and says what a POST may carry — and
+# they will be *better* rows then, because a carried request is verified on
+# its own signature rather than on a connection, which is a stronger claim
+# than the one deleted here.
+#
+# Deleted rather than skipped, per `AGENTS.md`: *"as the spec lands, delete
+# legacy / deprecated / dual-format paths — and tests that only assert them."*
+# A skip would read as *not measured yet*, which is the opposite of what
+# happened.

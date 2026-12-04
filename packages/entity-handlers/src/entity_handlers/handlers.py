@@ -8,6 +8,7 @@ steps. See V7 §6.1, §6.2, §3.12.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from entity_core.capability.delegation import is_attenuated
@@ -420,17 +421,89 @@ async def _handle_register(
     # `403 capability_revoked`, an expired one `403 capability_expired`.
     # The peer's own registrations pass neither: *"carry no `parent`, and are
     # bounded by what they declare."*
+    # ⭐ **B-2, as SPLIT (proposal B DRAFT 3) — an own handler whose grant
+    # scope is empty receives NO GRANT; a caller's `register` always writes
+    # one, empty or not.**
+    #
+    # > *"An entity that authorizes nothing and exists only to be identical
+    # > to its neighbours is state without a job, and one revocation marker
+    # > names all of them."* (our `SA-PY-90`)
+    #
+    # The two halves have different reasons, and the split is what makes the
+    # rule safe:
+    #
+    # * **our own handlers.** With no default self-grant, every built-in that
+    #   declares nothing minted a **byte-identical** empty grant — same
+    #   grants, same granter, same grantee, same `created_at` resolution —
+    #   so a single revocation marker, keyed by hash, named all of them at
+    #   once. §6.8's serve bound reads the absence exactly as it read the
+    #   empty grant: **admitting nothing**.
+    # * **a caller's `register`.** That grant is *not* identical to its
+    #   neighbours and **it has a job**: it carries `parent`, which is S-15
+    #   rule 3's only link from the installed handler back to the token that
+    #   authorized it. Drop it and revoking the registering token no longer
+    #   stops the handler — the exact hole S-15 was built to close. So it is
+    #   written whether or not it is empty, and `register-result.grant`
+    #   stays required.
+    #
+    # ⚠ **F107 defines "declares no scope", and the wire cannot see it.**
+    # `requested_scope` and `internal_scope` both absent or empty.
+    # **`max_scope` does not count**: it is the serve bound, it *"confers
+    # nothing"* (§6.8), and it never enters the grant (step 3) — so it
+    # neither causes a grant nor is one. go and keystone's M1 had read this
+    # two ways with nothing able to tell them apart; the ruling is go's, and
+    # it means `system/tree` — which declares `max_scope` alone — gets **no
+    # grant**, with its `max_scope` as its serve bound.
+    writes_a_grant = at_a_callers_request or bool(grant_entries)
+
     caller_expires = caller_cap.get("expires_at") if at_a_callers_request else None
-    grant_entity, signature_entity, identity_entity = build_signed_handler_grant(
-        ctx.keypair, grant_entries,
-        expires_at=(
-            caller_expires
-            if isinstance(caller_expires, int)
-            and not isinstance(caller_expires, bool)
-            else None
-        ),
-        parent=ctx.caller_capability_hash if at_a_callers_request else None,
-    )
+
+    # ⭐ **Rule 2's born-empty refusal — revision 15 ruling 5 (keystone
+    # §3.3.2).**
+    #
+    # > *"A mint whose `expires_at` would not be later than its `created_at`
+    # > (the mint time) is refused, **403 `capability_expired`**; a peer
+    # > never stores a grant that is already empty."*
+    #
+    # ⚠ **Refusing at the mint is not the same as refusing at dispatch**, and
+    # it is the reason this is a rule rather than an optimisation. A grant
+    # written on an empty interval is refused by `verify_handler_grant`
+    # whenever it is *read* — so the handler registers `200`, and then every
+    # operation on it answers `403` with nothing saying why. Worse, the four
+    # §11.6.1 writes have already landed: the manifest, the interface entity
+    # and the type definitions are bound, and only the grant is useless. The
+    # registration is refused as a whole instead, and **nothing is written**,
+    # which is why this sits ahead of the first `emit`.
+    if (
+        at_a_callers_request
+        and isinstance(caller_expires, int)
+        and not isinstance(caller_expires, bool)
+        and caller_expires <= int(time.time() * 1000)
+    ):
+        return _error(
+            403, "capability_expired",
+            f"the registering capability expires at {caller_expires}, which "
+            f"is not later than now — the handler's grant would be born on "
+            f"an empty interval (§6.2 Mints at a caller's request, rule 2); "
+            f"nothing is registered",
+        )
+
+    grant_entity = signature_entity = identity_entity = None
+    if writes_a_grant:
+        grant_entity, signature_entity, identity_entity = (
+            build_signed_handler_grant(
+                ctx.keypair, grant_entries,
+                expires_at=(
+                    caller_expires
+                    if isinstance(caller_expires, int)
+                    and not isinstance(caller_expires, bool)
+                    else None
+                ),
+                parent=(
+                    ctx.caller_capability_hash if at_a_callers_request else None
+                ),
+            )
+        )
     if at_a_callers_request:
         # S-15: *"the token's chain is persisted so the reader can answer
         # after the request."* Before the grant is bound, so a partial write
@@ -443,7 +516,8 @@ async def _handle_register(
 
     # Ensure local identity entity is in the content store so the granter
     # hash referenced by the grant resolves at validation time (spec-gap §S2).
-    ep.content_store.put(identity_entity)
+    if identity_entity is not None:
+        ep.content_store.put(identity_entity)
 
     # 1) Interface entity (discovery)
     ep.emit(interface_path, interface_entity, emit_ctx)
@@ -452,11 +526,16 @@ async def _handle_register(
     # 3) Capability grant + signature (V7 §6.2 + spec-gap §S1). The
     # signature lives at the §3.5 invariant-pointer path
     # `system/signature/{grant_hash}` (v7.74 v0.4 §3.4 convergence).
-    ep.emit(grant_path, grant_entity, emit_ctx)
-    ep.emit(
-        grant_signature_path(grant_entity.compute_hash()),
-        signature_entity, emit_ctx,
-    )
+    #
+    # **FOUR writes for an own handler with an empty scope, five otherwise**
+    # (B-2 as split). §6.2's own count moves with it, and so do the counts at
+    # step 4's comment, §6.13 (a) and §9's `register` floor row.
+    if grant_entity is not None and signature_entity is not None:
+        ep.emit(grant_path, grant_entity, emit_ctx)
+        ep.emit(
+            grant_signature_path(grant_entity.compute_hash()),
+            signature_entity, emit_ctx,
+        )
     # 4) Type definitions (optional)
     types_map = params_data.get("types") or {}
     if isinstance(types_map, dict):
@@ -481,14 +560,20 @@ async def _handle_register(
     #
     # Same wire-shape divergence class as F-CIMP-1: typed result field
     # whose Python-side shape doesn't match Go's struct-tag expectations.
+    # **`register-result.grant` stays required** (B-2 as split): a `register`
+    # at a caller's request always writes a grant, so the field is always
+    # there on the path a remote caller can reach. The own-handler arm below
+    # is in-process only — `system/handler` is not in §4.6's bootstrap set,
+    # so an EXECUTE with no presented capability is refused by the dispatcher
+    # before this function runs — and that arm has no wire result to shape.
+    result_data: dict[str, Any] = {"pattern": pattern}
+    if grant_entity is not None:
+        result_data["grant"] = grant_entity.data
     return {
         "status": 200,
         "result": {
             "type": "system/handler/register-result",
-            "data": {
-                "pattern": pattern,
-                "grant": grant_entity.data,
-            },
+            "data": result_data,
         },
     }
 
@@ -560,6 +645,44 @@ async def _handle_unregister(
     # ⚠ **Not changed:** `unregister` at a `system/*` pattern is authorized
     # by the capability check alone, as `register` is. Q-33's `system/*` half
     # was **not taken**: 0.8.2.13 withdrew the prefix rule deliberately.
+
+    # ⛔ **`unregister` at a path holding no `system/handler` unbinds NOTHING
+    # — revision 15 ruling 4 (keystone §3.3.4), and at this seat it was a
+    # live arbitrary-unbind.**
+    #
+    # > *"`unregister` at a path holding no `system/handler` → **404
+    # > `not_registered`**, nothing unbound."*
+    #
+    # The three deletes below took their paths from the caller's resource
+    # with no check that a handler was ever there. The resource must begin
+    # `system/handler/`, and **everything after that prefix is the pattern**
+    # — so a resource of `system/handler/system/capability/revocations/{hex}`
+    # made `storage_pattern` the marker's own path and the first delete
+    # unbound a **revocation marker**, restoring a revoked capability. Three
+    # of keystone's five M1 peers had the same shape.
+    #
+    # ⚠ **The S-7 reservation that used to stand in front of this is gone**
+    # (revisions 12/14 — see `entity_core.storage.reserved`), and the
+    # reservation was never the guard here anyway: it lived in the *tree
+    # handler*, and this path writes through the emit pathway directly. The
+    # authority the caller presents is over `system/handler/*`; it is not
+    # write authority over the revocation store, which A-52 says is granted
+    # *"as you would grant administration"*.
+    #
+    # The check is **before the first delete**, so a refusal leaves all
+    # three bindings alone — *"nothing unbound"* is the ruling's own wording
+    # and a half-applied unregister is the state it exists to prevent.
+    bound = ep.entity_tree.get(ep.entity_tree.normalize_uri(storage_pattern))
+    registered = None
+    if bound:
+        registered = ep.content_store.get(bound)
+    if registered is None or registered.type != "system/handler":
+        return _error(
+            404, "not_registered",
+            f"no `system/handler` is bound at {storage_pattern!r}, so there "
+            f"is nothing to unregister; nothing is unbound (§6.2 "
+            f"`unregister`)",
+        )
 
     # Removal via emit_pathway.delete fires DELETED events so consumers
     # (subscriptions, history, etc.) observe the unregistration.

@@ -87,6 +87,22 @@ DEFINED = {
     "permission_denied":
         "ENTITY-CORE-PROTOCOL §3.3's 403 paragraph; the S-7 grow-only "
         "reservation's code (post-0.8.3.25 rev 4, go `-06-f` §4)",
+    # Rule 2's born-empty refusal (revision 15 ruling 5): *"A mint whose
+    # `expires_at` would not be later than its `created_at` (the mint time) is
+    # refused, **403 `capability_expired`**; a peer never stores a grant that
+    # is already empty."* Emitted at `register` and `configure` — the
+    # *"every other mint"* sites — and NOT at `request`, which is §5.6
+    # CAP-6's and answers a zero lifetime with a token, not a refusal.
+    #
+    # ⚠ **This spelling is DEFINED and §3.3 says so twice over**, which is
+    # itself one of B's items: C-1 records that §3.3's code-discipline
+    # paragraph still claims *"there is no separate `capability_expired`
+    # string"* two sentences after listing it as a defined code. The 403 row,
+    # §5.2's table, §5.5 *Validity* and §6.2 rule 2 all define it; the
+    # ruling is editorial and the code is real.
+    "capability_expired":
+        "ENTITY-CORE-PROTOCOL §3.3's 403 row, §5.2a's verdict table, §5.5 "
+        "*Validity*, and §6.2 *Mints at a caller's request* rule 2",
     "not_entitled": "EXTENSION-REGISTRY §4.3",
     "policy_rejected": "EXTENSION-REGISTRY",
     "scope_exceeds_authority": "GUIDE-CAPABILITIES / EXTENSION-CAPABILITY",

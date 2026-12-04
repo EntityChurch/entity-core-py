@@ -33,7 +33,6 @@ because a row asserting our conformance must not need a sibling's peer to run.
 from __future__ import annotations
 
 import ast
-import asyncio
 import hashlib
 import re
 from pathlib import Path
@@ -47,18 +46,17 @@ from entity_core.handlers.connect import (
     PROTOCOL_VERSION,
     ConnectError,
     ConnectState,
-    handle_connect_hello,
+    check_declarations,
 )
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
-from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute
 from entity_core.utils.ecf import (
     DEFAULT_ADVERTISED_KEY_TYPES,
     default_advertised_hash_formats,
 )
+from tests.session_helpers import declare_over_the_wire
 
 PORT = 19093
 CONNECT_URI_PATH = "system/protocol/connect"
@@ -104,28 +102,22 @@ def _hello_execute(peer_id: str, protocols: Any) -> Execute:
 
 
 async def _hello_over_the_wire(protocols: Any) -> tuple[int, str]:
-    """Drive one hello and return the responder's `(status, code)`.
+    """Drive one declaration and return the responder's `(status, code)`.
 
-    Over a real socket rather than by calling `handle_connect_hello`, because
-    §4.7 is a table of `(failure, code, status)` **triples** and the status half
-    is applied at the wire boundary in `peer.py`. A row driven in-process can
-    only ever assert the code, which is how a peer ships two thirds of a row
-    (FM-1, and again at G-28).
+    ⚠ **The declaration moved from `hello` to `authenticate`** (0.8.3.26
+    §4.5): there is no `hello` operation, and the negotiation is computed
+    *"from the two declarations: the responder's `hello`, in its first
+    frame, and the initiator's `authenticate`"*. Every row below is
+    unchanged — the fields, the codes and the statuses are the same §4.7
+    triples — because what moved is which frame carries them.
     """
-    keypair = Keypair.generate()
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-    try:
-        await send_envelope(
-            writer,
-            Envelope(root=_hello_execute(keypair.peer_id, protocols).to_entity()),
-        )
-        response = await asyncio.wait_for(recv_envelope(reader), timeout=5.0)
-        body = response.root["data"]
-        result = body.get("result") or {}
-        code = (result.get("data") or {}).get("code", "")
-        return int(body["status"]), code
-    finally:
-        writer.close()
+    # `...` is this file's spelling for *absent from the entity*, and §4.5
+    # answers absent and empty differently — so it maps to `None`, which the
+    # helper deletes, never to "use the default".
+    return await declare_over_the_wire(
+        "127.0.0.1", PORT,
+        protocols=None if protocols is ... else protocols,
+    )
 
 
 class TestRow1TheIntersectionIsChecked:
@@ -396,24 +388,34 @@ class TestTheDialerSurfacesAHelloRefusal:
     a row we had not, which is why no amount of green here would have found it.
     """
 
-    async def test_a_hello_refusal_arrives_with_its_status_and_code(
+    async def test_a_declaration_refusal_arrives_with_its_status_and_code(
         self, server_peer, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """⚠ **The leg this guards moved, and the seam did not.**
+
+        The refusal it was written about arrived on the **hello** response,
+        and there is no hello: the declaration is on `authenticate`, whose
+        refusal always went through `connect_refusal`. So the defect this
+        row pins cannot recur on the same frame — but the row is kept and
+        re-pointed rather than deleted, because what it actually asserts is
+        that a dialer surfaces a **remote** `(status, code)` instead of a
+        local complaint about response shape, and that claim is as true of
+        this leg as it was of the other.
+        """
         from entity_core.handlers import connect as connect_handlers
         from entity_core.peer import connection as connection_mod
 
-        original = connect_handlers.create_connect_hello_execute
+        original = connect_handlers.create_connect_authenticate_execute
 
-        def _disjoint(keypair: Keypair):  # type: ignore[no-untyped-def]
-            execute, nonce = original(keypair)
-            execute.params["data"]["protocols"] = ["entity-core/99.0"]
-            return execute, nonce
+        def _disjoint(keypair, binding, **kwargs):  # type: ignore[no-untyped-def]
+            kwargs["protocols"] = ["entity-core/99.0"]
+            return original(keypair, binding, **kwargs)
 
         # Patched in the CALLER's namespace: `connection.py` from-imports the
         # builder, so rebinding it on `handlers.connect` changes an attribute
-        # nothing reads and the row passes having driven the normal hello.
+        # nothing reads and the row passes having driven the normal frame.
         monkeypatch.setattr(
-            connection_mod, "create_connect_hello_execute", _disjoint
+            connection_mod, "create_connect_authenticate_execute", _disjoint
         )
 
         with pytest.raises(ConnectError) as caught:
@@ -426,10 +428,6 @@ class TestTheDialerSurfacesAHelloRefusal:
             "`incompatible_protocol`"
         )
         assert caught.value.status == 400
-        assert "Missing peer_id or nonce" not in str(caught.value), (
-            "the structural complaint is back — the status check has been "
-            "removed or moved below the peer_id/nonce read"
-        )
 
 
 class TestTheHelloSideKeyTypeGate:
@@ -458,86 +456,15 @@ class TestTheHelloSideKeyTypeGate:
     see `test_a_bad_key_type_with_a_bad_version_reports_the_protocol`.
     """
 
-    async def test_an_unallocated_key_type_is_refused_at_hello(
+    async def test_an_unallocated_key_type_is_refused_in_the_declaration(
         self, server_peer
     ) -> None:
-        import base58
-
-        from entity_core.crypto.identity import (
-            HASH_TYPE_SHA256,
-            encode_peer_id_varint,
-        )
-
-        keypair = Keypair.generate()
-        digest = hashlib.sha256(keypair.public_key_bytes()).digest()
-        # §7.4: `varint(0xFD)` is two bytes. A fixed-width spelling does not
-        # decode, which makes this row measure step 4 rather than step 7.
-        bad_peer_id = base58.b58encode(
-            encode_peer_id_varint(0xFD)
-            + encode_peer_id_varint(HASH_TYPE_SHA256)
-            + digest
-        ).decode()
-
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-        try:
-            execute = Execute.create(
-                uri=f"entity://{bad_peer_id}/{CONNECT_URI_PATH}",
-                operation="hello",
-                params=Entity(
-                    type="system/protocol/connect/hello",
-                    data={
-                        "peer_id": bad_peer_id,
-                        "nonce": b"\x00" * 32,
-                        # Conformant, so the refusal is attributable to the
-                        # key_type and not to the version — which is exactly
-                        # what go's probe does NOT do, and why it broke.
-                        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-                        # its VALUE, so a fixed past instant is the correct fixture.
-                        "timestamp": 1760000000000,
-                        "protocols": list(ADVERTISED_PROTOCOLS),
-                    },
-                ).to_dict(),
-            )
-            await send_envelope(writer, Envelope(root=execute.to_entity()))
-            response = await asyncio.wait_for(recv_envelope(reader), timeout=5.0)
-            body = response.root["data"]
-            code = ((body.get("result") or {}).get("data") or {}).get("code", "")
-        finally:
-            writer.close()
-
-        assert (int(body["status"]), code) == (400, "unsupported_key_type"), (
-            f"§4.5 pins hello as the canonical reject point; got "
-            f"({body['status']}, {code!r})"
-        )
-
-    async def test_a_bad_key_type_with_a_bad_version_reports_the_protocol(
-        self, server_peer
-    ) -> None:
-        """go's actual probe frame, reproduced — and **the answer inverted at
-        0.8.3.10**, which is why the row is kept rather than deleted.
-
-        It is deliberately the *malformed-in-two-dimensions* frame rather than
-        a tidy one, because the tidy frame is the one our own fixtures would
-        have written and it cannot discriminate the ordering. That property is
-        what makes it worth keeping through a reversal: it is the only row in
-        this file that can tell the two orders apart.
-
-        **The order it asserted was ours, and it was wrong.** We read §4.5's
-        *"canonical earliest reject point for an unsupported `key_type`"* as
-        fixing a position in the refusal order; it fixes a **surface** (hello,
-        not authenticate) and says nothing about position. §4.7's order is now
-        total and `[MUST]`, and key types are **step 7** — last — because
-        *"every other hello field … is defined by the protocol version, so it
-        is evaluated only once a version is shared."* A peer that answers
-        `unsupported_key_type` to a caller it shares no protocol version with
-        has told it about a vocabulary neither of them agreed to use.
-
-        The consequence for AGILITY-UNKNOWN-1 is not a lost surface: the
-        row above drives the same key type with a *conformant* `protocols`,
-        which is what 0.8.3.10 requires of such a check — *"a conformance
-        check asserting a negotiation row … MUST present a hello that fails
-        that dimension only."* This row is the other kind, the one that
-        presents the doubly-failing input deliberately.
+        """⚠ **The surface moved from `hello` to `authenticate`** (§4.5), and
+        that reads oddly against this class's *"canonical earliest reject
+        point"* heading — so, precisely: the **earliest** point is now the
+        only point, because the initiator's declaration arrives once. §4.5's
+        guidance was about not deferring the check to a later *surface*, and
+        there is no later surface left to defer it to.
         """
         import base58
 
@@ -549,42 +476,62 @@ class TestTheHelloSideKeyTypeGate:
         keypair = Keypair.generate()
         digest = hashlib.sha256(keypair.public_key_bytes()).digest()
         # §7.4: `varint(0xFD)` is two bytes. A fixed-width spelling does not
-        # decode, which makes this row measure step 4 rather than step 7.
+        # decode, which would make this row measure step 4 rather than 7.
         bad_peer_id = base58.b58encode(
             encode_peer_id_varint(0xFD)
             + encode_peer_id_varint(HASH_TYPE_SHA256)
             + digest
         ).decode()
 
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-        try:
-            execute = Execute.create(
-                uri=f"entity://{bad_peer_id}/{CONNECT_URI_PATH}",
-                operation="hello",
-                params=Entity(
-                    type="system/protocol/connect/hello",
-                    data={
-                        "peer_id": bad_peer_id,
-                        "nonce": b"\x00" * 32,
-                        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-                        # its VALUE, so a fixed past instant is the correct fixture.
-                        "timestamp": 1760000000000,
-                        "protocols": ["entity-core/v7"],  # go's harness spelling
-                    },
-                ).to_dict(),
-            )
-            await send_envelope(writer, Envelope(root=execute.to_entity()))
-            response = await asyncio.wait_for(recv_envelope(reader), timeout=5.0)
-            body = response.root["data"]
-            code = ((body.get("result") or {}).get("data") or {}).get("code", "")
-        finally:
-            writer.close()
+        status, code = await declare_over_the_wire(
+            "127.0.0.1", PORT,
+            claimed_peer_id=bad_peer_id,
+            keypair=keypair,
+        )
+        assert (status, code) == (400, "unsupported_key_type"), (
+            f"§4.7 step 7 pins (400, 'unsupported_key_type') for a peer-id "
+            f"naming an unallocated key type; got ({status}, {code!r})"
+        )
 
-        assert code == "incompatible_protocol", (
-            f"got {code!r} — §4.7's refusal order is total and `[MUST]` "
-            "(0.8.3.10): `protocols` is step 5 and key types are step 7, so a "
-            "hello failing both is refused by the protocol. A peer answering "
-            "`unsupported_key_type` here is the pre-0.8.3.10 order"
+    async def test_a_bad_key_type_with_a_bad_version_reports_the_protocol(
+        self, server_peer
+    ) -> None:
+        """⭐ **The ordering row, and it is the one that was inverted once.**
+
+        §4.7's refusal order is total and `[MUST]`: an input failing more
+        than one row is refused by the **first**, and `protocols` is step 5
+        while key types are step 7. So a declaration wrong in both
+        dimensions — go's own probe frame — must report the **protocol**.
+
+        *"Every declared field except the structural ones is defined by the
+        protocol version, so it is evaluated only once a version is
+        shared"*: a peer answering `unsupported_key_type` here has told its
+        counterpart about a vocabulary neither of them agreed to use.
+        """
+        import base58
+
+        from entity_core.crypto.identity import (
+            HASH_TYPE_SHA256,
+            encode_peer_id_varint,
+        )
+
+        keypair = Keypair.generate()
+        digest = hashlib.sha256(keypair.public_key_bytes()).digest()
+        bad_peer_id = base58.b58encode(
+            encode_peer_id_varint(0xFD)
+            + encode_peer_id_varint(HASH_TYPE_SHA256)
+            + digest
+        ).decode()
+
+        status, code = await declare_over_the_wire(
+            "127.0.0.1", PORT,
+            claimed_peer_id=bad_peer_id,
+            keypair=keypair,
+            protocols=["entity-core/v7"],
+        )
+        assert (status, code) == (400, "incompatible_protocol"), (
+            f"§4.7 refuses by the FIRST failing row, and `protocols` (5) "
+            f"precedes key types (7); got ({status}, {code!r})"
         )
 
 
@@ -617,7 +564,7 @@ class TestTheCheckRunsBeforeTheOtherNegotiations:
         ).to_dict()
 
         with pytest.raises(ConnectError) as caught:
-            handle_connect_hello(state, params, keypair)
+            check_declarations(state, params, keypair)
 
         assert caught.value.code == "incompatible_protocol", (
             f"got {caught.value.code!r} — the protocols check must precede the "

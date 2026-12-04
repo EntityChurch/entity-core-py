@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -37,7 +36,6 @@ from entity_core.primitives import Uint
 from entity_core.protocol.auth import (
     create_identity_entity,
     create_peer_entity,
-    create_signature_entity,
 )
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.entity import Entity as _Entity
@@ -49,7 +47,6 @@ from entity_core.utils.ecf import (
     SUPPORTED_CONTENT_HASH_FORMATS,
     Hash,
     default_advertised_hash_formats,
-    hash_equals,
     hash_format_name,
     negotiate_active_hash_format,
     normalize_hash,
@@ -88,8 +85,20 @@ CONNECT_URI = "system/protocol/connect"
 #: it *"on an established session only (before: **409
 #: `connection_sequence_error`**)"* with no new branch, and the established
 #: boundary stops answering `501` for it.
+#: ⛔ **`hello` is NOT in this set, and that is 0.8.3.26's deletion.** The
+#: hello is the responder's **first frame** (§4.1), not an operation: §9's
+#: floor names the connection handler with *"`authenticate` and `renew`"*,
+#: and §6.2's manifest example still listing `hello` is proposal B's C-8
+#: (stale text). A peer that kept serving `connect:hello` would answer `200`
+#: to a frame no conformant initiator sends, and — worse — would offer a
+#: second, nonce-shaped authentication path beside the proof.
+#:
+#: ⚠ **go's own check set still asserts the old shape** (keystone `-10-13-a`
+#: §3 item 1: *"missing required operations [hello] (has [authenticate
+#: renew])"*), so this row is expected to be red at the oracle until go cuts
+#: it. That is a known, reported divergence and not a defect here.
 IMPLEMENTED_CONNECT_OPERATIONS = frozenset(
-    {"hello", "authenticate", "ping", "renew"},
+    {"authenticate", "ping", "renew"},
 )
 
 #: V7 §8.4 *Protocol Version* — the wire identifier advertised in a hello's
@@ -130,17 +139,39 @@ _normalize_hash = normalize_hash
 class ConnectState:
     """State tracking for the connect handshake.
 
+    ⛔ **`our_nonce` and `their_nonce` are GONE** (0.8.3.26). The channel's
+    binding value replaces them, and it is not issued by this layer — the
+    channel hands it over once, at establishment, and it is fixed for the
+    session. *"Freshness of the exchange is `h`."*
+
+    ⚠ **`phase` has two values now, not three.** `"awaiting_hello"` named a
+    state in which this peer had received nothing and owed an answer to a
+    `hello` **operation**; there is no such operation and no such state. A
+    connection is `"awaiting_authenticate"` from the moment its channel is
+    established — the responder's first frame goes out immediately and
+    unprompted — and `"established"` after `authenticate` is accepted.
+
     Attributes:
-        phase: Current phase - "awaiting_hello", "awaiting_authenticate", or "complete".
-        our_nonce: The nonce we sent in our hello (for verifying their signature).
-        their_nonce: The nonce they sent in their hello.
-        remote_peer_id: Remote peer's ID from their hello.
+        phase: ``"awaiting_authenticate"`` or ``"established"``.
+        binding: The channel's binding value (`h` for `ecs`), which §4.6
+            step 1 compares the presented proof against. Empty only on a
+            connection whose channel has not been established, which the
+            wire boundary does not produce.
+        channel: The registered binding this session runs on (K-1), which
+            the proof must name.
+        remote_peer_id: The remote's id, set when `authenticate` is accepted.
         remote_public_key_bytes: Remote peer's public key bytes (set after authenticate).
     """
 
-    phase: str = "awaiting_hello"
-    our_nonce: bytes = b""
-    their_nonce: bytes = b""
+    phase: str = "awaiting_authenticate"
+    #: §4.2: *"a refused `authenticate` is answered, then the responder
+    #: drains and closes; EXECUTEs pipelined behind it are discarded, never
+    #: admitted."* This is what tells a discarded pipelined frame from the
+    #: *"anything else"* that ends the session with no frame — two
+    #: dispositions for two inputs that look identical on the wire.
+    authenticate_refused: bool = False
+    binding: bytes = b""
+    channel: str = "ecs"
     remote_peer_id: str = ""
     remote_public_key_bytes: bytes = b""
     # V7 v7.69 §4.5/§4.5a — the connection's negotiated active
@@ -152,8 +183,14 @@ class ConnectState:
 
     @property
     def is_complete(self) -> bool:
-        """Whether connect has completed."""
-        return self.phase == "complete"
+        """Whether the session is established.
+
+        ⚠ The sentinel is `"established"`, which is §4.2's own word for this
+        state and the one §4.7 step 3 refuses a second `authenticate` in.
+        It read `"complete"` while the phases were named after a handshake
+        this revision deleted.
+        """
+        return self.phase == "established"
 
 
 class ConnectError(Exception):
@@ -216,54 +253,13 @@ class DiscoveryDialRefusedError(ConnectError):
         self.peer_id = peer_id
 
 
-#: §3.8's `system/protocol/connect/hello` members declared **without**
-#: ``optional: true`` — `peer_id`, `nonce`, `protocols`, `timestamp`.
-#: `hash_formats`, `key_types`, `compression` and `encryption` all carry
-#: ``optional: true`` and are therefore absent-legal.
-#:
-#: One home for the membership question, because 0.8.3.24 makes **both legs**
-#: of the handshake check it and two hand-rolled lists would drift. §3.8 binds
-#: each leg: *"both legs of `hello` are `hello` entities and §3.8 binds
-#: each."*
-HELLO_REQUIRED_MEMBERS = ("peer_id", "nonce", "protocols", "timestamp")
-
-
-def hello_membership_defect(hello_data: dict) -> str | None:
-    """The §3.8 declaration a `hello` entity's data fails, or ``None``.
-
-    Membership and declared type, for the four non-optional members. Used by
-    the **initiator** on the response leg (P-4, 0.8.3.24); the responder's own
-    step-4 arms carry §4.7's ordering and their own codes, and
-    :data:`HELLO_REQUIRED_MEMBERS` is what keeps the two from disagreeing about
-    *which* members are required.
-
-    .. rubric:: ⚠ `bool` is an `int` in Python and is not a `primitive/uint`
-
-    The same hazard the responder's `timestamp` arm names: the obvious
-    predicate is wrong on exactly one input, and `True` is not an unsigned
-    integer on any other peer's reading of the wire.
-    """
-    if not isinstance(hello_data, dict):
-        return "hello result carries no `data` map"
-    for member in HELLO_REQUIRED_MEMBERS:
-        if member not in hello_data:
-            return f"`{member}` is absent and §3.8 declares it required"
-    if not hello_data["peer_id"]:
-        return "`peer_id` is empty"
-    if not hello_data["nonce"]:
-        return "`nonce` is empty"
-    protocols = hello_data["protocols"]
-    if not isinstance(protocols, list) or not protocols:
-        # §4.5: *"a hello carrying no `protocols` field, or an empty one"* is
-        # one input, and the responder refuses it as structure.
-        return "`protocols` must be a non-empty array (§4.5)"
-    timestamp = hello_data["timestamp"]
-    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
-        return (
-            "`timestamp` must be an unsigned integer, got "
-            f"{type(timestamp).__name__} {timestamp!r}"
-        )
-    return None
+# ⚠ **`HELLO_REQUIRED_MEMBERS` and `hello_membership_defect` MOVED** to
+# `entity_core.protocol.first_frame`, which owns the responder's first frame
+# — and `nonce` left the list with the fold. They are still one home for the
+# membership question, and still read by both legs for the reason 0.8.3.24
+# gave: *"a rule only one end of a handshake checks lets two permissive peers
+# agree on a defect."* What changed is that only one leg now sends a hello at
+# all, so the module that builds it is where the declaration belongs.
 
 
 def connect_refusal(prefix: str, response: ExecuteResponse) -> ConnectError:
@@ -297,25 +293,40 @@ def connect_refusal(prefix: str, response: ExecuteResponse) -> ConnectError:
     )
 
 
-def handle_connect_hello(
+def check_declarations(
     state: ConnectState,
     params: dict[str, Any],
     local_keypair: Keypair,
-    request_id: str = "",
-) -> tuple[ConnectState, ExecuteResponse]:
-    """Handle a connect hello from the remote peer (responder side).
+) -> int:
+    """§4.6 step 0 — the declarations, in §4.7's order. Returns the active format.
 
-    Validates the hello params, stores state, and returns an EXECUTE_RESPONSE
-    with our hello data in the result.
+    > *"**Negotiation (0.8.3.26)** is computed from the two declarations: the
+    > responder's `hello`, in its first frame, and the initiator's
+    > `authenticate`. The responder evaluates the declarations at
+    > `authenticate` (§4.6 step 0) and refuses one it cannot satisfy with the
+    > coded error (§4.7)."*
 
-    Connect uses request-response pattern throughout.
-    Hello EXECUTE receives EXECUTE_RESPONSE with hello data as result.
+    ⚠ **This was `handle_connect_hello`, and almost all of it survives the
+    fold unchanged.** What changed is *which frame* carries the initiator's
+    declaration — the `hello` **operation** is gone, so the fields arrive on
+    `authenticate` — and that the function no longer answers anything: the
+    responder's own declaration went out unprompted in its first frame
+    (§4.1), so there is no hello response to build and no nonce to issue.
+    The §4.7 ordering arguments, the `timestamp`-is-informational MUST, the
+    floor-authoring rule and the three negotiation rows are the same text
+    they were, which is why they are kept rather than rewritten: each one
+    cost a cross-impl divergence.
+
+    ⚠ **Every refusal here is a §4.6 step 0 refusal, which IS answered** —
+    coded, on the wire, before the responder drains and closes. That is the
+    difference between this and the initiator's checks on the first frame: a
+    failed declaration is a refused *request*, and a failed first frame is
+    not a request at all.
 
     Args:
         state: Current connect state.
-        params: Hello params from the remote peer.
+        params: The `authenticate` params entity (the initiator's declaration).
         local_keypair: Our keypair.
-        request_id: Request ID from the incoming EXECUTE.
 
     Returns:
         Tuple of (updated state, EXECUTE_RESPONSE with hello data).
@@ -323,34 +334,12 @@ def handle_connect_hello(
     Raises:
         ConnectError: If state is invalid for receiving a hello.
     """
-    logger.debug("[connect] op=hello phase=%s", state.phase)
-
-    if state.phase != "awaiting_hello":
-        # §4.7 row 10 — "Out-of-order operation — e.g. a second `hello` after
-        # `hello_done`" is `connection_sequence_error`. A second hello on an
-        # ESTABLISHED connection is row 9 instead and never reaches here: the
-        # wire boundary answers `409 connection_already_established` first. So
-        # the only phase arriving here is a re-hello mid-handshake, which is
-        # row 10's own example.
-        #
-        # arch ruled 2026-09-01 (FM-2 Edit D) that this — a valid operation
-        # arriving in a state that forbids it — is a STATE CONFLICT and takes
-        # **409**, not the landed table's 400. Row 9's precedent is the
-        # derivation: `connection_already_established` is already 409 for the
-        # same class, and §4.6's Hardening block presumes 409 is what a state
-        # conflict gets when it rules that a 409 *under-signals a replay*. The
-        # unknown-operation half of row 10 is the opposite case — nothing is out
-        # of order there — and stays 400, in `peer/peer.py`.
-        #
-        # Landed ahead of the FM-2 fold, matching `entity-core-go` (which has
-        # emitted 409 here all along) and `entity-core-rust`. The code half was
-        # never contested; `bad_request`, which this raise carried before G-28,
-        # is in no §4.7 row at all.
-        raise ConnectError(
-            f"connection_sequence_error: unexpected hello in phase {state.phase}",
-            code="connection_sequence_error",
-            status=409,
-        )
+    # ⛔ **`connection_sequence_error` was raised here and is RETIRED**
+    # (§4.7, 0.8.3.26): *"implementations MUST NOT emit either."* It refused a
+    # second `hello` on a connection past `awaiting_hello`, and there is no
+    # `hello` operation to send twice. Its surviving sibling is §4.7 step 3's
+    # `409 connection_already_established`, raised by the caller of this
+    # function for a second `authenticate`.
 
     # ------------------------------------------------------------------
     # §4.7 refusal order step 4 — STRUCTURE. `400 invalid_request`.
@@ -374,12 +363,12 @@ def handle_connect_hello(
     # ------------------------------------------------------------------
     params_data = params.get("data", {})
     remote_peer_id = params_data.get("peer_id", "")
-    their_nonce = params_data.get("nonce", b"")
 
     if not remote_peer_id:
-        raise ConnectError("Missing peer_id in hello")
-    if not their_nonce:
-        raise ConnectError("Missing nonce in hello")
+        raise ConnectError(
+            "Missing peer_id in the declaration (§4.7 step 4 — structure)",
+            code="invalid_request",
+        )
     # The membership half of the step, shared with the INITIATOR's P-4 check
     # (0.8.3.24). The arms below carry §4.7's ordering and their own messages;
     # this one exists so that *which members are required* has a single home
@@ -647,50 +636,10 @@ def handle_connect_hello(
             code="unsupported_key_type",
         )
 
-    # Generate our nonce (32 random bytes)
-    our_nonce = secrets.token_bytes(32)
-    now_ms = int(time.time() * 1000)
-
-    # Update state
-    state.remote_peer_id = remote_peer_id
-    state.their_nonce = their_nonce
-    state.our_nonce = our_nonce
+    # §4.5/§4.5a — the connection's one active `content_hash_format`, from
+    # here on, for every entity this connection authors.
     state.active_hash_format = active_format
-    state.phase = "awaiting_authenticate"
-
-    # Create hello entity as result — advertise our negotiation sets so the
-    # initiator computes the same active format and authors its authenticate
-    # under it.
-    #
-    # **Authored at the FLOOR, explicitly** (§4.5a, §4.7; 0.8.3.14): *"both
-    # legs of `hello` are authored under the floor, ECFv1-SHA-256 (`0x00`)"*
-    # — there is no active format yet, so the value every party must read
-    # first is pinned. This was the process-global default, which is the same
-    # byte on a floor peer and a different one the moment a deployment sets
-    # its default to SHA-384: that peer's own hello is then the input its
-    # counterpart refuses `400 invalid_request` at step 4, and it is
-    # unreachable from any test whose peers share a default.
-    hello_entity = Entity(
-        type="system/protocol/connect/hello",
-        data={
-            "peer_id": local_keypair.peer_id,
-            "nonce": our_nonce,
-            "protocols": ADVERTISED_PROTOCOLS,
-            "timestamp": Uint(now_ms),
-            "hash_formats": our_hash_formats,
-            "key_types": our_key_types,
-        },
-        hash_algorithm=ALG_ECFV1_SHA256,
-    )
-
-    # Hello receives EXECUTE_RESPONSE with hello data as result
-    hello_response = ExecuteResponse(
-        request_id=request_id,
-        status=Uint(200),
-        result=hello_entity.to_dict(),
-    )
-
-    return state, hello_response
+    return active_format
 
 
 def _grants_fingerprint(grants: list[Grant]) -> bytes:
@@ -929,49 +878,55 @@ def handle_connect_authenticate(
     logger.debug("[connect] op=authenticate phase=%s", state.phase)
 
     # ------------------------------------------------------------------
-    # STATE, and it precedes everything — §4.7 refusal order step 3, and
-    # §4.6 step 1's no-live-nonce arm, which 0.8.3.10 places **before step
-    # 0**. *"An `authenticate` on a connection holding no live issued nonce —
-    # none issued yet, or the issued one already consumed — is refused by the
-    # connection's state, and state precedes content: no value of its fields
-    # makes it runnable. It answers 401 `invalid_nonce` whatever else it
-    # carries, including an unsupported `key_type`."*
+    # ⛔ **THE WHOLE NONCE MECHANISM IS GONE** (0.8.3.26).
     #
-    # So the predicate is **the nonce, not the phase**. It used to be the
-    # phase alone, which answered the pre-hello input correctly (0.8.2.1,
-    # FM-1) and could not see the consumed-nonce one at all, because nothing
-    # consumed a nonce on a refusal — see the consumption below.
+    # What stood here: a connection held a 32-byte nonce issued by its own
+    # `hello`; an `authenticate` arriving with none live was `401
+    # invalid_nonce`; the nonce was consumed on admission so one challenge
+    # bought one proof attempt; and `authenticate` echoed it back for the
+    # signature to cover.
     #
-    # The status is carried, not just the code: the wire boundary emits
-    # whatever `ConnectError.status` says, and setting the code alone would
-    # produce `400 invalid_nonce` — a pair in no §4.7 row, on the surface
-    # whose entire defect was a pair in no §4.7 row.
+    # The session replaces all of it with **`h`, the channel's binding
+    # value**: §4.6 — *"a proof cannot be reflected (`role`), replayed on
+    # another session (`binding`), or claimed by another key (`peer_id`) …
+    # **freshness of the exchange is `h`**."* `h` is not issued, so there is
+    # nothing to run out of and nothing to consume; a replayed
+    # `authenticate` carries another channel's binding and fails step 1.
+    #
+    # **`invalid_nonce` and `connection_sequence_error` are RETIRED and
+    # implementations MUST NOT emit either** (§4.7). The two states they
+    # described are now someone else's: before establishment nothing but
+    # `authenticate` is admitted at all (§4.2, enforced at the wire
+    # boundary, which closes with no frame), and a **second** authenticate
+    # on an established session is §4.7 step 3's `409
+    # connection_already_established`.
+    #
+    # ⚠ **One property was lost with the nonce and is worth naming**: the
+    # consumed-on-admission rule bounded proof attempts per connection. §4.6
+    # does not reinstate it, and it does not need to — a proof that does not
+    # verify cannot be made to verify by retrying, because `h` is fixed for
+    # the channel's lifetime. What bounds the *attempts* now is §4.10 (f)
+    # and (g), time and bytes before establishment.
     # ------------------------------------------------------------------
-    if state.phase != "awaiting_authenticate" or not state.our_nonce:
+    if state.phase == "established":
         raise ConnectError(
-            f"invalid_nonce: no live issued nonce on this connection "
-            f"(phase {state.phase}, nonce "
-            f"{'consumed' if state.phase == 'awaiting_authenticate' else 'never issued'})",
-            code="invalid_nonce",
-            status=401,
+            "connection_already_established: a second `authenticate` on an "
+            "established session (§4.7 refusal order step 3)",
+            code="connection_already_established",
+            status=409,
         )
-
-    # **The nonce is consumed HERE, on admission, before any step can refuse
-    # the frame `[MUST]` (0.8.3.14).** *"Every admitted `authenticate` on a
-    # connection holding a live nonce consumes it, whether it is accepted or
-    # refused at any later step"* — one proof attempt per issued challenge,
-    # and a connection whose nonce is consumed without establishing is dead
-    # to the handshake. Consuming at the top rather than on each exit is what
-    # makes that total: an early `return`/`raise` added later cannot forget.
-    #
-    # Two observable consequences, both of them the point: a refused
-    # `authenticate` followed by a *valid* one answers `401 invalid_nonce`
-    # (the state arm above), and a second `hello` after it answers `409
-    # connection_sequence_error` (the phase is no longer `awaiting_hello`).
-    # Before this, a caller got unlimited signature attempts against one
-    # issued challenge.
-    issued_nonce = state.our_nonce
-    state.our_nonce = b""
+    if not state.binding:
+        # Unreachable over the wire: the channel is established before the
+        # responder's first frame is sent, so every admitted `authenticate`
+        # has a binding. It is a `500` rather than a handshake row because a
+        # peer that reached here has a defect in its own accept path, and
+        # answering a §4.7 code would describe the caller's frame instead.
+        raise ConnectError(
+            "internal_error: no channel binding on this connection, so "
+            "§4.6 step 1 has nothing to compare",
+            code="internal_error",
+            status=500,
+        )
 
     # Params is a full entity per spec - data contains the actual fields
     params_data = params.get("data", {})
@@ -998,29 +953,22 @@ def handle_connect_authenticate(
         raise ConnectError(f"Invalid public_key format: {type(public_key_raw)}")
     public_key_bytes = public_key_raw
 
-    # **An ABSENT `nonce` field is structure, step 4 — not step 1 `[MUST]`
-    # (0.8.3.14).** §4.7's `invalid_nonce` row now says so in the row itself.
-    # This peer defaulted the field to `b""` and let it fall into the
-    # mismatch comparison below, which answered `401 invalid_nonce`: a caller
-    # that simply forgot a required field was told its *authentication*
-    # failed, and the remedy that names (*get a fresh nonce and retry*) is
-    # not the one it needs (*send the field*).
-    if "nonce" not in params_data:
-        raise ConnectError(
-            "Missing nonce field in authenticate params (§4.7 step 4 — "
-            "structure; an absent field is not a nonce failure)",
-            code="invalid_request",
-        )
-    nonce = params_data.get("nonce", b"")
-
-    # Params is a full entity per spec - use its content_hash for verification
-    if not params_hash:
-        raise ConnectError("Missing content_hash in authenticate params")
-
-    # Normalize hash to bytes
-    authenticate_hash = _normalize_hash(params_hash)
-    if not authenticate_hash:
-        raise ConnectError("Invalid content_hash format")
+    # ⚠ **The `nonce` field is gone from `authenticate` (0.8.3.26).** Its
+    # structure arm lived here — an absent field was step 4's
+    # `400 invalid_request`, not step 1's `401 invalid_nonce`, because *"a
+    # caller that simply forgot a required field was told its
+    # authentication failed, and the remedy that names (get a fresh nonce
+    # and retry) is not the one it needs (send the field)."* The reasoning
+    # is kept because it is the general rule: **a missing field is
+    # structure, whatever the field's subject matter.**
+    #
+    # ⚠ **And `authenticate.content_hash` is no longer load-bearing.** It
+    # was the signature's target; the signature now covers the **session
+    # proof** (§4.6 step 2), so a missing or malformed `content_hash` on
+    # this entity refuses nothing of its own — the admission boundary
+    # already validates every entity's hash (§1.8 item 1, §5.2a), which is
+    # where that check belongs and where it applies to every frame rather
+    # than to this one.
 
     from entity_core.crypto.identity import (
         UnsupportedKeyTypeError,
@@ -1067,6 +1015,19 @@ def handle_connect_authenticate(
     # again.
     # ------------------------------------------------------------------
 
+    # ⭐ **Step 0's DECLARATIONS, which now arrive here** (0.8.3.26 §4.5):
+    # *"negotiation is computed from the two declarations: the responder's
+    # `hello`, in its first frame, and the initiator's `authenticate`."*
+    #
+    # `check_declarations` is the old `handle_connect_hello`'s body, which
+    # held §4.7's whole ordered negotiation — structure, then `protocols`,
+    # then `hash_formats`, then the key types — and every one of its
+    # ordering arguments cost a cross-impl divergence to learn. It runs
+    # **after** this function's own structure checks above and **before**
+    # §4.6 steps 1-3 below, which is §4.7's order exactly: all of step 4
+    # precedes step 5.
+    check_declarations(state, params, local_keypair)
+
     # Step 0 — key-type support (0.8.1 UN-b/F48), hoisted above the identity
     # binding so an unknown algorithm is never reported as a mismatched
     # identity. `400 unsupported_key_type`.
@@ -1099,88 +1060,55 @@ def handle_connect_authenticate(
             code="unsupported_key_type",
         )
 
-    # Step 1 — nonce echo, the MISMATCH arm. A live nonce exists (the state
-    # check admitted this frame) and the presented one differs: that is "a
-    # comparison of content and keeps its place after step 0" (0.8.3.10). A
-    # captured authenticate replayed against a fresh nonce is exactly this
-    # input. `401 invalid_nonce`.
-    if nonce != issued_nonce:
-        raise ConnectError(
-            f"invalid_nonce: expected {issued_nonce[:8].hex()}..., got "
-            f"{nonce[:8].hex() if nonce else 'empty'}...",
-            code="invalid_nonce",
-            status=401,
-        )
-
-    # Step 2 — proof of possession. Find signature via target-matching (not refs).
+    # ------------------------------------------------------------------
+    # Steps 1 and 2 — SESSION BINDING and PROOF OF POSSESSION, over the
+    # **session proof** (0.8.3.26 §4.6).
     #
-    # Everything from here to the end of the verification block is §4.6 step 2,
-    # and §4.7 row 7 pins the whole step to `401 authentication_failed`. Step 2
-    # says in terms that an **absent** signature and an **invalid** signature
-    # take the SAME pair, so the not-found arm below is not a malformed-frame
-    # 400 — it is the row's first named input. (§4.7 also records that
-    # `invalid_signature`, the pre-v7.61 spelling, is superseded here; this peer
-    # has never emitted it on this surface and MUST NOT start.)
-    signature_dict = envelope.find_signature_for_target(authenticate_hash)
-    if not signature_dict:
+    # > 1. *"the included proof's `role` is `"initiator"`, its `peer_id` is
+    # >    `authenticate.peer_id`, and its `binding` is the responder's own
+    # >    `h`; else **401 `authentication_failed`**."*
+    # > 2. *"a `system/signature` in `included` whose `target` is **the
+    # >    proof's content hash**, whose `signer` is the content hash of the
+    # >    identity built from `{public_key, key_type}`, and which verifies
+    # >    against `authenticate.public_key`. An **absent** signature and an
+    # >    **invalid** one are both **401 `authentication_failed`**."*
+    #
+    # ⚠ **The signature's target MOVED.** It used to be the `authenticate`
+    # entity's own hash; it is now the proof's. An implementation that kept
+    # the old target would still verify a correct signature over the wrong
+    # object, and the object it covered — `authenticate`, which carries no
+    # channel binding — is replayable on any session. The proof is what is
+    # bound to `h`, so the proof is what has to be signed.
+    #
+    # ⚠ **And a signature over the authenticate entity is no longer looked
+    # for at all.** Keeping both targets "for compatibility" would accept
+    # exactly the replayable shape this revision removes, which is why
+    # `AGENTS.md` forbids the dual-format path rather than merely
+    # discouraging it.
+    #
+    # Both steps are one predicate (`verify_session_proof`), shared with the
+    # initiator's §4.7 checks, so the two legs cannot drift about what a
+    # sound proof is — *"a rule only one end of a handshake checks lets two
+    # permissive peers agree on a defect."* C-5's exactly-one rule is inside
+    # it: more than one proof here is this same `401`.
+    # ------------------------------------------------------------------
+    from entity_core.protocol.session_proof import (
+        ROLE_INITIATOR,
+        verify_session_proof,
+    )
+
+    proof_defect = verify_session_proof(
+        envelope.included,
+        expected_role=ROLE_INITIATOR,
+        expected_peer_id=remote_peer_id,
+        expected_binding=state.binding,
+        expected_channel=state.channel,
+        public_key=public_key_bytes,
+        key_type=key_type,
+    )
+    if proof_defect is not None:
         raise ConnectError(
-            "authentication_failed: no system/signature in `included` targets "
-            "the authenticate entity (§4.6 step 2 — absent signature)",
-            code="authentication_failed",
-            status=401,
-        )
-
-    #Verify signature over hash bytes
-    try:
-        sig_data = signature_dict.get("data", {})
-        signature_raw = sig_data.get("signature")
-
-        #signature is raw bytes
-        if not isinstance(signature_raw, bytes):
-            # A signature entity whose `signature` is not bytes cannot be
-            # verified against `authenticate.public_key`, which is step 2's
-            # "invalid signature" arm — not a separate frame-shape class.
-            raise ConnectError(
-                f"authentication_failed: signature field is {type(signature_raw)}, "
-                f"not bytes (§4.6 step 2 — unverifiable signature)",
-                code="authentication_failed",
-                status=401,
-            )
-        signature_bytes = signature_raw
-
-        # Verify target matches the AUTHENTICATE entity hash
-        sig_target = _normalize_hash(sig_data.get("target"))
-        if not hash_equals(sig_target, authenticate_hash):
-            raise ConnectError(
-                "authentication_failed: signature target does not match the "
-                "authenticate entity hash (§4.6 step 2)",
-                code="authentication_failed",
-                status=401,
-            )
-
-        # V7 v7.67 Phase 2 — dispatch the verifier on the presented key_type
-        # (decoded from the peer_id above) so an Ed448 peer is verified with
-        # Ed448. Ed25519 remains the default for key_type=0x01.
-        if not verify_for_key_type(
-            presented_key_type, public_key_bytes, authenticate_hash, signature_bytes,
-        ):
-            # §4.7 row 7's headline input: a well-formed authenticate whose
-            # signature does not verify. `401 authentication_failed`.
-            raise ConnectError(
-                "authentication_failed: signature does not verify against "
-                "authenticate.public_key (§4.6 step 2)",
-                code="authentication_failed",
-                status=401,
-            )
-    except ConnectError:
-        raise
-    except Exception as e:
-        # A verifier that *raised* has not verified the signature; the outcome
-        # for the caller is step 2's invalid-signature arm, and routing it to a
-        # 400 would let a malformed key or a backend fault read as a malformed
-        # request. Fail closed, on the row.
-        raise ConnectError(
-            f"authentication_failed: signature verification raised: {e}",
+            f"authentication_failed: {proof_defect} (§4.6 steps 1–2)",
             code="authentication_failed",
             status=401,
         )
@@ -1217,17 +1145,15 @@ def handle_connect_authenticate(
             status=401,
         )
 
-    # The connection's claimed identity does not change mid-handshake;
-    # combined with the binding above this ties the whole handshake to one
-    # key. §4.6 states it directly after step 3 and §4.7 rows it with the
-    # binding, so it carries that row's pair.
-    if remote_peer_id != state.remote_peer_id:
-        raise ConnectError(
-            f"identity_mismatch: authenticate peer_id {remote_peer_id} does not "
-            f"match the hello peer_id {state.remote_peer_id} on this connection",
-            code="identity_mismatch",
-            status=401,
-        )
+    # ⚠ **The "authenticate peer_id vs the hello peer_id" arm is GONE**, and
+    # its absence is a consequence of the fold rather than a relaxation.
+    # The initiator sent no `hello`, so the connection holds **no earlier
+    # claim** for this to disagree with: `authenticate` is the first and
+    # only place the initiator names itself. What tied the handshake to one
+    # key was never really this comparison anyway — it is the proof's
+    # `binding`, which is fixed for the channel, plus step 3's derivation
+    # above. A peer that kept this check would be comparing a field against
+    # a value it had just assigned from the same field.
 
     # ------------------------------------------------------------------
     # ⚠ **Step 4, REVOCATION, is GONE** (revision 12). S-9 made a revoked
@@ -1250,43 +1176,52 @@ def handle_connect_authenticate(
     # here, so grantee == author holds on this connection (§5.2).
     active_format = state.active_hash_format
 
-    # Create our AUTHENTICATE entity for the response
-    #Type is "system/protocol/connect/authenticate"
-    #No refs - signature found via target-matching
-    #nonce and public_key are raw bytes
-    our_authenticate_entity = Entity(
-        type="system/protocol/connect/authenticate",
-        data={
-            "peer_id": local_keypair.peer_id,
-            "public_key": local_keypair.public_key_bytes(),
-            "key_type": local_keypair.key_type,
-            "nonce": state.their_nonce,
-        },
-        hash_algorithm=active_format,
-    )
-    our_authenticate_hash = our_authenticate_entity.compute_hash()
-
-    # V7 v7.65 §2: system/peer data = (public_key, key_type) only
-    # V7 v7.77 §4.5a item 1a: floor-pinned, not authored under active_format
+    # ⛔ **THE RESPONDER NO LONGER AUTHENTICATES ITSELF HERE** (0.8.3.26).
+    #
+    # This built the responder's own `authenticate` entity — echoing the
+    # initiator's nonce — and signed it, so the initiator could verify the
+    # responder from the authenticate *response*. §4.1 moves that proof to
+    # the **first frame**: *"the initiator authenticates the responder from
+    # that frame (§4.7) **before it identifies itself**."*
+    #
+    # ⚠ **The order is the security property, not a tidying.** Under the old
+    # flow the initiator sent its identity and its signature to a party it
+    # had not authenticated, so any listener that completed a TCP connection
+    # learned who was dialing. Now the responder proves itself first, and
+    # §4.7's discovery-dial rule gives the caller a decision point before a
+    # single identifying byte leaves.
+    #
+    # §4.4 is explicit about what is left here: *"the initial capability is
+    # delivered in the EXECUTE_RESPONSE to the authenticate operation:
+    # `result` is an entity of type `system/capability/grant`"*, with the
+    # token, the granter identity and the capability signature in `included`.
+    # That is all this response carries.
     our_identity_entity = create_identity_entity(local_keypair)
-    our_identity_hash = our_identity_entity.compute_hash()
-
-    # Sign our AUTHENTICATE hash (V4: hash bytes, not string)
-    #signer is identity hash, not peer_id
-    our_signature_entity = create_signature_entity(
-        local_keypair, our_authenticate_hash, our_identity_hash, algorithm=active_format,
-    )
 
     # V7 v7.69 §1.8 (Task 1) — the capability grantee is the connecting peer's
-    # *authored* identity hash, carried on the wire as the authenticate
-    # signature's ``signer``. Use that entity verbatim; do NOT reconstruct the
+    # *authored* identity hash, carried on the wire as the **session proof's**
+    # signature `signer`. Use that entity verbatim; do NOT reconstruct the
     # grantee identity from wire (public_key, key_type) and re-hash it under a
     # local format — that manufactures a second content_hash form and is the
-    # precise M3 cross-format mismatch (grantee ≠ author). Under §4.5a the
-    # connecting peer authored its identity under this connection's active
-    # format, so the authored grantee and our reconstruction would coincide;
-    # using the wire form is the §1.8 safety rail that keeps them coincident.
-    signer_hash = _normalize_hash(signature_dict.get("data", {}).get("signer"))
+    # precise M3 cross-format mismatch (grantee ≠ author).
+    #
+    # ⚠ **The `signer` is read off the PROOF's signature now**, because that
+    # is the signature §4.6 step 2 requires; the authenticate entity carries
+    # none. The value is the same — one identity, floor-authored (§4.5a item
+    # 1a) — and the §1.8 rail is the same: take the bytes the peer authored
+    # rather than bytes we derived.
+    _proof_sig = None
+    for _entity in envelope.included or []:
+        if (
+            isinstance(_entity, dict)
+            and _entity.get("type") == "system/signature"
+            and isinstance(_entity.get("data"), dict)
+        ):
+            _proof_sig = _entity
+            break
+    signer_hash = _normalize_hash(
+        (_proof_sig or {}).get("data", {}).get("signer"),
+    )
     grantee_identity = None
     if signer_hash:
         grantee_dict = envelope.find_included(signer_hash)
@@ -1352,7 +1287,7 @@ def handle_connect_authenticate(
 
     cap_hash = capability_entity.compute_hash()
 
-    state.phase = "complete"
+    state.phase = "established"
 
     #result.data.token contains the capability token hash
     #result type is "system/capability/grant"
@@ -1372,10 +1307,10 @@ def handle_connect_authenticate(
     # Build envelope with included entities
     #Signatures are found via target-matching
     included = [
-        # Our authenticate entity and signature (for client verification)
-        our_authenticate_entity.to_dict(),
+        # Our identity, which the initiator already verified from the first
+        # frame — carried because the capability's `granter` names it and a
+        # verifier resolves the chain from `included` (§5.5).
         our_identity_entity.to_dict(),
-        our_signature_entity.to_dict(),
         # Capability chain
         capability_entity.to_dict(),
         granter_identity.to_dict(),
@@ -1471,118 +1406,94 @@ def handle_connect_renew(
     return response, included, capability_entity
 
 
-def create_connect_hello_execute(keypair: Keypair) -> tuple[Execute, bytes]:
-    """Create a connect hello EXECUTE message (initiator/client side).
-
-    Args:
-        keypair: Our keypair.
-
-    Returns:
-        Tuple of (Execute message, our nonce for later verification).
-    """
-    #nonce is raw bytes (32 bytes)
-    nonce = secrets.token_bytes(32)
-    now_ms = int(time.time() * 1000)
-
-    # Create HELLO entity - params is a full entity per spec
-    #type is system/protocol/connect/hello
-    # V7 v7.69 §4.5 — advertise preference-ordered hash_formats (single active
-    # value) and the key_types accept-set so the responder can negotiate.
-    #
-    # Authored at the floor (§4.5a, 0.8.3.14) — the initiator's leg of the
-    # same rule the responder's hello above carries. The `hash_formats` list
-    # is how this peer says it can do better; the hello carrying it may not.
-    hello_entity = Entity(
-        type="system/protocol/connect/hello",
-        data={
-            "peer_id": keypair.peer_id,
-            "nonce": nonce,
-            "protocols": ADVERTISED_PROTOCOLS,
-            "timestamp": Uint(now_ms),
-            "hash_formats": default_advertised_hash_formats(),
-            "key_types": DEFAULT_ADVERTISED_KEY_TYPES,
-        },
-        hash_algorithm=ALG_ECFV1_SHA256,
-    )
-
-    execute = Execute.create(
-        uri=CONNECT_URI,
-        operation="hello",
-        params=hello_entity.to_dict(),
-    )
-
-    return execute, nonce
+# ⛔ **`create_connect_hello_execute` is GONE** (0.8.3.26). The initiator
+# sends no hello: the responder's first frame carries the only one, and the
+# initiator's declaration rides on `authenticate`. With it goes the 32-byte
+# nonce it generated — `h` is the freshness now, and it is not issued by
+# anybody.
 
 
 def create_connect_authenticate_execute(
     keypair: Keypair,
-    their_nonce: bytes,
+    binding: bytes,
     *,
+    channel: str = "ecs",
     algorithm: int | None = None,
-) -> tuple[Execute, Entity, Entity]:
-    """Create a connect authenticate EXECUTE message (initiator/client side).
+    protocols: list[str] | None = None,
+    hash_formats: list[str] | None = None,
+    key_types: list[str] | None = None,
+    now_ms: int | None = None,
+) -> tuple[Execute, list[dict[str, Any]]]:
+    """The initiator's `authenticate`, with its declaration and its proof.
 
-Signature is found via target-matching, not refs.
-    Signature signs full hash bytes.
-Type is "system/protocol/connect/authenticate".
+    > *"Having authenticated the responder (§4.7), the initiator sends
+    > `authenticate` — an EXECUTE on `system/protocol/connect` with no
+    > `author` and no `capability`, params the `authenticate` entity (§3.8),
+    > `included` its `system/peer`, its `session-proof` (`role:
+    > "initiator"`) and the signature — and MAY pipeline EXECUTEs behind
+    > it."*
 
-    Args:
-        keypair: Our keypair.
-        their_nonce: The nonce from the responder's hello (bytes).
-        algorithm: V7 v7.69 §4.5a — the connection's active
-            content_hash_format (computed by the initiator from the responder's
-            advertised hello sets). The authenticate entity, our identity
-            entity, and the signature are all authored under it so the
-            responder's grantee reference (= our authored identity hash) matches
-            our ``author`` on subsequent EXECUTEs. ``None`` → process-global
-            default.
+    Returns the EXECUTE and the three entities for `envelope.included`.
 
-    Returns:
-        Tuple of (Execute message, signature entity, identity entity to include).
+    ⚠ **The declaration is part of this frame now**, which is the half an
+    implementer carrying the old shape forward would miss: §4.5's
+    negotiation is *"computed from the two declarations: the responder's
+    `hello` … and the initiator's `authenticate`"*, so `protocols` and
+    `timestamp` are required members here (§3.8) and `hash_formats` /
+    `key_types` are how this peer says what it can do. The pre-fold
+    `authenticate` carried `{peer_id, public_key, key_type, nonce}` and
+    nothing else, because the declaration had already crossed on a hello
+    this revision deleted.
+
+    ⚠ **Authored at the floor** (§4.5a item 1b): `authenticate` crosses
+    before a format is negotiated. ``algorithm`` therefore does **not**
+    author this entity — it is the active format for everything *after*
+    establishment, and it is a parameter only so a caller that has computed
+    it does not have to thread it separately.
     """
-    #nonce and public_key are raw bytes
-    #Type is "system/protocol/connect/authenticate"
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    data: dict[str, Any] = {
+        "peer_id": keypair.peer_id,
+        "public_key": keypair.public_key_bytes(),
+        "key_type": keypair.key_type,
+        "protocols": list(protocols) if protocols else list(ADVERTISED_PROTOCOLS),
+        "timestamp": Uint(now),
+        "hash_formats": (
+            list(hash_formats) if hash_formats is not None
+            else default_advertised_hash_formats()
+        ),
+        "key_types": (
+            list(key_types) if key_types is not None
+            else list(DEFAULT_ADVERTISED_KEY_TYPES)
+        ),
+    }
     authenticate_entity = Entity(
         type="system/protocol/connect/authenticate",
-        data={
-            "peer_id": keypair.peer_id,
-            "public_key": keypair.public_key_bytes(),
-            "key_type": keypair.key_type,
-            "nonce": their_nonce,
-        },
-        hash_algorithm=algorithm,
-    )
-    authenticate_hash = authenticate_entity.compute_hash()
-
-    # V7 v7.65 §2: system/peer data = (public_key, key_type) only
-    # V7 v7.77 §4.5a item 1a: floor-pinned, not authored under `algorithm`
-    identity_entity = create_identity_entity(keypair)
-    identity_hash = identity_entity.compute_hash()
-
-    #Sign the hash bytes (not string)
-    #signer is identity hash, not peer_id
-    signature_entity = create_signature_entity(
-        keypair, authenticate_hash, identity_hash, algorithm=algorithm,
+        data=data,
+        hash_algorithm=ALG_ECFV1_SHA256,
     )
 
-    # Create Execute with params as full entity (per spec)
-    #operation is "authenticate"
+    # The proof is what the signature covers (§4.6 step 2), and its
+    # `binding` is this channel's value — so this frame is usable on exactly
+    # one session.
+    from entity_core.protocol.session_proof import (
+        ROLE_INITIATOR,
+        build_session_proof,
+    )
+
+    proof = build_session_proof(keypair, ROLE_INITIATOR, binding, channel)
+
     execute = Execute.create(
         uri=CONNECT_URI,
         operation="authenticate",
         params=authenticate_entity.to_dict(),
     )
-
-    #Caller includes signature and identity entities in envelope.included
-    # Verifier finds signature via target-matching
-
-    return execute, signature_entity, identity_entity
+    return execute, proof.included()
 
 
 def verify_connect_authenticate_response(
     response_result: dict[str, Any],
     envelope: Envelope,
-    our_nonce: bytes,
     expected_peer_id: str | None = None,
 ) -> tuple[str, bytes, Hash]:
     """Verify the authenticate response from the responder's EXECUTE_RESPONSE.
@@ -1596,8 +1507,13 @@ The result is system/capability/grant with token in data.
     Args:
         response_result: The result dict from the EXECUTE_RESPONSE (system/capability/grant).
         envelope: The response envelope (for capability and identity lookup).
-        our_nonce: Our nonce (unused in new flow, kept for API compatibility).
         expected_peer_id: Optional expected peer ID for verification.
+
+    ⚠ **`our_nonce` is gone from the signature, and it had already been dead
+    for a release line** — its own docstring said *"unused in new flow, kept
+    for API compatibility"*. There is no API to be compatible with here (this
+    is an internal handshake helper), and a parameter nothing reads is a
+    parameter the next caller passes something wrong to.
 
     Returns:
         Tuple of (remote_peer_id, remote_public_key_bytes, capability_token_hash).

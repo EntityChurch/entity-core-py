@@ -33,6 +33,19 @@ def _ctx(ep, peer_id, keypair=None, *, resource_targets=None):
     return ctx
 
 
+#: A declared scope, for the rows whose subject IS the grant. These tests
+#: drive the register with a `MagicMock` ctx, so `caller_capability` is not a
+#: grants-bearing dict and the register is read as the peer's **own act** —
+#: and under B-2 an own handler whose declared scope is empty gets **no
+#: grant**. Declaring one keeps those rows about the grant's shape rather
+#: than about which arm of B-2 they landed in.
+_DECLARED_SCOPE = [{
+    "handlers": {"include": ["system/tree"]},
+    "operations": {"include": ["get"]},
+    "resources": {"include": ["local/foo/*"]},
+}]
+
+
 def _setup():
     keypair = Keypair.generate()
     cs = ContentStore()
@@ -89,6 +102,7 @@ class TestRegister:
         ep, cs, et, kp = _setup()
 
         manifest = _manifest("local/foo", "foo", {"do": {}})
+        manifest["data"]["internal_scope"] = _DECLARED_SCOPE
         params = {"data": {"manifest": manifest}}
 
         await handlers_handler(
@@ -107,15 +121,19 @@ class TestRegister:
         # operations: ["*"], resources: ["*"]}`, wider even than §6.2's
         # default self-grant. S-15: *"every handler receives exactly the
         # scope it declares"*, and this manifest declares none. The grant
-        # entity is still minted and signed — a handler with **no** valid
-        # grant does not run at all (§6.8) — it simply grants nothing.
-        assert grant.data["grants"] == []
+        # entity is still minted and signed, and since **B-2** it exists at
+        # all only because this manifest declares a scope: an own handler
+        # that declares none receives no grant, and §6.8 reads the absence
+        # as admitting nothing. See
+        # `test_s15_no_default_self_grant` for that arm.
+        assert grant.data["grants"] == _DECLARED_SCOPE
 
     @pytest.mark.asyncio
     async def test_register_returns_pattern_and_grant(self):
         ep, _, _, kp = _setup()
 
         manifest = _manifest("local/foo", "foo", {"do": {}})
+        manifest["data"]["internal_scope"] = _DECLARED_SCOPE
         params = {"data": {"manifest": manifest}}
 
         result = await handlers_handler(
@@ -447,8 +465,11 @@ class TestUnregister:
     async def test_unregister_removes_all_locations(self):
         ep, cs, et, kp = _setup()
 
-        # First register
+        # First register. The scope is declared so the grant exists to be
+        # unbound — B-2 gives an own no-scope handler none, and this row's
+        # subject is the unbinding.
         manifest = _manifest("local/foo", "foo", {"do": {}})
+        manifest["data"]["internal_scope"] = _DECLARED_SCOPE
         await handlers_handler(
             HANDLERS_HANDLER_PATTERN, "register",
             {"data": {"manifest": manifest}},
@@ -527,7 +548,19 @@ class TestUnregister:
         assert result["result"]["data"]["code"] == "malformed_resource"
 
     @pytest.mark.asyncio
-    async def test_unregister_idempotent_on_unknown(self):
+    async def test_unregister_on_unknown_is_404_not_idempotent(self):
+        """**Revision 15 ruling 4 replaced the idempotency this asserted.**
+
+        > *"`unregister` at a path holding no `system/handler` → **404
+        > `not_registered`**, nothing unbound."*
+
+        The old row's own comment named the mechanism — *"ep.delete returns
+        200 even if path didn't exist"* — and that is exactly what made the
+        operation an arbitrary unbind: everything after `system/handler/` was
+        taken as the pattern and deleted, with a `200` whether or not a
+        handler had ever been there. Three of keystone's five M1 peers could
+        unbind a revocation marker this way, and so could this one.
+        """
         ep, _, _, kp = _setup()
         result = await handlers_handler(
             HANDLERS_HANDLER_PATTERN, "unregister",
@@ -535,8 +568,8 @@ class TestUnregister:
             _ctx(ep, kp.peer_id, kp,
                  resource_targets=["system/handler/local/never-registered"]),
         )
-        # ep.delete returns 200 even if path didn't exist
-        assert result["status"] == 200
+        assert result["status"] == 404
+        assert result["result"]["data"]["code"] == "not_registered"
 
 
 # ============================================================================

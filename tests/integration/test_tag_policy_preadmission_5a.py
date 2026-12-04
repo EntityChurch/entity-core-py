@@ -47,8 +47,9 @@ from entity_core.conformance import is_canonical_ecf
 from entity_core.crypto.identity import Keypair
 from entity_core.peer.builder import PeerBuilder
 from entity_core.protocol.framing import ecf_decode, ecf_encode
-from entity_core.utils.ecf import _CBOR_TAG_TYPES, contains_cbor_tag
 from entity_core.protocol.messages import Execute
+from entity_core.utils.ecf import _CBOR_TAG_TYPES, contains_cbor_tag
+from tests.session_helpers import open_established
 
 
 @pytest.fixture
@@ -107,14 +108,18 @@ def _execute(peer_id: str, request_id: str, *, tagged: bool) -> bytes:
     }))
 
 
-async def _read_frame(reader: asyncio.StreamReader) -> bytes | None:
+async def _read_frame(session: asyncio.StreamReader) -> bytes | None:
     try:
-        header = await asyncio.wait_for(reader.readexactly(4), timeout=5.0)
+        header = await asyncio.wait_for(
+            session.stream.readexactly(4), timeout=5.0,
+        )
     except (asyncio.IncompleteReadError, asyncio.TimeoutError):
         return None
     length = struct.unpack(">I", header)[0]
     try:
-        return await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
+        return await asyncio.wait_for(
+            session.stream.readexactly(length), timeout=5.0,
+        )
     except (asyncio.IncompleteReadError, asyncio.TimeoutError):
         return None
 
@@ -231,14 +236,12 @@ class TestTheTagPolicyArm:
         handshake serves the tagged frame.
         """
         peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        session, _first = await open_established("127.0.0.1", port)
         try:
-            writer.write(_execute(peer.peer_id, "tagged-1", tagged=True))
-            await writer.drain()
-            status, code = _error_of(await _read_frame(reader))
+            await session.send_raw(_execute(peer.peer_id, "tagged-1", tagged=True))
+            status, code = _error_of(await _read_frame(session))
         finally:
-            writer.close()
-            await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
+            await session.aclose()
 
         assert (status, code) == (400, "non_canonical_ecf"), (
             "§4.11 row (5a) / §5.4: bytes that DECODE and carry a "
@@ -259,21 +262,18 @@ class TestTheTagPolicyArm:
         boundary is known and the connection MUST survive.
         """
         peer, port = listening_peer
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        session, _first = await open_established("127.0.0.1", port)
         try:
-            writer.write(_execute(peer.peer_id, "tagged-2", tagged=True))
-            await writer.drain()
-            first = _error_of(await _read_frame(reader))
+            await session.send_raw(_execute(peer.peer_id, "tagged-2", tagged=True))
+            first = _error_of(await _read_frame(session))
             assert first == (400, "non_canonical_ecf")
 
             # A second, canonical frame on the SAME connection must be
             # answered — any coded answer proves the stream resynchronized.
-            writer.write(_execute(peer.peer_id, "after-the-tag", tagged=False))
-            await writer.drain()
-            second_payload = await _read_frame(reader)
+            await session.send_raw(_execute(peer.peer_id, "after-the-tag", tagged=False))
+            second_payload = await _read_frame(session)
         finally:
-            writer.close()
-            await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
+            await session.aclose()
 
         assert second_payload is not None, (
             "the connection did not survive a SYNCHRONIZED pre-admission "
@@ -300,17 +300,14 @@ class TestTheCausesDoNotCollapse:
         peer, port = listening_peer
 
         async def drive(frame: bytes, *, eof: bool = False):
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            session, _first = await open_established("127.0.0.1", port)
             try:
-                writer.write(frame)
-                await writer.drain()
+                await session.send_raw(frame)
                 if eof:
-                    writer.write_eof()
-                    await writer.drain()
-                return _error_of(await _read_frame(reader))
+                    await session.stream.send_close()
+                return _error_of(await _read_frame(session))
             finally:
-                writer.close()
-                await asyncio.wait_for(writer.wait_closed(), timeout=5.0)
+                await session.aclose()
 
         tagged = await drive(_execute(peer.peer_id, "t", tagged=True))
         # b"\x61" — major type 3 declaring one byte and carrying none, so the

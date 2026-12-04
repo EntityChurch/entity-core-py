@@ -145,9 +145,23 @@ def peer_status_path(remote_identity_hash: bytes) -> str:
     return f"{PEER_STATUS_PATH_PREFIX}/{remote_identity_hash.hex()}"
 
 
-def connection_path(remote_identity_hash: bytes) -> str:
-    """Tree path for a remote peer's ``system/connection`` entity (§3.13)."""
-    return f"{CONNECTION_PATH_PREFIX}/{remote_identity_hash.hex()}"
+def connection_path(remote_identity_hash: bytes, session: str = "") -> str:
+    """`system/connection/{peer_id}/{session}` — §3.13, **keyed by session**.
+
+    ⭐ **The key gained a segment at 0.8.3.26, and it is not cosmetic**:
+    *"two peers MAY hold more than one session (§4.2), so the entity is keyed
+    by session, not by peer."* Keyed by peer alone, a second session to the
+    same counterpart **overwrote** the first's record — and then either
+    session's close flipped the survivor's status, so one live connection
+    could be described as closed.
+
+    ``session`` is *"the peer's local identifier for one session"*, so it is
+    this peer's to choose and never read off the wire. An empty value keeps
+    the pre-session path shape for the one caller that has no session handle;
+    every live path supplies one.
+    """
+    base = f"{CONNECTION_PATH_PREFIX}/{remote_identity_hash.hex()}"
+    return f"{base}/{session}" if session else base
 
 
 def now_ms() -> int:
@@ -155,7 +169,7 @@ def now_ms() -> int:
 
 
 def write_peer_status(
-    emit_pathway: "EmitPathway",
+    emit_pathway: EmitPathway,
     *,
     local_peer_id: str,
     remote_peer_id: str,
@@ -232,8 +246,8 @@ def write_peer_status(
 
 
 def read_peer_status(
-    entity_tree: "EntityTree",
-    content_store: "ContentStore",
+    entity_tree: EntityTree,
+    content_store: ContentStore,
     remote_identity_hash: bytes,
 ) -> Entity | None:
     """The current ``system/peer/status/{remote_hex}`` entity, or ``None``.
@@ -254,8 +268,8 @@ def read_peer_status(
 
 
 def read_peer_status_failing_since(
-    entity_tree: "EntityTree",
-    content_store: "ContentStore",
+    entity_tree: EntityTree,
+    content_store: ContentStore,
     remote_identity_hash: bytes,
 ) -> int | None:
     """The current ``failing_since`` on ``system/peer/status/{remote_hex}``,
@@ -273,8 +287,8 @@ def read_peer_status_failing_since(
 
 
 def read_peer_status_episode(
-    entity_tree: "EntityTree",
-    content_store: "ContentStore",
+    entity_tree: EntityTree,
+    content_store: ContentStore,
     remote_identity_hash: bytes,
 ) -> tuple[str | None, str | None]:
     """``(status, reason)`` from ``system/peer/status/{remote_hex}``.
@@ -312,7 +326,7 @@ def read_peer_status_episode(
 
 
 def write_connection_status(
-    emit_pathway: "EmitPathway",
+    emit_pathway: EmitPathway,
     *,
     remote_peer_id: str,
     remote_identity_hash: bytes,
@@ -320,15 +334,40 @@ def write_connection_status(
     address: str,
     status: str,
     established_at: int,
+    session: str = "",
     ctx: EmitContext | None = None,
 ) -> bytes | None:
-    """Write ``system/connection/{remote_hex}`` — write-on-transition only
-    (§3.13: establish → ``active``, close/failure → ``closed``).
+    """Write `system/connection/{peer_id}/{session}` at establishment — C-2.
+
+    > *"The entity lives as long as its session. It is written at
+    > establishment and removed at close or failure, and it is **never
+    > persisted: a peer holds no `system/connection` entry at boot**. No
+    > closed entries are kept."* (proposal B C-2, ruled)
+
+    ⛔ **`status: "closed"` IS GONE** (C-2's DRAFT 3 home): *"`system/
+    connection.status` loses `"closed"`, because no closed entry exists to
+    carry it."* The close path **removes** the entry now — see
+    :func:`remove_connection_entry`, which replaced the flip.
+    §3.13's declared values for this field are therefore `"active"` and
+    `"draining"`.
+
+    **Why it is removed rather than kept**: *"state follows the authority
+    that caused it, and a stranger's handshake causes none that outlives the
+    handshake."* The write is caused by any stranger's `authenticate`, so
+    keeping it contradicts *"a connection writes nothing durable"* — and the
+    count is bounded by §4.10 (e)'s session bound rather than by a retention
+    rule.
 
     MUST at full NETWORK conformance (§12.1), NOT part of the §A3 floor
     (rung-1 ruling C) — a floor-only consumer MUST NOT assume this entity.
     Soft-fails like the status write.
     """
+    if status == "closed":
+        raise ValueError(
+            "`system/connection.status` has no `closed` value (C-2): the "
+            "entry is REMOVED at close, not flipped — use "
+            "`remove_connection_entry`",
+        )
     if not remote_identity_hash:
         return None
     entity = Entity(
@@ -344,7 +383,9 @@ def write_connection_status(
     if ctx is None:
         ctx = EmitContext.bootstrap()
     try:
-        result = emit_pathway.emit(connection_path(remote_identity_hash), entity, ctx)
+        result = emit_pathway.emit(
+            connection_path(remote_identity_hash, session), entity, ctx,
+        )
     except Exception as e:
         logger.warning(
             "system/connection %s write for %s failed: %s",
@@ -354,44 +395,91 @@ def write_connection_status(
     return result.hash if result.hash is not None else entity.compute_hash()
 
 
-def mark_connection_closed(
-    emit_pathway: "EmitPathway",
-    content_store: "ContentStore",
-    entity_tree: "EntityTree",
+def remove_connection_entry(
+    emit_pathway: EmitPathway,
+    content_store: ContentStore,
+    entity_tree: EntityTree,
     remote_identity_hash: bytes,
+    session: str = "",
     ctx: EmitContext | None = None,
     expected_hash: bytes | None = None,
 ) -> None:
-    """Flip an existing ``system/connection/{remote_hex}`` to ``closed``.
+    """**Remove** `system/connection/{peer_id}/{session}` at close — C-2.
 
-    Read-modify-write of the transition field only, preserving the
-    establish-time ``transport``/``address``/``established_at`` (§3.13:
-    "updated on close or failure"). No-op when no connection entity was
-    ever written (floor-only operation — ruling C).
+    ⛔ **This was `mark_connection_closed` and it FLIPPED the status to
+    `"closed"`.** C-2 removes both the value and the flip: *"it is written at
+    establishment and removed at close or failure … no closed entries are
+    kept"*, and *"`system/connection.status` loses `"closed"`, because no
+    closed entry exists to carry it."*
 
-    ``expected_hash`` is the §A1 no-clobber guard in CAS form: when given,
-    the flip happens only if the currently-bound entity is still the one
-    this closer wrote at establish. A re-established connection (which
-    wrote its own fresh ``active``) is left untouched by a stale closer's
-    teardown.
+    ⚠ **`expected_hash` is kept, and it is load-bearing for a different
+    reason now.** It was the §A1 no-clobber guard: do not flip an entry a
+    *re-established* connection had freshly written. With the path keyed by
+    session that collision is gone — two sessions have two paths — but the
+    guard still answers the case where **one** session's record was replaced
+    by a later write at the same key, and removing an entry you did not
+    write is strictly worse than failing to remove one you did: the first
+    makes a live session invisible, the second leaves a stale entry that
+    §4.10 (e) already bounds.
     """
     if not remote_identity_hash:
         return
     try:
-        uri = entity_tree.normalize_uri(connection_path(remote_identity_hash))
+        uri = entity_tree.normalize_uri(
+            connection_path(remote_identity_hash, session),
+        )
         h = entity_tree.get(uri)
         if h is None:
             return
         if expected_hash is not None and h != expected_hash:
             return
-        existing = content_store.get(h)
-        if existing is None or existing.data.get("status") == "closed":
-            return
-        data = dict(existing.data)
-        data["status"] = "closed"
-        entity = Entity(type="system/connection", data=data)
         if ctx is None:
             ctx = EmitContext.bootstrap()
-        emit_pathway.emit(connection_path(remote_identity_hash), entity, ctx)
+        emit_pathway.delete(uri, ctx)
     except Exception as e:
-        logger.warning("system/connection close transition failed: %s", e)
+        logger.warning("system/connection removal failed: %s", e)
+
+
+def remove_all_connection_entries(
+    emit_pathway: EmitPathway,
+    entity_tree: EntityTree,
+    remote_identity_hash: bytes,
+    ctx: EmitContext | None = None,
+) -> int:
+    """Remove **every** session entry for one peer. Returns the count.
+
+    For the operations whose subject is a *peer* rather than a session —
+    `network:release`, `network:close` — which end all of that peer's
+    sessions at once.
+
+    ⚠ **This exists because the path gained a session segment** (§3.13,
+    C-2). A caller that kept removing `system/connection/{peer_id}` by the
+    old key would unbind **nothing** and leave a live-looking record for
+    every session it had just closed — a silent no-op, which is the worst
+    failure shape available here: the operation reports success and the tree
+    keeps saying the peer is connected.
+    """
+    if not remote_identity_hash:
+        return 0
+    if ctx is None:
+        ctx = EmitContext.bootstrap()
+    prefix = entity_tree.normalize_uri(
+        f"{CONNECTION_PATH_PREFIX}/{remote_identity_hash.hex()}",
+    )
+    removed = 0
+    try:
+        for uri in list(entity_tree.list_prefix(prefix)):
+            emit_pathway.delete(uri, ctx)
+            removed += 1
+    except Exception as e:
+        logger.warning("system/connection subtree removal failed: %s", e)
+    return removed
+
+
+# ⚠ **`mark_connection_closed` is GONE** (C-2). It read-modify-wrote the
+# status field to `"closed"`, preserving the establish-time
+# `transport`/`address`/`established_at` — which was §3.13's own instruction
+# (*"updated on close or failure"*) until the proposal replaced it with a
+# removal. A peer that kept the flip would hold a durable record of every
+# stranger that ever connected, which is what *"a connection writes nothing
+# durable"* forbids.

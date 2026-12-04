@@ -862,6 +862,20 @@ def _reflection_endpoints_from_args(args: argparse.Namespace) -> list[str]:
 
 
 async def cmd_start(args: argparse.Namespace) -> None:
+    # §4.0: *"there is no plaintext mode: a protection that can be
+    # negotiated off is removed by whoever is on the path."* Refusing here
+    # rather than warning is the channel proposal's Q-2 ruling applied to our
+    # own flag surface — *"a sentence that lets one exist will be used for
+    # more than the local socket it was written for."*
+    if getattr(args, "session", True) is False:
+        print(
+            "ERROR: `--no-session` is refused. §4.0 admits no plaintext "
+            "mode, and the configuration-only outlet was deleted (channel "
+            "proposal §4.4, Q-2): a plaintext peer is non-conformant by "
+            "name.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     """Start a peer and listen for connections."""
     host, port_str = args.listen.rsplit(":", 1)
     port = int(port_str)
@@ -1584,6 +1598,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--identity", "-i",
         default="default",
         help="Identity name from ~/.entity/identities/ (default: 'default')",
+    )
+    # ⭐ **go asked each seat to NAME its session switch** so `peer-manager`
+    # can forward it (`-10-13-a` §4: *"rust told go `--session`; py has not
+    # named one"*). **This seat's switch is `--session`, matching rust's**,
+    # and it is **on by default** — because §4.0 is not optional: *"every
+    # connection begins with a key exchange … there is no plaintext mode."*
+    #
+    # ⚠ **There is no `--temporary-plaintext` here, and that is deliberate.**
+    # go carries one while its counterparts catch up, and the channel
+    # proposal rules on exactly that: *"a temporary plaintext mode that an
+    # implementation keeps while its peers catch up is **non-conformant by
+    # name**. It is not an outlet this document provides"* (§4.4, Q-2 ruled —
+    # the `0.8.3.26` configuration-only outlet is deleted). This peer has no
+    # plaintext path left to flag, so the switch exists only to let a harness
+    # state the mode explicitly, and `--no-session` refuses rather than
+    # silently serving plaintext.
+    start_parser.add_argument(
+        "--session",
+        dest="session",
+        action="store_true",
+        default=True,
+        help="Run the encrypted session (§4.0). On by default and the only "
+             "conformant mode; accepted so a harness can state it.",
+    )
+    start_parser.add_argument(
+        "--no-session",
+        dest="session",
+        action="store_false",
+        help="Refused. §4.0 admits no plaintext mode, and the "
+             "configuration-only outlet was deleted (channel proposal §4.4, "
+             "Q-2): a temporary plaintext mode is non-conformant by name.",
     )
     start_parser.add_argument(
         "--max-lifetime",

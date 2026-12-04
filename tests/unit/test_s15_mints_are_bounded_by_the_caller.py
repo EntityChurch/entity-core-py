@@ -367,6 +367,13 @@ def test_the_peers_own_registrations_carry_no_parent() -> None:
     If the builder's own registrations carried a `parent`, every built-in
     would depend on a capability that does not exist and the peer would
     refuse to dispatch anything.
+
+    ⚠ **Read off `system/subscription`, not `system/tree`, since B-2.** The
+    tree declares `max_scope` alone, and under F107 `max_scope` is not a
+    declaration of scope — so the tree has **no grant** to inspect. The
+    subscription handler declares an `internal_scope` (it presents its own
+    grant when dispatching `receive` at a subscriber's handler), so it is a
+    built-in whose grant exists and must still carry no `parent`.
     """
     from entity_core.peer import PeerBuilder
 
@@ -375,8 +382,15 @@ def test_the_peers_own_registrations_carry_no_parent() -> None:
         .with_all_handlers()
         .build()
     )
-    grant = peer._get_handler_grant("system/tree")
-    assert grant is not None
+    assert peer._get_handler_grant("system/tree") is None, (
+        "the tree declares only `max_scope`, which F107 rules is not a "
+        "declaration of scope — so it holds no grant (B-2)"
+    )
+    grant = peer._get_handler_grant("system/subscription")
+    assert grant is not None, (
+        "a built-in that declares an `internal_scope` must still hold a "
+        "grant; B-2 removes only the empty ones"
+    )
     assert "parent" not in grant, (
         "a built-in's own grant records a `parent`, but the peer registering "
         "its own handlers is not a mint at a caller's request"

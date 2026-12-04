@@ -51,9 +51,36 @@ def _read_status(peer: Peer, remote_kp: Keypair) -> Entity | None:
     return peer.content_store.get(h) if h is not None else None
 
 
+def _connection_paths(peer: Peer, remote_kp: Keypair) -> list[str]:
+    """Every `system/connection/{peer}/{session}` bound for this remote.
+
+    ⚠ **The path gained a session segment** (§3.13, C-2): *"two peers MAY
+    hold more than one session, so the entity is keyed by session, not by
+    peer."* A reader keyed by peer alone finds nothing — and finding nothing
+    is indistinguishable from the entity never having been written, which is
+    why this returns the list rather than one lookup.
+    """
+    prefix = peer.entity_tree.normalize_uri(
+        connection_path(_identity_hash(remote_kp)),
+    )
+    return list(peer.entity_tree.list_prefix(prefix))
+
+
 def _read_connection(peer: Peer, remote_kp: Keypair) -> Entity | None:
-    uri = peer.entity_tree.normalize_uri(connection_path(_identity_hash(remote_kp)))
-    h = peer.entity_tree.get(uri)
+    """The one connection entity for this remote, or ``None``.
+
+    Asserts there is at most one: these rows drive a single session, so two
+    would mean a record was left behind by a previous one — the leak C-2's
+    removal exists to prevent.
+    """
+    paths = _connection_paths(peer, remote_kp)
+    assert len(paths) <= 1, (
+        f"{len(paths)} `system/connection` entries for one remote: "
+        f"{paths} — C-2 removes an entry at close, so a second one is a leak"
+    )
+    if not paths:
+        return None
+    h = peer.entity_tree.get(paths[0])
     return peer.content_store.get(h) if h is not None else None
 
 
@@ -148,9 +175,13 @@ class TestConnectedOnEstablish:
 
                 # The status entity carries the §3.13 `connection` path ref.
                 status = _read_status(client, server_kp)
-                assert status.data.get("connection") == connection_path(
-                    _identity_hash(server_kp)
-                )
+                # The status entity's `connection` field is the session-keyed
+                # path (§3.13), and C-2 adds that it names the **live**
+                # session and is absent when none is live — so it never
+                # points at a removed entry.
+                assert client.entity_tree.normalize_uri(
+                    status.data.get("connection", ""),
+                ) in _connection_paths(client, server_kp)
             finally:
                 await client.stop()
                 await server.stop()
@@ -159,8 +190,8 @@ class TestConnectedOnEstablish:
 
     def test_responder_writes_connection_entity_and_close_transition(self):
         """Ruling C surface, responder end: `active` at authenticate-
-        complete, flipped to `closed` when the inbound connection ends —
-        establish-time fields preserved (read-modify-write)."""
+        complete, and the entry **removed** when the inbound connection ends
+        (C-2 — it read *"flipped to `closed`"* until the ruling)."""
         async def run():
             server_kp, client_kp = Keypair.generate(), Keypair.generate()
             server = _build_server(server_kp)
@@ -184,29 +215,54 @@ class TestConnectedOnEstablish:
                 # routable-looking value that routes nowhere, which §10 and
                 # `system/peer/status` would then consume as dialable.
                 assert conn_ent.data["address"] == ""
-                established_at = conn_ent.data["established_at"]
+                # `established_at` is still an establish-time field; what is
+                # gone is the *preservation* property (see the close note
+                # below), so the row holds its presence rather than binding a
+                # value nothing compares.
+                assert isinstance(conn_ent.data["established_at"], int)
 
                 # Responder status entity carries the path ref too.
                 status = _read_status(server, client_kp)
-                assert status.data.get("connection") == connection_path(
-                    _identity_hash(client_kp)
-                )
+                # The status entity's `connection` field is the session-keyed
+                # path (§3.13), and C-2 adds that it names the **live**
+                # session and is absent when none is live — so it never
+                # points at a removed entry.
+                assert server.entity_tree.normalize_uri(
+                    status.data.get("connection", ""),
+                ) in _connection_paths(server, client_kp)
 
-                # Drop the dialer: the responder's handler teardown flips
-                # the connection entity to closed (a transition write,
-                # preserving establish-time fields).
+                # ⭐ **C-2: the entry is REMOVED at close, not flipped.**
+                #
+                # This asserted a transition write to `status: "closed"`
+                # preserving the establish-time fields, which was §3.13's own
+                # instruction (*"updated on close or failure"*). The ruling
+                # replaces it: *"it is written at establishment and removed
+                # at close or failure … no closed entries are kept"*, and
+                # **`status` loses its `"closed"` value** because no closed
+                # entry exists to carry it.
+                #
+                # The reason is *"state follows the authority that caused
+                # it"*: the write is caused by any stranger's
+                # `authenticate`, so an entry that outlived the session
+                # would be a durable record of every stranger that ever
+                # connected — which *"a connection writes nothing durable"*
+                # forbids.
                 await client.stop()
-                closed = await _wait_for(
-                    lambda: (
-                        (c := _read_connection(server, client_kp)) is not None
-                        and c.data["status"] == "closed"
-                        and c
-                    ),
+                gone = await _wait_for(
+                    lambda: not _connection_paths(server, client_kp),
                     timeout=5.0,
                 )
-                assert closed, "responder never flipped system/connection to closed"
-                assert closed.data["established_at"] == established_at
-                assert closed.data["transport"] == "tcp"
+                assert gone, (
+                    "the responder kept a `system/connection` entry after the "
+                    "session ended; C-2 removes it"
+                )
+                # ⚠ **There is nothing left to compare fields on**, and that
+                # is the ruling rather than a gap: these two assertions
+                # existed because the flip was a read-modify-write and
+                # *preserving* `established_at`/`transport` was the property
+                # at risk. With the entry removed there is no surviving
+                # record for a careless rewrite to damage — the class of
+                # defect is gone rather than untested.
             finally:
                 await client.stop()  # idempotent; body may already have
                 await server.stop()
@@ -250,12 +306,17 @@ class TestSuspectOnTransportError:
                 # §A1: the dead conn was evicted so the next call re-dials.
                 assert server.peer_id not in client._remote_pool._connections
 
-                # Ruling C: the connection entity flipped to closed.
-                conn_ent = _read_connection(client, server_kp)
-                assert conn_ent is not None
-                assert conn_ent.data["status"] == "closed"
-                # Establish-time fields preserved on the close transition.
-                assert conn_ent.data["transport"] == "tcp"
+                # C-2: the connection entry is REMOVED, not flipped — so a
+                # transport failure leaves the tree saying nothing about the
+                # session rather than saying it is closed. The peer's status
+                # is where the *episode* is recorded (`suspect`,
+                # `transport-error`, `failing_since`), and that is the
+                # entity a consumer reads; `system/connection` describes a
+                # live session and now only ever exists while one is.
+                assert not _connection_paths(client, server_kp), (
+                    "a `system/connection` entry survived a transport "
+                    "failure; C-2 removes it on close OR failure"
+                )
             finally:
                 await client.stop()
 

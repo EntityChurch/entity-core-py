@@ -27,33 +27,27 @@ from urllib.parse import urlparse
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
     ConnectError,
-    connect_refusal,
-    create_connect_authenticate_execute,
-    create_connect_hello_execute,
-    verify_connect_authenticate_response,
 )
 from entity_core.peer.session import Session
+from entity_core.protocol.auth import create_authenticated_request
+from entity_core.protocol.bounds import Bounds
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import (
+    MAX_MESSAGE_SIZE,
+    FramingError,
+    admit_decoded_frame,
     classify_undecodable_frame,
     enforce_receive_depth_bound,
-    FramingError,
-    MAX_MESSAGE_SIZE,
-    admit_decoded_frame,
 )
 from entity_core.protocol.messages import (
     Execute,
     ExecuteResponse,
     ResourceTarget,
 )
-from entity_core.protocol.bounds import Bounds
-from entity_core.protocol.auth import create_authenticated_request
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
-    default_advertised_hash_formats,
     ecf_decode,
     ecf_encode,
-    negotiate_active_hash_format,
 )
 
 logger = logging.getLogger(__name__)
@@ -258,7 +252,7 @@ class HttpConnection:
         session_id: str | None = None,
         ssl_context: ssl.SSLContext | None = None,
         active_hash_format: int = ALG_ECFV1_SHA256,
-        envelope_ingest: "Callable[[Envelope], None] | None" = None,
+        envelope_ingest: Callable[[Envelope], None] | None = None,
     ) -> None:
         self.url = url
         self.keypair = keypair
@@ -324,149 +318,49 @@ class HttpConnection:
         expected_peer_id: str | None = None,
         *,
         ssl_context: ssl.SSLContext | None = None,
-        envelope_ingest: "Callable[[Envelope], None] | None" = None,
-    ) -> "HttpConnection":
-        """Open an HTTP-live connection: hello + authenticate handshake.
+        envelope_ingest: Callable[[Envelope], None] | None = None,
+    ) -> HttpConnection:
+        """⛔ **Live `http` has no conformant definition at `0.8.3.26`.**
 
-        Two POSTs:
-          1. CONNECT/hello — server returns hello response with their
-             peer_id + nonce and an ``X-Entity-Session`` header.
-          2. CONNECT/authenticate — server returns auth response with
-             our session capability.
+        This performed the two-POST handshake — `connect:hello` then
+        `connect:authenticate`, correlated by an `X-Entity-Session` header —
+        and both halves are gone with the fold:
 
-        Subsequent ``execute()`` calls POST authenticated EXECUTEs against
-        the same connection-id.
+        * §4.0: *"every connection begins with a key exchange, and nothing
+          crosses it in the clear … **there is no plaintext mode**"*, and a
+          POST per request is not a channel: there is no exchange to bind a
+          session proof to, so §4.6 has nothing to compare;
+        * `hello` is not an operation, and the nonce this handshake signed
+          does not exist.
+
+        **The cohort has ruled on it rather than left it open.**
+        `EXTENSION-NETWORK` §6.5.2c's live `http` is keystone's D-3 and
+        proposal B's **C-16**, and the ruling is *"theirs: both"* — the
+        channel proposal says a POST is not a channel, and the replay
+        proposal decides what a POSTed request may be (a **carried** request,
+        verified on its own signature). **The replay proposal is held by the
+        operator**, so this surface stays undefined until it resumes.
+
+        ⚠ **What still works over HTTP is the FETCH surface**, and §4.0 says
+        why in terms: *"a fetch that carries no EXECUTEs and whose every byte
+        verifies by content hash, or against a statement its owner signed, is
+        **not a connection**."* So published-root fetch and the poll client
+        are unaffected — they were never a session, which is the distinction
+        this refusal makes visible instead of leaving implied.
+
+        Raises:
+            ConnectError: always.
         """
-        bootstrap = cls(
-            url=url,
-            keypair=keypair,
-            session=None,  # type: ignore[arg-type] — bootstrap-only
-            capability=None,
-            capability_chain=None,
-            ssl_context=ssl_context,
-            # The bootstrap instance is what POSTs the handshake, so the sink
-            # has to be on IT — the returned connection is constructed after
-            # both responses have already been received.
-            envelope_ingest=envelope_ingest,
-        )
-
-        # Step 1: hello
-        hello_execute, our_nonce = create_connect_hello_execute(keypair)
-        hello_response_env = await bootstrap._post_envelope(
-            Envelope(root=hello_execute.to_entity())
-        )
-        hello_root = hello_response_env.root
-        if hello_root.get("type") != ExecuteResponse.TYPE:
-            raise ConnectError(
-                f"expected EXECUTE_RESPONSE hello, got {hello_root.get('type')}"
-            )
-        # Same seam, same gap, same fix as the TCP dialer — see the comment
-        # there. Two transports carrying one concern is the standing
-        # two-representations shape, and the half nobody drove was the half
-        # that had it: both got the authenticate seam right and both read the
-        # hello response as though a refusal could not arrive on it.
-        hello_response = ExecuteResponse.from_entity(hello_root)
-        if hello_response.status != 200:
-            raise connect_refusal("http connect hello failed", hello_response)
-
-        hello_data = hello_root.get("data", {})
-        hello_result = hello_data.get("result", {})
-        hello_result_data = hello_result.get("data", {})
-        their_peer_id = hello_result_data.get("peer_id", "")
-        their_nonce = hello_result_data.get("nonce", "")
-        if not their_peer_id or not their_nonce:
-            raise ConnectError("missing peer_id or nonce in hello response")
-        if expected_peer_id and their_peer_id != expected_peer_id:
-            raise ConnectError(
-                f"expected peer {expected_peer_id}, got {their_peer_id}"
-            )
-
-        # V7 v7.69 §4.5 — negotiate the active content_hash_format from the
-        # responder's advertised hello sets (same intersection both sides run).
-        our_hash_formats = default_advertised_hash_formats()
-        their_hash_formats = hello_result_data.get("hash_formats") or ["ecfv1-sha256"]
-        active_format = negotiate_active_hash_format(
-            our_hash_formats, their_hash_formats,
-        )
-        if active_format is None:
-            raise ConnectError(
-                f"no common hash format: ours {our_hash_formats}, "
-                f"theirs {their_hash_formats}",
-                code="incompatible_hash_format",
-            )
-
-        # Step 2: authenticate (sign their nonce)
-        auth_execute, signature_entity, identity_entity = (
-            create_connect_authenticate_execute(
-                keypair, their_nonce, algorithm=active_format,
-            )
-        )
-        auth_response_env = await bootstrap._post_envelope(
-            Envelope(
-                root=auth_execute.to_entity(),
-                included=[
-                    signature_entity.to_dict(),
-                    identity_entity.to_dict(),
-                ],
-            )
-        )
-        auth_root = auth_response_env.root
-        if auth_root.get("type") != ExecuteResponse.TYPE:
-            raise ConnectError(
-                f"expected EXECUTE_RESPONSE auth, got {auth_root.get('type')}"
-            )
-        response = ExecuteResponse.from_entity(auth_root)
-        if response.status != 200:
-            # Same extractor as the TCP dialer — the remote's code survives.
-            raise connect_refusal("http connect authenticate failed", response)
-
-        remote_peer_id, remote_public_key_bytes, token_hash = (
-            verify_connect_authenticate_response(
-                response.result,
-                auth_response_env,
-                our_nonce,
-                expected_peer_id,
-            )
-        )
-
-        capability: dict[str, Any] | None = None
-        capability_chain: list[dict[str, Any]] | None = None
-        if token_hash:
-            cap_dict = auth_response_env.find_included(token_hash)
-            if cap_dict:
-                capability = cap_dict
-                cap_data = cap_dict.get("data", {})
-                granter_hash = cap_data.get("granter")
-                cap_content_hash = cap_dict.get("content_hash")
-                chain_entities = []
-                cap_sig = auth_response_env.find_signature_for_target(
-                    cap_content_hash
-                )
-                if cap_sig:
-                    chain_entities.append(cap_sig)
-                if granter_hash:
-                    granter_identity = auth_response_env.find_included(
-                        granter_hash
-                    )
-                    if granter_identity:
-                        chain_entities.append(granter_identity)
-                if chain_entities:
-                    capability_chain = chain_entities
-
-        session = Session(
-            local_peer_id=keypair.peer_id,
-            remote_peer_id=remote_peer_id,
-            remote_public_key=remote_public_key_bytes,
-        )
-        return cls(
-            url=url,
-            keypair=keypair,
-            session=session,
-            capability=capability,
-            capability_chain=capability_chain,
-            session_id=bootstrap._session_id,
-            ssl_context=ssl_context,
-            active_hash_format=active_format,
+        raise ConnectError(
+            "live `http` carries no session: a POST per request is not a "
+            "secure channel (§4.0), `hello` is not an operation, and "
+            "`EXTENSION-NETWORK` §6.5.2c has no conformant definition at "
+            "0.8.3.26 (proposal B C-16 — the channel and replay proposals "
+            "own it, and the replay proposal is held). Use a TCP or "
+            "WebSocket connection, or the fetch surface, which is not a "
+            "connection.",
+            code="unsupported_operation",
+            status=501,
         )
 
     async def execute(
@@ -481,7 +375,7 @@ class HttpConnection:
         deliver_token_chain: list[dict[str, Any]] | None = None,
         capability_override: dict[str, Any] | None = None,
         capability_chain_override: list[dict[str, Any]] | None = None,
-        bounds: "Bounds | None" = None,
+        bounds: Bounds | None = None,
         included: list[dict[str, Any]] | None = None,
     ) -> ExecuteResponse:
         """POST an authenticated EXECUTE and return the EXECUTE-RESPONSE.

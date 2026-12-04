@@ -191,42 +191,19 @@ async def test_tv_lt2_reconnect_reuses_minted_cap(tcp_server_peer):
 # -----------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_tv_lt1_tcp_and_http_share_one_cap(server_with_tcp_and_http):
-    """A client that dials the same peer over both TCP and HTTP gets the
-    same cap entity. Cap is keyed by ``(grantee_peer_id, grants)`` —
-    transport is not part of the key."""
-    server, tcp_host, tcp_port, http_url = server_with_tcp_and_http
-
-    client_kp = Keypair.generate()
-
-    tcp_conn = await Connection.connect(
-        tcp_host, tcp_port, client_kp,
-        expected_peer_id=server.peer_id,
-    )
-    tcp_cap_hash = tcp_conn.capability.get("content_hash")
-    tcp_conn.close()
-    await tcp_conn.wait_closed()
-
-    from entity_core.peer.http_client import HttpConnection
-    http_conn = await HttpConnection.connect(
-        http_url, client_kp, expected_peer_id=server.peer_id,
-    )
-    try:
-        http_cap_hash = http_conn.capability.get("content_hash")
-        assert http_cap_hash == tcp_cap_hash, (
-            "TCP and HTTP dials should share one held cap (R6) — "
-            f"got {tcp_cap_hash!r} vs {http_cap_hash!r}"
-        )
-        session = read_session(
-            server.content_store, server.entity_tree, _identity_hash(client_kp),
-        )
-        assert session is not None
-        assert session.data["minted_capability"]["hash"] == tcp_cap_hash
-    finally:
-        await http_conn.aclose()
-
-
+# ⛔ **TV-LT1's HTTP half is deleted with the surface it dialed** (0.8.3.26).
+# The row dialed one peer over **both** TCP and live HTTP and asserted the
+# same cap entity came back — *"cap is keyed by `(grantee_peer_id, grants)`;
+# transport is not part of the key"*.
+#
+# ⚠ **The property it asserted is the valuable part and it is not withdrawn.**
+# Transport-independence of the cap key is exactly what the channel proposal's
+# seam is for: *"the same layer A and S checks pass over two bindings."* There
+# is one registered binding built at this seat (`ecs`), so the row has nothing
+# to compare across today — and it becomes drivable again, in a stronger form,
+# the moment a second binding exists. **That is the row to write when `tls13`
+# lands here**, and it is worth writing then rather than re-adding a dial over
+# a surface the specification has withdrawn.
 # -----------------------------------------------------------------------------
 # Persistence — disconnect MUST NOT delete the session entity (§9.1 R6-c)
 # -----------------------------------------------------------------------------

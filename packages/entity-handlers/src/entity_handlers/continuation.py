@@ -3022,9 +3022,40 @@ async def _handle_resume(
         ctx.bounds = ctx.bounds.copy()
         ctx.bounds.chain_depth = None
 
-    # Re-dispatch the original request
+    # ⭐ **`resume` dispatches under the RESUMER's presented capability —
+    # revision 15 ruling 3 (`EXTENSION-CONTINUATION` §3.7).**
+    #
+    # > *"Work a handler does **for a caller** runs on authority the caller
+    # > supplies, never on the handler's grant."*
+    #
+    # This read `ctx.execute(...)`, which authorizes with
+    # `ctx.handler_grant` — the continuation handler's own. That is the
+    # confused deputy in its purest form: the handler declares the whole
+    # dispatch space (§3.7), so resuming a suspended request re-ran it under
+    # the *handler's* authority rather than the authority of whoever asked
+    # for the resume. It was invisible while §6.2's default self-grant
+    # existed, because then every authority was the same authority.
+    #
+    # ⚠ **A resume is not an autonomous origination.** The suspended request
+    # had an author, and the resumer is a second party asking for it to
+    # continue; §5.2's *authority provenance* gives autonomous work the
+    # handler's declared grant, and this is not that. The resumer's
+    # capability is also what makes the resume **revocable** — withdraw the
+    # resumer's token and the resume stops working, which is the property
+    # S-15 rule 3 exists for.
+    #
+    # The caller's identity propagates with it, so the resumed dispatch is
+    # attributed to the resumer rather than to this peer (§6.8).
     try:
-        dispatch_result = await ctx.execute(target, operation, stored_params)
+        dispatch_result = await ctx.execute_with_capability(
+            target,
+            operation,
+            stored_params,
+            capability_data=ctx.caller_capability,
+            propagated_caller_capability=ctx.caller_capability,
+            propagated_author_peer_id=ctx.remote_peer_id,
+            propagated_author_identity_hash=ctx.author_identity_hash,
+        )
     except Exception as e:
         logger.error(f"Error re-dispatching suspended request to {target}: {e}")
         return _error_response(500, "dispatch_error", str(e))

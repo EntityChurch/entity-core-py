@@ -61,6 +61,7 @@ from entity_core.protocol.framing import (
     classify_undecodable_frame,
 )
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.session_helpers import open_established
 
 PORT = 19097
 
@@ -84,21 +85,24 @@ async def _send_raw(payload: bytes) -> ExecuteResponse | None:
     answer bytes a remote chose. Returns the decoded response, or ``None`` if
     the peer answered nothing at all (which §4.11 calls non-conformant).
     """
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+    # ⚠ **Over an ESTABLISHED SESSION** (0.8.3.26): §4.0 admits no plaintext
+    # frame and §4.11 scopes its coded-frame obligation to a session, so a
+    # bare socket would measure the channel refusing an invalid flight 1.
+    session, _first = await open_established("127.0.0.1", PORT)
     try:
-        writer.write(len(payload).to_bytes(4, "big") + payload)
-        await writer.drain()
-        header = await asyncio.wait_for(reader.readexactly(4), timeout=5)
-        body = await asyncio.wait_for(
-            reader.readexactly(int.from_bytes(header, "big")), timeout=5,
+        await session.send_raw(len(payload).to_bytes(4, "big") + payload)
+        body = await session.read_raw_frame(timeout=5.0)
+        assert body is not None, (
+            "the peer answered nothing; §4.11 forbids the silent drop on an "
+            "established session"
         )
         return ExecuteResponse.from_entity(cbor2.loads(body)["root"])
     except (TimeoutError, asyncio.IncompleteReadError):
         return None
     finally:
-        writer.close()
+        session.close()
         try:
-            await writer.wait_closed()
+            await session.stream.wait_closed()
         except Exception:
             pass
 
@@ -390,16 +394,15 @@ class TestP7TheDepthBound:
         next request works.
         """
         assert _pair(await _send_raw(_nest(5_000))) == (400, "invalid_request")
-        reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
+        session, _first = await open_established("127.0.0.1", PORT)
         try:
             follow_up = Execute.create(
                 uri=f"entity://{server_peer.peer_id}/system/status", operation="get",
             )
             from entity_core.protocol.envelope import Envelope
-            from entity_core.protocol.framing import recv_envelope, send_envelope
 
-            await send_envelope(writer, Envelope(root=follow_up.to_entity()))
-            response = ExecuteResponse.from_entity((await recv_envelope(reader)).root)
+            await session.send(Envelope(root=follow_up.to_entity()))
+            response = ExecuteResponse.from_entity((await session.recv()).root)
             # Pre-handshake, so the ANSWER is a refusal — what matters is that
             # the peer answered at all and on its own terms (§4.7's 401 arm),
             # not that it served the request.
@@ -408,8 +411,7 @@ class TestP7TheDepthBound:
                 f"got {response.status}"
             )
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await session.aclose()
 
     @pytest.mark.asyncio
     async def test_a_deep_frame_does_not_raise_RecursionError_anywhere(

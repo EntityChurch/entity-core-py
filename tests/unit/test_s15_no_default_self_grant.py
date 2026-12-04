@@ -72,26 +72,33 @@ def test_an_empty_or_absent_authority_admits_nothing(authority) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_a_handler_that_declares_nothing_gets_an_empty_grant() -> None:
-    """The default self-grant is gone, for an application handler too.
+def test_a_handler_the_peer_installs_itself_that_declares_nothing_gets_no_grant() -> None:
+    """**B-2, as split: no grant at all** — and this row has moved twice.
 
-    This was `handlers: ["*"]`, `operations: ["*"]`, `resources: ["/*/*"]` —
-    the whole local store, including the foreign-namespace regions it holds.
-    S-15's confused deputy is exactly this: an operator grants Alice
-    `system/handler:register` on `app/foo` and nothing else, she registers a
-    handler declaring no scope, and the peer runs her code under the default.
+    Before revision 14 a handler declaring nothing got the default
+    self-grant: `handlers: ["*"]`, `operations: ["*"]`,
+    `resources: ["/*/*"]` — the whole local store, including the
+    foreign-namespace regions it holds. Revision 14 made it an **empty**
+    grant. **B-2 removes the entity**, for a handler the peer installs
+    itself, because `SA-PY-90` showed the empty grants were byte-identical
+    and a revocation marker is keyed by hash: one `revoke` named all of
+    them.
+
+    A caller's `register` is the other half of the split and still writes
+    its grant — see
+    `test_s15_mints_are_bounded_by_the_caller.test_a_manifest_declaring_no_scope_gets_an_empty_grant`.
     """
     peer = (
         PeerBuilder().with_keypair(Keypair.generate())
         .with_handler("app/*", _noop)
         .build()
     )
-    grant = peer._get_handler_grant("app/*")
-    assert grant is not None, "the handler should still get a grant entity"
-    assert grant["grants"] == [], (
-        f"a handler declaring nothing got {grant['grants']} — under S-15 it "
-        "gets an empty grant, and its serve bound then admits nothing"
+    assert peer._get_handler_grant("app/*") is None, (
+        "the peer wrote an empty grant for its own no-scope handler — B-2 "
+        "says the entity does not exist, and §6.8 reads the absence as "
+        "admitting nothing"
     )
+    assert peer.entity_tree.get("system/capability/grants/app/*") is None
 
 
 def test_such_a_handlers_serve_bound_admits_nothing() -> None:
@@ -180,8 +187,19 @@ def test_every_handler_that_declares_nothing_shares_one_grant_hash() -> None:
     millisecond made a new token identical to a revoked one; here, declaring
     nothing makes every handler's authority identical to every other's.
 
-    This row asserts the **fact**, not that it is correct. It is the handle
-    for the finding.
+    ⭐ **Routed as `SA-PY-90`, ruled as B-2, and CLOSED by deletion.** The
+    collision cannot occur because the entity no longer exists: an own
+    handler with an empty scope gets no grant. The row is kept, inverted,
+    because *"the class is empty"* is the claim that has to stay true — a
+    later convenience that re-adds the empty grant for any reason brings the
+    marker collision back with it, and nothing else in the suite would say
+    so.
+
+    ⚠ **The inversion is not *"two hashes now differ"*.** That would pass
+    against a peer that gave each handler a distinguishing field, which was
+    the obvious fix and the wrong one — it keeps an entity that authorizes
+    nothing and makes `revoke` work by accident of a timestamp. The
+    assertion is that **neither grant exists**.
     """
     peer = (
         PeerBuilder().with_keypair(Keypair.generate())
@@ -189,11 +207,10 @@ def test_every_handler_that_declares_nothing_shares_one_grant_hash() -> None:
         .with_handler("app/two", _noop)
         .build()
     )
-    one = peer._get_handler_grant("app/one")
-    two = peer._get_handler_grant("app/two")
-    assert one is not None and two is not None
-    assert one["grants"] == [] and two["grants"] == []
-    # Same granter, same grantee, same (empty) grants. `created_at` is the
-    # only field that can differ, and two registrations in one build share a
-    # millisecond far more often than not.
-    assert one["granter"] == two["granter"] == one["grantee"]
+    assert peer._get_handler_grant("app/one") is None
+    assert peer._get_handler_grant("app/two") is None, (
+        "two no-scope handlers hold grants again; if they are byte-identical "
+        "one `revoke` names both, and SA-PY-90 is re-opened"
+    )
+    assert peer.entity_tree.get("system/capability/grants/app/one") is None
+    assert peer.entity_tree.get("system/capability/grants/app/two") is None

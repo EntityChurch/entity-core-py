@@ -29,15 +29,129 @@ if TYPE_CHECKING:
     from entity_core.peer.extensions import Extension
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
+    ADVERTISED_PROTOCOLS,
     CONNECT_URI,
+    DEFAULT_ADVERTISED_KEY_TYPES,
     IMPLEMENTED_CONNECT_OPERATIONS,
     ConnectError,
     ConnectState,
     _grants_fingerprint,
     handle_connect_authenticate,
-    handle_connect_hello,
 )
 from entity_core.handlers.context import ExecuteResult, HandlerContext
+from entity_core.protocol.first_frame import build_responder_first_frame
+from entity_core.protocol.session_transport import (
+    SessionStream,
+    SessionTransportError,
+)
+from entity_core.utils.ecf import default_advertised_hash_formats
+
+#: §4.10 (g) — *"bytes received before establishment (RECOMMENDED 64 KiB)"*,
+#: counted **from the first transport byte, the channel's own handshake
+#: included** (channel proposal §6, keystone F106). Finite and declared is
+#: the contract; the value is an informative default and a deployment MAY
+#: change it. 64 KiB covers both registered bindings' handshakes with room
+#: to spare: `ecs` spends 1,216 + 1,152 bytes plus the offer.
+PRE_ESTABLISHMENT_BYTE_BOUND = 64 * 1024
+
+#: §4.10 (f) — *"time from accept to a verified `authenticate` (RECOMMENDED
+#: 10 s)"*. Past it, close with no byte.
+#:
+#: ⚠ **What this bounds is a session nobody authenticates — NOT the number
+#: of proof attempts.** The nonce's consumption rule gave one attempt per
+#: issued challenge; with the nonce gone, the thing that bounds attempts is
+#: §4.2's *"a refused `authenticate` is answered, then the responder drains
+#: and closes"* — one attempt per **channel** — and then (h)'s handshake rate
+#: on the channels. This deadline governs the other shape: a caller that
+#: completes the channel, says nothing, and stays. Delete it and nothing
+#: bounds an unauthenticated session's lifetime.
+#:
+#: ⛔ This note read *"a caller may retry a proof as often as it likes, and
+#: what stops that being unbounded is this deadline together with (g)"* — a
+#: reading of §4.10 (f) that the §4.2 close contradicts, written while the
+#: close was unbuilt here. Two integration rows asserted the retry on the
+#: refused session and passed.
+PRE_AUTHENTICATION_DEADLINE_S = 10.0
+
+#: §4.10 (e) — *"concurrent sessions whose initiator is not yet
+#: authenticated"*, finite and declared. **SHOULD drop the oldest or a
+#: random one as the bound nears**; this peer drops the oldest, which is the
+#: choice that cannot be steered: dropping a random one lets an attacker
+#: raise the chance of evicting a specific honest handshake by opening more
+#: of its own.
+#:
+#: It is also what bounds the `system/connection` entry count, which is why
+#: C-2 can remove the retention rule and say *"the count is bounded by §4.10
+#: (e)'s session bounds."*
+UNAUTHENTICATED_SESSION_BOUND = 64
+
+#: §4.10 (h) — *"handshakes begun per second, SHOULD also per source"*.
+#: `connect:renew` counts against it and is refused **429 `rate_limited`**
+#: past it (§4.4).
+#:
+#: ⚠ **The two limbs are not the same check, and only one of them can refuse
+#: a conformant caller.** The global limb protects this peer; the per-source
+#: limb is what stops one source consuming the global budget. Implementing
+#: the global alone makes a single noisy source a denial of service against
+#: every other, which is the shape §4.10 (c) hands to an external admission
+#: layer — but (h) is a MUST here, so both limbs are bound.
+#: ⚠ **The VALUES are chosen so that legitimate use is never the thing they
+#: refuse**, and they were set an order of magnitude lower first. §4.10 is
+#: explicit that *"values are informative recommended defaults, not normative
+#: constants"* and that the contract is *"enforce a finite **declared** bound
+#: and reject over-limit cleanly while continuing to serve — never pick this
+#: number."*
+#:
+#: ⛔ **A tight per-source bound breaks the conformance harness, and that is
+#: not a hypothetical**: a validator opens one connection per check, in
+#: sequence, from one address — so `8/s` refused a row that drives one
+#: handshake per registered handler, and it refused it with a connection
+#: reset. A bound whose first victim is the instrument that measures
+#: conformance is a bound set wrong, and the failure reads as a defect in the
+#: peer rather than as a policy.
+#:
+#: The purpose is to stop a **flood**, so the numbers are sized to admit any
+#: plausible honest burst and still bound the work an attacker can cause:
+#: each refused handshake costs a `monotonic()` and a scan, while an admitted
+#: one costs an ML-KEM encapsulation.
+HANDSHAKES_PER_SECOND = 512
+HANDSHAKES_PER_SECOND_PER_SOURCE = 128
+
+#: §4.2's drain after a **refused** `authenticate`, and §4.0's *"a drain MAY
+#: be cut off after a declared deadline"*. Far below the 30 s §4.0
+#: recommends, because that recommendation is for a drain that still owes
+#: answers to admitted requests and this one owes none: the only thing it
+#: waits for is bytes already in flight behind the refusal.
+#:
+#: ⚠ **A drain whose length the refused caller chooses is a pre-authenticated
+#: session with no deadline**, which is what §4.10 (e) and (f) exist to stop —
+#: so it is declared here rather than left to *"until the peer stops
+#: sending"*.
+REFUSED_DRAIN_S = 0.25
+
+
+def _handshake_source(observed_address: str | None) -> str:
+    """§4.10 (h)'s *"per source"* key: the host, without the port.
+
+    ⚠ **The port must come off, and that is the whole of this function.**
+    An accepted connection's source port is ephemeral and different every
+    time, so a window keyed by `host:port` counts every handshake as its own
+    source and the per-source limb never fires — a bound that is present,
+    declared, measured green by its own unit row, and enforcing nothing.
+    """
+    return (observed_address or "").rsplit(":", 1)[0]
+
+
+class _EndSessionWithNoFrame(Exception):
+    """§4.2's disposition for a pre-establishment frame that is not
+    `authenticate`: *"anything else ends the session with no frame."*
+
+    An exception rather than a return, because the decision is taken deep in
+    the connect branch and the **only** conformant action is at the message
+    loop: stop reading, write nothing. A return value would have to be
+    threaded through two layers that both have an `await send_envelope` in
+    them, and the one thing this must not do is answer.
+    """
 from entity_core.handlers.registry import HandlerRegistry
 from entity_core.peer.published_root import (
     PUBLISHER_HANDLER_PATTERN,
@@ -801,6 +915,16 @@ class ReentryChannel:
             capability,
             capability_chain,
             algorithm=self.active_hash_format,
+            # §3.2: `audience` is required with `author`, and for a
+            # peer-relative uri it is the RECEIVING peer (§4.3) — a fact
+            # only this side holds.
+            # The reentry channel originates back to the peer that dialed
+            # us, so the audience is that peer — read off the connection
+            # state this channel was built for.
+            audience=(
+                self.conn_state.session.remote_peer_id
+                if self.conn_state.session else None
+            ),
         )
         envelope = auth_request.to_envelope()
         if included:
@@ -993,6 +1117,12 @@ class Peer:
 
         # Extensions list
         peer._extensions: list[Extension] = []
+        #: §4.10 (h)'s sliding window: `(monotonic, source)` per handshake
+        #: begun in the last second.
+        peer._handshake_starts: list[tuple[float, str]] = []
+        #: §4.10 (e)'s set of sessions whose initiator is not yet
+        #: authenticated, oldest first.
+        peer._unauthenticated: list[Any] = []
 
         # Register handlers from builder state and process protocols
         type_providers = []
@@ -1127,6 +1257,10 @@ class Peer:
         peer._bootstrap_peer_authority(
             state.owner_identity_hash, state.seed_policy,
         )
+
+        # ⭐ **C-2: `system/connection` is NEVER PERSISTED — a peer holds no
+        # entry at boot.** See :meth:`_sweep_stale_connection_entries`.
+        peer._sweep_stale_connection_entries()
 
         # PROPOSAL-PEER-ISSUED-REGISTRY-BACKEND §2: pin each declared registry
         # — the trust root AND the §4 chain entry that makes it consulted.
@@ -1281,6 +1415,41 @@ class Peer:
             # reaches; see `builder.py`.
             grants = internal_scope if internal_scope else []
 
+            # ⭐ **B-2, as split (proposal B DRAFT 3): a handler the peer
+            # installs ITSELF whose grant scope is empty receives NO
+            # GRANT.** Revision 14 made it an empty grant; B-2 removes the
+            # entity.
+            #
+            # ⛔ **Our own `SA-PY-90` is why.** With no default self-grant,
+            # every built-in that declares nothing minted a grant whose
+            # bytes were **identical** to its neighbours' — same empty
+            # `grants`, same granter, same grantee — so the entity has one
+            # content hash, and **a revocation marker is keyed by hash**.
+            # One `revoke` therefore named every no-scope handler on the
+            # peer at once. *"An entity that authorizes nothing and exists
+            # only to be identical to its neighbours is state without a
+            # job."*
+            #
+            # ⚠ **The absence must admit exactly what the empty grant
+            # admitted, or this trades a marker collision for a fail-open.**
+            # §6.8 reads it as admitting nothing, and at this seat that
+            # holds by construction: `check_path_permission` answers `False`
+            # for a non-dict authority, for `{}` and for `{"grants": []}`
+            # alike, and `_resolve_handler_grant` returns `(None, None)` for
+            # an absent grant — the same refusal with no code, not a
+            # bypass. go's own serve-bound check read a *nil* bound as
+            # *"none populated"* and applied no ceiling, which is this
+            # mistake in the other direction.
+            #
+            # **F107: `max_scope` does not count as a declaration.** It is
+            # the serve bound, unsigned, intersected with the caller's
+            # capability, and it never enters the grant — so `system/tree`,
+            # which declares `max_scope` alone, gets **no grant** and its
+            # serve bound is its `max_scope`. go and M1 had read this two
+            # ways and the wire cannot tell; the ruling is go's.
+            if not grants:
+                continue
+
             grant_dicts = [g.to_dict() for g in grants]
             grant_entity, signature_entity, _ = build_signed_handler_grant(
                 self.keypair, grant_dicts,
@@ -1360,6 +1529,40 @@ class Peer:
             self.emit_pathway.emit(
                 f"system/capability/policy/{key}", entry_entity, ctx,
             )
+
+    def _sweep_stale_connection_entries(self) -> int:
+        """Remove every `system/connection` entry. Returns the count — C-2.
+
+        > *"It is written at establishment and removed at close or failure,
+        > and it is **never persisted: a peer holds no `system/connection`
+        > entry at boot** (a crash is a failure no close runs for)."*
+
+        ⚠ **The parenthesis is the whole reason this exists.** Removal at
+        close covers an orderly shutdown; a **crash** runs no close, so a
+        peer restarting from a durable tree would come up claiming live
+        sessions it does not have — and §3.13's consumers read this entity
+        as *"active session state"*. Construction is the only moment this
+        peer knows it holds no sessions at all, which is why the sweep is
+        here and not on a timer.
+        """
+        from entity_core.peer.liveness import CONNECTION_PATH_PREFIX
+        from entity_core.storage.emit import EmitContext
+
+        stale = list(
+            self.entity_tree.list_prefix(
+                self.entity_tree.normalize_uri(CONNECTION_PATH_PREFIX),
+            ),
+        )
+        if not stale:
+            return 0
+        ctx = EmitContext.bootstrap()
+        for uri in stale:
+            self.emit_pathway.delete(uri, ctx)
+        logger.info(
+            "[boot] removed %d stale `system/connection` entries — C-2: none "
+            "is persisted, and a crash runs no close", len(stale),
+        )
+        return len(stale)
 
     def _ensure_local_identity_in_store(self) -> None:
         """Persist the local peer's identity entity so its content hash
@@ -1449,14 +1652,28 @@ class Peer:
         # one-hour token leaves a permanent handler, and revoking the token
         # leaves the handler running."*
         #
-        # ⚠ **Order matters, and it is K-38's.** The parent is checked first,
-        # so a handler whose registrant's token was revoked answers `403
-        # capability_revoked` rather than being refused on its own (valid)
-        # interval. Unresolvable is treated as revoked — a chain whose
-        # ancestry cannot be read cannot be shown to be unrevoked (S-7's
-        # `is_revoked`, same arm). **go holds F99 open** on whether these are
-        # the right codes; we follow K-38 as go and M1 do, so the cohort is
-        # not split on an unruled point.
+        # ⭐ **F99 is RULED (revision 15 ruling 2): landed §6.8 stands, so
+        # this refusal is `403 permission_denied`.** K-38 is corrected and
+        # no core text changed.
+        #
+        # **Why the parent-link codes are wrong here, said precisely so
+        # nobody splits it the other way** (go's own wording): the
+        # parent-link codes — `capability_revoked`, `capability_expired` —
+        # still apply when the **caller's presented chain** fails (§5.2
+        # steps 4–5). `permission_denied` is for the **executing handler's
+        # own** grant, when that grant or its `parent` is not valid. The
+        # distinction is whose credential failed, and the caller's remedy
+        # differs: *re-authenticate with a fresh token* versus *this
+        # handler cannot act at all, and nothing you present will change
+        # that.*
+        #
+        # ⚠ **Order still matters, and it is still K-38's.** The parent is
+        # checked before the grant's own interval, so the refusal is
+        # attributed to the registrant's authority rather than to a grant
+        # that is itself perfectly valid. Unresolvable is treated as
+        # revoked — a chain whose ancestry cannot be read cannot be shown to
+        # be unrevoked (S-7's `is_revoked`, same arm). What the ruling
+        # changed is the code, not the sequence.
         #
         # ⚠ **Read from DURABLE state, never from a request view.** The grant
         # is persisted and so is its parent chain (S-10's *"a handler that
@@ -1477,7 +1694,7 @@ class Peer:
                     "Handler grant for %s names an unresolvable `parent`: "
                     "treated as revoked (S-15 rule 3)", handler_pattern,
                 )
-                return None, "capability_revoked"
+                return None, "permission_denied"
             if is_revoked(
                 parent_entity.to_dict(),
                 DefaultRevocationContext(
@@ -1487,20 +1704,20 @@ class Peer:
             ):
                 logger.warning(
                     "Handler grant for %s: the capability it was minted "
-                    "under is revoked (S-15 rule 3, K-38 "
-                    "`capability_revoked`)", handler_pattern,
+                    "under is revoked (S-15 rule 3; F99 `permission_denied`)",
+                    handler_pattern,
                 )
-                return None, "capability_revoked"
+                return None, "permission_denied"
             ok, _reason = temporal_validity(
                 parent_entity.data, int(time.time() * 1000),
             )
             if not ok:
                 logger.warning(
                     "Handler grant for %s: the capability it was minted "
-                    "under is expired or not yet valid (S-15 rule 3, K-38 "
-                    "`capability_expired`)", handler_pattern,
+                    "under is expired or not yet valid (S-15 rule 3; F99 "
+                    "`permission_denied`)", handler_pattern,
                 )
-                return None, "capability_expired"
+                return None, "permission_denied"
 
         return grant_entity.data, None
 
@@ -2866,6 +3083,225 @@ class Peer:
         # `_key_has_authority_here`, `_key_has_bound_statements` and
         # `_end_sessions_for_key` all go with it.
 
+    async def _establish_channel(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        conn_state: PeerConnectionState,
+    ) -> SessionStream:
+        """§4.0's responder side: read flight 1, answer flight 2, wrap.
+
+        ⛔ **Every failure here is a CLOSE WITH NO BYTE**, and the list in
+        §4.0 is exhaustive because each member is a distinct parser state: a
+        wrong prefix, `n` outside 1–16, a bad or duplicate suite name, a
+        truncated offer, an `M1` of the wrong length under a supported
+        `offer[0]`, and a failed FIPS 203 §7.2 check. The caller turns any
+        exception into that close — which is why this method raises rather
+        than answering.
+
+        ⚠ **Under an UNSUPPORTED `offer[0]` the responder must skip `M1` by
+        its `len16`** and answer a retry or `0xFF`, rather than refusing the
+        stream. That is the one arm where a responder keeps reading after a
+        value it cannot use, and it exists so a peer offering a newer suite
+        first gets told which of its offers to fall back to instead of a
+        bare close.
+
+        **§4.10 (g) counts from the FIRST TRANSPORT BYTE, the channel's own
+        handshake included** (channel proposal §6 / keystone F106): the two
+        spike peers counted two ways, and counting from the first byte is
+        what makes the bound mean the same thing to a responder under every
+        binding. 64 KiB covers both registered handshakes.
+        """
+        from entity_core.channel import DEFAULT_CHANNEL
+        from entity_core.channel.ecs import (
+            ECS_MAGIC,
+            M1_BYTES,
+            EcsError,
+            EcsHandshake,
+            parse_offer,
+            select_suite,
+        )
+        from entity_core.protocol.session_transport import (
+            SessionStream,
+        )
+
+        budget = PRE_ESTABLISHMENT_BYTE_BOUND
+
+        async def _take(count: int) -> bytes:
+            nonlocal budget
+            budget -= count
+            if budget < 0:
+                raise EcsError(
+                    f"more than {PRE_ESTABLISHMENT_BYTE_BOUND} bytes received "
+                    f"before establishment (§4.10 (g)); closing with no byte",
+                )
+            return await reader.readexactly(count)
+
+        # `"ECS" 0x01 ‖ n`, then `n` length-prefixed names. The count has to
+        # be read before the names can be, which is why the offer is parsed
+        # incrementally rather than by one `readexactly`.
+        head = await _take(5)
+        if bytes(head[:3]) != ECS_MAGIC:
+            raise EcsError("stream does not begin with the `ECS` prefix")
+        count = head[4]
+        if not 1 <= count <= 16:
+            raise EcsError(f"offer declares {count} suites, outside 1–16")
+        body = bytearray()
+        for _ in range(count):
+            length_byte = await _take(1)
+            body += length_byte
+            body += await _take(length_byte[0])
+        offer = bytes(head) + bytes(body)
+        suites = parse_offer(offer)
+
+        index = select_suite(suites)
+        m1_len = int.from_bytes(await _take(2), "big")
+        if index < 0:
+            # No offered suite is supported: `0xFF`, then close. The `M1`
+            # bytes are skipped so the refusal is answered rather than
+            # being a desynchronized read.
+            await _take(m1_len)
+            writer.write(b"\xff")
+            await writer.drain()
+            raise EcsError(
+                f"no offered suite is supported: {[s.decode() for s in suites]}",
+            )
+        if index != 0:
+            # A suite we support, but not the one offered first: §4.0's
+            # retry. The initiator re-sends `M1′` under `offer[k]` with
+            # fresh ephemerals, and the prologue becomes `P ‖ k`.
+            await _take(m1_len)
+            writer.write(bytes([index]))
+            await writer.drain()
+            m1_len = int.from_bytes(await _take(2), "big")
+            handshake = EcsHandshake(
+                initiator=False, offer=offer, retry_k=index,
+            )
+        else:
+            handshake = EcsHandshake(initiator=False, offer=offer)
+
+        if m1_len != M1_BYTES:
+            raise EcsError(
+                f"M1 is {m1_len} bytes, not {M1_BYTES} (§4.0 *Lengths*)",
+            )
+        handshake.read_m1(await _take(m1_len))
+
+        m2 = handshake.write_m2()
+        writer.write(b"\x00" + len(m2).to_bytes(2, "big") + m2)
+        await writer.drain()
+
+        conn_state.connect.binding = handshake.binding
+        conn_state.connect.channel = DEFAULT_CHANNEL
+        return SessionStream(reader, writer, handshake)
+
+    def _drop_unauthenticated(self, conn_state: PeerConnectionState) -> None:
+        """Discharge ``conn_state`` from §4.10 (e)'s set. Idempotent.
+
+        ⛔ **THE LEAK THIS CLOSES SATURATED THE BOUND AND THEN KILLED LIVE
+        SESSIONS.** (e) counts *"concurrent sessions whose initiator is not
+        yet authenticated"*, so every exit from the pre-authentication period
+        has to discharge the entry — and two of them did not: the channel
+        refusal and the failed first frame both popped `_live_sessions` and
+        returned, leaving the entry behind **forever**. A refused channel is
+        the single most common thing a hostile or a probing caller does, so
+        the set filled with dead entries, `len > bound` became permanently
+        true, and from then on *every* accepted connection evicted the oldest
+        **live** one.
+        Measured against the cohort validator: 133 channel refusals, and 199
+        live connections dropped by a bound meant to drop pre-authentication
+        strangers.
+        **A bound whose own bookkeeping leaks is worse than no bound** — it
+        refuses honest callers at a rate set by how often it is attacked.
+        """
+        try:
+            self._unauthenticated.remove(conn_state)
+        except ValueError:
+            pass
+
+    async def _drain_refused_authenticate(self, reader: Any, who: str) -> None:
+        """§4.2's drain: read and discard what was pipelined, then return.
+
+        > *"A refused `authenticate` is answered, then the responder drains
+        > and closes; EXECUTEs pipelined behind it are discarded, never
+        > admitted."*
+
+        ⚠ **Bounded, and the bound is declared** (`REFUSED_DRAIN_S`): a
+        drain a refused stranger controls the length of is a pre-auth
+        session with no deadline, which is the thing §4.10 (e)/(f) exist to
+        stop. §4.0 allows a drain to be *"cut off after a declared
+        deadline"*, and this one is much shorter than the 30 s it
+        recommends because nothing here is admitted — the only thing being
+        waited for is bytes already on the wire.
+        """
+        deadline = time.monotonic() + REFUSED_DRAIN_S
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(recv_envelope(reader), timeout=remaining)
+            except Exception:
+                # End of stream, a timeout, or anything unreadable: the
+                # drain is over either way, and **none of it is answered**.
+                return
+            logger.debug(
+                "[conn-rx] peer=%s discarding a frame pipelined behind a "
+                "refused `authenticate` (§4.2)", who,
+            )
+
+    def _handshake_rate_admit(self, source: str) -> bool:
+        """§4.10 (h) — is one more handshake admissible from ``source`` now?
+
+        **One derivation, two callers**: the accept path and
+        `connect:renew`, because §4.10 (h) says *"`connect:renew` counts
+        against it"*. A second window beside this one would make the bound
+        mean two different things depending on which door the work came
+        through, and the door a flood uses is the attacker's choice.
+
+        ⚠ **The callers differ only in the REFUSAL, and that asymmetry is
+        the spec's.** At accept nothing is authenticated, so the bound
+        *"closes with no byte"* — there is nothing an answer could be
+        authenticated as. `renew` arrives on an established session, so it
+        is answered: *"refused **429 `rate_limited`**"*. One counter, two
+        dispositions.
+
+        Admitting is what appends, so a refused handshake costs a
+        `monotonic()` and a scan rather than an entry — a flood cannot grow
+        the window it is measured against.
+
+        ⚠ **It logs WHICH limb refused, and that is not decoration.** The
+        first version logged one `reason=handshake_rate` for both, and a run
+        that refused 137 handshakes could not say whether a deployment should
+        raise the global number or the per-source one — the two have
+        completely different meanings (*this peer is saturated* versus *one
+        caller is noisy*), and a bound you cannot tune from its own log is
+        tuned by guessing.
+        """
+        now = time.monotonic()
+        self._handshake_starts = [
+            (t, src) for (t, src) in self._handshake_starts if now - t < 1.0
+        ]
+        if len(self._handshake_starts) >= HANDSHAKES_PER_SECOND:
+            logger.info(
+                "[rate] §4.10 (h) GLOBAL limb refused: %d handshakes in the "
+                "last second, bound %d (source=%s)",
+                len(self._handshake_starts), HANDSHAKES_PER_SECOND, source,
+            )
+            return False
+        from_source = sum(
+            1 for (_t, src) in self._handshake_starts if src == source
+        )
+        if from_source >= HANDSHAKES_PER_SECOND_PER_SOURCE:
+            logger.info(
+                "[rate] §4.10 (h) PER-SOURCE limb refused: %d handshakes "
+                "from %s in the last second, bound %d (global %d/%d)",
+                from_source, source, HANDSHAKES_PER_SECOND_PER_SOURCE,
+                len(self._handshake_starts), HANDSHAKES_PER_SECOND,
+            )
+            return False
+        self._handshake_starts.append((now, source))
+        return True
+
     async def _handle_connection(
         self,
         reader: asyncio.StreamReader,
@@ -2904,6 +3340,140 @@ class Peer:
         # drain them on close (and so the GC doesn't reap them mid-run).
         pending_handlers: set[asyncio.Task[None]] = set()
 
+        # ------------------------------------------------------------------
+        # ⭐ **§4.10 (e), (f) and (h) — THE PRE-AUTHENTICATION BOUNDS**, each
+        # *"finite and declared; past each, close with no byte"*.
+        #
+        # They are taken **at accept**, before the channel's own exchange,
+        # because (g) *"counts every byte received from the first transport
+        # byte, the channel's own handshake included"* (channel proposal §6,
+        # keystone F106) — and a bound applied after the exchange would let
+        # an attacker spend the exchange's 2.4 KB and its KEM arithmetic for
+        # free. **The whole point of these bounds is the work before
+        # authentication**, so they have to precede it.
+        # ------------------------------------------------------------------
+        source = _handshake_source(conn_state.observed_address)
+        if not self._handshake_rate_admit(source):
+            # §4.10 (h). No byte: nothing has been authenticated, so there is
+            # nothing an answer could be authenticated as — and `429
+            # rate_limited` is the code for a `renew` on an **established**
+            # session, which this is not.
+            logger.info(
+                "[conn-close] peer=<pre-channel> reason=handshake_rate "
+                "source=%s — §4.10 (h), closing with no byte", source,
+            )
+            self._live_sessions.pop(id(conn_state), None)
+            writer.close()
+            return
+
+        # §4.10 (e): drop the OLDEST unauthenticated session as the bound
+        # nears, which is the arm an attacker cannot steer — see the
+        # constant's note.
+        self._unauthenticated.append(conn_state)
+        while len(self._unauthenticated) > UNAUTHENTICATED_SESSION_BOUND:
+            victim = self._unauthenticated.pop(0)
+            victim_writer = self._live_sessions.get(id(victim), (None, None))[1]
+            if victim_writer is not None:
+                # ⚠ **`established` in this line should always read `False`**,
+                # and it is printed because the first build could not say.
+                # (e) counts the un-authenticated, so an established session
+                # in this set is the discharge failing — and the symptom
+                # (sessions dying under load) is indistinguishable from the
+                # bound working as designed unless the line says which.
+                logger.info(
+                    "[conn-close] peer=<pre-auth> reason=unauthenticated_"
+                    "session_bound — §4.10 (e), oldest of %d dropped "
+                    "(bound %d, established=%s)",
+                    len(self._unauthenticated) + 1,
+                    UNAUTHENTICATED_SESSION_BOUND,
+                    victim.connect.is_complete,
+                )
+                try:
+                    victim_writer.close()
+                except Exception:  # noqa: BLE001 — teardown races a reset
+                    pass
+
+        # ------------------------------------------------------------------
+        # §4.0 — THE CHANNEL, BEFORE ANYTHING ELSE. *"Every connection
+        # begins with a key exchange, and nothing crosses it in the clear:
+        # there is no plaintext mode, because a protection that can be
+        # negotiated off is removed by whoever is on the path."*
+        #
+        # Every refusal in this block is **a close with no byte** (§4.0,
+        # §4.11 *Inside a session*): before the responder's first frame has
+        # been sent no frame can be authenticated, so there is nothing a
+        # coded answer could be authenticated as.
+        # ------------------------------------------------------------------
+        try:
+            session_stream = await self._establish_channel(
+                reader, writer, conn_state,
+            )
+        except Exception as exc:
+            logger.info(
+                "[conn-close] peer=<pre-channel> reason=channel_refused "
+                "exc=%s msg=%s", type(exc).__name__, exc,
+            )
+            self._live_sessions.pop(id(conn_state), None)
+            self._drop_unauthenticated(conn_state)
+            writer.close()
+            return
+
+        try:
+            # §4.1 — *"immediately after `M2` the responder sends its first
+            # frame"*, unprompted: its `hello`, its identity, its proof over
+            # this channel's binding, and the signature. It answers no
+            # request and receives no response.
+            await send_envelope(
+                session_stream,
+                build_responder_first_frame(
+                    self.keypair,
+                    conn_state.connect.binding,
+                    channel=conn_state.connect.channel,
+                    protocols=list(ADVERTISED_PROTOCOLS),
+                    hash_formats=default_advertised_hash_formats(),
+                    key_types=list(DEFAULT_ADVERTISED_KEY_TYPES),
+                    now_ms=int(time.time() * 1000),
+                ),
+            )
+            await session_stream.drain()
+        except Exception as exc:
+            logger.info(
+                "[conn-close] peer=<pre-auth> reason=first_frame_failed "
+                "exc=%s msg=%s", type(exc).__name__, exc,
+            )
+            self._live_sessions.pop(id(conn_state), None)
+            self._drop_unauthenticated(conn_state)
+            writer.close()
+            return
+
+        # §4.10 (f) — *"time from accept to a verified `authenticate`
+        # (RECOMMENDED 10 s)"*. A task rather than a read timeout, because
+        # the deadline is on the **whole** pre-authentication period, not on
+        # any one read: a caller that sends a byte every nine seconds would
+        # defeat a per-read timeout and is exactly the shape this bounds.
+        async def _authentication_deadline() -> None:
+            try:
+                await asyncio.sleep(PRE_AUTHENTICATION_DEADLINE_S)
+            except asyncio.CancelledError:
+                return
+            if not conn_state.connect.is_complete:
+                logger.info(
+                    "[conn-close] peer=<pre-auth> reason=authentication_"
+                    "deadline after %.0fs — §4.10 (f), closing with no byte",
+                    PRE_AUTHENTICATION_DEADLINE_S,
+                )
+                try:
+                    session_stream.close()
+                except Exception:  # noqa: BLE001 — teardown races a reset
+                    pass
+
+        deadline_task = asyncio.ensure_future(_authentication_deadline())
+
+        # From here the loop reads and writes the §1.6 frame stream through
+        # the channel. Nothing below this line knows which binding it is.
+        reader = writer = session_stream  # type: ignore[assignment]
+        self._live_sessions[id(conn_state)] = (conn_state, session_stream)
+
         try:
             # Message loop - connect is handled inline
             while True:
@@ -2915,6 +3485,38 @@ class Peer:
                 # leaving the other side with a bare broken-pipe.
                 try:
                     envelope = await recv_envelope(reader)
+                except SessionTransportError as exc:
+                    # ⭐ **§4.0: a malformed or undecryptable transport
+                    # message ENDS THE SESSION WITH NO BYTE SENT** — *"an
+                    # unknown type, a `CLOSE` with a body or not on a frame
+                    # boundary, anything after `CLOSE` in that direction …
+                    # nothing the receiver could send would be authenticated
+                    # as an answer."*
+                    #
+                    # ⛔ **This peer answered `400 invalid_request` to all of
+                    # them**, because the generic handler below treats any
+                    # read failure as a frame-level refusal and §4.11 owes a
+                    # coded frame for those. A malformed transport message is
+                    # one layer lower: §4.11's class is *frames*, and a
+                    # message that fails to decrypt or breaks the session's
+                    # own grammar never produced one. The arm has to sit
+                    # **above** the generic one, which is the whole reason it
+                    # is a distinct exception type rather than a flag.
+                    #
+                    # Found by a row driving a `CLOSE` on a half-written
+                    # frame (`SA-PY-91`'s neighbourhood): the peer answered,
+                    # and an answer there is a frame authenticated under keys
+                    # whose session the sender has just broken.
+                    who = (
+                        conn_state.session.remote_peer_id[:8]
+                        if conn_state.session else "<pre-connect>"
+                    )
+                    logger.info(
+                        "[conn-close] peer=%s reason=malformed_transport_"
+                        "message exc=%s msg=%s — §4.0: no byte is sent",
+                        who, type(exc).__name__, exc,
+                    )
+                    break
                 except asyncio.IncompleteReadError:
                     who = (
                         conn_state.session.remote_peer_id[:8]
@@ -2955,6 +3557,35 @@ class Peer:
                     # admitted. §4.11 (0.8.2.25) is the normative home for
                     # that narrow seam and states the obligation for the whole
                     # pre-admission class.
+                    # ⭐ **§4.11's obligation is SCOPED TO AN ESTABLISHED
+                    # SESSION now** (0.8.3.26, *Inside a session*): *"this
+                    # section's coded-frame obligation applies on an
+                    # established session, and to `authenticate` and what is
+                    # pipelined behind it."*
+                    #
+                    # Before establishment there is nothing to answer as a
+                    # request — §4.2 admits only `authenticate` — and a frame
+                    # that failed **pre-admission** cannot be shown to be one:
+                    # by definition it never became an Envelope, so its
+                    # operation is unreadable. So *"anything else ends the
+                    # session with no frame"* is the only disposition it can
+                    # be given, and answering it would put a frame on the
+                    # wire for an input the responder cannot classify.
+                    #
+                    # ⚠ **This is a narrowing, not a relaxation, and the
+                    # whole-frame members are unaffected**: on an established
+                    # session every one of them still answers, which is what
+                    # `test_preadmission_refusal_4_11.py` drives. What is lost
+                    # is an answer the specification no longer asks for — and
+                    # Gap B's own point is kept in the log line above, where a
+                    # validator can still read what was refused.
+                    if not conn_state.connect.is_complete:
+                        logger.info(
+                            "[conn-close] peer=%s reason=pre_admission_before_"
+                            "establishment — §4.11 owes no frame before the "
+                            "session is established (§4.2)", who,
+                        )
+                        break
                     await self._emit_decode_refusal(writer, conn_state, e)
 
                     # §4.11 + §9 arm (f), 0.8.2.25 — AND WHETHER WE MAY STAY
@@ -3048,9 +3679,77 @@ class Peer:
                         # AUTH response) before authenticated EXECUTEs
                         # can race.
                         if path == CONNECT_URI and not conn_state.is_connected:
-                            await self._handle_connect(
-                                envelope, conn_state, writer
-                            )
+                            try:
+                                await self._handle_connect(
+                                    envelope, conn_state, writer
+                                )
+                            except _EndSessionWithNoFrame as ended:
+                                # §4.2: the one disposition that is not an
+                                # answer. Breaking here, rather than inside
+                                # the connect branch, is what guarantees
+                                # nothing is written — the branch has two
+                                # `send_envelope` calls after the decision
+                                # point.
+                                logger.info(
+                                    "[conn-close] peer=<pre-auth> "
+                                    "reason=not_authenticate_before_"
+                                    "establishment op=%s", ended,
+                                )
+                                break
+                            # ⭐ **§4.10 (e) and (f) are DISCHARGED HERE, and
+                            # this is the only site that can discharge them.**
+                            # A verified `authenticate` is the event both
+                            # bounds are defined against — *"concurrent
+                            # sessions whose initiator is not yet
+                            # authenticated"* and *"time from accept to a
+                            # verified `authenticate`"* — and until this
+                            # revision nothing removed a session from either.
+                            #
+                            # ⛔ **Leaving an established session in the (e)
+                            # list inverts the bound**: the eviction drops the
+                            # OLDEST entry, so the longest-lived
+                            # *authenticated* session is the first thing the
+                            # next stranger's handshake tears down. A bound
+                            # written to protect this peer becomes a lever for
+                            # closing its established sessions, from
+                            # unauthenticated input, at no cost.
+                            #
+                            # The deadline task re-reads `is_complete` when it
+                            # fires, so cancelling is not what makes it
+                            # correct — it is what stops one pending timer per
+                            # live session for the whole deadline window.
+                            if conn_state.connect.is_complete:
+                                self._drop_unauthenticated(conn_state)
+                                if not deadline_task.done():
+                                    deadline_task.cancel()
+                            elif conn_state.connect.authenticate_refused:
+                                # ⭐ **§4.2's second half, which was built as
+                                # a half: *"a refused `authenticate` is
+                                # answered, THEN THE RESPONDER DRAINS AND
+                                # CLOSES."*** The answer was built and the
+                                # discard of pipelined frames was built; the
+                                # close was not, so a refused stranger kept
+                                # an open session — seven of go's
+                                # `session_authenticate_*` rows failed as
+                                # *"answered 401/… but then: the session
+                                # stayed open past 5s"*, and the one row
+                                # that passed did so only because its
+                                # pipelined frame closed the session for a
+                                # different reason.
+                                #
+                                # ⚠ **The drain is read-and-discard, not a
+                                # sleep and not an immediate close.** Its
+                                # purpose is the pipelined EXECUTEs §4.6
+                                # lets an initiator send behind its
+                                # `authenticate`: consuming them is what
+                                # keeps the close from resetting a socket
+                                # with unread bytes, which on this platform
+                                # can discard the coded refusal we just
+                                # wrote. Nothing read here is admitted.
+                                await self._drain_refused_authenticate(
+                                    reader, "<refused>",
+                                )
+                                break
                         elif (
                             conn_state.is_connected
                             and is_reentry_grant(envelope)
@@ -3078,26 +3777,45 @@ class Peer:
                             # connection. Fire-and-forget: no response.
                             self._accept_reciprocal_grant(envelope, conn_state)
                         elif not conn_state.is_connected:
-                            # Not connected yet - reject (inline; nothing
-                            # in flight, write is safe without the lock
-                            # because the loop hasn't spawned yet).
+                            # ⭐ **§4.2, rewritten by the session fold: before
+                            # establishment the responder accepts ONLY
+                            # `authenticate` and what is pipelined behind
+                            # it. Anything else ENDS THE SESSION WITH NO
+                            # FRAME.**
                             #
-                            # V7 §4.2 bullet 3 / §5.2a — 401
-                            # `authentication_failed`. This is CE-1, measured
-                            # three-way on the wire by `entity-core-go` and
-                            # ruled at 0.8.2.5; see
-                            # `_pre_establishment_refusal` for why the status
-                            # is the half that moves — and for why the ADDRESS
-                            # is read first (0.8.2.6 Q1).
-                            request_id = data.get("request_id", "")
-                            response = _pre_establishment_refusal(
-                                request_id,
-                                uri=uri,
-                                local_peer_id=self.peer_id,
+                            # ⛔ **This answered `401
+                            # authentication_failed`** (CE-1, ruled at
+                            # 0.8.2.5 and measured three-way on the wire),
+                            # and that answer is withdrawn: §4.11 now scopes
+                            # its coded-frame obligation to *"an established
+                            # session, and to `authenticate` and what is
+                            # pipelined behind it"*, because **before the
+                            # responder's first frame no frame can be
+                            # authenticated** — and after it, a frame that is
+                            # not `authenticate` is not a request this
+                            # responder has any way to answer as one.
+                            #
+                            # ⚠ **The pipelined arm is not here any more**, and
+                            # it is not gone: §4.6 lets the initiator pipeline
+                            # EXECUTEs behind its `authenticate`, and §4.2
+                            # says a refused `authenticate` is answered and
+                            # then *"EXECUTEs pipelined behind it are
+                            # discarded, never admitted"*. This branch used to
+                            # `continue` on such a frame — which discarded it
+                            # correctly and then **waited for the next one
+                            # forever**, so the refused session stayed open.
+                            # The discard now runs inside
+                            # `_drain_refused_authenticate`, which is bounded
+                            # and ends in the close §4.2 asks for; the loop
+                            # never reaches this point with a refusal
+                            # outstanding.
+                            logger.info(
+                                "[conn-close] peer=<pre-auth> "
+                                "reason=not_authenticate_before_establishment "
+                                "uri=%s — §4.2: the session ends with no "
+                                "frame", uri[:64],
                             )
-                            await send_envelope(
-                                writer, Envelope(root=response.to_entity())
-                            )
+                            break
                         else:
                             # Normal authenticated EXECUTE — spawn so the
                             # reader is free to consume the next frame
@@ -3143,6 +3861,30 @@ class Peer:
                             conn_state.session.remote_peer_id[:8]
                             if conn_state.session else "<pre-connect>"
                         )
+                        # ⭐ **§4.2: before establishment this is *"anything
+                        # else"* and the session ends with no frame.** An
+                        # unknown root type is not `authenticate` by
+                        # construction — `authenticate` is an EXECUTE — so
+                        # there is nothing here the responder may answer as a
+                        # request, and §4.11's coded-frame obligation is
+                        # scoped to an established session (0.8.3.26).
+                        #
+                        # ⚠ **Gap B's finding is intact and its remedy moved
+                        # one surface.** The defect it was written for was a
+                        # *silent* `break` that reached a validator as a
+                        # broken pipe with no diagnostic. The diagnostic is
+                        # the log line below, which is where it has to live
+                        # when the wire is not available to carry it — and
+                        # the established arm still answers, which is the
+                        # surface Gap B's probe runs on once peers have the
+                        # session.
+                        if not conn_state.connect.is_complete:
+                            logger.info(
+                                "[conn-close] peer=%s reason=unknown_root_type_"
+                                "before_establishment type=%s — §4.2: the "
+                                "session ends with no frame", who, msg_type,
+                            )
+                            break
                         logger.info(
                             "[conn-rx] peer=%s rejecting unknown root type=%s "
                             "(staying open)", who, msg_type,
@@ -3228,6 +3970,37 @@ class Peer:
                     t.cancel()
                 if still:
                     await asyncio.gather(*still, return_exceptions=True)
+            # ⭐ **§4.0 *Close* — OUR DIRECTION'S AUTHENTICATED END, and
+            # nothing sent one until now.** *"(3) The other end, on `CLOSE`,
+            # answers what it admitted and sends its own `CLOSE`. (4) The
+            # transport ends after a peer has sent and received `CLOSE`;
+            # ended otherwise, it was **truncated**."*
+            #
+            # ⛔ `SessionStream.send_close` had **no caller in this file**, so
+            # every session this peer ended — an orderly `peer.stop()`, a
+            # received `CLOSE`, a refused `authenticate` — ended as a
+            # **truncation** at the counterparty, whose outstanding requests
+            # then fail `connection_broken` *"outcome unknown"* instead of
+            # the *"not admitted"* a clean close states. go's
+            # `session_close_answers_admitted_then_closes` reads exactly
+            # this: *"after answering, the peer did not send its own CLOSE
+            # (EOF)"*.
+            #
+            # It goes **after** the handler drain, which is the ordering the
+            # rule is about: `CLOSE` says *"I hold no admitted, unanswered
+            # request"*, and sending it before those tasks finish would be a
+            # false statement with their responses still to come.
+            if isinstance(writer, SessionStream) and not writer.close_sent:
+                try:
+                    await writer.send_close()
+                except Exception as close_err:  # noqa: BLE001
+                    # Mid-frame, or the transport is already gone. Both are
+                    # ends with no `CLOSE`, which is what a truncation IS —
+                    # so there is nothing to repair here, only to record.
+                    logger.debug(
+                        "[conn-close] no `CLOSE` sent (%s): this direction "
+                        "ends as a truncation", close_err,
+                    )
             writer.close()
             try:
                 await writer.wait_closed()
@@ -3244,16 +4017,20 @@ class Peer:
                 and conn_state.connection_entity_hash is not None
             ):
                 from entity_core.peer import liveness
-                liveness.mark_connection_closed(
+                liveness.remove_connection_entry(
                     self.emit_pathway,
                     self.content_store,
                     self.entity_tree,
                     conn_state.session.remote_identity_hash,
+                    session=conn_state.session.session_id,
                     expected_hash=conn_state.connection_entity_hash,
                 )
             if task:
                 self._connections.discard(task)
             self._live_sessions.pop(id(conn_state), None)
+            self._drop_unauthenticated(conn_state)
+            if not deadline_task.done():
+                deadline_task.cancel()
 
     def _declared_constraint_keys(self, handler_pattern: str) -> frozenset[str]:
         """S-13: the `constraints` keys ``handler_pattern`` declares it enforces.
@@ -3572,45 +4349,56 @@ class Peer:
             return
 
         if conn_state.connect.is_complete:
-            if operation == "authenticate":
-                # V7 §4.6 Hardening / 0.8.1 RT-6 — same single-use-nonce
-                # replay rejection as the post-established-connection path
-                # in _handle_execute; see the comment there.
-                response = ExecuteResponse.unauthorized(
-                    request_id=request_id,
-                    message="Connect nonce already consumed",
-                    code="invalid_nonce",
-                )
-                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
-                return
+            # ⛔ **The `401 invalid_nonce` arm for a second `authenticate` is
+            # GONE** (0.8.3.26): the code is retired and MUST NOT be emitted.
+            # §4.7 step 3 is the one answer for an implemented operation the
+            # state forbids, and a second `authenticate` is its named
+            # example — *"a second `authenticate` is 409
+            # `connection_already_established`."* The old split existed
+            # because a consumed nonce and an established session were two
+            # states; with no nonce there is one.
             response = ExecuteResponse.conflict(
                 request_id=request_id,
-                message="Connect already complete",
+                message=(
+                    "a second `authenticate` on an established session "
+                    "(§4.7 refusal order step 3)"
+                ),
                 code="connection_already_established",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
             return
 
         try:
-            if operation == "hello":
-                conn_state.connect, hello_response = handle_connect_hello(
-                    conn_state.connect, params, self.keypair, request_id
-                )
-                # Send EXECUTE_RESPONSE with our hello data as result
-                await send_envelope(
-                    writer, Envelope(root=hello_response.to_entity())
-                )
-                logger.debug(
-                    f"Connect hello from {conn_state.connect.remote_peer_id[:8]}..."
-                )
+            # ⛔ **There is no `hello` branch** (0.8.3.26): the hello is the
+            # responder's first frame, sent unprompted at establishment, and
+            # `hello` is not in `IMPLEMENTED_CONNECT_OPERATIONS` — so a
+            # `connect:hello` arriving here is answered `501` by the gate
+            # above, which is §3.3's row for a registered handler and an
+            # unimplemented operation.
+            if operation == "authenticate":
+                # ⚠ **The claimed `peer_id` comes from THIS frame now.** It
+                # used to be `conn_state.connect.remote_peer_id`, set when
+                # the initiator's `hello` arrived — and there is no such
+                # hello: `authenticate` is the first and only place the
+                # initiator names itself (§4.6).
+                #
+                # It is **claimed, not authenticated**, at this point. That
+                # is safe here and the reason is structural rather than a
+                # judgement: nothing below is put on the wire or written to
+                # the tree until `handle_connect_authenticate` returns, and
+                # it raises on every §4.6 failure. The grant assembly that
+                # follows is a *read* keyed by a value a caller supplied, so
+                # the worst a false claim buys is the assembly's cost — and
+                # the token it would authorize is never minted.
+                claimed_peer_id = (params.get("data") or {}).get("peer_id", "")
+                conn_state.connect.remote_peer_id = claimed_peer_id
 
-            elif operation == "authenticate":
                 # V7 v7.69 §1.8 — the connecting peer's authored identity hash
-                # (the authenticate signature's `signer`). Keying the resolver
-                # and R6 session on this wire-authored value (not a local
-                # recompute) keeps it byte-equal to the cap grantee under §4.5a.
+                # (the session proof's `signer`). Keying the resolver and R6
+                # session on this wire-authored value (not a local recompute)
+                # keeps it byte-equal to the cap grantee under §4.5a.
                 remote_identity_hash = _grantee_identity_hash(
-                    envelope, params, conn_state.connect.remote_peer_id,
+                    envelope, params, claimed_peer_id,
                 )
                 # Determine grants based on peer identity. The §4.4 assembly
                 # (floor ∪ policy, advertisement-filtered) — the SAME one the
@@ -3831,6 +4619,11 @@ class Peer:
                         address="",
                         status="active",
                         established_at=ts,
+                        # §3.13: keyed by session (C-2).
+                        session=(
+                            conn_state.session.session_id
+                            if conn_state.session else ""
+                        ),
                     )
                 )
                 liveness.write_peer_status(
@@ -3840,8 +4633,14 @@ class Peer:
                     remote_identity_hash=(remote_identity_hash or b""),
                     status=liveness.STATUS_CONNECTED,
                     connected_at=ts,
+                    # C-2: the LIVE session's path, absent when none is
+                    # live — see the dialer's own site for the full note.
                     connection_ref=(
-                        liveness.connection_path(remote_identity_hash)
+                        liveness.connection_path(
+                            remote_identity_hash,
+                            conn_state.session.session_id
+                            if conn_state.session else "",
+                        )
                         if conn_state.connection_entity_hash is not None
                         and remote_identity_hash
                         else None
@@ -3853,42 +4652,31 @@ class Peer:
                 )
 
             else:
-                # V7 §4.7's out-of-order row — an operation this responder
-                # IMPLEMENTS, arriving in a state that forbids it, is `409
-                # connection_sequence_error`. Reaching this arm means exactly
-                # that: the unknown-operation row was answered at the top of
-                # this method (state-independently), and `hello` /
-                # `authenticate` are handled above, so the only member of
-                # `IMPLEMENTED_CONNECT_OPERATIONS` that lands here is a
-                # pre-handshake `ping` — §5.1 keepalive, which this peer serves
-                # on an ESTABLISHED connection (`_handle_execute`) and which is
-                # gated the inverse way from the handshake ops.
+                # ⛔ **§4.2 replaced this arm, and `connection_sequence_error`
+                # is retired with it** (0.8.3.26).
                 #
-                # This arm previously did not exist: the unknown-operation
-                # branch stood here, so a pre-hello ping answered `400
-                # invalid_request` — the row for an operation we do not
-                # implement, which is false of ping and misdirects the remedy
-                # exactly as row 10's split says. Measured by `entity-core-go`'s
-                # `connect_ping_before_hello` (routed 2026-09-02-e); go answered
-                # `403 connection_required`, a code in no spec, and rust the
-                # ruled 409.
+                # It answered `409 connection_sequence_error` to an operation
+                # this responder implements arriving in a forbidden
+                # pre-establishment state — a pre-handshake `ping`, or
+                # `renew`. §4.2 now says of every such frame: *"before
+                # establishment the responder accepts only `authenticate`
+                # and what is pipelined behind it. **Anything else ends the
+                # session with no frame.**"* And §4.11 scopes its own
+                # coded-frame obligation to match, because before the
+                # responder's first frame nothing can be authenticated.
                 #
-                # Written as a fall-through on the SET rather than `operation ==
-                # "ping"`, so a connect operation added later is classified by
-                # its membership — the two boundaries diverging on which
-                # operations exist is what produced this bug.
-                response = ExecuteResponse.conflict(
-                    request_id=request_id,
-                    message=(
-                        f"connection_sequence_error: {operation} requires an "
-                        f"established connection (phase "
-                        f"{conn_state.connect.phase})"
-                    ),
-                    code="connection_sequence_error",
+                # ⚠ **The finding this arm carried is still live and is why
+                # the classification stays on the SET**: the two wire
+                # boundaries read *"does this responder implement the
+                # operation"* two different ways, so one input got two codes
+                # depending on which boundary saw it. What changed is the
+                # answer on this side, not the predicate.
+                logger.info(
+                    "[conn-close] peer=<pre-auth> reason=%s_before_"
+                    "establishment — §4.2: the session ends with no frame",
+                    operation,
                 )
-                await send_envelope(
-                    writer, Envelope(root=response.to_entity())
-                )
+                raise _EndSessionWithNoFrame(operation)
 
         except ConnectError as e:
             logger.warning(f"Connect error: {e}")
@@ -3906,6 +4694,14 @@ class Peer:
             # another status says so at the raise, where the failure mode is
             # known — deriving it here from the code would put the §4.7 table
             # in two places.
+            #
+            # §4.2: *"a refused `authenticate` is answered, then the
+            # responder drains and closes; EXECUTEs pipelined behind it are
+            # discarded, never admitted."* The flag is what makes the drain
+            # distinguishable from the *"anything else"* arm that closes
+            # with no frame — see the pre-establishment branch in the
+            # message loop.
+            conn_state.connect.authenticate_refused = True
             code = getattr(e, "code", "invalid_request")
             status = getattr(e, "status", None) or 400
             if status == 401:
@@ -4349,7 +5145,20 @@ class Peer:
 
         conn_state = PeerConnectionState()
         conn_state.session = endpoint.session
-        conn_state.connect.phase = "complete"
+        conn_state.connect.phase = "established"
+        # ⚠ **§4.10 (e), (f) and (h) do not reach here, and the reason is
+        # worth stating rather than leaving to the reader.** All three bound
+        # *inbound* handshakes — *"concurrent sessions whose initiator is not
+        # yet authenticated"*, *"time from accept"*, *"handshakes begun"* —
+        # and they are taken in `_handle_connection`, at accept. This state
+        # serves a connection **we** dialed and already authenticated, so it
+        # was never in the (e) list and no deadline was ever armed for it.
+        #
+        # ⛔ A removal here was the first version of this, and it was dead
+        # code that read as the discharge: this `conn_state` is freshly
+        # constructed, so `remove` could only ever raise and be swallowed.
+        # The real discharge is in `_handle_connection`, on the accept path,
+        # where the authenticate that satisfies the bound is verified.
         conn_state.connect.remote_peer_id = endpoint.session.remote_peer_id
         conn_state.connect.remote_public_key_bytes = (
             endpoint.session.remote_public_key
@@ -4687,44 +5496,36 @@ class Peer:
         (pre-configuration affordance), then ``default``. Returns the
         matched entry's grants (as ``Grant`` objects) or ``[]`` when no
         entry exists.
+
+        ⭐ **F98 (revision 15): a dead entry MATCHES and grants nothing.**
+        This method used to read an expired entry — or one whose `parent`
+        had been revoked — as *no entry* and fall through to `default`, so
+        an operator's expired restriction lapsed into the **wider**
+        baseline at the one moment it mattered. `default` is now reached
+        only when nothing is bound for this identity at all; the liveness
+        question decides what the matched entry contributes, and the answer
+        for a dead one is `[]`. `entity_core.capability.record_lifetime` is
+        the single derivation, shared with `request` and with the lifetime
+        lookup.
         """
         from entity_core.capability.grant import Grant as _Grant
-        from entity_core.capability.record_lifetime import policy_entry_is_live
+        from entity_core.capability.record_lifetime import match_policy_entry
 
-        def _read(peer_pattern: str) -> list[Grant] | None:
-            tree = self.entity_tree
-            store = self.content_store
-            h = tree.get(f"system/capability/policy/{peer_pattern}")
-            if h is None:
-                return None
-            entity = store.get(h)
-            if entity is None:
-                return None
-            data = entity.data
-            if not isinstance(data, dict):
-                return None
-            # S-15 rules 2/3: an expired entry, or one whose `parent` has
-            # been revoked or has expired, is **no entry** at the handshake.
-            if not policy_entry_is_live(data, tree, store):
-                return None
-            grants_raw = data.get("grants")
-            if not isinstance(grants_raw, list):
-                return None
-            return [_Grant.from_dict(g) if isinstance(g, dict) else g
-                    for g in grants_raw]
-
+        patterns: list[str] = []
         if isinstance(remote_identity_hash, bytes) and remote_identity_hash:
-            specific = _read(remote_identity_hash.hex())
-            if specific is not None:
-                return specific
+            patterns.append(remote_identity_hash.hex())
         if remote_peer_id:
-            base58_match = _read(remote_peer_id)
-            if base58_match is not None:
-                return base58_match
-        fallback = _read("default")
-        if fallback is not None:
-            return fallback
-        return []
+            patterns.append(remote_peer_id)
+
+        match = match_policy_entry(
+            self.entity_tree, self.content_store, patterns,
+        )
+        if match is None:
+            return []
+        return [
+            _Grant.from_dict(g) if isinstance(g, dict) else g
+            for g in match.grants
+        ]
 
     def _read_exact_policy_grants_for(
         self,
@@ -4743,10 +5544,12 @@ class Peer:
         (`debug_mode`, `admin_peer_ids`) must not **shadow** an exact-match
         entry the operator wrote, so `_get_grants_for_peer` unions this onto
         them. An entry with empty `grants` yields `[]` here, because an
-        emptied entry is a withdrawal of authority rather than a naming.
+        emptied entry is a withdrawal of authority rather than a naming — and
+        under F98 a **dead** entry yields `[]` for the same reason, without
+        the search moving on to the entry's other spelling.
         """
         from entity_core.capability.grant import Grant as _Grant
-        from entity_core.capability.record_lifetime import policy_entry_is_live
+        from entity_core.capability.record_lifetime import match_policy_entry
 
         patterns: list[str] = []
         if isinstance(remote_identity_hash, bytes) and remote_identity_hash:
@@ -4754,26 +5557,16 @@ class Peer:
         if remote_peer_id:
             patterns.append(remote_peer_id)
 
-        for pattern in patterns:
-            bound = self.entity_tree.get(f"system/capability/policy/{pattern}")
-            if bound is None:
-                continue
-            entry = self.content_store.get(bound)
-            if entry is None or not isinstance(entry.data, dict):
-                continue
-            # S-15 rules 2/3, as above.
-            if not policy_entry_is_live(
-                entry.data, self.entity_tree, self.content_store,
-            ):
-                continue
-            grants_raw = entry.data.get("grants")
-            if not isinstance(grants_raw, list) or not grants_raw:
-                continue
-            return [
-                _Grant.from_dict(g) if isinstance(g, dict) else g
-                for g in grants_raw
-            ]
-        return []
+        match = match_policy_entry(
+            self.entity_tree, self.content_store, patterns,
+            include_default=False,
+        )
+        if match is None:
+            return []
+        return [
+            _Grant.from_dict(g) if isinstance(g, dict) else g
+            for g in match.grants
+        ]
 
     async def _serve_connect_renew(
         self,
@@ -4807,23 +5600,59 @@ class Peer:
         refused on account of the caller's key — only on what policy grants
         it, which is refusal 1.
 
-        ⚠ **§4.10(h)'s handshake-rate bound is unbuilt at this seat**, so
-        *"`connect:renew` counts against it too … (for `renew`, **429
-        `rate_limited`**)"* has nothing to count against yet. That is S-1's
-        pre-authentication bounds half (K-26), not something renewal
-        introduces — but it is the line to come back to when S-1 lands here,
-        because renewal is the one connect operation an established caller
-        can repeat without limit.
+        ⭐ **And a third refusal is now FIRST: §4.10 (h)'s rate bound**,
+        which *"`connect:renew` counts against"*. This docstring read *"the
+        handshake-rate bound is unbuilt at this seat, so the sentence has
+        nothing to count against yet — the line to come back to when S-1
+        lands"*. S-1 landed in this same change, and coming back to it is
+        what this is: a bound built at the accept path alone would have left
+        renewal as the one door an **authenticated** caller can flood
+        through without limit, which is the case the sentence exists for.
         """
         from entity_core.handlers.connect import ConnectError, handle_connect_renew
         from entity_core.protocol.auth import create_peer_entity
 
         session = conn_state.session
         if session is None:  # pragma: no cover - established path only
+            # §4.7 step 3's code, since `connection_sequence_error` is
+            # retired. Unreachable: `renew` is dispatched from the
+            # established boundary, so a `None` session here is a defect in
+            # this peer's own state keeping rather than anything the caller
+            # did — which is why the message says so instead of describing
+            # the request.
             response = ExecuteResponse.conflict(
                 request_id=request_id,
-                message="connect:renew needs an established session",
-                code="connection_sequence_error",
+                message=(
+                    "connect:renew needs an established session, and this "
+                    "connection holds none — a local state defect"
+                ),
+                code="connection_already_established",
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
+
+        # ⭐ **§4.10 (h) counts `renew`, and this is the refusal it names.**
+        # *"`connect:renew` counts against it and is refused 429
+        # `rate_limited` past it."* It is taken FIRST, ahead of both refusals
+        # below, because it is an admission bound: the point of counting a
+        # renewal is to not do the work, and the policy assembly and the mint
+        # are the work. Renewal is also the one connect operation an
+        # established caller can repeat without limit, so the bound that does
+        # not count it is the bound an authenticated peer walks around.
+        source = _handshake_source(conn_state.observed_address)
+        if not self._handshake_rate_admit(source):
+            response = ExecuteResponse(
+                request_id=request_id,
+                status=Uint(429),
+                result={
+                    "code": "rate_limited",
+                    "message": (
+                        "`connect:renew` counts against the handshake rate "
+                        "bound (§4.10 (h)) and this source is past it"
+                    ),
+                },
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
@@ -5644,19 +6473,62 @@ class Peer:
         grant is missing or invalid — the same fail-closed treatment as §7.1.
         """
         handler_grant, refusal_code = self._resolve_handler_grant(handler_pattern)
+
+        # ⭐ **B-2's exception, and it is the half that makes B-2 safe: an
+        # ABSENT grant is an empty authority, not a refusal.**
+        #
+        # > *"A handler grant is mandatory at every dispatch — except an own
+        # > handler with an empty scope, whose absence admits nothing."*
+        # > (§6.8, as B-2 amends it)
+        #
+        # ⛔ **Removing the empty own-handler grant without this took 311
+        # integration rows down**, which is the same shape as revision 14's
+        # 174 and go's 56: the unit suite was green both times, because what
+        # breaks is *dispatch*, and a unit test of the resolver cannot see
+        # it. The grant is gone for `system/tree`, `system/query`,
+        # `system/type` and every other handler that declares only a serve
+        # bound, so without this arm the peer refuses its own built-ins.
+        #
+        # ⚠ **Absent is NOT the same as unreadable, and conflating them is
+        # the fail-open.** Only an **unbound path** reaches the empty
+        # authority. A grant that is bound but missing from the store, or
+        # one whose signature or granter or interval fails, or one whose
+        # `parent` has died, is still a refusal with a code — that is
+        # corruption or revocation, and answering it with *"admits
+        # nothing"* would turn a tampered grant into a working handler.
+        #
+        # **And the empty authority is not a widening.** It authorizes
+        # nothing by itself: `check_path_permission` answers `False` for
+        # `{"grants": []}` exactly as it does for `None`. What still works
+        # is what §6.8 says should — the serve bound (`max_scope`,
+        # intersected with the caller's own capability) and a built-in's
+        # direct writes, which are its operation's semantics and were never
+        # grant-authorized.
+        if handler_grant is None and refusal_code is None:
+            grant_uri = self.emit_pathway.entity_tree.normalize_uri(
+                f"system/capability/grants/{handler_pattern}"
+            )
+            if not self.emit_pathway.entity_tree.get(grant_uri):
+                return {"grants": []}, None
+
         if handler_grant is None:
-            # K-38: a handler whose registering token was revoked or expired
-            # answers with **that** code, not the generic one. *"The handler
-            # outlives the token that authorized it"* is a different failure
-            # from *"this handler has no usable grant"*, and the code is what
-            # tells a caller which remedy it needs.
+            # ⭐ **F99, ruled: one code for the executing handler's own grant
+            # — `403 permission_denied` (§6.8).** K-38 asked for the
+            # parent's own code here and the ruling corrected it: those codes
+            # belong to the **caller's** presented chain (§5.2 steps 4–5),
+            # and reusing them for the handler's grant tells the caller to
+            # re-authenticate when nothing it can present would help.
+            #
+            # ⚠ The *message* still distinguishes the two causes, because the
+            # operator's remedies differ — re-register the handler under a
+            # live token, versus look at why its grant is missing. A code is
+            # for the caller's control flow; a message is for the human.
             return _DispatchDenied(
                 403,
                 f"Handler grant missing or invalid for {handler_pattern} "
                 "(V7 §6.2)" if refusal_code is None else
                 f"The capability {handler_pattern}'s grant was minted under "
-                f"is {'revoked' if refusal_code == 'capability_revoked' else 'expired'}"
-                " (S-15 rule 3, K-38)",
+                f"is no longer valid (S-15 rule 3; F99 `permission_denied`)",
                 code=refusal_code,
             )
         grant_uri = self.emit_pathway.entity_tree.normalize_uri(
@@ -5826,8 +6698,123 @@ class Peer:
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
             return
 
-        # Extract handler-relative path for dispatch
+        # ------------------------------------------------------------------
+        # ⭐ **§4.2a — WHAT A SESSION CARRIES**, and §4.7's own ordering puts
+        # it here: *"on an established session an EXECUTE's address is
+        # evaluated before session authorship (§4.2a) and before
+        # `verify_request` (§6.5)."*
+        #
+        # > *"A session carries only frames its authenticated peer authored
+        # > `[MUST]`. An EXECUTE on a session has no `author` and targets
+        # > `system/protocol/connect` (the session's own operations), or has
+        # > `author` equal to the session's peer. Otherwise it is **401
+        # > `not_session_author`**, after the address gate and before the
+        # > signature check (§5.2)."*
+        #
+        # This is what makes the core record **no requests**: a request
+        # arrives only on its author's own authenticated session, the session
+        # refuses a replayed message, and sending one on another session
+        # requires the author's identity key. So `request_id` is per session
+        # and nothing needs a replay table.
+        #
+        # ⚠ **C-14 is the arm with two readings, and the ruling is `401
+        # authentication_failed` for an ABSENT author** (proposal B DRAFT 3):
+        # *"§4.2a's `[MUST]` makes it `401 not_session_author`; the tree's arm
+        # is 'author present and not the session's peer', so an absent author
+        # falls to `verify_request`."* M1 followed §4.2a; the ruling follows
+        # §6.5's tree — *"because §5.2's signature step is what an absent
+        # author fails"* — and that is what is built here. The two answers
+        # have the same status and differ in code, which is exactly the shape
+        # §4.7 exists to settle, so following the ruling rather than our own
+        # reading is the point.
+        #
+        # ⚠ **`not_session_author` is for a frame carrying SOMEONE ELSE's
+        # author**, which under the landed text is the only thing it can be:
+        # the replay proposal would retire the code entirely, and it is held,
+        # *"so the landed §4.2a, `not_session_author` included, is the text."*
+        # ------------------------------------------------------------------
         path = extract_handler_path(canonical_path)
+        author = data.get("author")
+        if path != CONNECT_URI:
+            # ⭐ **§6.5's ADDRESS GATE: `audience` ≠ the local peer is `400
+            # invalid_request`** (§3.2, §6.5, and its own row in §4.7's
+            # table). It is first because §4.7 says so — *"an EXECUTE's
+            # address is evaluated before session authorship (§4.2a) and
+            # before `verify_request`"* — and because the refusal is
+            # **pre-authz**: there is no verdict to map, the request is
+            # refused before authorization is consulted at all.
+            #
+            # ⛔ **We built the EMISSION of `audience` and the check for its
+            # ABSENCE, and never compared the value.** So a request signed
+            # for another peer executed here and answered `200` — the exact
+            # portability the field exists to remove, and the reason §3.2
+            # puts it *inside* the signed entity. go's
+            # `session_request_audience_other_400` reads it in one line:
+            # *"answered 200/'', want 400/invalid_request."*
+            #
+            # ⚠ **Checked whenever it is PRESENT, not only when authored.**
+            # §6.5's row is unconditional (*"`audience` ≠ the local peer"*);
+            # requiring an author first would let an unauthored frame carry
+            # an address for somebody else and be served anyway, which is
+            # the same defect with one field removed.
+            audience = data.get("audience")
+            if audience is not None and audience != self.peer_id:
+                response = ExecuteResponse.bad_request(
+                    request_id=request_id,
+                    message=(
+                        f"`audience` names {audience!r}, which is not this "
+                        f"peer: a request is executed only at its audience "
+                        f"(§3.2, §6.5's address gate)"
+                    ),
+                    code="invalid_request",
+                )
+                await self._send_locked(
+                    writer, conn_state, Envelope(root=response.to_entity()),
+                )
+                return
+            session_peer_hash = (
+                conn_state.session.remote_identity_hash
+                if conn_state.session else None
+            )
+            if author is not None and session_peer_hash:
+                from entity_core.utils.ecf import normalize_hash
+
+                author_hash = normalize_hash(author)
+                if author_hash and bytes(author_hash) != bytes(
+                    session_peer_hash,
+                ):
+                    response = ExecuteResponse.unauthorized(
+                        request_id=request_id,
+                        message=(
+                            "this session carries only frames its "
+                            "authenticated peer authored (§4.2a); the "
+                            "`author` is another identity"
+                        ),
+                        code="not_session_author",
+                    )
+                    await self._send_locked(
+                        writer, conn_state,
+                        Envelope(root=response.to_entity()),
+                    )
+                    return
+            # **C-6, ruled: `audience` is required with `author` (§3.2), so
+            # its absence is STRUCTURE** — `400 invalid_request` at the
+            # address gate. keystone found it had no code at all; all five
+            # M1 peers answer this, and so do we now.
+            if author is not None and data.get("audience") is None:
+                response = ExecuteResponse.bad_request(
+                    request_id=request_id,
+                    message=(
+                        "an authored EXECUTE carries `audience` (§3.2), and "
+                        "its absence is structure rather than a routing "
+                        "failure (C-6)"
+                    ),
+                    code="invalid_request",
+                )
+                await self._send_locked(
+                    writer, conn_state, Envelope(root=response.to_entity()),
+                )
+                return
 
         # Post-connect operations on the connection handler:
         # §5.1 keepalive is an EXECUTE/EXECUTE_RESPONSE exchange on
@@ -5890,25 +6877,27 @@ class Peer:
                     conn_state, writer, request_id,
                 )
                 return
-            if operation == "authenticate":
-                # V7 §4.6 Hardening / 0.8.1 RT-6 — the issued handshake nonce
-                # is single-use; a second `authenticate` on an established
-                # connection is a replay of the (now-consumed) nonce, not a
-                # generic state conflict. MUST reject with 401 invalid_nonce,
-                # not 409 (a 409/state-conflict status under-signals a
-                # replay and is non-conformant per §4.6 Hardening).
-                response = ExecuteResponse.unauthorized(
-                    request_id=request_id,
-                    message="Connect nonce already consumed",
-                    code="invalid_nonce",
-                )
-                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
-                return
-            # §4.7 row 9 — the only implemented operation left is `hello`, and a
-            # hello on an established connection is the row-9 state conflict.
+            # ⛔ **The `401 invalid_nonce` arm for a second `authenticate`
+            # is GONE from this surface too** (0.8.3.26), and it mattered
+            # that it was found: the retired code had **two** emission
+            # sites, this one and `_handle_connect`'s, and fixing one would
+            # have left the peer answering two different codes to one input
+            # depending on which boundary read the frame. *"A pre-admission
+            # refusal specified twice, independently, reaches two different
+            # strengths"* is this repo's own §4.11 lesson, arriving on a
+            # retirement rather than on an addition.
+            #
+            # §4.7 step 3 is the one answer: `409
+            # connection_already_established`. The nonce-replay reasoning
+            # (*"a 409 under-signals a replay"*) is withdrawn with the
+            # nonce — a proof naming this channel's binding is not
+            # replayable onto another session at all.
             response = ExecuteResponse.conflict(
                 request_id=request_id,
-                message="Connect already complete",
+                message=(
+                    f"`{operation}` is refused by session state "
+                    f"(§4.7 refusal order step 3)"
+                ),
                 code="connection_already_established",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))

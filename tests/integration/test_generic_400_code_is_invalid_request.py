@@ -47,23 +47,15 @@ return through a new call site.
 from __future__ import annotations
 
 import ast
-import asyncio
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.connect import ADVERTISED_PROTOCOLS, ConnectError
+from entity_core.handlers.connect import ConnectError
 from entity_core.peer import PeerBuilder
-from entity_core.protocol.entity import Entity
-from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.framing import recv_envelope, send_envelope
-from entity_core.protocol.messages import Execute, ExecuteResponse
-from entity_core.utils.ecf import (
-    DEFAULT_ADVERTISED_KEY_TYPES,
-    default_advertised_hash_formats,
-)
+from entity_core.protocol.messages import ExecuteResponse
+from tests.session_helpers import declare_over_the_wire
 
 PORT = 19097
 
@@ -93,24 +85,16 @@ async def server_peer():
     await peer.stop()
 
 
-async def _hello_over_the_wire(data: dict[str, Any]) -> tuple[int, str]:
-    """Drive one hello carrying `data` and return the responder's `(status, code)`."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", PORT)
-    try:
-        execute = Execute.create(
-            uri=f"entity://{data['peer_id']}/system/protocol/connect",
-            operation="hello",
-            params=Entity(
-                type="system/protocol/connect/hello", data=data
-            ).to_dict(),
-        )
-        await send_envelope(writer, Envelope(root=execute.to_entity()))
-        response = await asyncio.wait_for(recv_envelope(reader), timeout=5.0)
-        body = response.root["data"]
-        result = body.get("result") or {}
-        return int(body["status"]), (result.get("data") or {}).get("code", "")
-    finally:
-        writer.close()
+async def _declaration_over_the_wire(**overrides) -> tuple[int, str]:
+    """Drive one declaration and return the responder's `(status, code)`.
+
+    ⚠ **The declaration moved from `hello` to `authenticate`** (§4.5,
+    0.8.3.26), and with it the codeless-refusal path this file measures:
+    `raise ConnectError("Missing peer_id in the declaration")` has no
+    `code=`, so what the row measures is §3.3's **default**, which is the
+    thing that was wrong.
+    """
+    return await declare_over_the_wire("127.0.0.1", PORT, **overrides)
 
 
 class TestTheCodelessRefusalOnTheWire:
@@ -126,18 +110,11 @@ class TestTheCodelessRefusalOnTheWire:
         squarely inside 0.8.2.4's own description of the class: *"a well-formed
         frame whose content the responder cannot act on as a request."*
         """
-        keypair = Keypair.generate()
-        status, code = await _hello_over_the_wire(
-            {
-                "peer_id": keypair.peer_id,
-                # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-                # its VALUE, so a fixed past instant is the correct fixture.
-                "timestamp": 1760000000000,
-                "protocols": list(ADVERTISED_PROTOCOLS),
-                "hash_formats": default_advertised_hash_formats(),
-                "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
-            }
-        )
+        # ⚠ **The input moved with the field.** `nonce` is gone, so the
+        # codeless raise this row measures is the one left in the same
+        # function — an absent `peer_id`, which is the same step-4 structure
+        # arm with the same (absent) code argument.
+        status, code = await _declaration_over_the_wire(claimed_peer_id="")
         assert (status, code) == (400, SECTION_3_3_GENERIC_400), (
             "a codeless connect refusal must carry §3.3's declared generic 400 "
             f"code; got ({status}, {code!r})"
@@ -152,26 +129,14 @@ class TestTheCodelessRefusalOnTheWire:
         the property instead: across a spread of malformed hellos, **no** refusal
         carries the synonym.
         """
-        keypair = Keypair.generate()
-        base = {
-            "peer_id": keypair.peer_id,
-            "nonce": b"\x07" * 32,
-            # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
-            # its VALUE, so a fixed past instant is the correct fixture.
-            "timestamp": 1760000000000,
-            "protocols": list(ADVERTISED_PROTOCOLS),
-            "hash_formats": default_advertised_hash_formats(),
-            "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
-        }
         inputs = {
-            "no nonce": {k: v for k, v in base.items() if k != "nonce"},
-            "no peer_id": {**base, "peer_id": ""},
-            "empty protocols": {**base, "protocols": []},
+            "no peer_id": {"claimed_peer_id": ""},
+            "empty protocols": {"protocols": []},
+            "no timestamp": {"timestamp": None},
         }
         seen: dict[str, tuple[int, str]] = {}
-        for label, data in inputs.items():
-            data.setdefault("peer_id", keypair.peer_id)
-            seen[label] = await _hello_over_the_wire(data)
+        for label, overrides in inputs.items():
+            seen[label] = await _declaration_over_the_wire(**overrides)
 
         offenders = {k: v for k, v in seen.items() if v[1] == "bad_request"}
         assert not offenders, (
