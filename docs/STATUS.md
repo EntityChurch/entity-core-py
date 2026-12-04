@@ -1,10 +1,10 @@
 # entity-core-py — status
 
-_Updated: 2026-12-01 · public: v0.8.0 (master)_
+_Updated: 2026-12-03 · public: 0.10.0 (Entity Core Protocol 0.8.2) · next: 0.11.0 (Entity Core Protocol 0.8.4)_
 
 ## Where it is
 
-Python reference implementation of the Entity Core Protocol V7 (`entity-core/1.0`).
+Python reference implementation of the Entity Core Protocol, at **0.8.4** (wire identifier `entity-core/1.0`).
 It is built clean-room — directly from the specification, with no shared code with the
 other implementations — so its real job is to prove the spec is clear and complete
 enough to build a compatible peer from scratch, and to act as an interoperability peer
@@ -37,20 +37,38 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-01 at `6928 passed, 81 skipped in 212.73s`, exit 0.** The skips are
-`tests/interop/`, which need a live peer from another implementation and skip cleanly without
-one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
-cohort's ruling and the rows that only asserted that surface skip rather than lying — and
-`v0.8.0` ("Genesis") is cut as the initial public research-preview release.
-The next release is **0.9.0** — this package set's own version, which since 0.9.0 is deliberately
-**not** the protocol version it implements (0.8.3); at Genesis the two coincided because the
-package version was set to the protocol version of the day, and that was a starting condition
-rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
+measured 2026-12-03 from a fresh clone at `6941 passed, 81 skipped in 240.70s`, exit 0.** The
+skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
+asserted the withdrawn live `http` surface skip rather than pass falsely, and three
+`tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
+The current public release is **0.10.0**, which implements Entity Core Protocol 0.8.2. The next
+release is **0.11.0**, which implements **0.8.4** and is breaking at the wire: a 0.10.0 peer
+cannot connect to it (see `CHANGELOG.md`). The release number is this package set's own and is
+deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A hash read returns the hash itself, overlapping `maintain-peer` calls agree, and three handshake defects are fixed (2026-12-01, latest)
+## Entity Core Protocol 0.8.4: conformance sign-off, and 0.11.0 prepared (2026-12-03, latest)
+
+- **This implementation conforms to Entity Core Protocol 0.8.4**, the text whose
+  `ENTITY-CORE-PROTOCOL.md` has sha256
+  `79f84bb1b76d3e05dfbba9690b745bda845f9965eab1fa6cb2d9e35157548668`. Measured with the Go
+  implementation's cross-implementation validator at **both** content-hash formats, SHA-256 and
+  SHA-384: **exit 0 on every pass that ran at each**. Pass 1 reads
+  **`1957 · 1933 P · 23 W · 0 F · 1 S @ sha256:1be2486c…`** (the check-set digest), identical at
+  both formats. The one skip is declared: the §3.3 row that needs an unregistered path cannot
+  run against a peer that registers a catch-all handler, and §3.3 requires a declared skip there
+  (`SA-PY-36` in `docs/SPEC-AMBIGUITIES.md`). Not run: the passes that need the protocol repository beside the
+  validator, and the `tls13` pass, because this peer has no `tls13` binding.
+- **A refused session ends within 12 s of the connection being accepted**, even if the other end
+  stops reading. Before a session is established, only the first `authenticate` is answered,
+  and a refused one is followed by `CLOSE`.
+- **0.11.0 is prepared:** every `pyproject.toml` moves to 0.11.0, the changelog entry is cut
+  with its breaking summary, and the files the release removes are listed in
+  `.release-removals`. The tag is not created yet.
+
+## A hash read returns the hash itself, overlapping `maintain-peer` calls agree, and three handshake defects are fixed (2026-12-01)
 
 - **`tree:get` in hash mode returns the hash as a byte string**, the shape its declared type has. It was a one-key
   map, and that was the one failure left in the cross-implementation conformance run before the release.

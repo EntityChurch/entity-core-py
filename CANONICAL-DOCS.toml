@@ -4,17 +4,17 @@ slug   = "entity-core-py"
 repo   = "entity-core-py"
 github = "https://github.com/EntityChurch/entity-core-py"
 intro  = """
-entity-core-py is a reference implementation of the Entity Core Protocol (v7),
+entity-core-py is a reference implementation of the Entity Core Protocol (0.8.4),
 written in Python. It sits in the stack as one of three independent
 language reference impls (alongside the Go oracle and the Rust impl): it
 implements the wire protocol — content-addressed entities, ECF/CBOR encoding,
 Ed25519/Ed448 identity, capability delegation, and the handler/peer runtime —
 directly from the specification, and exists primarily to validate that the spec
 is clear and complete enough to build interoperable peers. It depends on the
-protocol specification (entity-core-architecture); nothing else in the batch
+protocol specification (entity-core-protocol); nothing else in the batch
 depends on it (the three cores do not cross-depend). Confidence: solid and
-cross-impl-converged (4000+ tests, validate-peer green), at the v0.8 research-
-preview maturity level — not a 1.0 API commitment.
+cross-impl-converged (6,900+ tests, 0 failures against the cross-implementation
+validator), at research-preview maturity — not a 1.0 API commitment.
 """
 
 [[doc]]

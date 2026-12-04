@@ -227,7 +227,7 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
   `invalid_request`; well-formed and not ECF → `non_canonical_ecf`. **Invalid UTF-8 is a §5.3.2
   *validity* failure, not a §3 well-formedness one** — every head and length is correct — but a
   strict decoder raises on it, so the frame arrived at the boundary as *"does not decode"* and
-  took arm (a1). That was go's `merge_p6_invalid_utf8_refused` red at this seat and at rust's.
+  took arm (a1). That was go's `merge_p6_invalid_utf8_refused` red here and at rust's.
   ⛔ **So the decoder's verdict has to be RE-ADJUDICATED by the walker.** Walker says
   non-canonical → `non_canonical_ecf`; walker silent → the decoder was right.
   ⚠ **And the walker could not be consulted even though it existed**, because its only caller
@@ -295,7 +295,7 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
   — in-process depth plus a deep frame over the wire that must get a **coded** answer, and the
   peer must still answer afterwards.
 
-- ⭐ **A RECEIVE-PATH VALIDATOR MUST NEVER REFUSE ITS OWN ENCODER'S OUTPUT, and at this seat the
+- ⭐ **A RECEIVE-PATH VALIDATOR MUST NEVER REFUSE ITS OWN ENCODER'S OUTPUT, and here the
   two are one import apart.** *2026-10-02.*
   py's ECF emit deliberately uses cbor2's **pure-Python** encoder because the **C extension
   violates RFC 8949 Rule 4** at |x| ≥ 2**15. Measured for `32768.0`: ours emits `f9 7800`

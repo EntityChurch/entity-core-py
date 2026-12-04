@@ -133,7 +133,7 @@ Nine instances of one class: a fixed port held by something that is not the peer
   `session: handshake failed: no flight 2: EOF`, in a category that took **40 ms for 79 rows**
   where pass 1 took 9 s for 80 — and **the same rows passed in pass 1, against the same peer
   process.** That pattern has an obvious wrong reading (*the peer stops accepting part-way
-  through*) and this seat went a long way down it: fd ceiling (`ulimit -n` is 524288 — no),
+  through*) and this implementation went a long way down it: fd ceiling (`ulimit -n` is 524288 — no),
   §4.10 (e)'s unauthenticated-session bound, then §4.10 (h)'s per-source handshake rate, which
   at 79 handshakes in 40 ms would be ~1975/s against a 128/s bound and **fits the symptom
   perfectly.**
@@ -154,7 +154,7 @@ Nine instances of one class: a fixed port held by something that is not the peer
   being raised an order of magnitude once for this exact misdiagnosis.
   ⭐⭐ **The fleet's kill ban was load-bearing here, and this is the first time it has been.**
   Six processes looked like leftovers of mine and `kill` was denied by policy
-  (*"a kill here is not local to this seat"*). One of the six — pid 3432593 — was **the other
+  (its reason: a kill on a shared machine is not local to the session that issues it). One of the six — pid 3432593 — was **the other
   seat's running rust gate.** Killing it would have destroyed another seat's measurement and
   left this one still failing, with no way to connect the two. The policy's stated reason is
   exactly the thing that happened.
@@ -241,7 +241,7 @@ Nine instances of one class: a fixed port held by something that is not the peer
   **Two rules.** Before trusting a full-suite result, `ss -ltnp | grep 19[0-9][0-9][0-9]` and
   check whether anything is bound; a failure set that changes between identical runs is the
   signature. And **this box forbids `kill` to agent seats by hook** (fleet policy — a kill here
-  is not local to this seat), so the remedy is to **ask the operator** with the PIDs, not to
+  is not local to the session that issues it), so the remedy is to **ask the operator** with the PIDs, not to
   work around it. Prefer a foreground run with a generous timeout over a background one you
   cannot reap.
 

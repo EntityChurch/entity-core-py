@@ -244,7 +244,7 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   reads like defence in depth and is a takeover: item 54's stated cost is that **a thief who
   holds h can seed an entry**, and recovery exists for exactly the case where h's key is
   stolen. So the entry refuses the legitimate quorum's recovery and admits the thief's — **at
-  the identity's own agents.** go shipped that order; this seat would have.
+  the identity's own agents.** go shipped that order; this implementation would have.
   ⚠ **The specific-to-general lookup is the trap.** *"Prefer the more specific anchor"* is a
   good instinct everywhere except where the specific one is the thing an attacker can write.
   ⛔ **And the lookup that decides this must read DEFAULT liveness**: asking *"did Q certify
@@ -490,7 +490,7 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   TWICE. UNDER `concrete` THE RESOLVER IS THE IDENTITY FUNCTION AND NOTHING SHOWS; UNDER
   `identity-resolved` IT EMPTIES EVERY SLOT, AND A GENUINE CONTROLLER'S STATEMENT IS NOT VALID
   AS ITS GROUP'S.**
-  *2026-11-02. The root cause go asked this seat to find first — it had measured* five *fresh
+  *2026-11-02. The root cause go asked this implementation to find first — it had measured* five *fresh
   identity-resolved fixtures red at their **signed** controls and could not tell why.
   Enforcement point: `verify_k_of_n_signatures`'s docstring states the exclusion, and
   `test_companion_draft11_quorum.py::test_identity_resolved_set_resolves_to_the_controller`
@@ -564,7 +564,7 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   nothing more — and a signature sitting at **another peer's** slot verifies. The bind path
   cannot produce one (it derives the slot), which is precisely why the conflict arm was written
   as if it could not exist; a restored tree, a migration or a future handler can leave one, and
-  this seat's own `tree:put` answered `200` for that shape until `odr3`. The consequence is the
+  this implementation's own `tree:put` answered `200` for that shape until `odr3`. The consequence is the
   worst kind: the genuine signer is locked out of its own slot **permanently**, with every
   local row green.
   ⭐ **Two seats had the mirror-image defect in the same week and neither is this one.** rust
@@ -690,7 +690,7 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   verify runs?"* — and asking that of each of the sixteen `verify_*` call sites in the tree is
   what found it. ⚠ **A class defined by its remedy enumerates the sites that already have the
   remedy's shape.** Define it by the defect.
-  ⚠ Deterministic at this seat, as every F160 site is: `included` is a list in the received
+  ⚠ Deterministic here, as every F160 site is: `included` is a list in the received
   map's order (ECF §1.3), so the attacker chooses what is examined first. go reports its own as
   *"about half the time"* — a property of Go's map iteration, not of the rule.
 
@@ -775,7 +775,7 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   order, which is random per iteration. So the planted signature denied an honest chain only
   when it came first, and every honest test passed."* About half the time. A coin.
 
-  ⛔ **At this seat it was DETERMINISTIC, and nothing in the shared finding says so.**
+  ⛔ **Here it was DETERMINISTIC, and nothing in the shared finding says so.**
   `Envelope.included` is a **list in the received map's order**, which is ECF §1.3 key order —
   so an attacker who grinds a decoy whose `content_hash` sorts below the real signature's wins
   **every time**, at the cost of a few hundred SHA-256s. One packet, reliable denial.
@@ -788,7 +788,7 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   preserves wire order converts the same code into a deterministic one. **A severity estimate
   travels worse than a defect does.**
 
-  ⭐ **And the arch/go list was FOUR sites; this seat had SEVEN.** The four named (single-sig
+  ⭐ **And the arch/go list was FOUR sites; this implementation had SEVEN.** The four named (single-sig
   link, multi-sig link, multi-sig root, writer check) plus: **the request's own signature** —
   which go had right and we did not, and which is the one a bare `401` reaches — **the session
   proof's verification** (§4.6 step 2; one planted signature ends the handshake at *both* ends,

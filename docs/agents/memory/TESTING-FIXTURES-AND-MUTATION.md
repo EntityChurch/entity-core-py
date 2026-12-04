@@ -202,7 +202,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   `TestT1bARetiredSetCannotSignAsTheQuorum`, whose last row's docstring records both.*
   DRAFT 2 §5 shapes E9's row so that only the walk's kind filter excludes the junk statement
   (*"it attests U₂ … so it is excluded by the kind filter and not earlier by `attested`"*).
-  **At this seat it IS excluded earlier**: the walk draws candidates from statements attesting
+  **Here it IS excluded earlier**: the walk draws candidates from statements attesting
   Q, so mutating the filter left the row green. The seat-specific shape (attests Q, supersedes
   U₂) was green under the mutation too — because `_set_in_effect` is kind-keyed as well.
   **Only both gates removed turned it red.** So: (1) a cohort row's shape is written against
@@ -271,7 +271,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 - ⭐ **A FIXTURE THAT WRITES SIGNATURES STRAIGHT INTO THE STORE NEVER EXERCISES THE KEEPER, SO
   EVERY KEEPER DEFECT IS INVISIBLE AND SILENT.**
-  *2026-11-05, go's `ROUTING-2026-11-05-d` §2, reproduced at this seat as two live defects.
+  *2026-11-05, go's `ROUTING-2026-11-05-d` §2, reproduced here as two live defects.
   Enforcement point:
   `tests/integration/test_companion_draft17_identity.py::TestARotationsEntitledSignersAreEveryKeyItsTypeNames`
   asserts the entitled SET, which is the keeper's own answer rather than its effect.*
@@ -327,7 +327,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
     **fork** — so the seed was refused for forking, not for the missing signature. Fixed by
     linking the second publish so it is the head, leaving the signature as the only thing that
     can refuse it.
-  - **A subject that is not observable at this seat at all.** Item 51's *"a move to the current
+  - **A subject that is not observable here at all.** Item 51's *"a move to the current
     mode is a no-op"* cannot be seen here: phase 3 already guarded its unbind with `old_path
     != new_path`, and `EmitPathway.emit` suppresses the change event for a same-hash write at
     the same path. The row now **says so**, rather than reading as a driven rule.
@@ -479,7 +479,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   - **`identity_configure_ignores_an_unverified_controller`** (item 36). Restoring the
     retired phase 3 leaves it green: phase 2's enumeration has applied identity's
     `admissible` since the previous cut, so the unsigned cert never reached phase 3 to be
-    refused by it. The observable answer never changed at this seat.
+    refused by it. The observable answer never changed here.
   ⛔ **The failure mode is specific and it is not "weak coverage".** It is *importing another
   seat's history as your own premise*. go's rows were written against go's code, where both
   mutations are live; relayed to us they arrive looking like our coverage of items 32 and 36,
@@ -795,7 +795,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   ordering row reporting go's exact `(403, capability_denied)`), and three of the four F160 rows
   went red. **The fourth passed under the reverted code**, and finding that out is the value:
   go's narrower decoy shape — a second `system/peer` with the same key and an extra ignored data
-  member — was **never live at this seat**, because `verify_session_proof` rebuilds the identity
+  member — was **never live here**, because `verify_session_proof` rebuilds the identity
   from the presented `{public_key, key_type}` and never reads the candidate's carried
   `content_hash`. go's seat compared the carried hash, which is what made the extra member
   load-bearing there.
@@ -870,7 +870,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   `data` **hex** and hashes them locally; go's intermediate hashes are never inputs.*
   go published the vector as three `(type, data)` pairs, a 106-byte preimage and a 33-byte
   name — and listed the two `included` hashes **against the wrong types**. `entity-core-rust`
-  caught it and this seat confirmed it in one run, because our fixture derives what go
+  caught it and this implementation confirmed it in one run, because our fixture derives what go
   published rather than copying it. A fixture built from the published hashes would have
   agreed with the swapped prose and been **structurally unable** to see it.
   ⚠ **The vector itself was right** — the array is sorted by key, so the swap cancels — which
@@ -1167,7 +1167,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   THE SECOND DRAW.**
   *2026-10-05, `SA-PY-71`. Enforcement point:
   `tests/integration/test_miskeyed_resolved_included_census_1_8.py`.*
-  go's `preadmission_miskeyed_included_refused` reported `FAIL (status=200)` against this seat on
+  go's `preadmission_miskeyed_included_refused` reported `FAIL (status=200)` against this implementation on
   10-03 and, on 10-05, *"now a PASS. **Whatever you landed closed it.**"* **Nothing was landed
   for it.** Driving the category alone five times against an **unchanged** peer: **2 FAIL, 3
   PASS.** Two draws of one die, entered as a before and an after — and the second closed a row
@@ -1293,7 +1293,7 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   and canonicalized* — arch: *"checks that assert acceptance of a non-canonical form now assert
   a non-conformance and are withdrawn."* `PEER-CANON-2` ×2 and `PEER-PATTERN-1/-2` **keep their
   ids** and now test the refusal.
-  **Why not delete:** deleted, the next reader has no record that this seat ever accepted the
+  **Why not delete:** deleted, the next reader has no record that this implementation ever accepted the
   form; left green, the seat is measurably wrong. The id is the thread back to the behaviour,
   and a withdrawn rule with no tombstone is re-derivable only from a changelog nobody opens.
   Same move applied to `merge_noncanonical_byte_fidelity`'s py twin under `PY-4`.

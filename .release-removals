@@ -1,31 +1,31 @@
-# .release-removals — deliberate deletions against the PUBLISHED tree.
-#
-# One path or path-prefix per line; `#` comments allowed. A release that removes a
-# file already on public `master` is blocked unless it is declared here. A deletion is
-# not forbidden — it must be intended, and this file is the reviewed record that it
-# was.
-#
-# A comment-only or blank file is NOT an allow-all; it declares nothing.
+# .release-removals — files that were public in an earlier release and were removed on
+# purpose. One path per line; `#` comments explain each removal and where to look instead.
 
-# ── [ADR-0031] — the rolling status log moved to `docs/STATUS.md` ──────────────
-# `docs/status/STATUS.md` has been public since the last release. It is not gone: it
-# moved one directory up, to `docs/STATUS.md`, and its `[[doc]]` block in
-# CANONICAL-DOCS.toml was repointed in the same commit as this line. A reader loses
-# nothing — the same rolling log publishes, at a shorter path.
-#
-# Why move it at all. [ADR-0031] as first written banned `docs/status/` outright; it
-# was corrected the same day. The DATED snapshots that live there — HANDOFF-*,
-# CHECKPOINT-*, REVIEW-*, ROUTING-* — are working memory and publish nothing. The
-# single rolling STATUS.md is the opposite: it is how this repo says publicly what it
-# is working on, and it is canonical everywhere in the ecosystem. Two kinds of
-# document, one directory, and the only thing separating them was remembering a
-# filename. After the move they separate by PATH: `docs/status/` is uniformly
-# internal, `docs/STATUS.md` is the published log. That is a property a tool can
-# check, which is what the original overreach was reaching for.
-#
-# Declared even though the gate may not ask for it. `public_regression_ok` runs
-# `git diff --diff-filter=D` with rename detection at its default (ON), so a pure
-# move like this one is likely to surface as a rename and pass silently. Declaring
-# only what the gate happens to see would make this file a record of the tool's blind
-# spot rather than of our intent. Reversible: `git mv` it back and drop this line.
+# ── 0.9.0 — the rolling status log moved ─────────────────────────────────────────
+# Not gone: the same log is published one directory up, at `docs/STATUS.md`.
 docs/status/STATUS.md
+
+# ── 0.11.0 — one peer-id spelling per key ────────────────────────────────────────
+# Entity Core Protocol 0.8.4 gives a key exactly one peer-id. The module that
+# rewrote a policy entry from the second spelling to the first on first contact had
+# nothing left to do and is removed.
+packages/entity-core/src/entity_core/capability/peer_canon.py
+
+# ── 0.11.0 — EXTENSION-DURABILITY is retired ─────────────────────────────────────
+# The durability extension is deprecated upstream and no conformance check drives it.
+# Its module and its two test files are removed; a `durability_request` member on a
+# request is now an unknown member and is ignored. See CHANGELOG.md, 0.11.0,
+# "EXTENSION-DURABILITY is retired".
+packages/entity-core/src/entity_core/protocol/durability.py
+tests/unit/test_durability.py
+tests/integration/test_durability_contract.py
+
+# ── 0.11.0 — tests for rules the specification withdrew ─────────────────────────
+# These asserted rules that are no longer in the specification: the restriction on
+# conformance-validation handlers, the default grant every handler used to receive
+# for itself (a handler now gets only the scope it declares — see
+# tests/unit/test_s15_no_default_self_grant.py), and a dispatcher check that bound a
+# signature by pointer (its replacement is tests/integration/test_carrying_persists_nothing.py).
+tests/integration/test_conformance_validate_handlers.py
+tests/integration/test_default_handler_self_grant_shape.py
+tests/integration/test_si11_dispatcher.py

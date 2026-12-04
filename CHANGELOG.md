@@ -13,7 +13,8 @@ out-of-band, per [ADR-0002], which chose 3-field SemVer per implementation preci
 because a single string cannot carry both *which spec level an implementation targets*
 and *the implementation's own release* without conflating two different things.
 
-So: `entity-core` **0.10.0** implements Entity Core Protocol **0.8.2**. Those are two
+So: `entity-core` **0.11.0** implements Entity Core Protocol **0.8.4**, and 0.10.0 implemented
+**0.8.2**. Those are two
 numbers about two subjects, and they are expected to disagree. They will drift further —
 a Python-side refactor bumps the left number and not the right one; a spec revision we
 already satisfy bumps the right and not the left.
@@ -37,7 +38,12 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.33`**, whose delta over `0.8.3.32` is conformance
+Nothing yet.
+
+## [0.11.0] — 2026-12-03
+
+_Protocol: Entity Core Protocol **0.8.4** (wire identifier `entity-core/1.0`, V7 §8.4). The detail of how this build
+reached it: 0.8.3 (through revision **`0.8.3.33`**, whose delta over `0.8.3.32` is conformance
 rows and pointer re-pins and moves no rule — `0.8.3.31`'s fold of the post-`0.8.3.30` B,
 C and D lines and the eighteen extension revisions that carry the signature companion's items 1–60, among them
 ATTESTATION 1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30; then `0.8.3.32`'s fold of **`POST-0.8.3.31-A`** (X-12,
@@ -64,7 +70,46 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
-> repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+> repair set's §7 is still cited separately: it is built in all three reference implementations and **not** folded.
+
+A minor bump, and it **is breaking**, at the wire, in authorization and in the Python API. *Breaking* is measured, as in
+0.10.0, against what a peer on the other end of a socket observes (the protocol identifier, the handshake and channel
+binding, and the `(status, code)` pairs a refusal carries), what a minted capability grants, the public Python API of
+`entity-core`, `entity-handlers`, `entity-sdk` and `entity-cli`, and the `entity-core` CLI's commands and flags.
+Internal module layout, docstrings and console rendering are outside it. The dated sections after this summary are the
+full record, newest first.
+
+### Changed in ways that can break an existing caller
+
+- **A 0.10.0 peer cannot connect to a 0.11.0 peer, in either direction.** Entity Core Protocol 0.8.4 replaces the
+  handshake: every connection runs inside a channel binding, the `hello` exchange and its nonce are gone, and
+  `authenticate` carries a signed session proof. This peer speaks the `ecs` and `plain` bindings; it has no `tls13`
+  binding. **What to do:** upgrade every peer you connect to — this one and any Go or Rust peer — to a build of 0.8.4.
+- **A key has exactly one peer-id.** The second peer-id spelling is refused, and `entity_core.capability.peer_canon`,
+  which rewrote it, is removed. **What to do:** re-issue any policy entry or capability that names a peer by the
+  second spelling.
+- **No handler receives a grant it did not declare.** The default self-grant every handler used to receive is gone,
+  and `register` with no scope now grants nothing rather than everything. A handler runs its program only under its
+  own grant. **What to do:** give each handler you register the scope it needs (`max_scope` and `internal_scope` on
+  `PeerBuilder.with_handler`), including `system/tree` `get` over any program paths it evaluates.
+- **The live `http` endpoint is fenced:** every POST answers `501 unsupported_operation`. `http-poll` is unchanged.
+  **What to do:** connect over a channel binding instead.
+- **EXTENSION-DURABILITY is retired.** `entity_core.protocol.durability`, `Execute.durability_request`,
+  `ExecuteResponse.durability`, `ExecuteResponse.precondition_failed()`, `PeerBuilder.with_durability_policy`,
+  `HandlerContext.durability_policy` and the `system/durability-*` types are removed, and the published
+  `system/execute` and `system/execute-response` type definitions change hash. **What to do:** delete those calls; a
+  received `durability_request` is ignored.
+- **`once` is no longer part of the protocol.** It is now an unknown field and ignored, where it was refused
+  `501 once_unsupported`. **What to do:** stop sending it, and do not rely on its replay guard.
+- **Refusal codes moved.** Connect refusals follow §4.7's total order, the executing handler's own missing grant is
+  `403 permission_denied`, and several other `(status, code)` pairs changed; each is listed in the dated sections
+  below. **What to do:** re-check any caller that branches on a specific code.
+- **Authorization is narrower in the revision and content handlers.** Client-mode `fetch` is authorized as `pull`;
+  merge, pull, checkout, cherry-pick and revert need `put` on every path they write; the chunkers refuse sizes they
+  cannot compute. **What to do:** widen the capabilities those callers hold, or narrow what they ask.
+- **In-process API:** `verify_capability_chain` and `verify_request_integrity` take a required
+  `holds_issuance_record` keyword, and `handle_connect_authenticate` and `handle_connect_renew` take the recorder.
+  **What to do:** pass it, or `None` where the chain is checked in another peer's frame.
 
 **A refused session ends within 12 s even if the other end stops reading (2026-12-03)**
 

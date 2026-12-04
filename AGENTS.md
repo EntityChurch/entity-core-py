@@ -46,16 +46,17 @@ document version and it is *not* our release version — this line read `entity-
 ## Versioning — ours, and it is NOT the protocol version
 
 **This repo's release version is its own. The protocol version is a different number and
-they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
-**0.8.2**; `dev` has since absorbed **0.8.3** through **0.8.4** as released (`-42-A` folded), the
-identity repair set's **§7** and kept-version **DRAFT 4**, so the next release entry
-names 0.8.4 and the two numbers are three release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
-at the top of `CHANGELOG.md` — that section is the canonical statement and this is the pointer
-to it.
+they are expected to disagree.** `entity-core` **0.11.0** implements Entity Core Protocol
+**0.8.4** (0.10.0 implemented 0.8.2). The canonical statement is *"What the version numbers
+here mean"* at the top of `CHANGELOG.md`; its newest `Protocol:` line is the level — re-read
+this against it whenever you absorb a revision, and move both.
 
-⚠ **The level above is the thing on this page most likely to be stale: it read `0.8.3.18`
-while the build was eleven revisions ahead.** `CHANGELOG.md`'s `[Unreleased]` `Protocol:` line
-is canonical — re-read this against it whenever you absorb a revision, and move both.
+**Public surface (what *breaking* is measured against):** the wire as the peer at the other
+end observes it — protocol identifier, handshake and channel binding, refusal `(status, code)`
+pairs, published type definitions and their hashes; what a minted capability grants; the
+public Python API of the four packages (names without a leading `_`); and the `entity-core`
+CLI's commands and flags. **Out:** module layout, docstrings, console rendering, `tests/`,
+`scripts/`. No package versions on its own line.
 
 The operational facts:
 

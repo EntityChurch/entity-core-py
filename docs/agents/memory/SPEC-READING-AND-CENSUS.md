@@ -75,7 +75,7 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
   is what made the absence visible.*
   `EXTENSION-IDENTITY` §6.3 makes `process_attestation` the convergence point for an
   identity-context attestation *"regardless of source — **sync, local create, L0,
-  `envelope.included`**"*. This seat implemented the local create and the invoked operation.
+  `envelope.included`**"*. We implemented the local create and the invoked operation.
   **`identity_verify_cert` had exactly two call sites and there was no third**, so a statement
   arriving by `system/tree:merge` bound at its path and was never verified, never unbound, and
   seeded nothing — and a recovery for a handle with no entry was *applied*.
@@ -86,7 +86,7 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
   of *rules* does not catch this — the rule was implemented. What is missing is a census of
   *entry points into it*, and prose lists them in a sentence no grep is keyed to.
   ⚠ Third instance of one class: go's *"two comments claimed it was validated via §9.4
-  fail-closed"* and nothing implemented it; this seat's §9.4 built in the half the row named;
+  fail-closed"* and nothing implemented it; this implementation's §9.4 built in the half the row named;
   and now §6.3's sources. **Each time, the instrument read green.**
 
 - ⭐⭐ **"WE DO NOT HAVE YOUR BUG" AND "WE HAVE THE FEATURE YOUR BUG WAS IN" ARE DIFFERENT
@@ -95,7 +95,7 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
   `test_companion_draft16_identity.py::TestTheAuthoredRevocationIsTheSpecsShape`.*
   go relayed: *"one more site authored with the chain root — `revoke_attestation` picked its
   revoking quorum **by walking**. Check your revoke path for the same shape."* We checked,
-  found this seat used the **target's own `attesting`** instead of a walk, recorded *nothing to
+  found this implementation used the **target's own `attesting`** instead of a walk, recorded *nothing to
   do*, and moved on. ⛔ **The absence of go's defect was not the presence of the behaviour**:
   using the target's `attesting` unconditionally means this peer could author a
   **self**-revocation and nothing else, so an **authority** revocation under the identity's
@@ -155,7 +155,7 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
   item is reviewed on its own; a composition is reviewed by nobody unless a builder does it* —
   and arch's adversarial reviews, which are the strongest control this cohort has, review a
   draft's own text.
-  ⚠ Two of the three are **live at this seat as built**, because we built the items as ruled.
+  ⚠ Two of the three are **live here as built**, because we built the items as ruled.
   That is the right thing to have done, and it is why the filings say *reading to confirm*
   rather than *defect*.
 

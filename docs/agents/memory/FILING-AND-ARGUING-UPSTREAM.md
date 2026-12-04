@@ -18,7 +18,7 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   `SA-PY-109` said item 57's *"no `enumerate_live_*` walk returns an ended cert"* read
   literally would take a **recovered** controller out of §9.2's confinement set, which lets the
   compromised key sign under `public/` — and we built the divergence deliberately and said so.
-  **Item 57 gained a bullet for it.** It is the only filing of the six where this seat had not
+  **Item 57 gained a bullet for it.** It is the only filing of the six where this implementation had not
   done what an item said, and the only one where the item changed.
   `SA-PY-111` traced two items to *"no reader can remove this cert"*, which was sound reasoning
   that ran one hop past where §7.2 puts the certs a contact actually holds. Ruled *the premise
@@ -31,7 +31,7 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 - ⭐ **ASK *HOW DO YOU PASS THIS* RATHER THAN *YOUR ROW IS WRONG*, AND A WRONG TRACE COSTS A
   PARAGRAPH INSTEAD OF A ROUND.**
-  *2026-11-05, `G-PY-04b-1`. The precedent this seat now follows by default.*
+  *2026-11-05, `G-PY-04b-1`. The precedent this implementation now follows by default.*
   We could not see how go's own fixture passed its item 55 control, traced it to *"retirable by
   nobody"*, and routed it **as a question with our trace and our own close attached** rather
   than as a defect report. go answered in three lines (item 55's first bullet, read
@@ -56,7 +56,7 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   handler judges `params.data`; the path check is the handler's authority step and reads no
   part of `entity`.
   ⭐ **Holding the position was still right, and the hold is the reusable part.** The row was
-  pinned as *"this seat's position on an unruled question, so it is a decision rather than an
+  pinned as *"this implementation's position on an unruled question, so it is a decision rather than an
   accident"*, with *"if arch rules the other way, this row is the one that changes"* written in
   it. That is what made the ruling a one-line rename instead of an archaeology session.
   ⚠ **But a defence resting on a property the rule does not turn on is fragile in a way nothing
@@ -78,7 +78,7 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   you"* is a more useful sentence than a corrected table, because it tells the reader what to
   do.
   ⚠ **A *check* column is a request to measure, not a report that you are fine.** Three rounds
-  running, arch's *check* has meant *defect* at this seat.
+  running, arch's *check* has meant *defect* here.
 
 - ⭐⭐⭐ **A FILING THAT OFFERS TWO EDITS AS *ALTERNATIVES* INVITES A CHOICE. `SA-PY-101`
   NEEDED BOTH, GOT BOTH, AND ONLY BECAUSE ARCH SAW THAT THEY WERE NOT ALTERNATIVES.**
@@ -111,7 +111,7 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   Item 31 said `current_signer_set` *"returns `error: quorum_chain_forked`"* and said nothing
   about the wire. Emitting that as a status `code` would have been **non-conformant** under
   core §3.3's *Default-code force* — an undefined spelling falls back to the status default —
-  so this seat answered `quorum:publish` with the existing `400 current_signer_set_failed`,
+  so this implementation answered `quorum:publish` with the existing `400 current_signer_set_failed`,
   carried the name in `:verify`'s `reason` where §3.3 does not govern it, and filed the ask.
   Item 38 then created QUORUM §6.6 with exactly the row we asked for.
   ⛔ **Item 38 states the cost of the other choice in the spec's own words:** *"under the
@@ -162,7 +162,7 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   observable, from seats that refused to vote.** The lesson for our own packets is the shape to
   copy when a filing of ours lands on a counterpart: *measure your own tree against their
   claim, report what you find, name what your measurement cannot see, and do not supply a
-  verdict the operator asked arch for.*
+  verdict that was asked of the specification's authors.*
 
 - ⭐⭐ **AN ARGUMENT THAT A COUNTERPART'S *CONTROL* IS WRONG LANDS, AND IT CLOSES A RED YOU
   CANNOT CLOSE FROM YOUR OWN TREE.**
@@ -251,7 +251,7 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   §12d justified *"`included` is present only when it has entries"* with *"no request meets it
   honestly, since every request carries its author's signature in `included`."* **False** —
   `renew`, `ping` and an unauthored read have no author, and all three implementations send
-  all three. keystone found it; go widened it from `renew` to the whole class; this seat
+  all three. keystone found it; go widened it from `renew` to the whole class; this implementation
   confirmed it at a reference implementation.
   **The rule survived its own false premise intact**, because the sound reason was available
   and better: *one value, one encoding* — ECF's own principle applied to the wrapper, which

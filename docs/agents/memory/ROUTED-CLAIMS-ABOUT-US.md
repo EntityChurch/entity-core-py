@@ -25,16 +25,16 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
   before you build on the table.**
 
 
-- ⛔ **"FOR BUILD" IN A PACKET IS ARCH'S CLAIM ABOUT SCOPE, NOT THE OPERATOR'S. A REWORK THAT TOUCHES THE CORE WIRE
-  AND SEVERAL EXTENSIONS GOES TO THE OPERATOR BEFORE THE FIRST EDIT.**
+- ⛔ **"FOR BUILD" IN A PACKET IS THE SPECIFICATION AUTHORS' CLAIM ABOUT SCOPE, NOT THE MAINTAINER'S. A REWORK THAT TOUCHES THE CORE WIRE
+  AND SEVERAL EXTENSIONS GOES TO THE MAINTAINER BEFORE THE FIRST EDIT.**
   *2026-11-25, `-H` DRAFT 7. Enforcement point: none mechanical. The check is one question asked before starting:
   does this change the wire every peer sees (a floor, a removed operation, a type), or more than one extension? If
-  yes, ask the operator whether it is in scope for the current line of work.*
+  yes, ask the maintainer whether it is in scope for the current line of work.*
   Arch sent `-H` DRAFT 7 *"for build"* (`-25-j`), go relayed it as *"buildable now"* (`-25-r` G-25r-2), and this
   session accepted it in a packet and started H1, which removes a core operation and changes the token in every
-  authenticate response. The operator had told arch not to send it. The work in flight was file sync and isolated
+  authenticate response. It had not been cleared for this line of work. The work in flight was file sync and isolated
   fixes, and arch withdrew everything the same evening (`-25-m`). Two seats relaying the same scope claim did not
-  make it the operator's. The cost was small only because H1 was uncommitted: it went to `park/h-draft7-h1` and
+  make it in scope. The cost was small only because H1 was uncommitted: it went to `park/h-draft7-h1` and
   nothing reached `dev`. **An in-progress line in a packet is a commitment the cohort plans around, so ask first,
   then promise.**
 
@@ -78,7 +78,7 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
   TRUE.** *2026-11-05, arch `ROUTING-2026-11-05-b` §5 (the R-1 keeper) vs go
   `ROUTING-2026-11-05-h` §2. Enforcement point:
   `test_companion_draft18_identity.py::TestARotationsEntitledSignersAreEveryKeyItsRulesName`.*
-  Arch's §5 worklist gave this seat a third in-round item: *"`entitled_signers_for` has no
+  Arch's §5 worklist gave this implementation a third in-round item: *"`entitled_signers_for` has no
   identity arm, per go's read. Rotations need all three sets."* It is labelled *"arch's read of
   your keeper, not a measurement"*. Four sections earlier in the relaying packet, go had
   **measured** it: the new by-sync row PASSes here on all five arms. The arm had been built the
@@ -148,7 +148,7 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
   list enters the tracker as a **per-item checklist**, and an item is marked built only when
   the entry names the test or the gate row that holds it.*
   go's §2 listed seven deletions. **Four were no-ops here** — S-5's request records,
-  `freshness`, `401 stale_request` and the 128-bit `request_id` were never built at this seat,
+  `freshness`, `401 stale_request` and the 128-bit `request_id` were never built here,
   because the session is step 2 and unbuilt. The three real items got folded into one tracker
   sentence, and one of them — *"`revoke`'s resource is its marker path"* (K-23) — **was not
   built at all.** The tracker said it was. The cohort gate found it: a grant covering
