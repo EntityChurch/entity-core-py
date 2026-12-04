@@ -1863,6 +1863,23 @@ class TestInstallWithLookupHash:
         assert data_h in sg.data["authorized_data_hashes"]
 
     @pytest.mark.asyncio
+    async def test_install_with_nothing_sealed_writes_no_authorized_data_hashes(self, setup):
+        """`COMPUTE-SUBGRAPH-EMPTY` (arch
+        `PROPOSAL-A-TYPE-BLOCK-DEFINES-A-TYPE-…` DRAFT 1, go `-27-a` G-27a-3):
+        absent when empty, never written empty `[MUST]`. Absent and empty are
+        different bytes, so a different subgraph hash. This wrote `[]`."""
+        ext, cs, et, ep, keypair = setup
+        handler = ext.handler()
+        ep.emit("app/expr", _lit(7))
+        ctx = self._make_handler_ctx(ep, keypair.peer_id,
+                                     resource_targets=["app/expr"])
+        result = await handler("system/compute/install", "install",
+                               {"data": {}}, ctx)
+        assert result["status"] == 200
+        sg = cs.get(et.get(result["result"]["data"]["subgraph_path"]))
+        assert "authorized_data_hashes" not in sg.data, sg.data
+
+    @pytest.mark.asyncio
     async def test_install_rejects_hash_mismatch(self, setup):
         """Install rejects when entity at path doesn't match referenced hash."""
         ext, cs, et, ep, keypair = setup

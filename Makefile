@@ -35,7 +35,7 @@ PODMAN_BUILD_CAPS := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) $(_cap_cgp)
 PODMAN_RUN_CAPS   := --memory=$(CAP_MEM) --memory-swap=$(CAP_SWAP) \
                      --pids-limit=$(CAP_PIDS) --cpus=$(CAP_CPUS) $(_cap_cgp)
 
-.PHONY: help build image test lint fmt check clean
+.PHONY: help build image test lint lint-delta lint-delta-native fmt check clean
 
 .DEFAULT_GOAL := help
 
@@ -47,6 +47,7 @@ help:
 	@echo "  build    build the runtime image (the entity-core CLI; alias: image)"
 	@echo "  test     build the dev image, then run pytest in-container"
 	@echo "  lint     ruff check . in the dev image (read-only)"
+	@echo "  lint-delta  ruff findings per changed file vs HEAD (BASE=<rev>); never moves the tree"
 	@echo "  fmt      ruff format . in the dev image (writes)"
 	@echo "  check    lint + test (the green gate)"
 	@echo "  clean    remove the runtime + dev images"
@@ -69,6 +70,16 @@ test:
 lint:
 	podman build $(PODMAN_BUILD_CAPS) --target dev -t $(IMAGE)-dev .
 	podman run --rm $(PODMAN_RUN_CAPS) $(IMAGE)-dev ruff check .
+
+# The gate for a change is its ruff DELTA, since `lint` carries standing debt. The
+# script reads BASE through `git show`, so it is safe beside a running `make test`.
+# Host needs git; ruff runs in the dev image (build it with `make test` first).
+lint-delta:
+	RUFF="podman run --rm -i $(PODMAN_RUN_CAPS) $(IMAGE)-dev ruff" \
+		scripts/ruff-delta.sh
+
+lint-delta-native:
+	RUFF="uv run ruff" scripts/ruff-delta.sh
 
 # Tier-1 fmt = autoformat (writes). Mount the host tree at /src so ruff format's
 # rewrites land on the working copy — without the bind mount it would format the

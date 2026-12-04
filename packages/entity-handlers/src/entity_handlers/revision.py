@@ -46,6 +46,7 @@ from entity_core.types.deletion_marker import (
     deletion_marker_hash,
     is_deletion_marker,
 )
+from entity_handlers import _frame_budget
 from entity_handlers._common import caller_authority_refusal, incomplete_walk_response
 from entity_core.utils.ecf import compute_ecf_hash, hash_to_display, is_zero_hash
 from entity_handlers.manifest import error_response as _error_response
@@ -4048,10 +4049,16 @@ async def _handle_fetch_entities(
         reader.walk(snapshot_hash)
         valid_hashes = {h for h in valid_hashes if reader.serves(h)}
 
-    # Validate and return requested entities
+    # Validate and return requested entities, under the connection's frame
+    # budget (deferred proposal DRAFT 3, D-1, which states for this operation
+    # the budget EXTENSION-CONTENT already had). This was unbounded: a closure
+    # past 16 MiB went out in one frame the receiver must refuse, and the pull
+    # could not complete. `missing` is only *not served here* — not in the
+    # trie, not readable, not held, or too large by itself (D-5).
     found: list[bytes] = []
     missing: list[bytes] = []
     included: dict[bytes, dict[str, Any]] = {}
+    fill = _frame_budget.BudgetFill(found, missing, included)
 
     for h in requested_hashes:
         if h not in valid_hashes:
@@ -4059,8 +4066,7 @@ async def _handle_fetch_entities(
             continue
         entity = ctx.emit_pathway.content_store.get(h)
         if entity:
-            found.append(h)
-            included[h] = entity.to_dict()
+            fill.offer(h, entity.to_dict())
         else:
             missing.append(h)
 
@@ -4071,7 +4077,7 @@ async def _handle_fetch_entities(
             "data": {
                 "root": {
                     "type": "system/revision/fetch-entities-result",
-                    "data": {"found": found, "missing": missing},
+                    "data": {"found": found, "missing": missing, **fill.sidecars()},
                 },
                 "included": included,
             },

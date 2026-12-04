@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured with a fresh image, 2026-11-26 (py `b5ff98f`): `6832 passed, 81 skipped in
-193.86s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` read **`6851 passed`** at `b5ff98f`.
+**Measured with a fresh image, 2026-11-27 (py `25473a1`): `6850 passed, 81 skipped in
+202.48s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` read **`6869 passed`** at `25473a1`.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING
@@ -150,7 +150,7 @@ skip here is not a failure.
 standing pre-existing count (a local `ruff check .` says **738**, 2026-11-05 — the image
 excludes files). So **cite `make test`**; `check`'s first step fails on tree-wide style debt,
 not on your change. Judge a change by the ruff **delta**
-(`ruff check . --statistics`, ≤ 0) and by `make test`.
+(`make lint-delta`, ≤ 0; never stash) and by `make test`.
 
 ⚠ **A local `uv run pytest tests/ --ignore=tests/interop` reports a different number and
 neither is wrong**: some `tests/interop/` rows find a peer here, and the sibling-vector

@@ -53,7 +53,7 @@ revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender check
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
-chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 2's caller half (D-4, D-5), the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
+chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 3 (D-1 through D-5, callers and responders), the type-block proposal DRAFT 1's `authorized_data_hashes` rule, the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
 **L-1 and L-2** (with `APP-CONVENTION-FILES` F-2 and F-3) and
 **`-L`** Amendment 3's first pass with
 **`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 (a hash the caller
@@ -64,6 +64,24 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A response that reaches the frame budget defers the rest, and `missing` means only *not served* (2026-11-27)**
+
+- **`fetch-entities` respects the connection's frame budget.** It sent every requested entity in one response, so a
+  closure larger than a frame went out in a message the receiver had to refuse, and the pull could not complete.
+- **What did not fit is listed in `deferred`, and the caller asks again.** `system/content` `get` used to put it in
+  `missing`, which a caller is told to treat as terminal. `missing` now holds only hashes this peer does not serve for
+  the request.
+- **An entity larger by itself than the budget is listed in `missing` and `too_large`, and the response goes on.**
+  `get` used to send it anyway, in a frame over the budget.
+- **A small blob's inline chunks are sent as a prefix in the blob's chunk order**, so two identical requests carry the
+  same chunks.
+- `system/content/content-response` and `system/revision/fetch-entities-result` publish `deferred` and `too_large`
+  as optional fields.
+- **A compute subgraph installed with no sealed data hashes has no `authorized_data_hashes` member.** It was written
+  as an empty list, which is a different entity from an absent one.
+- The `system/validate/dispatch-outbound` conformance handler accepts `reentry_ancestors`, a delegated credential's
+  parent links, so a check set can present a chain of more than one link.
 
 **A result is delivered to the peer that asked for it, a renewal cannot be replayed, and a fetch that stops at the frame budget is finished by asking again (2026-11-26)**
 

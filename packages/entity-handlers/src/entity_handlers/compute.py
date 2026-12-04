@@ -3930,7 +3930,12 @@ async def _handle_install(
             "installed_by": author_hash,
             "result_path": result_path,
             "status": "active",
-            "authorized_data_hashes": authorized_data_hashes,
+            # Absent when empty, never written empty `[MUST]` (arch
+            # `PROPOSAL-A-TYPE-BLOCK-DEFINES-A-TYPE-…` DRAFT 1, go `-27-a`
+            # G-27a-3): absent and empty are different subgraph hashes, and
+            # go writes it `omitempty`. The resolver reads absent as empty.
+            **({"authorized_data_hashes": authorized_data_hashes}
+               if authorized_data_hashes else {}),
         },
     )
     ep.emit(subgraph_path, subgraph_entity, EmitContext(source="handler"))

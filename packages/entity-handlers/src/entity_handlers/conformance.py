@@ -25,8 +25,9 @@ exposed unless the validator is the only thing wired to it.
 
 Cap-passing convention (§7a.2a, RATIFIED shape (a)): the reentry-authority
 entities travel **in-band, nested in params** (``reentry_capability`` /
-``reentry_granters`` / ``reentry_cap_signatures``), NOT via the envelope
-``included`` set. The two carriers are **PLURAL** as of 0.8.2.19 — see
+``reentry_granters`` / ``reentry_cap_signatures``, and a delegated leaf's
+parents in ``reentry_ancestors``), NOT via the envelope ``included`` set. The
+two carriers are **PLURAL** as of 0.8.2.19 — see
 :data:`DISPATCH_OUTBOUND_HANDLER_PATTERN`'s handler below.
 """
 
@@ -172,6 +173,14 @@ class DispatchOutboundHandler:
     *ambient* arm; **a partial set is `400 invalid_params`** — a partial
     credential is malformed, not a decision to dispatch ambiently.
 
+    .. rubric:: ``reentry_ancestors`` carries a delegated leaf's parents (§7a.1)
+
+    The leaf's parent first, then each link up to the root, with every link's
+    granter in ``reentry_granters`` and its signature in
+    ``reentry_cap_signatures``. Absent, the leaf is a root. It is the carrier
+    for core -A's rows A-b and A-d, which are about a *delegated* link and
+    cannot be driven with a root. Supplied without the triple it is `400`.
+
     This handler runs under a NARROW grant (see
     :func:`dispatch_outbound_narrow_grant`), which is what makes the presented
     arm's compose-vs-bypass discriminator constructible at all.
@@ -233,6 +242,10 @@ class DispatchOutboundHandler:
         cap_raw = data.get("reentry_capability")
         granters_raw = data.get("reentry_granters")
         sigs_raw = data.get("reentry_cap_signatures")
+        # §7a.1: the leaf's parent links, parent first, up to the root. Part of
+        # the presented arm, so it is checked with the triple below.
+        ancestors_supplied = "reentry_ancestors" in data
+        ancestors_raw = data.get("reentry_ancestors")
 
         if not target or not op:
             return _error(
@@ -250,6 +263,21 @@ class DispatchOutboundHandler:
         n_sigs = len(sigs_raw) if isinstance(sigs_raw, list) else 0
         has_cap = cap_raw is not None
         present = has_cap or n_granters > 0 or n_sigs > 0
+        if ancestors_supplied and not (has_cap and n_granters and n_sigs):
+            # §7a.1: *"It belongs to the presented arm: supplied without the
+            # triple, it is `400 invalid_params`."* Checked ahead of the ambient
+            # arm, which would otherwise dispatch and drop it.
+            return _error(
+                400, "invalid_params",
+                "reentry_ancestors belongs to the presented arm: it needs "
+                "reentry_capability, reentry_granters and "
+                "reentry_cap_signatures beside it (§7a.1)",
+            )
+        if ancestors_supplied and not isinstance(ancestors_raw, list):
+            return _error(
+                400, "invalid_params",
+                "reentry_ancestors must be an array of capability entities (§7a.1)",
+            )
         if not present:
             # §1.4 PD-2's **ambient** arm, and the reason this is reachable at
             # all: the negative arm of 0.8.2.17's conformance row is *"drive
@@ -299,6 +327,13 @@ class DispatchOutboundHandler:
             cap = _recanonicalize(cap_raw)
             chain = [_recanonicalize(g) for g in granters_raw]
             chain += [_recanonicalize(s) for s in sigs_raw]
+            # The parent links (§7a.1). The outbound gate resolves a link's
+            # `parent` by hash from this bundle, and the bundle is what rides
+            # in the envelope's `included`, so the sender's chain check
+            # (core -A A1) and the target's both see the whole chain. Without
+            # them a delegated leaf's root is unresolvable here, and its
+            # credential relaxes nothing (go `-26-c` §3, G-26c-3).
+            chain += [_recanonicalize(a) for a in ancestors_raw or []]
         except Exception as e:  # noqa: BLE001
             return _error(
                 400, "invalid_params",

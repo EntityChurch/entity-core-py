@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-26 · public: v0.8.0 (master)_
+_Updated: 2026-11-27 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-22 at `6556 passed, 81 skipped in 167.96s`, exit 0.** The skips are
+measured 2026-11-27 at `6850 passed, 81 skipped in 202.48s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -50,7 +50,18 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A result reaches the peer that asked for it, a renewal cannot be replayed, and a cut-short fetch is finished by asking again (2026-11-26, latest)
+## A response that reaches the frame budget defers the rest, and `missing` means only *not served* (2026-11-27, latest)
+
+- Revision `fetch-entities` now stays within the connection's frame budget. Content `get` and `fetch-entities` list
+  what did not fit as `deferred`, for the caller to ask for again. `missing` holds only hashes this peer does not serve.
+- An entity too large by itself for the connection is listed as `too_large` instead of being sent in a frame the
+  receiver would refuse.
+- A compute subgraph with no sealed data hashes no longer carries an empty `authorized_data_hashes` list.
+- The conformance `dispatch-outbound` handler accepts a delegated credential's parent links.
+
+The containerized suite is green: 6850 passed, 81 expected skips.
+
+## A result reaches the peer that asked for it, a renewal cannot be replayed, and a cut-short fetch is finished by asking again (2026-11-26)
 
 - A result requested with `deliver_to` another peer's inbox is delivered under that peer's delivery token and spends
   no handler grant. It used to be refused before it left, which kept a two-way folder sync from delivering one way.

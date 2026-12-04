@@ -5,7 +5,9 @@ at the cap-scope level per the v3.5 §6.2 / §6.3 normative tightening:
 
 * ``system/content:get`` — type-agnostic hash → entity retrieval. Returns
   a ``system/content/content-response`` listing ``found`` and ``missing``
-  hashes; resolved entities ride in the response envelope's ``included``
+  hashes, and ``deferred`` / ``too_large`` when the frame budget cut it
+  (deferred proposal DRAFT 3, through :mod:`entity_handlers._frame_budget`);
+  resolved entities ride in the response envelope's ``included``
   map. The §4.3 small-content optimization is applied here: if a
   resolved entity is a ``system/content/blob`` with ``total_size <=
   MIN_CHUNK_SIZE`` (64 KiB), its chunks are also inline-included.
@@ -36,12 +38,12 @@ from typing import Any
 from entity_core.handlers.context import HandlerContext, peer_own_act
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.framing import (
-    MAX_MESSAGE_SIZE,
     HashValidationError,
     validate_carried_content_hash,
     validate_entity_hash,
 )
-from entity_core.utils.ecf import Hash, ecf_encode, get_hash_algorithm
+from entity_core.utils.ecf import Hash, get_hash_algorithm
+from entity_handlers import _frame_budget
 from entity_handlers._common import (
     error_response,
     normalize_hash,
@@ -193,18 +195,12 @@ async def _handle_get(
     found: list[Hash] = []
     missing: list[Any] = []
 
-    # CONTENT v3.6 Amendment 1 (§6.2 frame-budget MUST): consult the
-    # connection's configured frame budget at response-construction time
-    # (V7 §1.1.4 — currently the system-wide MAX_MESSAGE_SIZE in Python; per
-    # spec NOT a hardcoded literal — reading the named constant is the
-    # configured-budget path). Reserve headroom for the wire envelope's
-    # outer scaffold (root entity + map keys + signatures + transport
-    # framing) so the receiver's frame-size guard doesn't trip on the
-    # response payload's last entity. The 14 MiB / 16 MiB split below leaves
-    # ~12% margin which empirically covers worst-case envelope overhead for
-    # the response shapes the content handler produces.
-    budget = max(MAX_MESSAGE_SIZE - (MAX_MESSAGE_SIZE // 8), 64 * 1024)
-    included_bytes = 0
+    # The deferred proposal (DRAFT 3) D-1, D-2, D-5, through the one budget
+    # `fetch-entities` uses too. What did not fit is `deferred`; one entity
+    # too large by itself is `missing` and `too_large`. This spilled to
+    # `missing`, which the partial-sync sidecar calls terminal, and a first
+    # entity over the budget went into the frame anyway.
+    fill = _frame_budget.BudgetFill(found, missing, included)
 
     for raw in raw_hashes:
         h = normalize_hash(raw)
@@ -214,37 +210,18 @@ async def _handle_get(
             # accommodate "can't be served" for any local reason.
             missing.append(raw if isinstance(raw, (bytes, bytearray)) else b"")
             continue
+        if h in included:
+            # Already carried, as an earlier blob's inline chunk. It is found,
+            # and costs nothing more.
+            found.append(h)
+            continue
         entity = _admitted(ctx, target_path, h)
         if entity is None:
             missing.append(h)
             continue
-        entity_dict = entity.to_dict()
-        entity_size = _estimate_entity_size(entity_dict)
-        if included_bytes + entity_size > budget and found:
-            # Frame-budget spillover (CONTENT v3.6 Amendment 1 §6.2): include
-            # as many as fit in request order; move the rest to `missing`.
-            # Emit the entry as a bare hash — per CONTENT v3.6 Amendment 2
-            # §6.2 the canonical `missing` shape is `array_of system/hash`;
-            # the earlier per-entry `{hash, pending}` dict form was retracted
-            # as non-conformant. Sync-state visibility, when offered, rides
-            # on an optional sidecar `pending` field (subset of `missing`) —
-            # not populated here because frame-budget spillover is a
-            # transport-layer concern, not a sync-state assertion. The
-            # requester (typically `content.EnsureClosure`) retries with
-            # the missing hashes; subsequent dispatches have a fresh
-            # budget. If `found` is empty we still include this entity to
-            # guarantee forward progress per request.
-            missing.append(h)
-            continue
-        included[h] = entity_dict
-        included_bytes += entity_size
-        found.append(h)
-        # §4.3 small-content inline-include — also under the frame-budget
-        # discipline; partial inlining is allowed.
-        if entity.type == "system/content/blob":
-            included_bytes = _inline_chunks_if_small(
-                entity, ctx, target_path, included, included_bytes, budget,
-            )
+        if fill.offer(h, entity.to_dict()) and entity.type == "system/content/blob":
+            # §4.3 small-content inline-include, under the same budget.
+            _inline_chunks_if_small(entity, ctx, target_path, fill)
 
     # v3.6 F4 wire-shape convergence: result carries the
     # content-response entity directly; fetched entities ride in the
@@ -262,7 +239,7 @@ async def _handle_get(
     # for the push-back on §8.3's `found: uint64` proposal.
     response = {
         "type": "system/content/content-response",
-        "data": {"found": found, "missing": missing},
+        "data": {"found": found, "missing": missing, **fill.sidecars()},
     }
     return {
         "status": 200,
@@ -308,15 +285,11 @@ def _inline_chunks_if_small(
     blob: Entity,
     ctx: HandlerContext,
     namespace: str,
-    included: dict[bytes, dict[str, Any]],
-    included_bytes: int,
-    budget: int,
-) -> int:
+    fill: _frame_budget.BudgetFill,
+) -> None:
     """§4.3: when a returned blob's ``total_size`` is at or below
     ``MIN_CHUNK_SIZE`` (64 KiB), also include its chunk entities in the
-    response envelope.
-
-    Returns the running ``included_bytes`` count after any chunks added.
+    response envelope, under the response's budget.
 
     Pragmatic SHOULD: a chunk that is not admitted is not an error here —
     the caller discovers it on reassembly and refetches it. **Admitted is
@@ -324,50 +297,31 @@ def _inline_chunks_if_small(
     *CONTENT §4.3 inline include*): the chunk list is caller-authored, so a
     blob naming a chunk held for someone else carries out nothing of it.
 
-    Frame-budget discipline (CONTENT v3.6 Amendment 1 §6.2): chunks that
-    would push the included payload over budget are silently skipped — the
-    consumer's reassembly fetches them in the standard
-    ``system/content:get`` retry path. This preserves the small-content
-    one-round-trip optimization for the common case while remaining
-    frame-budget-safe.
+    **An inline closure is not a request** (deferred proposal DRAFT 3, D-1):
+    its chunks go in none of ``found``, ``missing`` or ``deferred``. **What is
+    sent is a prefix in the blob's chunk order** `[SHOULD]`: the first chunk
+    that does not fit ends the closure. This skipped it and went on, so a
+    smaller later chunk could go in ahead of an earlier gap, and a caller
+    resuming from what it holds could be sent again what it already had.
     """
     total_size = blob.data.get("total_size")
     if not isinstance(total_size, int) or total_size > MIN_CHUNK_SIZE:
-        return included_bytes
+        return
     for chunk_hash in blob.data.get("chunks") or []:
         if not isinstance(chunk_hash, (bytes, bytearray)):
             continue
         h = bytes(chunk_hash)
-        if h in included:
+        if h in fill.included:
             continue
         chunk = _admitted(ctx, namespace, h)
         if chunk is None:
             continue
         chunk_dict = chunk.to_dict()
-        chunk_size = _estimate_entity_size(chunk_dict)
-        if included_bytes + chunk_size > budget:
-            continue
-        included[h] = chunk_dict
-        included_bytes += chunk_size
-    return included_bytes
-
-
-def _estimate_entity_size(entity_dict: dict[str, Any]) -> int:
-    """Estimate the on-wire byte cost of an entity in the envelope's `included`.
-
-    Returns the ECF (deterministic CBOR) encoded length — the exact size the
-    entity occupies on the wire when delivered via envelope.included.
-    Estimation is exact for our purposes; the only off-by-a-few-bytes is the
-    list-element overhead from CBOR array encoding, which the budget
-    headroom (~12% reserve) absorbs.
-    """
-    try:
-        return len(ecf_encode(entity_dict))
-    except Exception:
-        # Defensive — if an entity dict is malformed in a way ECF can't
-        # encode, fall back to a generous estimate so we err on the side of
-        # NOT including it (one missing-list entry beats a frame overflow).
-        return MAX_MESSAGE_SIZE
+        chunk_size = _frame_budget.entity_size(chunk_dict)
+        if fill.used + chunk_size > fill.budget:
+            break
+        fill.included[h] = chunk_dict
+        fill.used += chunk_size
 
 
 # -----------------------------------------------------------------------------

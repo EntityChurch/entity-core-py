@@ -3099,6 +3099,9 @@ def type_system_revision_fetch_entities_result() -> Entity:
             "fields": {
                 "found": {"array_of": {"type_ref": "system/hash"}},
                 "missing": {"array_of": {"type_ref": "system/hash"}},
+                # The deferred proposal (DRAFT 3) D-1 and D-5.
+                "deferred": {"array_of": {"type_ref": "system/hash"}, "optional": True},
+                "too_large": {"array_of": {"type_ref": "system/hash"}, "optional": True},
             },
         },
     )
@@ -5093,9 +5096,11 @@ def type_system_content_content_response() -> Entity:
     and of any handler's `get-request` op (§6.2, §4.2).
 
     `found` lists hashes successfully resolved (their entities arrive in
-    the envelope's `included` map); `missing` lists hashes not present.
-    Implementations MAY move resolved-but-too-large entities to `missing`
-    to fit the transport frame; receivers retry the missing set.
+    the envelope's `included` map); `missing` lists hashes this responder
+    does not serve for this request. The deferred proposal (DRAFT 3): a
+    servable hash that did not fit the frame budget is `deferred` (D-1) and
+    the caller asks again; `too_large` (D-5) is the subset of `missing` each
+    larger by itself than the budget, not asked for again on the connection.
     """
     return Entity(
         type="system/type",
@@ -5104,6 +5109,8 @@ def type_system_content_content_response() -> Entity:
             "fields": {
                 "found": {"array_of": {"type_ref": "system/hash"}},
                 "missing": {"array_of": {"type_ref": "system/hash"}},
+                "deferred": {"array_of": {"type_ref": "system/hash"}, "optional": True},
+                "too_large": {"array_of": {"type_ref": "system/hash"}, "optional": True},
             },
         },
     )

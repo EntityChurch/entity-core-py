@@ -340,137 +340,10 @@ class TestEnsureClosureErrors:
         assert exc_info.value.status == 400
 
 
-# -----------------------------------------------------------------------------
-# F8 frame-budget MUST (CONTENT v3.6 Amendment 1 §6.2)
-# -----------------------------------------------------------------------------
-
-
-class TestFrameBudgetRespected:
-    def _make_handler_ctx(self, store: ContentStore, namespace: str) -> HandlerContext:
-        kp = Keypair.generate()
-        pathway = EmitPathway(store, EntityTree(kp.peer_id))
-        return HandlerContext(
-            local_peer_id=kp.peer_id,
-            remote_peer_id=kp.peer_id,
-            handler_grant={},
-            caller_capability={},
-            origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
-            emit_pathway=pathway,
-            handler_pattern=CONTENT_HANDLER_PATTERN,
-            resource_targets=[namespace],
-            keypair=kp,
-        )
-
-    @staticmethod
-    def _publish(ctx: HandlerContext, hashes: list[bytes]) -> None:
-        """The §6.4.2 binding ``ingest`` writes — ``get`` serves nothing else."""
-        for h in hashes:
-            ctx.emit_pathway.emit_hash(f"system/content/{bytes(h).hex()}", h)
-
-    def test_oversize_response_splits_to_missing_with_pending_annotation(self):
-        """Per CONTENT v3.6 Amendment 1: when the ideal response would
-        exceed the configured frame budget, the handler SHOULD include as
-        many entities as fit (in request order) and move the remainder to
-        `missing`. We patch MAX_MESSAGE_SIZE down to make the test cheap."""
-        import entity_handlers.content.handler as h
-
-        # Save + lower the budget to a value our test payloads can saturate.
-        # Chunks of ~256 KiB; 8 of them = ~2 MiB. Budget = 1 MiB after the
-        # reserve (1 * 1024 * 1024 - 1/8 = 896 KiB) → ~3 chunks fit.
-        original = h.MAX_MESSAGE_SIZE
-        h.MAX_MESSAGE_SIZE = 1 * 1024 * 1024
-        try:
-            store = ContentStore()
-            # Create 8 standalone chunks; store them; request all 8.
-            chunk_payload = b"z" * (256 * 1024)
-            request_hashes: list[bytes] = []
-            for i in range(8):
-                # Make each chunk distinct so hashes differ.
-                payload = chunk_payload + i.to_bytes(2, "big")
-                chunk_ent = Entity(
-                    type="system/content/chunk",
-                    data={"payload": payload},
-                )
-                request_hashes.append(store.put(chunk_ent))
-
-            ctx = self._make_handler_ctx(store, "system/content")
-            self._publish(ctx, request_hashes)
-            result = _run(content_handler(
-                CONTENT_HANDLER_PATTERN, "get",
-                {"data": {"hashes": request_hashes}}, ctx,
-            ))
-
-            assert result["status"] == 200
-            response = result["result"]
-            included = result["envelope_included"]
-
-            found = response["data"]["found"]
-            missing = response["data"]["missing"]
-
-            # MUST: at least one but NOT all entities included; the rest in
-            # missing.
-            assert 0 < len(found) < len(request_hashes), (
-                f"expected partial inclusion, got {len(found)}/{len(request_hashes)}"
-            )
-            assert len(found) + len(missing) == len(request_hashes)
-            # MUST: included payload byte count fits within the budget.
-            from entity_core.utils.ecf import ecf_encode
-            included_bytes = sum(len(ecf_encode(d)) for d in included.values())
-            budget_cap = h.MAX_MESSAGE_SIZE - (h.MAX_MESSAGE_SIZE // 8)
-            assert included_bytes <= budget_cap, (
-                f"included payload {included_bytes} exceeds budget {budget_cap}"
-            )
-
-            # Spillover entries SHOULD be bare hashes (cross-impl decoder
-            # compat per CONTENT v3.6 §8.3 — the annotation form is
-            # informational and doesn't change the list shape; Go's decoder
-            # reads bare hashes only). The sequencer treats bare missing
-            # entries as retry-eligible.
-            for entry in missing:
-                assert isinstance(entry, (bytes, bytearray)), (
-                    f"frame-budget spillover should emit bare hashes, got {type(entry).__name__}"
-                )
-
-            # Request order preserved: no found entry should appear after
-            # any missing entry in request order.
-            request_idx = {h: i for i, h in enumerate(request_hashes)}
-            last_found_idx = max(request_idx[h] for h in found)
-            first_missing_idx = min(request_idx[bytes(e)] for e in missing)
-            assert last_found_idx < first_missing_idx
-
-        finally:
-            h.MAX_MESSAGE_SIZE = original
-
-    def test_forward_progress_when_single_entity_overflows(self):
-        """Pathological case: a single entity exceeds the budget. The
-        handler still includes it (forward progress guarantee) so the
-        requester learns something per request and isn't stuck."""
-        import entity_handlers.content.handler as h
-
-        original = h.MAX_MESSAGE_SIZE
-        h.MAX_MESSAGE_SIZE = 64 * 1024  # 64 KiB
-        try:
-            store = ContentStore()
-            # One ~128 KiB chunk.
-            ent = Entity(
-                type="system/content/chunk",
-                data={"payload": b"o" * (128 * 1024)},
-            )
-            ent_hash = store.put(ent)
-
-            ctx = self._make_handler_ctx(store, "system/content")
-            self._publish(ctx, [ent_hash])
-            result = _run(content_handler(
-                CONTENT_HANDLER_PATTERN, "get",
-                {"data": {"hashes": [ent_hash]}}, ctx,
-            ))
-            assert result["status"] == 200
-            response = result["result"]
-            assert len(response["data"]["found"]) == 1
-            assert len(response["data"]["missing"]) == 0
-
-        finally:
-            h.MAX_MESSAGE_SIZE = original
+# F8's frame-budget rows moved to
+# tests/unit/test_responders_defer_at_the_frame_budget.py with K1 step 2: they
+# asserted the spill to `missing` and the over-budget first entity that the
+# deferred proposal's D-1 and D-2 replace.
 
 
 # -----------------------------------------------------------------------------
@@ -503,8 +376,8 @@ class _DeferringDispatcher(_ServerDispatcher):
     """The real handler's answer, rewritten the way a DRAFT 2 responder at its
     frame budget answers: the first found entity is kept, every other found
     hash moves to ``deferred`` (D-1), and any hash in ``oversize`` moves to
-    ``missing`` and ``too_large`` (D-5). py's own responder does not defer
-    yet — that is step 2 — so the caller is driven against this one."""
+    ``missing`` and ``too_large`` (D-5). Written before py's responder
+    deferred (step 2); it stays because it defers at every payload size."""
 
     oversize: set[bytes] = field(default_factory=set)
 
