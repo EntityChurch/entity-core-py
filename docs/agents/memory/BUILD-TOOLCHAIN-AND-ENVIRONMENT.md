@@ -10,6 +10,43 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⛔ **A TEST THAT READS A SIBLING REPO MUST SKIP AT RUNTIME, NEVER AT COLLECTION — AND `make
+  test` IS THE GATE FOR *COLLECTABILITY* AS WELL AS FOR RESULTS.**
+  *2026-10-18, building the `plain` binding's cohort-vector rows. Enforcement point:
+  `tests/conformance/test_plain_binding_vectors.py::_rows`'s docstring, and the shape of
+  `test_ecs_handshake_vectors.py` beside it.*
+
+  A vector file lives in `../entity-core-protocol/`, so the rows that drive it must degrade
+  when the sibling is not checked out. The obvious spelling is a module-level loader feeding
+  `@pytest.mark.parametrize`:
+
+  ```python
+  def _rows():
+      if not _VECTORS.exists():
+          pytest.skip("the oracle is not checked out")   # ← at COLLECT time
+      return json.loads(_VECTORS.read_text())["vectors"]
+
+  @pytest.mark.parametrize("row", _rows())               # ← evaluated at import
+  ```
+
+  **`pytest.skip` outside a test skips the whole module, which pytest reports as a collection
+  ERROR, not a skip.** So `make test` went from green to `1 error in 4.25s` — the suite did not
+  run at all — while the local `uv run pytest` stayed green, **because the local run can see the
+  sibling on disk and the container cannot.**
+
+  ⚠ **The divergence is the lesson, not the API detail.** Every other sibling-reading hazard in
+  this repo is about *results* (a peer that is not running, a vector that is not pulled), and
+  the remedy is always "skip loudly". This one is about **import**: a row that cannot be
+  collected takes 5,685 unrelated rows with it, and the only instrument that sees it is the
+  container. `AGENTS.md` says *"cite the container number — `make test` is the gate"*; this is
+  the sharper form — **run it before claiming a round is green, because it is the only place
+  the sibling trees are absent.**
+
+  ⭐ **The right shape is to load INSIDE the test** and loop there, which is what
+  `test_ecs_handshake_vectors.py` has always done. Parametrizing over an oracle buys per-row
+  test ids and costs collectability; looping inside buys collectability and costs the ids. At a
+  seat whose gate runs in a container with no siblings, that trade has one answer.
+
 - ⛔ **`make check` IS NOT GREEN AND HAS NOT BEEN — `make lint` fails with ~800 errors, and
   `AGENTS.md` calls it "the green gate".** *2026-10-02, measured.*
   Measured at the pre-work baseline `6165e83`: **827** ruff errors (`ruff check .`, the exact

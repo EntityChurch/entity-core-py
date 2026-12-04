@@ -67,9 +67,97 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "SignatureBindOutcome",
+    "signature_entity_verifies",
     "signature_verifies",
+    "signatures_over",
     "bind_verified_signature",
 ]
+
+
+def signatures_over(
+    target_hash: bytes,
+    signer_hash: bytes,
+    included: Any,
+) -> list[dict[str, Any]]:
+    """EVERY `system/signature` in *included* over *target_hash* by *signer_hash*.
+
+    Plural, and that is the whole point: a locator that returns **one**
+    candidate cannot be used correctly, because the first match may be the
+    one that does not verify (§5.2 `find_signature_by_signer`, 0.8.3.29).
+
+    *included* is a hash→entity mapping or an iterable of entity dicts —
+    both shapes are in use, and the keys are not read here: a signature is
+    located by its `data.target` and `data.signer`, never by the key that
+    labels it. (Every key is bound at the receive boundary, §1.8 item 1, so
+    nothing is gained by reading one and a site that did would not work for
+    a content-store lookup.)
+    """
+    entries = included.values() if isinstance(included, dict) else (included or [])
+    target = _as_hash(target_hash)
+    signer = _as_hash(signer_hash)
+    if target is None or signer is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for entity in entries:
+        if not isinstance(entity, dict) or entity.get("type") != "system/signature":
+            continue
+        data = entity.get("data")
+        if not isinstance(data, dict):
+            continue
+        if _as_hash(data.get("target")) != target:
+            continue
+        if _as_hash(data.get("signer")) != signer:
+            continue
+        out.append(entity)
+    return out
+
+
+def signature_verifies(
+    target_hash: bytes,
+    signer_hash: bytes,
+    included: Any,
+    identity_for: Any,
+) -> bool:
+    """§5.2 `signature_verifies` — **F159**, and it is a security rule.
+
+    > *"True when ANY signature in `included` with this target AND this
+    > signer verifies; signatures by other signers, and ones by this signer
+    > that do not verify, are ignored."* (0.8.3.29)
+
+    ⛔ **The defect this exists to make unrepresentable is a lookup that
+    takes the first signature it finds and then verifies only that one.**
+    `included` is outside the signed root, so anyone who can add to it — a
+    carrier of a carried request, anyone on the path over a binding that is
+    not secure — plants a signature that is found first. If it names
+    another signer, a by-target lookup fails the signer test; if it names
+    the right signer and does not verify, a by-signer lookup fails the
+    verify. **Either way an honest request is denied.**
+
+    ⚠ **At THIS seat the planted signature wins every time, not half the
+    time.** go reads `included` in Go's randomized map order, so its decoys
+    denied an honest chain about half the time and every honest test still
+    passed (go `13352ad`). Python preserves the wire map's order, which is
+    ECF §1.3 key order — so an attacker who grinds a decoy whose
+    `content_hash` sorts below the real signature's is **deterministic**.
+    A single decoy is a reliable remote denial, not a coin.
+
+    Order-independent and fail-closed: no verifying signature is ``False``.
+    """
+    for signature in signatures_over(target_hash, signer_hash, included):
+        if signature_entity_verifies(signature, identity_for):
+            return True
+    return False
+
+
+def _as_hash(value: Any) -> bytes | None:
+    """A hash-shaped value as bytes, or ``None`` — never raising."""
+    from entity_core.utils.ecf import normalize_hash
+
+    try:
+        normalized = normalize_hash(value)
+    except Exception:
+        return None
+    return bytes(normalized) if normalized else None
 
 
 @dataclass(frozen=True)
@@ -86,11 +174,22 @@ class SignatureBindOutcome:
     path: str | None = None
 
 
-def signature_verifies(
+def signature_entity_verifies(
     signature: dict[str, Any] | Entity,
     identity_for: Any,
 ) -> bool:
-    """Does this `system/signature` verify against the key its `signer` names?
+    """Does this ONE `system/signature` verify against the key its `signer` names?
+
+    ⚠ **Not the predicate a verification decision is made with** — that is
+    :func:`signature_verifies`, which quantifies over `included`. This
+    function judges a signature someone else selected, and selecting one is
+    exactly what F159 forbids. It kept the name `signature_verifies` until
+    0.8.3.29, which is the trap: a reader greps the spec's predicate name
+    and lands on the single-signature test.
+
+    The two honest callers are :func:`signature_verifies`, which calls it
+    per candidate, and :func:`bind_verified_signature`, whose subject is
+    one signature the caller named on purpose.
 
     ``identity_for`` resolves an identity hash to a `system/peer` entity dict
     (or ``None``). It is injected because the two call sites resolve
@@ -175,7 +274,7 @@ def bind_verified_signature(
     """
     path = invariant_signature_path(signer_peer_id, target_hash)
 
-    if not signature_verifies(signature, identity_for):
+    if not signature_entity_verifies(signature, identity_for):
         return SignatureBindOutcome(
             bound=False,
             reason="signature does not verify against its `signer`'s key",
@@ -213,7 +312,7 @@ def bind_verified_signature(
     # Conflict. S-10: verified beats unverified, and a verified binding is
     # never displaced.
     incumbent = content_store.get(bytes(existing))
-    incumbent_verifies = incumbent is not None and signature_verifies(
+    incumbent_verifies = incumbent is not None and signature_entity_verifies(
         incumbent.to_dict(),
         lambda h: (
             content_store.get(h).to_dict()

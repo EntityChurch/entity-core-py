@@ -187,7 +187,6 @@ def verify_response(
     *,
     responder_identity: dict[str, Any] | None,
     request_hash: bytes | None,
-    require_signed: bool,
 ) -> str | None:
     """§3a's caller test. ``None`` accepts; a :class:`ResponseVerdict` refuses.
 
@@ -199,14 +198,15 @@ def verify_response(
             can be attributed, so a signed response is refused rather than
             accepted on the strength of a signature by nobody in particular.
         request_hash: the content hash of the request the caller sent.
-        require_signed: the DRAFT 4 trigger
-            (:func:`entity_core.channel.enforce_object_protection`) for the one
-            transitional case — a response carrying **neither** field.
 
-    ⚠ **The transitional arm is narrow on purpose.** A response that carries a
-    signature or `request` is held to both on every binding, always. Only *both
-    absent* is a peer built to the landed §3.3, and only that arm reads the
-    trigger.
+    ⭐ **`require_signed` IS GONE, AND THAT IS THE SWITCH** (0.8.3.27 §3.3,
+    folded; go's relay §1 item 1: *"turn on all of it, on every binding, and
+    remove the off arm"*). It carried channel DRAFT 4's *emit first, enforce
+    second* trigger for the one transitional input — a response carrying
+    **neither** a signature nor `request`, which was a peer conformant to the
+    landed §3.3 over a secure binding. At `0.8.3.27` that peer is a peer at a
+    superseded revision, and the fold is a declared wire break with
+    `0.8.3.26`. Unsigned is now refused on **every** binding.
     """
     root = envelope.root if isinstance(envelope.root, dict) else {}
     data = root.get("data") if isinstance(root.get("data"), dict) else {}
@@ -214,7 +214,7 @@ def verify_response(
     signatures = response_signatures(envelope)
 
     if not signatures and carried_request is None:
-        return ResponseVerdict.UNSIGNED if require_signed else None
+        return ResponseVerdict.UNSIGNED
 
     if responder_identity is None:
         return ResponseVerdict.SIGNATURE

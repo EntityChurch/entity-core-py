@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from entity_core.crypto.identity import Keypair
-from entity_core.crypto.signing import verify_for_key_type
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute
@@ -491,72 +490,52 @@ def verify_request_integrity(
 
     execute_hash = _normalize_hash(execute_hash)
 
-    signature_dict = envelope.find_signature_for_target(execute_hash)
-    if not signature_dict:
-        return VerificationResult(
-            valid=False, error="Signature for execute not found in included",
-            error_code="authentication_failed",
-        )
-
     identity_entity = Entity.from_dict(identity_dict)
-    signature_entity = Entity.from_dict(signature_dict)
     capability_entity = Entity.from_dict(capability_dict)
 
-    # Verify signature target matches execute's content_hash
-    sig_target = signature_entity.data.get("target")
-    sig_target = _normalize_hash(sig_target)
-    if not hash_equals(sig_target, execute_hash):
-        return VerificationResult(
-            valid=False, error="Signature target mismatch",
-            error_code="authentication_failed",
-        )
+    # ------------------------------------------------------------------
+    # ⛔ **§5.2 STEP 2 — THE REQUEST'S OWN SIGNATURE, UNDER F159**
+    # (0.8.3.29, D-5). *"ANY signature over the root by the author that
+    # verifies suffices; other signatures over the root are ignored."*
+    #
+    # This read `find_signature_for_target(execute_hash)` — the FIRST
+    # signature over the root by target alone — and then refused it if its
+    # `signer` was not the author, or if it did not verify. So **one extra
+    # signature over an honest request's root, by anyone, denied it `401
+    # authentication_failed`.** `included` is outside the signed root, so
+    # the author's own signature cannot stop a second one being added: a
+    # carrier of a carried request, or anyone on the path over a binding
+    # that is not secure, writes it.
+    #
+    # ⚠ **And at this seat it was DETERMINISTIC, not a coin.** go's
+    # equivalent denied an honest request about half the time (Go map
+    # order) and every honest test still passed. `Envelope.included` here
+    # is a list in the received map's order — ECF §1.3, length-then-bytes
+    # on the key — so an attacker who grinds a decoy whose `content_hash`
+    # sorts below the real signature's wins **every** time.
+    #
+    # Fail-closed is unchanged: no verifying signature by the author is
+    # still `401`, and the three refusals this replaces (none found, wrong
+    # signer, does not verify) were only ever distinguishable once a
+    # lookup had committed to one candidate.
+    # ------------------------------------------------------------------
+    from entity_core.protocol.signature_binding import signature_verifies
 
-    # V4 §5.2: Verify signature.data.signer == execute.data.author
-    sig_signer = signature_entity.data.get("signer")
-    sig_signer = _normalize_hash(sig_signer)
-    if not hash_equals(sig_signer, author_hash):
+    def _identity_for(signer: bytes) -> dict[str, Any] | None:
+        if hash_equals(signer, author_hash):
+            return identity_dict
+        found = envelope.find_included(signer)
+        return found if isinstance(found, dict) else None
+
+    if not signature_verifies(
+        execute_hash, author_hash, envelope.included, _identity_for,
+    ):
         return VerificationResult(
             valid=False,
-            error=f"Signature signer doesn't match author: signer={hash_to_display(sig_signer) if sig_signer else 'None'}, author={hash_to_display(author_hash) if author_hash else 'None'}",
-            error_code="authentication_failed",
-        )
-
-    # V4: Verify signature over hash bytes
-    try:
-        public_key_raw = identity_entity.data.get("public_key")
-        if not isinstance(public_key_raw, bytes):
-            return VerificationResult(
-                valid=False, error=f"Invalid public_key format: {type(public_key_raw)}",
-                error_code="authentication_failed",
-            )
-        public_key_bytes = public_key_raw
-
-        signature_raw = signature_entity.data.get("signature")
-        if not isinstance(signature_raw, bytes):
-            return VerificationResult(
-                valid=False, error=f"Invalid signature format: {type(signature_raw)}",
-                error_code="authentication_failed",
-            )
-        signature_bytes = signature_raw
-
-        # V7 v7.67 Phase 2 — dispatch the verifier on the author's key_type
-        # (entity-data string on the signer's system/peer entity), so an
-        # Ed448 author's request verifies with Ed448.
-        from entity_core.crypto.identity import key_type_byte_from_entity_data
-        author_key_type = identity_entity.data.get("key_type", "ed25519")
-        key_type_byte = key_type_byte_from_entity_data(author_key_type)
-
-        # V4: Signed message is the hash bytes
-        if not verify_for_key_type(
-            key_type_byte, public_key_bytes, execute_hash, signature_bytes,
-        ):
-            return VerificationResult(
-                valid=False, error="Invalid signature",
-                error_code="authentication_failed",
-            )
-    except Exception as e:
-        return VerificationResult(
-            valid=False, error=f"Signature verification error: {e}",
+            error=(
+                "no signature over this request's root by its `author` "
+                f"verifies (author={hash_to_display(author_hash) if author_hash else 'None'})"
+            ),
             error_code="authentication_failed",
         )
 
@@ -699,22 +678,21 @@ def verify_request_integrity(
     # Use provided lookup or fall back to envelope lookup
     lookup = entity_lookup if entity_lookup else envelope.find_included
 
-    # Create signature finders from envelope
-    def find_signature(target_hash: bytes) -> dict[str, Any] | None:
-        return envelope.find_signature_for_target(target_hash)
-
-    def find_signature_by_signer(
+    # The one locator every chain arm quantifies over (§5.2
+    # `signature_verifies`, 0.8.3.29 / F159). Scoped to the envelope's
+    # `included`, as the spec scopes signature lookups — signatures are
+    # wire artifacts; identity lookups follow each call site's own scope.
+    def find_signatures_by_signer(
         target_hash: bytes, signer_hash: bytes,
-    ) -> dict[str, Any] | None:
-        return envelope.find_signature_by_signer(target_hash, signer_hash)
+    ) -> list[dict[str, Any]]:
+        return envelope.signatures_by_signer(target_hash, signer_hash)
 
     chain_result = verify_capability_chain(
         capability_dict,
         lookup,
-        find_signature,
+        find_signatures_by_signer,
         local_peer_id,
         now,
-        find_signature_by_signer=find_signature_by_signer,
         local_identity_hash=local_identity_hash,
         defer_validity=defer_validity_and_revocation,
     )

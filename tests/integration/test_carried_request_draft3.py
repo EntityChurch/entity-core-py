@@ -549,7 +549,6 @@ async def test_every_response_is_signed_and_names_its_request(
             response_env,
             responder_identity=_responder_identity(session),
             request_hash=request_name(envelope.to_dict()),
-            require_signed=True,
         )
         assert verdict is None, (
             f"the response failed §3a's caller test ({verdict}); over a "
@@ -581,7 +580,6 @@ async def test_a_refusal_is_signed_too(server_peer) -> None:
             response_env,
             responder_identity=_responder_identity(session),
             request_hash=request_name(envelope.to_dict()),
-            require_signed=True,
         )
         assert verdict is None, f"an unsigned refusal ({verdict})"
     finally:
@@ -715,7 +713,6 @@ async def test_a_decoded_root_that_fails_its_hash_is_named_by_nothing(
             response_env,
             responder_identity=_responder_identity(session),
             request_hash=None,
-            require_signed=True,
         ) == ResponseVerdict.UNNAMED, (
             "the pre-admission refusal is unsigned, or it named something: "
             "either way the caller cannot tell a refusal from the peer apart "
@@ -780,7 +777,6 @@ async def test_a_root_with_no_type_is_refused_and_names_nothing(
             response_env,
             responder_identity=_responder_identity(session),
             request_hash=None,
-            require_signed=True,
         ) == ResponseVerdict.UNNAMED
     finally:
         await session.aclose()
@@ -852,11 +848,22 @@ async def test_a_sound_root_is_not_caught_by_the_decode_check(
 ) -> None:
     """The control, and it is the one that bounds the check's appetite.
 
-    ⚠ **A *missing* required member is NOT a decode failure**, deliberately:
-    in go an absent `request_id` decodes to `""` and dispatches, so refusing
-    absence here would make this peer stricter than the cohort on an input no
-    rule names. The whole value of mirroring a typed decode is that the three
-    seats refuse the same frames.
+    ⭐ **AND ONE HALF OF IT INVERTED AT 0.8.3.29, WHICH SETTLED THE ARGUMENT
+    IT USED TO MAKE.** This row read:
+
+    > *"A **missing** required member is NOT a decode failure, deliberately:
+    > in go an absent `request_id` decodes to `""` and dispatches, so
+    > refusing absence here would make this peer stricter than the cohort on
+    > an input no rule names."*
+
+    The reasoning was sound and the conclusion is now wrong, because the
+    rule the input *"no rule names"* got named: §5.2 refuses an **absent**
+    required member, and §3.2 makes **`request_id: ""`** `400
+    invalid_request` in the same revision. So the two inputs converge rather
+    than diverge — go's absent field decodes to `""` and is refused for
+    being `""`, and this seat refuses the absence directly. **The seats
+    still refuse the same frames**, which was the property the old row was
+    protecting; what changed is that the cohort now refuses more of them.
     """
     from entity_core.protocol.messages import execute_root_decode_defect
 
@@ -869,9 +876,17 @@ async def test_a_sound_root_is_not_caught_by_the_decode_check(
     finally:
         await session.aclose()
 
-    # Absence, and the two shapes that are NOT defects.
-    assert execute_root_decode_defect({"uri": "x", "operation": "get"}) is None
-    assert execute_root_decode_defect({}) is None
+    # Absence — refused since 0.8.3.29, and the message names the member so
+    # a caller can fix it without guessing which one.
+    absent_request_id = execute_root_decode_defect(
+        {"uri": "x", "operation": "get", "params": {}},
+    )
+    assert absent_request_id is not None and "request_id" in absent_request_id
+    assert execute_root_decode_defect({}) is not None
+    # And the empty string, which §3.2 reserves for an unnamed refusal.
+    assert execute_root_decode_defect({
+        "request_id": "", "uri": "x", "operation": "get", "params": {},
+    }) is not None
     # And `True` is not a `primitive/uint`, which `isinstance(_, int)` says it
     # is — the one Python-specific trap in the table.
     assert execute_root_decode_defect({"expires_at": True}) is not None

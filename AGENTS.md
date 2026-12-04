@@ -100,7 +100,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**218 entries** (measured 2026-10-16; `INDEX.md` carries the per-file counts and the one command
+**224 entries** (measured 2026-10-18; `INDEX.md` carries the per-file counts and the one command
 that reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones that
 become one. The near-term native candidate is the encoding
@@ -131,22 +131,28 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-16: `5570 passed, 75 skipped in 151.64s`, exit 0.**
-A cold run adds the image build. **The 75 skips are `tests/interop/` with no sibling peer
-running, plus the rows that only asserted live `http`** — which the cohort's C-16 ruling
-withdrew, so they skip rather than lie. That is the expected state for a plain `make test`, and
-it is the one place a skip here is not a failure.
+**Measured on a warm image, 2026-10-18: `5685 passed, 78 skipped in 134.12s`, exit 0.**
+A cold run adds the image build. **The 78 skips are `tests/interop/` with no sibling peer
+running, the rows that only asserted live `http`** — which the cohort's C-16 ruling withdrew,
+so they skip rather than lie — **and three `tests/conformance/` rows that read a vector file
+from a SIBLING repository**, which the container cannot see. That is the expected state for a
+plain `make test`, and it is the one place a skip here is not a failure.
+
+⛔ **A row that reads a sibling repo must skip at RUNTIME, never at collection** — see
+[`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](docs/agents/memory/BUILD-TOOLCHAIN-AND-ENVIRONMENT.md).
 
 ⚠ **`make check` is NOT green and has not been: `make lint` reports ~700 ruff findings**, a
-standing pre-existing count (a local `ruff check .` says **722** — the image excludes files). So
+standing pre-existing count (a local `ruff check .` says **725**, 2026-10-18 — the image
+excludes files; the number drifts with the tree and the **delta** is what binds). So
 **cite `make test`**; `check`'s first step fails on tree-wide style debt, not on your change.
 Judge a change by the ruff **delta** (`ruff check . --statistics`, ≤ 0) and by `make test`.
 *(This read "the green gate" for months. It was never true.)*
 
 ⚠ **A local `uv run pytest tests/ --ignore=tests/interop` reports a different number**
-(`5583 passed`, 2026-10-16), and neither is wrong: some `tests/interop/` rows find a peer on
-this host and run, which the container cannot reach. **Cite the container number — `make test`
-is the gate.**
+(`5701 passed`, 2026-10-18), and neither is wrong: some `tests/interop/` rows find a peer on
+this host and run, and the `tests/conformance/` sibling-vector rows run here and skip there.
+**Cite the container number — `make test` is the gate**, and it is the gate for *collectability*
+as well as for results.
 
 ⚠ **It goes stale silently** — it read `4758 @ 2026-09-17` while the suite grew by 664 tests.
 Re-measure in the same session as anything that adds tests.

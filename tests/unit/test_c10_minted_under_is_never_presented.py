@@ -53,15 +53,20 @@ def _finders(included: dict[bytes, dict[str, Any]]):
     def lookup(h: bytes) -> dict[str, Any] | None:
         return included.get(bytes(h))
 
-    def find_signature(target_hash: bytes) -> dict[str, Any] | None:
+    def find_signatures_by_signer(
+        target_hash: bytes, signer_hash: bytes,
+    ) -> list[dict[str, Any]]:
+        # F159 (§5.2 `signature_verifies`, 0.8.3.29): every candidate.
+        out = []
         for entity in included.values():
             if entity.get("type") != "system/signature":
                 continue
-            if (entity.get("data") or {}).get("target") == target_hash:
-                return entity
-        return None
+            data = entity.get("data") or {}
+            if data.get("target") == target_hash and data.get("signer") == signer_hash:
+                out.append(entity)
+        return out
 
-    return lookup, find_signature
+    return lookup, find_signatures_by_signer
 
 
 def _world(minted_under: bytes | None):
@@ -109,12 +114,12 @@ def test_the_same_grant_without_minted_under_verifies() -> None:
     it verifies, and every refusal below is attributable to the one field.
     """
     kp, identity, grant, included = _world(None)
-    lookup, find_signature = _finders(included)
+    lookup, find_signatures = _finders(included)
 
     result = verify_capability_chain(
         grant.to_dict(include_hash=True),
         lookup,
-        find_signature,
+        find_signatures,
         kp.peer_id,
         local_identity_hash=identity.compute_hash(),
     )
@@ -134,12 +139,12 @@ def test_a_stored_grant_presented_as_a_token_is_refused() -> None:
     nothing the caller can present makes a stored grant presentable.
     """
     kp, identity, grant, included = _world(b"\x00" + b"\xab" * 32)
-    lookup, find_signature = _finders(included)
+    lookup, find_signatures = _finders(included)
 
     result = verify_capability_chain(
         grant.to_dict(include_hash=True),
         lookup,
-        find_signature,
+        find_signatures,
         kp.peer_id,
         local_identity_hash=identity.compute_hash(),
     )
@@ -200,12 +205,12 @@ def test_an_ancestor_carrying_minted_under_is_refused() -> None:
         child.compute_hash(): child.to_dict(include_hash=True),
         child_sig.compute_hash(): child_sig.to_dict(include_hash=True),
     }
-    lookup, find_signature = _finders(included)
+    lookup, find_signatures = _finders(included)
 
     result = verify_capability_chain(
         child.to_dict(include_hash=True),
         lookup,
-        find_signature,
+        find_signatures,
         kp.peer_id,
         local_identity_hash=identity.compute_hash(),
     )

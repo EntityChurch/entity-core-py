@@ -31,6 +31,81 @@ deleting the thing.**
 
 ---
 
+## SA-PY-97 — `ENTITY-CHANNEL-TLS13`'s two substrate MUSTs are unreachable from Python's standard library
+
+**Status:** 🔴 **Open, found building the binding, filed 2026-10-18.** Not a contradiction in
+the text — a **buildability** report with a measurement, in the shape S-12 took.
+
+### The two requirements, and what this stack has
+
+§4: *"The binding value is the TLS exporter for channel binding (RFC 9266) … **The binding
+value is the exporter, and only the exporter.** A stack that cannot produce it does not
+implement this binding; a different way to derive the binding value is a different binding,
+never a second method under this name."*
+
+§2: *"After the handshake each end reads the negotiated group and **ends the connection if it
+is not the hybrid group**: a configured preference is not a verified outcome, and a stack with
+a looser default policy would otherwise land a classical group silently."*
+
+Measured at this seat (`tests/unit/test_the_tls13_binding_substrate.py`, whose rows fail the
+day any of it changes):
+
+| capability | §'s requirement | Python 3.12 `ssl` |
+|---|---|---|
+| RFC 9266 exporter | §4 — **the** binding value | ❌ `CHANNEL_BINDING_TYPES` is `("tls-unique",)` and nothing else |
+| read the negotiated group | §2 — a **verified** outcome | ❌ no `SSLObject.group`, no equivalent |
+| offer only `X25519MLKEM768` | §2 — *"no classical-only group is offered"* | ❌ no `SSLContext.set_groups` |
+| ALPN `entity-core/1` | §2 | ✅ `set_alpn_protocols` |
+
+⚠ **The OpenSSL beneath is not the problem.** This host carries **3.5.4**, which has
+`X25519MLKEM768`, `SSL_export_keying_material` and `SSL_get0_group_name`. Every capability the
+binding needs exists in the library and **none of it is reachable from the binding layer** —
+exactly S-12's shape, where OpenSSL had ML-KEM-768 and `cryptography` 46.0.3 exposed none of
+it. There the answer was a pure-Python library (`kyber-py`); there is no equivalent here,
+because the missing thing is not a primitive but a **handle on a live TLS connection**.
+
+### Why `tls-unique` is not a near-miss
+
+RFC 5929's `tls-unique` is the TLS **1.2** channel binding and is **not defined for TLS 1.3**
+at all — RFC 9266 exists because of that. So the stdlib's one binding type is not a weaker
+form of what §4 asks for; it is a value TLS 1.3 does not produce.
+
+### What we did
+
+**Nothing, deliberately, and `tls13` is absent from `REGISTERED_BINDINGS`.** §4 forecloses the
+tempting alternative in terms: deriving the binding value another way is *"a different binding,
+never a second method under this name"*. A peer that registered `tls13` and signed a
+locally-invented value would interoperate with nothing and would claim conformance to a
+section it does not implement — which is worse than absence, because absence is legible.
+
+`plain` **is** built in the same round, so this seat now runs two of the three registered
+bindings and the reason for the third's absence is a measurement rather than a backlog item.
+
+### What upstream could rule, and what we would do with each
+
+1. **Nothing — the binding stays optional and this seat does not implement it.** Already true
+   (*"it is optional; `ecs` is the binding every peer implements"*), and the honest outcome if
+   no seat needs a py `tls13`. We would keep the probe and the filing.
+2. **Name a second acceptable derivation** — we think arch should **not**, and say so: §4's
+   argument for exporter-only is the one we would make. Two derivations under one name is the
+   divergence §4 exists to prevent, and *"two ends whose stacks compute it differently fail
+   every handshake between them while two peers on the same stack still agree with each
+   other"* is the failure mode a cohort cannot see from inside one seat.
+3. **Confirm that a third-party TLS stack is the expected route for a seat whose stdlib
+   cannot** — the ruling we would find most useful, because it tells us whether this is a
+   dependency decision we should take. It is not free: a TLS stack is a much larger trust
+   surface than `kyber-py`, and the **negotiated-group** half may be unreachable even there.
+
+### The question we would ask the cohort with it
+
+**Does any other seat verify the negotiated group, or do they all configure a preference and
+trust it?** §2 is explicit that those are different (*"a configured preference is not a
+verified outcome"*), and it is the kind of MUST that is easy to satisfy on paper — set the
+group list, ship — while the check it actually asks for goes unwritten. go built `tls13`; the
+useful datum is which of its two halves go's stack gave it for free and which it had to reach
+for. **A seat that cannot build a rule at all is sometimes the one that notices the rule has
+two halves.**
+
 ## SA-PY-96 — the closed wrapper is UNVERSIONABLE, and a third option closes F121 without closing the wrapper
 
 **Status:** 🔴 **Open, found building carried-request DRAFT 7, routed 2026-10-16.**

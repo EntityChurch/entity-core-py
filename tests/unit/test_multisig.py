@@ -21,7 +21,7 @@ from entity_core.capability.delegation import (
     verify_capability_chain,
 )
 from entity_core.capability.delegation import (
-    find_signature_by_signer as find_sig_by_signer_helper,
+    find_signatures_by_signer as find_sigs_by_signer_helper,
 )
 from entity_core.capability.token import (
     MULTI_GRANTER_N_CEILING,
@@ -118,26 +118,19 @@ def _included_map(
 
 
 def _make_finders(included: dict[bytes, dict[str, Any]]):
-    """Return (lookup, find_signature, find_signature_by_signer) callbacks."""
+    """Return (lookup, find_signatures_by_signer) callbacks."""
 
     def lookup(h: bytes) -> dict[str, Any] | None:
         return included.get(h)
 
-    def find_signature(target_hash: bytes) -> dict[str, Any] | None:
-        for entity in included.values():
-            if entity.get("type") != "system/signature":
-                continue
-            data = entity.get("data", {})
-            if data.get("target") == target_hash:
-                return entity
-        return None
-
-    def find_signature_by_signer(
+    def find_signatures_by_signer(
         target_hash: bytes, signer_hash: bytes,
-    ) -> dict[str, Any] | None:
-        return find_sig_by_signer_helper(target_hash, signer_hash, included)
+    ) -> list[dict[str, Any]]:
+        # F159 (§5.2 `signature_verifies`, 0.8.3.29): EVERY candidate, so a
+        # decoy cannot be the one the verifier commits to.
+        return find_sigs_by_signer_helper(target_hash, signer_hash, included)
 
-    return lookup, find_signature, find_signature_by_signer
+    return lookup, find_signatures_by_signer
 
 
 # ---------------------------------------------------------------------------
@@ -162,11 +155,10 @@ class TestSingleSigRegression:
         sig = _sign_cap_by(cap["content_hash"], kp_alice, alice_hash)
 
         included = _included_map(cap, alice_id, bob_id, sig)
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sig, kp_alice.peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, kp_alice.peer_id,
         )
         assert result.valid, result.error
 
@@ -191,11 +183,10 @@ class TestPR3UnresolvableGrantee:
         sig = _sign_cap_by(cap["content_hash"], kp_alice, alice_hash)
 
         included = _included_map(cap, alice_id, sig)  # no entity at zero_hash
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sig, kp_alice.peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, kp_alice.peer_id,
         )
         assert not result.valid
         assert result.error_code == "unresolvable_grantee", result
@@ -218,11 +209,10 @@ class TestPR3UnresolvableGrantee:
 
         # bob_id is in `included` — emulates wire envelope only.
         included = _included_map(cap, alice_id, bob_id, sig)
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sig, kp_alice.peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, kp_alice.peer_id,
         )
         assert result.valid, result.error
 
@@ -240,10 +230,9 @@ class TestPR3UnresolvableGrantee:
         cap = _entity_to_wire_dict(token.to_entity())
         sig = _sign_cap_by(cap["content_hash"], kp_alice, alice_hash)
         included = _included_map(cap, alice_id, sig)
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sig, kp_alice.peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, kp_alice.peer_id,
         )
         assert result.valid, result.error
 
@@ -274,52 +263,48 @@ class TestSite1ThresholdCounting:
             peers["alice"][1], peers["bob"][1], peers["carol"][1], peers["dave"][1],
             *sigs,
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
-        return cap, lookup, find_sig, find_sig_by, peers[local][0].peer_id
+        lookup, find_sigs = _make_finders(included)
+        return cap, lookup, find_sigs, peers[local][0].peer_id
 
     def test_vector2_2of3_local_signed(self):
         """2-of-3 with 2 valid sigs; local peer is one of the signers."""
-        cap, lookup, find_sig, find_sig_by, local_pid = self._setup_2of3(
+        cap, lookup, find_sigs, local_pid = self._setup_2of3(
             signed_by=["alice", "bob"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert result.valid, result.error
 
     def test_vector3_below_threshold_denied(self):
         """2-of-3 with only 1 valid sig → DENY."""
-        cap, lookup, find_sig, find_sig_by, local_pid = self._setup_2of3(
+        cap, lookup, find_sigs, local_pid = self._setup_2of3(
             signed_by=["alice"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert not result.valid
         assert "threshold" in result.error.lower()
 
     def test_vector4_above_threshold_short_circuits(self):
         """2-of-3 with all 3 sigs → ALLOW; verifier only needs K=2."""
-        cap, lookup, find_sig, find_sig_by, local_pid = self._setup_2of3(
+        cap, lookup, find_sigs, local_pid = self._setup_2of3(
             signed_by=["alice", "bob", "carol"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert result.valid
 
     def test_vector13_local_is_one_of_threshold_signers(self):
         """K=2 signed including local peer → ALLOW (covered by vector 2; explicit reaffirm)."""
         # Local is alice; signed are bob+alice (alice last to confirm order doesn't matter).
-        cap, lookup, find_sig, find_sig_by, local_pid = self._setup_2of3(
+        cap, lookup, find_sigs, local_pid = self._setup_2of3(
             signed_by=["bob", "alice"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert result.valid
 
@@ -342,10 +327,9 @@ class TestSite1ThresholdCounting:
             peers["alice"][1], peers["bob"][1], peers["carol"][1], peers["dave"][1],
             *sigs,
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sig, peers["alice"][0].peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, peers["alice"][0].peer_id,
         )
         assert result.valid
 
@@ -382,10 +366,9 @@ class TestM3ContentValidation:
         # The parent points to nothing — the chain walker will report
         # UNREACHABLE before M3 ever runs. The semantic outcome is the same
         # (DENY); we assert the cap doesn't verify, not the specific error.
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sig, peers["a"][0].peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, peers["a"][0].peer_id,
         )
         assert not result.valid
 
@@ -416,10 +399,9 @@ class TestM3ContentValidation:
             child, parent,
             peers["a"][1], peers["b"][1], peers["c"][1], peers["d"][1],
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            child, lookup, find_sig, peers["a"][0].peer_id,
-            find_signature_by_signer=find_sig_by,
+            child, lookup, find_sigs, peers["a"][0].peer_id,
         )
         assert not result.valid
         assert "root" in result.error.lower() or "parent" in result.error.lower()
@@ -508,17 +490,16 @@ class TestM6RootTrust:
             *(peers[n][1] for n in (*signers, "dave", local, "outside")),
             *sigs,
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
-        return cap, lookup, find_sig, find_sig_by, peers[local][0].peer_id
+        lookup, find_sigs = _make_finders(included)
+        return cap, lookup, find_sigs, peers[local][0].peer_id
 
     def test_vector11_local_not_in_signers(self):
         """The local peer is not in `signers` → DENY at Site 3 (landed §5.5)."""
-        cap, lookup, find_sig, find_sig_by, local_pid = self._build(
+        cap, lookup, find_sigs, local_pid = self._build(
             local="outside", signers=["alice", "bob", "carol"], signed_by=["alice", "bob"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert not result.valid
         assert "signers" in result.error.lower()
@@ -543,14 +524,13 @@ class TestM6RootTrust:
         peer; if the text closes this again, this is the row that moves.
         """
         for who in ("alice", "bob"):
-            cap, lookup, find_sig, find_sig_by, pid = self._build(
+            cap, lookup, find_sigs, pid = self._build(
                 local=who,
                 signers=["alice", "bob", "carol"],
                 signed_by=["alice", "bob"],
             )
             result = verify_capability_chain(
-                cap, lookup, find_sig, pid,
-                find_signature_by_signer=find_sig_by,
+                cap, lookup, find_sigs, pid,
             )
             assert result.valid, f"refused at {who}: {result.error}"
 
@@ -563,14 +543,13 @@ class TestM6RootTrust:
         at a victim by **naming** it. keystone found this fail-open in its
         own M1 build.
         """
-        cap, lookup, find_sig, find_sig_by, alice_pid = self._build(
+        cap, lookup, find_sigs, alice_pid = self._build(
             local="alice",
             signers=["alice", "bob", "carol"],
             signed_by=["bob", "carol"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, alice_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, alice_pid,
         )
         assert not result.valid
         assert "not signed" in result.error.lower()
@@ -578,12 +557,11 @@ class TestM6RootTrust:
     def test_vector12_local_in_signers_but_didnt_sign(self):
         """Local in signers but didn't sign → DENY at Site 3."""
         # Signers include alice but only bob+carol signed; local is alice.
-        cap, lookup, find_sig, find_sig_by, local_pid = self._build(
+        cap, lookup, find_sigs, local_pid = self._build(
             local="alice", signers=["alice", "bob", "carol"], signed_by=["bob", "carol"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert not result.valid
 
@@ -591,23 +569,21 @@ class TestM6RootTrust:
         """Connection-time semantics: receiver in signers + signed → ALLOW."""
         # Connection-time delivery is operationally identical to any other
         # multi-sig delivery from the verifier's perspective.
-        cap, lookup, find_sig, find_sig_by, local_pid = self._build(
+        cap, lookup, find_sigs, local_pid = self._build(
             local="alice", signers=["alice", "bob", "carol"], signed_by=["alice", "bob"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert result.valid
 
     def test_vector23_connection_time_receiver_not_signed(self):
         """Connection-time: receiver in signers but didn't sign → DENY."""
-        cap, lookup, find_sig, find_sig_by, local_pid = self._build(
+        cap, lookup, find_sigs, local_pid = self._build(
             local="alice", signers=["alice", "bob", "carol"], signed_by=["bob", "carol"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert not result.valid
 
@@ -647,11 +623,11 @@ class TestM7StrictWithSignature:
         sig_alice = _sign_cap_by(cap["content_hash"], kp_alice, alice_hash)
         sig_bob = _sign_cap_by(cap["content_hash"], kp_bob, bob_hash)
         included = _included_map(cap, alice_id, bob_id, carol_id, dave_id, sig_alice, sig_bob)
-        lookup, _find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = check_creator_authority(
             cap, alice_hash, lookup,
-            find_signature_by_signer=find_sig_by,
+            find_signatures_by_signer=find_sigs,
             identity_lookup=lookup,
         )
         assert result.found
@@ -671,11 +647,11 @@ class TestM7StrictWithSignature:
         sig_alice = _sign_cap_by(cap["content_hash"], kp_alice, alice_hash)
         sig_bob = _sign_cap_by(cap["content_hash"], kp_bob, bob_hash)
         included = _included_map(cap, alice_id, bob_id, carol_id, dave_id, sig_alice, sig_bob)
-        lookup, _find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = check_creator_authority(
             cap, carol_hash, lookup,
-            find_signature_by_signer=find_sig_by,
+            find_signatures_by_signer=find_sigs,
             identity_lookup=lookup,
         )
         # carol is in signers but didn't sign → strict-with-signature → not found.
@@ -817,11 +793,10 @@ class TestM10AttenuationAcrossDepth:
             alice_id, bob_id, carol_id, dave_id, eve_id,
             sig_a, sig_b, sig_child,
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            child, lookup, find_sig, kp_alice.peer_id,
-            find_signature_by_signer=find_sig_by,
+            child, lookup, find_sigs, kp_alice.peer_id,
         )
         assert result.valid, result.error
 
@@ -871,10 +846,9 @@ class TestM10AttenuationAcrossDepth:
             *(peers[n][1] for n in peers),
             sig_a, sig_b, sig_d, sig_e, sig_f,
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            link3, lookup, find_sig, alice_pid,
-            find_signature_by_signer=find_sig_by,
+            link3, lookup, find_sigs, alice_pid,
         )
         assert result.valid, result.error
 
@@ -935,15 +909,14 @@ class TestM3PrecedenceOverSignatures:
         included = _included_map(
             cap, peers["a"][1], peers["b"][1], peers["c"][1], peers["d"][1],
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
-        return cap, lookup, find_sig, find_sig_by, peers["a"][0].peer_id
+        lookup, find_sigs = _make_finders(included)
+        return cap, lookup, find_sigs, peers["a"][0].peer_id
 
     def test_vector25a_m3_beats_missing_sigs(self):
         """K > N AND no signatures attached → M3 surfaces, not sig-failure."""
-        cap, lookup, find_sig, find_sig_by, local_pid = self._malformed_cap(threshold=4)
+        cap, lookup, find_sigs, local_pid = self._malformed_cap(threshold=4)
         result = verify_capability_chain(
-            cap, lookup, find_sig, local_pid,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, local_pid,
         )
         assert not result.valid
         # Error must indicate M3 (multi-granter validity), not below-threshold.
@@ -983,11 +956,10 @@ class TestM3PrecedenceOverSignatures:
         included = _included_map(
             cap, peers["a"][1], peers["b"][1], peers["c"][1], peers["d"][1], bad_sig,
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sig, peers["a"][0].peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, peers["a"][0].peer_id,
         )
         assert not result.valid
         err = result.error.lower()
@@ -1013,11 +985,10 @@ class TestM3PrecedenceOverSignatures:
         included = _included_map(
             cap, peers["a"][1], peers["b"][1], peers["c"][1], peers["d"][1],
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sig, peers["a"][0].peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, peers["a"][0].peer_id,
         )
         assert not result.valid
         err = result.error.lower()
@@ -1066,10 +1037,9 @@ class TestM3PhaseOrdering:
             child, parent,
             peers["a"][1], peers["b"][1], peers["c"][1], peers["d"][1], peers["e"][1],
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            child, lookup, find_sig, peers["a"][0].peer_id,
-            find_signature_by_signer=find_sig_by,
+            child, lookup, find_sigs, peers["a"][0].peer_id,
         )
         assert not result.valid
         # The M3 root-only violation must surface, not "signature missing".
@@ -1125,10 +1095,9 @@ class TestM3StatusNormalization:
         included = _included_map(
             cap, *(peers[f"p{i}"][1] for i in range(signers_n + 1)),
         )
-        lookup, find_sig, find_sig_by = _make_finders(included)
+        lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sig, peers["p0"][0].peer_id,
-            find_signature_by_signer=find_sig_by,
+            cap, lookup, find_sigs, peers["p0"][0].peer_id,
         )
         assert not result.valid, f"M3 case {name} unexpectedly accepted"
         # Whatever the specific error string, the dispatcher returns 403.
@@ -1166,7 +1135,7 @@ class TestHelpers:
         assert isinstance(mg, MultiGranter)
         assert mg.threshold == 2
 
-    def test_find_signature_by_signer_helper(self):
+    def test_find_signatures_by_signer_helper(self):
         """Module-level helper finds signature by both target and signer."""
         target = bytes([ALG_ECFV1_SHA256]) + b"target" + b"\x00" * 26
         signer_a = bytes([ALG_ECFV1_SHA256]) + b"siga__" + b"\x00" * 26
@@ -1180,13 +1149,14 @@ class TestHelpers:
         }
         included = {sig_a["content_hash"]: sig_a}
 
-        # Match.
-        assert find_sig_by_signer_helper(target, signer_a, included) is sig_a
-        # Different signer for same target → None.
-        assert find_sig_by_signer_helper(target, signer_b, included) is None
-        # Different target → None.
+        # Match — and it is a LIST, which is the F159 enforcement point:
+        # a `| None` return is what let a decoy be the chosen candidate.
+        assert find_sigs_by_signer_helper(target, signer_a, included) == [sig_a]
+        # Different signer for same target → no candidates.
+        assert find_sigs_by_signer_helper(target, signer_b, included) == []
+        # Different target → no candidates.
         other_target = bytes([ALG_ECFV1_SHA256]) + b"other_" + b"\x00" * 26
-        assert find_sig_by_signer_helper(other_target, signer_a, included) is None
+        assert find_sigs_by_signer_helper(other_target, signer_a, included) == []
 
     def test_validate_multi_granter_accepts_valid(self):
         signers = [

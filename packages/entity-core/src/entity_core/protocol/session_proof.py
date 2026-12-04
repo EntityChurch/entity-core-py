@@ -92,35 +92,17 @@ PROOF_TYPE = "system/protocol/connect/session-proof"
 ROLE_INITIATOR = "initiator"
 ROLE_RESPONDER = "responder"
 
-#: ⛔ **The REFUSAL of an absent `channel`/`declarations` is held; the
-#: EMISSION of both is not.** The trigger is
-#: :func:`entity_core.channel.enforce_object_protection` — channel DRAFT 4's
-#: *emit first, enforce second*, one rule for K-1, K-2 and the sibling's §3a.
-#:
-#: On `ecs`, the only binding this peer completes, the trigger says **accept
-#: absence until the fold**: the channel protects the proof's fields there, and
-#: a seat that has not built the proposal is still conformant to the landed
-#: §3.8, which declares `{role, peer_id, binding}` and nothing more. go's
-#: `-15-f` §3 states the counterpart half: *"Over `ecs` and `tls13`, it accepts
-#: both until the fold."*
-#:
-#: ⚠ **A WRONG value is refused from the start** — see the mismatch arms
-#: below. *"A proof naming another binding, or whose `declarations` names
-#: another hash, is refused from the start: no conformant peer sends one."*
-#:
-#: ⚠ **This is NOT a dual-format path**, which `AGENTS.md` forbids and which
-#: would be the obvious wrong fix here. One shape is emitted — the final one —
-#: so no peer ever sees two proof shapes from us. What is held is one
-#: *verification* clause per field, for exactly as long as the trigger says.
-#:
-#: `test_session_proof_and_first_frame.py` and
-#: `test_k2_the_proof_covers_the_declarations.py` drive both arms of both
-#: fields, so the fold is one flag in `entity_core.channel` and the rows prove
-#: it.
-def _absence_refused(channel: str) -> bool:
-    from entity_core.channel import enforce_object_protection
-
-    return enforce_object_protection(channel)
+# ⭐ **THE SWITCH IS FLIPPED AND `_absence_refused` IS GONE** (0.8.3.27
+# §3.8/§4.6, folded; go's relay §1 item 1). It held channel DRAFT 4's *emit
+# first, enforce second* trigger for the two ABSENCE arms below: on `ecs` the
+# channel protects the proof's fields, and a seat that had not built the
+# proposal was still conformant to the landed §3.8, which declared
+# `{role, peer_id, binding}` and nothing more.
+#
+# At `0.8.3.27` that seat is at a superseded revision and the fold is a
+# declared wire break. An absent `channel` or `declarations` is now a failed
+# proof on **every** binding. Emission was never gated, so no counterpart
+# ever saw two proof shapes from us and flipping it changes nothing we send.
 
 
 @dataclass(frozen=True)
@@ -305,19 +287,15 @@ def verify_session_proof(
         )
     # K-1 (channel §3, DRAFT 2): *"a session proof with no `channel`, or one
     # naming a binding other than the one the session runs, is a failed
-    # proof."* Held for the ABSENT arm only — see `_absence_refused`.
+    # proof."* Both arms bind since the fold (0.8.3.27).
     channel = data.get("channel")
     if channel is None:
-        if _absence_refused(expected_channel):
-            return (
-                "the proof carries no `channel` — K-1 makes that a failed "
-                "proof"
-            )
-        # A conformant 0.8.3.26 peer that has not built K-1. Accepting it is
-        # the held clause, not a gap: the field is not in landed §3.8, and the
-        # trigger says *from the fold* over a secure binding.
-    elif channel != expected_channel:
-        # ⚠ **The MISMATCH arm is NOT held, and the asymmetry is the point.**
+        return (
+            "the proof carries no `channel` — K-1 makes that a failed proof"
+        )
+    if channel != expected_channel:
+        # ⚠ **The MISMATCH arm never waited for the fold, and the asymmetry
+        # is why the transition was safe.**
         # A proof naming *another* binding is the attack K-1 exists to
         # refuse — *"the signature … does not rest on two different
         # bindings' 32-byte values never colliding"* — and refusing it costs
@@ -348,12 +326,11 @@ def verify_session_proof(
     # one it sent, and it is the alteration this field exists to catch.
     declarations = data.get("declarations")
     if declarations is None:
-        if _absence_refused(expected_channel):
-            return (
-                "the proof carries no `declarations` — K-2 makes that a "
-                "failed proof"
-            )
-    elif not isinstance(declarations, (bytes, bytearray)) or bytes(
+        return (
+            "the proof carries no `declarations` — K-2 makes that a failed "
+            "proof"
+        )
+    if not isinstance(declarations, (bytes, bytearray)) or bytes(
         declarations,
     ) != bytes(expected_declarations):
         return (
@@ -368,49 +345,66 @@ def verify_session_proof(
     identity = create_peer_entity(public_key, key_type)
     identity_hash = identity.compute_hash()
 
-    signature = None
-    entries = included.values() if isinstance(included, dict) else (included or [])
-    for entity in entries:
-        if not isinstance(entity, dict) or entity.get("type") != "system/signature":
-            continue
-        sig_data = entity.get("data")
-        if not isinstance(sig_data, dict):
-            continue
-        if sig_data.get("target") == proof_hash:
-            signature = sig_data
-            break
-    if signature is None:
-        return (
-            "no `system/signature` targets the session proof — an absent "
-            "signature and an invalid one are the same failure (§4.6 step 2)"
-        )
-    if signature.get("signer") != identity_hash:
-        return (
-            "the signature's `signer` is not the content hash of the "
-            "identity built from the presented `{public_key, key_type}`"
-        )
-    sig_bytes = signature.get("signature")
-    if not isinstance(sig_bytes, (bytes, bytearray)):
-        return "the signature is not bytes"
-
+    # ⛔ **F159 REACHES HERE TOO, AND ARCH'S LIST DOES NOT NAME IT.**
+    #
+    # §5.2 (0.8.3.29) states the rule for *"every verification by a named
+    # signer"* and enumerates four sites: the request's own signature, a
+    # single-signer chain link, each multi-signature constituent, and the
+    # writer check. **The proof's signature is a fifth of exactly that
+    # shape** — the signer is named (it must be the content hash of the
+    # identity built from the presented `{public_key, key_type}`), and the
+    # candidates come from `included`, which is nobody's signed statement.
+    #
+    # This arm took the first signature whose `target` was the proof hash
+    # and then refused it if its `signer` was not that identity. So one
+    # planted signature over the proof hash **ends the handshake at both
+    # ends** — §4.7: *"any failure ends the session with no frame."*
+    #
+    # ⚠ **Over `ecs` nothing can reach it: the channel protects the frame.
+    # Over `plain` anyone on the path can**, and `plain` is built in this
+    # same round (§3 of go's relay). So this is not a latent defect here;
+    # it is the defect the new binding would have shipped with.
+    #
+    # Routed to arch and go as a fifth site rather than fixed quietly.
+    #
+    # ⚠ **The `algorithm` test moves INSIDE the quantifier**, and it has to.
+    # It is a condition on a candidate, not on the proof: judging it against
+    # whichever candidate a lookup happened to pick is the same defect in a
+    # second coat — a decoy carrying `algorithm: "ed448"` would refuse a
+    # proof an honest ed25519 signature discharges.
     from entity_core.crypto.identity import (
         UnsupportedKeyTypeError,
         key_type_byte_from_entity_data,
     )
     from entity_core.crypto.signing import verify_for_key_type
+    from entity_core.protocol.signature_binding import signatures_over
 
-    algorithm = signature.get("algorithm")
-    if algorithm != key_type:
+    candidates = signatures_over(proof_hash, identity_hash, included)
+    if not candidates:
         return (
-            f"the signature's `algorithm` is {algorithm!r} and the presented "
-            f"key is {key_type!r}"
+            "no `system/signature` over the session proof by the presented "
+            "identity — an absent signature, one by another signer and an "
+            "invalid one are the same failure (§4.6 step 2)"
         )
     try:
         key_type_byte = key_type_byte_from_entity_data(key_type)
     except UnsupportedKeyTypeError as exc:
         return str(exc)
-    if not verify_for_key_type(
-        key_type_byte, bytes(public_key), proof_hash, bytes(sig_bytes),
-    ):
-        return "the session proof's signature does not verify"
-    return None
+
+    for candidate in candidates:
+        sig_data = candidate.get("data")
+        if not isinstance(sig_data, dict):
+            continue
+        if sig_data.get("algorithm") != key_type:
+            continue
+        sig_bytes = sig_data.get("signature")
+        if not isinstance(sig_bytes, (bytes, bytearray)):
+            continue
+        if verify_for_key_type(
+            key_type_byte, bytes(public_key), proof_hash, bytes(sig_bytes),
+        ):
+            return None
+    return (
+        "no `system/signature` over the session proof by the presented "
+        "identity verifies under its key type (§4.6 step 2)"
+    )

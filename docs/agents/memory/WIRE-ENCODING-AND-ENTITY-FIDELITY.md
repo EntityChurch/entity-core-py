@@ -10,6 +10,44 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⭐⭐⭐ **A CONSTANT IS INDISTINGUISHABLE FROM A CORRECT VALUE UNTIL A SECOND VALUE EXISTS —
+  WHICH IS WHY A SECOND CHANNEL BINDING FOUND TWO DEFECTS ON ITS FIRST CONNECTION.**
+  *2026-10-18, building `plain` (`ENTITY-CHANNEL-PLAIN` 1.1). Enforcement point:
+  `tests/integration/test_the_plain_binding_on_the_wire.py`, whose last row drives `ecs`
+  against a peer that serves `plain` — because the discriminator is new code on **every**
+  connection.*
+
+  The first `plain` dial failed twice, each time on a hard-coded `ecs` in a K-1 site:
+
+  * the **dialer's first-frame check** called `first_frame_defect` without a `channel`, so it
+    refused the responder's honest proof — *"the proof's `channel` is 'plain', not 'ecs'"*;
+  * the **initiator's own proof** took `create_connect_authenticate_execute`'s default, so it
+    asserted a binding the session was not running, and the responder refused it at the same
+    arm.
+
+  Both were K-1's **mismatch** arm — the arm that never waited for the fold and was right to
+  fire. Neither is reachable with one binding, **by construction**: the value was correct for
+  every connection that had ever been made.
+
+  ⭐ **One of the two sites carried a comment PREDICTING it** — *"one registered binding today,
+  so this is a constant — named rather than inlined because a second binding makes it a
+  variable without making the readers wrong"* — and that foresight is why the fix was one line
+  instead of a sweep. **Naming a constant you expect to become a variable is worth doing at the
+  moment you notice, even when nothing can test it yet.**
+
+  ⚠ **The generalizable question: what else in this tree is a one-member set?** `REGISTERED_BINDINGS`
+  was `(ecs,)`; `SUPPORTED_CONTENT_HASH_FORMATS`, the key types, the suites and the protocol
+  versions are all small. Every reader that *defaults* instead of threading is a defect waiting
+  for the second member, and it will present as *"the counterpart's correct value is wrong"*.
+
+  ⭐ **And the unprotected binding is worth building for what it MEASURES, not for what it
+  serves.** `plain` and `ecs` differ in exactly three methods, so a session that completes over
+  `plain` is a session none of whose properties were resting on the channel. This round that
+  cashed out immediately: F159's session-proof site is unreachable over `ecs` (the channel keeps
+  a path attacker out of `included`) and one planted signature over `plain` ends the handshake
+  at **both** ends. **Build the unprotected binding before trusting the object-level
+  protections, not after.**
+
 - ⭐⭐⭐ **A LAYER THAT REFUSES ITS CALLER INSTEAD OF DOING ITS OWN JOB IS A DEFECT WITH A
   DOCSTRING DEFENDING IT — AND THE BOUND IT CITED WAS REAL.**
   *2026-10-14, `SessionStream.write` and the `ecs` `len16` bound. Enforcement point:

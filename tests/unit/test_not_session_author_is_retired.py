@@ -69,20 +69,21 @@ def test_the_code_string_is_gone_from_every_emission_site() -> None:
 def test_a_posted_request_is_not_on_a_secure_binding() -> None:
     """The HTTP session's binding name is outside `SECURE_BINDINGS`.
 
-    Driven through the predicate that reads it, not by comparing the string:
-    what matters is that §4.2a and §3a answer honestly for this state, and
-    `enforce_object_protection` is where both of them ask.
+    ⚠ **This row used to drive `enforce_object_protection(UNBOUND_POST)`**,
+    the predicate §4.2a and §3a both asked. The fold removed it — §3a now
+    refuses an unsigned response on every binding, so there is no predicate
+    left to answer *"may a POSTed response go unsigned?"* with. What still
+    matters, and what remains asserted, is the membership itself: §4.2a
+    reads `SECURE_BINDINGS` directly, and a POST that claimed membership
+    would be exempt from `expires_at` on the strength of a key exchange
+    that never ran.
     """
-    from entity_core.channel import (
-        SECURE_BINDINGS,
-        UNBOUND_POST,
-        enforce_object_protection,
-    )
+    from entity_core.channel import SECURE_BINDINGS, UNBOUND_POST
 
-    assert UNBOUND_POST not in SECURE_BINDINGS
-    assert enforce_object_protection(UNBOUND_POST) is True, (
-        "a POSTed response may go unsigned: nothing but §3a protects it, "
-        "because no channel ran"
+    assert UNBOUND_POST not in SECURE_BINDINGS, (
+        "a POSTed request claimed a secure binding: no key exchange ran, "
+        "there is no binding value, and C-1 to C-4 are provided by nothing "
+        "this protocol can see"
     )
 
 

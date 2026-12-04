@@ -73,8 +73,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from entity_core.channel import DEFAULT_CHANNEL, enforce_object_protection
+from entity_core.channel import DEFAULT_CHANNEL, REGISTERED_BINDINGS
 from entity_core.channel.ecs import EcsHandshake, build_offer
+from entity_core.channel.plain import (
+    PLAIN_NAME,
+    RESPONDER_OPENING_LEN,
+    PlainHandshake,
+)
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
     ConnectError,
@@ -344,6 +349,33 @@ class Connection:
             RuntimeError: If no capability available for authenticated request.
         """
         from entity_core.protocol.messages import ResourceTarget
+
+        # ⭐ **§4.2a / D-6 — A CONNECT EXECUTE IS SENT BARE FROM EVERY PATH.**
+        #
+        # > *"§4.2a says a connect EXECUTE is sent with none of the four."*
+        # > *"Send them bare from every path. go's general `Execute` authored
+        # > a connect operation sent through it, and its keepalive did not."*
+        # > (go `ROUTING-2026-10-18-c` §1 item 8)
+        #
+        # ⚠ **The keepalive and the reciprocal-grant frame were always bare
+        # here, and that is exactly why this guard is needed.** Both build
+        # their `Execute` directly and never reach this function, so a census
+        # of *"does this peer send a bare ping"* answers yes and says nothing
+        # about the general path — which is `Connection.execute`, defaulting
+        # to `authenticated=True`, reachable with any `uri` an SDK caller
+        # chooses. go checked its keepalive, found it clean, and had the
+        # defect in `Execute`; its relay says *"check your own general
+        # execute path for the same, not only your keepalive."*
+        #
+        # Forcing it here rather than refusing: a caller asking for a connect
+        # operation has asked for something well-formed, and §4.2a names the
+        # shape it is sent in. An authored one would now draw `400
+        # invalid_request` from any peer at 0.8.3.29 — including this one.
+        from entity_core.handlers.connect import CONNECT_URI
+        from entity_core.utils.path import extract_handler_path
+
+        if authenticated and extract_handler_path(uri) == CONNECT_URI:
+            authenticated = False
 
         # Build Execute with optional fields
         resource_target = ResourceTarget.from_dict(resource) if resource else None
@@ -652,7 +684,6 @@ class Connection:
             env,
             responder_identity=self.session.remote_identity_entity(),
             request_hash=call.request_hash,
-            require_signed=enforce_object_protection(self.channel),
         )
         if verdict is not None:
             # §3a: *"A caller SHOULD count the responses it discards. It is
@@ -861,6 +892,41 @@ class Connection:
         """RemoteEndpoint protocol: the peer this connection authenticated against."""
         return self.session.remote_peer_id
 
+    @staticmethod
+    async def _read_ecs_flight_two(
+        reader: asyncio.StreamReader, handshake: EcsHandshake,
+    ) -> None:
+        """`ecs`'s flight 2: one discriminating byte, then `len16(M2) ‖ M2`.
+
+        Extracted when `plain` arrived, so the two bindings' establishments
+        sit side by side in :meth:`connect` and everything after them is
+        shared. **The body is unchanged.**
+
+        ⚠ **A retry `k` is refused here, and that is conformant rather than
+        lazy.** This peer offers exactly one suite, so every `k` in
+        `0x01`-`0x0F` names an `offer[k]` that does not exist — and ECS §2
+        says *"the initiator … aborts on a `k` it did not offer"*. go's
+        vector file makes the same point about its own `retry_k1` row: *"at
+        this one-suite offer, `k = 1` names an `offer[1]` that does not
+        exist, so an initiator MUST abort on it."* The prologue derivation
+        is still exercised, by the vectors.
+        """
+        lead = await reader.readexactly(1)
+        if lead[0] == 0xFF:
+            raise ConnectError(
+                "the responder supports no suite this peer offered "
+                "(ECS §2, `0xFF` then close)",
+                code="incompatible_protocol",
+            )
+        if lead[0] != 0x00:
+            raise ConnectError(
+                f"the responder answered flight 2 with {lead[0]:#04x}; "
+                f"this peer offered one suite, so every retry index "
+                f"names an offer it did not make (ECS §2)",
+            )
+        m2_len = int.from_bytes(await reader.readexactly(2), "big")
+        handshake.read_m2(await reader.readexactly(m2_len))
+
     @classmethod
     async def connect(
         cls,
@@ -873,6 +939,7 @@ class Connection:
         established_via_rendezvous_key: bool = False,
         envelope_ingest: Callable[[Envelope], None] | None = None,
         accept_identity: Callable[[str], Any] | None = None,
+        channel: str = DEFAULT_CHANNEL,
     ) -> Connection:
         """Connect to a peer and complete EXECUTE-based connect handshake.
 
@@ -918,48 +985,70 @@ class Connection:
             ConnectError: If connect fails.
             OSError: If connection fails.
         """
+        # ⭐ **`ENTITY-CHANNEL-PLAIN` §4 rules 1 and 2 — NAMED, NEVER
+        # NEGOTIATED, AND NEVER A FALLBACK.**
+        #
+        # > *"A dialer speaks `plain` only to an address whose `channel` is
+        # > `"plain"`."* *"A dialer whose `ecs` or `tls13` connection fails
+        # > never redials with `plain`."*
+        #
+        # ⚠ **The parameter has `ecs` as its default and there is no
+        # negotiation and no retry anywhere below**, which is how rule 2 is
+        # satisfied — by there being no fallback path to take, rather than by
+        # a check that one was not taken. An address carries its binding in
+        # `system/transport.channel` (§3.13, absent meaning `ecs`), and the
+        # caller passes what the address named.
+        if channel not in REGISTERED_BINDINGS:
+            raise ConnectError(
+                f"{channel!r} is not a registered channel binding "
+                f"({', '.join(REGISTERED_BINDINGS)}); nothing is negotiated "
+                f"and a dial speaks what its address names (§4.0a)",
+                code="incompatible_protocol",
+            )
+
         reader, writer = await asyncio.open_connection(host, port)
         try:
             # ------------------------------------------------------------
             # §4.0 — the channel, FIRST. *"Every connection begins with a
-            # key exchange, and nothing crosses it in the clear."*
+            # key exchange, and nothing crosses it in the clear"* — which is
+            # `ecs`'s and `tls13`'s promise. Over `plain` nothing is
+            # protected at all, and the session's own signatures are what
+            # carry it (`ENTITY-CHANNEL-PLAIN` §4 rule 5).
             # ------------------------------------------------------------
-            offer = build_offer()
-            handshake = EcsHandshake(initiator=True, offer=offer)
-            m1 = handshake.write_m1()
-            writer.write(offer + len(m1).to_bytes(2, "big") + m1)
-            await writer.drain()
-
-            # Flight 2 is one discriminating byte, then `len16(M2) ‖ M2`.
-            #
-            # ⚠ **A retry `k` is refused here, and that is conformant rather
-            # than lazy.** This peer offers exactly one suite, so every
-            # `k` in `0x01`-`0x0F` names an `offer[k]` that does not exist —
-            # and §4.0 says *"the initiator … aborts on a `k` it did not
-            # offer"*. go's vector file makes the same point about its own
-            # `retry_k1` row: *"at this one-suite offer, `k = 1` names an
-            # `offer[1]` that does not exist, so an initiator MUST abort on
-            # it."* The prologue derivation is still exercised, by the
-            # vectors.
-            lead = await reader.readexactly(1)
-            if lead[0] == 0xFF:
-                raise ConnectError(
-                    "the responder supports no suite this peer offered "
-                    "(§4.0, `0xFF` then close)",
-                    code="incompatible_protocol",
-                )
-            if lead[0] != 0x00:
-                raise ConnectError(
-                    f"the responder answered flight 2 with {lead[0]:#04x}; "
-                    f"this peer offered one suite, so every retry index "
-                    f"names an offer it did not make (§4.0)",
-                )
-            m2_len = int.from_bytes(await reader.readexactly(2), "big")
-            handshake.read_m2(await reader.readexactly(m2_len))
+            if channel == PLAIN_NAME:
+                # `ENTITY-CHANNEL-PLAIN` §2's one round trip: 36 bytes out,
+                # 33 back. *"A responder that does not accept plain closes
+                # with no byte"* — which arrives here as the `readexactly`
+                # below raising `IncompleteReadError`, and that is the whole
+                # of rule 3's initiator-side experience.
+                handshake = PlainHandshake(initiator=True)
+                writer.write(handshake.write_opening())
+                await writer.drain()
+                try:
+                    handshake.read_opening(
+                        await reader.readexactly(RESPONDER_OPENING_LEN),
+                    )
+                except asyncio.IncompleteReadError as exc:
+                    raise ConnectError(
+                        "the responder closed with no byte: it does not "
+                        "accept `plain` (§4 rule 3 — publishing a `plain` "
+                        "address is a responder's consent). **This peer "
+                        "does not redial with another binding**: §4 rule 2, "
+                        "*never a fallback*",
+                        code="incompatible_protocol",
+                    ) from exc
+            else:
+                offer = build_offer()
+                handshake = EcsHandshake(initiator=True, offer=offer)
+                m1 = handshake.write_m1()
+                writer.write(offer + len(m1).to_bytes(2, "big") + m1)
+                await writer.drain()
+                await cls._read_ecs_flight_two(reader, handshake)
 
             # Everything above this line is bytes; everything below is the
             # §1.6 frame stream, carried in `DATA` messages. `send_envelope`
-            # and `recv_envelope` do not know which.
+            # and `recv_envelope` do not know which — which is the channel
+            # proposal's claim, and `plain` is the measurement of it.
             stream = SessionStream(reader, writer, handshake)
             binding = handshake.binding
 
@@ -973,8 +1062,18 @@ class Connection:
             # dialed" check is not one anybody can make; the caller's
             # decision below replaces it (§4.7, S-2).
             dialed = expected_peer_id if accept_identity is None else None
+            # ⚠ **The binding the proof must name is the one we DIALED**,
+            # threaded rather than defaulted. This read
+            # `channel=DEFAULT_CHANNEL` by omission, so the very first
+            # `plain` dial refused the responder's honest proof — *"the
+            # proof's `channel` is 'plain', not 'ecs'"* — at K-1's mismatch
+            # arm, which is the arm that was never held and is right to
+            # fire. A hard-coded `ecs` in the dialer's own check is exactly
+            # the class a second binding exists to find, and nothing but a
+            # second binding can find it.
             defect = first_frame_defect(
                 first, dialed_peer_id=dialed, our_binding=binding,
+                channel=channel,
             )
             if defect is not None:
                 # **No coded frame, and none is owed** — §4.7: *"any failure
@@ -1001,11 +1100,16 @@ class Connection:
                 ),
                 None,
             )
-            # The binding this connection runs over. One registered binding
-            # today, so this is a constant — named rather than inlined because
-            # §3a's trigger reads it, and a second binding makes it a variable
-            # without making the readers wrong.
-            channel_name = DEFAULT_CHANNEL
+            # ⭐ **The binding this connection runs over — and it is now a
+            # VARIABLE, which is what the comment here predicted.** It read
+            # *"one registered binding today, so this is a constant — named
+            # rather than inlined because a second binding makes it a
+            # variable without making the readers wrong."* `plain` is that
+            # second binding, and naming it is what made this a one-line
+            # change instead of a sweep. Every downstream reader (the
+            # initiator's own proof, `system/connection.parameters.channel`)
+            # takes it from here.
+            channel_name = channel
 
             if expected_peer_id and their_peer_id != expected_peer_id:
                 raise ConnectError(
@@ -1053,6 +1157,14 @@ class Connection:
             authenticate_execute, proof_included = (
                 create_connect_authenticate_execute(
                     keypair, binding, algorithm=active_format,
+                    # K-1: the initiator's own proof names the binding it
+                    # ran on. This defaulted to `ecs`, so the first `plain`
+                    # dial sent a proof asserting a binding the session was
+                    # not running — and the responder refused it, correctly,
+                    # at the same mismatch arm that had just refused its
+                    # own. **Two sites, one hard-coded constant, both found
+                    # by the first connection over a second binding.**
+                    channel=channel,
                 )
             )
             # Encoded ONCE and kept: §3a compares the response's `request`
@@ -1101,7 +1213,6 @@ class Connection:
                 authenticate_response_env,
                 responder_identity=first_frame_identity,
                 request_hash=authenticate_name,
-                require_signed=enforce_object_protection(channel_name),
             )
             if auth_verdict is not None:
                 raise ConnectError(

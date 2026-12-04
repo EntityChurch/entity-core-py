@@ -669,6 +669,16 @@ class PeerConnectionState:
     """State for an active connection."""
 
     connect: ConnectState = field(default_factory=ConnectState)
+    #: ⭐ **§3.3's *"discarded **and counted**"*** — response frames that
+    #: failed the receive boundary and were therefore not answered.
+    #:
+    #: ⚠ **Counted because the discard is otherwise INVISIBLE**, which is
+    #: the same argument §3a makes for the caller's own counter: *"it is
+    #: the only sign that someone on the path is writing them."* A
+    #: responder that silently drops malformed response frames and a
+    #: responder that never received any look identical from every
+    #: instrument there is.
+    discarded_response_frames: int = 0
     session: Session | None = None
     # Capability we granted to the remote peer
     granted_capability: Entity | None = None
@@ -1003,6 +1013,19 @@ class Peer:
             peer = PeerBuilder().with_keypair(kp).with_default_handlers().build()
     """
 
+    #: ⭐ **`ENTITY-CHANNEL-PLAIN` §4 rule 3 — the operator's consent, and
+    #: a CLASS-LEVEL default so the accept path can read it unconditionally.**
+    #:
+    #: `_from_builder` sets it from `PeerBuilder.accept_plain()`. The default
+    #: lives here rather than only there because `_establish_channel` reads
+    #: it on the first byte of every connection: a peer constructed by some
+    #: future path that forgot the assignment would raise `AttributeError`
+    #: **inside the channel accept**, where every exception is a close with
+    #: no byte — so the symptom would be *"this peer refuses all
+    #: connections"* with nothing in the frame to say why. Fail-closed is the
+    #: right default; failing closed by accident is not the way to get it.
+    accepts_plain: bool = False
+
     def __init__(self) -> None:
         """Direct construction not supported - use PeerBuilder.
 
@@ -1032,6 +1055,8 @@ class Peer:
         peer.keypair = state.keypair
         peer.admin_peer_ids = state.admin_peer_ids
         peer.debug_mode = state.debug_mode
+        # `ENTITY-CHANNEL-PLAIN` §4 rule 3 — the operator's consent.
+        peer.accepts_plain = state.accept_plain
         peer.default_grants = state.default_grants or create_full_access_grant()
 
         # Optional grant resolver (post-construction wiring per
@@ -1469,10 +1494,44 @@ class Peer:
             # which declares `max_scope` alone, gets **no grant** and its
             # serve bound is its `max_scope`. go and M1 had read this two
             # ways and the wire cannot tell; the ruling is go's.
-            if not grants:
+            grant_dicts = [g.to_dict() for g in grants]
+
+            # ⛔ **TWO DECLARATIONS OF ONE FACT, AND THEY DISAGREED.**
+            #
+            # A handler's grant scope is declared in **two** places here:
+            # `entity_core.capability.builtin_scopes` (read above, into
+            # `internal_scope`) and the handler's own **manifest**, which
+            # `register_handlers` writes into the tree a few lines before
+            # this runs. §6.2 says which is canonical — *"the `grants` array
+            # is built from `requested_scope` (or `internal_scope` when
+            # absent)"*, on the manifest (§3.7) — so the table is the second
+            # statement, and the second statement had drifted.
+            #
+            # `local/files` and `system/signaling` declare an
+            # `internal_scope` in their manifests and appear in no table
+            # entry, so **the tree said they needed four grants and the
+            # install gave them none.** Dispatch then ran them with
+            # `{"grants": []}`, so every declared need was unauthorized —
+            # silently, because such a handler answers and simply does
+            # nothing that needs authority.
+            #
+            # ⭐ **0.8.3.29's narrowing is what surfaced it**, and that is
+            # §6.8's own argument for the narrowing: *"a compiled handler
+            # with any grant scope whose grant is absent is refused `403
+            # permission_denied` — the refusal is what reports a broken
+            # install."* Nothing here was reachable from a unit test; 13
+            # integration rows named it the moment the refusal existed.
+            #
+            # So the manifest is read when the table says nothing, which
+            # makes the tree the single source and the disagreement
+            # unrepresentable rather than merely fixed.
+            # `test_a_declared_grant_scope_has_a_grant.py` holds it.
+            if not grant_dicts:
+                grant_dicts = self._declared_grant_scope_from_tree(pattern)
+
+            if not grant_dicts:
                 continue
 
-            grant_dicts = [g.to_dict() for g in grants]
             grant_entity, signature_entity, _ = build_signed_handler_grant(
                 self.keypair, grant_dicts,
             )
@@ -1921,6 +1980,106 @@ class Peer:
         if entity is None or entity.type != "system/handler":
             return False
         return entity.data.get("expression_path") is not None
+
+    def _operation_is_undeclared(
+        self, handler_pattern: str, operation: str,
+    ) -> bool:
+        """Does this handler's interface POSITIVELY say it lacks *operation*?
+
+        §6.2's operation-existence, read at dispatch so §5.2 can place it
+        **before** the `once` step. ``True`` only when the interface
+        resolves, declares an `operations` map, and *operation* is absent
+        from it.
+
+        ⚠ **Every other case is ``False``, and that asymmetry is the whole
+        correctness of this predicate.** An unresolvable interface — a
+        handler registered without a manifest, or one registered before the
+        tree was seeded — declares nothing readable. Reading that as *"the
+        operation does not exist"* would answer `501` to operations the
+        handler really serves, so *unknown* and *absent* must not be
+        spelled the same way. `advertised_served_scope` makes the same
+        distinction, in the same direction, for the same reason.
+
+        The handler remains the authority on its own operations; this only
+        tells the dispatcher what it will say, early enough for the order
+        to be right.
+        """
+        from entity_core.types.registry import get_handler_interface
+
+        pattern = (
+            handler_pattern.rstrip("/*")
+            if handler_pattern.endswith("/*") else handler_pattern
+        )
+        try:
+            interface = get_handler_interface(
+                pattern, self.content_store, self.entity_tree,
+            )
+        except Exception:  # noqa: BLE001 — a lookup failure is "unknown"
+            return False
+        if interface is None:
+            return False
+        declared = interface.data.get("operations")
+        if not isinstance(declared, dict) or not declared:
+            return False
+        return operation not in declared
+
+    def _declared_grant_scope_from_tree(
+        self, handler_pattern: str,
+    ) -> list[dict[str, Any]]:
+        """The grant scope the stored handler declares, as §6.2 reads it.
+
+        *"The `grants` array is built from `requested_scope` (or
+        `internal_scope` when absent)"* (§6.2, §3.7). Returns ``[]`` when the
+        handler declares neither, which is the no-grant case (B-2).
+
+        ⚠ **`max_scope` is deliberately not consulted** — F107: it is the
+        serve bound, unsigned, and it never enters the grant.
+        """
+        h = self.entity_tree.get(self.entity_tree.normalize_uri(handler_pattern))
+        if not h:
+            return []
+        entity = self.content_store.get(h)
+        if entity is None or entity.type != "system/handler":
+            return []
+        for member in ("requested_scope", "internal_scope"):
+            declared = entity.data.get(member)
+            if isinstance(declared, (list, tuple)) and len(declared) > 0:
+                return [dict(g) for g in declared if isinstance(g, dict)]
+        return []
+
+    def _handler_declares_grant_scope(self, handler_pattern: str) -> bool:
+        """Does the stored handler declare a non-empty **grant** scope?
+
+        §6.8 item 1 (0.8.3.29): dispatch with no grant is only for a handler
+        *"whose `requested_scope` and `internal_scope` are each absent or
+        empty."* Anything else with an absent grant is a broken install and
+        is refused.
+
+        ⚠ **`max_scope` is NOT a declaration, and that is F107's ruling.**
+        It is the **serve bound**: unsigned, intersected with the caller's
+        own capability, and it never enters the grant. So `system/tree`,
+        which declares `max_scope` alone, declares no grant scope — and
+        under the opposite reading every built-in in this peer would be
+        refused, because none of them has a grant. go and M1 had read this
+        two ways and the wire cannot tell them apart; the ruling is go's.
+
+        Read from the **tree**, never from the in-memory registry — see
+        :meth:`_handler_is_entity_native` for why. An absent or unreadable
+        handler entity answers ``False``: with nothing stored there is no
+        declaration to honour, and the dispatch path refuses it for its own
+        reasons.
+        """
+        h = self.entity_tree.get(self.entity_tree.normalize_uri(handler_pattern))
+        if not h:
+            return False
+        entity = self.content_store.get(h)
+        if entity is None or entity.type != "system/handler":
+            return False
+        for member in ("requested_scope", "internal_scope"):
+            declared = entity.data.get(member)
+            if isinstance(declared, (list, tuple)) and len(declared) > 0:
+                return True
+        return False
 
     def _get_local_identity_hash(self) -> bytes:
         """Cached hash of the local peer's identity entity."""
@@ -3330,6 +3489,7 @@ class Peer:
             parse_offer,
             select_suite,
         )
+        from entity_core.channel.plain import PLAIN_MAGIC
         from entity_core.protocol.session_transport import (
             SessionStream,
         )
@@ -3346,10 +3506,56 @@ class Peer:
                 )
             return await reader.readexactly(count)
 
+        # ⭐ **WHICH BINDING IS THIS STREAM? — decided BYTE BY BYTE**
+        # (`ENTITY-CHANNEL-PLAIN` §2):
+        #
+        # > *"The opening differs from every other registered binding's
+        # > (`"ECS"` for `ecs`, a TLS `ClientHello`, `"ECP"`), so a listener
+        # > that serves several bindings tells them apart within the first
+        # > three bytes: `0x16` is TLS, and `"ECS"` and `"ECP"` differ at the
+        # > third. A responder checks each byte as it arrives and **closes at
+        # > the first that fits no binding it serves**, without waiting for a
+        # > whole opening."*
+        #
+        # ⚠ **Per byte, not three at a time**, and the difference is
+        # observable: §7's check set drives *"an HTTP request line or any
+        # other foreign opening at a responder that serves `plain` →
+        # closed at the first byte that fits no binding it serves."* A
+        # `readexactly(3)` on `GET ` waits for bytes a conformant peer will
+        # never send, and on a short foreign opening it blocks instead of
+        # closing.
+        prefix = bytearray()
+        for position, candidates in enumerate(
+            # The registered openings this responder serves, one byte-column
+            # at a time. `plain` enters the set only when the operator
+            # enabled it — §4 rule 3: *"a responder accepts `"ECP"` only if
+            # its operator enabled `plain`; otherwise it closes with no
+            # byte."* Publishing a `plain` address is the consent.
+            zip(ECS_MAGIC, PLAIN_MAGIC, strict=True),
+        ):
+            byte = (await _take(1))[0]
+            prefix.append(byte)
+            serves_ecs = byte == candidates[0]
+            serves_plain = self.accepts_plain and byte == candidates[1]
+            if not serves_ecs and not serves_plain:
+                raise EcsError(
+                    f"byte {position} of the opening is {byte:#04x}, which "
+                    f"fits no binding this responder serves "
+                    f"({'ecs, plain' if self.accepts_plain else 'ecs'}); "
+                    f"closing with no byte "
+                    f"(`ENTITY-CHANNEL-PLAIN` §2)",
+                )
+
+        if bytes(prefix) == PLAIN_MAGIC:
+            # `plain`: one more byte of version, then `r_i`.
+            return await self._establish_plain(
+                reader, writer, conn_state, _take,
+            )
+
         # `"ECS" 0x01 ‖ n`, then `n` length-prefixed names. The count has to
         # be read before the names can be, which is why the offer is parsed
         # incrementally rather than by one `readexactly`.
-        head = await _take(5)
+        head = bytes(prefix) + await _take(2)
         if bytes(head[:3]) != ECS_MAGIC:
             raise EcsError("stream does not begin with the `ECS` prefix")
         count = head[4]
@@ -3401,6 +3607,60 @@ class Peer:
 
         conn_state.connect.binding = handshake.binding
         conn_state.connect.channel = DEFAULT_CHANNEL
+        return SessionStream(reader, writer, handshake)
+
+    async def _establish_plain(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        conn_state: PeerConnectionState,
+        take,
+    ) -> SessionStream:
+        """`ENTITY-CHANNEL-PLAIN` §2's responder side, past the `"ECP"`.
+
+        One round trip: read the version byte and `r_i`, answer `0x00 ‖
+        r_r`, settle the binding value. *"The channel is established when
+        the responder's opening is sent and received."*
+
+        ⚠ **`take` is the caller's §4.10 (g) accountant**, passed in rather
+        than re-derived, so the pre-establishment byte bound counts this
+        binding's own handshake exactly as it counts `ecs`'s. Three bytes of
+        prefix are already spent against it.
+
+        ⚠ **Every failure is a close with no byte**, as on `ecs`: the caller
+        turns the exception into that close. A channel is beneath the layer
+        that can answer a frame.
+        """
+        from entity_core.channel.plain import (
+            PLAIN_MAGIC,
+            PLAIN_NAME,
+            PLAIN_VERSION,
+            RANDOM_LEN,
+            PlainError,
+            PlainHandshake,
+        )
+        from entity_core.protocol.session_transport import SessionStream
+
+        version = (await take(1))[0]
+        if version != PLAIN_VERSION:
+            raise PlainError(
+                f"`plain` version {version:#04x} is not {PLAIN_VERSION:#04x}, "
+                f"and the version byte is never negotiated (§2, §4.0a)",
+            )
+        handshake = PlainHandshake(initiator=False)
+        handshake.read_opening(
+            PLAIN_MAGIC + bytes([version]) + await take(RANDOM_LEN),
+        )
+        writer.write(handshake.write_opening())
+        await writer.drain()
+
+        conn_state.connect.binding = handshake.binding
+        # §4 rule 4, **recorded**: both proofs carry `channel: "plain"` and
+        # `system/connection.parameters.channel` records it. This is the one
+        # line that makes every §4.2a and §1.12 reader downstream answer
+        # honestly for this connection — `plain` is not in `SECURE_BINDINGS`,
+        # so an authored request over it needs its own `expires_at`.
+        conn_state.connect.channel = PLAIN_NAME
         return SessionStream(reader, writer, handshake)
 
     def _drop_unauthenticated(self, conn_state: PeerConnectionState) -> None:
@@ -3795,7 +4055,44 @@ class Peer:
                             "session is established (§4.2)", who,
                         )
                         break
-                    await self._emit_decode_refusal(writer, conn_state, e)
+                    # ⭐ **A RESPONSE THAT FAILS THE BOUNDARY IS DISCARDED,
+                    # NEVER ANSWERED** (§3.3, §6.5; 0.8.3.27 F125).
+                    #
+                    # > *"A frame whose root type is
+                    # > `system/protocol/execute/response` and that fails
+                    # > any arm above is **DISCARDED and counted, never
+                    # > answered**."*
+                    #
+                    # ⛔ **This peer answered it**, and go's
+                    # `session_fold_response_never_answered` caught the
+                    # consequence rather than the act: *"the next frame
+                    # (400/hash_mismatch) does not answer the follow-up — a
+                    # response was answered."* The coded refusal we wrote
+                    # for the bad **response** was then read by the
+                    # counterpart as the answer to its **next request**,
+                    # because a refusal that names nothing correlates with
+                    # nothing. One wrongly-answered frame desynchronizes
+                    # every request after it.
+                    #
+                    # ⚠ **The root `type` is a CLAIM, and a claim is the
+                    # right input here.** The frame failed, so nothing in
+                    # it is verified — but the rule is about what the
+                    # sender said the frame was, and answering something
+                    # that claims to be a response is the act §3.3
+                    # forbids. Fail-safe runs the same direction: an
+                    # attacker who mislabels a bad EXECUTE as a response
+                    # buys silence, which is what they would get by not
+                    # sending it.
+                    if getattr(e, "root_type", None) == ExecuteResponse.TYPE:
+                        conn_state.discarded_response_frames += 1
+                        logger.warning(
+                            "§3.3: a response frame failed the receive "
+                            "boundary and is DISCARDED, not answered "
+                            "(%d so far on this connection): %s",
+                            conn_state.discarded_response_frames, e,
+                        )
+                    else:
+                        await self._emit_decode_refusal(writer, conn_state, e)
 
                     # §4.11 + §9 arm (f), 0.8.2.25 — AND WHETHER WE MAY STAY
                     # IS NOT A PREFERENCE, IT IS A PROPERTY OF THE FRAME.
@@ -3879,9 +4176,81 @@ class Peer:
                         # loop itself.
                         conn_state.last_activity = time.monotonic()
 
-                        # Extract handler-relative path from URI
+                        # ------------------------------------------------
+                        # ⭐ **MEMBER TYPES, AND IT RUNS HERE — BEFORE THE
+                        # `uri` IS READ AS A PATH** (§5.2's first step;
+                        # §4.7 **step 1a**, 0.8.3.29 D-1).
+                        #
+                        # > *"No later step can read a member it cannot
+                        # > type: the address gate cannot gate a `uri` that
+                        # > is not text."*
+                        #
+                        # ⛔ **Taken literally at this seat, and it had to
+                        # be.** `extract_handler_path(uri)` on the integer
+                        # `5` raises `TypeError`, the handler task dies and
+                        # **nothing is written back** — go's
+                        # `session_fold_member_types_before_signature`
+                        # measured `500 internal_error` where the rule is
+                        # `400 invalid_request`. `_handle_execute` already
+                        # ran member types, but the discrimination **above**
+                        # it reads the `uri` first, so the step was in the
+                        # right order inside the wrong function.
+                        #
+                        # ⚠ **The two states answer differently, and §4.7
+                        # says so in one sentence:** *"Before establishment,
+                        # a frame is an `authenticate` when its `uri` and
+                        # `operation` say so … A frame whose `uri` or
+                        # `operation` is not text is **anything else**, and
+                        # ends the session (§4.2)."* So an untypeable
+                        # address is a coded `400` on an established
+                        # session and a silent end before one — because
+                        # before establishment nothing but `authenticate`
+                        # is answered at all.
+                        untypeable_address = not isinstance(
+                            uri, str,
+                        ) or not isinstance(data.get("operation"), str)
+                        if untypeable_address and conn_state.is_connected:
+                            await self._send_locked(
+                                writer, conn_state,
+                                Envelope(root=ExecuteResponse.bad_request(
+                                    request_id=readable_request_id(data),
+                                    message=(
+                                        "`uri` and `operation` are "
+                                        "`primitive/string`; member types "
+                                        "precedes the address gate and the "
+                                        "signature (§5.2, §4.7 step 1a)"
+                                    ),
+                                    code="invalid_request",
+                                ).to_entity()),
+                                request_hash=envelope.name,
+                            )
+                            continue
+
+                        # Extract handler-relative path from URI.
+                        #
+                        # ⚠ **`None` for an untypeable address, never a
+                        # raise** — and letting this fall through is what
+                        # keeps §4.2's disposition at ONE decision site.
+                        # §4.7: *"a frame whose `uri` or `operation` is not
+                        # text is **anything else**"*, so it is not
+                        # `CONNECT_URI`, so it reaches the
+                        # `not conn_state.is_connected` arm below, which is
+                        # already §4.2's close-with-no-frame and is the only
+                        # place that performs it.
+                        #
+                        # ⛔ **A second raise here failed
+                        # `test_the_section_4_2_close_has_one_decision_site`,
+                        # which is the gate working.** Its argument —
+                        # *"a second raise-and-close pair is how one rule
+                        # becomes two answers"* — is the §4.7-row-10 lesson,
+                        # and the right response to it was to route the new
+                        # input into the existing site rather than to move
+                        # the gate's count.
                         from entity_core.utils.path import extract_handler_path
-                        path = extract_handler_path(uri)
+                        path = (
+                            extract_handler_path(uri)
+                            if not untypeable_address else None
+                        )
 
                         # Connect path - special-cased per spec. Stays
                         # INLINE: connect must complete (and write the
@@ -4631,6 +5000,52 @@ class Peer:
         # and other handlers already use a ``params.get("data", params)``
         # shim to tolerate both forms.
         params = data.get("params", {})
+
+        # ------------------------------------------------------------------
+        # ⭐ **§4.7 STEP 1a — MEMBER TYPES, ON THE CONNECT PATH TOO**
+        # (0.8.3.29 D-1), and it precedes steps 2, 3 and 4.
+        #
+        # > *"**Member types** (§5.2's first step, here too `[MUST]`) — a
+        # > member of the EXECUTE's `data` that does not have its declared
+        # > type, typed to the depth §5.2 states: `400 invalid_request`. No
+        # > later step can read a member it cannot type, and every EXECUTE
+        # > path shares this one rule. … **Before establishment, a frame is
+        # > an `authenticate` when its `uri` and `operation` say so; every
+        # > other member is judged by member types, and an `authenticate`
+        # > refused there is refused as this section refuses an
+        # > `authenticate`.**"*
+        #
+        # ⛔ **This peer judged NO member on the connect path**, and go's
+        # `session_amend_d1_authenticate_member_types` measured the cost in
+        # the plainest possible terms: an `authenticate` carrying
+        # `audience: 1` before establishment answered **`200`** — *"200
+        # means the member was never judged"*, and the session established.
+        #
+        # ⚠ **Step 1a is a DIFFERENT step from step 4, and the distinction
+        # is the order.** Step 4 refuses a connect EXECUTE for *carrying*
+        # `author`/`capability`/`audience`/`expires_at` at all, **after**
+        # `501` and `409` (D-6, D-13). Step 1a refuses a member that does
+        # not **type**, **before** them. So a mistyped `audience` on a
+        # second `authenticate` is `400` (step 1a) while a well-typed one is
+        # `409` first (step 3) and `400` second (step 4) — one field, two
+        # steps, and only the order tells them apart. Both of go's rows
+        # drive exactly that pair.
+        # ------------------------------------------------------------------
+        connect_member_defect = execute_root_decode_defect(data)
+        if connect_member_defect is not None:
+            response = ExecuteResponse.bad_request(
+                request_id=readable_request_id(data),
+                message=(
+                    f"{connect_member_defect} (§4.7 step 1a, §5.2's member "
+                    f"types — judged before `501`, `409` and step 4)"
+                ),
+                code="invalid_request",
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
+            return
 
         # §4.7's own row, and **step 2 of its refusal order**: "a well-formed
         # connect operation the responder does not implement — `501
@@ -6544,19 +6959,21 @@ class Peer:
         # (3) valid: chain-verified in the TARGET's frame (the target is the
         # root authority for a credential it minted), unexpired — which
         # verify_capability_chain checks per level — and unrevoked.
-        def find_signature(target_hash: bytes) -> dict[str, Any] | None:
-            for ent in bundle.values():
-                if ent.get("type") != "system/signature":
-                    continue
-                sig_target = normalize_hash(ent.get("data", {}).get("target"))
-                if sig_target is not None and hash_equals(
-                    bytes(sig_target), target_hash,
-                ):
-                    return ent
-            return None
+        # F159 (§5.2 `signature_verifies`, 0.8.3.29): EVERY signature over
+        # the target by the named signer, not the first one found. This
+        # bundle is assembled from a presented credential, so a party able
+        # to add to it could otherwise deny a chain that verifies.
+        def find_signatures_by_signer(
+            target_hash: bytes, signer_hash: bytes,
+        ) -> list[dict[str, Any]]:
+            from entity_core.capability.delegation import (
+                find_signatures_by_signer as _find,
+            )
+
+            return _find(target_hash, signer_hash, list(bundle.values()))
 
         chain_result = verify_capability_chain(
-            capability, lookup, find_signature, target_peer,
+            capability, lookup, find_signatures_by_signer, target_peer,
         )
         if not chain_result.valid:
             logger.debug(
@@ -6880,6 +7297,43 @@ class Peer:
                         f"grant is the only evidence its code came through "
                         f"`register` rather than through a tree write "
                         f"(§6.8, proposal B B-2 as DRAFT 4 narrows it)",
+                        code="permission_denied",
+                    )
+                # ⭐ **0.8.3.29 NARROWS IT AGAIN, to an EMPTY GRANT SCOPE.**
+                #
+                # > *"Dispatch with no grant is only for a compiled handler
+                # > whose `requested_scope` and `internal_scope` are each
+                # > absent or empty. **A compiled handler with any grant
+                # > scope whose grant is absent is refused `403
+                # > permission_denied`**: the refusal is what reports a
+                # > broken install."* (§6.8 item 1, §6.1, §6.2)
+                #
+                # ⛔ **Without this, a broken install is a SILENT
+                # downgrade.** A handler that declares a scope and has lost
+                # its grant — revoked, half-restored, a partial write — ran
+                # here with `{"grants": []}`: no authority, so no escalation,
+                # but every impure operation failing its own per-op check
+                # for a reason nothing reports. The operator sees a handler
+                # that answers and does nothing. §6.8's own words for why
+                # the code matters: *"the refusal is what reports a broken
+                # install."*
+                #
+                # ⚠ **The declaration is read from the TREE**, like
+                # `_handler_is_entity_native` and for the same reason: the
+                # question is what this peer's durable state says the
+                # handler *is*, and the in-memory registry is a
+                # process-lifetime binding that a directly-written handler
+                # never appears in at all.
+                if self._handler_declares_grant_scope(handler_pattern):
+                    return _DispatchDenied(
+                        403,
+                        f"The handler {handler_pattern} declares a grant "
+                        f"scope and has no grant entity. An install writes "
+                        f"both, so the absence is revocation, a partial "
+                        f"restore or damage — and dispatching it with no "
+                        f"authority would hide a broken install behind a "
+                        f"handler that answers and does nothing (§6.8 item "
+                        f"1, 0.8.3.29)",
                         code="permission_denied",
                     )
                 return {"grants": []}, None
@@ -7311,6 +7765,90 @@ class Peer:
                     request_hash=request_hash,
                 )
                 return
+            # ⭐ **§4.7 STEP 3 — SESSION STATE, hoisted above step 4.**
+            #
+            # A second `authenticate` is `409 connection_already_established`
+            # whatever its members hold: *"because this step follows steps 2
+            # and 3, an unimplemented operation is still `501` and a second
+            # `authenticate` still `409`, whatever these members hold"*
+            # (§4.7 step 4, 0.8.3.29). It used to be the fall-through at the
+            # bottom of this branch, which put it **after** nothing — and
+            # adding step 4 below a fall-through would have inverted the two.
+            #
+            # *"An operation refused by state has the fields of its
+            # parameters (step 4) not evaluated."*
+            if operation == "authenticate":
+                response = ExecuteResponse.conflict(
+                    request_id=request_id,
+                    message=(
+                        "`authenticate` is refused by session state "
+                        "(§4.7 refusal order step 3)"
+                    ),
+                    code="connection_already_established",
+                )
+                await self._send_locked(
+                    writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
+                )
+                return
+
+            # ⭐ **§4.7 STEP 4 — A CONNECT EXECUTE CARRIES NONE OF THE FIVE**
+            # (0.8.3.29, D-6; §4.2a states the sender's half).
+            #
+            # > *"A connect EXECUTE carries none of `author`, `capability`,
+            # > `audience` and `expires_at`, and no `once: true` `[MUST]`:
+            # > any of them is `400 invalid_request` at this step. Each binds
+            # > a request to an author, and a connect operation has no author
+            # > and no signature, so on one they are claims nobody signed;
+            # > honouring one and ignoring it answer one input two ways."*
+            #
+            # ⛔ **This peer IGNORED all five.** A connect EXECUTE carrying an
+            # `author` and a `capability` was served as the session's own —
+            # the same input go served until it built D-6 — so the fields
+            # were decoration on one seat and authority on another, and
+            # nothing on the wire could tell which.
+            #
+            # ⚠ **`once: true` is here rather than in the structure step.**
+            # §5.2 says structure *"covers every EXECUTE, the session's own
+            # `connect` operations included"*, and §4.7 step 4 is where the
+            # ORDER for a connect frame is stated — after `501` and `409`.
+            # Both give `400 invalid_request`; placing it here is what makes
+            # `once: true` on an **unimplemented** connect operation a `501`
+            # (D-7) rather than a `400`.
+            for forbidden in ("author", "capability", "audience", "expires_at"):
+                if data.get(forbidden) is not None:
+                    response = ExecuteResponse.bad_request(
+                        request_id=request_id,
+                        message=(
+                            f"a connect EXECUTE carries no `{forbidden}` "
+                            f"(§4.7 step 4, §4.2a): a connect operation has "
+                            f"no author and no signature, so it would be a "
+                            f"claim nobody signed"
+                        ),
+                        code="invalid_request",
+                    )
+                    await self._send_locked(
+                        writer, conn_state,
+                        Envelope(root=response.to_entity()),
+                        request_hash=request_hash,
+                    )
+                    return
+            if data.get("once") is True:
+                response = ExecuteResponse.bad_request(
+                    request_id=request_id,
+                    message=(
+                        "`once: true` on a connect operation has no author, "
+                        "so the record keyed `(author, request_id)` has no "
+                        "key (§4.7 step 4, §4.2b item 1)"
+                    ),
+                    code="invalid_request",
+                )
+                await self._send_locked(
+                    writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
+                )
+                return
+
             if operation == "ping":
                 # `EXTENSION-NETWORK` 1.15 ① — an inbound ping is one of the
                 # two signals that unlock OUR loop toward this counterpart.
@@ -7361,6 +7899,13 @@ class Peer:
             # (*"a 409 under-signals a replay"*) is withdrawn with the
             # nonce — a proof naming this channel's binding is not
             # replayable onto another session at all.
+            #
+            # ⚠ **`authenticate` is answered ABOVE, by name**, so that step 3
+            # precedes step 4 (0.8.3.29). This arm is now unreachable for
+            # every member of `IMPLEMENTED_CONNECT_OPERATIONS`, and it stays
+            # as the fail-closed floor: an operation added to that set
+            # without a serving arm is refused by state rather than falling
+            # off the end of the branch and into the dispatch path below.
             response = ExecuteResponse.conflict(
                 request_id=request_id,
                 message=(
@@ -7790,6 +8335,59 @@ class Peer:
         # through the ordinary `_resolve_for_dispatch` path below, which is
         # where an unregistered path has always belonged.
 
+        # ⭐ **RESOURCE ADMISSION, and it comes HERE — before handler
+        # resolution** (§5.2's order, 0.8.3.29; §6.5's chain).
+        #
+        # > *"… the chain → **resource admission** (`400 invalid_path`) →
+        # > **handler resolution** (`404`) → scope …"*
+        #
+        # ⚠ **The position is argued in the text, not a preference:** *"an
+        # inadmissible path is a fault in the caller's own bytes: its answer
+        # depends on nothing the caller is or holds, so it is the same for
+        # every caller and reveals nothing about authority or existence."*
+        # It stood **after** resolution here, so a caller sending `a//b` at
+        # an unregistered handler learned `404` — *"nothing is registered
+        # there"* — which is a fact about this peer's tree, disclosed to a
+        # request that should never have been read that far.
+        #
+        # ⛔ **And what it ran was `validate_absolute_path` entire, peer-id
+        # test included** — F157's over-refusal, live at this seat and
+        # arrived at independently of go's. See
+        # :func:`entity_core.capability.checking.inadmissible_resource_path`
+        # for which three causes survive, and why the arms that leave become
+        # a `403` at `check_resource_scope` rather than disappearing.
+        _resource_data = data.get("resource")
+        if isinstance(_resource_data, dict):
+            from entity_core.capability.checking import (
+                inadmissible_resource_path,
+            )
+
+            # **Both members**, which is the half 0.8.3.29 adds: an `exclude`
+            # entry is *"admitted as a target is"* (§3.2). An unadmitted
+            # exclude is how a request reached `effective_targets` carrying a
+            # sentinel the matcher cannot see — F156's fail-open, arriving
+            # from the wire rather than from in-process sub-dispatch.
+            for _member in ("targets", "exclude"):
+                for _entry in _resource_data.get(_member) or []:
+                    _admission_defect = inadmissible_resource_path(
+                        _entry, self.peer_id,
+                    )
+                    if _admission_defect is None:
+                        continue
+                    response = ExecuteResponse.bad_request(
+                        request_id=request_id,
+                        message=(
+                            f"inadmissible `resource.{_member}` entry: "
+                            f"{_admission_defect} (§6.5, §5.4; F157)"
+                        ),
+                        code="invalid_path",
+                    )
+                    await self._send_locked(
+                        writer, conn_state,
+                        Envelope(root=response.to_entity()),
+                        request_hash=request_hash,
+                    )
+                    return
         # Steps 1-2: resolve handler (V7 §6.6) + handler-scope check (shared).
         resolved = self._resolve_for_dispatch(
             path, operation, capability_data, target_peer=target_peer,
@@ -7856,24 +8454,18 @@ class Peer:
             resource_targets = resource_data.get("targets", [])
             resource_exclude = resource_data.get("exclude")
 
-            # V2 (R12): Validate resource target paths
-            if resource_targets:
-                for i, target in enumerate(resource_targets):
-                    # canonicalize is a pure transform; validate_absolute_path
-                    # rejects a malformed request target (reserved/ambiguous
-                    # prefixes pass through canonicalize, fail validate -> 400).
-                    canonical_target = canonicalize(target, self.peer_id)
-                    target_error = validate_absolute_path(canonical_target)
-                    if target_error is not None:
-                        response = ExecuteResponse.bad_request(
-                            request_id=request_id,
-                            message=f"Invalid resource target: {target_error}",
-                            code="invalid_path",  # §3.3 — same seam, same code.
-                        )
-                        await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                            request_hash=request_hash,
-                        )
-                        return
+            # ⚠ **The admission check that stood here is GONE, and it has
+            # moved UP rather than away** (§5.2's order / F157). It ran
+            # `validate_absolute_path(canonicalize(target))` — the whole of
+            # it, peer-id test included — over `targets` only, **after**
+            # handler resolution. All three of those are wrong at 0.8.3.29:
+            # the causes (F157 names exactly three), the members (`exclude`
+            # too) and the position (before `404`). See the admission block
+            # above `_resolve_for_dispatch`.
+            #
+            # What a concrete-but-unusable target now gets is a `403` from
+            # `check_resource_scope` below, which is the fail-closed answer
+            # it always had underneath — the `400` was shadowing it.
 
             # V7 §5.2: Dispatch-level resource check when resource is present
             # The same grant must match handler, operation, AND resource.
@@ -8189,6 +8781,58 @@ class Peer:
         # *"an author MUST NOT send `once` to a peer that has not declared
         # it"* (RP-2). The declaration and the refusal are consistent by
         # construction rather than by a check keeping them in step.
+        # ⭐ **OPERATION-EXISTENCE, AND IT COMES BEFORE THE `once` STEP**
+        # (§5.2, §6.5; 0.8.3.27):
+        #
+        # > *"**So it comes after operation-existence too**, which §6.5 tests
+        # > inside the handler step: a `once` request naming an operation the
+        # > handler does not implement is `501 unsupported_operation` and is
+        # > not recorded."*
+        #
+        # ⛔ **This peer answered `501 once_unsupported` instead**, measured
+        # by go's `session_fold_once_after_operation_existence`: *"answered
+        # 501/once_unsupported, want 501/unsupported_operation."* Both are
+        # `501`, which is why no status-keyed check could see it — the two
+        # rows differ only in their code, and the codes select different
+        # remedies: *"this peer does not offer at-most-once"* versus *"that
+        # operation does not exist here."* A caller told the first will stop
+        # using `once`; the operation is still missing.
+        #
+        # ⚠ **Operation-existence is normally the HANDLER's answer**, and it
+        # still is — this gate does not replace it. What the gate adds is the
+        # **order**: the dispatcher has to know the answer *before* the once
+        # step, so it reads the handler's declared interface.
+        #
+        # ⚠ **An unresolvable interface is UNKNOWN, never "absent"**, which
+        # is the fail-safe direction here and the inverse of the usual one. A
+        # handler registered without a manifest, or before the tree is
+        # seeded, declares nothing readable — and reading that as *"the
+        # operation does not exist"* would answer `501` to every operation it
+        # really does serve. So the gate fires only on a POSITIVE reading:
+        # the interface resolved, it declares operations, and this one is not
+        # among them.
+        if data.get("once") is True and self._operation_is_undeclared(
+            handler_pattern, operation,
+        ):
+            logger.debug(
+                "[dispatch] -> response status=501 "
+                "code=unsupported_operation (before the `once` step)"
+            )
+            response = ExecuteResponse.unsupported_operation(
+                request_id=request_id,
+                message=(
+                    f"the handler at {handler_pattern} does not implement "
+                    f"{operation!r} (§6.2). Operation-existence precedes the "
+                    f"`once` step (§5.2, §6.5), so this is not recorded and "
+                    f"the answer is not `once_unsupported`"
+                ),
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
+            return
+
         if data.get("once") is True:
             logger.debug("[dispatch] -> response status=501 code=once_unsupported")
             response = ExecuteResponse(
@@ -8948,11 +9592,50 @@ class Peer:
             # continuations) can resolve hash refs the result body
             # points at — same shape the wire path receives via the
             # outer envelope drain.
+            # ⭐ **`SA-PY-34` CLOSED HERE: the §3.3 `code` now crosses the
+            # in-process surface.**
+            #
+            # This read `error=result.get("error")` and set no `code` at
+            # all — and a handler's refusal is
+            # `{"status", "result": {"type": "system/protocol/error",
+            # "data": {"code", "message"}}}`, so **both the code and the
+            # message live INSIDE `result`.** `result.get("error")` is a
+            # top-level key almost no handler writes, so `error` read
+            # `None` and `code` was never populated.
+            #
+            # ⛔ **What that cost, measured by go's F128 row:** the `*`
+            # storage handler forwards an upstream refusal as
+            # `{"error": result.error}` — which became `{"error": None}`,
+            # **a 404 with no code and no message.** §3.3 requires a code
+            # on every error, and the row reported exactly that:
+            # *"answered 404/<no-code-field; raw=map[error:<nil>]>"*. The
+            # control failed, so the admission-order assertion it guarded
+            # could not even run — **a dropped field made an unrelated
+            # ordering row unmeasurable.**
+            #
+            # ⚠ `ExecuteResult.code` was added for arch's `2026-10-01-d`
+            # §4.3 and was *"given a code as the rows that need it arrive"*.
+            # This is the choke point every internal dispatch passes
+            # through, so filling it here is what makes that additive field
+            # actually carry — rather than 13 call sites each remembering.
+            error_entity = result.get("result")
+            error_data = (
+                error_entity.get("data")
+                if isinstance(error_entity, dict)
+                and error_entity.get("type") == "system/protocol/error"
+                else None
+            )
+            carried_code = result.get("code")
+            carried_error = result.get("error")
+            if isinstance(error_data, dict):
+                carried_code = carried_code or error_data.get("code")
+                carried_error = carried_error or error_data.get("message")
             return ExecuteResult(
                 status=status,
-                result=result.get("result"),
+                result=error_entity,
                 envelope_included=result.get("envelope_included"),
-                error=result.get("error"),
+                error=carried_error,
+                code=carried_code,
             )
         except Exception as e:
             logger.exception("[dispatch:internal] handler error: %s", e)

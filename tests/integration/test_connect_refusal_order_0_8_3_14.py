@@ -188,6 +188,11 @@ def _authenticate_execute(
             "peer_id": claimed,
             "binding": bytes(binding),
             "channel": "ecs",
+            # **K-2** (0.8.3.27, folded): the proof covers the declaration it
+            # rides with. Omitting it was conformant to the landed §3.8 and
+            # the held arm accepted it; since the fold an absent
+            # `declarations` is a failed proof on every binding.
+            "declarations": authenticate.compute_hash(),
         },
         hash_algorithm=ALG_ECFV1_SHA256,
     )

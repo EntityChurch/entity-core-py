@@ -283,7 +283,7 @@ def check_creator_authority(
     identity_hash: bytes | str,
     lookup: EntityLookup,
     max_depth: int = 64,
-    find_signature_by_signer: SignatureBySignerFinder | None = None,
+    find_signatures_by_signer: SignaturesBySignerFinder | None = None,
     identity_lookup: EntityLookup | None = None,
 ) -> CreatorAuthorityResult:
     """R1 creator-authorization check.
@@ -306,18 +306,18 @@ def check_creator_authority(
     V7.35 (PROPOSAL-MULTISIG-CORE-PRIMITIVE M7) — strict-with-signature: a
     writer matches a multi-sig granter only when the writer is in `signers`
     AND has a verified signature on that link. A peer listed in `signers`
-    but who never signed does not count. When `find_signature_by_signer` is
-    None, multi-sig links are skipped (no match) — preserves backward
-    compatibility for callers that don't have signature access.
+    but who never signed does not count. When `find_signatures_by_signer`
+    is None, multi-sig links are skipped (no match) — a caller with no
+    signature access cannot discharge the "and has signed" half.
 
     Args:
         capability: The embedded capability entity.
         identity_hash: Peer-identity hash of the writer (EXECUTE author).
         lookup: Resolves parent hashes — see collect_authority_chain.
         max_depth: Safety bound, default 64.
-        find_signature_by_signer: Locator for (target, signer) signatures
-            (M7 strict-with-signature path). When None, multi-sig links
-            cannot match.
+        find_signatures_by_signer: Locates EVERY signature over a target
+            by a named signer (§5.2 `signature_verifies`, 0.8.3.29 / F159).
+            When None, multi-sig links cannot match.
         identity_lookup: Resolves identity hashes to identity entities.
             Defaults to `lookup`. The proposal mirrors V7 §5.5 line 1986–1988
             with a dual-lookup pattern (`included` first, then content store);
@@ -362,20 +362,25 @@ def check_creator_authority(
             if not in_signers:
                 continue
 
-            if find_signature_by_signer is None:
+            if find_signatures_by_signer is None:
                 # No way to verify the writer signed; skip (don't count).
                 continue
 
             cap_hash = _normalize_hash(entity.get("content_hash"))
             if cap_hash is None:
                 continue
-            sig = find_signature_by_signer(cap_hash, target_hash)
-            if sig is None:
-                continue
             writer_identity = id_lookup(target_hash)
             if writer_identity is None:
                 continue
-            if _verify_signer_signed_target(cap_hash, target_hash, sig, writer_identity):
+            # F159: any signature over this link by the writer that
+            # verifies counts. First-match-then-verify let a decoy naming
+            # the writer deny a writer who had genuinely signed.
+            if _any_signature_verifies(
+                cap_hash,
+                target_hash,
+                find_signatures_by_signer(cap_hash, target_hash),
+                writer_identity,
+            ):
                 found = True
                 break
 
@@ -391,6 +396,13 @@ SignatureFinder = Callable[[bytes], dict[str, Any] | None]
 # By-signer signature finder (V7.35 §4.0). Returns a signature entity targeting
 # `target_hash` whose `data.signer` equals `signer_hash`, or None.
 SignatureBySignerFinder = Callable[[bytes, bytes], dict[str, Any] | None]
+
+# ⛔ **The only finder a verification may be decided from** (§5.2
+# `signature_verifies`, 0.8.3.29 / F159): EVERY signature over `target_hash`
+# by `signer_hash`. The singular forms above locate; this one is what the
+# chain arms quantify over. Returning a list is the enforcement point — a
+# `| None` return is what let four arms here take a decoy as the candidate.
+SignaturesBySignerFinder = Callable[[bytes, bytes], list[dict[str, Any]]]
 
 
 def find_signature_by_signer(
@@ -436,6 +448,76 @@ def find_signature_by_signer(
         if hash_equals(sig_target, target) and hash_equals(sig_signer, signer):
             return entity
     return None
+
+
+def find_signatures_by_signer(
+    target_hash: bytes,
+    signer_hash: bytes,
+    included: dict[bytes, dict[str, Any]] | list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """EVERY signature over *target_hash* by *signer_hash* — **F159**.
+
+    The plural of :func:`find_signature_by_signer`, and the only one a
+    verification may be decided from (§5.2 `signature_verifies`, 0.8.3.29):
+
+    > *"It does not decide one: every verification uses `signature_verifies`,
+    > because the first match by signer may be one that does not verify."*
+
+    `included` is outside the signed root, so a party who can add to it
+    plants a decoy that is located first and an honest chain is refused.
+    See :func:`entity_core.protocol.signature_binding.signature_verifies`
+    for why that is deterministic at this seat rather than a coin.
+    """
+    target = _normalize_hash(target_hash)
+    signer = _normalize_hash(signer_hash)
+    if target is None or signer is None:
+        return []
+
+    if isinstance(included, dict):
+        entities: list[dict[str, Any]] = list(included.values())
+    else:
+        entities = list(included or [])
+
+    out: list[dict[str, Any]] = []
+    for entity in entities:
+        if not isinstance(entity, dict) or entity.get("type") != "system/signature":
+            continue
+        data = entity.get("data", {})
+        if not isinstance(data, dict):
+            continue
+        sig_target = _normalize_hash(data.get("target"))
+        sig_signer = _normalize_hash(data.get("signer"))
+        if sig_target is None or sig_signer is None:
+            continue
+        if hash_equals(sig_target, target) and hash_equals(sig_signer, signer):
+            out.append(entity)
+    return out
+
+
+def _any_signature_verifies(
+    target_hash: bytes,
+    signer_hash: bytes,
+    candidates: list[dict[str, Any]] | None,
+    identity_entity: dict[str, Any] | None,
+) -> bool:
+    """§5.2 `signature_verifies`, over candidates the caller located.
+
+    The chain sites resolve the signer's identity themselves (through the
+    walker's ``lookup``), so the predicate takes the resolved identity and
+    the candidate list rather than a second lookup.
+
+    ⚠ **An empty list and a list of non-verifying decoys are the same
+    answer**, which is what collapses *"no signature found"* and
+    *"the signature found does not verify"* into one refusal. They were two
+    distinct errors here, and the distinction was the defect: it is only
+    observable when a lookup has already committed to one candidate.
+    """
+    for candidate in candidates or []:
+        if _verify_signer_signed_target(
+            target_hash, signer_hash, candidate, identity_entity,
+        ):
+            return True
+    return False
 
 
 def _decode_signature_bytes(sig_data: dict[str, Any]) -> bytes | None:
@@ -566,10 +648,9 @@ def _check_chain_format_code_freeze(
 def verify_capability_chain(
     capability: dict[str, Any],
     lookup: EntityLookup,
-    find_signature: SignatureFinder,
+    find_signatures_by_signer: SignaturesBySignerFinder,
     local_peer_id: str,
     now: int | None = None,
-    find_signature_by_signer: SignatureBySignerFinder | None = None,
     local_identity_hash: bytes | None = None,
     defer_validity: bool = False,
 ) -> DelegationResult:
@@ -605,14 +686,14 @@ def verify_capability_chain(
     Args:
         capability: The leaf capability to verify.
         lookup: Resolves entity hashes to entities (envelope `included`).
-        find_signature: Locates the signature for a given content hash
-            (single-sig path; first signature targeting hash).
+        find_signatures_by_signer: Locates **every** signature over a
+            content hash by a named signer (§5.2 `signature_verifies`,
+            0.8.3.29 / F159). One locator for every arm — single-sig link,
+            multi-sig constituent and root alike — because every one of
+            them is a verification by a named signer, and a locator that
+            returns one candidate cannot discharge any of them.
         local_peer_id: Local peer ID — must match root cap's granter.
         now: Current timestamp in ms (default: current time).
-        find_signature_by_signer: Optional locator for a signature with both
-            target and signer matched (V7.35 §4.0). Required when any chain
-            entry uses a multi-granter; if None and the path needs it, the
-            chain is rejected.
         local_identity_hash: This peer's own `system/peer` content hash —
             §5.5 M6's `audience` compare (rev 6). Derived from `signers` when
             absent, which works because M6 also requires this peer to have
@@ -882,15 +963,6 @@ def verify_capability_chain(
         # Branch on granter shape; multi-sig path runs the K-of-N inner loop.
         if current_hash:
             if multi is not None:
-                if find_signature_by_signer is None:
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            f"Multi-sig capability requires by-signer signature "
-                            f"finder (depth {depth})"
-                        ),
-                        chain_depth=depth,
-                    )
                 seen: set[bytes] = set()
                 valid_count = 0
                 for candidate in multi.signers:
@@ -903,11 +975,15 @@ def verify_capability_chain(
                     candidate_identity = lookup(candidate_hash)
                     if candidate_identity is None:
                         continue
-                    sig = find_signature_by_signer(current_hash, candidate_hash)
-                    if sig is None:
-                        continue
-                    if _verify_signer_signed_target(
-                        current_hash, candidate_hash, sig, candidate_identity,
+                    # F159: ANY signature over this link by this constituent
+                    # that verifies counts it. Taking the first match and
+                    # verifying only that one let a decoy by a real
+                    # constituent hold the threshold down.
+                    if _any_signature_verifies(
+                        current_hash,
+                        candidate_hash,
+                        find_signatures_by_signer(current_hash, candidate_hash),
+                        candidate_identity,
                     ):
                         valid_count += 1
                         if valid_count >= multi.threshold:
@@ -923,26 +999,22 @@ def verify_capability_chain(
                         chain_depth=depth,
                     )
             else:
-                # Single-sig path (unchanged from V7).
-                sig = find_signature(current_hash)
-                if sig is None:
-                    return DelegationResult(
-                        valid=False,
-                        error=f"Signature for capability not found (depth {depth})",
-                        chain_depth=depth,
-                    )
-
-                sig_data = sig.get("data", {})
+                # ⛔ **F159 (§5.2 `signature_verifies`, 0.8.3.29) — a
+                # single-signer link is verified by the QUANTIFIER, not by a
+                # lookup.** This arm read `find_signature(current_hash)` —
+                # the first signature over the link *by target alone* — and
+                # then refused it if its signer was not the granter. So one
+                # signature over this link by anybody, planted by anyone who
+                # can add to `included`, refused an honest chain.
+                #
+                # ⚠ **Three refusals collapse into this one, and that is the
+                # fix rather than a loss.** *"No signature found"*, *"the
+                # signer is not the granter"* and *"the signature does not
+                # verify"* were three distinct errors; all three are
+                # observable only once a lookup has committed to one
+                # candidate, and committing is the defect. The emitted
+                # `(status, code)` is unchanged — `403 capability_denied`.
                 granter_hash = _normalize_hash(granter_value)
-                sig_signer = _normalize_hash(sig_data.get("signer"))
-
-                if not hash_equals(sig_signer, granter_hash):
-                    return DelegationResult(
-                        valid=False,
-                        error=f"Signature signer doesn't match capability granter (depth {depth})",
-                        chain_depth=depth,
-                    )
-
                 granter_identity = lookup(granter_hash)
                 if granter_identity is None:
                     return DelegationResult(
@@ -951,12 +1023,18 @@ def verify_capability_chain(
                         chain_depth=depth,
                     )
 
-                if not _verify_signer_signed_target(
-                    current_hash, granter_hash, sig, granter_identity,
+                if not _any_signature_verifies(
+                    current_hash,
+                    granter_hash,
+                    find_signatures_by_signer(current_hash, granter_hash),
+                    granter_identity,
                 ):
                     return DelegationResult(
                         valid=False,
-                        error=f"Invalid capability signature (depth {depth})",
+                        error=(
+                            f"No signature over this capability by its "
+                            f"granter verifies (depth {depth})"
+                        ),
                         chain_depth=depth,
                     )
 
@@ -1109,15 +1187,6 @@ def verify_capability_chain(
             # never signed must be `403`, or a coordinator mints authority at
             # a victim by naming it.
             if multi is not None:
-                if find_signature_by_signer is None:
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            "Multi-sig root requires by-signer signature finder"
-                        ),
-                        chain_depth=depth,
-                    )
-
                 # (1) The local peer is a member of `signers`.
                 local_identity_hash = local_system_peer_hash
                 if local_identity_hash is None:
@@ -1147,16 +1216,22 @@ def verify_capability_chain(
                     )
 
                 # (2) And the local peer has signed — keystone's C-2.
+                # F159: any signature over the root by this peer that
+                # verifies discharges it. A first match by signer let a
+                # decoy naming this peer — which anyone can write, since
+                # the peer's `system/peer` is public — refuse a root this
+                # peer really had signed.
                 local_identity = lookup(local_identity_hash)
-                sig = (
-                    find_signature_by_signer(current_hash, local_identity_hash)
-                    if current_hash else None
-                )
                 if (
                     local_identity is None
-                    or sig is None
-                    or not _verify_signer_signed_target(
-                        current_hash, local_identity_hash, sig, local_identity,
+                    or not current_hash
+                    or not _any_signature_verifies(
+                        current_hash,
+                        local_identity_hash,
+                        find_signatures_by_signer(
+                            current_hash, local_identity_hash,
+                        ),
+                        local_identity,
                     )
                 ):
                     return DelegationResult(

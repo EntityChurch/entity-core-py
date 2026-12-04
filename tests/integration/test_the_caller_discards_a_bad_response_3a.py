@@ -215,48 +215,48 @@ async def test_a_discarded_response_is_counted(server_peer) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_unsigned_response_is_heard_over_a_secure_binding(
+async def test_an_unsigned_response_is_discarded_on_every_binding(
     server_peer,
 ) -> None:
-    """The transition arm, and the trigger it reads.
+    """⭐ **THE SWITCH. These two rows asserted the opposite, and were right.**
+
+    They were `test_an_unsigned_response_is_heard_over_a_secure_binding` and
+    `test_the_fold_makes_an_unsigned_response_a_discard`, and they drove the
+    two arms of channel DRAFT 4's trigger:
 
     > *"On a secure binding, a caller discards an unsigned response **from
     > the fold** that lands §3a, and hears it until then, since the channel
     > protects it and the seats that have not built §3a are still conformant
     > to the landed text."*
 
-    `ecs` is secure and the fold has not landed, so a response carrying
-    **neither** a signature nor `request` is still an answer. ⚠ **Only
-    neither** — a response carrying either field is held to both, always,
-    which is what the rows above drive.
+    `0.8.3.27` folds §3a and is a declared wire break with `0.8.3.26`, so a
+    response carrying **neither** a signature nor `request` is no longer an
+    answer anywhere. The request stays outstanding and ends as §6.12's
+    `recv_timeout`; the discard is counted, because it is the only sign that
+    someone on the path is writing them.
+
+    ⚠ **Nothing is monkeypatched now**, and that is the point: the flag the
+    second row flipped does not exist. `enforce_object_protection` is gone
+    from `entity_core.channel` and `verify_response` has no `require_signed`
+    parameter, so there is no off arm for a later session to leave set.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
-    try:
-        request_id, future = _outstanding(conn, b"\x00" + b"\x5a" * 32)
-        conn.demux_response(_response(request_id, None))
-        assert future.done(), (
-            "an unsigned response was discarded over `ecs` before the fold; "
-            "that refuses every peer built to the landed §3.3"
-        )
-    finally:
-        conn.close()
-        await conn.wait_closed()
-
-
-@pytest.mark.asyncio
-async def test_the_fold_makes_an_unsigned_response_a_discard(
-    server_peer, monkeypatch,
-) -> None:
-    """And the flip is one flag, driven rather than asserted in prose."""
     import entity_core.channel as channel
 
-    monkeypatch.setattr(channel, "OBJECT_PROTECTION_FOLD_LANDED", True)
+    assert not hasattr(channel, "OBJECT_PROTECTION_FOLD_LANDED"), (
+        "the transitional flag is still present; the fold removes the off "
+        "arm rather than setting it"
+    )
+
     conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
     try:
+        before = conn.discarded_responses
         request_id, future = _outstanding(conn, b"\x00" + b"\x5a" * 32)
         conn.demux_response(_response(request_id, None))
         assert not future.done(), (
-            "with the fold landed an unsigned response still ended the wait"
+            "an unsigned response ended a wait after the fold"
+        )
+        assert conn.discarded_responses == before + 1, (
+            "the discard was not counted"
         )
     finally:
         conn.close()

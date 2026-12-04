@@ -179,6 +179,42 @@ class Envelope:
                         return entity_dict
         return None
 
+    def signatures_by_signer(
+        self,
+        target_hash: bytes | str | dict[str, Any],
+        signer_hash: bytes | str | dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """EVERY signature over *target_hash* by *signer_hash* — **F159**.
+
+        §5.2 (0.8.3.29): a verification by a named signer is true when
+        **any** such signature verifies. The two singular finders beside
+        this one locate a candidate and cannot decide a verification,
+        because `included` is outside the signed root and a planted entry
+        is located first. Every verification decision uses this one.
+        """
+        target_normalized = _normalize_hash(target_hash)
+        signer_normalized = _normalize_hash(signer_hash)
+        if target_normalized is None or signer_normalized is None:
+            return []
+
+        out: list[dict[str, Any]] = []
+        for entity_dict in self.included:
+            if entity_dict.get("type") != "system/signature":
+                continue
+            sig_data = entity_dict.get("data", {})
+            if not isinstance(sig_data, dict):
+                continue
+            sig_target = sig_data.get("target")
+            sig_signer = sig_data.get("signer")
+            if sig_target is None or sig_signer is None:
+                continue
+            if not hash_equals(_normalize_hash(sig_target), target_normalized):
+                continue
+            if not hash_equals(_normalize_hash(sig_signer), signer_normalized):
+                continue
+            out.append(entity_dict)
+        return out
+
     def find_signature_by_signer(
         self,
         target_hash: bytes | str | dict[str, Any],

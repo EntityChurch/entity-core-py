@@ -130,6 +130,17 @@ class _BuilderState:
     default_grants: list[Grant] | None = None
     admin_peer_ids: set[str] = field(default_factory=set)
     debug_mode: bool = False
+    #: ⭐ **`ENTITY-CHANNEL-PLAIN` §4 rule 3 — accepted only by
+    #: configuration.** *"A responder accepts `"ECP"` only if its operator
+    #: enabled `plain`; otherwise it closes with no byte. Publishing a
+    #: `plain` address is that responder's consent; dialing it is the
+    #: dialer's."*
+    #:
+    #: ⚠ **Off by default, and the default is the rule rather than a
+    #: preference.** `plain` is *"optional, never a default, and never a
+    #: fallback"* — so a peer built without this serves `ecs` alone and a
+    #: `"ECP"` opening is closed at its first byte.
+    accept_plain: bool = False
     # V7 §6.9a peer-authority-bootstrap (F27). `owner_identity_hash` is the
     # content_hash of the identity that holds the principal-level owner cap
     # (None → this peer's own identity, axiom A1). `seed_policy` maps a
@@ -452,6 +463,38 @@ class PeerBuilder:
             policy[grantee] = [Grant.from_dict(g) for g in grant_dicts]
 
         return self.with_seed_policy(policy)
+
+    def accept_plain(self, enabled: bool = True) -> PeerBuilder:
+        """Serve the `plain` binding (`ENTITY-CHANNEL-PLAIN` §4 rule 3).
+
+        **Off by default.** `plain` provides C-0 and C-5 only — no
+        confidentiality and no integrity of its own — so a session over it
+        is protected by the core's object-level protections and nothing
+        else: every response signed and verified (§3.3), `expires_at` on
+        every authored request (§4.2a), and a session proof that carries
+        `channel` and `declarations` (§4.6).
+
+        ⚠ **Enabling it is consent, and it is not a fallback.** §4 rule 2:
+        *"a dialer whose `ecs` or `tls13` connection fails never redials
+        with `plain`."* Nothing in this peer redials, and this switch only
+        decides whether a `"ECP"` opening is answered or closed at its
+        first byte.
+
+        ⚠ **A peer that cannot keep time must not enable it** (§4 rule 6):
+        every authored request on `plain` carries `expires_at`, and a peer
+        that cannot judge one serves none of them.
+
+        go names its equivalent `--accept-plain`; ours is `--accept-plain`
+        on the CLI and this method in the builder.
+
+        Args:
+            enabled: Whether to accept `plain` openings.
+
+        Returns:
+            Self for method chaining.
+        """
+        self._state.accept_plain = enabled
+        return self
 
     def debug_mode(self, enabled: bool = True) -> PeerBuilder:
         """Enable debug mode (grants full access to all peers).

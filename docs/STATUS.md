@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-16 · public: v0.8.0 (master)_
+_Updated: 2026-10-18 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-16 at `5570 passed, 75 skipped in 151.64s`, 0 failures.** The skips are
+measured 2026-10-18 at `5685 passed, 78 skipped in 134.12s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,102 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## `0.8.3.29` is built whole, `plain` is the second binding, and F159 was seven sites here (2026-10-18)
+
+**Seven commits.** The protocol revision folds three proposals and an amendment; one item in it
+is a security fix, and it was live at this seat in more places than the amendment names.
+
+*(This file publishes, so it cites no internal commit — [ADR-0012] Am. 1: public history is
+authored fresh at the release boundary, so a `dev` sha resolves to nothing for a public reader.
+The shas are on the internal trackers.)*
+
+**The cohort gate, pass 1: `1793 · 1776 P · 15 W · 1 F · 1 S`.** The first run of it read
+**`7 F`**, every one a row the oracle added for this revision. Six are closed. **The seventh is
+the oracle's own control rather than this peer's behaviour**: it expects `404 handler_not_found`
+at a path with no handler, and §3.3's 404 row says in terms that a 404 raised *inside* a
+registered handler is a domain outcome carrying the domain's own code — this peer registers a
+catchall, so that code is unconstructible here, exactly as the suite's own total-handler
+exemption already recognises for the same row.
+
+### ⛔ F159 — a signature that does not verify must not hide one that does
+
+The rule: every verification by a named signer is true when **any** signature carried in the
+envelope with that target and that signer verifies. The defect it closes is a lookup that takes
+the first signature it finds and verifies only that one — and the envelope's carried entities
+are outside the signed root, so anyone who can add to them plants one that is found first and an
+honest request is **refused**.
+
+**The amendment names four sites. This implementation had seven.** The four are the chain's
+links and roots and the writer check; the three extra are **the request's own signature**,
+**the session proof's**, and the multi-signature withdrawal counter.
+
+⚠ **And the severity did not travel with the finding.** The reference implementation reported it
+as intermittent — *"about half the time"* — because that language iterates maps in a randomized
+order. This implementation preserves the order the bytes arrived in, which is the encoding's own
+key order, so an attacker who grinds one entity until its hash sorts low enough wins **every
+time**, for a few hundred hashes. **An estimate of how exploitable something is travels worse
+than the defect does.**
+
+The fix is a type rather than a convention: the injected locator returns a **list**, so no call
+site can commit to a candidate.
+
+### `plain` — the second channel binding, and what an unprotected one is for
+
+`plain` carries the session with **no channel protection**: a fresh binding value and whole
+messages, nothing else. It cost three methods and a per-byte opening discriminator, and nothing
+above the transport layer changed — which is the point. **A session that completes over `plain`
+is a session none of whose properties were resting on the channel.**
+
+⭐ **It paid for itself before it ran.** The session proof's F159 site is unreachable over the
+encrypted binding, because the channel keeps a path attacker out of the carried entities
+entirely. Over `plain` it is reachable, and one planted signature ends the handshake at **both**
+ends. **Build the unprotected binding before trusting the object-level protections, not after.**
+
+⭐ **And its first connection found two constants that had always been correct.** Both ends'
+proofs name the binding they ran on; two sites defaulted that name instead of threading it, so
+the first `plain` dial refused the counterpart's honest proof and then sent an honest-looking
+proof asserting a binding it was not running. **Neither is reachable with one binding, by
+construction** — a constant is indistinguishable from a correct value until a second value
+exists.
+
+The third registered binding, `tls13`, is **not** built: its specification makes the TLS
+exporter *the* binding value and requires each end to **verify** the negotiated key-exchange
+group after the handshake, and this language's standard library exposes neither — while the
+TLS library underneath has both. The specification forecloses deriving the value another way, so
+the honest state is absence rather than a locally-invented value, and the measurement is a test
+that fails the day the gap closes.
+
+### The rest of the revision
+
+- **Member types is the first step, typed to the depth the revision states** — and a mistyped
+  member was not a wrong code here but a **dropped request**: it raised inside the dispatch task
+  and nothing was written back, which breaches the obligation to answer every admitted
+  in-flight request. Three inputs did it. ⚠ And **typing *more* members is not safer**: two
+  extension-defined members were in the core table, which moves a refusal ahead of the
+  signature where the code becomes a function of which extensions a peer runs.
+- **Resource admission is exactly the three stated causes**, over both of its members, and it
+  moved **before** handler resolution. This implementation ran the whole path validator there,
+  so legitimate patterns were refused — the same over-refusal the reference implementation had,
+  arrived at independently, which says it is what a careful reader of the section writes.
+- **The receive boundary is judged cause by cause rather than entity by entity.** It was
+  per-entity, so the code a frame received depended on map order — and at this seat map order is
+  the **sender's**.
+- **A response that fails the boundary is discarded, never answered.** The coded refusal written
+  for a bad response was read by the counterpart as the answer to its next request, so one
+  wrongly-answered frame desynchronized every request after it.
+- **A connect operation carries none of the five authoring members**, refused after the
+  unimplemented-operation and wrong-state answers, and is **sent** bare from every path — the
+  general execute path, not only the keepalive, which is where the reference implementation
+  found its own.
+- **A compiled handler that declares a grant scope and has no grant is refused**, and the rule
+  found what it exists to find on its first run: a handler's scope was declared in two places,
+  the declarations had drifted, and two handlers had been running with none of the authority
+  their own manifests asked for.
+
+**`make test`: `5685 passed, 78 skipped`, 0 failures.** Three of the skips are new and are
+conformance rows that read a vector file from a sibling repository, which the container cannot
+see.
 
 ## Carried-request DRAFT 6 and DRAFT 7 are built, the gate is green, and three defects were ours (2026-10-16)
 

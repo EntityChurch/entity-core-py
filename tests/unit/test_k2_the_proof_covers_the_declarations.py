@@ -48,11 +48,7 @@ from __future__ import annotations
 
 import time
 
-from entity_core.channel import (
-    DEFAULT_CHANNEL,
-    SECURE_BINDINGS,
-    enforce_object_protection,
-)
+from entity_core.channel import DEFAULT_CHANNEL, SECURE_BINDINGS
 from entity_core.crypto.identity import Keypair
 from entity_core.protocol.auth import create_peer_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
@@ -240,104 +236,91 @@ def test_a_conformant_frame_is_not_refused() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_a_peer_that_has_not_built_k2_still_authenticates() -> None:
-    """The interop arm: a whole, correctly signed proof with no `declarations`.
-
-    This is what a peer built to the landed §3.8 sends, and go accepts the
-    same from us over `ecs` until the fold. Enforcing a proposed field ahead
-    of the trigger refuses a conformant peer.
-    """
+def _proof_without(field: str, role: str = ROLE_INITIATOR):
+    """A whole, correctly signed proof missing exactly one of K-1/K-2."""
     kp = Keypair.generate()
-    proof = Entity(
-        type=PROOF_TYPE,
-        data={
-            "role": ROLE_INITIATOR,
-            "peer_id": kp.peer_id,
-            "binding": _BINDING,
-            "channel": DEFAULT_CHANNEL,
-        },
-        hash_algorithm=ALG_ECFV1_SHA256,
-    )
+    data = {
+        "role": role,
+        "peer_id": kp.peer_id,
+        "binding": _BINDING,
+        "channel": DEFAULT_CHANNEL,
+        "declarations": _DECLS,
+    }
+    del data[field]
+    proof = Entity(type=PROOF_TYPE, data=data, hash_algorithm=ALG_ECFV1_SHA256)
     identity = create_peer_entity(kp.public_key_bytes(), kp.key_type)
     signature = create_signature_entity(
         kp, proof.compute_hash(), identity.compute_hash(),
         algorithm=ALG_ECFV1_SHA256,
     )
+    return kp, [identity.to_dict(), proof.to_dict(), signature.to_dict()]
 
-    assert verify_session_proof(
-        [identity.to_dict(), proof.to_dict(), signature.to_dict()],
-        expected_role=ROLE_INITIATOR,
+
+def _verify(kp, included, *, role=ROLE_INITIATOR, channel=DEFAULT_CHANNEL):
+    return verify_session_proof(
+        included,
+        expected_role=role,
         expected_peer_id=kp.peer_id,
         expected_binding=_BINDING,
-        expected_channel=DEFAULT_CHANNEL,
+        expected_channel=channel,
         expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
-    ) is None, (
-        "a conformant 0.8.3.26 proof that predates K-2 was refused over a "
-        "secure binding; the trigger says *from the fold* there"
     )
 
 
-def test_the_trigger_is_one_rule_and_it_reads_the_binding() -> None:
-    """⭐ **One trigger for K-1, K-2 and the sibling's §3a** (DRAFT 4, A-79).
+def test_a_proof_with_no_declarations_is_refused_on_every_binding() -> None:
+    """⭐ **THE SWITCH.** This row used to assert the opposite.
 
-    Three rules with three booleans is three ways to be half-folded. This row
-    pins the predicate's two arms so the fold is one flag:
+    It was `test_a_peer_that_has_not_built_k2_still_authenticates`, and it
+    was right: a proof built to the landed §3.8 carries no `declarations`,
+    and over `ecs` the channel protects the fields, so refusing it ahead of
+    the trigger refused a **conformant** peer. go accepted the same from us.
 
-    * over a **secure** binding, absence is accepted until
-      `OBJECT_PROTECTION_FOLD_LANDED`;
-    * over a binding that is **not** secure, absence is refused from the
-      first build — *"`plain` without them is a session whose responses and
-      replay bound rest on nothing"* (channel §4.4 rule 5).
-
-    ⚠ An **unregistered** binding name counts as not secure, which is the
-    fail-closed direction.
+    `0.8.3.27` folds K-2 and is a declared wire break with `0.8.3.26`, so
+    that peer is now at a superseded revision. Absence is a failed proof —
+    on `ecs`, and on every binding, with no flag left to ask.
     """
-    assert DEFAULT_CHANNEL in SECURE_BINDINGS
-    assert enforce_object_protection(DEFAULT_CHANNEL) is False
-    assert enforce_object_protection("plain") is True
-    assert enforce_object_protection("something-nobody-registered") is True
+    kp, included = _proof_without("declarations")
+    defect = _verify(kp, included)
+    assert defect is not None and "declarations" in defect, (
+        f"an absent `declarations` was accepted after the fold ({defect!r})"
+    )
 
 
-def test_the_absence_arm_binds_when_the_fold_lands(monkeypatch) -> None:
-    """And flipping the flag is the whole of the fold's cost here.
+def test_a_proof_with_no_channel_is_refused_on_every_binding() -> None:
+    """K-1's absence arm, folded in the same pass and by the same rule."""
+    kp, included = _proof_without("channel")
+    defect = _verify(kp, included)
+    assert defect is not None and "channel" in defect, (
+        f"an absent `channel` was accepted after the fold ({defect!r})"
+    )
 
-    Driven rather than asserted in prose, because *"the flip is one line"* is
-    a claim about code nobody has executed until a row executes it.
+
+def test_the_three_rules_fold_together_and_nothing_reads_a_binding() -> None:
+    """⭐ **One trigger for K-1, K-2 and §3a — and it is GONE.**
+
+    Three rules with three booleans is three ways to be half-folded, so the
+    transition carried one predicate (`enforce_object_protection`) that read
+    the binding: absence accepted over a secure binding until the fold,
+    refused from the first build over one that is not.
+
+    The fold removes the question, so this row is the inverse of the one it
+    replaces: there is **no reader of `secure` in the refusal path at all**,
+    and absence is refused whatever the binding is named — `ecs`, `plain`,
+    or a name nobody registered.
     """
     import entity_core.channel as channel
 
-    monkeypatch.setattr(channel, "OBJECT_PROTECTION_FOLD_LANDED", True)
-    assert enforce_object_protection(DEFAULT_CHANNEL) is True
+    assert not hasattr(channel, "enforce_object_protection"), (
+        "the transition's trigger is still importable; the off arm is what "
+        "the fold removes, not a flag to leave set"
+    )
+    assert not hasattr(channel, "OBJECT_PROTECTION_FOLD_LANDED")
+    assert DEFAULT_CHANNEL in SECURE_BINDINGS
 
-    kp = Keypair.generate()
-    proof = Entity(
-        type=PROOF_TYPE,
-        data={
-            "role": ROLE_RESPONDER,
-            "peer_id": kp.peer_id,
-            "binding": _BINDING,
-            "channel": DEFAULT_CHANNEL,
-        },
-        hash_algorithm=ALG_ECFV1_SHA256,
-    )
-    identity = create_peer_entity(kp.public_key_bytes(), kp.key_type)
-    signature = create_signature_entity(
-        kp, proof.compute_hash(), identity.compute_hash(),
-        algorithm=ALG_ECFV1_SHA256,
-    )
-    defect = verify_session_proof(
-        [identity.to_dict(), proof.to_dict(), signature.to_dict()],
-        expected_role=ROLE_RESPONDER,
-        expected_peer_id=kp.peer_id,
-        expected_binding=_BINDING,
-        expected_channel=DEFAULT_CHANNEL,
-        expected_declarations=_DECLS,
-        public_key=kp.public_key_bytes(),
-        key_type=kp.key_type,
-    )
-    assert defect is not None and "declarations" in defect, (
-        f"with the fold landed an absent `declarations` was still accepted "
-        f"({defect!r})"
-    )
+    for binding in (DEFAULT_CHANNEL, "plain", "something-nobody-registered"):
+        kp, included = _proof_without("declarations")
+        assert _verify(kp, included, channel=binding) is not None, (
+            f"absence was accepted over {binding!r}"
+        )

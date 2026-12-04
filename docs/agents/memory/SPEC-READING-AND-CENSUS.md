@@ -10,6 +10,58 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐ **TWO DECLARATIONS OF ONE FACT, AND THE SECOND ONE HAD DRIFTED — FOUND BY A RULE THAT
+  EXISTS TO REPORT EXACTLY THAT.**
+  *2026-10-18, §6.8 item 1 as 0.8.3.29 narrows it. Enforcement point:
+  `tests/integration/test_connect_members_and_handler_grants_0_8_3_29.py::test_every_handler_that_declares_a_grant_scope_has_a_grant`,
+  a census over the TREE rather than over either table.*
+
+  A built-in's grant scope was declared in **two** places: `entity_core.capability.builtin_scopes`
+  and the handler's own **manifest**. §6.2 says which is canonical — *"the `grants` array is
+  built from `requested_scope` (or `internal_scope` when absent)"*, on the manifest (§3.7) — so
+  the table was the second statement, and `local/files` and `system/signaling` declared an
+  `internal_scope` in their manifests and appeared in **no table entry**.
+
+  ⛔ **So the tree said those handlers needed four grants and the install gave them none**, and
+  dispatch ran them with `{"grants": []}`: no escalation, but every declared need silently
+  unauthorized. **A handler that answers while doing nothing that needs authority looks
+  healthy**, which is why a 5,600-row suite was green through it and 13 integration rows named
+  it the moment the refusal existed.
+
+  ⭐ **The narrowing's own argument is the mechanism**: §6.8 says a compiled handler with a
+  grant scope and no grant is `403 permission_denied` because *"the refusal is what reports a
+  broken install."* That is a spec rule whose purpose is **diagnosis**, and it diagnosed on its
+  first run. Worth noticing when a rule's rationale is *"so that X is reported"*: building it is
+  how you find out whether X was happening.
+
+  ⚠ **The remedy was to make the tree the single source**, not to add the two missing table
+  entries — because a second table reconciled by hand drifts again. The census is stated over
+  the tree so a future handler that declares a scope and mints no grant fails there rather than
+  at dispatch.
+
+- ⭐⭐ **"UNKNOWN" AND "ABSENT" MUST NOT BE SPELLED THE SAME WAY, AND WHICH ONE IS FAIL-SAFE
+  DEPENDS ON THE QUESTION.**
+  *2026-10-18, operation-existence before the `once` step (§5.2, §6.5). Enforcement point:
+  `Peer._operation_is_undeclared`, whose docstring states the asymmetry and why.*
+
+  §5.2 puts operation-existence **before** the `once` step, so the dispatcher has to know
+  whether a handler implements an operation *before* dispatching it — which means reading the
+  handler's declared interface. Three readings are possible and only two are states:
+
+  | the interface | what it means |
+  |---|---|
+  | resolves, declares operations, this one is absent | the operation **does not exist** → `501` |
+  | resolves, declares nothing | **unknown** |
+  | does not resolve (no manifest, tree not yet seeded) | **unknown** |
+
+  ⚠ **Collapsing *unknown* into *absent* would `501` every operation a manifest-less handler
+  really serves** — and the usual instinct, *"refuse when in doubt"*, is the wrong direction
+  here because the doubt is about our own records, not about the caller's input. The predicate
+  fires only on a **positive** reading. `advertised_served_scope` had already made the same
+  distinction in the same direction (*"a handler whose interface is not resolvable advertises
+  `operations: *`"*), which is the tell that the asymmetry is a property of the question rather
+  than of either site.
+
 - ⭐⭐⭐ **A NORMATIVE SENTENCE WITH TWO VERBS GETS ONE VERB BUILT, AND THE HALF THAT GOES
   MISSING IS ALWAYS THE SECOND ONE.**
   *2026-10-14, the session's first cohort measurement. **Four instances in one round, in four

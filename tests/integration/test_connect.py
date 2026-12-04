@@ -257,12 +257,29 @@ async def test_dialer_refusal_carries_the_remotes_code_not_just_prose():
 
             auth_env = await recv_envelope(stream)
             auth = Execute.from_entity(auth_env.root)
-            await send_envelope(stream, Envelope(
-                root=ExecuteResponse.unauthorized(
-                    auth.request_id,
-                    "the proof did not verify",
-                    code="authentication_failed",
-                ).to_entity(),
+            # ⚠ **The refusal is SIGNED and names the envelope it answers**
+            # (§3.3/§3a, folded at 0.8.3.27). This stub sent it bare, and
+            # the held arm heard it over `ecs`; since the fold a conformant
+            # dialer discards an unsigned response, so a bare refusal would
+            # make this row measure the discard rather than the extractor.
+            # A refusal is a response.
+            from entity_core.protocol.auth import create_identity_entity
+            from entity_core.protocol.request_name import request_name
+            from entity_core.protocol.signed_response import (
+                sign_response_envelope,
+            )
+
+            await send_envelope(stream, sign_response_envelope(
+                responder_kp,
+                create_identity_entity(responder_kp).compute_hash(),
+                Envelope(
+                    root=ExecuteResponse.unauthorized(
+                        auth.request_id,
+                        "the proof did not verify",
+                        code="authentication_failed",
+                    ).to_entity(),
+                ),
+                request_name(auth_env.to_dict()),
             ))
             await stream.drain()
         except Exception:
@@ -367,6 +384,11 @@ def _forged_authenticate(
             "peer_id": victim_peer_id,
             "binding": bytes(binding),
             "channel": "ecs",
+            # **K-2** (0.8.3.27, folded): the proof covers the declaration it
+            # rides with. Omitting it was conformant to the landed §3.8 and
+            # the held arm accepted it; since the fold an absent
+            # `declarations` is a failed proof on every binding.
+            "declarations": auth_entity.compute_hash(),
         },
         hash_algorithm=ALG_ECFV1_SHA256,
     )

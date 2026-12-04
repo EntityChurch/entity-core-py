@@ -139,6 +139,7 @@ async def declare_over_the_wire(
     claimed_peer_id: str | None = None,
     keypair: Keypair | None = None,
     declarations=_ABSENT,
+    extra: dict | None = None,
 ) -> tuple[int, str]:
     """Drive one declaration and return the responder's `(status, code)`.
 
@@ -163,6 +164,11 @@ async def declare_over_the_wire(
     Pass ``...``-style sentinels by omitting an argument; pass ``None`` or a
     list to set the member explicitly (an *absent* member and an *empty* one
     are different inputs, and §4.5 answers them differently).
+
+    ``extra`` sets any other member §3.8 declares — `grant`, `once_max_ms` —
+    merged into the declaration **after** the named arguments, so a row can
+    drive a member this helper has no parameter for without hand-building
+    the frame and losing K-2's coverage.
     """
     from entity_core.handlers.connect import (
         ADVERTISED_PROTOCOLS,
@@ -208,6 +214,9 @@ async def declare_over_the_wire(
     )
     if data["key_types"] is None:
         del data["key_types"]
+
+    if extra:
+        data.update(extra)
 
     session = await open_channel(host, port)
     try:

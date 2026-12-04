@@ -44,7 +44,7 @@ from entity_core.protocol.auth import (
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.signature_binding import (
     bind_verified_signature,
-    signature_verifies,
+    signature_entity_verifies,
 )
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
@@ -194,7 +194,7 @@ def test_the_key_type_comes_from_the_key_and_not_from_the_signature():
     lying["data"] = dict(lying["data"])
     lying["data"]["algorithm"] = "system/peer"
     # Still verifies: `algorithm` is not read.
-    assert signature_verifies(lying, identity_for) is True
+    assert signature_entity_verifies(lying, identity_for) is True
 
 
 def test_set_reclaiming_reserved_has_exactly_the_s10_callers():

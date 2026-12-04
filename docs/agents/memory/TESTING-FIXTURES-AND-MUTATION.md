@@ -10,6 +10,40 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐⭐ **A DROPPED FIELD DOES NOT ONLY LOSE A DIAGNOSTIC — IT TAKES UNRELATED CHECKS DOWN WITH
+  IT, AND THEY FAIL AS *"the control failed, so the row is not driven."***
+  *2026-10-18, closing `SA-PY-34` because go's F128 row could not run. Enforcement point: the
+  internal-dispatch choke point in `peer.py` now fills `ExecuteResult.code` from the refusal
+  entity, so the field cannot be dropped per call site.*
+
+  The `*` storage handler forwarded an upstream refusal as `{"error": result.error}` — and
+  `result.error` was `None`, because the code **and the message** live inside the refusal
+  entity (`{type: system/protocol/error, data: {code, message}}`) while the conversion read a
+  top-level `error` key almost no handler writes. So it answered `{"error": None}`: **no code,
+  no message, nothing.** Filed as `SA-PY-34` and deliberately left, on a sound argument
+  (*"minting one here would fabricate a claim about a refusal this handler did not make"*).
+
+  ⛔ **What the gate reported was not a missing code. It was an ORDERING row that could not be
+  measured**: `session_amend_f128_resource_admission_first` asserts that resource admission
+  precedes handler resolution, using a `404 handler_not_found` as one of its two **controls** —
+  and read *"answered 404/<no-code-field; raw=map[error:<nil>]>"*, so the control failed and the
+  assertion never ran. **A field we chose not to carry made a check about something else
+  unrunnable, and the failure named the control rather than the cause.**
+
+  ⚠ **The transferable rule: when a row fails on its CONTROL, the defect is upstream of what
+  the row is about.** Read the control's own diagnosis first — three of this round's seven reds
+  were the row's subject and the fourth was its scaffolding, and they need completely different
+  fixes.
+
+  ⭐ **And the filing's premise had expired without the filing noticing.** `SA-PY-34` said
+  *"`ExecuteResult` … **drops** `result.data.code`, so an in-process sub-dispatch cannot forward
+  the code"*, and the fix was *"13 construction sites and a separate change."* By 2026-10-18
+  `ExecuteResult` **had** a `code` field (added for arch's `2026-10-01-d` §4.3, *"given a code as
+  the rows that need it arrive"*) — so forwarding was reporting, not minting, and the whole
+  objection was moot. **A deferred filing records a premise, and nobody re-reads the premise
+  when the surface it names changes.** Worth asking of any open `SA-PY-n` whose remedy begins
+  *"the fix is to plumb X through Y"*: has Y grown X already?
+
 - ⭐⭐⭐ **AN ARM WITH N CAUSES NEEDS A ROW PER CAUSE: ONE OF N IS WIRE-INDISTINGUISHABLE FROM
   N OF N, AND THE CAUSE YOU PICK IS THE ONE THAT WORKS.**
   *2026-10-16, §4.11 arm (f), found by go's pipelined DRAFT 6 row. Enforcement points: the

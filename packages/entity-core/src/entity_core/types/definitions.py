@@ -147,7 +147,7 @@ class ConnectSessionProof:
     fields.** Declaring them optional says exactly that — they are in the type,
     and a peer built to the landed §3.8 sends neither, which is what the
     emit-first-enforce-second trigger already permits
-    (`entity_core.channel.enforce_object_protection`).
+    (unconditional since the 0.8.3.27 fold).
     """
 
     TYPE_NAME = "system/protocol/connect/session-proof"

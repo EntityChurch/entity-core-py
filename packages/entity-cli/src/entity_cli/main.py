@@ -1025,6 +1025,20 @@ async def cmd_start(args: argparse.Namespace) -> None:
               "`default` entry.")
         builder.debug_mode(True)
 
+    # `ENTITY-CHANNEL-PLAIN` §4 rule 3 — the operator's consent, and it is
+    # announced because a responder serving an unprotected binding is a
+    # deployment fact somebody should be able to see in a log.
+    if getattr(args, "accept_plain", False):
+        builder.accept_plain(True)
+        print(
+            "Serving the `plain` channel binding as well as `ecs` "
+            "(ENTITY-CHANNEL-PLAIN §4 rule 3). `plain` provides a fresh "
+            "binding value and whole messages only: no confidentiality and "
+            "no integrity of its own. Every authored request over it must "
+            "carry `expires_at` (§4.2a), and this peer must keep time "
+            "(rule 6)."
+        )
+
     # EXTENSION-NETWORK §2.3 keepalive override (validate-peer liveness
     # harness): apply only the explicitly-set --keepalive-* flags; omitted
     # fields keep their §2.3 spec defaults inside with_keepalive_config.
@@ -1629,6 +1643,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Refused. §4.0 admits no plaintext mode, and the "
              "configuration-only outlet was deleted (channel proposal §4.4, "
              "Q-2): a temporary plaintext mode is non-conformant by name.",
+    )
+    # ⭐ **`--accept-plain` — the switch go asked each seat to NAME**
+    # (`ROUTING-2026-10-18-c` §3: *"tell us your switch names so
+    # `peer-manager` forwards them"*). go's is `--accept-plain`; ours is the
+    # same, which costs the harness nothing to forward.
+    #
+    # ⚠ **It is NOT `--no-session`'s successor and must not be read as one.**
+    # `--no-session` is *refused*: §4.0 admits no plaintext **mode**, and a
+    # mode is a fork in this peer's behaviour. `plain` is a **registered
+    # binding** (§4.0a) with its own specification, its own binding value and
+    # its own proof — *"optional, never a default, and never a fallback"*. The
+    # distinction is the whole of channel §4.4 / Q-2: a temporary plaintext
+    # mode is non-conformant by name, and a named binding an operator
+    # publishes is consent.
+    start_parser.add_argument(
+        "--accept-plain",
+        dest="accept_plain",
+        action="store_true",
+        default=False,
+        help="Serve the `plain` channel binding as well as `ecs` "
+             "(ENTITY-CHANNEL-PLAIN §4 rule 3). OFF by default. `plain` "
+             "provides a fresh binding value and whole messages and nothing "
+             "else — no confidentiality, no integrity of its own — so the "
+             "session rests entirely on its own signatures. Publishing a "
+             "`plain` address is this responder's consent; a peer that "
+             "cannot keep time must not enable it (rule 6).",
     )
     start_parser.add_argument(
         "--max-lifetime",

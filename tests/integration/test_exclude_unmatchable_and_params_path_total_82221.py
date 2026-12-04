@@ -439,7 +439,7 @@ class TestChainVerificationIsTheThirdMoment:
                          resource_exclude=[bad]),
         ])
         result = verify_capability_chain(
-            cap, lambda h: included.get(h), lambda h: None, kp.peer_id,
+            cap, lambda h: included.get(h), lambda _t, _s: [], kp.peer_id,
         )
         assert not result.valid
         assert result.error_code == "invalid_path", result
@@ -457,7 +457,7 @@ class TestChainVerificationIsTheThirdMoment:
                          resource_exclude=[f"/{PEER}/secret"]),
         ])
         result = verify_capability_chain(
-            cap, lambda h: included.get(h), lambda h: None, kp.peer_id,
+            cap, lambda h: included.get(h), lambda _t, _s: [], kp.peer_id,
         )
         assert result.error_code != "invalid_path", result
 

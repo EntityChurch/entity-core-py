@@ -407,6 +407,77 @@ def check_declarations(
             code="invalid_request",
         )
 
+    # ⭐ **Step 4 — `grant` IS A BARE RECORD `{token}`**, and keystone's
+    # G-K30-2 is the ask (relayed as go `ROUTING-2026-10-18-c` §5).
+    #
+    # §3.8 declares `grant: {type_ref: "system/capability/grant", optional:
+    # true}`, and §3.6 declares that type as `{token: system/hash}` — a bare
+    # record. `ENTITY-NATIVE-TYPE-SYSTEM` §2.8: **a named `type_ref` is never
+    # wrapped.** So the envelope form `{type, data, content_hash}` is a
+    # declared field not of its declared type, which §4.7 step 4 refuses
+    # `400 invalid_request`.
+    #
+    # ⛔ **THIS SEAT'S ANSWER WAS A THIRD SHAPE: IT NEVER LOOKED.** keystone's
+    # five-way matrix found four of five servers accepting only the **envelope**
+    # form; go had the inverse — an envelope decoded to a zero token, go read
+    # it as *no grant*, and the session established. This peer reads
+    # `authenticate.grant` **nowhere**, so it neither honoured nor refused
+    # one. Ignoring a mistyped declared field is the quietest of the three
+    # wrong answers: a sender learns nothing, and the next peer it speaks to
+    # refuses it.
+    #
+    # ⚠ **Typed here, and read nowhere — deliberately.** §4.4's *"a serving
+    # peer that dials sends `grant` with at least its floor"* is **unbuilt at
+    # this seat** (we send none), and building the send side is a separate
+    # change with its own authority questions. What step 4 owes regardless is
+    # the type gate: a declared field is judged whether or not this peer acts
+    # on it, or the field's meaning differs by which peer reads it.
+    grant = params_data.get("grant")
+    if grant is not None:
+        if not isinstance(grant, dict):
+            raise ConnectError(
+                f"`grant` is {type(grant).__name__}; §3.6 declares "
+                f"`system/capability/grant` as a record (§4.7 step 4)",
+                code="invalid_request",
+            )
+        if "type" in grant or "content_hash" in grant:
+            raise ConnectError(
+                "`grant` is written as an entity envelope `{type, data, "
+                "content_hash}`; `system/capability/grant` is a named "
+                "`type_ref` and is never wrapped (NTS §2.8, §3.6, §3.8) — "
+                "it is the bare record `{token}` (§4.7 step 4; keystone "
+                "G-K30-2)",
+                code="invalid_request",
+            )
+        token = grant.get("token")
+        if not isinstance(token, (bytes, bytearray)) or not token:
+            raise ConnectError(
+                f"`grant.token` is {type(token).__name__}, and §3.6 declares "
+                f"it a `system/hash` (§4.7 step 4)",
+                code="invalid_request",
+            )
+        # ⭐ **The all-zero hash is never a `system/hash`** (§3.9; 0.8.3.29
+        # G-I-3), and it is the one malformed value that passes every
+        # shape test: right length, right format byte, decodes cleanly.
+        #
+        # ⛔ **go's `session_amend_zero_authenticate_grant_token_400`
+        # measured the cost here: `200`, established** — *"200 means it was
+        # read as a well-formed grant."* It is the same value F135 refuses
+        # as a `grantee`, and F135 passed at this seat while this site did
+        # not, because the zero-hash predicate was wired to one reader and
+        # not to the other. **A malformed value with a well-formed shape
+        # needs a named predicate at every site that accepts a hash**, or
+        # it is caught wherever someone happened to think of it.
+        from entity_core.utils.ecf import is_zero_hash
+
+        if is_zero_hash(bytes(token)):
+            raise ConnectError(
+                "`grant.token` is the all-zero hash, which is never a "
+                "valid content hash (§3.9) — it names no entity and could "
+                "not have been minted (§4.7 step 4, 0.8.3.29 G-I-3)",
+                code="invalid_request",
+            )
+
     # ⚠ **And that is the END of what this responder may do with the value.**
     # §4.6 (0.8.3.22): *"its value is informational: a responder MUST NOT
     # refuse a `hello` for its value, including for clock skew, and it is not
@@ -1625,27 +1696,37 @@ The result is system/capability/grant with token in data.
     public_key_bytes = public_key_raw
 
     # Optionally verify capability signature (granter signed the capability)
+    #
+    # ⛔ **F159's shape, initiator side** (§5.2 `signature_verifies`,
+    # 0.8.3.29). This took the first signature over the capability *by
+    # target alone* and raised `ConnectError` if it did not verify — so one
+    # planted signature over the granted capability's hash aborted the
+    # initiator's own handshake. The named signer here is the granter: the
+    # remote server, whose key type comes from its `peer_id`.
     capability_hash = capability_dict.get("content_hash")
     if capability_hash:
         capability_hash = _normalize_hash(capability_hash)
-        signature_dict = envelope.find_signature_for_target(capability_hash)
-        if signature_dict:
+        from entity_core.crypto.identity import decode_peer_id
+        from entity_core.protocol.signature_binding import signatures_over
+
+        # `granter_hash` above is the capability's own `granter` — the
+        # named signer, already resolved to the identity whose key is
+        # `public_key_bytes`.
+        candidates = signatures_over(
+            capability_hash, granter_hash, envelope.included,
+        )
+        if candidates:
             try:
-                sig_data = signature_dict.get("data", {})
-                signature_raw = sig_data.get("signature")
-
-                #signature is raw bytes
-                if not isinstance(signature_raw, bytes):
-                    raise ConnectError(f"Invalid signature format: {type(signature_raw)}")
-                signature_bytes = signature_raw
-
-                # V7 v7.67 Phase 2 — the granter (remote server) signed the
-                # capability; dispatch the verifier on the server's key_type,
-                # decoded from its peer_id.
-                from entity_core.crypto.identity import decode_peer_id
                 granter_key_type, _ht, _d = decode_peer_id(remote_peer_id)
-                if not verify_for_key_type(
-                    granter_key_type, public_key_bytes, capability_hash, signature_bytes,
+                if not any(
+                    isinstance(sig.get("data", {}).get("signature"), bytes)
+                    and verify_for_key_type(
+                        granter_key_type,
+                        public_key_bytes,
+                        capability_hash,
+                        sig["data"]["signature"],
+                    )
+                    for sig in candidates
                 ):
                     raise ConnectError("Invalid capability signature")
             except ConnectError:

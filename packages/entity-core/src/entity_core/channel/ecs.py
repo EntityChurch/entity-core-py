@@ -1,4 +1,4 @@
-"""`ecs` — the secure channel core `0.8.3.26` §4.0 specifies, byte for byte.
+"""`ecs` — the secure channel `ENTITY-CHANNEL-ECS` 1.1 specifies, byte for byte.
 
 The offer, the flights, the retry, the prologue, the one suite, the KEM
 tokens, the lengths, the ephemerals, the keys, the binding value `h`, and the
@@ -73,7 +73,7 @@ ECS_NAME = "ecs"
 
 #: `"ECS" 0x01` — *"names this protocol and session-layer version; a stream
 #: that is not this protocol is refused at its first byte."* The version byte
-#: **is never negotiated** (§4.0).
+#: **is never negotiated** (§4.0a).
 ECS_MAGIC = b"ECS"
 ECS_VERSION = 0x01
 
@@ -84,7 +84,7 @@ SUITE_NAME = b"Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256"
 #: `P = "entity-core-session/1" ‖ offer` (as sent); after a retry, `P ‖ k`.
 PROLOGUE_LABEL = b"entity-core-session/1"
 
-#: §4.0 *Lengths*. `M1` = 32 + 1,184; `M2` = 32 + 1,088 + 16 + 16.
+#: `ENTITY-CHANNEL-ECS` §2 *Lengths*. `M1` = 32 + 1,184; `M2` = 32 + 1,088 + 16 + 16.
 M1_BYTES = 32 + mlkem.ENCAPSULATION_KEY_BYTES
 M2_BYTES = 32 + mlkem.CIPHERTEXT_BYTES + 16 + 16
 
@@ -139,7 +139,7 @@ def parse_offer(data: bytes) -> list[bytes]:
     """The suite names in a received flight-1 offer.
 
     ⛔ **Every malformed shape here is *closed with no byte*, and the list is
-    exhaustive in §4.0 because each member is a distinct parser state:**
+    exhaustive in ECS §2 because each member is a distinct parser state:**
     wrong prefix, `n` outside 1–16, a name of length 0 or over 64, a byte
     outside `0x21`–`0x7E`, a **duplicate** name, or a truncated offer.
 
@@ -225,7 +225,7 @@ class EcsHandshake:
     """One side of the `NNhfs` exchange.
 
     Seeded inputs exist for the §9 vectors and for nothing else; a handshake
-    leaves them ``None`` and every key is fresh. §4.0: *"ephemerals are
+    leaves them ``None`` and every key is fresh. ECS §2: *"ephemerals are
     single-use: every handshake generates fresh X25519 and ML-KEM key pairs,
     never cached or reused."*
     """
@@ -260,7 +260,7 @@ class EcsHandshake:
 
         > *"After the handshake each side holds two cipher states and the
         > session's **binding**, the final handshake hash `h` — the only
-        > channel-binding value."* (§4.0 *Keys*)
+        > channel-binding value."* (`ENTITY-CHANNEL-ECS` §2 *Keys*)
 
         It is what §4.6's session proof signs, and under the channel
         proposal's K-1 the proof also names the binding it came from, so the
@@ -297,7 +297,7 @@ class EcsHandshake:
 
         `e` is the ephemeral public key, mixed into `h`. `e1` is the
         1,184-byte ML-KEM encapsulation key, carried by `EncryptAndHash`
-        **with no key yet** — so *in the clear, into `h`*, which is §4.0's
+        **with no key yet** — so *in the clear, into `h`*, which is ECS §2's
         own wording and the reason `M1` is 1,216 and not 1,232. The message
         then ends with an empty payload through `EncryptAndHash`, as every
         message in this pattern does; with no key that appends nothing and
@@ -319,7 +319,7 @@ class EcsHandshake:
         """The responder's side of `-> e, e1`, including the §7.2 check.
 
         A wrong length is refused **here** rather than by the KEM, because
-        §4.0 makes the length a property of the message: *"a peer aborts on
+        ECS §2 makes the length a property of the message: *"a peer aborts on
         any other length"*. Under a supported `offer[0]`, an `M1` of the
         wrong length is one of flight 1's malformed shapes.
         """
@@ -333,7 +333,7 @@ class EcsHandshake:
             bytes(m1[32:32 + mlkem.ENCAPSULATION_KEY_BYTES]),
         )
         self._state.decrypt_and_hash(b"")
-        # §4.0 `ekem1`: the check comes before encapsulation, and its
+        # `ENTITY-CHANNEL-ECS` §2 `ekem1`: the check comes before encapsulation, and its
         # consequence is a close with no byte.
         mlkem.validate_encapsulation_key(ek)
         self._ek = ek
@@ -345,7 +345,7 @@ class EcsHandshake:
 
         Order is `ee` **then** `ekem1`, and it is load-bearing twice: `ee`
         gives the cipher a key, so `ekem1`'s ciphertext is *encrypted*
-        (1,088 + 16), and §4.0 says the shared secret is mixed **after** the
+        (1,088 + 16), and ECS §2 says the shared secret is mixed **after** the
         token is sent (*"sends `EncryptAndHash(ct)`; then `MixKey(ss)`"*).
         Mixing first would encrypt `ct` under a key derived from `ct`.
         """
@@ -371,14 +371,14 @@ class EcsHandshake:
 
         > *"The initiator processes all of `M2` and aborts on any failure."*
 
-        An all-zero X25519 output aborts (§4.0 *Lengths*), which is the
+        An all-zero X25519 output aborts (`ENTITY-CHANNEL-ECS` §2 *Lengths*), which is the
         low-order-point case: a peer that accepted it would derive a key an
         attacker knows.
 
         ⚠ **Decapsulation cannot fail** — FIPS 203 returns an implicitly
         rejected secret — so a tampered `ct` surfaces as the final empty
         payload's **AEAD tag** failing here, not as a KEM error. That is
-        exactly where §4.0 puts it.
+        exactly where ECS §2 puts it.
         """
         if not self.initiator:
             raise EcsError("the responder does not read M2")
@@ -400,7 +400,7 @@ class EcsHandshake:
     def protect(self, plaintext: bytes) -> bytes:
         """One transport message out: `len16 ‖ ciphertext`.
 
-        **Associated data is empty** (§4.0), and the nonce is this
+        **Associated data is empty** (ECS §3), and the nonce is this
         direction's message count from zero — so *"every message is
         encrypted exactly once; a binding that retransmits retransmits
         stream bytes beneath the session."*
@@ -437,7 +437,7 @@ class EcsHandshake:
         if shared == b"\x00" * 32:
             raise EcsError(
                 "X25519 produced an all-zero output — a low-order peer key, "
-                "refused per §4.0 *Lengths*",
+                "refused per `ENTITY-CHANNEL-ECS` §2 *Lengths*",
             )
         return shared
 

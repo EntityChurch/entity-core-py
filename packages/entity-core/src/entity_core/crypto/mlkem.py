@@ -1,6 +1,6 @@
 """ML-KEM-768 (FIPS 203), for the `ecs` channel's `e1` / `ekem1` tokens.
 
-Core §4.0 names exactly one suite —
+`ENTITY-CHANNEL-ECS` §2 names exactly one suite —
 `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256` — and **is the authority for
 its KEM tokens**, because the Noise hybrid document is unofficial and names
 no KEM. What this module owes that section:
@@ -49,13 +49,13 @@ pure-Python KEM, including one we wrote ourselves, so this is a property of
 the runtime rather than of the choice. It is stated here because a reader
 deploying this peer outside an interoperability harness needs to know it: the
 mitigation is that `ek`/`ct` are ephemeral and single-use per handshake
-(§4.0 *Lengths*), so there is no long-lived secret for a timing oracle to
+(`ENTITY-CHANNEL-ECS` §2 *Lengths*), so there is no long-lived secret for a timing oracle to
 recover.
 
 .. rubric:: The §7.2 check is ours, not the library's
 
 :func:`validate_encapsulation_key` implements the check **explicitly**, ahead
-of encapsulation, because §4.0 attaches a specific consequence to it —
+of encapsulation, because ECS §2 attaches a specific consequence to it —
 *"closing with no byte on failure"* — and a `ValueError` raised from inside
 somebody else's encrypt path is not a discriminator a channel can act on. The
 library performs its own equivalent check; two checks agreeing costs
@@ -96,7 +96,7 @@ _Q = 3329
 class MlKemError(Exception):
     """A refusal from the KEM, including §7.2's encapsulation-key check.
 
-    The channel answers this by **closing with no byte** (§4.0 `ekem1`),
+    The channel answers this by **closing with no byte** (`ENTITY-CHANNEL-ECS` §2 `ekem1`),
     which is why it is a distinct type rather than a bare `ValueError` from
     inside a library's encrypt path.
     """
@@ -116,7 +116,7 @@ def _ml_kem_768():
 
 
 def validate_encapsulation_key(ek: bytes) -> None:
-    """FIPS 203 §7.2's encapsulation-key check, as core §4.0 states it.
+    """FIPS 203 §7.2's encapsulation-key check, as `ENTITY-CHANNEL-ECS` §2 states it.
 
     > *"the responder applies FIPS 203 §7.2's encapsulation-key check (`ek`
     > is 1,184 bytes and `ByteEncode₁₂(ByteDecode₁₂(ek[0:1152])) =
@@ -166,7 +166,7 @@ def generate_keypair(seed: bytes | None = None) -> tuple[bytes, bytes]:
         seed: `d ‖ z`, 64 bytes, for the §9 vectors and for nothing else.
             ``None`` draws fresh randomness, which is what a handshake does:
             *"every handshake generates fresh X25519 and ML-KEM key pairs,
-            never cached or reused"* (§4.0 *Lengths*).
+            never cached or reused"* (`ENTITY-CHANNEL-ECS` §2 *Lengths*).
     """
     kem = _ml_kem_768()
     if seed is None:
@@ -183,7 +183,7 @@ def generate_keypair(seed: bytes | None = None) -> tuple[bytes, bytes]:
 
 
 def encapsulate(ek: bytes, m: bytes | None = None) -> tuple[bytes, bytes]:
-    """`(ss, ct)` — §4.0 `ekem1`'s encapsulation, **after** the §7.2 check.
+    """`(ss, ct)` — `ENTITY-CHANNEL-ECS` §2 `ekem1`'s encapsulation, **after** the §7.2 check.
 
     Args:
         ek: the initiator's encapsulation key, as received.
@@ -222,7 +222,7 @@ def decapsulate(dk: bytes, ct: bytes) -> bytes:
     `z` and the ciphertext — for a ciphertext that does not decrypt, rather
     than an error. So a tampered `ct` produces a **different** `ss` at the
     two ends and the handshake fails at the next AEAD tag, which is where
-    §4.0 puts the failure: *"an altered offer or a forged retry that a
+    ECS §2 puts the failure: *"an altered offer or a forged retry that a
     tamperer forwards makes an AEAD tag in `M2` fail at the initiator."* A
     caller that expects an exception here has the wrong model of the
     primitive.

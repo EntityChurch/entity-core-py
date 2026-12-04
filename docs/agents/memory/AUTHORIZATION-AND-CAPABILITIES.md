@@ -10,6 +10,50 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐⭐ **THE SAME RULE, THE SAME DEFECT, AND TWO DIFFERENT EXPLOITABILITIES — BECAUSE ONE SEAT'S
+  MAP ORDER IS RANDOM AND OURS IS THE SENDER'S.**
+  *2026-10-18, F159 (§5.2 `signature_verifies`, 0.8.3.29). Enforcement point:
+  `tests/unit/test_f159_any_verifying_signature_suffices.py`, and the TYPE
+  `SignaturesBySignerFinder` — the injected locator returns `list[dict]`, so no call site can
+  commit to a candidate.*
+
+  F159: a lookup that takes the **first** signature it finds over a target and then verifies
+  only that one. `included` is outside the signed root, so anyone who can add to it — a carrier
+  of a carried request, anyone on the path over a binding that is not secure — plants one that
+  is found first, and an honest request is **denied**.
+
+  go had it at four sites and reported the exposure honestly: *"go reads `included` in Go's map
+  order, which is random per iteration. So the planted signature denied an honest chain only
+  when it came first, and every honest test passed."* About half the time. A coin.
+
+  ⛔ **At this seat it was DETERMINISTIC, and nothing in the shared finding says so.**
+  `Envelope.included` is a **list in the received map's order**, which is ECF §1.3 key order —
+  so an attacker who grinds a decoy whose `content_hash` sorts below the real signature's wins
+  **every time**, at the cost of a few hundred SHA-256s. One packet, reliable denial.
+  `test_the_attack_is_deterministic_on_this_seat` drives a real ECF round trip and measures it
+  rather than asserting it.
+
+  ⚠ **The transferable rule: when a sibling reports a defect as intermittent, ask what makes it
+  intermittent THERE before you accept the severity.** *"About half the time"* is a property of
+  Go's randomized map iteration, not of the rule — and a Python seat, a C seat, or anything that
+  preserves wire order converts the same code into a deterministic one. **A severity estimate
+  travels worse than a defect does.**
+
+  ⭐ **And the arch/go list was FOUR sites; this seat had SEVEN.** The four named (single-sig
+  link, multi-sig link, multi-sig root, writer check) plus: **the request's own signature** —
+  which go had right and we did not, and which is the one a bare `401` reaches — **the session
+  proof's verification** (§4.6 step 2; one planted signature ends the handshake at *both* ends,
+  because §4.7 says *"any failure ends the session with no frame"*), the multi-granter
+  withdrawal counter, and the initiator-side capability-signature check. The received list is a
+  starting point; only the seat's own enumeration can discharge it. *(Third time this exact
+  sentence has been earned here — rust's §5 lesson, the default-self-grant census, and now
+  this.)*
+
+  ⚠ **`plain` is what made the proof site reachable, and it was built in the same round.** Over
+  `ecs` the channel keeps a path attacker out of `included` entirely. **Building the unprotected
+  binding BEFORE trusting the object-level protections is the order that finds this**; the other
+  order ships it.
+
 - ⭐⭐⭐ **A DEFAULT THAT IS WIDE ENOUGH TO SATISFY EVERY CHECK IS DOING JOBS NOBODY WROTE
   DOWN, AND YOU FIND OUT HOW MANY BY DELETING IT.**
   *2026-10-12, core rev 14 S-15 (*no handler receives a scope it did not declare*).

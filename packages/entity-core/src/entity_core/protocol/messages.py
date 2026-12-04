@@ -103,13 +103,198 @@ _EXECUTE_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
     "once": (bool,),
     "resource": (dict,),
     "deliver_to": (dict,),
-    "deliver_token": (bytes, bytearray),
-    "durability_request": (dict,),
+}
+
+#: ⛔ **`deliver_token` and `durability_request` ARE NOT HERE, AND THAT IS
+#: D-9** (§2.10, §5.2; 0.8.3.29). They were, and go's
+#: `session_amend_d9_extension_member_not_core_typed` measured the cost: a
+#: `deliver_token: 5` under a forged signature answered **`400
+#: invalid_request`** where the rule is **`401`**.
+#:
+#: > *"A peer MUST NOT refuse an extension's member at core member types:
+#: > that would answer one input with a code that differs by which
+#: > extensions a peer runs, ahead of the signature, deadline and chain
+#: > every peer emits."*
+#:
+#: `deliver_token` is `EXTENSION-INBOX`'s and `durability_request` is
+#: `EXTENSION-DURABILITY`'s; neither appears in §3.2. **The extension judges
+#: its own member, with its own code, after this order has admitted the
+#: request** — so a peer running INBOX and a peer not running it answer the
+#: same input the same way at the core, which is the property D-9 exists for.
+#:
+#: ⚠ **This is the half a thorough implementation gets wrong.** Typing more
+#: members looks strictly safer and is not: it moves a refusal ahead of the
+#: signature, where the code becomes a function of the peer's extension set.
+#: The table mirrors **§3.2's declaration**, not everything this peer can
+#: read off an EXECUTE.
+_EXTENSION_EXECUTE_MEMBERS = ("deliver_token", "durability_request")
+
+
+#: §3.2's **required** members: *"Required fields: request_id, uri, operation,
+#: params"*. An absent one is `400 invalid_request` at member types
+#: (§5.2, 0.8.3.29) — *"an absent required member is refused here."*
+_EXECUTE_REQUIRED_MEMBERS = ("request_id", "uri", "operation", "params")
+
+#: `system/bounds` (§3.11), typed so `bounds` is judged *"the same way"* as
+#: `resource` (§5.2, 0.8.3.29) rather than only as a map.
+_BOUNDS_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
+    "ttl": (int,),
+    "budget": (int,),
+    "chain_id": (str,),
+    "parent_chain_id": (str,),
+    "cascade_depth": (int,),
 }
 
 
+def _uint_defect(member: str, value: Any) -> str | None:
+    """`primitive/uint`: an int, not a bool wearing one, not negative."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return (
+            f"`{member}` is {type(value).__name__}, and the type declares "
+            f"`primitive/uint`"
+        )
+    if value < 0:
+        return f"`{member}` is negative, and `primitive/uint` is not"
+    return None
+
+
+def _path_list_defect(member: str, value: Any) -> str | None:
+    """An `{array_of: system/tree/path}` member, typed to its entries.
+
+    ⚠ **Typing a path checks that it is TEXT and never calls
+    `validate_absolute_path`** (§5.2, 0.8.3.29) — *"so the `invalid_path`
+    arms stay reachable."* Member types answers `invalid_request`; the
+    value of a path is resource admission's business and answers
+    `invalid_path`. Collapsing the two loses the distinction between
+    *"your request is malformed"* and *"that path is not addressable."*
+    """
+    if not isinstance(value, (list, tuple)):
+        return (
+            f"`resource.{member}` is {type(value).__name__}, and the type "
+            f"declares an array of `system/tree/path`"
+        )
+    for index, entry in enumerate(value):
+        if not isinstance(entry, str):
+            return (
+                f"`resource.{member}[{index}]` is {type(entry).__name__}, "
+                f"and `system/tree/path` is text"
+            )
+    return None
+
+
+def _params_defect(value: Any) -> str | None:
+    """`params` is a `core/entity` **whose `content_hash` binds it** (§1.8).
+
+    > *"`params` is an entity whose `content_hash` binds it (§1.8), and a
+    > `params` whose hash does not bind is refused here."* (§5.2, 0.8.3.29)
+
+    ⚠ **Refused at member types, which is BEFORE the signature** (D-2). The
+    same input used to reach a late `400 invalid_params` or a `500`, and
+    both answer a structural fault from a layer that had already trusted it.
+    """
+    if not isinstance(value, dict):
+        return (
+            f"`params` is {type(value).__name__}, and the type declares "
+            f"`core/entity`"
+        )
+    if "type" not in value or "data" not in value:
+        return (
+            "`params` is not an entity: `core/entity` is "
+            "`{type, data, content_hash}`"
+        )
+    entity_type = value.get("type")
+    if not isinstance(entity_type, str):
+        return f"`params.type` is {type(entity_type).__name__}, not text"
+    claimed = value.get("content_hash")
+    if claimed is None:
+        return "`params` carries no `content_hash` to bind it (§1.8)"
+    if not isinstance(claimed, (bytes, bytearray)) or not claimed:
+        return (
+            f"`params.content_hash` is {type(claimed).__name__}, and "
+            f"`system/hash` is bytes"
+        )
+    # ⚠ **Computed under the format the hash itself names**, not under this
+    # peer's default: §1.2 dispatches on the leading format byte, and
+    # recomputing under a local default would refuse every request authored
+    # under any other allocated format.
+    try:
+        recomputed = compute_content_hash(
+            entity_type, value.get("data"), bytes(claimed)[0],
+        )
+    except Exception as exc:
+        return f"`params.content_hash` cannot be checked: {exc}"
+    if bytes(recomputed) != bytes(claimed):
+        return (
+            "`params.content_hash` does not bind what it labels (§1.8): the "
+            "hash computed over `{type, data}` is not the one carried"
+        )
+    return None
+
+
 def execute_root_decode_defect(data: Any) -> str | None:
-    """Does this EXECUTE's `data` decode as an EXECUTE? ``None`` if it does.
+    """§5.2's **member types** step. ``None`` when every member types.
+
+    ⭐ **0.8.3.29 deepened this from a one-level table into the step §5.2
+    names first**, and the depth is the requirement rather than a floor:
+
+    > *"Member types judges every member of `execute.data` that §3.2
+    > declares, against its declared type, **through every type that
+    > declaration names**: `resource` is a `system/protocol/resource-target`
+    > whose `targets` and `exclude` are lists of `system/tree/path`, and
+    > `bounds`, `deliver_to` and `audience` are judged the same way."*
+
+    > *"This is the requirement, not a floor: a floor lets
+    > `resource: {targets: 5}` be `400 invalid_request` at one peer and
+    > something else at another."*
+
+    ⛔ **And at this seat the floor was not a difference of code — it was a
+    TIMEOUT.** A `resource.targets` of `5` reached the dispatcher's
+    `enumerate(resource_targets)` and raised `TypeError`; the inbound
+    handler task died, **no response was ever written**, and the caller
+    waited to its deadline. §4.9(c) owes every admitted in-flight request a
+    response, so a silent drop is non-conformant — and from the caller's
+    side it is indistinguishable from a dead peer.
+
+    That is the fourth member of a class only a dynamically-typed seat has
+    (with `execute_root_decode_defect`'s own `operation: 5`, DR-5's ingress
+    census and the `included` key-binding walk), and **member types is the
+    rule that closes the class rather than one more instance of it**: in a
+    typed seat the decode refuses the frame before dispatch and the refusal
+    is free. §5.2 says exactly that — *"no later step can read a member it
+    cannot type."*
+
+    .. rubric:: What it judges, and the three things it does NOT
+
+    * **presence** — §3.2's four required members (0.8.3.29);
+    * **the two stated minimums** — `targets: []` and `request_id: ""` are
+      each `400 invalid_request`. The first is an authority argument, not
+      tidiness: *"an empty `targets` list would make `check_resource_scope`
+      vacuous, since it loops over no target and returns `true`, and
+      caller-controlled input that makes an authority check vacuous is
+      refused before authority."*
+    * **declared members only** (D-9) — *"a peer MUST NOT refuse an
+      extension's member at core member types: that would answer one input
+      with a code that differs by which extensions a peer runs, ahead of
+      the signature, deadline and chain every peer emits."* So this walks
+      the declaration, never the received keys.
+    * it does **not** call `validate_absolute_path` — see
+      :func:`_path_list_defect`;
+    * it does **not** judge `params.data`, *"whose type is the operation's
+      `input_type` and is the handler's to judge (`400 invalid_params`)"*;
+    * it does **not** judge `once`'s pairing with `author`/`expires_at` —
+      that is the **structure** step, after the address gate.
+
+    ⚠ **`bool` is checked before `int`** by listing it in its own row: in
+    Python `True` *is* an `int`, so an `expires_at` of `True` would pass an
+    `isinstance(..., int)` test. The guard is below, not in the table.
+
+    ⚠ **The name is kept.** It is `execute_root_decode_defect` because that
+    is what the step *is* at a dynamically-typed seat — the typed decode the
+    other two seats get from their compilers — and F117's naming rule reads
+    the same for every refusal it makes: *"a root whose content hash the
+    responder can compute is named by that hash, whatever it is refused
+    for: its encoding, its hash, fields that do not type as an EXECUTE, a
+    required member missing."*
 
     > **§4.11 / §3a's F114.** *"A frame whose root did not decode but whose
     > `request_id` was read is refused with `request_id` and no `request`."*
@@ -123,33 +308,27 @@ def execute_root_decode_defect(data: Any) -> str | None:
     status for the wrong reason, from the wrong layer, with a remedy
     (authenticate) that cannot help a caller whose frame is malformed.*
     Measured by go's `session_undecoded_root_refused_with_request_id`.
-
-    ⚠ **Type mismatches on PRESENT members only, which is exactly what "does
-    not decode" means in the typed seats.** A *missing* `request_id` decodes in
-    go to `""` and dispatches, so refusing absence here would make this peer
-    stricter than the cohort on an input no rule names — and the whole point of
-    mirroring the typed decode is that the three seats refuse the same frames.
-
-    ⚠ **`bool` is checked before `int`** by listing it in its own row: in
-    Python `True` *is* an `int`, so an `expires_at` of `True` would pass an
-    `isinstance(..., int)` test. The guard is below, not in the table.
     """
     if not isinstance(data, dict):
         return "the EXECUTE root carries no `data` object"
+
+    # Presence first: an absent required member cannot be typed, and nothing
+    # below can read it (§5.2's own argument for the step's position).
+    for member in _EXECUTE_REQUIRED_MEMBERS:
+        if member not in data:
+            return (
+                f"`{member}` is absent, and §3.2 declares it without "
+                f"`optional: true`"
+            )
+
     for member, expected in _EXECUTE_MEMBER_TYPES.items():
         if member not in data:
             continue
         value = data[member]
         if expected == (int,):
-            # `primitive/uint`: an integer, and **not** a bool masquerading as
-            # one. Negative is a defect too — the declared type is unsigned.
-            if isinstance(value, bool) or not isinstance(value, int):
-                return (
-                    f"`{member}` is {type(value).__name__}, and the type "
-                    f"declares `primitive/uint`"
-                )
-            if value < 0:
-                return f"`{member}` is negative, and `primitive/uint` is not"
+            defect = _uint_defect(member, value)
+            if defect is not None:
+                return defect
             continue
         if expected == (bool,):
             if not isinstance(value, bool):
@@ -163,6 +342,63 @@ def execute_root_decode_defect(data: Any) -> str | None:
                 f"`{member}` is {type(value).__name__}, and the type declares "
                 f"{' or '.join(t.__name__ for t in expected)}"
             )
+
+    # §3.2's stated minimum: *"any non-empty string"*. The empty string is
+    # the value a refusal that read no `request_id` carries (§3.3), and it
+    # keeps that one meaning — so a request that chose it would be
+    # indistinguishable from an unnamed refusal.
+    if data["request_id"] == "":
+        return (
+            '`request_id` is the empty string; §3.2 declares "any non-empty '
+            'string", and the empty string is reserved for a refusal that '
+            "read no `request_id` (§3.3)"
+        )
+
+    params_defect = _params_defect(data["params"])
+    if params_defect is not None:
+        return params_defect
+
+    # `resource`, through `system/protocol/resource-target` to each path.
+    resource = data.get("resource")
+    if resource is not None:
+        if "targets" not in resource:
+            return (
+                "`resource` carries no `targets`, and "
+                "`system/protocol/resource-target` declares it without "
+                "`optional: true`"
+            )
+        defect = _path_list_defect("targets", resource["targets"])
+        if defect is not None:
+            return defect
+        if len(resource["targets"]) == 0:
+            return (
+                "`resource.targets` is empty; §3.2 states it MUST contain at "
+                "least one entry, because an empty list makes "
+                "`check_resource_scope` vacuous and a caller may not make an "
+                "authority check vacuous"
+            )
+        if resource.get("exclude") is not None:
+            defect = _path_list_defect("exclude", resource["exclude"])
+            if defect is not None:
+                return defect
+
+    # `bounds`, through `system/bounds` to each declared field.
+    bounds = data.get("bounds")
+    if bounds is not None:
+        for member, expected in _BOUNDS_MEMBER_TYPES.items():
+            if member not in bounds:
+                continue
+            value = bounds[member]
+            if expected == (int,):
+                defect = _uint_defect(f"bounds.{member}", value)
+                if defect is not None:
+                    return defect
+            elif not isinstance(value, expected):
+                return (
+                    f"`bounds.{member}` is {type(value).__name__}, and the "
+                    f"type declares "
+                    f"{' or '.join(t.__name__ for t in expected)}"
+                )
     return None
 
 

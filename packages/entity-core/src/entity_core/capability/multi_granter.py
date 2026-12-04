@@ -133,29 +133,30 @@ def _verify_signer_signature(
     if not signer_peer_id:
         return False
 
-    signature: Entity | None = None
+    # ⛔ **F159 (§5.2 `signature_verifies`, 0.8.3.29) — a constituent of a
+    # multi-signature granter is a verification by a NAMED SIGNER**, so the
+    # rule binds here too: *any* signature over the root by this signer
+    # that verifies counts it. This read `find_signature_by_signer`, took
+    # the single candidate it returned and verified only that one — so one
+    # decoy naming this constituent held the withdrawal count down, and the
+    # effect of an under-count on a threshold is that a withdrawal that
+    # reached threshold reads as one that did not.
+    #
+    # The bound signature at the signer's invariant pointer is still
+    # preferred: it is this peer's own stored fact and S-10 bound it only
+    # after it verified. Only the CARRIED arm quantifies, because only
+    # `included` is the presenter's to fill.
+    candidates: list[dict[str, Any]] = []
     bound = entity_tree.get(invariant_signature_path(signer_peer_id, root_hash))
     if isinstance(bound, (bytes, bytearray)) and bound:
-        candidate = content_store.get(bytes(bound))
-        if candidate is not None and candidate.type == "system/signature":
-            signature = candidate
-    if signature is None:
-        from entity_core.capability.delegation import find_signature_by_signer
+        stored = content_store.get(bytes(bound))
+        if stored is not None and stored.type == "system/signature":
+            candidates.append(stored.to_dict())
+    if not candidates:
+        from entity_core.capability.delegation import find_signatures_by_signer
 
-        carried_sig = find_signature_by_signer(root_hash, signer_hash, inc)
-        if not isinstance(carried_sig, dict):
-            return False
-        signature = Entity.from_dict(carried_sig)
-
-    sig_data = signature.data
-    target = sig_data.get("target")
-    signer = sig_data.get("signer")
-    signature_bytes = sig_data.get("signature")
-    if not isinstance(target, (bytes, bytearray)) or bytes(target) != root_hash:
-        return False
-    if not isinstance(signer, (bytes, bytearray)) or bytes(signer) != signer_hash:
-        return False
-    if not isinstance(signature_bytes, (bytes, bytearray)):
+        candidates = find_signatures_by_signer(root_hash, signer_hash, inc)
+    if not candidates:
         return False
 
     public_key = identity.data.get("public_key")
@@ -167,9 +168,25 @@ def _verify_signer_signature(
         )
     except ValueError:
         return False
-    return verify_for_key_type(
-        key_type_byte, bytes(public_key), root_hash, bytes(signature_bytes),
-    )
+
+    for candidate in candidates:
+        sig_data = candidate.get("data")
+        if not isinstance(sig_data, dict):
+            continue
+        target = sig_data.get("target")
+        signer = sig_data.get("signer")
+        signature_bytes = sig_data.get("signature")
+        if not isinstance(target, (bytes, bytearray)) or bytes(target) != root_hash:
+            continue
+        if not isinstance(signer, (bytes, bytearray)) or bytes(signer) != signer_hash:
+            continue
+        if not isinstance(signature_bytes, (bytes, bytearray)):
+            continue
+        if verify_for_key_type(
+            key_type_byte, bytes(public_key), root_hash, bytes(signature_bytes),
+        ):
+            return True
+    return False
 
 
 def live_signature_count(

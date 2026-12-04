@@ -416,6 +416,106 @@ def is_unmatchable_pattern(pattern: str) -> bool:
     return canonicalize(pattern, _ANY_FRAME) == NEVER_MATCH
 
 
+def inadmissible_resource_path(entry: Any, local_peer_id: str) -> str | None:
+    """§6.5 resource admission — **F157**, and it is EXACTLY three causes.
+
+    > *"Each entry of `execute.resource.targets` AND of
+    > `execute.resource.exclude`, **as written**, breaking §1.4's path rules
+    > (a null byte, an empty segment), or canonicalizing to `NEVER_MATCH` →
+    > `400 invalid_path`."* (§6.5, §5.4, 0.8.3.29)
+
+    ``None`` admits. A string admits or is refused on its own text; the
+    caller loops both members.
+
+    .. rubric:: ⛔ What F157 rules OUT of admission, and why
+
+    **`validate_absolute_path`'s peer-id test is not an admission rule,
+    because an entry MAY BE A PATTERN.** This seat ran the whole of
+    `validate_absolute_path` here, so it answered `400 invalid_path` to
+
+    * `targets: ["/*/*"]` and `exclude: ["/*/secret"]` — any pattern whose
+      first segment is `*`, which §3.2 permits in terms (*"patterns
+      (trailing `*`) are permitted"*, and grant `resources` patterns are the
+      same language);
+    * `"/"`, and any entry whose first segment is not peer-id-shaped.
+
+    go had the identical defect and fixed it at `13352ad`; its relay says
+    *"do not copy go's old admission."* **We had it independently** — which
+    is the useful datum, because it means the over-refusal is what a careful
+    reader of §5.4 writes, not something one seat mistyped.
+
+    ⚠ **Nothing is admitted that was refused before.** A concrete target
+    that is not a usable absolute path still fails **closed**, one step
+    later, at `check_resource_scope` — as `403 capability_denied` rather
+    than `400 invalid_path`. What moves is which step answers, and with it
+    the code: `400` says *"your bytes are wrong"* to a caller whose bytes
+    may be a perfectly good pattern.
+
+    ⚠ **Why a test that only drove refusals could not see it.** go's D-14
+    test *"drove 12 refused inputs and no admitted one"*, so every refusal
+    it asserted was correct and the class it over-refused was invisible.
+    Every row in `test_member_types_and_admission_0_8_3_29.py` is paired
+    with an admitted one for that reason.
+
+    .. rubric:: ⚠ The control-character question is OPEN, and this is the
+       site it splits
+
+    §1.4 says *"paths MUST NOT contain null bytes"* and nothing about the
+    other C0 controls. :func:`entity_core.utils.path.validate_path_chars`
+    refuses **every** C0 control and DEL, and go applies the same wider rule
+    at admission — so at `targets: ["a\\x01b"]` go answers `400 invalid_path`
+    and this peer admits it, leaving scope to answer. go asked arch to rule
+    it (go `ROUTING-2026-10-18-d` §4) and its relay §7 tells rust and py to
+    **build §1.4 as written until it is**, which is what this does. The
+    wider rule stays where it was, at the storage and tree-write boundary;
+    only admission is narrowed. **One divergence, deliberate, and recorded
+    rather than quietly reconciled.**
+    """
+    if not isinstance(entry, str):
+        # Member types already refused a non-text entry (`invalid_request`),
+        # so this arm is unreachable from the wire. It is here because the
+        # in-process sub-dispatch seam reaches admission too, and a
+        # fail-closed answer beats a TypeError.
+        return f"a resource path is {type(entry).__name__}, and a path is text"
+
+    # §1.4 as written: a null byte.
+    if "\x00" in entry:
+        return (
+            f"a null byte at offset {entry.index(chr(0))} (§1.4: paths MUST "
+            f"NOT contain null bytes)"
+        )
+
+    # An empty segment — `a//b`. Judged on the entry AS WRITTEN, because
+    # canonicalization is where an empty segment would be silently absorbed.
+    #
+    # ⚠ **The `entity://` scheme's own `//` is NOT an empty segment**, and
+    # reading it as one is a defect this check shipped with for one test run:
+    # a target written `entity://<peer>/system/inbox/<id>` — which is what
+    # this peer's own subscription delivery writes — was refused `400
+    # invalid_path`, so every notification to an inbox failed. §1.4 admits
+    # the scheme form (`normalize` exists to strip it), so the empty-segment
+    # test runs on the path part. **Found by the suite, not by the probe**:
+    # every row in the admission probe spells its targets as paths, so none
+    # of them could see it. The three burst rows that caught it drive a
+    # delivery this peer originates.
+    body = normalize(entry)
+    body = body[1:] if body.startswith("/") else body
+    if body.endswith("/"):
+        body = body[:-1]
+    if body and any(segment == "" for segment in body.split("/")):
+        return f"an empty path segment in {entry!r} (§1.4)"
+
+    # A `NEVER_MATCH` form — `./`, `../`, or a leading `*/`. Refused here so
+    # no inbound request ever reaches `effective_targets`' sentinel arm,
+    # which is why that arm is in-process only (F156).
+    if is_unmatchable_pattern(entry):
+        return (
+            f"{entry!r} canonicalizes to the NEVER_MATCH sentinel, so it "
+            f"names nothing (§5.4)"
+        )
+    return None
+
+
 #: The **path-scope** grant dimensions (§5.2). Only these are canonicalized, so
 #: only these can yield the sentinel. ``operations`` and ``peers`` are
 #: *id-scope* — compared as literal identifiers, and §5.2 says in terms that
@@ -1145,6 +1245,31 @@ def effective_resource_targets(
     """
     if not resource_exclude:
         return list(resource_targets)
+
+    # ⭐ **F156 — AN UNMATCHABLE CALLER EXCLUDE COVERS EVERY TARGET, and it
+    # is decided FIRST, before any target is tested** (§5.2, 0.8.3.29):
+    #
+    # > *"`is_covered_by` cannot see it, because `matches_pattern` is false
+    # > on `NEVER_MATCH`, so without this arm the exclude is ignored and the
+    # > operation is wider than the request."*
+    #
+    # The direction is what makes it a defect rather than a curiosity. The
+    # sentinel is fail-**closed** in an `include` (covers nothing → grants
+    # nothing) and fail-**OPEN** here: it carves out nothing, silently, with
+    # no error anywhere, because the sentinel is designed not to raise. The
+    # caller asked for *"these targets, minus something"* and got all of
+    # them. The set is empty, which is §3.3's narrowed-to-empty.
+    #
+    # ⚠ **In-process only, and that is not a reason to skip it.** An inbound
+    # request cannot reach here with one — §6.5's admission refuses such an
+    # exclude at the boundary (`inadmissible_resource_path`) — but
+    # sub-dispatch can, and §6.8 binds *"every narrowing seam, inbound wire
+    # AND in-process sub-dispatch, alike, or one request receives two
+    # different answers according to which door it arrived through."* A unit
+    # test is enough, which is also what go and keystone concluded.
+    for entry in resource_exclude:
+        if isinstance(entry, str) and is_unmatchable_pattern(entry):
+            return []
 
     canonical_excludes = [canonicalize(e, local_peer_id) for e in resource_exclude]
     survivors: list[str] = []

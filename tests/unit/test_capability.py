@@ -910,10 +910,9 @@ class TestCollectAuthorityChain:
         result = verify_capability_chain(
             loop,
             lambda h: loop if h == self_hash else None,
-            lambda target: None,
+            lambda target, signer: [],
             "local-peer",
             int(time.time() * 1000),
-            find_signature_by_signer=lambda target, signer: None,
         )
         assert result.valid is False
         assert result.error_code == "chain_depth_exceeded"

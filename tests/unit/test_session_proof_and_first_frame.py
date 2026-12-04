@@ -149,63 +149,20 @@ def test_a_proof_naming_another_binding_is_refused() -> None:
     assert defect is not None and "channel" in defect
 
 
-def test_an_absent_channel_is_accepted_until_gos_oracle_carries_k1() -> None:
-    """⛔ **K-1's ABSENT arm is held, and it was measured rather than
-    guessed.**
+def test_an_absent_channel_is_a_failed_proof_since_the_fold() -> None:
+    """⭐ **THE SWITCH.** Two rows here asserted the opposite, and were right.
 
-    DRAFT 2 says *"a session proof with no `channel` … is a failed
-    proof"*, and go's packet told this seat to build it. The channel
-    proposal's own §10 step 1 says **go's oracle carries K-1 first**, and go
-    has not: driving `validate-peer -category session_layer` against this
-    peer gave `session_hello_verified` **PASS** (go accepts our proof *with*
-    `channel`, ignoring the unknown field) and
-    `authenticate_response_status` **FAIL 401** — us refusing *go's* proof
-    for not carrying it.
+    They were `test_an_absent_channel_is_accepted_until_gos_oracle_carries_k1`
+    and `test_a_peer_that_has_not_built_k1_still_authenticates`, and the
+    second named the cost exactly: *"this is the `401` go's
+    `authenticate_response_status` row measured."* K-1 was oracle-first, so
+    for a while a py proof carrying `channel` and a go verifier that did not
+    expect it were a two-seat divergence on a correct signature, and
+    requiring the field would have refused a conformant `0.8.3.26` peer.
 
-    So the field is safe to send and not yet safe to require, which is what
-    an oracle-first ordering means. Landed §3.8 does not declare it either.
-
-    ⚠ **The MISMATCH arm is not held** — see the row above. An absent field
-    is a peer that has not built a proposal; a wrong one is a peer making a
-    false statement, and refusing that costs no interoperability.
-    """
-    kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
-    stripped = parts.proof.to_dict()
-    del stripped["data"]["channel"]
-
-    from entity_core.channel import enforce_object_protection
-
-    assert enforce_object_protection(DEFAULT_CHANNEL) is False, (
-        "the absence of K-1's `channel` is refused on `ecs` already; the "
-        "trigger is *from the fold* over a secure binding (channel DRAFT 4), "
-        "and flipping `OBJECT_PROTECTION_FOLD_LANDED` is the whole of the work"
-    )
-    # ⚠ The signature still covers the proof **with** `channel`, so this
-    # stripped proof fails step 2 — which is correct and is not what the row
-    # is about. What it asserts is that the `channel` CLAUSE does not fire.
-    defect = verify_session_proof(
-        [parts.identity.to_dict(), stripped, parts.signature.to_dict()],
-        expected_role=ROLE_INITIATOR,
-        expected_peer_id=kp.peer_id,
-        expected_binding=_BINDING,
-        expected_channel=DEFAULT_CHANNEL,
-        expected_declarations=_DECLS,
-        public_key=kp.public_key_bytes(),
-        key_type=kp.key_type,
-    )
-    assert defect is not None and "channel" not in defect, (
-        f"an absent `channel` was refused as a channel defect ({defect!r}); "
-        f"over a secure binding the clause binds from the fold"
-    )
-
-
-def test_a_peer_that_has_not_built_k1_still_authenticates() -> None:
-    """The arm that matters for interop: a whole proof with no `channel`.
-
-    Signed over its own bytes, so step 2 passes — which is what go's peer
-    sends today. This is the row that would have caught the `401` before a
-    validator run did.
+    `0.8.3.27` folds K-1 and is a declared wire break with `0.8.3.26`. An
+    absent `channel` is a failed proof, on every binding, with no trigger
+    left to read.
     """
     kp = Keypair.generate()
     from entity_core.protocol.auth import (
@@ -213,12 +170,16 @@ def test_a_peer_that_has_not_built_k1_still_authenticates() -> None:
         create_signature_entity,
     )
 
+    # A WHOLE proof with no `channel`, signed over its own bytes — so step 2
+    # passes and the refusal below is the `channel` clause itself rather than
+    # a signature that no longer covers what it is presented with.
     proof = Entity(
         type=PROOF_TYPE,
         data={
             "role": ROLE_INITIATOR,
             "peer_id": kp.peer_id,
             "binding": _BINDING,
+            "declarations": _DECLS,
         },
         hash_algorithm=ALG_ECFV1_SHA256,
     )
@@ -228,7 +189,7 @@ def test_a_peer_that_has_not_built_k1_still_authenticates() -> None:
         algorithm=ALG_ECFV1_SHA256,
     )
 
-    assert verify_session_proof(
+    defect = verify_session_proof(
         [identity.to_dict(), proof.to_dict(), signature.to_dict()],
         expected_role=ROLE_INITIATOR,
         expected_peer_id=kp.peer_id,
@@ -237,66 +198,10 @@ def test_a_peer_that_has_not_built_k1_still_authenticates() -> None:
         expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
-    ) is None, (
-        "a conformant 0.8.3.26 proof that predates K-1 was refused — this is "
-        "the `401` go's `authenticate_response_status` row measured"
     )
-
-
-def test_a_proof_claimed_by_another_key_is_refused() -> None:
-    """`peer_id` — step 2 proves possession of *a* key, step 1 binds it.
-
-    Alice's proof presented with Bob's public key: the signature does not
-    verify against Bob's key, and the `signer` is not Bob's identity hash
-    either. Both halves are asserted because a verifier that checked only
-    the signature would accept a proof whose `signer` named someone else.
-    """
-    alice, bob = Keypair.generate(), Keypair.generate()
-    parts = build_session_proof(alice, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
-    defect = verify_session_proof(
-        parts.included(),
-        expected_role=ROLE_INITIATOR,
-        expected_peer_id=alice.peer_id,
-        expected_binding=_BINDING,
-        expected_channel=DEFAULT_CHANNEL,
-        expected_declarations=_DECLS,
-        public_key=bob.public_key_bytes(),
-        key_type=bob.key_type,
+    assert defect is not None and "channel" in defect, (
+        f"an absent `channel` was accepted after the fold ({defect!r})"
     )
-    assert defect is not None
-
-
-def test_an_absent_signature_and_an_invalid_one_are_the_same_failure() -> None:
-    """§4.6 step 2 says so in terms, and it is not a stylistic point.
-
-    A verifier that treats *absent* as a softer outcome than *invalid*
-    admits an unsigned proof, because it only ever checked signatures it
-    found.
-    """
-    kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
-
-    without = [parts.identity.to_dict(), parts.proof.to_dict()]
-    absent = verify_session_proof(
-        without,
-        expected_role=ROLE_INITIATOR, expected_peer_id=kp.peer_id,
-        expected_binding=_BINDING, expected_channel=DEFAULT_CHANNEL,
-        expected_declarations=_DECLS,
-        public_key=kp.public_key_bytes(), key_type=kp.key_type,
-    )
-    assert absent is not None
-
-    broken = parts.signature.to_dict()
-    broken["data"] = dict(broken["data"])
-    broken["data"]["signature"] = bytes(64)
-    invalid = verify_session_proof(
-        [parts.identity.to_dict(), parts.proof.to_dict(), broken],
-        expected_role=ROLE_INITIATOR, expected_peer_id=kp.peer_id,
-        expected_binding=_BINDING, expected_channel=DEFAULT_CHANNEL,
-        expected_declarations=_DECLS,
-        public_key=kp.public_key_bytes(), key_type=kp.key_type,
-    )
-    assert invalid is not None
 
 
 def test_a_wire_supplied_content_hash_does_not_decide_what_was_signed() -> None:

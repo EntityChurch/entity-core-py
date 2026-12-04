@@ -1,15 +1,15 @@
 """Noise's symmetric state, for `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`.
 
 Noise revision 34's `SymmetricState` and `CipherState`, specialized to the one
-suite core §4.0 registers: SHA-256 as `HASH`, ChaCha20-Poly1305 as the AEAD,
-X25519 as the DH, and ML-KEM-768 behind the `e1` / `ekem1` tokens that §4.0
-itself defines.
+suite `ENTITY-CHANNEL-ECS` §2 registers: SHA-256 as `HASH`,
+ChaCha20-Poly1305 as the AEAD, X25519 as the DH, and ML-KEM-768 behind the
+`e1` / `ekem1` tokens that §2 itself defines.
 
 .. rubric:: Why this is written here rather than taken from a library
 
 The KEM is a primitive and comes from one (`entity_core.crypto.mlkem`). This
-is **not** a primitive: it is the composition core §4.0 specifies, and §4.0
-*is the authority for it* — *"the Noise hybrid document is unofficial and
+is **not** a primitive: it is the composition `ENTITY-CHANNEL-ECS` §2
+specifies, and §2 *is the authority for it* — *"the Noise hybrid document is unofficial and
 names no KEM"*. There is no library whose `NNhfs` agrees with this text by
 construction, so the only thing that can establish agreement is the §9
 vectors, and those are checked against the implementation that reads the
@@ -24,7 +24,7 @@ specification. That is this file.
    and the two are not interchangeable.
 2. **`EncryptAndHash` with no key is the identity on the payload** and still
    mixes it into `h`. That is what carries `e1`'s 1,184-byte `ek` *in the
-   clear, into `h`* — §4.0 says so in those words — and it is why `M1` is
+   clear, into `h`* — ECS §2 says so in those words — and it is why `M1` is
    exactly 1,216 bytes rather than 1,232.
 3. **ChaChaPoly's nonce is 4 zero bytes then the counter little-endian.**
    Noise's own encoding, not the AEAD's natural order; a big-endian counter
@@ -55,14 +55,14 @@ __all__ = [
 HASHLEN = 32
 #: A `CipherState` refuses at `2⁶⁴ − 1`: *"sealing or opening at nonce
 #: 2⁶⁴ − 1 fails, so a peer closes a session before a nonce reaches it"*
-#: (§4.0 *Transport messages*).
+#: (`ENTITY-CHANNEL-ECS` §3).
 MAX_NONCE = 2**64 - 1
 
 
 class NoiseError(Exception):
     """A handshake or transport-message failure.
 
-    §4.0's disposition for every one of these is the same — **end the
+    ECS §2's disposition for every one of these is the same — **end the
     session with no byte sent** — because *"nothing the receiver could send
     would be authenticated as an answer."*
     """
@@ -109,7 +109,7 @@ class CipherState:
     """Noise's `CipherState` — a key and a per-direction message counter.
 
     Used both inside the handshake (where the AD is `h`) and afterwards for
-    transport messages (where §4.0 says the AD is **empty**).
+    transport messages (where ECS §3 says the AD is **empty**).
     """
 
     key: bytes | None = None
@@ -124,7 +124,7 @@ class CipherState:
         if self.n > MAX_NONCE:
             raise NoiseError(
                 "nonce space exhausted: a session is closed before a nonce "
-                "reaches 2⁶⁴ − 1 (§4.0)",
+                "reaches 2⁶⁴ − 1 (ECS §3)",
             )
         out = ChaCha20Poly1305(self.key).encrypt(
             chacha_nonce(self.n), plaintext, ad or None,
@@ -138,7 +138,7 @@ class CipherState:
         if self.n > MAX_NONCE:
             raise NoiseError(
                 "nonce space exhausted: a session is closed before a nonce "
-                "reaches 2⁶⁴ − 1 (§4.0)",
+                "reaches 2⁶⁴ − 1 (ECS §3)",
             )
         try:
             out = ChaCha20Poly1305(self.key).decrypt(
@@ -205,7 +205,7 @@ class SymmetricState:
         """`Split()` — the two transport cipher states.
 
         The first is the **initiator's sending** key and the second the
-        responder's; each end swaps them according to its own role. §4.0:
+        responder's; each end swaps them according to its own role. ECS §2:
         *"after the handshake each side holds two cipher states and the
         session's binding."*
         """

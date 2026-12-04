@@ -21,6 +21,24 @@ from entity_core.handlers.context import HandlerContext
 from entity_handlers._common import error_response
 
 
+def _forward_refusal(result) -> dict:
+    """An upstream refusal, forwarded with its own `code` and message (§3.3).
+
+    ⚠ **Forwarded, never minted.** When the sub-handler's refusal entity is
+    available it is passed through unchanged, which is the only form that
+    makes no claim of its own. The `error_response` fall-back is for a
+    refusal that carried neither — and it says `upstream_refused` rather
+    than guessing a code, because *"a default is a decision"*.
+    """
+    if isinstance(result.result, dict) and result.result.get("data"):
+        return {"status": result.status, "result": result.result}
+    return error_response(
+        result.status,
+        result.code or "upstream_refused",
+        result.error or "the sub-dispatched handler refused without a message",
+    )
+
+
 async def storage_handler(
     path: str,
     operation: str,
@@ -41,16 +59,27 @@ async def storage_handler(
     Returns:
         Response dictionary with status and result.
 
-    .. note:: The three ``if not result.ok`` arms below forward an upstream
-       status with a bare ``{"error": message}`` body and **no** ``code``.
-       They are left as-is deliberately: ``ExecuteResult`` (``handlers/
-       context.py``) carries ``status``, ``result`` and ``error`` and **drops
-       ``result.data.code``**, so an in-process sub-dispatch cannot forward the
-       code the sub-handler emitted. Minting one here would fabricate a claim
-       about a refusal this handler did not make — the ``connect_refusal``
-       lesson (*a default is a decision; the correct decision is not always the
-       correct value*). Filed as SA-PY-34; the fix is to plumb ``code`` through
-       ``ExecuteResult``, which is 13 construction sites and a separate change.
+    .. note:: ⭐ **`SA-PY-34` is CLOSED, and the arms below now forward the
+       sub-handler's own `code`.** They used to forward a bare
+       ``{"error": message}`` with **no** ``code``, deliberately: the note
+       here said ``ExecuteResult`` *"drops ``result.data.code``, so an
+       in-process sub-dispatch cannot forward the code the sub-handler
+       emitted"*, and minting one would fabricate a claim about a refusal
+       this handler did not make.
+
+       The premise stopped being true. ``ExecuteResult`` gained ``code``
+       (arch ``2026-10-01-d`` §4.3), and the internal-dispatch choke point
+       now fills it from the refusal entity — so the code is **available**
+       and forwarding it is reporting rather than minting.
+
+       ⛔ **And the old behaviour was worse than codeless.** ``result.error``
+       was also ``None``, because the message lives inside the refusal
+       entity too — so these arms answered ``{"error": None}``: no code, no
+       message, nothing. go's ``session_amend_f128_resource_admission_first``
+       read it as *"404/<no-code-field; raw=map[error:<nil>]>"* and its
+       **control** failed, which made an unrelated ordering row
+       unmeasurable. A dropped field is not only a missing diagnostic; it
+       takes other checks down with it.
     """
     # Per §3.4, params arrives as an entity envelope on the wire. Extract
     # the payload (same shim all handlers use).
@@ -60,7 +89,7 @@ async def storage_handler(
         # Delegate to tree handler
         result = await ctx.execute("system/tree", "get", {"path": path})
         if not result.ok:
-            return {"status": result.status, "result": {"error": result.error}}
+            return _forward_refusal(result)
         return {"status": result.status, "result": result.result}
 
     if operation == "write" or operation == "put":
@@ -73,7 +102,7 @@ async def storage_handler(
         # Delegate to tree handler
         result = await ctx.execute("system/tree", "put", {"path": path, "entity": entity_data})
         if not result.ok:
-            return {"status": result.status, "result": {"error": result.error}}
+            return _forward_refusal(result)
 
         # Extract hash and uri from tree handler response
         put_result = result.result or {}
@@ -91,7 +120,7 @@ async def storage_handler(
         list_path = path if path.endswith("/") else path + "/"
         result = await ctx.execute("system/tree", "get", {"path": list_path})
         if not result.ok:
-            return {"status": result.status, "result": {"error": result.error}}
+            return _forward_refusal(result)
 
         # Extract URIs from listing entries
         listing = result.result or {}
@@ -117,7 +146,7 @@ async def storage_handler(
         # Delete by putting null
         result = await ctx.execute("system/tree", "put", {"path": path, "entity": None})
         if not result.ok:
-            return {"status": result.status, "result": {"error": result.error}}
+            return _forward_refusal(result)
 
         return {"status": 200, "result": {"removed": removed_entity}}
 
