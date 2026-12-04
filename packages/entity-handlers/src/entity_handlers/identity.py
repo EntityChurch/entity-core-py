@@ -93,7 +93,9 @@ from entity_handlers._common import (
 )
 from entity_handlers.attestation import (
     ATTESTATION_TYPE,
+    DEFAULT_MAX_DEPTH,
     KIND_REVOCATION,
+    default_admissible,
     find_attestations_by,
     find_attestations_targeting,
     find_attestations_with_kind,
@@ -189,7 +191,9 @@ EVENTS_ROOT = "system/identity/events"
 # Phase-2 handler ids per the §6.3 dispatch table (Rev 3 PI-5). Stable
 # strings: contracts naming them appear in the events stream and SHOULD
 # survive across impls.
-HANDLER_ID_MAYBE_ISSUE_LOCAL_CAP = "maybe_issue_local_cap"
+# ⛔ `maybe_issue_local_cap` — §6.3's `(identity-cert, agent)` row — is
+# retired (repair set §7.13 item 2, cut G G-4): no text says what such a cap
+# grants, to whom, or when, and nothing here ever issued one.
 HANDLER_ID_MAYBE_ISSUE_LOCAL_CONTROLLER_CAP = "maybe_issue_local_controller_cap"
 HANDLER_ID_MAYBE_UPDATE_IDENTIFIER_HANDLE = "maybe_update_identifier_handle"
 HANDLER_ID_HANDLE_DUAL_SIG_HANDOFF = "handle_dual_sig_handoff"
@@ -584,6 +588,236 @@ def identity_confers_function(
     return False
 
 
+class _Holder:
+    """One head of a rotation road (repair set §7.12 rule 1): the statement
+    that makes its `attested` key hold the function now, and its road back
+    to the root, head first."""
+
+    __slots__ = ("statement", "road")
+
+    def __init__(self, statement: Entity, road: tuple[Entity, ...]) -> None:
+        self.statement = statement
+        self.road = road
+
+    @property
+    def key(self) -> bytes | None:
+        return _normalize_hash(self.statement.data.get("attested"))
+
+
+class _Roads:
+    """One walk's result: its heads, and every counted statement on a road —
+    heads and links."""
+
+    __slots__ = ("heads", "counted")
+
+    def __init__(self) -> None:
+        self.heads: list[_Holder] = []
+        self.counted: list[Entity] = []
+
+    def holder_keys(self) -> set[bytes]:
+        return {h.key for h in self.heads if h.key is not None}
+
+    def road_keys(self) -> set[bytes]:
+        """Every key a counted statement names. A link's key still signs what
+        it signed (§4.3), so these are the keys a binding may chain to."""
+        out: set[bytes] = set()
+        for s in self.counted:
+            k = _normalize_hash(s.data.get("attested"))
+            if k is not None:
+                out.add(k)
+        return out
+
+    def is_head(self, att: Entity) -> bool:
+        h = att.compute_hash()
+        return any(x.statement.compute_hash() == h for x in self.heads)
+
+    def is_counted(self, att: Entity) -> bool:
+        h = att.compute_hash()
+        return any(s.compute_hash() == h for s in self.counted)
+
+
+def _handoffs_of(s: Entity, ctx: HandlerContext) -> list[Entity]:
+    """§7.12 rule 1's *next step* from ``s``: a handoff whose `target_cert` is
+    ``s``, found through the `attesting` index — its `attesting` is ``s``'s
+    `attested` (§4.3). `find_attestations_by`, never `_targeting` (rule 2)."""
+    key = _normalize_hash(s.data.get("attested"))
+    if key is None:
+        return []
+    s_hash = s.compute_hash()
+    return find_attestations_by(
+        key,
+        lambda a, _c: (
+            (a.data.get("properties") or {}).get("kind") == KIND_ROTATION_HANDOFF
+            and _normalize_hash(
+                (a.data.get("properties") or {}).get("target_cert"),
+            ) == s_hash
+        ),
+        ctx,
+    )
+
+
+def _function_holders(
+    quorum_id: bytes, function_name: str, ctx: HandlerContext,
+    *, as_of: int | None = None,
+) -> _Roads:
+    """Repair set §7.12 `[MUST]` — **the holders of a function under a quorum
+    are the heads of its rotation roads**, defined once (G-1).
+
+    A **root** is a statement whose `attesting` is the quorum and that confers
+    the function: an `identity-cert` or an `identity-rotation-recovery`. A
+    **next step** from S is a handoff of S. A statement **counts** when
+    identity's `admissible` holds for it, it is live under that admissible,
+    and it is not ended. The holders are the counted statements reached from a
+    counted root by counted next steps that have no counted next step
+    themselves; a statement with one is a link.
+
+    ⛔ **Every reader of *"who holds controller under Q now"* asked for Q's
+    own statements, and a handoff's `attesting` is the old key** — so no
+    reader here ever saw one. After a graceful roll the new key held no cap,
+    was not the resolved controller and was not anchored, while the old key
+    kept all three with no end but time.
+
+    ⚠ **A road past `max_depth` yields no holder** (ATTESTATION §9.1): a head
+    past the bound is not known to be one.
+    """
+    out = _Roads()
+    admissible = _identity_admissible(ctx)
+    seen: set[bytes] = set()
+
+    def counts(s: Entity) -> bool:
+        # ⛔ **Not ended is item 57's and §5.1's, and both were live here.**
+        # Without it the walk found BOTH a recovered cert and its recovery, and
+        # the lowest-hash tie-break answered the **compromised key** whenever
+        # the target sorted first; and a retired cert was enumerated by the
+        # next `:configure`, which **minted its cap again**. A revocation the
+        # next ordinary operation undoes is not a revocation.
+        return (
+            admissible(s)
+            and is_attestation_live(s, ctx, as_of=as_of, admissible=admissible)
+            and not _ended_under(s, ctx)
+        )
+
+    def walk(road: tuple[Entity, ...]) -> None:
+        s = road[0]
+        out.counted.append(s)
+        nxt = []
+        for n in _handoffs_of(s, ctx):
+            nh = n.compute_hash()
+            if nh in seen or not counts(n):
+                continue
+            seen.add(nh)
+            nxt.append(n)
+        if not nxt:
+            out.heads.append(_Holder(s, road))
+            return
+        if len(road) >= DEFAULT_MAX_DEPTH:
+            return
+        for n in nxt:
+            walk((n, *road))
+
+    roots = find_attestations_by(
+        quorum_id,
+        lambda a, c: (
+            (a.data.get("properties") or {}).get("kind")
+            in (KIND_IDENTITY_CERT, KIND_ROTATION_RECOVERY)
+            and identity_confers_function(a, function_name, c)
+        ),
+        ctx,
+    )
+    for root in roots:
+        rh = root.compute_hash()
+        if rh in seen or not counts(root):
+            continue
+        seen.add(rh)
+        walk((root,))
+    return out
+
+
+def _controller_holders(quorum_id: bytes, ctx: HandlerContext) -> _Roads:
+    """The set every reader of §7.12 rule 2 reads for `controller`, now."""
+    return _function_holders(quorum_id, FUNCTION_CONTROLLER, ctx)
+
+
+def _handoff_verifies(h: Entity, ctx: HandlerContext) -> bool:
+    """A handoff, judged without `lifecycle_applies`: shape, item 55's
+    `attesting == target.attested`, and the dual signature.
+
+    ⛔⛔ **Two readers need this and must NOT use identity's `admissible`.**
+    `admissible` runs `lifecycle_applies`, which refuses a handoff whose target
+    is ended — so after a recovery of C, `admissible` no longer reaches the
+    handoffs descending from C, and the cascade that has to end their keys
+    (§7.11 rule 2 amended) would find none. And the anchor's certified check
+    is *called from* `lifecycle_applies`, so walking handoffs there through
+    `admissible` recurses: handoff → its target's recovery → the anchor → the
+    certified check → the handoff.
+    """
+    if not _identity_structure_ok(h):
+        return False
+    if (h.data.get("properties") or {}).get("kind") != KIND_ROTATION_HANDOFF:
+        return False
+    target = lookup_target_cert(h, ctx)
+    if target is None:
+        return False
+    old_key = _normalize_hash(target.data.get("attested"))
+    new_key = _normalize_hash(h.data.get("attested"))
+    if old_key is None or new_key is None:
+        return False
+    if _normalize_hash(h.data.get("attesting")) != old_key:
+        return False
+    return verify_specific_signer(h, old_key, ctx) and verify_specific_signer(
+        h, new_key, ctx,
+    )
+
+
+def _descendant_keys(s: Entity, ctx: HandlerContext) -> list[bytes]:
+    """``s``'s `attested`, then every key a handoff descending from ``s``
+    names: the keys an ending of ``s`` ends as holders (§3.6
+    `identity_is_ended`, §7.11 rule 2 amended). The handoffs are ended, so
+    their liveness is not asked — only that they verify."""
+    keys: list[bytes] = []
+    first = _normalize_hash(s.data.get("attested"))
+    if first is not None:
+        keys.append(first)
+    seen = {s.compute_hash()}
+    frontier = [s]
+    for _ in range(DEFAULT_MAX_DEPTH):
+        if not frontier:
+            break
+        nxt: list[Entity] = []
+        for f in frontier:
+            for n in _handoffs_of(f, ctx):
+                nh = n.compute_hash()
+                if nh in seen or not _handoff_verifies(n, ctx):
+                    continue
+                seen.add(nh)
+                k = _normalize_hash(n.data.get("attested"))
+                if k is not None and k not in keys:
+                    keys.append(k)
+                nxt.append(n)
+        frontier = nxt
+    return keys
+
+
+def _road_root(s: Entity, ctx: HandlerContext) -> Entity | None:
+    """The root of the road ``s`` is on: ``s`` itself, or the first statement
+    that is not a handoff, followed back through `target_cert`."""
+    current = s
+    seen: set[bytes] = set()
+    for _ in range(DEFAULT_MAX_DEPTH):
+        props = current.data.get("properties") or {}
+        if props.get("kind") != KIND_ROTATION_HANDOFF:
+            return current
+        h = current.compute_hash()
+        if h in seen:
+            return None
+        seen.add(h)
+        nxt = lookup_target_cert(current, ctx)
+        if nxt is None or nxt.type != ATTESTATION_TYPE:
+            return None
+        current = nxt
+    return None
+
+
 def walk_cert_chain_to_current_controller(
     quorum_id: bytes, ctx: HandlerContext,
     *, as_of: int | None = None,
@@ -613,30 +847,18 @@ def walk_cert_chain_to_current_controller(
     genuine controller cert. Identity's narrowing is steps 1 and 4 of
     `identity_verify_cert` — structure, then the topology-appropriate
     signature, which is K-of-N for a quorum (item 18).
+
+    ⭐ **Cut G: it reads the holders** (§7.12 rule 2), the lowest
+    `content_hash` among them, so a handoff moves the resolved controller. The
+    three filters above — admissible, live at `as_of`, not ended (item 57) —
+    are `_function_holders`' *counts*, applied to every statement on a road.
     """
-    admissible = _identity_admissible(ctx)
-    candidates = find_attestations_by(
-        quorum_id,
-        lambda a, c: identity_confers_function(a, FUNCTION_CONTROLLER, c),
-        ctx,
-    )
-    live = [
-        c for c in candidates
-        if admissible(c)
-        and is_attestation_live(c, ctx, as_of=as_of, admissible=admissible)
-        # ⛔ **Item 57: a retired cert, and a cert a recovery replaced, is not
-        # a candidate.** Without this the walk found BOTH the recovered cert
-        # and the recovery, and the lowest-hash tie-break below answered the
-        # **compromised key** about half the time — deterministically whenever
-        # the target sorted first. §9.6 already promised the compromised key's
-        # attestations stop being authoritative; no rule made it so.
-        and not _ended_under(c, ctx)
-    ]
-    if not live:
+    heads = _function_holders(
+        quorum_id, FUNCTION_CONTROLLER, ctx, as_of=as_of,
+    ).heads
+    if not heads:
         return None
-    if len(live) == 1:
-        return live[0]
-    return min(live, key=lambda c: c.compute_hash())
+    return min((h.statement for h in heads), key=lambda c: c.compute_hash())
 
 
 def resolve_controller_for_grants(
@@ -2235,53 +2457,28 @@ def _validate_bindings_structural(
 
 def _enumerate_live_controller_certs(
     trusts_quorum: bytes, ctx: HandlerContext,
-) -> tuple[list[Entity], set[bytes]]:
-    """V7 PI-2 phase 2 (Rev 3): enumerate live + non-superseded top-level
-    controller certs targeting `trusts_quorum`. Returns (certs, set of
-    `attested` hashes — the controller-peer-ids).
+) -> _Roads:
+    """V7 PI-2 phase 2: the holders of `controller` under `trusts_quorum`
+    (repair set §7.12 rule 2), and every counted statement on their roads.
 
-    Used by both `:configure` (cap issuance) and `:revoke_attestation`
-    cascade (PI-13) for live-state queries.
+    Used by `:configure` (cap issuance and the binding check) and by §6.3's
+    arrival mint (§7.11 rule 1), so the two mint for one set.
 
     ⛔ **This one issues capabilities, so *live* was not enough** (item 15).
-    `:configure` mints a local peer→controller cap for every entry here; an
+    `:configure` mints a local peer→controller cap for every head here; an
     unsigned `{attesting: trusts_quorum, function: controller}` therefore
-    minted a real capability for a key nobody vouched for. It is also the set
-    `_validate_bindings_against_live_controllers` tests a binding against,
-    which is go's binding-checker row
-    (`TestBindingCheckerCountsOnlyVerifiedCerts`): one unsigned cert re-bound a
-    grantee whose agent cert had been revoked.
+    minted a real capability for a key nobody vouched for. `admissible` is
+    `_function_holders`' first test.
+
+    ⛔ **Cut G: it read Q's own statements only** (go `-10-c` §2 G-1), so a
+    handoff — whose `attesting` is the old key — was never enumerated:
+    `configure` after a graceful roll minted for the old key and not the new.
+
+    ⚠ **The binding check reads the ROAD keys, not the heads** (go `-10-c` §3).
+    A handoff leaves the certs its old key signed verifying (§4.3), so an agent
+    cert chaining to a link is not `binding_controller_not_live`.
     """
-    certs: list[Entity] = []
-    live_controllers: set[bytes] = set()
-    admissible = _identity_admissible(ctx)
-    candidates = find_attestations_by(
-        trusts_quorum,
-        lambda a, c: identity_confers_function(a, FUNCTION_CONTROLLER, c),
-        ctx,
-    )
-    for cert in candidates:
-        if not admissible(cert):
-            continue
-        if not is_attestation_live(cert, ctx, admissible=admissible):
-            continue
-        # ⛔ **`enumerate_live_*` is the site §5.1 names in terms** — *"retiring
-        # a cert MUST update both indexes such that subsequent
-        # `enumerate_live_*` walks no longer return the retired cert as live"* —
-        # **and nothing here read a retirement.** `process_attestation` revoked
-        # the peer→controller cap when the retirement arrived, and the next
-        # `:configure` enumerated the retired cert and **minted the cap
-        # again**. A revocation that the next ordinary operation undoes is not a
-        # revocation. go found the same at its own seat and asked each seat to
-        # check; item 57 extends it to an applied recovery's target.
-        if _ended_under(cert, ctx):
-            continue
-        controller_hash = _normalize_hash(cert.data.get("attested"))
-        if controller_hash is None:
-            continue
-        certs.append(cert)
-        live_controllers.add(controller_hash)
-    return certs, live_controllers
+    return _controller_holders(trusts_quorum, ctx)
 
 
 def _validate_bindings_against_live_controllers(
@@ -2358,32 +2555,38 @@ def _peer_config_expiry(config: Entity) -> int | None:
 
 
 def _controller_cap_expiry(
-    record: int | None, live_certs: list[Entity], key: bytes,
+    record: int | None, heads: list[_Holder], key: bytes,
 ) -> int | None:
-    """Repair set §7.10: a controller cap ends no later than its record and no
-    later than the certs it was issued for.
+    """Repair set §7.10 (amended after cut F): a controller cap ends no later
+    than its record, and no later than the roads of the holders it stands for.
 
-    One cap stands for every live statement conferring `controller` on ``key``
-    (phase 4's de-duplication), so the **latest** of their `expires_at` bounds
-    it, and a statement with none imposes none. ``None`` is no bound.
+    A holder's bound is the **earliest** `expires_at` on its road back to the
+    root — a link that expires fails the chain, so the key stops holding then.
+    For a top-level cert or a recovery the road is the statement itself; for a
+    handoff it includes the cert it rotated (G-3). One cap stands for every
+    holder statement of ``key`` (phase 4's de-duplication), so the **latest**
+    of their bounds bounds it, and a road with none imposes none. ``None`` is
+    no bound.
 
     ⛔ **The cap took its `expires_at` from the record only** (go `-09-k` §3,
-    F-1). A cap minted as the peer's own act has none, so it stayed
-    presentable after the identity's own statement of when the key's
-    authority ends — the one end of a controller's three that never reached
-    its cap.
+    F-1), and then, until cut G, from the head statement only — so a handoff's
+    cap outlived the cert it rotated.
     """
-    cert: int | None = None
-    for c in live_certs:
-        if _normalize_hash(c.data.get("attested")) != key:
+    bound: int | None = None
+    for holder in heads:
+        if holder.key != key:
             continue
-        expires_at = c.data.get("expires_at")
-        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        road: int | None = None
+        for s in holder.road:
+            expires_at = s.data.get("expires_at")
+            if isinstance(expires_at, int) and not isinstance(expires_at, bool):
+                road = expires_at if road is None else min(road, expires_at)
+        if road is None:
             return record
-        cert = expires_at if cert is None else max(cert, expires_at)
-    if cert is None or (record is not None and record <= cert):
+        bound = road if bound is None else max(bound, road)
+    if bound is None or (record is not None and record <= bound):
         return record
-    return cert
+    return bound
 
 
 def _load_peer_config(ctx: HandlerContext) -> Entity | None:
@@ -3141,8 +3344,21 @@ def _handle_belongs_to_quorum(
     *against this cache*, so admitting one as evidence of whose the handle is
     would let Qm's recovery seed the anchor that validates Qm's recovery. The
     kind test keeps the evidence strictly older than the statement it anchors.
+
+    ⭐ **Cut G: a handle on any of those certs' rotation roads is Q's**
+    (repair set §7.12 rule 2, *"`identity_anchor_for`'s certified check"*).
+    A handoff moves the function, so after k1 → k2 the agent's anchor for k2
+    is Q — without it Q's recovery naming k2 found no anchor at the
+    identity's own agents and was refused. Links count as well as heads: a
+    link's key still signs what it signed (§4.3).
+
+    ⛔ **The handoffs are judged by :func:`_handoff_verifies` under the
+    SUBSTRATE's liveness (`default_admissible`), and no ended test is asked** (go's reading, `-10-c` §5 item 2).
+    This function is called from `lifecycle_applies`; identity's `admissible`
+    and `_ended_under` both call back into it, and the loop has no bound.
     """
     admissible = _identity_admissible(ctx)
+    roots: list[Entity] = []
     for cert in find_attestations_by(
         quorum_id,
         lambda a, _c: (
@@ -3152,14 +3368,36 @@ def _handle_belongs_to_quorum(
         ),
         ctx,
     ):
-        if _normalize_hash(cert.data.get("attested")) != handle:
-            continue
         # Verified as the quorum's statement (item 26), then live (§4.3).
         if not admissible(cert):
             continue
         if not is_attestation_live(cert, ctx, admissible=admissible):
             continue
-        return True
+        if _normalize_hash(cert.data.get("attested")) == handle:
+            return True
+        roots.append(cert)
+
+    seen = {r.compute_hash() for r in roots}
+    frontier = roots
+    substrate = default_admissible(ctx)
+    for _ in range(DEFAULT_MAX_DEPTH):
+        if not frontier:
+            break
+        nxt: list[Entity] = []
+        for s in frontier:
+            for h in _handoffs_of(s, ctx):
+                hh = h.compute_hash()
+                if hh in seen:
+                    continue
+                seen.add(hh)
+                if not _handoff_verifies(h, ctx):
+                    continue
+                if not is_attestation_live(h, ctx, admissible=substrate):
+                    continue
+                if _normalize_hash(h.data.get("attested")) == handle:
+                    return True
+                nxt.append(h)
+        frontier = nxt
     return False
 
 
@@ -3399,26 +3637,24 @@ def _maybe_issue_local_controller_cap(
     att: Entity, ctx: HandlerContext, *, operation: str,
 ) -> None:
     """§6.3's `maybe_issue_local_controller_cap`, and repair set §7.11 rule 1
-    says when the *maybe* holds: **exactly when `configure`'s phase 2 would
-    mint**. ``att`` must be one of the statements
-    :func:`_enumerate_live_controller_certs` returns under this peer's
-    `trusts_quorum` — a top-level controller cert or a recovery of one,
-    admissible, live, not ended.
+    (amended) says when the *maybe* holds: **when ``att`` makes its `attested`
+    key a holder of `controller` under this peer's `trusts_quorum`** (§7.12) —
+    ``att`` is a head of :func:`_enumerate_live_controller_certs`. That covers
+    all three statements that confer it: a top-level controller cert, a
+    recovery of one, and a handoff (§7.12 rule 3).
 
     ⛔ **This asked only whether `attesting` was *a* quorum in the local tree**
     (go `-09-k` §1, driven at py `51cf6bc`). Phase 1 verifies a cert over its
     own quorum, so a contact's public controller cert, synced in with its
-    quorum, was minted **this** peer's `controller_grants`. Landed §3.2's
-    `resolve_controller_for_grants` (*"attesting == trusted_quorum_id"*) never
-    allowed it. go and rust minted nothing.
+    quorum, was minted **this** peer's `controller_grants`. A head of this
+    peer's anchor's roads is under its anchor by construction, which is why
+    no `attesting` test stands here any more: a handoff's `attesting` is a key.
     """
     config = _load_peer_config(ctx)
     if config is None:
         return
     trusts_quorum = _normalize_hash(config.data.get("trusts_quorum"))
     if trusts_quorum is None:
-        return
-    if _normalize_hash(att.data.get("attesting")) != trusts_quorum:
         return
     # Repair set §7.6 rule 3: a record whose link is dead mints nothing.
     if not _peer_config_mints(config, ctx):
@@ -3427,8 +3663,8 @@ def _maybe_issue_local_controller_cap(
     if not isinstance(grants, list) or not grants:
         return
     att_hash = att.compute_hash()
-    live_certs, _ = _enumerate_live_controller_certs(trusts_quorum, ctx)
-    if not any(c.compute_hash() == att_hash for c in live_certs):
+    holders = _enumerate_live_controller_certs(trusts_quorum, ctx)
+    if not holders.is_head(att):
         return
     controller_hash = _normalize_hash(att.data.get("attested"))
     if controller_hash is None:
@@ -3438,7 +3674,7 @@ def _maybe_issue_local_controller_cap(
         _issue_local_peer_to_controller_cap(
             ctx, controller_hash, grants, operation=operation,
             expires_at=_controller_cap_expiry(
-                _peer_config_expiry(config), live_certs, controller_hash,
+                _peer_config_expiry(config), holders.heads, controller_hash,
             ),
             link=(
                 bytes(minted_under)
@@ -3483,39 +3719,114 @@ def _revoke_local_caps_for_key(
         )
 
 
+def _anchor_trusts(ctx: HandlerContext) -> bytes | None:
+    config = _load_peer_config(ctx)
+    if config is None:
+        return None
+    return _normalize_hash(config.data.get("trusts_quorum"))
+
+
+def _end_holders_of(
+    ended: Entity, ctx: HandlerContext, *, att: Entity, operation: str,
+) -> None:
+    """Repair set §7.11 rule 2 (amended after cut F): an ending of ``ended``
+    — a recovery, a retirement or a revocation — **ends every handoff
+    descending from it too**, and marks the caps of each key it ends.
+
+    Two conditions, each from the amendment's text:
+
+    - **Under this peer's anchor only.** The road ``ended`` is on must root
+      at `trusts_quorum` — the mint's own condition. A contact's ending moves
+      a contacts entry (§9.4) and ends no capability here.
+    - **A key still holding `controller` by another holder statement there
+      keeps its cap**, since the cap is per key (phase 3's de-duplication).
+      Read after the ending is in place, so the ended road is already gone
+      from the holders.
+
+    ⛔ **A recovery, retirement or revocation marked the target's own key
+    only**, so after a handoff C → k2 an ending of C left k2 — the key C's
+    authority had moved to — holding its cap (go `-10-c` §4,
+    `…a_recovery_after_a_handoff_ends_the_new_keys_cap`).
+    """
+    for key in _keys_an_ending_ends(ended, ctx):
+        _revoke_local_caps_for_key(ctx, key, att=att, operation=operation)
+
+
+def _keys_an_ending_ends(ended: Entity, ctx: HandlerContext) -> list[bytes]:
+    """The keys whose caps an ending of ``ended`` marks — one answer for the
+    arrival effects and for `revoke_attestation`'s cascade (§6.4)."""
+    trusts_quorum = _anchor_trusts(ctx)
+    if trusts_quorum is None:
+        return []
+    if not identity_confers_function(ended, FUNCTION_CONTROLLER, ctx):
+        return []
+    root = _road_root(ended, ctx)
+    if root is None or _normalize_hash(root.data.get("attesting")) != trusts_quorum:
+        return []
+    still = _enumerate_live_controller_certs(trusts_quorum, ctx).holder_keys()
+    return [k for k in _descendant_keys(ended, ctx) if k not in still]
+
+
 def _revoke_local_caps_for_recovered(
     att: Entity, ctx: HandlerContext, *, operation: str,
 ) -> None:
     """Repair set §7.11 rule 2: a recovery is the claim that the superseded
-    key is compromised, so it ends every cap this peer granted that key.
+    key is compromised, so it ends every cap this peer granted that key — and,
+    amended after cut F, every key a handoff descending from its target names.
 
-    Only a recovery **of a controller of this peer's anchor** reaches the
-    caps — `attesting == trusts_quorum`, the mint's own condition, because a
-    controller cap is this peer's grant to a live controller of its anchor. A
-    contact's recovery ends nothing here (go's reading, `-09-k` §3, given to
-    arch to confirm).
+    Only a recovery **by this peer's anchor** reaches the caps
+    (`attesting == trusts_quorum`), and :func:`_end_holders_of` asks the same
+    of the target's road. A contact's recovery ends nothing here.
 
     ⛔ **A recovery only moved the handle cache** (go `-09-k` §5, F-3): the
     compromised key's cap stayed presentable — measured over the wire at py
     `51cf6bc`, K_C still 200.
     """
-    config = _load_peer_config(ctx)
-    if config is None:
-        return
-    trusts_quorum = _normalize_hash(config.data.get("trusts_quorum"))
+    trusts_quorum = _anchor_trusts(ctx)
     if (
         trusts_quorum is None
         or _normalize_hash(att.data.get("attesting")) != trusts_quorum
-        or not identity_confers_function(att, FUNCTION_CONTROLLER, ctx)
     ):
         return
     target = lookup_target_cert(att, ctx)
     if target is None:
         return
-    superseded = _normalize_hash(target.data.get("attested"))
-    if superseded is None or superseded == _normalize_hash(att.data.get("attested")):
+    _end_holders_of(target, ctx, att=att, operation=operation)
+
+
+def _apply_handoff_effects(
+    att: Entity, ctx: HandlerContext, *, operation: str,
+) -> None:
+    """Repair set §7.12 rule 3 `[MUST]` — **a handoff's arrival, and its local
+    create, have the effects of a controller statement** (G-2):
+
+    1. `revoke_local_caps_for_attested` for its `attesting` key, when that key
+       no longer holds `controller` by any holder statement under
+       `trusts_quorum` (§7.11 rule 2);
+    2. `maybe_issue_local_controller_cap` for its `attested` key, when that
+       key is now a holder there.
+
+    Both are judged under this peer's anchor: a handoff that is not a counted
+    statement on one of `trusts_quorum`'s roads — a contact's — does neither.
+    The old key is marked first, so the cap the new key is minted is never
+    one the cascade reaches.
+
+    ⛔ **A handoff had no capability effect at all**, at any seat (go `-10-c`
+    §4): after a graceful roll the new key held nothing and the old key kept
+    its cap, with no end but time.
+    """
+    trusts_quorum = _anchor_trusts(ctx)
+    if trusts_quorum is None:
         return
-    _revoke_local_caps_for_key(ctx, superseded, att=att, operation=operation)
+    if not identity_confers_function(att, FUNCTION_CONTROLLER, ctx):
+        return
+    holders = _enumerate_live_controller_certs(trusts_quorum, ctx)
+    if not holders.is_counted(att):
+        return
+    old_key = _normalize_hash(att.data.get("attesting"))
+    if old_key is not None and old_key not in holders.holder_keys():
+        _revoke_local_caps_for_key(ctx, old_key, att=att, operation=operation)
+    _maybe_issue_local_controller_cap(att, ctx, operation=operation)
 
 
 def _apply_post_validation_side_effects(
@@ -3600,14 +3911,18 @@ def _apply_post_validation_side_effects(
                     operation=operation,
                 )
         # (identity-rotation-recovery, *) → revoke_local_caps_for_attested
-        # for the superseded key, then maybe_issue_local_controller_cap for
-        # the new one (repair set §7.11 rules 1 and 2). Both are local cap
-        # effects, and neither's failure stops the other (PI-5). The old key
-        # is marked first, so the cap the new key is minted is never one the
-        # cascade reaches.
+        # for the superseded key and every key handed off from it, then
+        # maybe_issue_local_controller_cap for the new one (repair set §7.11
+        # rules 1 and 2, amended). Both are local cap effects, and neither's
+        # failure stops the other (PI-5). The old keys are marked first, so
+        # the cap the new key is minted is never one the cascade reaches.
         if caps and kind == KIND_ROTATION_RECOVERY:
             _revoke_local_caps_for_recovered(att, ctx, operation=operation)
             _maybe_issue_local_controller_cap(att, ctx, operation=operation)
+        # (identity-rotation-handoff, *) → the effects of a controller
+        # statement (§7.12 rule 3, G-2).
+        if caps and kind == KIND_ROTATION_HANDOFF:
+            _apply_handoff_effects(att, ctx, operation=operation)
         return
 
     if kind == KIND_RETIREMENT:
@@ -3615,21 +3930,16 @@ def _apply_post_validation_side_effects(
         # other local cap effect, and the one with **no compensating
         # action** — nothing un-revokes a cap — so deferring it to the fixed
         # point matters more here than for the issue above.
+        #
+        # ⭐ Amended after cut F: it ends every handoff descending from its
+        # target too, under this peer's anchor, sparing a key that still
+        # holds (§7.11 rule 2) — :func:`_end_holders_of`.
         if not caps:
             return
         target = lookup_target_cert(att, ctx)
         if target is None:
             return
-        target_props = target.data.get("properties") or {}
-        if (
-            target_props.get("kind") != KIND_IDENTITY_CERT
-            or target_props.get("function") != FUNCTION_CONTROLLER
-        ):
-            return
-        retired = _normalize_hash(target.data.get("attested"))
-        if retired is None:
-            return
-        _revoke_local_caps_for_key(ctx, retired, att=att, operation=operation)
+        _end_holders_of(target, ctx, att=att, operation=operation)
 
 
 # ---------------------------------------------------------------------------
@@ -3659,10 +3969,11 @@ async def handle_configure(
         IDENTITY §6 PR-8.4. Empty bindings is a valid shape (peer bound
         to a quorum with controller caps but no bindings yet).
     Phase 2: enumerate_live_controller_certs(trusts_quorum) AND validate
-        binding-chain. Walks attestations targeting trusts_quorum, keeping
-        only certs that are **verified** (identity's `admissible`, items 35
-        and 36) and live. Then validates each binding's agent_cert chains to
-        a verified live controller (400 binding_controller_not_live).
+        binding-chain. Reads the holders of `controller` under trusts_quorum
+        (repair set §7.12), counting only statements that are **verified**
+        (identity's `admissible`, items 35 and 36), live and not ended. Then
+        validates each binding's agent_cert chains to a key on a holder's
+        road (400 binding_controller_not_live).
     Phase 3: **retired** (item 36). Its check is phase 2's, and `403
         controller_invalid` with it — an unverified cert is ignored, never
         fatal, so one unsigned attestation no longer vetoes the whole call.
@@ -3699,12 +4010,10 @@ async def handle_configure(
             return err
 
     # ----- Phase 2: enumerate_live_controller_certs + binding-chain ----
-    live_certs, live_controller_hashes = _enumerate_live_controller_certs(
-        trusts_quorum, ctx,
-    )
+    holders = _enumerate_live_controller_certs(trusts_quorum, ctx)
     if bindings:
         err = _validate_bindings_against_live_controllers(
-            ctx, bindings, live_controller_hashes,
+            ctx, bindings, holders.road_keys(),
         )
         if err is not None:
             return err
@@ -3806,8 +4115,8 @@ async def handle_configure(
         # not by the attestation cardinality. Closes workbench
         # PERSISTENCE-FEEDBACK Finding 1 Q1.
         seen_controllers: set[bytes] = set()
-        for cert in live_certs:
-            controller_hash = _normalize_hash(cert.data.get("attested"))
+        for holder in holders.heads:
+            controller_hash = holder.key
             if controller_hash is None:
                 continue
             if controller_hash in seen_controllers:
@@ -3817,7 +4126,7 @@ async def handle_configure(
                 cap_hash = _issue_local_peer_to_controller_cap(
                     ctx, controller_hash, list(grants_raw),
                     expires_at=_controller_cap_expiry(
-                        link.get("expires_at"), live_certs, controller_hash,
+                        link.get("expires_at"), holders.heads, controller_hash,
                     ),
                     link=link.get("minted_under"),
                 )
@@ -4408,19 +4717,19 @@ async def handle_revoke_attestation(
     # any cap whose grantee matches the revoked controller's `attested`.
     # Cap signature siblings unbind alongside; partial-failure recovery is
     # captured via a recovery_signal controller-event.
+    #
+    # ⭐ Amended after cut F (§7.11 rule 2): the revocation ends every handoff
+    # descending from its target too, so the cascade reaches each key on
+    # those roads — under this peer's anchor, sparing a key that still holds
+    # `controller` by another holder statement there.
     target_props = att.data.get("properties") or {}
-    if (
-        target_props.get("kind") == KIND_IDENTITY_CERT
-        and target_props.get("function") == FUNCTION_CONTROLLER
-    ):
-        controller_hash = _normalize_hash(att.data.get("attested"))
-        if controller_hash is not None:
-            _cascade_revoke_caps_for_grantee(
-                ctx,
-                controller_hash,
-                triggering_attestation_hash=revocation_hash,
-                operation=_OP_REVOKE_ATTESTATION,
-            )
+    for controller_hash in _keys_an_ending_ends(att, ctx):
+        _cascade_revoke_caps_for_grantee(
+            ctx,
+            controller_hash,
+            triggering_attestation_hash=revocation_hash,
+            operation=_OP_REVOKE_ATTESTATION,
+        )
 
     return _ok(
         "system/identity/revoke-attestation-result",

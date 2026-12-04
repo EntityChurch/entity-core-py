@@ -62,15 +62,6 @@ NOT_WIRED = {
         "call site to name, and the move's own failure event is emitted under "
         "`HANDLER_ID_UPDATE_HANDLE_CACHE_TO`."
     ),
-    "HANDLER_ID_MAYBE_ISSUE_LOCAL_CAP": (
-        "⚠ OPEN. No implementation found at this seat. §6.3's table names it "
-        "beside `maybe_issue_local_controller_cap`, which IS built "
-        "(`_issue_local_peer_to_controller_cap`, for a top-level controller "
-        "cert). What the unqualified form covers — an agent cert's own local "
-        "cap — is not implemented here and has no row. Routed as a question "
-        "rather than claimed as a defect: the two ids may name one side "
-        "effect in the text."
-    ),
     "HANDLER_ID_MAYBE_UPDATE_IDENTIFIER_HANDLE": (
         "⚠ OPEN. No implementation found at this seat. In the four-key shape "
         "the identifier is the handle contacts hold, so this plausibly names "
@@ -190,7 +181,9 @@ class TestEveryDispatchHandlerIdIsWiredOrLedgered:
         """Teeth. A green here is satisfied by deleting every constant as
         well as by wiring them, and only one of those is the fix."""
         defined, used = _constants_and_uses()
-        assert len(defined) >= 9, (
+        # 9 → 8 at cut G: `HANDLER_ID_MAYBE_ISSUE_LOCAL_CAP` is retired with
+        # §6.3's `(identity-cert, agent)` row (repair set §7.13 item 2, G-4).
+        assert len(defined) >= 8, (
             f"expected §6.3's dispatch ids to still be declared; found "
             f"{len(defined)}"
         )

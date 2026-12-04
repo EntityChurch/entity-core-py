@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-10 (cut F) at `6231 passed, 81 skipped in 165.80s`, exit 0.** The skips are
+measured 2026-11-10 (cut G) at `6247 passed, 81 skipped in 167.24s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,33 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Cut G: a handoff moves the function (2026-11-10, identity repair set §7.12, §7.10–§7.11 amended)
+
+**This seat's cut G is built**, and it is the last IDENTITY cut before the 3.14 fold. Six of go's seven cut G rows failed
+here before the build, in the same way as at go and rust before theirs. The seventh is a control that passed at every
+seat, because before the cut a handoff did nothing.
+
+| item | verdict here | state |
+|---|---|---|
+| G-1: one holders walk for every reader of "who holds controller under Q now" | ⛔ **every reader asked `find_attestations_by(Q)`, and a handoff's `attesting` is the old key**, so none of them ever saw one | built: `_function_holders`. Phase 2, the mint, the resolved controller and the grants reader all read it, and the binding check reads every key on a holder's road |
+| the anchor's certified check | ⛔ Q's certs only, so Q's recovery naming a handed-off key found no anchor at the identity's own agents | built: follows handoffs, counts links as well as heads, asks no ended test (go's reading). Roots are still certs only, a py difference that is routed |
+| G-2: a handoff's effects | ⛔ none, on any road | built: on arrival and on local create, the old key's caps are marked unless it still holds, then the new key is minted |
+| §7.11 rule 2 amended | ⛔ an ending marked the target's own key only | built: every key handed off from it, under the anchor, sparing a key that still holds |
+| G-3: the road bound | ⛔ bounded by the head statement only | built |
+| G-4 | the agent-cap id was declared and never called | retired |
+
+**Measured** (go's cohort gate, run against this build from a frozen copy of go's tree): exit 0, **0 F in every pass that ran** (nine of eleven): pass 1 `1865 · 1848 P · 16 W · 0 F · 1 S`, the core profile `953 · 818 P · 11 W · 0 F · 124 S` (10 more skips than cut F, which are go's ten newly profile-skipped extension rows), the plain channel `1859 · 1842 P · 16 W · 0 F · 1 S`, multi-peer `280 · 278 P · 1 W · 0 F · 1 S` with **all seven cut G rows passing**, role gating `5 · 5 P`. Each single skip is §3.3's declared total-handler skip (`SA-PY-36`). In-process: 16 rows, 13 of them red on the cut F build, and four mutants each killed by its own row.
+
+**Routed, not built:** ROLE's recognition is a sixth reader that §7.12 rule 2 doesn't name. It finds a controller by the
+certs that target its key, and a handed-off key has none (`SA-PY-125`). Also routed: our cut F premise that phase 2
+enumerates a handoff was false at py too, and that is corrected.
+
+**Seen, not built:** a revocation that arrives by sync ends no controller cap here, the same as at go.
+
+⭐ **The round's lesson: a predicate that refuses on an ended target can't be used to list what that ending ended.**
+The recovery cascade has to find every key handed off from C. identity's `admissible` refuses those handoffs once C is
+recovered, so a cascade built on it found nothing. The fix is to check the signatures only, without the verdict.
 
 ## Cut F: a controller cap lives exactly as long as its controller (2026-11-10, identity repair set §7.10–§7.11)
 

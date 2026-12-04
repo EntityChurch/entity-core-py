@@ -44,13 +44,32 @@ X-2, X-10′, T-1b, and E7's ROLE code, with ROLE 2.6, ATTESTATION 1.7 and QUORU
 is absolute iff it begins with `/`) — then **IDENTITY 3.13**, the fold of the **identity/attestation/quorum repair
 set's §7.1–§7.9** (R-1 through R-6, §9.2's scoping, §7.6's stored `configure` record and its revocation cascade, §7.7's
 single chain walk with §9.2 as step 4a, §7.8's `create_quorum` and §7.9's controller-cap index), and that repair set's
-**§7.10–§7.11**, ruled and built ahead of their fold (cut F; its other findings still held), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
+**§7.10–§7.12**, ruled and built ahead of their fold (cuts F and G; §7.10 and §7.11 as amended after cut F), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
 DRAFT 3** (H-1, H-2, H-5, H-6; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**Cut G — a handoff moves the function (identity repair set §7.12, with §7.10 and §7.11 amended). Track T8:**
+
+- ⛔ **SECURITY (persistence). After a key handoff, the old key kept its controller capability and the new key got
+  none.** Every place that asks "who is this quorum's controller now" looked only at the quorum's own statements, and a
+  handoff is signed by the old key, not by the quorum. So after a graceful roll the old key kept its capability, stayed
+  the resolved controller and kept anchoring the identity, while the new key held nothing at the identity's own agents.
+  One walk now answers that question for every reader. It follows each controller statement through its handoffs, and
+  the key at the end of each chain is the controller. A handoff, whether it arrives by sync or is created locally, now
+  ends the old key's capability and issues one to the new key.
+- **An ending reaches every key a handoff passed the role to.** A recovery, retirement or revocation of a controller
+  statement now also ends the capabilities of every key that statement was handed off to. A key that still holds the
+  controller role through another statement keeps its capability. A contact's endings end nothing here.
+- **A handed-off key's capability expires no later than the statement it was handed off from** (§7.10 amended): the
+  earliest expiry anywhere in the chain bounds it.
+- An agent certificate the old key signed still binds in `configure` after a handoff. A handoff keeps the old key's
+  past signatures valid.
+- The unused identifier for an agent capability (`maybe_issue_local_cap`) is removed, along with the dispatch row the
+  text struck (§7.13 item 2).
 
 **Cut F — a controller cap lives exactly as long as its controller (identity repair set §7.10, §7.11). Track T8:**
 

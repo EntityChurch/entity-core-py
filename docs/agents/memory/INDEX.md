@@ -13,13 +13,13 @@ index, on demand.
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 32 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 45 |
 | [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 94 |
-| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 70 |
+| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 71 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 22 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 13 |
 | [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 22 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 13 |
 
-⚠ **Measured, 2026-11-10 after cut F** (**337** total, +1 — testing; after cut E: 336, +1 — testing; after cut D: 335, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,
+⚠ **Measured, 2026-11-10 after cut G** (**338** total, +1 — authorization; after cut F: 337, +1 — testing; after cut E: 336, +1 — testing; after cut D: 335, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,
 one spec-reading; after T8's cut: 329, +3 — authorization, testing, build; 2026-11-05: 326, +8 — two spec-reading, two testing, two routed-claims, two validator; none could go to `AGENTS.md`, which is at its 30 KiB cap), one
 count per top-level entry and reproducible in one command — **and the command has to exclude
 this file**:

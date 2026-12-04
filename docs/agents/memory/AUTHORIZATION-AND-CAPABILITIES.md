@@ -10,6 +10,29 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A PREDICATE THAT REFUSES ON AN ENDED TARGET CANNOT ENUMERATE WHAT THAT ENDING ENDS — AND
+  ONE CALLED FROM INSIDE `admissible` CANNOT CALL `admissible`.**
+  *Candidate, 2026-11-10 (T8, cut G, repair set §7.11 rule 2 amended and §7.12). Enforcement
+  points: `tests/integration/test_identity_r81_cut_g.py`
+  `TestR81RecoveryAfterAHandoff` (the descendant cascade) and
+  `test_recovery_of_the_handoff_is_applied_at_the_agent` (the certified check), and the
+  mutation that removed the certified walk's handoff step, which only that row killed.*
+  identity's `admissible` for a handoff runs `lifecycle_applies`, and that refuses a handoff
+  **whose target is already ended**. That is correct for counting, and wrong for the cascade
+  that has to *find* what a recovery of C ended: run after the recovery is in place,
+  `admissible` no longer sees any handoff descending from C, so the cascade finds no keys and
+  k2 keeps its cap. The certified check (`_handle_belongs_to_quorum`) has the opposite
+  problem. It is called **from** `lifecycle_applies`, so routing its handoff walk through
+  `admissible` loops (handoff → its target's recovery → the anchor → this check → the
+  handoff), and this module has no recursion guard to stop it. **Both readers use
+  `_handoff_verifies`**: shape, item 55's `attesting == target.attested`, and the dual
+  signature, which is a verification and not a verdict about what has happened since.
+  ⚠ The general shape: *when a reader runs after an event, or inside the predicate it would
+  call, ask whether that predicate's answer already reflects the event.* Verification
+  ("is this statement signed by who it says") is safe to ask at any point. A verdict ("does
+  this reader still apply it") is not.
+
+
 - ⭐⭐ **A REACH CHECK THAT REUSES `check_caller_permission` READS THE EXECUTING HANDLER'S
   SERVE BOUND — SO IT ANSWERS "MAY THIS HANDLER SERVE IT", NOT "WOULD `get` SERVE IT".**
   *Candidate, 2026-11-07 (T8, X-2). Enforcement point:

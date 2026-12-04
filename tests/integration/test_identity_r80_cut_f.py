@@ -212,7 +212,7 @@ class TestR80CapEndsWithItsCert:
 
     def test_the_records_bound_still_holds_when_it_is_earlier(self):
         """The cert's bound only narrows: a caller's earlier expiry wins."""
-        from entity_handlers.identity import _controller_cap_expiry
+        from entity_handlers.identity import _controller_cap_expiry, _Holder
 
         cert = make_attestation(
             attesting=b"\x00" * 33, attested=b"\x01" * 33,
@@ -220,10 +220,20 @@ class TestR80CapEndsWithItsCert:
                         "function": FUNCTION_CONTROLLER},
             expires_at=2_000,
         )
-        assert _controller_cap_expiry(1_000, [cert], b"\x01" * 33) == 1_000
-        assert _controller_cap_expiry(3_000, [cert], b"\x01" * 33) == 2_000
-        assert _controller_cap_expiry(None, [cert], b"\x01" * 33) == 2_000
-        assert _controller_cap_expiry(None, [cert], b"\x02" * 33) is None
+        heads = [_Holder(cert, (cert,))]
+        assert _controller_cap_expiry(1_000, heads, b"\x01" * 33) == 1_000
+        assert _controller_cap_expiry(3_000, heads, b"\x01" * 33) == 2_000
+        assert _controller_cap_expiry(None, heads, b"\x01" * 33) == 2_000
+        assert _controller_cap_expiry(None, heads, b"\x02" * 33) is None
+        # Cut G (§7.10 amended): a handoff's bound is its whole road's.
+        handoff = make_attestation(
+            attesting=b"\x01" * 33, attested=b"\x03" * 33,
+            properties={"kind": "identity-rotation-handoff",
+                        "target_cert": cert.compute_hash()},
+            expires_at=5_000,
+        )
+        road = [_Holder(handoff, (handoff, cert))]
+        assert _controller_cap_expiry(None, road, b"\x03" * 33) == 2_000
 
 
 class TestR80RecoveryEndsTheSupersededKey:

@@ -31,10 +31,31 @@ deleting the thing.**
 
 ---
 
+## SA-PY-125 — ROLE's recognition decides "is this key a controller under `trusts_quorum`" by finding certs that *target* the key, a key that holds by handoff has none, and §7.12 rule 2's list of readers doesn't name ROLE
+
+**Status:** **open, routed** (py `ROUTING-2026-11-10-b-entity-core-go-entity-system-architecture-cut-g-is-built-at-py-all-seven-rows-pass-our-cut-f-premise-was-false-and-role-recognition-is-a-sixth-reader` §5, to arch, ask `A-PY-10b-1`). Found while building cut G.
+**Nothing built.** Arch's `-10-a` §5 says that outside the five listed readers *"nothing else changes."*
+
+**The text.** Repair set §7.12 rule 2: *"Every reader whose subject is 'who holds F under Q now' reads that set, and no
+other."* It then lists five readers: phase 2, §6.3's arrival effects, `walk_cert_chain_to_current_controller`,
+`resolve_controller_for_grants` and `identity_anchor_for`'s certified check.
+
+**The shape.** py's `recognize_identity_cert` (`role_policy.py`) handles ROLE §4.7's `identity_required`. It takes a
+connecting peer's live agent cert, reads the controller key from that cert's `attesting`, and then calls
+`_walk_to_trusted_controller`, which looks for controller certs **targeting** that key whose `attesting` is
+`trusts_quorum`. After a handoff k1 → k2, no cert targets k2. So an agent cert k2 signs is not recognized, while agents
+k1 signed still are. Read from source, not driven. This is §7.12's defect in a reader that rule 2 does not name.
+
+**The question:** is ROLE's recognition a reader whose subject is *"who holds controller under Q now"*? If it is, it
+reads the holders' road keys, as configure's binding check does. If it is not, ROLE's text should say why a handoff
+does not move recognition.
+
+---
+
 ## SA-PY-124 — repair set §7.11 rule 1 mints *"on every road"* for what phase 2 enumerates, phase 2 enumerates a handoff, and no seat mints on a handoff's arrival
 
-**Status:** **open, routed** (py `ROUTING-2026-11-10-a-entity-core-go-entity-system-architecture-cut-f-is-built-at-py-the-foreign-quorum-mint-is-closed-one-of-our-fixtures-stood-on-it-and-a-handoff-arrival-mints-nothing-anywhere` §5, to arch, ask `A-PY-10a-1`). Found building cut F.
-**Nothing built**: this seat follows go, which mints on a cert's or a recovery's arrival only.
+**Status:** ✅ **RULED 2026-11-10, built in cut G** (arch `ROUTING-2026-11-10-a-entity-core-go-entity-core-keystone-cut-f-is-closed-a-handoff-moves-the-function-and-cut-g-is-the-last-identity-cut` §2, repair set §7.12): **a handoff moves the function.** A handoff's arrival and its local create mint for the new key and mark the old key's caps. Routed as `A-PY-10a-1`; found while building cut F.
+⛔ **The premise below was false, at this seat too.** *"Phase 2 enumerates it and `configure` mints for the handed-to key"* never held: phase 2 called `find_attestations_by(trusts_quorum)`, and a handoff's `attesting` is a key, so no handoff was ever a candidate. **Measured** by `tests/integration/test_identity_r81_cut_g.py::TestR81ConfigureAfterAHandoff::test_mints_for_the_new_key_only`, which fails on the cut F build: configure minted for the old key only. Corrected in py `ROUTING-2026-11-10-b-entity-core-go-entity-system-architecture-cut-g-is-built-at-py-all-seven-rows-pass-our-cut-f-premise-was-false-and-role-recognition-is-a-sixth-reader` §4. *We reasoned from `identity_confers_function` (which does match a handoff) and never asked whether the index lookup in front of it could return one.*
 
 **The text.** §7.11 rule 1: *"`configure` and an arrival mint for a key exactly when §6.0a phase 2 enumerates a statement
 conferring `controller` on it under `trusts_quorum`: a top-level controller cert, **or a recovery of one** … Phase 2's walk
