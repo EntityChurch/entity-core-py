@@ -44,7 +44,7 @@ group = "Architecture"
 # ── The interop record ────────────────────────────────────────────────────────
 # These two ARE this repo's product. Its stated purpose is validating that the
 # specification is clear and complete enough to build a compatible peer from the
-# text alone; SPEC-AMBIGUITIES is the answer, 67 entries deep, and
+# text alone; SPEC-AMBIGUITIES is the answer, 79 entries deep, and
 # CONFORMANCE-EXCLUSIONS is the honesty half — what we satisfy in-process rather
 # than at the wire, so no reader mistakes a green category for a green row.
 # Both were undeclared, which at the next cut would have deleted them.

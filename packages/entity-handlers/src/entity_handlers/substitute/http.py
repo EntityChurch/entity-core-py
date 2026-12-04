@@ -230,9 +230,20 @@ async def http_substitute_handler(
             f"http substitute fetch returned {exc.code}: {exc.reason}",
         )
     except (urllib.error.URLError, OSError) as exc:
+        # Y-1 / go `-06-c` §1: **`network_error` is not a wire code.** An
+        # upstream failure answered on the wire is a `502`, and `502`'s
+        # default code is `bad_gateway`. The old string described *our* Python
+        # exception class rather than naming a row in §3.3's closed set, so a
+        # caller branching on `code` had nothing to match — which is the whole
+        # reason Y-1 closes the set.
+        #
+        # `http_error` above stays: a non-5xx HTTP status from the origin is
+        # more specific than `bad_gateway` and the §3.3 row admits a
+        # more-specific code (§6.12's caller-side `protocol_error` is the
+        # precedent).
         return error_response(
             502,
-            "network_error",
+            "bad_gateway",
             f"http substitute fetch failed: {exc}",
         )
 

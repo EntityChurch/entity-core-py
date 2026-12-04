@@ -21,6 +21,7 @@ import hashlib
 import logging
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,13 +29,9 @@ from entity_core.capability.grant import (
     Grant,
     create_capability_token,
 )
-from entity_core.crypto.identity import Keypair, peer_id_from_public_key_bytes
-from entity_core.protocol.entity import Entity as _Entity
-from entity_core.utils.ecf import ecf_encode as _ecf_encode
+from entity_core.crypto.identity import Keypair
 from entity_core.crypto.signing import (
-    public_key_from_bytes,
     verify_for_key_type,
-    verify_signature,
 )
 from entity_core.primitives import Uint
 from entity_core.protocol.auth import (
@@ -43,6 +40,7 @@ from entity_core.protocol.auth import (
     create_signature_entity,
 )
 from entity_core.protocol.entity import Entity
+from entity_core.protocol.entity import Entity as _Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.utils.ecf import (
@@ -56,6 +54,7 @@ from entity_core.utils.ecf import (
     negotiate_active_hash_format,
     normalize_hash,
 )
+from entity_core.utils.ecf import ecf_encode as _ecf_encode
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +237,7 @@ def hello_membership_defect(hello_data: dict) -> str | None:
     return None
 
 
-def connect_refusal(prefix: str, response: "ExecuteResponse") -> ConnectError:
+def connect_refusal(prefix: str, response: ExecuteResponse) -> ConnectError:
     """Build a ``ConnectError`` from a remote's non-200 handshake response,
     preserving what the remote actually said.
 
@@ -414,9 +413,17 @@ def handle_connect_hello(
     # recorded as the connection's remote identity.
     from entity_core.crypto.identity import (
         UnsupportedKeyTypeError,
+    )
+    from entity_core.crypto.identity import (
         decode_peer_id as _decode_peer_id_hello,
+    )
+    from entity_core.crypto.identity import (
         in_declared_form as _in_declared_form_hello,
+    )
+    from entity_core.crypto.identity import (
         validate_supported_hash_type as _validate_hash_type_hello,
+    )
+    from entity_core.crypto.identity import (
         validate_supported_key_type as _validate_key_type_hello,
     )
 
@@ -679,6 +686,7 @@ def handle_connect_authenticate(
     expires_in_ms: int | None = None,
     *,
     held_capability: tuple[_Entity, _Entity, _Entity] | None = None,
+    key_revoked: Callable[[bytes], bool] | None = None,
 ) -> tuple[ConnectState, ExecuteResponse, Envelope, tuple[_Entity, _Entity, _Entity], bool]:
     """Handle a connect authenticate from the remote peer (responder side).
 
@@ -821,10 +829,12 @@ def handle_connect_authenticate(
     from entity_core.crypto.identity import (
         UnsupportedKeyTypeError,
         _peer_id_from_bytes,
-        decode_peer_id as _decode_peer_id,
         in_declared_form,
         validate_supported_hash_type,
         validate_supported_key_type,
+    )
+    from entity_core.crypto.identity import (
+        decode_peer_id as _decode_peer_id,
     )
 
     # Step 4 — a `peer_id` that does not decode is STRUCTURE (0.8.3.14), and
@@ -1022,6 +1032,43 @@ def handle_connect_authenticate(
             code="identity_mismatch",
             status=401,
         )
+
+    # ------------------------------------------------------------------
+    # Step 4 — REVOCATION (S-9). `401 peer_revoked`.
+    #
+    # *"A key that is revoked, or denied without `before`: its `authenticate`
+    # is **401 `peer_revoked`**."* Last of §4.6's five steps, and the
+    # position is normative: a revoked key's `authenticate` must be refused
+    # as a revocation and not as any of the four failures above, because the
+    # four above are all *"we cannot establish who you are"* and this one is
+    # *"we know exactly who you are and have stopped trusting that key."*
+    #
+    # ⚠ **401, not 403.** The pair is deliberate and splits across the two
+    # surfaces: at `authenticate` and `connect:renew` there is no
+    # authorization question yet, so a revoked key fails **authentication**
+    # (§3.3's 401 row gains `peer_revoked`); a *request* authored by a
+    # revoked key is `403 peer_revoked` (§3.3's 403 paragraph gains it too),
+    # because that key authenticated fine and this peer is refusing to act
+    # on its authority. Two statuses, one code, and the code is what tells a
+    # caller which remedy it needs.
+    #
+    # The predicate is injected: this module holds no tree. A caller that
+    # passes `None` has **S-9 switched off at the handshake**, which is why
+    # `test_s9_peer_key_revocation.py` counts the peer's call site.
+    if key_revoked is not None:
+        from entity_core.crypto.identity import KEY_TYPE_BYTE_TO_ENTITY_DATA
+
+        identity_hash = create_peer_entity(
+            public_key_bytes,
+            KEY_TYPE_BYTE_TO_ENTITY_DATA.get(presented_key_type, "ed25519"),
+        ).compute_hash()
+        if key_revoked(identity_hash):
+            raise ConnectError(
+                f"peer_revoked: the key behind peer_id {remote_peer_id} is "
+                "revoked or denied at this peer (§4.6 step 4, S-9)",
+                code="peer_revoked",
+                status=401,
+            )
 
     state.remote_public_key_bytes = public_key_bytes
 

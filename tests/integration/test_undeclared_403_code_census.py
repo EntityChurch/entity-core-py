@@ -72,6 +72,21 @@ DEFINED = {
         "ENTITY-CORE-PROTOCOL §5.2a / §3.3 — the 403 row's declared default; "
         "EXTENSION-TREE Appendix A (`merge`) and EXTENSION-REVISION §8 spell "
         "the handler-level path refusal with it",
+    # S-7's grow-only reservation, ruled (go `-06-f` §4, §10.2): *"the tree
+    # handler refuses, for **every** caller, a `put` or delete that would
+    # unbind or overwrite an entry under `system/capability/revocations/`
+    # (`403 permission_denied`)."*
+    #
+    # ⚠ §3.3's 403 paragraph puts `permission_denied` **outside** the
+    # `capability_denied` default on purpose, and the two are not synonyms —
+    # `capability_denied` is *a coverage check ran and denied*,
+    # `permission_denied` is *the handler holds no credential to check*. The
+    # reservation is the second: it refuses **every** caller, including one
+    # whose capability covers the path, so no coverage question is being
+    # answered.
+    "permission_denied":
+        "ENTITY-CORE-PROTOCOL §3.3's 403 paragraph; the S-7 grow-only "
+        "reservation's code (post-0.8.3.25 rev 4, go `-06-f` §4)",
     "not_entitled": "EXTENSION-REGISTRY §4.3",
     "policy_rejected": "EXTENSION-REGISTRY",
     "scope_exceeds_authority": "GUIDE-CAPABILITIES / EXTENSION-CAPABILITY",
@@ -101,8 +116,22 @@ UNDEFINED_CEILING = {
     "identity_verification_failed": (1, "identity"),
     "quorum_publish_validation_failed": (1, "identity"),
     "quorum_update_validation_failed": (1, "identity"),
-    "stale_request": (1, "registry §6a.9"),
-    "replay_detected": (1, "registry §6a.9"),
+    # ⭐ **Two entries RETIRED to zero, and both left the 403 slot upward.**
+    # `stale_request` and `replay_detected` each had one undefined 403 site in
+    # REGISTRY. R-1 (arch §4, relayed by go `-06-c` §1) ruled them onto
+    # **401** and **409** respectively, and both are now DEFINED — stale on
+    # §3.3's 401 row via S-5, replay in REGISTRY §6a.9 at 409.
+    #
+    # They are deleted rather than set to `(0, …)`: this ledger is a
+    # keep-list of undefined 403 spellings, and *"an absent entry is a hard
+    # zero, not an unwatched code."* The codes themselves are now watched by
+    # `test_status_code_hygiene_x10.py`'s DEFINED table, which is where a
+    # defined spelling belongs.
+    #
+    # The ledger is monotone in **both** directions, so this is the arm that
+    # fires when an entry overstates reality — and it did, on the first run
+    # after the move. A ceiling left above reality is permanent cover for a
+    # violation already fixed.
     "registration_disabled": (1, "registry"),
     "invalid_snapshot": (1, "revision — also a status smell, reads as a 400"),
     "delegation_authority_insufficient": (1, "role"),

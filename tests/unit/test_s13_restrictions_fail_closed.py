@@ -34,6 +34,7 @@ from entity_core.capability.checking import check_handler_scope
 from entity_core.capability.delegation import (
     KNOWN_DELEGATION_CAVEATS,
     check_caveats,
+    unreadable_caveat_container,
 )
 
 # ---------------------------------------------------------------------------
@@ -55,18 +56,72 @@ def test_an_unknown_caveat_key_denies_the_link():
     A delegator that writes a restriction the root verifier does not
     implement has issued a link **wider than it wrote**, and no test at the
     issuer can see it: the issuer's own peer understands the key.
+
+    ⚠ **Read on the LINK, not on a (parent, child) pair.** This row called
+    `check_caveats`, which the chain walk invokes as
+    `check_caveats(parent, child, …)` — so the whitelist only examined links
+    that HAVE a child, and a **leaf** carrying an unknown caveat was never
+    looked at. The leaf is the link a caller presents, and go measured the
+    row red against a build that had the whitelist and ran it in the wrong
+    place. The function under test is now
+    `unreadable_caveat_container`, called per link.
     """
-    result = check_caveats(
-        _parent({"max_geofence_radius_km": 5}), _child(), 0, 1_000,
+    reason = unreadable_caveat_container(
+        {"delegation_caveats": {"max_geofence_radius_km": 5}},
+    )
+    assert reason is not None
+    assert "does not understand" in reason
+
+
+def test_a_leaf_with_an_unknown_caveat_is_denied_by_the_chain_walk():
+    """The regression the split exists for, through the real walk.
+
+    A one-link chain has no (parent, child) pair at all, so this input
+    exercises exactly the gap: the whitelist must fire with nothing below the
+    link to compare it to.
+    """
+    from entity_core.capability.delegation import verify_capability_chain
+    from entity_core.crypto.identity import Keypair
+    from entity_core.protocol.auth import create_identity_entity
+
+    granter = Keypair.from_seed(b"g" * 32)
+    grantee = Keypair.from_seed(b"e" * 32)
+    g_ident = create_identity_entity(granter).to_dict(include_hash=True)
+    e_ident = create_identity_entity(grantee).to_dict(include_hash=True)
+    resolvable = {
+        g_ident["content_hash"]: g_ident,
+        e_ident["content_hash"]: e_ident,
+    }
+
+    leaf = {
+        "type": "system/capability/token",
+        "data": {
+            "granter": g_ident["content_hash"],
+            "grantee": e_ident["content_hash"],
+            "created_at": 1_000,
+            "delegation_caveats": {"max_geofence_radius_km": 5},
+            "grants": [_grant()],
+        },
+        "content_hash": b"\x00" + b"\x03" * 32,
+    }
+    # No signature is supplied, and that is deliberate: S-13's refusal must
+    # come FIRST, because a link carrying a restriction this verifier cannot
+    # read confers nothing and there is nothing to verify about it. If the
+    # signature step won, the error below would name the signature.
+    result = verify_capability_chain(
+        leaf, resolvable.get, lambda _h: None, LOCAL,
     )
     assert not result.valid
-    assert "does not understand" in (result.error or "")
+    assert "does not understand" in (result.error or ""), result.error
     assert result.error_code == "capability_denied"
 
 
 def test_a_known_caveat_that_passes_still_admits():
     """The positive control. A deny-everything implementation passes the row
     above; this is what tells the two apart."""
+    assert unreadable_caveat_container(
+        {"delegation_caveats": {"max_delegation_depth": 5}},
+    ) is None
     result = check_caveats(
         _parent({"max_delegation_depth": 5}), _child(), 0, 1_000,
     )
@@ -90,16 +145,13 @@ def test_an_unknown_key_beside_known_ones_still_denies():
     two of which this verifier implements — and the tempting reading is
     *"apply what you know"*. That is the widening.
     """
-    result = check_caveats(
-        _parent({
-            "no_delegation": False,
-            "max_delegation_depth": 9,
-            "max_rate_per_minute": 10,
-        }),
-        _child(), 0, 1_000,
-    )
-    assert not result.valid
-    assert "max_rate_per_minute" in (result.error or "")
+    reason = unreadable_caveat_container({"delegation_caveats": {
+        "no_delegation": False,
+        "max_delegation_depth": 9,
+        "max_rate_per_minute": 10,
+    }})
+    assert reason is not None
+    assert "max_rate_per_minute" in reason
 
 
 def test_the_known_set_is_exactly_what_this_verifier_enforces():

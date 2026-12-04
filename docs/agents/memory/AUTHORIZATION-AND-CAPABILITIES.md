@@ -10,6 +10,99 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **DELETING A SECOND REVOCATION AUTHORITY TURNS EVERY WRITE PATH THAT RELIED ON IT INTO A
+  SILENT NO-OP. GREP FOR AN UNBIND WITH NO MARKER WRITE.**
+  *2026-10-07, S-7 (post-`0.8.3.25`). Enforcement point:
+  `entity_core.capability.revocation.write_revocation_marker` — one helper, four call sites —
+  plus `tests/unit/test_s7_every_link.py` and the three inverted assertions in
+  `tests/integration/test_role.py` / `test_identity_v32.py`.*
+  S-7 deletes §5.1's storage-path check, so a path is an **index** and the marker set is the
+  sole authority. **Four flows here revoked by unbinding a path and nothing else** — ROLE's
+  `exclude` sweep, its selective unassign/re-derive revoke, its PR-2 rollback, and IDENTITY's
+  PI-13 cascade. After the deletion each one revoked **nothing** and still answered `200`.
+  ⭐ **`entity-core-go` found the same four in its own tree and routed the grep rather than the
+  symptom** (`-06-g` §2.1): *"grep your role and identity revocation paths for an unbind with
+  no marker write."* That sentence was worth more than the rows it came with, because the grep
+  finds the instances no probe reaches — and three of our tests **asserted the old behaviour**,
+  so a reader without it would have taken those green assertions as confirmation.
+  **The general shape:** when a check is deleted because a better authority replaces it, every
+  caller that was relying on the deleted check is now a no-op, and the no-ops are **silent** —
+  they do not raise, they answer success. Enumerate the callers of the deleted predicate before
+  deleting it, not after.
+
+- ⭐⭐ **THE PATH-BINDING REVOCATION CHECK WAS DANGEROUS IN BOTH DIRECTIONS, AND THE SECOND ONE
+  MADE EVERY RENEWAL A MASS REVOCATION.**
+  *2026-10-07, S-7. Enforcement point:
+  `tests/unit/test_s7_every_link.py::test_a_rebound_grant_path_does_not_revoke_the_old_chain`.*
+  Landed §5.1 compared the root's hash against whatever `system/capability/grants/{pattern}`
+  was bound to. Two consequences, and the famous one is the safer one:
+  **unbound read as revoked**, so *"revocation is a tree operation: `put(path, null)`"* worked —
+  and was **undone by binding the path again**;
+  **rebound read as revoked**, so an ordinary **renewal**, which rebinds that path to a new
+  token, revoked **every delegation through the old token** — silently, with no marker written
+  and no caller having asked for a revocation anywhere.
+  The second had no test, no log line and no code: it was a *consequence of the predicate*, and
+  nothing in the system named it. **A predicate that answers a security question from a mutable
+  index answers it about the index.**
+
+- ⭐ **AN AUTHORIZATION VERDICT HAS TO REACH EVERY AUTHORIZER, AND "SELF-CERTIFYING" MEANS
+  SKIPPING ALL FOUR DIMENSIONS RATHER THAN PASSING THE CHAIN STEP.**
+  *2026-10-07, S-7 case (b). Enforcement point:
+  `tests/unit/test_the_validator_found_what_units_could_not.py::test_case_b_bypasses_the_four_dimension_scope_check`,
+  which counts **both** dimensions.*
+  Case (b) is *"a granter of a link on the target's chain"* and *"needs no capability: it is
+  self-certifying."* The `capability` such a revoke carries **is the target** — whose grant
+  covers whatever it was delegated for, not `system/capability:revoke`. So
+  `verify_request` authorized it and `check_handler_scope` refused it `403 capability_denied`
+  immediately afterwards, which **from the wire is indistinguishable from not having built
+  case (b) at all**.
+  Two things to carry: the verdict must be **threaded** to every downstream authorizer (ours
+  goes `VerificationResult.case_b_kind` → `HandlerContext`), and the bypass must reach the
+  **resource** dimension too — a bypass that reaches only the handler dimension reads as
+  working until a probe names a resource target.
+
+- ⭐ **A FAIL-CLOSED CHECK PLACED ON A (PARENT, CHILD) PAIR NEVER EXAMINES THE LEAF, AND THE
+  LEAF IS THE LINK A CALLER PRESENTS.**
+  *2026-10-07, S-13. Enforcement point:
+  `entity_core.capability.delegation.unreadable_caveat_container`, called **per link** before
+  any signature work.*
+  S-13's unknown-`delegation_caveats` whitelist was built inside `check_caveats`, which the
+  chain walk calls as `check_caveats(parent, child, …)`. A **one-link chain has no pair at
+  all**, so the whitelist never ran on it — and the unit test passed because it called the
+  function directly with a pair it had constructed.
+  **The distinction worth keeping: enforcing a known caveat is a parent→child question
+  (`no_delegation`, `max_delegation_depth`, `max_delegation_ttl` all constrain what a parent
+  permits below it), but READING the container is a property of one link on its own.** Two
+  questions, two call sites. Any fail-closed readability check belongs in the per-link pass
+  beside M3, not in the pairwise one.
+
+- ⭐ **A DECLARATION THE DISPATCHER READS FROM THE TREE IS ONLY AS GOOD AS THE FUNCTION THAT
+  WRITES THE ENTITY.**
+  *2026-10-07, S-13's `constraint_keys`. Enforcement point:
+  `tests/unit/test_the_validator_found_what_units_could_not.py::test_register_handlers_carries_every_system_handler_field`
+  — a **census** comparing the type's field list against the writer's source, not a spot check.*
+  S-13 has the dispatcher read `constraint_keys` from the **stored** `system/handler`, which is
+  right (the manifest path is writable by anyone holding a capability on it). But
+  `register_handlers` — the decomposition that seeds the compiled-in handlers — did not carry
+  the new field, so **every built-in handler declared none** and every grant entry carrying
+  `type_scope` or `max_results` was skipped at `system/query`. Four validator rows.
+  **The symptom is the dangerous part: a *narrowing* that silently stops applying.** Nothing
+  errors; a grant that was being honoured is simply skipped. And the next optional field added
+  to `system/handler` is dropped the same way unless something compares the two lists — hence
+  a census.
+
+- ⭐ **`None` AND AN EMPTY SET ARE DIFFERENT ANSWERS WHEN THE QUESTION IS "WHAT DOES THIS
+  HANDLER DECLARE", AND COLLAPSING THEM BREAKS ONE SIDE OR THE OTHER.**
+  *2026-10-07, S-13. Enforcement point: a counting gate over `peer.py`'s
+  `check_handler_scope` call sites, which found a fourth one on its first run.*
+  `declared_constraint_keys=None` means *"the caller never resolved declarations"* and skips
+  the test; `frozenset()` means *"this handler enforces none"* and makes every
+  constraint-bearing grant entry unreadable there. Collapsing them either breaks every
+  non-dispatch caller or **switches the check off at the dispatcher** — and the second is
+  invisible, which is why the enforcement point is a count rather than a review. The fourth
+  site it found was a one-line call among three multi-line ones: exactly what a human review
+  of "the three places" walks past.
+
 - ⭐ **A DIMENSION CAN BE TYPED CORRECTLY AT THE MATCHER AND RAW AT THE SUBSET CHECK, AND THEN
   THE MINT AND THE DISPATCH DISAGREE ABOUT THE SAME PAIR OF GRANTS.**
   *2026-10-05, post-`0.8.3.24`; found by `entity-core-go` by code read. Enforcement point:

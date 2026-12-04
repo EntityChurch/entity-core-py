@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-05 · public: v0.8.0 (master)_
+_Updated: 2026-10-07 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -48,6 +48,79 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
 ## Where we left off
+
+> **py built step 1 of the post-`0.8.3.25` proposal under revision 5 — twenty validator rows
+> closed, zero new (2026-10-07).** Nine commits, `efdcb8c`..`76f0eac`. Baseline `f298bb5`.
+> Relayed to this seat as go's `-06-c`, `-06-g`, `-07-c` and `-07-f` (four packets, three
+> dates, each amending the one before it); the proposal is `entity-core-protocol` `dev` @
+> `012204d`, **revision 5**.
+>
+> **The citable number is a DELTA, not a gate.** Measured with go's `validate-peer -addr`,
+> which labels itself PARTIAL (seven surfaces unexercised) — two py peers in the same armed
+> posture (`--debug`, `-i cappy`) from two commits against one validator binary:
+>
+> | | baseline `f298bb5` | HEAD |
+> |---|---|---|
+> | overall | 1554 P · 29 W · **51 F** · 24 S | 1580 P · 23 W · **31 F** · 24 S |
+> | `security` | 43 P · 12 F | **55 P · 0 F · 0 W · 0 S** |
+> | `multisig` | 13 P · 1 W · 4 F | **18 P · 0 F** |
+> | `authz` | 19 P · 1 F | **20 P · 0 F** |
+> | `connectivity` | 44 P · 2 F | **46 P · 0 F** |
+> | `type_system` | 429 P · 1 F | **435 P · 0 F** |
+>
+> **20 failures and 6 warnings closed, 0 new.** The remaining 31 F are 23 HISTORY and 8
+> signaling, byte-identical at baseline and outside step 1's worklist. Local suite
+> **5372 passed, 51 skipped**.
+>
+> **What landed:** S-7 (per-link revocation, markers as sole authority, the grow-only
+> reservation at every write path, case (b), withdrawals, the root-grantee quota), S-8 (one
+> validity predicate on `max(F, R)` with `capability_expired` / `capability_not_yet_valid`),
+> S-9 (peer key revocation, open acceptance, retention by authority, the session-ending
+> hook, `401`/`403 peer_revoked`), S-10 (verify before bind), S-11 (made checkable; this
+> seat has no signing oracle), S-13 (both containers at both scopes), §5.5 M6's `audience`,
+> Y-1/Y-2, R-1, V-1, C-1, K-10, and the step-4 `peer_id` fix.
+>
+> ⛔ **THE SESSION IS NOT BUILT, AND THERE IS A BLOCKER WORTH KNOWING BEFORE ANYONE PLANS IT.**
+> S-1 defines **exactly one** mandatory suite — `Noise_NNhfs_25519+MLKEM768_ChaChaPoly_SHA256`
+> — with no classical fallback, and **no ML-KEM-768 is reachable from this stack**:
+> `cryptography` 46.0.3 exposes `dh, dsa, ec, ed25519, ed448, padding, rsa, x25519, x448` and
+> no `mlkem`, while the OpenSSL 3.5.4 underneath it **does** implement it. So the primitive is
+> in the process and not through the binding. After the fold a py peer that cannot reach it
+> **cannot open a connection at all**. Routed as `PY-ARCH-74`; our intent is a clean-room
+> pure-Python ML-KEM-768 from FIPS 203 (verifiable against FIPS 203's own KATs, which §5
+> already names as the codec layer's known-answer tests), which is also the route that fits
+> what this repo is for.
+>
+> ⭐ **THE HEADLINE IS THAT ONE CROSS-IMPL RUN FOUND FIVE THINGS A FULL LOCAL SUITE COULD NOT,
+> AND EVERY ONE WAS A CORRECT PREDICATE WITH A PASSING UNIT TEST BESIDE IT.** Case (b)
+> authorized at `verify_request` and refused by the next authorizer downstream; S-13's
+> whitelist placed on a (parent, child) pair so a **leaf** carrying an unknown caveat was
+> never read; `constraint_keys` dropped by the manifest decomposition so every built-in
+> handler declared none; `audience` added to the verifier and not to the published type (the
+> peer behaved correctly and **described itself** wrongly); and a refusal raised as an
+> unmapped Python exception, delivered as `500 internal_error`. **A unit test of a predicate
+> cannot see a second predicate downstream of it** — that is the shape of the question, not a
+> gap in the tests, and it is why `AGENTS.md` makes the cohort validator the gate.
+>
+> ⭐ **And the most valuable thing in go's four packets was a grep, not a row.** `-06-g` §2.1:
+> *"grep your role and identity revocation paths for an unbind with no marker write."*
+> Deleting §5.1's path check turns an unbind-only revocation into a **silent no-op**, and this
+> seat had **four** such flows. Three of our own tests asserted the old behaviour, so a reader
+> without that sentence would have taken their green as confirmation.
+>
+> **Five filings**, three with a concrete one-field fix: `SA-PY-74` (make `audience` a
+> `system/hash` — it is a peer-id while `signers` are hashes, so membership needs a key
+> lookup `0.8.3.21` deleted the machinery for), `SA-PY-75` (S-13 does not reach nested
+> `constraints` containers), `SA-PY-76` (§4.7's discovery-dial MUST is **vacuous** under the
+> reading go built), `SA-PY-77` (`charged_to` on three types, so the root-grantee quota
+> survives a restart), `SA-PY-78` (**a MUST two seats cannot build** — the pre-threshold
+> withdrawal's group definition has no type and no home).
+>
+> **go's twelve readings are evaluated one by one** in our `ROUTING-2026-10-07-a` §2, because
+> that is what the operator asked for: we concur on ten, think one makes a MUST vacuous, and
+> think one (`renew` against §4.10(h)) should be built rather than left.
+
+---
 
 > **py built the post-`0.8.3.24` proposal (revision 1), and two of go's four reds were ONE
 > encoding defect (2026-10-05).** Eight commits, `ae3746e`..`b7f8e89`. Baseline `0625978`.

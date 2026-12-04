@@ -32,6 +32,7 @@ from entity_core.protocol.framing import (
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.entity_tree import EntityTree
+from entity_core.storage.reserved import GrowOnlyError
 from entity_core.types.deletion_marker import is_deletion_marker
 from entity_core.utils.ecf import Hash, hash_to_display, is_zero_hash
 from entity_core.utils.path import validate_path_chars
@@ -123,6 +124,89 @@ def caller_can_read(ctx: HandlerContext, request_prefix: str, relative: str) -> 
     return ctx.check_caller_permission(
         "get", request_prefix + relative, handler_pattern=TREE_HANDLER_PATTERN,
     )
+
+
+def _put_signature_through_s10(
+    ctx: HandlerContext, full_uri: str, entity: Entity,
+) -> dict[str, Any] | None:
+    """Route a signature write at an invariant pointer through S-10.
+
+    Returns a response when this write IS such a signature (bound, or
+    refused), and ``None`` when it is an ordinary `tree:put` the caller
+    should continue with.
+
+    The discriminator is the **path**, not the entity type: an entity of type
+    `system/signature` written somewhere that is not a signature slot is an
+    ordinary write (a fixture, an archive), and a non-signature entity
+    written *at* a slot is refused below because it cannot verify.
+    """
+    from entity_core.protocol.signature_binding import bind_verified_signature
+    from entity_core.storage.reserved import SIGNATURE_SLOT_SEGMENT
+
+    if SIGNATURE_SLOT_SEGMENT not in f"/{full_uri.strip('/')}":
+        return None
+
+    sig_data = entity.data if isinstance(entity.data, dict) else {}
+    target = sig_data.get("target")
+    signer = sig_data.get("signer")
+    if entity.type != "system/signature":
+        return _error_response(
+            403, "permission_denied",
+            "a signature slot holds only a `system/signature` (S-10); "
+            f"got {entity.type}",
+        )
+    if not isinstance(target, (bytes, bytearray)) or not target:
+        return _error_response(
+            400, "invalid_request", "signature has no `target`",
+        )
+    if not isinstance(signer, (bytes, bytearray)) or not signer:
+        return _error_response(
+            400, "invalid_request", "signature has no `signer`",
+        )
+
+    store = ctx.emit_pathway.content_store
+
+    def _identity_for(h: bytes) -> dict[str, Any] | None:
+        included = ctx.included or {}
+        raw = included.get(h)
+        if isinstance(raw, dict):
+            return raw
+        stored = store.get(h)
+        return stored.to_dict() if stored is not None else None
+
+    # The slot's own namespace names the signer, and the caller chose the
+    # path — so the peer-id is taken from the signer's resolved identity, not
+    # from the URI. A path naming one peer and a `signer` naming another must
+    # not bind under the path's spelling.
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+
+    identity = _identity_for(bytes(signer))
+    if identity is None:
+        return _error_response(
+            403, "permission_denied",
+            "the signature's `signer` does not resolve to a known key, so "
+            "the signature cannot be verified (S-10: verify before bind)",
+        )
+    signer_peer_id = peer_id_from_identity_entity(identity)
+    if not signer_peer_id:
+        return _error_response(
+            403, "permission_denied", "the signature's `signer` names no key",
+        )
+
+    store.put(entity)
+    outcome = bind_verified_signature(
+        entity, signer_peer_id, bytes(target),
+        ctx.emit_pathway.entity_tree, store, _identity_for,
+    )
+    if not outcome.bound:
+        return _error_response(403, "permission_denied", outcome.reason)
+    return {
+        "status": 200,
+        "result": {
+            "type": "system/protocol/status",
+            "data": {"status": "bound", "path": outcome.path},
+        },
+    }
 
 
 async def tree_handler(
@@ -516,9 +600,17 @@ async def _handle_put(
     # (PROPOSAL-PEER-MANIFEST §4, "on every tree-root change") keeps
     # advertising a root that still commits to the deleted binding.
     if entity_data is None:
-        ctx.emit_pathway.delete(
-            full_uri, EmitContext.from_handler_context(ctx, "put")
-        )
+        try:
+            ctx.emit_pathway.delete(
+                full_uri, EmitContext.from_handler_context(ctx, "put")
+            )
+        except GrowOnlyError as exc:
+            # S-7's grow-only reservation, ruled `403 permission_denied`.
+            # This is the arm `revocation_marker_delete_refused` drives: a
+            # `tree:put` with a null entity aimed at a marker. Without the
+            # mapping it reached the wire as `500 internal_error` — the
+            # refusal was correct and reported as a crash.
+            return _error_response(403, "permission_denied", str(exc))
         return {
             "status": 200,
             "result": {
@@ -597,16 +689,60 @@ async def _handle_put(
         )
     entity, _ = Entity.from_wire_dict(entity_data)
     emit_ctx = EmitContext.from_handler_context(ctx, "put")
-    emit_result = ctx.emit_pathway.emit(full_uri, entity, emit_ctx)
+
+    # ⭐ **A `tree:put` of a `system/signature` at an invariant pointer goes
+    # through S-10's decision, not straight into the tree.**
+    #
+    # The slot is under S-7's grow-only reservation, so a plain `emit` would
+    # raise `GrowOnlyError` on the second write — which is right for a
+    # marker and **wrong here**: S-10 says *"a slot holding a signature that
+    # does not verify is reclaimed by one that does."* Refusing the second
+    # write unconditionally is the junk-suppresses-genuine defect with the
+    # polarity flipped, and go measured exactly that: the junk was accepted
+    # `200` and the **genuine** signature behind it answered `500` from the
+    # unmapped reservation error (`signature_junk_does_not_suppress_
+    # genuine`).
+    #
+    # So: verify, then bind, reclaiming an unverified incumbent. A signature
+    # that does not verify is refused here rather than bound — which is also
+    # what makes the junk-first arm honest instead of merely survivable.
+    signature_outcome = _put_signature_through_s10(ctx, full_uri, entity)
+    if signature_outcome is not None:
+        return signature_outcome
+
+    try:
+        emit_result = ctx.emit_pathway.emit(full_uri, entity, emit_ctx)
+    except GrowOnlyError as exc:
+        # S-7's reservation, ruled `403 permission_denied` (go `-06-f` §4).
+        #
+        # ⚠ **It reached the wire as `500 internal_error` until this arm
+        # existed.** The refusal was correct — the marker was not deleted and
+        # the token stayed revoked — and the *code* was an unhandled Python
+        # exception, which is indistinguishable from a crash to every
+        # instrument the cohort has. go scored the row WARN for the code
+        # alone (`revocation_marker_delete_refused`: *"marker delete refused
+        # and the token stays revoked, but answered 500"*). A refusal
+        # delivered as a 500 is a correct security property reported as a
+        # fault.
+        return _error_response(403, "permission_denied", str(exc))
 
     if emit_result.status >= 500:
         return _error_response(
-            # X-10 — 503's default code. `cascade_depth_exceeded` is in no
-            # spec code set and `EXTENSION-TREE` defines no 503 row at all, so
-            # unlike DISCOVERY's `discovery_scan_overflow` there is no
-            # extension-owned spelling to use. Routed as an ask: this surface
-            # wants a TREE-owned code.
-            503, "service_unavailable",
+            # C-1 (arch §4, relayed by go `-06-c` §1): the ask we filed is
+            # ruled, and it moved the **status** as well as the code —
+            # **`409 cascade_depth_exceeded`**, not a 503.
+            #
+            # That is the right class and it is worth saying why: a 503 says
+            # *try again later*, and a cascade that recursed past the bound
+            # will do it again on every retry. 409 says the request conflicts
+            # with the receiver's state, which is what a depth limit is.
+            #
+            # X-10's note is kept as the record of how the gap was found:
+            # `cascade_depth_exceeded` was in no spec code set and
+            # `EXTENSION-TREE` defined no 503 row at all, so there was no
+            # extension-owned spelling to use and we emitted the default and
+            # routed the ask instead of inventing one.
+            409, "cascade_depth_exceeded",
             "Write refused: cascade depth limit exceeded",
         )
 
@@ -725,7 +861,7 @@ async def _handle_snapshot(
             bindings[relative] = h
 
     # Build content-addressed trie per EXTENSION-TREE v3.2 §3
-    from entity_core.storage.trie import build_trie, collect_trie_hashes, TRIE_NODE_TYPE
+    from entity_core.storage.trie import TRIE_NODE_TYPE, build_trie, collect_trie_hashes
 
     sorted_bindings = sorted(bindings.items())
     trie_root = build_trie(sorted_bindings, ctx.emit_pathway.content_store)
@@ -759,7 +895,7 @@ async def _handle_snapshot(
 
 
 def _collect_trie_entities(
-    content_store: "ContentStore",
+    content_store: ContentStore,
     node_hash: bytes,
     collected: dict[bytes, dict[str, Any]],
 ) -> None:
@@ -789,7 +925,7 @@ def _collect_trie_entities(
 
 def _extract_bindings_from_snapshot(
     snapshot: Entity,
-    content_store: "ContentStore",
+    content_store: ContentStore,
 ) -> dict[str, bytes]:
     """Extract flat bindings from a snapshot (handles both trie and legacy formats).
 

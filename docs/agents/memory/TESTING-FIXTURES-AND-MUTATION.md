@@ -10,6 +10,79 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A UNIT TEST OF A PREDICATE CANNOT SEE A SECOND PREDICATE DOWNSTREAM OF IT, AND THAT IS
+  THE SHAPE OF THE QUESTION RATHER THAN A GAP IN THE TESTS.**
+  *2026-10-07, step 1 under post-`0.8.3.25` rev 5. Enforcement point:
+  `tests/unit/test_the_validator_found_what_units_could_not.py` — seven rows, one per gap,
+  named for the honest order.*
+  Five defects shipped past a full local suite and were found by one cross-impl run. **Every
+  one was a correct predicate with a passing unit test beside it**, and every one was a hole
+  between that predicate and the path that reaches it:
+  (1) case (b) authorized at `verify_request` and then refused by `check_handler_scope`
+  downstream — and the resource dimension needed the same bypass, so a bypass reaching one
+  dimension **reads as working**;
+  (2) S-13's caveat whitelist placed inside `check_caveats`, which the walk calls as
+  `(parent, child)` — so a **one-link chain has no pair at all** and the leaf, the link a
+  caller presents, was never read. The unit test passed because it called the function
+  directly with a pair it constructed: the one shape the walk never produces for a leaf;
+  (3) `register_handlers` dropping `constraint_keys`, so every built-in handler declared none
+  and every grant entry carrying one was skipped;
+  (4) a field added to the verifier and not to the published type — the peer behaved
+  correctly and **described itself** wrongly, which no behavioural test can see;
+  (5) a refusal raised as a Python exception nothing mapped, delivered as `500
+  internal_error` — a correct security property reported as a fault.
+  **Three of the five are a value that stops at a boundary.** The rule that follows: when a
+  check is added, ask *what is downstream of it* and *what carries its verdict there* — and
+  when a field is added, ask *who else writes an entity of that type*. A census beats a spot
+  check, which is why (3) and (4) are now gated by comparing two lists rather than by
+  checking one site.
+
+- ⭐⭐ **A SOURCE-GREP GATE WHOSE SUBJECT APPEARS IN ITS OWN EXPLANATORY COMMENT MATCHES
+  ITSELF. WHERE THE FUNCTION CAN BE CALLED, CALL IT.**
+  *2026-10-07. Four instances in one session, which is what promotes it.*
+  Three gates written this session failed on their first run by counting **mentions** rather
+  than **emissions**, and in each case the mention was in the comment explaining the very fix
+  the gate existed to hold: a `key_revoked=` count that the call site's own comment inflated
+  from 1 to 3; a `"system/protocol/status"` absence-check matched by the paragraph saying why
+  that type is wrong; a `declared_constraint_keys=` count (which was *correct* and found a
+  real fourth call site — the same technique, used on a different question).
+  This repo already knew the half about discriminators: *"a gate must be able to tell a
+  sanctioned call from a smuggled one"* (the tier gates' `.execute(` / `uri=` split). The
+  sharper rule is **the one above it**: a source grep is the tool of last resort, for
+  properties that are **absences** (*"no caller does X"*, *"this field is never read"*).
+  Where the behaviour can be produced — call the function and assert the returned value. The
+  withdrawal-result row was rewritten that way and became both shorter and stronger: it now
+  asserts `expires_at` is copied, which the grep could not have.
+  **And the discriminator, when a grep is genuinely required, is a syntactic suffix** —
+  `key_revoked=self.`, not `key_revoked` — because prose never contains the argument form.
+
+- ⭐ **AN ARMED POSTURE IS PART OF A MEASUREMENT, AND A BARE PEER REPORTS A DIFFERENT CLAIM
+  RATHER THAN A SMALLER ONE.**
+  *2026-10-07, first local `validate-peer` run of this round.*
+  The first measurement of this round's work against go's validator read **37 P / 11 F** on
+  `security`, with a block of failures all reporting *"a VALID chain was DENIED — the chain
+  checks do not discriminate"*. Every one was the **positive control** failing, which masked
+  the rows the round had actually fixed. Cause: the peer was started bare, so its connection
+  capability did not cover the probe's `resources: ["/*/*"]`, and refusing a child wider than
+  its parent is **correct behaviour**. Armed with `--debug` the same code read **55 P / 0 F**.
+  Two rules. **Start the target the way `validate-complete.sh` starts it** (`--debug`, and a
+  **persistent** identity — an ephemeral one silently SKIPs the nine `multisig` rows that need
+  the peer's on-disk key, and a skip counts as a failure). And **when a positive control
+  fails, stop and fix that first**: every negative row behind it is unmeasurable, and the
+  temptation is to read the negatives as information.
+
+- ⭐ **MEASURE A BEFORE/AFTER IN A WORKTREE AT THE PRE-CHANGE TIP, NOT AGAINST A REMEMBERED
+  NUMBER.**
+  *2026-10-07. `git worktree add /tmp/py-baseline <tip>`, both peers armed identically.*
+  The round's claim is *"20 rows closed, 0 new"*, and the only way to say that honestly is two
+  peers from two commits in one posture against one validator binary. It also caught the one
+  thing a remembered baseline would have hidden: **four `query` rows this round broke**
+  (`constraint_keys` dropped by the manifest decomposition). Against a remembered *"query was
+  fine"* those four would have read as pre-existing.
+  ⚠ Build the validator **read-only** (`GOFLAGS=-mod=readonly go build -o /tmp/...`) and
+  `git status` the sibling tree before and after — the boundary rule forbids mutating it, and
+  `go run` can write `go.sum`.
+
 - ⭐⭐ **A FIXTURE WRITTEN FROM THE IMPLEMENTATION AGREES WITH THE IMPLEMENTATION'S DEFECT, AND
   A FIXTURE HELPER'S MEASURED CONSTANT IS A TEST NOBODY READS AS ONE.**
   *2026-10-05, post-`0.8.3.24`, found while fixing §7.4's peer-id varint. Enforcement point:

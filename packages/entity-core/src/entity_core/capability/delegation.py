@@ -714,6 +714,27 @@ def verify_capability_chain(
                 error_code="unresolvable_grantee",
             )
 
+    # ⭐ **S-13 — the caveat container is read on EVERY link, including the
+    # leaf.** Before any signature or temporal work, like M3 below and for
+    # the same reason: a link carrying a restriction this verifier cannot
+    # read confers nothing, so there is nothing to verify about it.
+    #
+    # ⚠ **Per-link, not per-pair.** The first build ran this inside
+    # `check_caveats`, which the walk calls as `check_caveats(parent, child)`
+    # — so it only examined links that HAVE a child, and a **leaf** carrying
+    # an unknown caveat was never looked at. The leaf is the link a caller
+    # presents. go measured it red against a build that had the whitelist
+    # and ran it in the wrong place.
+    for depth, current in enumerate(chain):
+        unreadable = unreadable_caveat_container(current.get("data", {}))
+        if unreadable is not None:
+            return DelegationResult(
+                valid=False,
+                error=f"{unreadable} (depth {depth})",
+                chain_depth=depth,
+                error_code="capability_denied",
+            )
+
     # M3 (PROPOSAL §3.3): MUST validate multi-granter constraints at chain-walk
     # entry, before any signature or temporal work. Multi-sig caps must also
     # have parent=null (root-only) and a single-hash grantee.
@@ -1793,49 +1814,63 @@ def check_caveats(
                 ),
             )
 
-    # ⭐ **S-13 — a restriction a verifier does not understand DENIES.**
-    #
-    # Every check above is keyed on a field name this implementation knows.
-    # Landed §5.7 said unknown `delegation_caveats` fields *"follow standard
-    # open type rules (§2.10): preserved on forwarding, **not enforced by
-    # peers that do not understand them**"* — so a delegator that wrote a
-    # restriction the root verifier does not implement had issued a link
-    # **wider than it wrote**, the narrowing silently collapsed at the
-    # verifier, and no test at the issuer could see it. go measured
-    # `security.restriction_unknown_caveat_denied` red here: *"admitted"*.
-    #
-    # MUST-ignore is the right rule for **extensibility** and the wrong rule
-    # for **restriction**, where skipping is widening. Macaroons fail an
-    # unrecognized caveat, Biscuit fails a check that does not pass, X.509
-    # rejects an unrecognized critical extension, JOSE has `crit`.
-    #
-    # The rule is keyed on the **container**, never on the field (S-13, rev 4
-    # L-17): a verifier cannot tell whether a field it does not know narrows
-    # authority, so `delegation_caveats` is declared restriction-bearing and
-    # **every key inside it is a restriction**. An allowance is never added
-    # inside it — only in a field of its own outside, where MUST-ignore still
-    # governs.
-    #
-    # Scope: an unknown `delegation_caveats` key denies the **whole link**
-    # (`403 capability_denied`), unlike an undeclared `constraints` key, which
-    # makes one grant entry unreadable and is skipped. The asymmetry is the
-    # spec's and it follows from what each container restricts: a caveat binds
-    # the link, an entry is one term of a union.
-    unknown = sorted(set(caveats) - KNOWN_DELEGATION_CAVEATS)
-    if unknown:
-        return CaveatResult(
-            valid=False,
-            error=(
-                f"delegation_caveats carries {len(unknown)} key(s) this "
-                f"verifier does not understand: {', '.join(unknown)}. A "
-                "restriction-bearing container is fail-closed when not "
-                "understood (S-13) — ignoring it would issue a link wider "
-                "than its delegator wrote"
-            ),
-            error_code="capability_denied",
-        )
-
+    # S-13's unknown-key check is **not here** — see
+    # :func:`unreadable_caveat_container`. This function only runs on a link
+    # that HAS a child, so a leaf carrying an unknown caveat would never
+    # reach it.
     return CaveatResult(valid=True)
+
+
+def unreadable_caveat_container(capability_data: dict[str, Any]) -> str | None:
+    """S-13: the unknown `delegation_caveats` key(s) on **this** link, if any.
+
+    ⭐ **Separate from `check_caveats`, and the separation is the defect this
+    fixes.** The first build put the unknown-key test inside `check_caveats`,
+    which the chain walk calls as `check_caveats(parent, child, …)` — so it
+    only ever examines a link that **has a child**. A leaf carrying an
+    unknown caveat was never looked at, and the leaf is the link a caller
+    presents. go measured it: `restriction_unknown_caveat_denied` —
+    *"ACCEPTED with status 200 — MUST be denied"*, against a build that had
+    the whitelist and ran it in the wrong place.
+
+    The distinction worth keeping: **enforcing** a known caveat is a
+    parent→child question (`no_delegation`, `max_delegation_depth`,
+    `max_delegation_ttl` all constrain what a parent permits below it), but
+    **reading** the container is a property of one link on its own. Two
+    questions, two call sites.
+
+    Landed §5.7 said unknown caveat fields *"follow standard open type rules
+    (§2.10): preserved on forwarding, **not enforced by peers that do not
+    understand them**"* — so a delegator that wrote a restriction the root
+    verifier does not implement had issued a link **wider than it wrote**,
+    the narrowing collapsed silently at the verifier, and no test at the
+    issuer could see it: the issuer's own peer understands the key.
+
+    MUST-ignore is right for **extensibility** and wrong for
+    **restriction**, where skipping is widening. The rule is keyed on the
+    **container**, never on the field (L-17): a verifier cannot tell whether
+    a field it does not know narrows authority, so every key inside
+    `delegation_caveats` is a restriction. An allowance goes in a field of
+    its own *outside* the container, where MUST-ignore still governs.
+
+    Scope: an unknown caveat key denies the **whole link**, unlike an
+    undeclared `constraints` key, which makes one grant entry unreadable and
+    is skipped. A caveat binds the link; an entry is one term of a union.
+    """
+    if not isinstance(capability_data, dict):
+        return None
+    caveats = capability_data.get("delegation_caveats")
+    if not isinstance(caveats, dict) or not caveats:
+        return None
+    unknown = sorted(set(caveats) - KNOWN_DELEGATION_CAVEATS)
+    if not unknown:
+        return None
+    return (
+        f"delegation_caveats carries {len(unknown)} key(s) this verifier does "
+        f"not understand: {', '.join(unknown)}. A restriction-bearing "
+        "container is fail-closed when not understood (S-13) — ignoring it "
+        "would issue a link wider than its delegator wrote"
+    )
 
 
 def validate_delegation(

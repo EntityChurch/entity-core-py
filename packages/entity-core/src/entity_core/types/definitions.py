@@ -833,6 +833,16 @@ def type_system_capability_multi_granter() -> Entity:
     - len(signers) >= 2 (use single-sig form for N=1)
     - threshold in [2, len(signers)]
     - no duplicate signer hashes
+    - `audience` present, a string, and a member of `signers` (S-7, rev 4)
+
+    ⚠ **The `audience` field has to be HERE as well as in the verifier.**
+    The verifier was built first and the published type definition was not
+    updated with it, so `type:get` served a two-field shape while the peer
+    required three — and a cross-impl type census compares the *definitions*.
+    go measured it (`types.type_system_capability_multi_granter_match`, §3.6,
+    *"`audience` on the type"*), and it is the one row in this round that no
+    behavioural test could have caught: the peer behaved correctly and
+    *described itself* wrongly.
     """
     return Entity(
         type="system/type",
@@ -841,6 +851,11 @@ def type_system_capability_multi_granter() -> Entity:
             "fields": {
                 "signers": {"array_of": {"type_ref": "system/hash"}},
                 "threshold": {"type_ref": "primitive/uint"},
+                # S-7 (rev 4): the ONE peer at which this root is valid.
+                # Required — landed §5.5 accepted a K-of-N root at every
+                # constituent that signed it, which is the exposure the
+                # field closes.
+                "audience": {"type_ref": "system/peer-id"},
             },
         },
     )

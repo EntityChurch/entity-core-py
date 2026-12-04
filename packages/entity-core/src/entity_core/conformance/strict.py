@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import struct
 
-
 #: §4.10(d) `[MUST]` (0.8.3.24) — the declared bound on a received frame's
 #: nesting depth. §4.10's recommendation is **64**, explicitly non-normative;
 #: what is normative is that the bound be *finite and declared*.
@@ -210,12 +209,31 @@ def canonical_ecf_violation(data: bytes) -> str | None:
     member — *"sort your map keys"* and *"re-encode without the tag"* are not
     the same instruction, even though they share a wire code.
     """
+    # ⭐ **K-10 — the well-formedness walk finishes FIRST.**
+    #
+    # This raised on the first canonical-form member, so a frame that was
+    # non-canonical early and **not well-formed late** answered
+    # `non_canonical_ecf` — *"re-encode canonically"* about bytes no decoder
+    # may accept. ECF §9.2 / arch §1.2: *"a frame that is not well-formed
+    # anywhere is `invalid_request`, **whatever non-canonical feature precedes
+    # the fault**."* go relayed it as py-only (`-06-c` §1).
+    #
+    # So the walk collects complaints and continues; a `_MalformedError` from
+    # anywhere still aborts it, and this function then returns ``None`` —
+    # which is what hands the frame to `wellformedness_violation` and the
+    # `invalid_request` code. The complaint is reported only when the whole
+    # frame is well-formed.
+    complaints: list[str] = []
     try:
-        end = _scan(data)
-    except _NonCanonicalError as exc:
-        return str(exc)
+        end = _scan(data, complaints)
     except (_MalformedError, IndexError, struct.error):
         return None
+    if complaints:
+        # The first member, because §4.11's content is that the remedy differs
+        # per member and the caller acts on one at a time. The rest are
+        # reachable by re-running after the first is fixed, which is the same
+        # loop a compiler's error list produces.
+        return complaints[0]
     if end != len(data):
         # Trailing bytes. Not a canonical-FORM member: the item itself may be
         # perfectly canonical and the frame merely has junk after it, which is
@@ -249,25 +267,36 @@ def wellformedness_violation(data: bytes) -> str | None:
     :func:`canonical_ecf_violation`), and **this walker for bytes it
     accepts**. Neither alone is the partition.
 
-    .. rubric:: ⚠ The scan reports the FIRST defect, and that is the stated
-       limit
+    .. rubric:: ⭐ The FIRST-DEFECT limit is closed (K-10)
 
-    `_scan` stops at the first thing it finds, so a frame that is *both*
-    non-canonical (early) and not well-formed (late) is reported here as
-    ``None`` and takes `non_canonical_ecf`. Both are a `400` refusal of the
-    same frame and the caller re-encodes either way; a scanner that could
-    order them would have to parse indefinite-length containers and tag
-    bodies this walker deliberately refuses to parse. Stated rather than
-    hidden.
+    This said: *"`_scan` stops at the first thing it finds, so a frame that is
+    both non-canonical (early) and not well-formed (late) is reported here as
+    `None` and takes `non_canonical_ecf` … a scanner that could order them
+    would have to parse indefinite-length containers and tag bodies this
+    walker deliberately refuses to parse. Stated rather than hidden."*
+
+    The statement was honest and the objection was real, and the answer is
+    that **refusing to accept a construct and refusing to parse it are
+    different things**. Indefinite-length containers and tags are well-formed
+    CBOR; ECF's rule is that they may not appear, not that they cannot be
+    read. `_scan` now records the member and walks through them, so the
+    well-formedness fault behind one is found and wins — which is arch's §1.2
+    and the code this peer was measured wrong on (go `-06-c` §1, py-only).
+
+    ⚠ **A limit stated rather than hidden is still a limit**, and this one sat
+    for two releases with a paragraph explaining why it was acceptable. The
+    paragraph was the reason nobody re-opened it.
     """
+    # K-10: the scan no longer stops at the first canonical-form member, so a
+    # well-formedness fault **behind** one is now found. The
+    # `except _NonCanonicalError` arm that used to return ``None`` here is
+    # gone with it — in deferring mode nothing raises that class.
     try:
-        end = _scan(data)
+        end = _scan(data, [])
     except _MalformedError as exc:
         return str(exc)
     except (IndexError, struct.error) as exc:
         return f"truncated: {exc}"
-    except _NonCanonicalError:
-        return None
     if end != len(data):
         # A length-prefixed frame carries exactly one item. Trailing bytes
         # mean the sender's framing and ours disagree about where this frame
@@ -292,35 +321,80 @@ class _MalformedError(Exception):
     break. `400 invalid_request`, and ``cbor2`` is the authority, not this."""
 
 
-def _scan(data: bytes) -> int:
+def _scan(data: bytes, complaints: list[str] | None = None) -> int:
     """Validate the CBOR item at offset 0 iteratively. Returns its end offset.
 
     One explicit stack, because the nesting depth is chosen by whoever sent
     the bytes. Each frame is a container being filled:
 
-    * ``kind``     — ``"A"`` array (``left`` values) or ``"M"`` map (``left`` pairs)
-    * ``left``     — values / pairs still owed
+    * ``kind``     — ``"A"`` array (``left`` values), ``"M"`` map (``left``
+                     pairs), or ``"T"`` tag (one item)
+    * ``left``     — values / pairs still owed, or ``None`` for an
+                     **indefinite-length** container, which is closed by a
+                     break byte rather than by a count
     * ``prev``     — the previous KEY's raw bytes, for the §1.3 ordering check
     * ``want_key`` — whether the next item in a map is a key or its value
     * ``start``    — where this container's own first byte is, needed because a
                      container can itself BE a map key and the ordering check
                      compares whole encoded keys
+
+    .. rubric:: ``complaints`` — why the walk continues past a non-canonical
+       member
+
+    ``None`` (the default) keeps the fast behaviour: the first canonical-form
+    member raises, because the caller only wants to know *whether* the frame
+    is canonical.
+
+    A **list** switches the walker into *finish the well-formedness check
+    first* mode: each canonical-form member is appended and the parse
+    **continues**, so a well-formedness fault found later still wins. That is
+    arch's §1.2 / ECF §9.2, and K-10 is the row: *"a frame that is not
+    well-formed anywhere is `invalid_request`, **whatever non-canonical
+    feature precedes the fault**."*
+
+    ⚠ **This is what `wellformedness_violation` used to state as a limit**
+    (*"the scan reports the FIRST defect … a frame that is both non-canonical
+    early and not well-formed late is reported as `None` and takes
+    `non_canonical_ecf`"*). The objection recorded there was real — continuing
+    means **parsing the indefinite-length containers and tag bodies this
+    walker refuses to accept**. The answer is that refusing to *accept* them
+    and refusing to *parse* them are different things: they are well-formed
+    CBOR structures, so the walk can traverse them to look for the real
+    well-formedness fault and still report them as non-canonical. go
+    relayed the item as py-only (`-06-c` §1).
     """
     pos = 0
     stack: list[dict] = []
     while True:
-        start = pos
-        pos, container = _read_one(data, pos)
-        if container is not None:
-            kind, count = container
-            if count:
-                stack.append({
-                    "kind": kind, "left": count, "prev": None,
-                    "want_key": True, "start": start,
-                })
-                continue
-            # An empty container is already a complete item spanning
-            # (start, pos) — fall through to the unwind with no frame pushed.
+        # An indefinite-length container is closed by a break byte, and the
+        # break can only appear here — where the next item would start.
+        if (
+            stack
+            and stack[-1]["left"] is None
+            and pos < len(data)
+            and data[pos] == 0xFF
+        ):
+            frame = stack.pop()
+            if frame["kind"] == "M" and not frame["want_key"]:
+                raise _MalformedError(
+                    "indefinite-length map ended between a key and its value",
+                )
+            pos += 1
+            start = frame["start"]
+        else:
+            start = pos
+            pos, container = _read_one(data, pos, complaints)
+            if container is not None:
+                kind, count = container
+                if count is None or count:
+                    stack.append({
+                        "kind": kind, "left": count, "prev": None,
+                        "want_key": True, "start": start,
+                    })
+                    continue
+                # An empty container is already a complete item spanning
+                # (start, pos) — fall through to the unwind with no frame
+                # pushed.
 
         # (start, pos) delimits one complete item. Hand it to the enclosing
         # container, completing containers as they fill.
@@ -329,13 +403,17 @@ def _scan(data: bytes) -> int:
             if frame["kind"] == "M" and frame["want_key"]:
                 key_bytes = data[start:pos]
                 if frame["prev"] is not None and not _key_lt(frame["prev"], key_bytes):
-                    raise _NonCanonicalError("map keys not in canonical order")
+                    _complain(complaints, "map keys not in canonical order")
                 frame["prev"] = key_bytes
                 frame["want_key"] = False
                 break
-            frame["left"] -= 1
             if frame["kind"] == "M":
                 frame["want_key"] = True
+            if frame["left"] is None:
+                # Indefinite: this item fills no slot. The container stays
+                # open until its break byte.
+                break
+            frame["left"] -= 1
             if frame["left"]:
                 break
             # This container is now complete, and becomes the item its own
@@ -348,12 +426,29 @@ def _scan(data: bytes) -> int:
             return pos
 
 
-def _read_one(data: bytes, pos: int) -> tuple[int, tuple[str, int] | None]:
+def _complain(complaints: list[str] | None, message: str) -> None:
+    """Record a canonical-form member, or raise when not deferring.
+
+    One function so the two modes cannot drift: every canonical-form member in
+    this module goes through it, and a member added later that raises
+    `_NonCanonicalError` directly would be invisible in deferring mode — it
+    would abort the walk and the well-formedness fault behind it would never
+    be found.
+    """
+    if complaints is None:
+        raise _NonCanonicalError(message)
+    complaints.append(message)
+
+
+def _read_one(
+    data: bytes, pos: int, complaints: list[str] | None = None,
+) -> tuple[int, tuple[str, int | None] | None]:
     """Read one item's header (and any payload bytes it owns).
 
     Returns ``(new_pos, container)``. ``container`` is ``None`` for a scalar —
     in which case ``new_pos`` is the item's end — or ``(kind, count)`` for an
-    array / map, in which case ``new_pos`` is where its first element begins.
+    array / map / tag, in which case ``new_pos`` is where its first element
+    begins and ``count`` is ``None`` for an indefinite-length container.
     """
     if pos >= len(data):
         raise _MalformedError("unexpected EOF")
@@ -392,12 +487,33 @@ def _read_one(data: bytes, pos: int) -> tuple[int, tuple[str, int] | None]:
     # 0.8.3.23 that explicitly includes the envelope, an entity wrapper, and a
     # tag wrapping the whole frame, not only a `data` field.
     if major == 6:
-        raise _NonCanonicalError("tag encountered (major type 6 forbidden in ECF)")
+        _complain(
+            complaints, "tag encountered (major type 6 forbidden in ECF)",
+        )
+        # Deferring: a tag is well-formed CBOR carrying exactly one item, so
+        # the walk reads its argument (the tag number) and then treats the
+        # tagged value as the tag's single element. Refusing to *accept* a tag
+        # and refusing to *parse* one are different things, and only the first
+        # is ECF's rule.
+        _arg, pos = _read_arg(data, pos, info, complaints)
+        return pos, ("T", 1)
 
     if major == 7:
-        return _validate_primitive(data, pos, info), None
+        return _validate_primitive(data, pos, info, complaints), None
 
-    arg, pos = _read_arg(data, pos, info)
+    if info == 31 and major in (2, 3):
+        # Indefinite-length byte / text string. Non-canonical (recorded by
+        # `_read_arg` below in the raising mode); in deferring mode the chunks
+        # are walked so a truncation among them is still found.
+        _complain(complaints, "indefinite-length encoding forbidden in ECF")
+        return _scan_indefinite_string(data, pos, major, complaints), None
+
+    arg, pos = _read_arg(data, pos, info, complaints)
+    if arg is None:
+        # Indefinite-length array / map (majors 4 and 5). `_read_arg` has
+        # already recorded the member; the container is closed by a break
+        # byte, which `_scan` watches for.
+        return pos, ("A" if major == 4 else "M", None)
 
     if major in (0, 1):
         # uint / nint — minimization already enforced by `_read_arg`.
@@ -432,9 +548,9 @@ def _read_one(data: bytes, pos: int) -> tuple[int, tuple[str, int] | None]:
         try:
             data[pos:end].decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise _NonCanonicalError(
-                f"invalid UTF-8 in a text string ({exc.reason})",
-            ) from exc
+            _complain(
+                complaints, f"invalid UTF-8 in a text string ({exc.reason})",
+            )
         return end, None
     if major == 4:
         return pos, ("A", arg)
@@ -444,13 +560,62 @@ def _read_one(data: bytes, pos: int) -> tuple[int, tuple[str, int] | None]:
     raise _MalformedError(f"unreachable major type {major}")
 
 
-def _read_arg(data: bytes, pos: int, info: int) -> tuple[int, int]:
+def _scan_indefinite_string(
+    data: bytes, pos: int, major: int, complaints: list[str] | None,
+) -> int:
+    """Walk an indefinite-length byte / text string's chunks to its break.
+
+    RFC 8949 §3: the chunks are definite-length strings of the **same** major
+    type, and anything else — a nested indefinite string, a chunk of the other
+    major, a missing break — is **not well-formed**. So this is the one place
+    the walker has to parse a construct ECF forbids: the truncation it is
+    looking for may be inside a chunk, and the only way to find it is to
+    traverse them.
+
+    Chunks cannot nest, so this is a flat loop rather than another stack.
+    """
+    while True:
+        if pos >= len(data):
+            raise _MalformedError(
+                "indefinite-length string truncated before its break",
+            )
+        if data[pos] == 0xFF:
+            return pos + 1
+        initial = data[pos]
+        chunk_major = initial >> 5
+        chunk_info = initial & 0x1F
+        if chunk_major != major:
+            raise _MalformedError(
+                f"indefinite-length string chunk has major type "
+                f"{chunk_major}, expected {major} (RFC 8949 §3)",
+            )
+        if chunk_info == 31:
+            raise _MalformedError(
+                "indefinite-length string chunk is itself indefinite "
+                "(RFC 8949 §3)",
+            )
+        length, pos = _read_arg(data, pos + 1, chunk_info, complaints)
+        if length is None:  # pragma: no cover - chunk_info == 31 handled above
+            raise _MalformedError("indefinite-length string chunk has no length")
+        end = pos + length
+        if end > len(data):
+            raise _MalformedError("indefinite-length string chunk truncated")
+        pos = end
+
+
+def _read_arg(
+    data: bytes, pos: int, info: int, complaints: list[str] | None = None,
+) -> tuple[int | None, int]:
     """Read the unsigned argument; enforce minimal-length encoding.
 
     The minimization rule is identical whether the argument IS the integer
     value (majors 0 and 1) or a length (majors 2-5): the shortest form that
     fits is required. The old ``major_for_int_min`` parameter said so and then
     went unread by every branch, so it is gone.
+
+    Returns ``(None, pos)`` for ``info == 31`` — an indefinite-length
+    container, which has no argument. The caller decides what that means for
+    its major type.
     """
     if info < 24:
         return info, pos
@@ -459,14 +624,14 @@ def _read_arg(data: bytes, pos: int, info: int) -> tuple[int, int]:
             raise _MalformedError("truncated 1-byte arg")
         val = data[pos]
         if val < 24:
-            raise _NonCanonicalError("non-minimal 1-byte arg")
+            _complain(complaints, "non-minimal 1-byte arg")
         return val, pos + 1
     if info == 25:
         if pos + 2 > len(data):
             raise _MalformedError("truncated 2-byte arg")
         val = (data[pos] << 8) | data[pos + 1]
         if val < 256:
-            raise _NonCanonicalError("non-minimal 2-byte arg")
+            _complain(complaints, "non-minimal 2-byte arg")
         return val, pos + 2
     if info == 26:
         if pos + 4 > len(data):
@@ -478,7 +643,7 @@ def _read_arg(data: bytes, pos: int, info: int) -> tuple[int, int]:
             | data[pos + 3]
         )
         if val < 65536:
-            raise _NonCanonicalError("non-minimal 4-byte arg")
+            _complain(complaints, "non-minimal 4-byte arg")
         return val, pos + 4
     if info == 27:
         if pos + 8 > len(data):
@@ -487,18 +652,22 @@ def _read_arg(data: bytes, pos: int, info: int) -> tuple[int, int]:
         for i in range(8):
             val = (val << 8) | data[pos + i]
         if val < (1 << 32):
-            raise _NonCanonicalError("non-minimal 8-byte arg")
+            _complain(complaints, "non-minimal 8-byte arg")
         return val, pos + 8
     if info == 31:
-        raise _NonCanonicalError("indefinite-length encoding forbidden in ECF")
+        _complain(complaints, "indefinite-length encoding forbidden in ECF")
+        return None, pos
     # 28, 29, 30 are reserved and not well-formed CBOR.
     raise _MalformedError(f"reserved additional-info value {info}")
 
 
-def _validate_primitive(data: bytes, pos: int, info: int) -> int:
+def _validate_primitive(
+    data: bytes, pos: int, info: int, complaints: list[str] | None = None,
+) -> int:
     """Validate a major-type-7 item starting after the initial byte."""
     if info < 20:
-        raise _NonCanonicalError(f"simple value {info} not allowed in ECF")
+        _complain(complaints, f"simple value {info} not allowed in ECF")
+        return pos
     if info == 20:  # false
         return pos
     if info == 21:  # true
@@ -506,7 +675,8 @@ def _validate_primitive(data: bytes, pos: int, info: int) -> int:
     if info == 22:  # null
         return pos
     if info == 23:
-        raise _NonCanonicalError("undefined (0xf7) not allowed in ECF")
+        _complain(complaints, "undefined (0xf7) not allowed in ECF")
+        return pos
     if info == 24:
         # one-byte simple value
         if pos >= len(data):
@@ -528,7 +698,10 @@ def _validate_primitive(data: bytes, pos: int, info: int) -> int:
                 "well-formed CBOR (RFC 8949 §3)",
             )
         # Simple values 32..255 are unassigned: well-formed, and not ECF.
-        raise _NonCanonicalError(f"unassigned simple value {val} not allowed in ECF")
+        _complain(
+            complaints, f"unassigned simple value {val} not allowed in ECF",
+        )
+        return pos + 1
     if info == 25:
         # f16 — already the shortest form, so nothing to minimize, but the NaN
         # PAYLOAD still has one canonical spelling.
@@ -548,7 +721,8 @@ def _validate_primitive(data: bytes, pos: int, info: int) -> int:
         raw = data[pos : pos + 2]
         if raw[0] & 0x7C == 0x7C and (raw[0] & 0x03 or raw[1]):
             if raw != b"\x7e\x00":
-                raise _NonCanonicalError(
+                _complain(
+                    complaints,
                     f"non-canonical f16 NaN {raw.hex()} (canonical is 7e00)",
                 )
         return pos + 2
@@ -558,7 +732,9 @@ def _validate_primitive(data: bytes, pos: int, info: int) -> int:
             raise _MalformedError("truncated f32")
         (val,) = struct.unpack(">f", data[pos : pos + 4])
         if _float_fits_f16(val):
-            raise _NonCanonicalError("f32 value MUST be encoded as f16 (minimization)")
+            _complain(
+                complaints, "f32 value MUST be encoded as f16 (minimization)",
+            )
         return pos + 4
     if info == 27:
         # f64 — must NOT be representable as a shorter f32 or f16
@@ -566,7 +742,9 @@ def _validate_primitive(data: bytes, pos: int, info: int) -> int:
             raise _MalformedError("truncated f64")
         (val,) = struct.unpack(">d", data[pos : pos + 8])
         if _float_fits_f32(val):
-            raise _NonCanonicalError("f64 value MUST be encoded as f32 or smaller")
+            _complain(
+                complaints, "f64 value MUST be encoded as f32 or smaller",
+            )
         return pos + 8
     if info == 31:
         # A break stop code only appears inside an indefinite-length item, and

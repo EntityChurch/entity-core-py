@@ -2173,8 +2173,20 @@ class Peer:
                     logger.warning(
                         "Reentry execute to %s failed: %s", peer_id[:16], re,
                     )
+                    # Y-1: **a `502` carries `bad_gateway`.** These three
+                    # sites answered a bare status with a prose message and no
+                    # code, so a caller keying on `code` saw `None` and could
+                    # not tell an upstream failure from any other 502 — which
+                    # is what Y-1's row exists for: *"this peer, acting for
+                    # the caller, got no usable answer."*
+                    #
+                    # ⚠ `network_error` is **not a wire code** (go `-06-c`
+                    # §1): an upstream failure answered on the wire is a
+                    # `502`. The string here is the §3.3 default, not a
+                    # synonym for the exception we caught.
                     return ExecuteResult(
-                        status=502, error=f"Reentry execute failed: {re}",
+                        status=502, code="bad_gateway",
+                        error=f"Reentry execute failed: {re}",
                     )
                 result = response.result
                 error = None
@@ -2188,7 +2200,11 @@ class Peer:
             logger.warning(
                 "Remote execute to %s failed (no route): %s", peer_id[:16], e,
             )
-            return ExecuteResult(status=502, error=f"Remote execute failed: {e}")
+            # Y-1: `502` default code — see the note at the reentry site.
+            return ExecuteResult(
+                status=502, code="bad_gateway",
+                error=f"Remote execute failed: {e}",
+            )
 
         try:
             response = await conn.execute(
@@ -2222,7 +2238,11 @@ class Peer:
             # terminal-hop below MUST NOT demote (ruling E).
             self._remote_pool.demote_on_transport_error(peer_id, conn, e)
             logger.warning("Remote execute to %s failed: %s", peer_id[:16], e)
-            return ExecuteResult(status=502, error=f"Remote execute failed: {e}")
+            # Y-1: `502` default code — see the note at the reentry site.
+            return ExecuteResult(
+                status=502, code="bad_gateway",
+                error=f"Remote execute failed: {e}",
+            )
 
     async def _relay_deliver_inner(self, destination: str, inner_entity: Any) -> bool:
         """EXTENSION-RELAY §3.1.1 terminal-hop delivery hookpoint — raw-frame.
@@ -3198,6 +3218,26 @@ class Peer:
         # majority of this peer's surface.
         return frozenset()
 
+    def _key_refuses_authentication(self, identity_hash: bytes) -> bool:
+        """S-9: is this key revoked, or denied without `before`?
+
+        The predicate `authenticate` (§4.6 step 4) and `connect:renew` use —
+        S-9's *"refuses everything"* condition. A **bounded** deny entry
+        (with `before`) is deliberately NOT this question: it applies to
+        links and statements by their own timestamps, and a handshake carries
+        no timestamp to judge. A peer whose operator wants to stop a key
+        connecting at all writes a deny entry with no `before`, which is what
+        the field's absence means.
+        """
+        from entity_core.capability.key_revocation import key_revocation_state
+
+        return key_revocation_state(
+            identity_hash,
+            self.entity_tree,
+            self.content_store,
+            self.revoked_key_cache,
+        ).refuses_everything
+
     def _inbound_sem(self) -> asyncio.Semaphore:
         """Lazy accessor for the per-peer inbound concurrency semaphore.
 
@@ -3590,6 +3630,11 @@ class Peer:
                     self.keypair,
                     grants,
                     held_capability=held_capability_arg,
+                    # S-9 step 4. The predicate is injected because
+                    # `handlers/connect.py` holds no tree; passing `None`
+                    # here switches the handshake's revocation check off,
+                    # which is what `test_s9_peer_key_revocation.py` counts.
+                    key_revoked=self._key_refuses_authentication,
                 )
 
                 # R6 persistence: record the minted cap in the per-peer
@@ -4567,6 +4612,7 @@ class Peer:
         caller_capability: dict[str, Any],
         *,
         target_peer: str,
+        self_certifying: bool = False,
     ) -> RegisteredHandler | _DispatchDenied:
         """Resolve the handler for `path` (V7 §6.6) and check that
         `caller_capability` permits `operation` on the matched handler scope.
@@ -4593,7 +4639,28 @@ class Peer:
         if registered is None:
             return _DispatchDenied(404, f"No handler for path: {path}")
 
-        if not check_handler_scope(
+        # ⭐ **S-7 case (b) needs no capability, so the four-dimension scope
+        # check does not run on it.**
+        #
+        # *"Case (b) needs no capability: it is self-certifying, and a granter
+        # can only shrink authority it conferred."* The `capability` a
+        # case-(b) revoke carries **is the target** — the link being revoked —
+        # whose grant covers whatever it was delegated for and not
+        # `system/capability:revoke`. So `check_handler_scope` refuses it.
+        #
+        # ⛔ **This was the half that was missing**, and it cost two validator
+        # rows: `verify_request` authorized the request as case (b) and then
+        # the scope check refused it `403 capability_denied` anyway, which
+        # from the wire is indistinguishable from not having built case (b)
+        # at all (`revocation_by_granter_without_revoke_cap`,
+        # `_of_expired_link`). The local tests passed because they exercised
+        # the *predicate* and never the dispatch path behind it — a unit test
+        # of an authorizer cannot see a second authorizer downstream of it.
+        #
+        # The bypass is narrow by construction: `self_certifying` is set only
+        # from `verify_request`'s own case-(b) verdict, which required the
+        # author to be a granter on a chain rooted at this peer.
+        if not self_certifying and not check_handler_scope(
             caller_capability, registered.pattern, operation, self.peer_id,
             target_peer=target_peer,
             # S-13: resolved, never `None`, at every dispatch site.
@@ -5704,6 +5771,7 @@ class Peer:
         # Steps 1-2: resolve handler (V7 §6.6) + handler-scope check (shared).
         resolved = self._resolve_for_dispatch(
             path, operation, capability_data, target_peer=target_peer,
+            self_certifying=verification.case_b_kind is not None,
         )
         if isinstance(resolved, _DispatchDenied):
             if resolved.status == 404:
@@ -5772,7 +5840,13 @@ class Peer:
 
             # V7 §5.2: Dispatch-level resource check when resource is present
             # The same grant must match handler, operation, AND resource
-            if resource_targets:
+            # S-7 case (b): self-certifying, so the resource dimension is
+            # skipped with the other three. Same reasoning as the handler
+            # scope above, and the same narrow source for the flag — a
+            # `revoke` naming `system/capability` as its resource target
+            # would otherwise be refused on the target link's grant, which
+            # covers whatever it was delegated for.
+            if resource_targets and verification.case_b_kind is None:
                 if not check_resource_scope(
                     capability_data, handler_pattern, operation, resource_targets,
                     resource_exclude, self.peer_id, granter_peer_id=granter_frame,
@@ -6002,6 +6076,10 @@ class Peer:
             # authorizer skipped.
             resource_targets=resource_targets,
             handler_pattern=handler_pattern,
+            # S-7 case (b): the authorizer's verdict, carried to the handler
+            # that has to write the right record.
+            case_b_kind=verification.case_b_kind,
+            case_b_root_grantee=verification.case_b_root_grantee,
             caller_capability_hash=capability_hash,
             caller_capability_granter_peer_id=granter_frame,  # V7 §PR-8
             remote_identity_hash=conn_state.session.remote_identity_hash,

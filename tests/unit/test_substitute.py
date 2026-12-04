@@ -53,7 +53,6 @@ from entity_handlers.substitute import (
 )
 from entity_handlers.substitute.chain import OperatorTrustPolicy
 
-
 # -----------------------------------------------------------------------------
 # Fixtures
 # -----------------------------------------------------------------------------
@@ -456,7 +455,11 @@ class TestHttpSubstituteHandler:
             )
         )
         assert result["status"] == 502
-        assert result["result"]["data"]["code"] == "network_error"
+        # Y-1 / go `-06-c` §1: *"`network_error` is not a wire code. An
+        # upstream failure answered on the wire is a `502`."* The old string
+        # named our Python exception class, not a row in §3.3's now-closed
+        # set, so a caller branching on `code` had nothing to match.
+        assert result["result"]["data"]["code"] == "bad_gateway"
 
     def test_http_error_5xx_advances(self):
         import urllib.error
@@ -1192,12 +1195,11 @@ def _register_publisher_peer_entity(pathway: EmitPathway, publisher_kp: Keypair)
     and looks up that path. Dual-registration mirrors what §5 wire-acceptance
     canonicalization-on-storage would produce.
     """
-    from entity_core.storage.emit import EmitContext
     from entity_core.crypto.identity import (
-        HASH_TYPE_SHA256,
         KEY_TYPE_ED25519,
         _peer_id_from_bytes,
     )
+    from entity_core.storage.emit import EmitContext
 
     # v7.65 §2: system/peer data = (public_key, key_type) only
     peer_entity = Entity(
@@ -1237,13 +1239,11 @@ def _put_signed_source(
     The signature entity is bound at the V7 invariant signature path
     ``{publisher_peer_id}/system/signature/{source_hash_hex}`` (matches
     Python's refless model + `_verify_source_signature` discovery)."""
-    from entity_core.protocol.auth import create_signature_entity
-
     from entity_core.crypto.identity import (
-        HASH_TYPE_SHA256,
         KEY_TYPE_ED25519,
         _peer_id_from_bytes,
     )
+    from entity_core.protocol.auth import create_signature_entity
 
     src = Entity(type="system/substitute/source", data=source_data)
     src_hash = src.compute_hash()

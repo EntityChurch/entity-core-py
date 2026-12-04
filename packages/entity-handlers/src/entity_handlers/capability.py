@@ -51,7 +51,6 @@ from entity_core.utils.ecf import validate_hash
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import params_data as _params_data
 
-
 CAPABILITY_HANDLER_PATTERN = "system/capability"
 
 REVOCATIONS_ROOT = "system/capability/revocations"
@@ -948,17 +947,61 @@ async def _handle_revoke(
 
     ep = ctx.emit_pathway
     emit_ctx = EmitContext.bootstrap()
+    now = _now_ms()
+    reason = data.get("reason")
 
-    # Universal revoke: unbind the cap's path (when known) AND write marker.
+    # S-7 (rev 5) — **the durable write is charged to the chain's ROOT
+    # GRANTEE, not to the revoker.**
+    #
+    # go `-07-c` §3 and the Q-13 ruling: one holder of a delegable capability
+    # can mint links to fresh keys offline without limit, and each fresh key
+    # is a granter of its own children — so a per-revoker quota bounds
+    # nothing at all. Every chain rooted at this peer starts with a link
+    # **this peer granted to a grantee it chose**, and that is the party with
+    # something to lose. One revoker can then spend its siblings' share, and
+    # the remedy is the root link's own: this peer's operator revokes it by
+    # case (a), which no quota limits.
+    if ctx.case_b_kind is not None:
+        over_quota = _charge_case_b_quota(ctx, ctx.case_b_root_grantee)
+        if over_quota is not None:
+            return over_quota
+
+    # **A constituent's withdrawal is its own type, at its own path.**
+    #
+    # A withdrawal removes **one signature from a count**; it never revokes
+    # the token. A K-of-N root signed by `threshold + 1` constituents
+    # survives one withdrawal — which is the whole point of K-of-N — so
+    # writing a `system/capability/revocation` at a withdrawal path would
+    # kill a grant that is still valid. go bound a revocation naming the root
+    # with `revoked_by` the constituent, and revision 5 moved both seats onto
+    # this type (Q-19).
+    if ctx.case_b_kind == "withdrawal":
+        return _write_withdrawal(ctx, token_hash, now=now)
+
+    # Universal revoke: unbind the cap's path (an INDEX — S-7 deletes the
+    # path check, so this no longer revokes anything by itself) and write the
+    # marker, which does.
     storage_path = _capability_path_for(ctx, token_hash)
     if storage_path is not None:
         ep.entity_tree.remove(storage_path)
 
-    now = _now_ms()
-    reason = data.get("reason")
     marker_data: dict[str, Any] = {"token": token_hash, "revoked_at": now}
     if isinstance(reason, str) and reason:
         marker_data["reason"] = reason
+    # S-7: `revoked_by` — who wrote it. Case (b) makes that a real question:
+    # a marker can now be written by a granter upstream of the target and not
+    # only by the root's own operator.
+    if ctx.author_identity_hash is not None:
+        marker_data["revoked_by"] = ctx.author_identity_hash
+    # S-7: `expires_at` is the **earliest** on the target's chain, because the
+    # chain dies when its first link does. A marker carrying the target's own
+    # expiry would outlive the chain whenever an ancestor expires sooner, and
+    # a marker discardable while the authority it cancels is still
+    # presentable is the one shape a grow-only set must not have.
+    chain_expiry = _earliest_chain_expiry(ctx, token_hash)
+    if chain_expiry is not None:
+        marker_data["expires_at"] = chain_expiry
+
     marker_entity = Entity(type="system/capability/revocation", data=marker_data)
     ep.emit(_revocation_path_for(token_hash), marker_entity, emit_ctx)
 
@@ -969,6 +1012,123 @@ async def _handle_revoke(
             "data": {"status": "revoked", "token": token_hash},
         },
     }
+
+
+#: S-7 (rev 5): *"a declared quota of that root link's grantee."* Declared and
+#: finite is the MUST; the number is ours. 1,024 durable case-(b) writes per
+#: root grantee is far above any honest delegation graph and far below a store
+#: a free identity can grow at will.
+CASE_B_QUOTA_PER_ROOT_GRANTEE = 1024
+
+CASE_B_QUOTA_ROOT = "system/capability/case-b-quota"
+
+
+def _charge_case_b_quota(
+    ctx: HandlerContext, root_grantee: bytes | None,
+) -> dict[str, Any] | None:
+    """Charge one durable case-(b) write; return a `429` when past the quota.
+
+    ⚠ **The count is per-process and is rebuilt from the markers after a
+    restart** — go reports the same limitation (`-07-d` §4 item 5) and the
+    reason is the same: a marker records `revoked_by`, not which chain's root
+    grantee it was charged to, so the attribution has to be recomputed by
+    resolving each marker's chain. Counting in the tree instead would put a
+    counter under the grow-only reservation, where it could never be
+    decremented. Stated rather than hidden.
+    """
+    if root_grantee is None:
+        # No resolvable root grantee means no party to charge. Refusing here
+        # would refuse every case-(b) revoke of a chain whose root grantee we
+        # cannot read, which is a liveness cost for no security gain: the
+        # chain-rooted-here check (3) has already bounded who can do this.
+        return None
+    counts = getattr(ctx.emit_pathway, "_case_b_quota_counts", None)
+    if counts is None:
+        counts = {}
+        ctx.emit_pathway._case_b_quota_counts = counts
+    key = bytes(root_grantee)
+    if counts.get(key, 0) >= CASE_B_QUOTA_PER_ROOT_GRANTEE:
+        return _error(
+            429, "rate_limited",
+            "case-(b) durable writes for this chain's root grantee are past "
+            f"the declared quota of {CASE_B_QUOTA_PER_ROOT_GRANTEE}; the "
+            "remedy is the root link's own — this peer's operator revokes it "
+            "by case (a), which no quota limits (S-7, rev 5)",
+        )
+    counts[key] = counts.get(key, 0) + 1
+    return None
+
+
+def _write_withdrawal(
+    ctx: HandlerContext, token_hash: bytes, *, now: int,
+) -> dict[str, Any]:
+    """A constituent's withdrawal of its own signature (S-7, rev 5)."""
+    from entity_core.capability.multi_granter import withdrawal_path
+
+    signer = ctx.author_identity_hash
+    if signer is None:
+        return _error(
+            400, "invalid_request",
+            "a withdrawal needs an authenticated author to name as `signer`",
+        )
+
+    withdrawal_data: dict[str, Any] = {
+        "token": token_hash,
+        "signer": signer,
+        "revoked_at": now,
+    }
+    # The root's `expires_at`, copied by the handler. A withdrawal without one
+    # is permanent.
+    target = _resolve_token_entity(ctx, token_hash)
+    if target is not None:
+        expires_at = (target.data or {}).get("expires_at")
+        if isinstance(expires_at, int) and not isinstance(expires_at, bool):
+            withdrawal_data["expires_at"] = expires_at
+
+    entity = Entity(type="system/capability/withdrawal", data=withdrawal_data)
+    ctx.emit_pathway.emit(
+        withdrawal_path(token_hash, signer), entity, EmitContext.bootstrap(),
+    )
+    # ⚠ **The result entity is the withdrawal RECORD, not a status.**
+    #
+    # It returned `system/protocol/status` with the same three values inside,
+    # and go's rows read the *type*: *"constituent 1's withdrawal answered a
+    # `system/protocol/status` record (token match true, signer match true);
+    # core rev 5 types it `system/capability/withdrawal {token, signer,
+    # revoked_at, expires_at?}`."* The withdrawal was written correctly and
+    # the row was red on the envelope alone — a caller that needs the
+    # record's `expires_at` (to know when it may be discarded) cannot get it
+    # from a status, and `revoke`'s own result is the only place it is
+    # published.
+    return {
+        "status": 200,
+        "result": entity.to_dict(include_hash=True),
+    }
+
+
+def _earliest_chain_expiry(
+    ctx: HandlerContext, token_hash: bytes,
+) -> int | None:
+    """The earliest `expires_at` on the target's chain, or ``None``."""
+    from entity_core.capability.revocation import (
+        DefaultRevocationContext,
+        chain_links,
+        earliest_expires_at,
+    )
+
+    stored = ctx.emit_pathway.content_store.get(token_hash)
+    if stored is None:
+        return None
+    links = chain_links(
+        stored.to_dict(),
+        DefaultRevocationContext(
+            entity_tree=ctx.emit_pathway.entity_tree,
+            content_store=ctx.emit_pathway.content_store,
+        ),
+    )
+    if links is None:
+        return None
+    return earliest_expires_at(links)
 
 
 # ---------------------------------------------------------------------------

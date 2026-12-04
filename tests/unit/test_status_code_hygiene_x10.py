@@ -63,6 +63,20 @@ DEFINED = {
     "service_unavailable": "core §3.3 (X-10 default)",
     # 401 — more-specific, core §4.7.
     "invalid_nonce": "core §4.7",
+    # S-5 adds `stale_request` to §3.3's 401 row. R-1 moves REGISTRY's
+    # window refusal onto it from 403: a request outside its lifetime failed
+    # **authentication** as a signed statement, it was not authorized and
+    # refused, and the remedy (re-sign with a current `issued_at`) is an
+    # authentication remedy.
+    "stale_request": "core §3.3 401 row (S-5), REGISTRY §6a.9 (R-1)",
+    # S-9 adds `peer_revoked` to **both** §3.3's 401 row and its 403
+    # paragraph, and the split is the point: at `authenticate` and
+    # `connect:renew` there is no authorization question yet, so a revoked
+    # key fails **authentication** (401); a *request* authored by one is 403,
+    # because that key authenticated fine and this peer is refusing to act on
+    # its authority. One code, two statuses, and the code is what tells a
+    # caller which remedy it needs.
+    "peer_revoked": "core §3.3 401 row and 403 paragraph (S-9, new §7.7)",
     "identity_mismatch": "core §4.7",
     "unresolvable_grantee": "core §5.2 / RULING-CLASS-C",
     # 409 — more-specific.
@@ -72,6 +86,22 @@ DEFINED = {
     "connection_sequence_error": "core §4.7",
     "tree_exists": "EXTENSION-TREE",
     "tag_exists": "EXTENSION-REVISION §4.4",
+    # ⭐ **Two spellings X-10 RETIRED are back, with citations.** X-10 found
+    # `branch_exists` and `cascade_depth_exceeded` in no specification's code
+    # set, so this repo stopped emitting them, fell back to the status
+    # defaults, and **routed the ask** rather than inventing a spelling.
+    # Revision 4/5 ruled both in our favour (V-1 and C-1, relayed by go
+    # `-06-c` §1) — and `cascade_depth_exceeded` moved **status** too, from
+    # 503 to 409, which is the right class: a 503 says *try again later* and
+    # a cascade past its bound recurses again on every retry.
+    #
+    # This is what the RETIRED list is for. A repo that had kept emitting an
+    # undefined spelling would have had nothing to route, and one that had
+    # deleted the ask with the emission would have had nothing to point at
+    # when the fold came.
+    "branch_exists": "EXTENSION-REVISION (V-1, post-0.8.3.25 §4)",
+    "cascade_depth_exceeded": "EXTENSION-TREE (C-1, post-0.8.3.25 §4)",
+    "replay_detected": "EXTENSION-REGISTRY §6a.9 (R-1 — moved 403 → 409)",
     "stale_expected_hash": "EXTENSION-REVISION §4.4",
     "config/concurrent-modification": "EXTENSION-REVISION §4.4 CAS row",
     "slot_already_filled": "EXTENSION-CONTINUATION",
@@ -84,6 +114,8 @@ DEFINED = {
     "discovery_scan_overflow": "EXTENSION-DISCOVERY §3.1",
     "hash_mismatch": "EXTENSION-TREE §9 put row / core CORE-TREE-PUT-CAS-1",
     "signature_invalid": "EXTENSION-REGISTRY §6a.9 status table",
+    # 502 — Y-1 gives §3.3 a `502` row with default `bad_gateway`.
+    "bad_gateway": "core §3.3 502 row (Y-1, post-0.8.3.25 §3)",
 }
 
 #: The scanner must not quietly stop seeing the tree. go's own sweep carries
@@ -203,10 +235,21 @@ class TestEveryEmittedCodeIsDefined:
 class TestTheRenamedCodesAreGone:
     """Hard zeros for the eight. An absent grep is the enforcement point."""
 
+    #: ⚠ `branch_exists` and `cascade_depth_exceeded` **left this list** when
+    #: revision 4/5 defined them (see the DEFINED table). A retirement is a
+    #: statement about the *specification*, not about our taste, so it is
+    #: reversed when the specification moves — and leaving them here would
+    #: make this gate refuse the ruled spellings.
+    #:
+    #: `network_error` **joined** it: Y-1 closes §3.3's set and go `-06-c` §1
+    #: states it plainly — *"`network_error` is not a wire code. An upstream
+    #: failure answered on the wire is a `502`."* It described our Python
+    #: exception class rather than naming a row.
     RETIRED = (
-        "not_initialized", "cascade_depth_exceeded", "non_fast_forward",
-        "delegator_no_derived_cap", "branch_exists", "diverged",
+        "not_initialized", "non_fast_forward",
+        "delegator_no_derived_cap", "diverged",
         "discovery_scan_failed", "discovery_announce_failed",
+        "network_error",
     )
 
     def test_none_has_an_emission_site(self):

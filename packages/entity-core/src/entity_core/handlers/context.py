@@ -12,8 +12,9 @@ The HandlerContext provides handlers with access to:
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 from entity_core.protocol.bounds import Bounds
 from entity_core.storage.emit import EmitPathway
@@ -149,6 +150,22 @@ class HandlerContext:
     request_id: str | None = None
     resource_targets: list[str] | None = None
     handler_pattern: str | None = None
+    # S-7 case (b): set by the dispatcher when `verify_request` authorized
+    # this request as **a granter revoking what it granted** rather than by a
+    # capability. ``"marker"`` or ``"withdrawal"``; ``None`` is case (a).
+    #
+    # ⚠ The handler MUST read this rather than re-deriving it. A withdrawal
+    # and a marker are different types at different paths, and the handler
+    # cannot re-run the predicate anyway — it does not hold the envelope's
+    # `included`. Re-deriving it from the params would also mean two answers
+    # to *"which case is this"*, and the authorizer's is the one that chose
+    # the code.
+    case_b_kind: str | None = None
+    #: S-7 (rev 5): the chain's root grantee — who the durable write is
+    #: charged against. **Not the revoker**: one holder of a delegable
+    #: capability can mint links to fresh keys offline without limit, so a
+    #: per-revoker quota bounds nothing.
+    case_b_root_grantee: bytes | None = None
     # PROPOSAL-CONTINUATION-STANDING-MODEL §3 (arch ruling 2026-07-18, MUST) —
     # the explicit reactive-trigger marker. Set True by a *delivery mechanism*
     # (the inbox route, a subscription poke) on the ONE advance it initiates as
@@ -216,16 +233,16 @@ class HandlerContext:
     #: resolves it to the own grant — which is `serve_bound`'s own default,
     #: not a permissive fallback.
     serve_bound_grants: list[dict[str, Any]] | None = None
-    tree_registry: "TreeRegistry | None" = None
+    tree_registry: TreeRegistry | None = None
     # V7.8 Inbox Extension fields
-    deliver_to: "DeliverySpec | None" = None
+    deliver_to: DeliverySpec | None = None
     deliver_token: bytes | None = None
     # EXTENSION-DURABILITY: the receiving peer's own durability policy,
     # threaded so handlers that need to reason about durability can read
     # it. The extension is exploratory and optional; this field is None
     # on peers that don't install it. Advertisement (§3) is seeded at
     # bootstrap, not surfaced via the inbox handler.
-    durability_policy: "DurabilityPolicy | None" = None
+    durability_policy: DurabilityPolicy | None = None
     # EXTENSION-NETWORK §6.7.1 — the accept-side transport source of the
     # connection THIS request arrived on. Deliberately the bare fact and not a
     # connection handle: §6.7.1 declines to widen the general handler context
@@ -258,7 +275,7 @@ class HandlerContext:
     # system/handler:register signs handler grants per spec-gap §S1).
     # Exposed only to compiled handlers; entity-native compute expressions
     # cannot access it.
-    keypair: "Keypair | None" = None
+    keypair: Keypair | None = None
 
     async def execute(
         self,
@@ -391,7 +408,7 @@ class HandlerContext:
         original_request_id: str,
         status: int,
         result: Any,
-        deliver_to: "DeliverySpec | None" = None,
+        deliver_to: DeliverySpec | None = None,
     ) -> ExecuteResult:
         """Deliver async result to an inbox (v7.8 inbox extension).
 

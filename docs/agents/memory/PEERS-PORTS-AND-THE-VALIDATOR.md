@@ -2,13 +2,49 @@
 
 **When to open this:** Open this before starting a long-lived peer, and before citing any `validate-complete.sh` number.
 
-Seven instances of one class: a fixed port held by something that is not the peer you think it is. Plus how to read a multi-pass validator log, and what a green re-run is and is not evidence for.
+Nine instances of one class: a fixed port held by something that is not the peer you think it is — including, twice, **a peer of ours that outlived its own test run**. Plus how to read a multi-pass validator log, and what a green re-run is and is not evidence for.
 
 > These entries were moved verbatim out of `AGENTS.md`. Each is a finding with a
 > mechanism and, where one exists, a named enforcement point. An entry that could
 > become a check should become one — and then it leaves this file.
 
 ---
+
+- ⭐⭐ **A LIVENESS PROBE ONE LEVEL WEAKER THAN ITS SUITE'S ASSERTION REPORTS THE DIFFERENCE AS
+  A DEFECT. A PARITY SUITE PROBES THE SURFACE IT IS ABOUT TO COMPARE.**
+  *2026-10-07, fourth instance of the fixed-port class and a **new shape**. Enforcement point:
+  `tests/interop/peer_liveness.py::peer_serves_core_types`, used by
+  `tests/interop/test_type_parity.py`.*
+  `entity-avalonia` — a **browser-tier entity peer** from a sibling repo — held 9000. It
+  completes the handshake and reports a `peer_id`, so `peer_available` was right and the suite
+  **did not skip**; it then compared type definitions against a peer that serves none and
+  reported *"Remote missing type"* for all 23 core types. **Two red rows in a clean tree,
+  reading exactly like a cohort type-census divergence.**
+  The previous three instances were *foreign* processes (a Selenium container, an unrelated
+  publisher) and the lesson drawn was *"probe for a peer, not a socket."* That lesson was
+  **correctly applied and still insufficient**: a handshake proves *an entity peer*, and a
+  parity suite needs *a peer that serves the surface it is about to compare*. Every peer in
+  this ecosystem that is not a core reference peer sits in that gap.
+  The generic probe is right for suites that need *a* peer, so the fix is a **second, narrower
+  predicate** rather than a tightening — and the rule: **a suite's skip guard asserts at least
+  as much as the suite's weakest assertion.**
+
+- ⭐ **A BACKGROUNDED TEST RUN THAT OUTLIVES ITS TIMEOUT KEEPS ITS PEERS BOUND AND POISONS
+  EVERY LATER RUN, NON-DETERMINISTICALLY.**
+  *2026-10-07. No enforcement point here — this is an operating note, and the remedy needs the
+  operator.*
+  Two `pytest` runs launched in the background exceeded their timeouts and kept running for
+  **thirty minutes**, holding fixed test ports. The symptom is not a stable failure: the
+  surviving run **cycles through ports as it goes**, so each later full-suite run failed a
+  *different* handful of tests with `OSError: [Errno 98] address already in use`, and every one
+  of them passed in isolation. That reads as flakiness in the code under test.
+  **Two rules.** Before trusting a full-suite result, `ss -ltnp | grep 19[0-9][0-9][0-9]` and
+  check whether anything is bound; a failure set that changes between identical runs is the
+  signature. And **this box forbids `kill` to agent seats by hook** (fleet policy — a kill here
+  is not local to this seat), so the remedy is to **ask the operator** with the PIDs, not to
+  work around it. Prefer a foreground run with a generous timeout over a background one you
+  cannot reap.
+
 
 - ⛔ **EIGHTH INSTANCE, AND IT WAS NOT A LEFTOVER — IT WAS A CONCURRENT RUN BY ANOTHER SESSION.**
   *2026-10-02.* `validate-complete.sh python` could not be run for the `0.8.3.23` report at all:

@@ -252,8 +252,20 @@ def create_authenticated_request(
 
     # Create a signable representation of the execute (with author/capability set)
     execute_wire = execute.to_entity(algorithm)
-    execute_hash = execute_wire["content_hash"]
-    execute_hash = _normalize_hash(execute_hash)
+    # S-11: **recompute**, do not read `content_hash` off the dict.
+    #
+    # *"A signer is never handed a bare hash: it obtains the entity, decodes
+    # it, **recomputes its content hash**, checks its type, and decides from
+    # the decoded fields."* This read the field, and the dict is one this
+    # function had just built — so the value was right. It was right
+    # *incidentally*: the day `to_entity` returns a dict whose `content_hash`
+    # came from anywhere but its own bytes, this line signs it, and nothing
+    # here would notice. One line, and it makes the rule
+    # `test_s11_no_signing_oracle.py` enforces true at every site rather than
+    # true at every site but one.
+    execute_hash = _normalize_hash(
+        Entity.from_dict(execute_wire).compute_hash(),
+    )
 
     # Create signature entity - signs hash bytes per V4
     # V4: Signature is found via target-matching, not refs
@@ -284,6 +296,21 @@ class VerificationResult:
     # the dispatcher can map to the right status code (e.g. 401
     # `unresolvable_grantee`). None falls back to the generic 403.
     error_code: str | None = None
+    #: S-7 case (b): ``"marker"`` or ``"withdrawal"`` when this request was
+    #: authorized as a granter's revoke rather than by a capability.
+    #:
+    #: ⚠ The handler **must** read this rather than re-deriving it. A
+    #: withdrawal and a marker are different types at different paths, and
+    #: a handler that wrote a `system/capability/revocation` at a withdrawal
+    #: path would kill a K-of-N grant that still has slack — which is what go
+    #: did at revision 4 and what Q-19 moved both seats off.
+    case_b_kind: str | None = None
+    #: S-7 (rev 5): the chain's root grantee, which is who the durable write
+    #: is charged against. **Not the revoker** — one holder of a delegable
+    #: capability can mint links to fresh keys offline without limit, and
+    #: each fresh key is a granter of its own children, so a per-revoker
+    #: quota bounds nothing.
+    case_b_root_grantee: bytes | None = None
 
 
 # Type alias for entity lookup function (for delegation chain verification)
@@ -481,6 +508,52 @@ def verify_request_integrity(
                 valid=False,
                 error="Author's peer key is revoked or denied (S-9)",
                 error_code="peer_revoked",
+            )
+
+    # ⭐ **S-7 case (b) — a granter revoking what it granted, decided HERE.**
+    #
+    # The branch has to be before `grantee == author` and before the chain
+    # walk's expiry check, because *"the ordinary path checks `grantee ==
+    # author` and the target's expiry, and either refuses a granter's revoke
+    # before any case-(b) logic runs"* (go `-07-c` §3.1). A fallback after
+    # case (a) fails is too late: the wrong code has already been chosen.
+    #
+    # The form is a `revoke` whose `capability` equals its `token`. If the
+    # case-(b) predicate then **holds**, this is case (b); otherwise the
+    # request falls through to case (a) and is authorized by the token's own
+    # scope (rev 5, Q-31) — which is what a holder revoking its own token
+    # needs, and landed §6.2 already allowed.
+    from entity_core.capability.revoke_authority import (
+        case_b_authority,
+        has_case_b_form,
+    )
+
+    if has_case_b_form(execute_dict):
+        _lookup = entity_lookup if entity_lookup else envelope.find_included
+        verdict = case_b_authority(
+            capability_dict,
+            author_hash,
+            local_peer_id,
+            _lookup,
+            envelope.find_signature_by_signer,
+        )
+        if verdict.authorized:
+            return VerificationResult(
+                valid=True,
+                identity_entity=identity_entity,
+                capability_entity=capability_entity,
+                case_b_kind=verdict.kind,
+                case_b_root_grantee=verdict.root_grantee,
+            )
+        if verdict.kind is None and verdict.reason and "constituent" in verdict.reason:
+            # The one case-(b) failure that must NOT fall through to case (a):
+            # a constituent aiming below its group root. Falling through would
+            # let the token's own scope authorize it, which is the veto the
+            # threshold exists to deny.
+            return VerificationResult(
+                valid=False,
+                error=verdict.reason,
+                error_code="capability_denied",
             )
 
     # Verify capability grantee matches author

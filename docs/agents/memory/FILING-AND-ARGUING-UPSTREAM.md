@@ -12,6 +12,33 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐ **EVERY DECLARED DOC IN THIS REPO CITES COMMITS A PUBLIC READER CANNOT RESOLVE, 282 OF
+  THEM, AND THE TOOL THAT SAYS SO EXITS 0 — SO NOTHING HAS EVER FORCED THE CHOICE.**
+  *2026-10-07, measured with `python3 <arch-tools>/spec-tool/cli.py pins --root .`.
+  No enforcement point yet, which is the finding.*
+  `AGENTS-STANDARD.md` is unambiguous: *"In a canonical doc: cite by content, a **release
+  tag**, or a **content digest**"*, because published `master` is authored fresh at the
+  release boundary ([ADR-0027]) so **an internal SHA in a published document resolves to
+  nothing.** Measured state: **26 declared docs, 284 short-SHA citations, 282 unreachable by a
+  reader of `master`** — `docs/STATUS.md` alone carries 109, and seven of the nine
+  `docs/agents/memory/` files (all declared `[[doc]]`, i.e. **published**) carry the rest.
+  **Two of them resolve in no repo at all**, which is a different and worse class: not
+  *"unreachable from `master`"* but *"this value names nothing anywhere."*
+  ⚠ **The reason it has persisted is that the tool is in reader mode**: *"reader mode — exits
+  0. Run with `--gate` to enforce."* Nothing in `make check` runs it, so the standard is
+  stated, the measurement is available, and the practice has gone the other way for 282
+  citations. **A rule with a measurement and no gate is the shape this repo keeps naming.**
+  The choice is one of two, and it should be made deliberately rather than by accretion:
+  **(a)** the memory files are internal and should be `[[living]] internal = true` — which
+  `CANONICAL-DOCS.toml` explicitly offers for exactly this case (*"memory that is a straight
+  move out of `AGENTS.md` carries finding ids, sibling paths and gate names: declare it
+  internal"*) — leaving only `STATUS.md` to clean; or **(b)** they stay published and every
+  citation becomes a content digest or a tag.
+  **This entry does not fix it, and it adds to it**: the 2026-10-07 status block cites a
+  commit range. Recorded rather than silently continued, because the alternative was to clean
+  one block in a file with 109 and call the class closed.
+
+
 - **A FILING is a claim about your own tree, and it is the claim in a filing nobody checks —
   because the filing is framed as not knowing the answer.** *Candidate, 2026-09-16 — caught
   pre-routing, cost nothing, which is why it is recorded.* SA-PY-66 was drafted asserting *"py

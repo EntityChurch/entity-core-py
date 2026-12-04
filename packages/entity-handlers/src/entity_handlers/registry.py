@@ -52,14 +52,22 @@ from entity_core.protocol.auth import create_identity_entity, create_signature_e
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import ecf_encode
-from entity_handlers.registry_peerissued import make_reader
 from entity_handlers._common import (
     error_response as _error,
+)
+from entity_handlers._common import (
     normalize_hash as _normalize_hash,
+)
+from entity_handlers._common import (
     now_ms as _now_ms,
+)
+from entity_handlers._common import (
     ok_response as _ok,
+)
+from entity_handlers._common import (
     params_data as _params_data,
 )
+from entity_handlers.registry_peerissued import make_reader
 
 logger = logging.getLogger(__name__)
 
@@ -1847,10 +1855,29 @@ def _check_replay(
         return _error(400, "invalid_params", "request requires a bytes nonce")
     if not isinstance(issued_at, int):
         return _error(400, "invalid_params", "request requires issued_at (ms-since-epoch)")
+    # R-1 (arch §4, relayed by go `-06-c` §1): **the window is checked first,
+    # and both codes move.**
+    #
+    # * stale → **401 `stale_request`**, not 403. S-5 puts `stale_request` on
+    #   the 401 row: a request outside its lifetime **failed authentication**
+    #   as a signed statement, it was not *authorized and refused*. The
+    #   remedy is to re-sign with a current `issued_at`, which is an
+    #   authentication remedy.
+    # * replay → **409 `replay_detected`**, not 403. A repeat is a state
+    #   conflict — the receiver already holds a record of this request — and
+    #   409 is the class S-5 gives `duplicate_request_id` for the same
+    #   reason. 403 said *you are not allowed to do this*, and the caller
+    #   **was** allowed; it already did.
+    #
+    # Order: the window precedes the seen-set so a long-expired replay reads
+    # as stale rather than as a duplicate. Both are refusals, but only the
+    # stale one tells the caller its clock or its draft is old, and a nonce
+    # cache that has aged out would otherwise report the same input two ways
+    # depending on how long it had been.
     if abs(_now_ms() - issued_at) > REPLAY_WINDOW_MS:
-        return _error(403, "stale_request", "issued_at outside the replay window")
+        return _error(401, "stale_request", "issued_at outside the replay window")
     if _nonce_seen(ctx, requester, bytes(nonce)):
-        return _error(403, "replay_detected", "nonce already seen for this requester")
+        return _error(409, "replay_detected", "nonce already seen for this requester")
     return None
 
 

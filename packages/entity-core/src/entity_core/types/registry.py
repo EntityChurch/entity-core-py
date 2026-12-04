@@ -172,6 +172,27 @@ def register_handlers(
             handler_data["internal_scope"] = manifest.data["internal_scope"]
         if manifest.data.get("expression_path") is not None:
             handler_data["expression_path"] = manifest.data["expression_path"]
+        # ⭐ **S-13: carry `constraint_keys` through, or every built-in
+        # handler declares none.**
+        #
+        # This is the seeding path for the compiled-in handlers, and the
+        # dispatcher reads declarations from the **stored `system/handler`**
+        # (S-13) — so a field this function drops is a field the dispatcher
+        # cannot see. Dropping it made `_declared_constraint_keys` return an
+        # empty set for `system/query`, which skipped every grant entry
+        # carrying `type_scope` or `max_results` and took four `query` rows
+        # red (`deleg_add_constraint_key`, `deleg_max_results_enforced`,
+        # `deleg_remove_allowance`, `deleg_narrowed_ops_find`).
+        #
+        # ⚠ **The local suite could not see it and the validator could.**
+        # Every py test that exercises a constraint key builds the grant and
+        # calls the predicate; none of them goes through `register_handlers`
+        # and then dispatches. The gap between *"the declarations are
+        # correct"* and *"the declarations reach the dispatcher"* is one
+        # function, and it is exactly the class `AGENTS.md` names: a local
+        # suite is our constants checked against our constants.
+        if manifest.data.get("constraint_keys") is not None:
+            handler_data["constraint_keys"] = manifest.data["constraint_keys"]
 
         handler_entity = Entity(
             type="system/handler",

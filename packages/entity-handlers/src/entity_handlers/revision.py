@@ -40,7 +40,7 @@ from entity_core.types.deletion_marker import (
     deletion_marker_hash,
     is_deletion_marker,
 )
-from entity_core.utils.ecf import Hash, compute_ecf_hash, hash_to_display, is_zero_hash
+from entity_core.utils.ecf import compute_ecf_hash, hash_to_display, is_zero_hash
 from entity_handlers.manifest import error_response as _error_response
 
 if TYPE_CHECKING:
@@ -610,8 +610,8 @@ def _matches_any_glob(name: str, patterns: list[str] | None) -> bool:
 
 
 def compute_versioned_bindings(
-    tree: "EntityTree",
-    content_store: "ContentStore",
+    tree: EntityTree,
+    content_store: ContentStore,
     prefix: str,
     config: dict[str, Any] | None,
 ) -> dict[str, bytes]:
@@ -2238,13 +2238,19 @@ async def _handle_branch(
 
         bp = _branch_path(ph,name)
         if _get_hash_at_path(ctx, bp) is not None:
-            # X-10 — 409's default `code` is `conflict`. `EXTENSION-REVISION`
-            # defines `tag_exists` and defines no branch code, so there is
-            # nothing narrower to emit. `entity-core-go` emits `conflict` here
-            # too and has asked arch for a REVISION-owned spelling; until it
-            # is ruled, the two ground-up seats agree.
+            # V-1 (arch §4, relayed by go `-06-c` §1): the REVISION-owned
+            # spelling we asked for has been ruled — **`409 branch_exists`**,
+            # the symmetric twin of `tag_exists` two hundred lines below.
+            #
+            # X-10's note is kept because it records how we got here: 409's
+            # default `code` is `conflict`, REVISION defined `tag_exists` and
+            # **no** branch code, so there was nothing narrower to emit and
+            # both ground-up seats emitted `conflict` and filed the gap rather
+            # than inventing a spelling. Two seats declining to invent one is
+            # not the same as agreement that none was needed, and the filing
+            # is what produced the row.
             return _error_response(
-                409, "conflict", f"Branch already exists: {name}",
+                409, "branch_exists", f"Branch already exists: {name}",
             )
 
         if from_ref:

@@ -11,6 +11,266 @@ commit that adopted it.
 
 ---
 
+## SA-PY-78 — S-7's pre-threshold withdrawal rests on a "group definition the local peer holds" that the core neither types nor locates, so the clause cannot be built
+
+**Status:** 🔴 **Open — filed 2026-10-07. Two independent seats are non-conformant on this
+clause, with the same cause, and neither invented a location.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 5, S-7 *What a constituent may revoke*; S-11 (1);
+§3.6 `system/capability/multi-granter`.
+
+### The clause
+
+> *"**A withdrawal does not wait for the root to reach `threshold`**: it is accepted when
+> `audience` is the local peer, the author is in `signers`, the author's own signature on the
+> root verifies, and `signers` and `threshold` equal **a group definition the local peer
+> holds** (S-11 (1), which the `audience` must hold to sign)."*
+
+The fourth condition is load-bearing and undefined. The core does not give the group
+definition a type, a storage path, or a way to be written — S-11 (1) names it (*"never one
+taken from the request"*) and §3.6 defines only the inline `multi-granter` struct, which **is**
+taken from the request.
+
+### Why it is not merely an unbuilt feature
+
+The rationale for accepting a pre-threshold withdrawal is specific and good: *"a constituent
+who signed during the approval window and then learns the coordinator is compromised must be
+able to withdraw before the last signature arrives."* That is the exact window where a
+withdrawal matters most, and it is the window neither seat can serve.
+
+### What we did
+
+Refused. Our case-(b) predicate runs the threshold count as its signature check, so a root
+below `threshold` fails before the withdrawal arm is reached — a pre-threshold withdrawal is
+`403`. `entity-core-go` reports the identical behaviour and the identical reason (`-07-d` §4
+item 2: *"go holds none, so a withdrawal before `threshold` is refused `403`"*).
+
+**Two ground-up seats converging on a refusal is not agreement that the clause is wrong** —
+it is two implementers declining to invent a storage location for a security-relevant local
+record. The convergence is the finding.
+
+### What upstream could rule
+
+1. **Type and locate it.** `system/capability/group-definition {signers, threshold,
+   approval_window_ms}` at `system/capability/groups/{hex(definition)}`, written by a caller
+   holding a capability on that subtree, read by the co-sign and withdrawal paths. Smallest
+   change that makes the clause buildable, and it also gives S-11 (3)'s *"approval window its
+   local group definition declares"* a home — which is undefined for the same reason.
+2. **Drop the fourth condition** and accept a pre-threshold withdrawal on the first three
+   (audience is local, author in `signers`, author's own signature verifies). Safe: the
+   author is proving it signed the thing it is withdrawing from, which is self-certifying in
+   exactly the way case (b) is.
+3. **Withdraw the clause** and accept that a withdrawal waits for `threshold`, recording the
+   approval-window exposure as not provided.
+
+We would adopt (1) same-day and (2) same-hour. (3) we would argue against: the window it
+gives up is the one the feature exists for.
+
+---
+
+## SA-PY-77 — a quota charged to the chain's root grantee cannot be rebuilt after a restart, because no record says who was charged
+
+**Status:** 🟡 **Open — filed 2026-10-07. A concrete fix is proposed; both seats have the
+same limitation.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 5, S-7 *Case-(b) growth is charged to the chain's
+root grantee*; S-9's retention tiers.
+
+### The gap
+
+S-7 charges every durable write a chain makes possible — a case-(b) marker, a withdrawal, a
+peer revocation bound because a chain names its key — against **a declared quota of that root
+link's grantee**. The quota is therefore per-identity and durable in effect, and nothing
+durable records *which identity each write was charged to*.
+
+The marker type gains `revoked_by` (the revoking caller), which is **not** the party charged:
+case (b)'s whole point is that the revoker is a granter somewhere on the chain, while the
+charge falls on the root link's grantee. So after a restart the count must be rebuilt by
+re-resolving every marker's chain to its root — and for the S-9 case (*a revocation bound
+because a presented chain names the key*) it cannot be rebuilt at all, because the revocation
+record names a key and no chain.
+
+And the count cannot simply live in the tree: the subtree it would live in is **grow-only**
+(S-7's reservation), so a counter there could never be decremented.
+
+### What we did
+
+Counted per process, not rebuilt across a restart, and said so at the call site.
+`entity-core-go` reports the same (`-07-d` §4 item 5).
+
+### What upstream could rule — a one-field fix
+
+**Add `charged_to: system/hash` (the root grantee's `system/peer`) to every record a quota
+charges**: `system/capability/revocation`, `system/capability/withdrawal`, and a
+`system/peer/revocation` bound under S-9's expiring tier. Then the count is a scan of the
+grow-only set itself, needs no second store, survives a restart, and the record says who paid
+for it — which is also the only way an operator can see whose budget is being spent.
+
+It costs one optional field on three types and removes a whole class of *"rebuilt by
+resolving each chain"* reconstruction logic from every seat.
+
+---
+
+## SA-PY-76 — §4.7's discovery-dial MUST is vacuous under the reading one seat built, and both readings are available
+
+**Status:** 🟡 **Open — filed 2026-10-07. A live two-reading divergence on a security
+posture, not a defect at either seat.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 5, S-2 *Dialing names the peer* (edit to §4.7).
+
+### The text, and the two readings
+
+> *"A dial by address alone is a **discovery dial**: it authenticates *a* key, not a peer the
+> caller chose. An implementation MUST NOT make one implicitly — a caller requests it
+> explicitly, receives the responder's `peer_id`, and decides by its own policy whether to
+> trust it (trust on first use, as SSH's `known_hosts`). An initiator MUST NOT send
+> `authenticate`, or anything else, on a discovery-dialed session until the caller has
+> accepted that identity."*
+
+* **Reading A (go's, `-07-d` §4 item 6).** The caller opts into discovery **up front**
+  (`AllowDiscovery`), and the initiator then sends `authenticate` as soon as it has verified
+  the responder. The explicit request is the acceptance.
+* **Reading B.** *"Receives the responder's `peer_id`, and decides"* is sequential: the
+  decision follows the hello, so a TOFU caller needs a callback and the session waits on it.
+
+### Why it matters, and why it is more than a style choice
+
+**Under reading A the final MUST is vacuous.** *"MUST NOT send `authenticate` until the caller
+has accepted that identity"* constrains nothing if acceptance was given before the identity
+was known — there is no state in which the sentence can be violated. A MUST that no input can
+break is not a requirement, and its presence in the text is evidence the drafter meant
+reading B.
+
+The two are also different security postures, and the difference is exactly SSH's: reading A
+is `StrictHostKeyChecking=no`, reading B is the fingerprint prompt. Both are defensible
+deployments; only one is what *"decides by its own policy whether to trust it"* describes.
+
+### What we did
+
+Neither, yet — this peer's dial names its peer and we expose no discovery dial, so we are not
+in the state the MUST governs. Filing before building rather than after, because the choice
+is observable (`K-17`: *"a discovery dial sends nothing after the exchange before the caller
+accepts the identity"* is driven by **the absence of a frame within a declared bound**, so the
+two readings produce different wire traces).
+
+### What upstream could rule
+
+Say which, in one sentence. If A: delete the final MUST, since it cannot be violated, and say
+that the explicit request IS the acceptance. If B: say the acceptance is a decision made
+**after** the `peer_id` is received, and note that an implementation needs a callback for it.
+
+---
+
+## SA-PY-75 — S-13 keys fail-closed on "the container", and `constraints` holds nested containers the rule does not reach
+
+**Status:** 🟡 **Open — filed 2026-10-07 while building S-13.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 5, S-13 (*the rule is keyed on the container*);
+§5.6 *Constraints*; `EXTENSION-COMPUTE` §7.2.
+
+### The gap
+
+S-13 (rev 4, L-17) keys fail-closed on the **container**, never on the field: *"`delegation_caveats`
+and `constraints` are restriction-bearing containers. Every key inside them is a
+restriction."* The dispatcher compares a grant entry's `constraints` keys against the target
+handler's declared `constraint_keys` and skips the entry on any undeclared one.
+
+But a real constraint key's **value is itself a map of keys**. `EXTENSION-COMPUTE` reads
+`constraints["system/compute"]["max_compute_operations"]` and `["max_compute_depth"]`. The
+declaration is the outer key — `system/compute` — because that is what a grant entry carries
+and what the set-difference compares. **An unknown key inside that inner map is not reached by
+the rule, and it fails open exactly as an unknown outer key did before S-13.**
+
+A delegator narrowing a compute budget with a key this verifier does not implement —
+`max_compute_memory`, say — gets a link wider than it wrote, which is the defect S-13 exists
+to close, one level down.
+
+### What we did
+
+Declared the outer keys (`system/compute` for compute; `type_scope`/`max_results` for query;
+`source_peer_id`/`substitute_types` for substitute-http) and named the residual at the
+declaration site. We did **not** invent a recursive rule: *"keyed on the container"* names two
+containers and an inner map is a third the text does not mention, so a recursive reading is
+ours to propose rather than to assume.
+
+### What upstream could rule
+
+1. **Make the rule recursive** on `constraints`: every map-valued constraint key is itself a
+   restriction-bearing container, and a handler declares the full key paths it enforces
+   (`system/compute.max_compute_operations`). Closes the hole; costs every handler a longer
+   declaration.
+2. **Forbid nesting** in `constraints` — a constraint key's value is a scalar or an array,
+   never a map — and have COMPUTE flatten to `compute_max_operations` /
+   `compute_max_depth`. Closes it structurally, and makes the set-difference total. Breaks
+   COMPUTE's current wire shape.
+3. **Rule it out of scope**: an inner map is the handler's own business, and a handler that
+   reads a nested budget declares the outer key and is responsible for failing closed on its
+   own unknown inner keys. Cheapest, and it puts a fail-closed obligation in a place no
+   cross-impl check can see.
+
+We prefer (2) — a total predicate beats a recursive one — and would adopt (1) without
+argument. (3) we would flag: *"the handler is responsible"* is where the first S-13 defect
+lived.
+
+---
+
+## SA-PY-74 — §3.6's multi-granter `audience` is a peer-id and `signers` are hashes, so "a member of `signers`" needs a key lookup that `0.8.3.21` deleted the machinery for
+
+**Status:** 🟡 **Open — filed 2026-10-07 while building §5.5 M6.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 4/5, S-7 *A multi-granter root*; §3.6
+`system/capability/multi-granter`; §5.5 M6; landed `0.8.3.21` (`canonicalize_peer_id`
+withdrawn).
+
+### The mismatch
+
+Revision 4 adds `audience: {type_ref: "system/peer-id"}` to the multi-granter struct and
+requires that **it MUST be a member of `signers`**. `signers` is
+`{array_of: {type_ref: "system/hash"}}` — the constituents' `system/peer` **content hashes**.
+
+A peer-id and a content hash are different values over different bytes. So *"a member of
+`signers`"* is a **cross-representation** comparison: the verifier must resolve every signer's
+`system/peer` entity and derive its peer-id before it can answer. A signer whose identity
+entity this peer cannot resolve makes the membership question unanswerable, so the check fails
+closed — on a condition about the *structure* of the token, decided by what happens to be in a
+store.
+
+### Why this is a named pattern and not a nit
+
+`0.8.3.21` deleted `canonicalize_peer_id`, the `peer_canon` module and its
+`pending-canonicalization` state for exactly this reason: *"a hash-form spelling cannot be
+turned back into the key, so **every comparison against it needed a key lookup** — and the
+lookups were the source of the `peers` defects ruled at `0.8.2.29` and `0.8.3.20`."* The
+replacement rule is one form per `key_type` and **comparison is byte equality**, with *"no
+comparison needs a public key."*
+
+This field reintroduces the lookup, in a security check, one revision later.
+
+### What we did
+
+Implemented it: the root check pins `audience == local_peer_id` (peer-id to peer-id, byte
+equality, no lookup) and answers membership in the **same loop** that already resolves each
+signer's identity for M6's *"and has signed"* — so the cost is shared and a signer that does
+not resolve cannot be the audience as far as this peer can tell. Fail-closed, and the
+reasoning is at the call site.
+
+### What upstream could rule — a one-line fix
+
+**Make `audience` a `system/hash`** — the chosen constituent's `system/peer` content hash,
+the same representation `signers` already uses. Then:
+
+* *"a member of `signers`"* is byte equality over the array, with no lookup at all;
+* *"valid only where `local_peer_id = audience`"* is a comparison against
+  `content_hash(system/peer)` of the local key, which **every peer can compute from its own
+  keypair** without resolving anything.
+
+Both halves get cheaper and the `0.8.3.21` discipline is preserved. The only thing lost is
+human readability of the field, and a `system/hash` beside a `signers` array of
+`system/hash` is arguably more readable than one value in a different representation from its
+own membership set.
+
+---
+
 ## SA-PY-73 — §7.4's peer-id varints: minimality is unruled, and one seat refuses a value at decode that §7.4's decode does not reject
 
 **Status:** 🟡 **Open — filed 2026-10-06, while fixing the defect behind go's `C-15`.** No

@@ -660,7 +660,6 @@ async def test_reg_peerissued_offline_notfound_1(peer, monkeypatch):
 
 import time as _time
 
-
 #: A live policy MUST define `default_ttl` (§6a.9.2 D11) — a registry without
 #: one can only mint null-ttl bindings, which §6a.3 forbids. This helper writes
 #: the policy entity *directly*, which is exactly the out-of-band seeding path
@@ -848,7 +847,11 @@ async def test_reg_register_replay_1(peer):
 
     assert (await _call(peer, "register-request", data))["status"] == 200
     replay = await _call(peer, "register-request", data)
-    assert replay["status"] == 403
+    # R-1: **409**, not 403. A repeat is a state conflict — the receiver
+    # already holds a record of this request — which is the class S-5 gives
+    # `duplicate_request_id` for the same reason. 403 said *you are not
+    # allowed to do this*, and the caller **was** allowed; it already did.
+    assert replay["status"] == 409
     assert replay["result"]["data"]["code"] == "replay_detected"
 
 
@@ -860,7 +863,11 @@ async def test_reg_register_stale_request(peer):
     data = _register_data(reg_kp.peer_id, "billslab.com", issued_at=1000)  # 1970
     _sign_into_store(peer, reg_kp, "system/registry/register-request", data)
     r = await _call(peer, "register-request", data)
-    assert r["status"] == 403
+    # R-1: **401**, not 403. S-5 puts `stale_request` on §3.3's 401 row — a
+    # request outside its lifetime failed *authentication* as a signed
+    # statement rather than being authorized and refused, and the remedy
+    # (re-sign with a current `issued_at`) is an authentication remedy.
+    assert r["status"] == 401
     assert r["result"]["data"]["code"] == "stale_request"
 
 
