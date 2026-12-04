@@ -60,9 +60,9 @@ implementation had built. This peer now passes the re-frozen set.
 | **subscribe** | Checks that the inbox's peer minted the deliver token for this peer, and nothing about what it covers. A correctly written token is no longer refused, and a token the subscriber minted for an inbox on this peer is |
 | **delivery** | Every notification is sent under the deliver token. A delivery into a local inbox is verified the way an arriving request is. It used to run under a full-access grant of this peer's own, with whatever operation the subscriber named |
 | **delivery failures** | Every terminal failure binds its `lost` marker. None did, because the binder failed before it wrote |
-| **handshake tokens** | A token that a fresh authenticate, renewal or reciprocal grant replaces is revoked, so a remote holds at most one live one |
+| **handshake tokens** | A token that a fresh authenticate, renewal or reciprocal grant replaces is revoked, so a remote holds at most one live one. A renewal under unchanged policy hands back the token the holder already has, so it revokes nothing |
 | **published roots** | The republisher, the manifest route, the closure scope and the tree root tracker trust only a root this peer computed, never whatever another writer bound at the path |
-| **format at two more sites** | The conformance re-entry handler and the resolver-config write verify a carried hash under its own format |
+| **format at two more sites** | The conformance re-entry handler and the resolver-config write verify a carried hash under its own format, and the resolver-config read returns the stored entity unchanged |
 
 **Still open:** a result delivered to a *remote* inbox by a request's `deliver_to` is still sent under the
 connection's grant rather than the deliver token. Both are credentials the inbox's peer minted, and the inbox's peer

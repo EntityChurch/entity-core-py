@@ -10,6 +10,18 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐ **A FIX'S ROW HAS TO OBSERVE WHAT THE FAILING CHECK OBSERVES. ONE THAT STOPS AT A STATE THE CHECK NEVER READS
+  CAN PASS WHILE THE CHECK STILL FAILS.**
+  *2026-11-24, `c7014c4`. Enforcement point:
+  `tests/integration/test_set_resolver_config_at_a_sha384_home.py::test_get_reads_back_the_config_under_the_hash_it_was_written_with`.*
+  `19de9a6` fixed C1's `v15_dispatch_config_refused`, which failed with `400` at `set-resolver-config`. Its row
+  asserted the stored binding, and that was right. The validator's next step, row (f), reads the config back
+  through `get-resolver-config`, which rebuilt the result from `{type, data}` under the home format. The check
+  still failed, one step later. Neither the row nor last session's notes saw it, because nobody re-ran C1 on the fix
+  (it was "started and stopped"). **Before writing a fix's row, read the failing check to its last assertion, and
+  assert the value it compares, through the surface it reads.** Then re-run that check. A bisect or a local row
+  shows that the first failure moved, not that the check passes.
+
 - ⭐ **A ROW THAT STAYS GREEN WITH ITS FIX REVERTED IS DELETED, AND THE REASON GOES WHERE THE ROW WOULD HAVE BEEN.**
   *2026-11-24, G-24a-2. Enforcement point: the habit of reverting each fix once against its row before committing.
   `test_a_peer_builds_only_on_a_root_it_computed.py`'s docstring says why auto-version has no row.*

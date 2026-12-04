@@ -158,14 +158,21 @@ def _token_from(response) -> Entity:
 
 
 @pytest.mark.asyncio
-async def test_renew_returns_a_fresh_usable_grant(peer):
+async def test_renew_returns_the_current_usable_grant(peer):
     """The positive control, and it is two claims, not one.
 
-    *"It returns what the authenticate exchange would deliver now."* So the
-    token must be **fresh** — a renewal that handed back the same token would
-    answer K-8's *"after `revoke` alone, renew returns a new token"* with the
-    revoked one — and it must be **authority**, which only a request made
-    under it can show.
+    *"It returns what the authenticate exchange would deliver now."* Under
+    unchanged policy that is the **held** token — §4.2's reuse rule, the one
+    authenticate runs — and it must be **authority**, which only a request
+    made under it can show.
+
+    ⛔ **This row asserted the opposite** (*"each renewal mints"*), reading
+    K-8's *"after `revoke` alone, renew returns a new token"* as *"never a
+    reuse"*. The reuse rule refuses a revoked token, so K-8 is held by
+    `test_revoke_alone_does_not_withdraw_the_scope_renew_mints` without it.
+    Under -P a fresh mint revokes what it replaces, so a renewal that always
+    minted revoked the token its holder was using, and every delegation
+    rooted at it (validator pass 7b). go reuses here.
     """
     conn = await _connect()
     try:
@@ -174,9 +181,10 @@ async def test_renew_returns_a_fresh_usable_grant(peer):
         response = await _renew(peer, conn)
         assert response.status == 200, f"{response.status}: {response.result}"
         token, chain = _adopt(response)
-        assert token.compute_hash() != original, (
-            "renew handed back the token the handshake minted; policy is the "
-            "authority and a token is its instance, so each renewal mints"
+        assert token.compute_hash() == original, (
+            "renew minted fresh under unchanged policy; authenticate would "
+            "hand back the held token (§4.2), and -P then revokes the one "
+            "the holder is using"
         )
 
         # It is authority: drive an ordinary request under it.

@@ -80,3 +80,22 @@ async def test_an_unhashed_config_is_authored_here(peer):  # noqa: F811
     with _home(ALG_ECFV1_SHA384):
         r = await _call(peer, "set-resolver-config", {"config": cfg.to_dict(include_hash=False)})
     assert r["status"] == 200, r
+
+
+@pytest.mark.asyncio
+async def test_get_reads_back_the_config_under_the_hash_it_was_written_with(peer):  # noqa: F811
+    """§4.3's read-back is the byte-identity probe (`v15` row (f)), so `get`
+    answers with the stored entity, not one re-authored from its data.
+
+    ⛔ The row above checked the binding and stopped. `get` rebuilt the result
+    from `{type, data}`, which a SHA-384 home hashes under SHA-384, so C1's
+    `v15_dispatch_config_refused` still failed at row (f) after the write was
+    fixed: *"stored config hash ecfv1-sha384:… != the acknowledged config
+    ecf-sha256:…"*."""
+    with _home(ALG_ECFV1_SHA384):
+        r = await _call(peer, "set-resolver-config", {"config": _floor_config()})
+        assert r["status"] == 200, r
+        got = await _call(peer, "get-resolver-config", {})
+    assert got["status"] == 200, got
+    assert got["result"].get("content_hash") == _floor_config()["content_hash"], got
+    assert got["result"]["data"] == _config_data()

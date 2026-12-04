@@ -88,6 +88,9 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   live handshake token from this peer. Before, the slot that names it was overwritten and the old token stayed live,
   indefinitely if its policy entry set no lifetime. The dialing side now reuses and records its reciprocal grant in
   the same slot. A holder must adopt the token a renewal returns.
+- **`connect:renew` hands back the held token when policy is unchanged**, as authenticate does (§4.2's reuse rule:
+  same scope, active format, unrevoked, recorded, more than half its lifetime left). It minted fresh on every call, so
+  with the rule above every renewal revoked the token its holder was still using, and every delegation rooted at it.
 
 **A peer builds on, signs and serves only a root it computed:**
 
@@ -106,6 +109,8 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   capability had an address no signature targets, and every re-entry was refused `403`.
 - **REGISTRY `set-resolver-config` accepts a config whose claimed hash verifies under its own format.** It compared
   the claim with a hash computed under the home, and refused every such caller `400 invalid_params`.
+- **`get-resolver-config` returns the stored config under the hash it was written with.** It rebuilt the result from
+  the config's data, so a peer whose home differs from the writer's read the config back under a hash nobody wrote.
 
 **A missing principal is never the owner (core `-C` Amendment 1):**
 

@@ -6902,24 +6902,32 @@ class Peer:
             session.remote_public_key, key_type,
         )
 
+        # S-7 rev 10 — the same lookup the handshake runs. A renewal that
+        # re-read a fixed default would quietly undo the scoping for every
+        # long-lived client of a key the operator named.
+        lifetime = self.handshake_lifetime_for(identity_hash, remote_peer_id)
+        # §4.2's reuse rule, the one authenticate and the §6.5 (b) dialer run:
+        # renew *"returns what the authenticate exchange would deliver now"*.
+        # ⛔ Without it every renewal from unchanged policy minted fresh, and
+        # -P then revoked the token the holder was still using (pass 7b).
+        held = self._reusable_handshake_token(
+            identity_hash, grants, conn_state.connect.active_hash_format,
+            lifetime,
+        )
         try:
             response, included, cap_entity = handle_connect_renew(
                 self.keypair,
                 grantee_identity,
                 grants,
                 active_format=conn_state.connect.active_hash_format,
-                # S-7 rev 10 — the same lookup the handshake runs. A renewal
-                # that re-read a fixed default would quietly undo the scoping
-                # for every long-lived client of a key the operator named.
-                expires_in_ms=self.handshake_lifetime_for(
-                    identity_hash, remote_peer_id,
-                ),
+                expires_in_ms=lifetime,
                 # S-8 / go's T-1: stamped by `F`, the clock validity is
                 # judged on — the whole point of renewal through a stepped
                 # seam is that the token it mints is valid on that clock.
                 now_ms=int(time.time() * 1000),
                 hash_is_revoked=self._capability_hash_is_revoked,
                 record_issuance=self._record_issuance,
+                held=held,
             )
         except ConnectError as exc:
             response = ExecuteResponse(
@@ -6945,9 +6953,10 @@ class Peer:
         from entity_core.capability.revocation import RevocationMarkerError
 
         try:
-            self._revoke_replaced_handshake_token(
-                identity_hash, cap_entity.compute_hash(),
-            )
+            if held is None:
+                self._revoke_replaced_handshake_token(
+                    identity_hash, cap_entity.compute_hash(),
+                )
         except RevocationMarkerError as exc:
             response = ExecuteResponse(
                 request_id=request_id,
@@ -6967,23 +6976,26 @@ class Peer:
             return
         # R6 / §9.1 R6-a — the granter side records what it minted, so the
         # next handshake's R3a lookup finds the token the holder is actually
-        # using rather than the one renewal replaced.
-        write_session(
-            self.emit_pathway,
-            self.content_store,
-            self.entity_tree,
-            remote_peer_id=remote_peer_id,
-            remote_identity_hash=identity_hash,
-            remote_public_key=session.remote_public_key,
-            minted_capability=(cap_entity, []),
-        )
+        # using rather than the one renewal replaced. A held token is already
+        # what the slot names.
+        if held is None:
+            write_session(
+                self.emit_pathway,
+                self.content_store,
+                self.entity_tree,
+                remote_peer_id=remote_peer_id,
+                remote_identity_hash=identity_hash,
+                remote_public_key=session.remote_public_key,
+                minted_capability=(cap_entity, []),
+            )
         await self._send_locked(
             writer, conn_state,
             Envelope(root=response.to_entity(), included=included),
             request_hash=request_hash,
         )
         logger.debug(
-            "[connect] renew -> fresh grant for %s", remote_peer_id[:8],
+            "[connect] renew -> %s grant for %s",
+            "held" if held is not None else "fresh", remote_peer_id[:8],
         )
 
     def _revoke_replaced_handshake_token(

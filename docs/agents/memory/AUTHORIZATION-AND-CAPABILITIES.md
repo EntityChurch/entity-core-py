@@ -10,6 +10,24 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A RULE THAT FIRES ON "A FRESH MINT" TURNS EVERY MINT SITE THAT SKIPS THE REUSE RULE INTO A REVOCATION OF A LIVE
+  HOLDER. -P DID NOT BREAK RENEW. IT MADE RENEW'S MISSING REUSE STEP VISIBLE.**
+  *2026-11-24, `8343f65`. Enforcement point:
+  `tests/integration/test_p_a_replaced_handshake_token_is_revoked.py::TestTheDialedEnd::test_a_renewal_under_unchanged_policy_revokes_nothing`
+  and `tests/integration/test_s6_connect_renew.py::test_renew_returns_the_current_usable_grant`; both go red with
+  reuse forced off.*
+  py had three handshake mint sites (authenticate, the §6.5 (b) dialer, `connect:renew`). Two ran
+  `_reusable_handshake_token` and renew did not: its docstring read K-8's *"after `revoke` alone, renew returns a
+  **new** token"* as *"never a reuse"*, although the reuse rule already refuses a revoked token. Before -P that was
+  harmless, a spare live token. After -P every renewal from unchanged policy revoked the token the holder was using,
+  and every delegation rooted at it. Validator pass 7b caught it
+  (`xsubd_an_owner_rooted_token_delivers_under_default_grants`: the deliver token is a leaf of the admin's
+  connection grant). The local suite stayed green because our own renew rows had been changed to adopt the renewal,
+  which hid the problem from the one row that would have seen it. go has one `issueConnectionGrant` behind
+  authenticate and renew, so it cannot diverge this way. **When a rule keys on the output of a step, list every
+  site that produces that output and check that each one runs the same step before it** (here, the reuse rule).
+  Changing a test to adopt the new behaviour is a sign to look for this, not a fix.
+
 - ⭐⭐ **A DISPATCH A PEER MAKES *FOR* A PRINCIPAL RAN UNDER A GRANT OF THE PEER'S OWN, AND EVERY FIXTURE THAT "PROVED"
   DELIVERY DELIVERED THROUGH THAT HOLE.**
   *2026-11-24, deliver-token DRAFT 2, arch's ruling of SA-PY-142. Enforcement points:

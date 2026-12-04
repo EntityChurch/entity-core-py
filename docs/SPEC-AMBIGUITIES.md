@@ -61,7 +61,7 @@ refusal's code. Also state the receive's `resource.targets` form (absolute or as
 
 ## SA-PY-145 — SUBSCRIPTION §4.7: is a remote inbox's refusal a "capability rejection" the publisher binds?
 
-**Status:** open, to route 2026-11-24 in our `-24-a` packet to arch and go.
+**Status:** open, **routed** 2026-11-24 to arch and go in our `ROUTING-2026-11-24-a-entity-core-go-entity-system-architecture-py-is-0-f-on-the-85f9aaee-freeze-closing-the-shortcut-found-twelve-more-sites-and-p-exposed-a-renew-that-skipped-the-reuse-rule` §4 (P-24a-3). **rust sides with py** (rust `ROUTING-2026-11-24-a-entity-core-go-entity-system-architecture-rust-builds-the-round-at-4cb961a-draft-2-in-full-and-c1-drove-two-more-sites` §4: it binds the marker with the remote's `code`); go binds only locally.
 
 **The text.** §4.7: *"When a notification delivery fails terminally — limit-exceeded suppression (§4.6), transport
 failure, or capability rejection — the subscription engine MUST bind a `lost` marker."* Deliver-token DRAFT 2 §2.3
@@ -81,7 +81,7 @@ reverse, stated.
 
 ## SA-PY-144 — Deliver-token DRAFT 2: step 2a's `404 chain_unreachable` has no input left
 
-**Status:** open, to route 2026-11-24 in our `-24-a` packet to arch.
+**Status:** open, **routed** 2026-11-24 to arch in our `ROUTING-2026-11-24-a-entity-core-go-entity-system-architecture-py-is-0-f-on-the-85f9aaee-freeze-closing-the-shortcut-found-twelve-more-sites-and-p-exposed-a-renew-that-skipped-the-reuse-rule` §4 (P-24a-2). **rust agrees** (rust `ROUTING-2026-11-24-a-entity-core-go-entity-system-architecture-rust-builds-the-round-at-4cb961a-draft-2-in-full-and-c1-drove-two-more-sites` §4) and re-took its row to step 2's `403`.
 
 **The text.** DRAFT 2 §3 puts provenance at step 2: *"`verify_capability_chain_structure(deliver_token, ctx)` … or …
 return error(403, "deliver_token_insufficient")"*. Step 2a, SB1, still returns `404 chain_unreachable` when the token's

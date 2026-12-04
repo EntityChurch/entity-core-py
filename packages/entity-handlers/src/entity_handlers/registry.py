@@ -2705,7 +2705,11 @@ async def _handle_get_resolver_config(
             "no resolver-config is stored (§4.3) — this peer runs the §10 "
             "local-name-only default, which is not a stored configuration",
         )
-    return _ok(RESOLVER_CONFIG_TYPE, dict(stored.data))
+    # The stored entity itself, under the hash it was written with (§1.8):
+    # the read-back is §4.3's byte-identity probe. ⛔ This rebuilt the result
+    # from `{type, data}`, which a SHA-384 home re-hashes, so a floor caller's
+    # config read back under a hash it never wrote (C1's `v15` row (f)).
+    return {"status": 200, "result": stored.to_dict()}
 
 
 async def registry_handler(

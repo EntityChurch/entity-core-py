@@ -127,12 +127,13 @@ class TestTheDialedEnd:
 
     @pytest.mark.asyncio
     async def test_a_renewal_revokes_what_it_replaces(self, granter) -> None:
-        """`connect:renew` delivers a fresh token (K-8: never a reuse), so the
-        one it replaces is revoked."""
-        server, _policy = granter
+        """A renewal that mints fresh — the scope changed — revokes the token
+        it replaces."""
+        server, policy = granter
         conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
         try:
             t1, t1_chain = conn.capability, conn.capability_chain
+            policy.grants = NARROW
             renewed = await conn.execute(
                 uri=f"entity://{server.peer_id}/system/protocol/connect",
                 operation="renew",
@@ -145,6 +146,32 @@ class TestTheDialedEnd:
             assert _pair(await _get(conn, server.peer_id, t1, t1_chain)) == (
                 403, "capability_revoked",
             )
+        finally:
+            conn.close()
+
+    @pytest.mark.asyncio
+    async def test_a_renewal_under_unchanged_policy_revokes_nothing(self, granter) -> None:
+        """Renew hands back what authenticate would (§4.2's reuse), so the
+        holder's token — and anything rooted at it — stays live.
+
+        ⛔ py's renew minted fresh on every call, so -P revoked the token a
+        live holder was using: validator pass 7b's
+        ``xsubd_an_owner_rooted_token_delivers_under_default_grants`` lost its
+        deliver token, a leaf of the admin's connection grant, that way."""
+        server, _policy = granter
+        conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+        try:
+            t1 = conn.capability
+            renewed = await conn.execute(
+                uri=f"entity://{server.peer_id}/system/protocol/connect",
+                operation="renew",
+                params={"type": "primitive/any", "data": {}},
+                authenticated=False,
+            )
+            assert int(renewed.status) == 200, renewed.result
+            assert bytes(renewed.result["data"]["token"]) == _hash_of(t1)
+            assert not marker_exists(server.entity_tree, _hash_of(t1))
+            assert _pair(await _get(conn, server.peer_id))[0] == 404
         finally:
             conn.close()
 

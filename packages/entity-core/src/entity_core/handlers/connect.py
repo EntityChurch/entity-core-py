@@ -1507,6 +1507,7 @@ def handle_connect_renew(
     now_ms: int,
     hash_is_revoked: Callable[[bytes], bool] | None = None,
     record_issuance: Callable[[_Entity], Any],
+    held: tuple[_Entity, _Entity, _Entity] | None = None,
 ) -> tuple[ExecuteResponse, list[dict[str, Any]], _Entity]:
     """S-6 — `connect:renew` on an established session `[MUST]`.
 
@@ -1534,17 +1535,31 @@ def handle_connect_renew(
     re-handshaking on a stepped clock mints a token that is not valid on the
     corrected one.
 
-    .. rubric:: It mints fresh, every time
+    .. rubric:: It hands back what authenticate would, reuse included
 
-    *"`revoke` alone withdraws the tokens it names and nothing else: the
-    next renewal mints a new token from unchanged policy, because policy is
-    the authority and a token is its instance."* So no reuse layer here —
-    reusing the held token would answer K-8's *"after `revoke` alone, renew
-    returns a **new** token"* with the revoked one. Withdrawal is a policy
-    change (the entry's `grants`, or a deny entry); the mint below reads the
-    assembly the caller just ran, so a scope the operator removed is simply
-    not in what it returns.
+    ``held`` is the slot's token when §4.2's reuse rule lets the granter hand
+    it back — the caller runs the same `_reusable_handshake_token` the
+    authenticate exchange and the §6.5 (b) dialer run — and then nothing is
+    minted or recorded. Otherwise it mints fresh from the assembly the caller
+    just ran, so a scope the operator removed is simply not in what it
+    returns.
+
+    ⛔ **This minted fresh on every call**, reading K-8's *"after `revoke`
+    alone, renew returns a **new** token"* as *"never a reuse"*. The reuse
+    rule already refuses a revoked token, so K-8 never needed that, and
+    under -P it cost a live holder its token: every renewal from unchanged
+    policy replaced, and so revoked, the token the holder was still using,
+    and every delegation rooted at it died with it (validator pass 7b,
+    ``xsubd_an_owner_rooted_token_delivers_under_default_grants``; go reuses
+    here through one ``issueConnectionGrant``). Past half its lifetime the
+    rule refuses the token too, which is how a renewal still extends a
+    holder's authority (S-7).
     """
+    if held is not None:
+        capability_entity, granter_identity, cap_signature = held
+        return _renew_response(
+            capability_entity, granter_identity, grantee_identity, cap_signature,
+        )
     capability_entity, granter_identity, cap_signature = _mint_unrevoked(
         local_keypair,
         grantee_identity,
@@ -1557,6 +1572,18 @@ def handle_connect_renew(
     # -K §4.2: *"The token it mints, at `authenticate` or `renew`, is
     # recorded before the response is sent."*
     _record_or_fail(record_issuance, capability_entity)
+    return _renew_response(
+        capability_entity, granter_identity, grantee_identity, cap_signature,
+    )
+
+
+def _renew_response(
+    capability_entity: _Entity,
+    granter_identity: _Entity,
+    grantee_identity: _Entity,
+    cap_signature: _Entity,
+) -> tuple[ExecuteResponse, list[dict[str, Any]], _Entity]:
+    """`connect:renew`'s grant result and its ``included``, minted or held."""
     grant_result = Entity(
         type="system/capability/grant",
         data={"token": capability_entity.compute_hash()},
