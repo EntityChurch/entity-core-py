@@ -44,13 +44,45 @@ X-2, X-10′, T-1b, and E7's ROLE code, with ROLE 2.6, ATTESTATION 1.7 and QUORU
 is absolute iff it begins with `/`) — then **IDENTITY 3.13**, the fold of the **identity/attestation/quorum repair
 set's §7.1–§7.9** (R-1 through R-6, §9.2's scoping, §7.6's stored `configure` record and its revocation cascade, §7.7's
 single chain walk with §9.2 as step 4a, §7.8's `create_quorum` and §7.9's controller-cap index), and that repair set's
-**§7.10–§7.12**, ruled and built ahead of their fold (cuts F and G; §7.10 and §7.11 as amended after cut F), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
+**§7.10–§7.15**, ruled and built ahead of their fold (cuts F, G and H; §7.10 and §7.11 as amended after cut F, §7.12
+as amended after cut G), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
 DRAFT 3** (H-1, H-2, H-5, H-6; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**Cut H — nothing revives, a synced revocation ends the capability, and a walk counts only what the verifier accepts (identity repair set §7.14, §7.15). Track T8:**
+
+- ⛔ **SECURITY (authority). The anchor quorum's revocation of a key handoff did not stop the new key holding the
+  controller role.** The walk that decides who holds a role counted a statement by its shape, signature and liveness,
+  and never asked whether an authority had revoked it. So after the quorum revoked a handoff, the new key kept its
+  capability, while every certificate it signed was refused. Every walk now counts a statement only where the
+  verifier's own link check accepts it, including that authority-revocation step and the operational-key confinement
+  rule (§9.2). A handoff to a confined key no longer moves the role either.
+- ⛔ **SECURITY (persistence). A revocation that arrived by sync ended no capability.** Only a revocation made through
+  this peer's own `revoke_attestation` ended the capabilities it named. Now, at every write that settles incoming
+  identity statements, the peer checks each controller capability it granted and ends any whose chain carries a
+  revocation that counts. A revocation that does not verify ends nothing, and one that only starts to count at a later
+  write (for example once its signature arrives) is acted on at that write.
+- ⛔ **SECURITY (persistence). A recovery or retirement of a handoff gave the role back to the key that handed it
+  off** (§7.12 rule 1 as amended). A quorum that does not know which key leaked recovers the end of the chain, so
+  reviving the earlier key could return the role to whoever stole it. An ended handoff now still counts as having
+  moved the role; only a revocation of the handoff undoes it.
+- **A certificate with a good chain no longer fails because a revoked chain was tried first.** Verification took the
+  first chain the search found and then checked its links, so the answer depended on how the statements' hashes
+  sorted. It now searches only through links the verifier accepts. `chain_link_invalid` is gone; such a certificate is
+  refused as `chain_to_quorum_not_found`.
+- **Certificates signed by a handed-off or recovered key now verify.** The chain search looked only at
+  `identity-cert` statements, so a key that held its role through a handoff or a recovery had no chain. It now
+  follows both. A retirement is deliberately not followed: it ends a role and grants nothing.
+- **ROLE's `recognize-on-attestation` now uses the identity verifier** (§7.14 item 5). Its own search missed handed-off
+  keys, recovered keys and sub-controllers. An agent is recognized when its certificate verifies through a chain that
+  ends at this peer's trusted quorum, or at the quorum of a contacts entry it holds.
+- **A recovery now counts as one of the quorum's own statements when deciding whose a key is** (§7.14 item 2). Without
+  that, the quorum could not recover its own recovered controller a second time at its own agents once another quorum
+  held a contacts entry for that key.
 
 **Cut G — a handoff moves the function (identity repair set §7.12, with §7.10 and §7.11 amended). Track T8:**
 

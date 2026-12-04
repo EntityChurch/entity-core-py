@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**338 entries** (measured 2026-11-10, after cut G; `INDEX.md` carries the per-file counts and the command that
+**340 entries** (measured 2026-11-13, after the `-H` review; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-11-10 (cut G): `6247 passed, 81 skipped in 167.24s`,
-exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6266 passed`**.
+**Measured on a warm image, 2026-11-10 (cut H): `6267 passed, 81 skipped in 170.81s`,
+exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6286 passed`**.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING

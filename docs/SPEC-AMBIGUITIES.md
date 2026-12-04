@@ -31,10 +31,92 @@ deleting the thing.**
 
 ---
 
+## SA-PY-128 — §3.6's operation summary says `revoke` "unbinds the token (if it has a known storage path)"; §6.2 says the handler "unbinds nothing"
+
+**Status:** **open, routed** (py `ROUTING-2026-11-13-a-entity-core-go-entity-system-architecture-h-holds-only-if-revoking-a-child-is-a-token-rule-g-h-2-refuses-go-s-own-revoke-road-and-h4-misses-what-the-peer-key-signs` §12). Found while reviewing `-H`. **We follow the wrong one.**
+
+**The text.** §3.6, the paragraph after the capability operation types: *"The `revoke` operation accepts a
+`system/capability/revoke-request`; the handler unbinds the token (if it has a known storage path) and writes a
+`system/capability/revocation` marker."* §6.2, *universal revocation entry point* (0.8.3.26): *"The handler writes a
+revocation marker … It unbinds nothing: a storage path is an index, and a missing or rebound path is evidence of
+nothing."*
+
+**Why it matters.** §6.2 is the later and more specific statement, and §5.1's *"markers are the only revocation
+authority"* agrees with it. An unbind is a removal under whatever prefix the token was bound at. For a handler grant
+that is `system/capability/grants/{pattern}`, so a `revoke` of a handler grant's hash removes the grant, which `-H`'s H2
+would class as a store removal.
+
+**What we do meanwhile.** `_handle_revoke` (`entity_handlers/capability.py`) **unbinds** the storage path from
+`_capability_path_for` before writing the marker, which is §3.6's reading. It is non-conformant to §6.2 and is queued to
+be removed. It is not removed yet.
+
+**Proposed edit.** Delete *"unbinds the token (if it has a known storage path) and"* from §3.6. `-H` H1 and H3 already
+edit that paragraph.
+
+## SA-PY-127 — §5.7 says an unknown `delegation_caveats` key denies the link, and its last paragraph says unknown fields are not enforced
+
+**Status:** **open, routed** (same packet as `SA-PY-128`, §12). Found in passing while reviewing `-H`.
+
+**The text.** §5.7's opening (0.8.3.26): *"`delegation_caveats` is restriction-bearing `[MUST]` (§2.10): an unknown key
+in it denies the link, 403 `capability_denied`."* The pseudo-code agrees (`return false ; unknown caveat denies`). The
+section's last paragraph: *"Unknown fields in the `delegation_caveats` block follow standard open type rules (§2.10):
+preserved on forwarding, not enforced by peers that do not understand them."*
+
+**Why it matters.** Two peers that read different paragraphs disagree on whether a chain verifies. That is a verdict
+split, not a style point. Under `-H`'s H7 it gets more exposure, because third-party children carry caveats between
+peers.
+
+**What we do meanwhile.** `unreadable_caveat_container` (`entity_core/capability/delegation.py`) denies on an unknown
+key at every link, leaf included, which is the `[MUST]`. Its docstring quotes the old sentence as *"Landed §5.7 said"*,
+so we read it as superseded when S-13 landed. **The sentence was never deleted from §5.7. It is a survivor of the
+0.8.3.26 fold, not a second rule.**
+
+**Proposed edit.** Delete the last paragraph's *"Unknown fields … not enforced by peers that do not understand them"*
+sentence, or restate it as *"an unknown key denies the link (above)"*.
+
+## SA-PY-126 — `identity_find_authorizing` is "the default, without the ended certs", and the default returns a retirement, whose `attesting` is the quorum: so a retired key's agent certs verify through their own retirement
+
+**Status:** **open, routed as a possible security hole** (py `ROUTING-2026-11-10-c-entity-core-go-entity-system-architecture-cut-h-is-built-at-py-every-row-passes-and-a-retirement-is-a-quorum-link-under-the-text` §3, ask `A-PY-10c-1`). Found while building cut H-6. **Built narrower than the text at py**; read from source at go, not driven there.
+
+**The text.** §3.6:
+
+> ```
+> identity_find_authorizing(peer_hash, ctx, as_of?, admissible?) → [attestation]
+>   ; the default, without the certs a recovery or retirement has ended.
+>   return [a for a in ATTESTATION.default_find_authorizing(peer_hash, ctx, as_of, admissible)
+>           if not identity_is_ended(a, ctx)]
+> ```
+
+§4.5 makes a retirement `attesting: quorum_id`, `attested: the retired key`. `identity_is_quorum_link` is
+*"`att.attesting` is a quorum"*. §4.3 says a retirement *"does NOT confer the function … it terminates the chain dead"*,
+but nothing in the procedure enforces that.
+
+**The shape.** Q retires C (k1). An agent cert A that k1 signs afterwards: step 5 walks from A to k1, and
+`default_find_authorizing(k1)` returns every live attestation whose `attested` is k1, the retirement R among them. C is
+ended and drops out; R is not ended, and under §7.15 rule 1 `identity_verify_link(R)` passes (it is a correct K-of-N
+statement of Q). R's `attesting` is Q, so the walk terminates **at the retirement**, and A verifies. Under §7.14 item 5
+ROLE recognition is this walk, so A's agent is also recognized at Q's agents.
+
+**How py reads it.** py's `_identity_find_authorizing` took `identity-cert` only until cut H, which hid this and also
+hid every handoff and recovery key (the H-4 defect). It now takes the kinds that confer a function: `identity-cert`,
+`identity-rotation-handoff`, `identity-rotation-recovery`. A retirement confers nothing, so it authorizes nothing here.
+
+**At go**, from source (`identityFindAuthorizing`, `ext/identity/lifecycle.go`, read at `157bc7f`): the default plus
+`v.link` and `!targetEnded`, with no kind filter. The retirement looks as if it passes both. Not driven.
+
+**The question:** is a link in step 5's walk required to confer a function on its `attested`
+(`identity_confers_function`)? py reads §4.3's *"terminates the chain dead"* as yes.
+
+---
+
 ## SA-PY-125 — ROLE's recognition decides "is this key a controller under `trusts_quorum`" by finding certs that *target* the key, a key that holds by handoff has none, and §7.12 rule 2's list of readers doesn't name ROLE
 
-**Status:** **open, routed** (py `ROUTING-2026-11-10-b-entity-core-go-entity-system-architecture-cut-g-is-built-at-py-all-seven-rows-pass-our-cut-f-premise-was-false-and-role-recognition-is-a-sixth-reader` §5, to arch, ask `A-PY-10b-1`). Found while building cut G.
-**Nothing built.** Arch's `-10-a` §5 says that outside the five listed readers *"nothing else changes."*
+**Status:** ✅ **RULED and BUILT (cut H-4, py `d509664`).** Repair set §7.14 item 5: ROLE's recognition is
+`identity_verify_cert`, and is not a §7.12 reader. An agent cert is recognized when it verifies by a chain whose quorum
+link is `trusts_quorum` or a held contacts entry's quorum (§7.15 rule 3). Built as `identity_recognizes_agent_cert`;
+ROLE's own walk is deleted. Building it found a second instance one layer down: step 5's candidates were
+`identity-cert` only (see `SA-PY-126`).
+_Was: open, routed (py `ROUTING-2026-11-10-b-entity-core-go-entity-system-architecture-cut-g-is-built-at-py-all-seven-rows-pass-our-cut-f-premise-was-false-and-role-recognition-is-a-sixth-reader` §5, ask `A-PY-10b-1`)._
 
 **The text.** Repair set §7.12 rule 2: *"Every reader whose subject is 'who holds F under Q now' reads that set, and no
 other."* It then lists five readers: phase 2, §6.3's arrival effects, `walk_cert_chain_to_current_controller`,

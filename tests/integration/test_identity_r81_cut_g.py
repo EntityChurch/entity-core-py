@@ -353,17 +353,17 @@ class TestR81RoadBound:
         )
 
 
-class TestR81RecoveryOfTheHandoffAsWritten:
-    """go `-10-d` §5 reading 1, which arch has not ruled: **pinned as written,
-    not claimed right.** A recovery whose target is H (not C) ends H; C then
-    has no counted next step, so §7.12 rule 1 makes C a holder again beside
-    the recovery's key. go builds the same and pins it.
-
-    ⚠ **No event mints for C's key at that moment** — the recovery mints for
-    its own `attested` — so k1's cap returns only at the next `configure`.
+class TestR81RecoveryOfTheHandoffRevivesNothing:
+    """Repair set §7.12 rule 1 as amended after cut G (§7.14 item 1, cut H-1)
+    — **the pin is inverted.** Cut G pinned go's reading 1 as written: a
+    recovery whose target is H ended H, C then had no counted next step, and
+    C was a holder again beside the recovery's key. Arch flipped it for a
+    security reason: a quorum that does not know which key leaked recovers the
+    road's head, and reviving C hands the function back to the thief when C's
+    key was the leak. An ended next step still makes its target a link.
     """
 
-    def test_a_recovery_of_the_handoff_leaves_c_a_holder_as_written(self):
+    def test_a_recovery_of_the_handoff_leaves_only_the_recovery_key(self):
         from entity_handlers.identity import _controller_holders
 
         w = _Anchor(81_800)
@@ -378,8 +378,8 @@ class TestR81RecoveryOfTheHandoffAsWritten:
         )
         assert process(w.ctx, rec)["status"] == 200
         holders = _controller_holders(w.q, handler_ctx(w.ctx)).holder_keys()
-        assert holders == {w.c, r}
-        assert _live(w, w.c) == [], "no event re-mints for C's key"
+        assert holders == {r}, "a recovery of the handoff revived C's key"
         res = configure(w.ctx, w.q)
         assert res["status"] == 200
-        assert len(_live(w, w.c)) == 1
+        assert _live(w, w.c) == [], "configure minted the handed-off key again"
+        assert len(_live(w, r)) == 1

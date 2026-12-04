@@ -179,10 +179,10 @@ class TestAChainWhoseMiddleLinkIsRevokedFails:
             "C2 is revoked by the anchor; a link check without step 3 "
             "lets the chain below it verify"
         )
-        assert reason == "chain_link_invalid:authority_revoked", (
-            f"{reason}: a nested reason means a link was verified in full, "
-            "which walks its chain again (rule 1)"
-        )
+        # Repair set §7.15 rule 1 (cut H-6): the walk keeps only links
+        # `identity_verify_link` accepts, so a revoked link is no road at
+        # all and `chain_link_invalid` folds into this reason.
+        assert reason == "chain_to_quorum_not_found", reason
 
 
 class TestAStatementReEnteredWhileInProgressDoesNotVerifyThere:
@@ -234,4 +234,4 @@ class TestAStatementReEnteredWhileInProgressDoesNotVerifyThere:
         bootstrap(ctx.pathway, cert_internal_path(rev.compute_hash()), rev)
         sign(ctx.pathway, f_kp, f_h, rev.compute_hash())
         valid, reason = identity_verify_cert(certs[-1], ctx.handler)
-        assert (valid, reason) == (False, "chain_link_invalid:authority_revoked")
+        assert (valid, reason) == (False, "chain_to_quorum_not_found")

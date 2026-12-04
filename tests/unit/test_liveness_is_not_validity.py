@@ -160,9 +160,9 @@ class TestEveryLivenessReaderVerifies:
             f"only {len(sites)} liveness call sites found — the walk is "
             "probably not seeing the tree"
         )
-        assert {m for m, _f, _a in sites} >= {
-            "attestation.py", "identity.py", "role_policy.py",
-        }
+        # `role_policy.py` left this set at cut H-4: ROLE's recognition is
+        # identity's verifier now, and reads no liveness of its own.
+        assert {m for m, _f, _a in sites} >= {"attestation.py", "identity.py"}
 
     def test_every_site_verifies_or_is_accounted_for(self):
         unverified: list[str] = []

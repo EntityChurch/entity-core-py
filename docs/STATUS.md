@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-10 · public: v0.8.0 (master)_
+_Updated: 2026-11-13 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-10 (cut G) at `6247 passed, 81 skipped in 167.24s`, exit 0.** The skips are
+measured 2026-11-10 (cut H) at `6267 passed, 81 skipped in 170.81s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,59 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## The `-H` review: the model holds, two of go's edits contradict each other, and the root list misses what the peer key signs (2026-11-13, core `-H` DRAFT 2)
+
+**A design review, not a build.** The core proposal `-H` removes `request` and `minted_under`. It guards the
+authority store (`policy/`, `grants/`, `revocations/`) behind a root, and closes the list of roots a peer may sign.
+This seat was asked to break the design from the text. Nothing was built and nothing was driven.
+
+- **The model holds.** No case needs `request`. Taking out both it and `minted_under` is right.
+- **go's two central edits contradict each other.** Its principal-keyed H2 puts every marker write behind a root, so
+  no delegate can revoke anything. That includes the handler road go offers in place of the dropped H8. **We
+  recommend keystone's token form instead:** revoke a child by presenting its parent.
+- **The root list is not enough.** The peer key also signs **children**, and a child of a token whose grantee is the
+  peer (the `self` owner capability, any handler grant) answers only to the peer's own root. The invariant should be
+  stated over every signature the peer key makes.
+- **A principal-keyed guard is evaded by deferring the write**, and this peer has a live instance: ROLE's
+  definition watcher re-derives under a wildcard bound after a raw `tree:put`. We adopted rust's shape for H2,
+  under which no sub-dispatch writes the store, and amended it in two places.
+- **Two landed-text contradictions** were logged (`SA-PY-127`, `SA-PY-128`).
+- **Three defects of ours against landed §6.8 and §6.2 are confirmed and queued, not fixed.** Extensions sub-dispatch
+  under a full-access grant. A sub-dispatch's presented capability is unverified and serves as the mint ceiling. And
+  `revoke` unbinds the target's path.
+
+**Still owed here, untouched by `-H`:** the core round, which is the auto-version deletion marker and then the
+per-call merge rule on `pull`.
+
+## Cut H: nothing revives, a synced revocation ends the cap, and a walk counts only what the verifier accepts (2026-11-10, identity repair set §7.14, §7.15)
+
+**This seat's cut H is built, H-6 included**, and it is the last IDENTITY cut before the 3.14 / ROLE 2.7 fold (go `-10-i`
+§0). All seventeen of go's cut H rows pass here. Before the build, ten were red.
+
+| item | verdict here | state |
+|---|---|---|
+| H-6: walks count by `identity_verify_link` | ⛔ the walks asked shape, signature and liveness; §9.2 sat outside the link check; step 5 took the first chain, then checked it | built: steps 1–4a in one link check, kept once per verification; `find_authorizing` filters on it; the post-walk loop is gone |
+| step 3 on a handoff | ⛔ **the anchor's revocation of a handoff never counted**: the anchor lookup answered for `identity-cert`s only | built |
+| step 5's candidates | ⛔ **`identity-cert` only, so a handed-off or recovered key had no road** | built: cert, handoff, recovery. A retirement is not taken (`SA-PY-126`) |
+| H-1: nothing revives | ⛔ a recovery or retirement of a handoff made C a holder again | built; the cut G pin is inverted |
+| H-2: recoveries are certified roots | ⛔ certs only | built, without identity's `admissible` (it loops through `lifecycle_applies`) |
+| H-3: `(revocation, *)` | ⛔ a synced revocation ended no cap | built: a sweep of the granted-cap index at every arrival fixed point and after `revoke_attestation` |
+| H-4: ROLE recognizes through the verifier | ⛔ ROLE's own walk | built; `SA-PY-125` closed |
+
+**Measured** (go's cohort gate from a frozen copy of go's tree at `157bc7f`, against py `d509664`): exit 0, **0 F in every
+pass that ran** (nine of eleven): pass 1 `1865 · 1848 P · 16 W · 0 F · 1 S`, core profile `953 · 818 P · 11 W · 0 F · 124
+S`, plain `1859 · 1842 P · 16 W · 0 F · 1 S`, multi-peer `295 · 293 P · 1 W · 0 F · 1 S`, role gating `7 · 7 P`. Each
+single skip is §3.3's declared total-handler skip (`SA-PY-36`). In-process: 20 rows, and 13 of them are red on the cut
+G build. `make test`: `6267 passed, 81 skipped`, exit 0.
+
+**Raised, not built:** under §3.6 as written a retirement is a quorum link, so a retired key's agent certs still verify
+and are recognized (`SA-PY-126`). It is not live here, and it is driven here as a mutant. Raised to arch as a possible
+security hole.
+
+⭐ **The round's lesson: a narrowing that is stricter than the text hides two things, the defect it causes and the hole
+the text has.** py's step 5 took `identity-cert` only. That hid the handoff keys (H-4's defect, one layer down), and it
+also hid the retirement the literal text would admit. Widening it to the text is what exposed both.
 
 ## Cut G: a handoff moves the function (2026-11-10, identity repair set §7.12, §7.10–§7.11 amended)
 

@@ -10,6 +10,19 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A NARROWING STRICTER THAN THE TEXT HIDES TWO THINGS: THE DEFECT IT CAUSES, AND THE HOLE THE
+  TEXT HAS. WIDEN TO THE TEXT ONLY WITH THE WIDENED SET ENUMERATED, ONE KIND AT A TIME.**
+  *2026-11-10, cut H. Enforcement point: `tests/integration/test_identity_r82_cut_h.py::TestARetirementAuthorizesNothing`,
+  red with `KIND_RETIREMENT` in `_AUTHORIZING_KINDS`.*
+  `_identity_find_authorizing` took `identity-cert` only, where §3.6 defines the step as the default minus ended
+  certs. The narrowing looked safe, because it refuses more. ⛔ **It was a defect:** a handoff's or a recovery's key had
+  no road, so an agent cert k2 signed after a handoff could not verify at all. That is the same defect as ROLE's walk
+  (`SA-PY-125`, H-4), one layer down in the verifier, and go's packets never named it because go builds the default.
+  ⛔⛔ **Widening to the text exposed the opposite hole.** The default also returns a **retirement**, whose `attesting`
+  is the quorum, so the walk terminates at it and a retired key keeps authorizing (`SA-PY-126`). A narrowing that
+  is stricter than the text is never evidence that the text is right. Ask what each kind the text admits would do
+  as a link, and keep the ones that confer something (`identity_confers_function`).
+
 - ⭐⭐ **A PREDICATE THAT REFUSES ON AN ENDED TARGET CANNOT ENUMERATE WHAT THAT ENDING ENDS — AND
   ONE CALLED FROM INSIDE `admissible` CANNOT CALL `admissible`.**
   *Candidate, 2026-11-10 (T8, cut G, repair set §7.11 rule 2 amended and §7.12). Enforcement
@@ -1730,3 +1743,17 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   as settled fact that *"there is no store fallback on this path"* — it is the written
   refutation of a go red. A change that silently falsifies a neighbouring test's stated
   premise is why that premise is written down.**
+
+- ⭐ **A GUARD KEYED ON "THE REQUEST'S PRINCIPAL" AT A SUB-DISPATCH IS EVADED BY DEFERRING THE WRITE, AND WE SHIP THE
+  DEFERRAL.** *2026-11-13, the `-H` review (py `-13-a` P-H-4, rust `-13-a` F2). Enforcement point: **none yet**.
+  The candidate is an AST gate that no `emit` under `system/capability/{policy,grants}/` happens outside the core
+  operations and bootstrap. It is owed with H2, not before.*
+  go's G-H-2 judged an authority-store write by the principal of the incoming request. At a sub-dispatch that value is
+  propagated attribution. §6.8 says it is never a gate, and the propagation itself is only a SHOULD. A handler that
+  records its input and acts later writes with **no** principal, and the guard's own fallback then admits it.
+  **Ours does exactly this:** `_RoleDefinitionWatcher.on_change_sync` (`entity_handlers/role.py`) fires on a role
+  definition written by raw `tree:put` and re-derives under `wildcard_grants`, reasoning *"the writer already passed
+  V7's tree:put check"*. A guard upstream does not bound what a hook does later with what it wrote.
+  **The shape that holds is a closed set of writers at the write itself** (rust's §2): no sub-dispatch writes the store
+  at all. ⚠ **Our `EmitPathway.emit` authorizes nothing**, so in this tree a dispatch-time check cannot see any of
+  these writes. That is rust's F6, and it is true here too.

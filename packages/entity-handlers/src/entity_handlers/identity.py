@@ -665,11 +665,12 @@ def _function_holders(
 
     A **root** is a statement whose `attesting` is the quorum and that confers
     the function: an `identity-cert` or an `identity-rotation-recovery`. A
-    **next step** from S is a handoff of S. A statement **counts** when
-    identity's `admissible` holds for it, it is live under that admissible,
-    and it is not ended. The holders are the counted statements reached from a
-    counted root by counted next steps that have no counted next step
-    themselves; a statement with one is a link.
+    **next step** from S is a handoff of S. A statement is **admitted** when
+    `identity_verify_link` passes for it, and **counts** when it is admitted
+    and not ended (§7.15 rule 2). A statement with an admitted next step is a
+    **link**, ended or not (§7.12 rule 1 amended, cut H-1). The holders are
+    the counted statements reached from a counted root by counted next steps
+    that are not links.
 
     ⛔ **Every reader of *"who holds controller under Q now"* asked for Q's
     own statements, and a handoff's `attesting` is the old key** — so no
@@ -677,38 +678,62 @@ def _function_holders(
     was not the resolved controller and was not anchored, while the old key
     kept all three with no end but time.
 
+    ⛔ **H-1: a recovery or retirement of a handoff revived the key that
+    handed off.** Ending H stopped it counting, so C had no counted next step
+    and was a head again beside the recovery's key. A quorum that does not
+    know which key leaked recovers the road's head, and reviving C returns
+    the function to the thief when C's key was the leak. A *revocation* of H
+    is different: H is then not admitted at all, and C is the head again.
+
+    ⛔ **H-6: *admitted* was identity's `admissible` and liveness**, steps 1,
+    2 and 4. So the anchor's own revocation of H (step 3) left k2 holding,
+    with every cert k2 signed then refused as a chain link — the anchor's
+    revocation was weaker than the key it revoked. And a `public` handoff to
+    a §9.2-confined key (step 4a) moved the function.
+
     ⚠ **A road past `max_depth` yields no holder** (ATTESTATION §9.1): a head
-    past the bound is not known to be one.
+    past the bound is not known to be one. ⚠ **One walk is one top-level
+    verification** (§7.15), so each statement's link verdict is asked once.
     """
+    with _OneVerification():
+        return _function_holders_walk(quorum_id, function_name, ctx, as_of)
+
+
+def _function_holders_walk(
+    quorum_id: bytes, function_name: str, ctx: HandlerContext,
+    as_of: int | None,
+) -> _Roads:
     out = _Roads()
-    admissible = _identity_admissible(ctx)
     seen: set[bytes] = set()
+
+    def admitted(s: Entity) -> bool:
+        return identity_verify_link(s, ctx, as_of=as_of)[0]
 
     def counts(s: Entity) -> bool:
         # ⛔ **Not ended is item 57's and §5.1's, and both were live here.**
         # Without it the walk found BOTH a recovered cert and its recovery, and
         # the lowest-hash tie-break answered the **compromised key** whenever
         # the target sorted first; and a retired cert was enumerated by the
-        # next `:configure`, which **minted its cap again**. A revocation the
-        # next ordinary operation undoes is not a revocation.
-        return (
-            admissible(s)
-            and is_attestation_live(s, ctx, as_of=as_of, admissible=admissible)
-            and not _ended_under(s, ctx)
-        )
+        # next `:configure`, which **minted its cap again**.
+        return admitted(s) and not _ended_under(s, ctx)
 
     def walk(road: tuple[Entity, ...]) -> None:
         s = road[0]
         out.counted.append(s)
         nxt = []
+        link = False
         for n in _handoffs_of(s, ctx):
+            if not admitted(n):
+                continue
+            link = True
             nh = n.compute_hash()
-            if nh in seen or not counts(n):
+            if nh in seen or _ended_under(n, ctx):
                 continue
             seen.add(nh)
             nxt.append(n)
         if not nxt:
-            out.heads.append(_Holder(s, road))
+            if not link:
+                out.heads.append(_Holder(s, road))
             return
         if len(road) >= DEFAULT_MAX_DEPTH:
             return
@@ -849,9 +874,12 @@ def walk_cert_chain_to_current_controller(
     signature, which is K-of-N for a quorum (item 18).
 
     ⭐ **Cut G: it reads the holders** (§7.12 rule 2), the lowest
-    `content_hash` among them, so a handoff moves the resolved controller. The
-    three filters above — admissible, live at `as_of`, not ended (item 57) —
-    are `_function_holders`' *counts*, applied to every statement on a road.
+    `content_hash` among them, so a handoff moves the resolved controller.
+    Cut H-6: the filter above is `_function_holders`' *counts* —
+    `identity_verify_link` at `as_of`, and not ended (item 57) — applied to
+    every statement on a road. ⚠ The resolver calls it directly, because the
+    quorum resolution's recursion bound rides a context variable here and so
+    spans every verification it makes (go `-10-i` §1's rule).
     """
     heads = _function_holders(
         quorum_id, FUNCTION_CONTROLLER, ctx, as_of=as_of,
@@ -1118,11 +1146,9 @@ def identity_admissible(ctx: HandlerContext) -> Any:
 def _identity_find_authorizing(
     peer_hash: bytes, ctx: HandlerContext,
 ) -> list[Entity]:
-    """Identity-specific chain-walk hook: **every** live identity-cert
-    attesting `peer_hash`, in ascending `content_hash` order.
-
-    Filters by `kind == identity-cert`, which is the narrowing §5.1's
-    *multi-context peers* note asked for, and which a consumer MAY still do.
+    """Identity-specific chain-walk hook: **every** statement conferring a
+    function on `peer_hash` that `identity_verify_link` accepts and that is
+    not ended, in ascending `content_hash` order.
 
     ⛔ **It returned `min(live)` — one candidate — and that is companion item
     16's defect.** Any party able to bind its own correctly signed cert about
@@ -1130,28 +1156,46 @@ def _identity_find_authorizing(
     committed to the lower hash and could not terminate. Returning the list
     lets the walk try the next one.
 
-    ⚠ **Liveness here passes IDENTITY's own `admissible`** — steps 1 and 4 of
-    `identity_verify_cert` — rather than the substrate default, per item 18's
-    *"step 5's walk passes identity's `admissible`, so the walk can only
-    traverse links identity would accept."*
+    ⛔⛔ **Cut H-6 (repair set §7.15 rule 1): a candidate is kept only where
+    `identity_verify_link` passes for it** — steps 1–4a, step 3 and §9.2
+    included. It kept candidates by identity's `admissible` and liveness
+    (steps 1, 2 and 4), and `identity_verify_cert` then checked the one chain
+    the walk returned, so a revoked link tried first refused a cert with a
+    good second road.
+
+    ⛔ **It took `identity-cert` only, so a handoff's or a recovery's key had
+    no road** (§7.14 item 5: *"a handoff's key, a recovery's key and a
+    sub-controller, all of which `identity_verify_cert` step 5 already
+    follows"* — and at this seat it did not). §3.6 defines this step as the
+    default with the ended certs removed. ⚠ **A retirement is not taken**,
+    and that is narrower than the text: a retirement's `attesting` is the
+    quorum and its `attested` the retired key, so the default would make a
+    retirement the quorum link that lets the retired key keep authorizing.
+    It confers nothing (`identity_confers_function`), so it authorizes
+    nothing. Routed as `SA-PY-126`.
     """
     candidates = find_attestations_targeting(
         peer_hash,
-        lambda a, _c: (a.data.get("properties") or {}).get("kind") == KIND_IDENTITY_CERT,
+        lambda a, _c: (a.data.get("properties") or {}).get("kind")
+        in _AUTHORIZING_KINDS,
         ctx,
     )
-    admissible = _identity_admissible(ctx)
-    live = [
+    kept = [
         c for c in candidates
-        if admissible(c)
-        and is_attestation_live(c, ctx, admissible=admissible)
-        # Item 57's third site, and the one go names as *"where (b) and (c) of
-        # the §4 row live"*: everything descending from an ended cert loses its
-        # chain with it, so the order a handoff and a recovery arrive in
-        # changes nothing.
+        if identity_verify_link(c, ctx)[0]
+        # Item 57's third site: everything descending from an ended cert
+        # loses its chain with it, so the order a handoff and a recovery
+        # arrive in changes nothing.
         and not _ended_under(c, ctx)
     ]
-    return sorted(live, key=lambda c: c.compute_hash())
+    return sorted(kept, key=lambda c: c.compute_hash())
+
+
+#: The kinds `_identity_find_authorizing` may return: the statements that
+#: confer a function on their `attested` key.
+_AUTHORIZING_KINDS = (
+    KIND_IDENTITY_CERT, KIND_ROTATION_HANDOFF, KIND_ROTATION_RECOVERY,
+)
 
 
 def _is_handle_bearing(cert: Entity, ctx: HandlerContext) -> bool:
@@ -1617,9 +1661,16 @@ def _anchor_quorum_for_target(
     count, which is what this seat shipped: `revoke_attestation` authored a
     self-revocation unconditionally while the verifier had no way to express an
     authority revocation at all.
+
+    ⛔ **Cut H-6: a handoff has an anchor too, and it had none here.** This
+    answered ``None`` for anything but an `identity-cert`, so the anchor's
+    revocation of a handoff never counted at step 3 and k2 kept holding
+    (§7.15 case 1, go row `identity_r83_the_anchors_revocation_of_the_
+    handoff_ends_the_new_keys_cap`). Item 60 already says a rotation is
+    handle-bearing iff its target is, so the named handle is defined for one.
     """
     target_props = target_cert.data.get("properties") or {}
-    if target_props.get("kind") != KIND_IDENTITY_CERT:
+    if target_props.get("kind") not in (KIND_IDENTITY_CERT, KIND_ROTATION_HANDOFF):
         return None
     probe = Entity(
         type=ATTESTATION_TYPE,
@@ -1848,17 +1899,58 @@ class _Verification:
     Both are keyed by ``(id(ctx), attestation hash)``.
     """
 
-    __slots__ = ("done", "in_progress")
+    __slots__ = ("done", "in_progress", "links")
 
     def __init__(self) -> None:
         self.done: dict[tuple[int, bytes], tuple[bool, str | None]] = {}
         self.in_progress: set[tuple[int, bytes]] = set()
+        #: ``identity_verify_link``'s verdicts, keyed by ``(id(ctx), hash,
+        #: as_of)`` — one per statement per top-level verification (§7.15's
+        #: *cost and termination*).
+        self.links: dict[
+            tuple[int, bytes, int | None], tuple[bool, str | None],
+        ] = {}
 
 
 #: ``None`` outside a verification.
 _VERIFICATION: contextvars.ContextVar[_Verification | None] = (
     contextvars.ContextVar("identity_verify_cert_verification", default=None)
 )
+
+
+class _OneVerification:
+    """Open a top-level verification unless one is already open. Repair set
+    §7.15: *"a holders walk is one top-level verification"* for the purpose
+    of keeping each statement's verdict once."""
+
+    __slots__ = ("_token",)
+
+    def __enter__(self) -> None:
+        self._token = (
+            _VERIFICATION.set(_Verification())
+            if _VERIFICATION.get() is None else None
+        )
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._token is not None:
+            _VERIFICATION.reset(self._token)
+
+
+def identity_verify_link(
+    att: Entity, ctx: HandlerContext, *, as_of: int | None = None,
+) -> tuple[bool, str | None]:
+    """§3.6's ``identity_verify_link``, steps 1–4a, with its verdict kept for
+    the length of the current top-level verification (§7.7 rule 3)."""
+    v = _VERIFICATION.get()
+    key = (id(ctx), att.compute_hash(), as_of)
+    if v is not None:
+        cached = v.links.get(key)
+        if cached is not None:
+            return cached
+    verdict = _identity_verify_link(att, ctx, as_of=as_of)
+    if v is not None:
+        v.links[key] = verdict
+    return verdict
 
 #: Repair set §7.7 rule 4's verdict, for a statement re-entered while its own
 #: verification is in progress. Diagnostic; at an operation it is `400
@@ -1913,44 +2005,26 @@ def identity_verify_cert(
 def _identity_verify_cert_once(
     att: Entity, ctx: HandlerContext,
 ) -> tuple[bool, str | None]:
-    ok, reason = _identity_verify_link(att, ctx)
+    ok, reason = identity_verify_link(att, ctx)
     if not ok:
         return False, reason
-
-    # §9.2 operational-key confinement, as repair set §7.1 scopes it.
-    #
-    # ⭐ **It is the READER's verdict, which is why it lives here and not at
-    # `create_attestation`.** The old build was a structural check in the
-    # create path alone: an arriving public agent cert signed by an internal
-    # controller was never asked the question, and go's four-key arm measured
-    # exactly that — *"at both of you, the four-key arm FAILs: the internal
-    # controller's public agent cert is kept."* Here, all three of §6.3's
-    # sources get the same answer: a local create returns `400` with its
-    # binding kept (item 52), an arrival is unbound (phase 2a), and an invoked
-    # `:process_attestation` answers.
-    #
-    # ⚠ **After the topology check, deliberately.** `entitled_signers_for`
-    # answers *whose signatures count*, and a statement whose signatures do not
-    # verify at all should be refused for that, not for where its signers sit.
-    if _refused_by_op_confinement(att, ctx):
-        return False, _REASON_CONFINED
 
     # Step 5 — chain walk back to quorum (skipped for top-level certs,
     # lifecycle events, and dual-sig — for those `identity_is_quorum_link`
     # either holds or does not apply).
     #
-    # ⛔ **Walked ONCE** (repair set §7.7 rule 1). The walk passes identity's
-    # `admissible` and `find_authorizing`, so its suffix from each link is that
-    # link's road to the quorum; walking again from a link adds no check, and
-    # is what made the mutual pair recurse without bound. Each link passes
-    # steps 1–4 in full, step 3 included (rule 2) — the arm rust's linear
-    # build skipped, caught by a chain whose middle link its anchor revoked.
+    # ⛔ **Walked ONCE** (repair set §7.7 rule 1), and walking again from a
+    # link is what made the mutual pair recurse without bound.
     #
-    # ⚠ **A link is also asked §9.2's question**, which is not one of steps
-    # 1–4. Here confinement is part of the reader's verdict on a statement,
-    # and a full verify of each link asked it until now; a confined cert can
-    # stay bound (item 52's local create keeps its binding) and so be walked.
-    # Dropping it would admit a chain through it. Routed as `SA-PY-121`.
+    # ⛔⛔ **Cut H-6 (§7.15 rule 1): the loop that checked the returned chain's
+    # links is gone.** The walk is first-found, so a first chain with a link
+    # its anchor revoked refused a cert another chain verified, and whether a
+    # cert with a good road verified depended on how its statements' hashes
+    # sorted (go row `identity_r83_a_cert_verifies_when_the_road_tried_first_
+    # is_revoked`, red here). `_identity_find_authorizing` now returns only
+    # links `identity_verify_link` accepts, so the walk is existential over
+    # verified links. `chain_link_invalid` folds into
+    # `chain_to_quorum_not_found`.
     topology = identity_topology_for(att, ctx)
     if (
         topology is not None
@@ -1964,22 +2038,74 @@ def _identity_verify_cert_once(
         )
         if chain is None:
             return False, "chain_to_quorum_not_found"
-        for link in chain[1:]:  # chain[0] is `att`, already checked
-            link_ok, link_reason = _identity_verify_link(link, ctx)
-            if link_ok and _refused_by_op_confinement(link, ctx):
-                link_ok, link_reason = False, _REASON_CONFINED
-            if not link_ok:
-                return False, f"chain_link_invalid:{link_reason}"
 
     return True, None
 
 
+def identity_recognizes_agent_cert(
+    cert: Entity, ctx: HandlerContext, *, max_depth: int = DEFAULT_MAX_DEPTH,
+) -> Entity | None:
+    """ROLE §4.7's *recognize-on-attestation*, as repair set §7.14 item 5 and
+    §7.15 rule 3 state it `[MUST]`: an agent cert is recognized when
+    `identity_verify_cert` passes for it **by a chain whose quorum link** is
+    this reader's own `trusts_quorum`, or is the quorum of a contacts entry
+    this reader holds for the link's handle (§9.4; an entry for a dead
+    publish does not count). Returns that quorum link, or ``None``.
+
+    ⛔ **ROLE walked its own lookup** — controller `identity-cert`s whose
+    `attested` was the signer — which misses a handoff's key, a recovery's
+    key and a sub-controller, all of which the verifier follows. Two
+    conformant peers then recognized different agents of one identity (go row
+    `role_recognition_follows_a_handoff_through_the_verifier`, red here).
+
+    ⚠ **The recognizing quorums are the walk's TERMINATE, never a test of the
+    chain it returned** (go `-10-g` §4, §7.15 case 3). The walk returns the
+    first chain to reach *any* quorum, so asking where that chain ended makes
+    a controller certified under two quorums recognized or not by hash order.
+    Every link still passes `identity_verify_link`, through
+    `_identity_find_authorizing`.
+    """
+    with _OneVerification():
+        if not identity_verify_link(cert, ctx)[0]:
+            return None
+        anchor = _agent_anchor(ctx)
+
+        def recognizes(link: Entity, c: HandlerContext) -> bool:
+            q = _normalize_hash(link.data.get("attesting"))
+            if q is None or not is_quorum_id(q, c):
+                return False
+            if anchor is not None and q == anchor:
+                return True
+            handle = _normalize_hash(link.data.get("attested"))
+            if handle is None:
+                return False
+            cached, dead = cached_anchor(handle, c)
+            return (
+                cached is not None and not dead
+                and _normalize_hash(cached.data.get("attesting")) == q
+            )
+
+        if identity_is_quorum_link(cert, ctx):
+            return cert if recognizes(cert, ctx) else None
+        chain = walk_attesting_chain(
+            cert, recognizes, ctx,
+            find_authorizing_fn=_identity_find_authorizing,
+            max_depth=max_depth,
+            admissible=_identity_admissible(ctx),
+        )
+        return chain[-1] if chain else None
+
+
 def _identity_verify_link(
-    att: Entity, ctx: HandlerContext,
+    att: Entity, ctx: HandlerContext, *, as_of: int | None = None,
 ) -> tuple[bool, str | None]:
-    """§3.6's ``identity_verify_link``: steps 1–4 of
+    """§3.6's ``identity_verify_link``: steps 1–4a of
     :func:`identity_verify_cert` applied to ``att``, and nothing else — no
-    chain walk (repair set §7.7 rule 2)."""
+    chain walk (repair set §7.7 rule 2). Callers go through
+    :func:`identity_verify_link`, which keeps the verdict.
+
+    ``as_of`` reads liveness at that time, for the resolver's historical
+    resolution (`EXTENSION-QUORUM` §5)."""
     if att.type != ATTESTATION_TYPE:
         return False, "not_attestation"
 
@@ -2012,7 +2138,7 @@ def _identity_verify_link(
     # topology dispatch below is the sole signature authority, because K-of-N
     # and dual-sig do not fit the substrate's single-sig default.
     admissible = _identity_admissible(ctx)
-    if not is_attestation_live(att, ctx, admissible=admissible):
+    if not is_attestation_live(att, ctx, as_of=as_of, admissible=admissible):
         return False, "not_live"
 
     # Step 3 — authority revocation.
@@ -2041,7 +2167,7 @@ def _identity_verify_link(
             continue
         if not verify_attestation_signature(rev, ctx):
             continue
-        if not is_attestation_live(rev, ctx):
+        if not is_attestation_live(rev, ctx, as_of=as_of):
             continue
         if identity_is_authorized_revoker(revoker, att, ctx):
             return False, "authority_revoked"
@@ -2051,6 +2177,20 @@ def _identity_verify_link(
     ok, reason = _identity_topology_signature(att, ctx)
     if not ok:
         return False, reason
+
+    # Step 4a — §9.2 operational-key confinement, as repair set §7.1 scopes
+    # it. It is the READER's verdict: all three of §6.3's sources get the same
+    # answer (a local create `400` with its binding kept, an arrival unbound,
+    # an invoked `:process_attestation` answered). After the topology check,
+    # deliberately: a statement whose signatures do not verify is refused for
+    # that, not for where its signers sit.
+    #
+    # ⭐ **Part of the link, not only of the top-level cert** (§7.15): a
+    # walk that skipped it counted a `public` handoff to a confined key the
+    # verifier refuses (go row `identity_r83_a_handoff_to_a_confined_key_
+    # moves_nothing`).
+    if _refused_by_op_confinement(att, ctx):
+        return False, _REASON_CONFINED
 
     return True, None
 
@@ -3322,64 +3462,71 @@ _HANDLE_FUNCTIONS = (FUNCTION_CONTROLLER, FUNCTION_IDENTIFIER)
 def _handle_belongs_to_quorum(
     handle: bytes, quorum_id: bytes, ctx: HandlerContext,
 ) -> bool:
-    """Item 46's *whose*: does this contact hold a live `identity-cert`,
-    verified as ``quorum_id``'s statement, attesting ``handle`` as
-    `controller` or `identifier`?
+    """`identity_anchor_for`'s **certified check** (repair set §7.14 item 2):
+    is ``handle`` the `attested` of a statement on one of ``quorum_id``'s
+    roads for `controller` or `identifier` — heads and links alike?
 
-    ⛔ **Without this check any quorum seeds any handle the contact has not
-    cached yet, and that was LIVE at this seat.** `_seed_quorum_publish_cache`
-    keyed its entry by the publish's own `published_handle` and checked
-    nothing: Mallory's quorum Qm publishes with `published_handle` = Alice's
-    handle, a contact that had not yet cached Alice seeds **Qm's** snapshot,
-    and §9.4 then validates Qm's recovery rotation of Alice's handle against
-    it. The anchor that exists to stop a takeover performed one. Found by an
-    independent review of item 41 at arch; no implementation raised it, and
-    this seat's §9.4 half was built and fail-closed while the seeding half had
-    no `whose` test at all.
+    ⛔ **Without a `whose` test any quorum seeded any handle a contact had not
+    cached yet, and that was LIVE at this seat** (item 46): Mallory's quorum
+    Qm published with `published_handle` = Alice's handle, and §9.4 then
+    validated Qm's recovery of Alice's handle against Qm's own snapshot.
+    Seeding no longer reads this function: under landed §9.4 an empty entry
+    is seeded only by a publish the handle itself signed.
 
-    ⚠ **`identity-cert` LITERALLY, and the rotation kinds are deliberately not
-    accepted.** `identity_confers_function` walks `identity-rotation-handoff`
-    and `-recovery` to the cert they target, which is right everywhere else
-    and is a **circularity** here: a recovery is the statement §9.4 judges
-    *against this cache*, so admitting one as evidence of whose the handle is
-    would let Qm's recovery seed the anchor that validates Qm's recovery. The
-    kind test keeps the evidence strictly older than the statement it anchors.
-
-    ⭐ **Cut G: a handle on any of those certs' rotation roads is Q's**
-    (repair set §7.12 rule 2, *"`identity_anchor_for`'s certified check"*).
-    A handoff moves the function, so after k1 → k2 the agent's anchor for k2
-    is Q — without it Q's recovery naming k2 found no anchor at the
-    identity's own agents and was refused. Links count as well as heads: a
+    ⭐ **Cut G: a handle on any of Q's rotation roads is Q's.** After k1 → k2
+    the agent's anchor for k2 is Q; without it Q's recovery naming k2 found no
+    anchor at the identity's own agents. Links count as well as heads: a
     link's key still signs what it signed (§4.3).
 
-    ⛔ **The handoffs are judged by :func:`_handoff_verifies` under the
-    SUBSTRATE's liveness (`default_admissible`), and no ended test is asked** (go's reading, `-10-c` §5 item 2).
-    This function is called from `lifecycle_applies`; identity's `admissible`
-    and `_ended_under` both call back into it, and the loop has no bound.
+    ⛔ **Cut H-2: Q's recoveries are roots, and they were not.** This took
+    `identity-cert` literally, for the seeding circularity that no longer
+    exists. So at Q's own agents a recovered key was not Q's, and every later
+    event naming it — a second recovery, a retirement, a revocation of the
+    recovery — fell to a contacts entry, which whoever holds the recovered key
+    can seed (go row `identity_r82_q_recovers_its_recovered_controller_again_
+    past_a_foreign_entry`, red here).
+
+    ⛔⛔ **Nothing on these roads is judged through identity's `admissible`,
+    and no ended test is asked** (§7.14 item 2, §7.15 rule 4). This is called
+    from `lifecycle_applies`, and identity's `admissible` and `_ended_under`
+    both call back into it: a recovery root judged by `admissible` asks
+    `lifecycle_applies` for itself, which asks this. So a cert is judged by
+    its topology signature (it is no lifecycle kind), a recovery by
+    :func:`_recovery_root_verifies`, a handoff by :func:`_handoff_verifies`,
+    the last two under the substrate's liveness.
     """
     admissible = _identity_admissible(ctx)
+    substrate = default_admissible(ctx)
     roots: list[Entity] = []
-    for cert in find_attestations_by(
+    for root in find_attestations_by(
         quorum_id,
-        lambda a, _c: (
-            (a.data.get("properties") or {}).get("kind") == KIND_IDENTITY_CERT
-            and (a.data.get("properties") or {}).get("function")
-            in _HANDLE_FUNCTIONS
+        lambda a, c: (
+            (a.data.get("properties") or {}).get("kind")
+            in (KIND_IDENTITY_CERT, KIND_ROTATION_RECOVERY)
+            and any(
+                identity_confers_function(a, f, c) for f in _HANDLE_FUNCTIONS
+            )
         ),
         ctx,
     ):
-        # Verified as the quorum's statement (item 26), then live (§4.3).
-        if not admissible(cert):
-            continue
-        if not is_attestation_live(cert, ctx, admissible=admissible):
-            continue
-        if _normalize_hash(cert.data.get("attested")) == handle:
+        kind = (root.data.get("properties") or {}).get("kind")
+        if kind == KIND_IDENTITY_CERT:
+            # Verified as the quorum's statement (item 26), then live (§4.3).
+            if not admissible(root):
+                continue
+            if not is_attestation_live(root, ctx, admissible=admissible):
+                continue
+        else:
+            if not _recovery_root_verifies(root, quorum_id, ctx):
+                continue
+            if not is_attestation_live(root, ctx, admissible=substrate):
+                continue
+        if _normalize_hash(root.data.get("attested")) == handle:
             return True
-        roots.append(cert)
+        roots.append(root)
 
     seen = {r.compute_hash() for r in roots}
     frontier = roots
-    substrate = default_admissible(ctx)
     for _ in range(DEFAULT_MAX_DEPTH):
         if not frontier:
             break
@@ -3399,6 +3546,30 @@ def _handle_belongs_to_quorum(
                 nxt.append(h)
         frontier = nxt
     return False
+
+
+def _recovery_root_verifies(
+    rec: Entity, quorum_id: bytes, ctx: HandlerContext,
+) -> bool:
+    """A recovery as a root of the certified check: shape, item 55's
+    `old_handle` binding, and verified as ``quorum_id``'s statement (K-of-N
+    over its set) — without `lifecycle_applies`, whose anchor is the
+    question the certified check answers."""
+    if not _identity_structure_ok(rec):
+        return False
+    if _normalize_hash(rec.data.get("attesting")) != quorum_id:
+        return False
+    target = lookup_target_cert(rec, ctx)
+    if target is None:
+        return False
+    old_handle = _normalize_hash(
+        (rec.data.get("properties") or {}).get("old_handle"),
+    )
+    if old_handle is not None and old_handle != _normalize_hash(
+        target.data.get("attested"),
+    ):
+        return False
+    return verify_attestation_signature(rec, ctx)
 
 
 def _seed_quorum_publish_cache(att: Entity, ctx: HandlerContext) -> None:
@@ -3827,6 +3998,109 @@ def _apply_handoff_effects(
     if old_key is not None and old_key not in holders.holder_keys():
         _revoke_local_caps_for_key(ctx, old_key, att=att, operation=operation)
     _maybe_issue_local_controller_cap(att, ctx, operation=operation)
+
+
+_OP_REVOCATION_SWEEP = "process_attestation-revocation-revoke-cap"
+
+
+def _end_revoked_roads(ctx: HandlerContext) -> None:
+    """Repair set §7.14 item 3 `[MUST]` — §6.3's
+    `(revocation, *) → revoke_local_caps_for_attested`, on every road (H-3).
+
+    **The obligation is on the outcome**: a controller cap stops being
+    presentable no later than the fixed point of the write at which a
+    revocation of its road *first counts* — usually the revocation's own
+    arrival, but it can be a later write, such as the quorum event that lets
+    it verify. So this reads the caps, not one arriving revocation: every cap
+    this peer granted and has not marked, whose grantee is named on a road
+    from this peer's anchor that carries a revocation that counts, is marked
+    — unless the grantee still holds `controller` there. A revocation that
+    does not count marks nothing, and a marker is never undone.
+
+    ⛔ **Only `revoke_attestation` cascaded here**, so Q's revocation of the
+    anchor's controller cert, made at another of Q's agents and synced in,
+    ended the cert and left its cap presentable (go rows `identity_r82_a_
+    revocation_arriving_by_sync_ends_the_controller_cap` and `…_after_a_
+    handoff_ends_the_new_keys_cap`, both red here).
+    """
+    anchor = _anchor_trusts(ctx)
+    if anchor is None:
+        return
+    grantees: list[bytes] = []
+    for g in _list_granted_caps(ctx.emit_pathway):
+        k = _normalize_hash(g.cap.data.get("grantee"))
+        if k is not None and k not in grantees:
+            grantees.append(k)
+    if not grantees:
+        return
+    with _OneVerification():
+        revoked = [k for k in grantees if _road_revoked(k, anchor, ctx)]
+        if not revoked:
+            return
+        still = _enumerate_live_controller_certs(anchor, ctx).holder_keys()
+    for k in revoked:
+        if k in still:
+            continue
+        _revoke_local_caps_for_key(
+            ctx, k, att=_sweep_trigger(k), operation=_OP_REVOCATION_SWEEP,
+        )
+
+
+def _sweep_trigger(key: bytes) -> Entity:
+    """The entity a sweep's failure event names: it has no one triggering
+    statement, so it names the key."""
+    return Entity(type=ATTESTATION_TYPE, data={
+        "attesting": b"", "attested": key,
+        "properties": {"kind": KIND_REVOCATION},
+    })
+
+
+def _road_revoked(key: bytes, anchor: bytes, ctx: HandlerContext) -> bool:
+    """Is a statement conferring `controller` on ``key``, on a road that
+    starts at ``anchor``, revoked by a revocation that counts — itself, or a
+    statement it rotates? A revocation of a root ends every road from it; a
+    revocation of a handoff ends that handoff's road on, and its target is
+    the head again (§7.12 amended: a revoked handoff is not live)."""
+    naming = find_attestations_targeting(
+        key,
+        lambda a, c: identity_confers_function(a, FUNCTION_CONTROLLER, c),
+        ctx,
+    )
+    for s in naming:
+        revoked, cur = False, s
+        for _ in range(DEFAULT_MAX_DEPTH):
+            revoked = revoked or _revoked_by_counting(cur, ctx)
+            if (cur.data.get("properties") or {}).get("kind") != KIND_ROTATION_HANDOFF:
+                # A root: a cert or a recovery, the anchor's own statement.
+                if revoked and _normalize_hash(cur.data.get("attesting")) == anchor:
+                    return True
+                break
+            nxt = lookup_target_cert(cur, ctx)
+            if nxt is None or nxt.type != ATTESTATION_TYPE:
+                break
+            cur = nxt
+    return False
+
+
+def _revoked_by_counting(att: Entity, ctx: HandlerContext) -> bool:
+    """§3.6 step 3's *a revocation counts*, with the statement's own issuer
+    among its revokers (liveness's self-revocation): verified as its
+    revoker's statement, live, and by ``att``'s issuer or an authorized
+    revoker. An unverifiable revocation stays bound and counts toward nothing
+    (§6.3 phase 2a)."""
+    issuer = _normalize_hash(att.data.get("attesting"))
+    admissible = _identity_admissible(ctx)
+    for rev in find_revocations_for(att.compute_hash(), ctx):
+        revoker = _normalize_hash(rev.data.get("attesting"))
+        if revoker is None:
+            continue
+        if not verify_attestation_signature(rev, ctx):
+            continue
+        if not is_attestation_live(rev, ctx, admissible=admissible):
+            continue
+        if revoker == issuer or identity_is_authorized_revoker(revoker, att, ctx):
+            return True
+    return False
 
 
 def _apply_post_validation_side_effects(
@@ -4730,6 +5004,9 @@ async def handle_revoke_attestation(
             triggering_attestation_hash=revocation_hash,
             operation=_OP_REVOKE_ATTESTATION,
         )
+    # The same arm as an arrival's (§7.14 item 3), so a local revocation and
+    # a synced one end the same caps.
+    _sweep_revoked_roads(ctx)
 
     return _ok(
         "system/identity/revoke-attestation-result",
@@ -5369,6 +5646,9 @@ def converge_arriving_attestations(
             continue  # superseded or already unbound within this write
         candidates.append((uri, att))
     if not candidates:
+        # ⭐ H-3: a write that binds no identity statement can still be the
+        # one at which a revocation already bound here first counts.
+        _sweep_revoked_roads(identity_ctx)
         return
 
     # ⚠ A STABLE sort, so ties inside one kind keep the merge's own bind
@@ -5452,6 +5732,20 @@ def converge_arriving_attestations(
             )
         except Exception:
             logger.exception("identity cap effects failed for %s", uri)
+
+    # §7.14 item 3, at the fixed point: the caps of every road a revocation
+    # now counts against — this write's, or an earlier one's that this write
+    # let verify.
+    _sweep_revoked_roads(identity_ctx)
+
+
+def _sweep_revoked_roads(ctx: HandlerContext) -> None:
+    """:func:`_end_revoked_roads`, isolated (PI-5): a failure in it MUST NOT
+    fail the write that triggered it."""
+    try:
+        _end_revoked_roads(ctx)
+    except Exception:
+        logger.exception("identity revocation sweep failed")
 
 
 def _arrival_pass_order(att: Entity) -> int:
