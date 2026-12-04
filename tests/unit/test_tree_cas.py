@@ -269,17 +269,71 @@ async def test_cas_create_409_when_path_already_bound(emit_pathway, tree_registr
     assert emit_pathway.content_store.get(current).data["value"] == "already-here"
 
 
-@pytest.mark.asyncio
-async def test_cas_create_accepts_empty_bytes_as_zero(emit_pathway, tree_registry):
-    """An empty-bytes expected_hash is also the zero sentinel (CAS-create)."""
-    path = "data/cas/empty-zero"
+async def _bind(emit_pathway, tree_registry, path, value):
     ctx = _ctx(emit_pathway, tree_registry, path)
-    result = await tree_handler(
+    r = await tree_handler("system/tree", "put", {"data": {"entity": _entity(value)}}, ctx)
+    assert r["status"] == 200
+    return ctx, emit_pathway.entity_tree.get(emit_pathway.entity_tree.normalize_uri(path))
+
+
+@pytest.mark.asyncio
+async def test_null_expected_hash_at_a_bound_path_is_409_and_moves_nothing(emit_pathway, tree_registry):
+    """Z-c (post-0.8.3.41 -A Z2): a PRESENT null is CAS-create, never absent.
+
+    This was the lost update: null read as absent, so the mirror recipe's
+    bootstrap (a `select` that misses yields null) overwrote the binding.
+    """
+    path = "data/cas/null-bound"
+    ctx, before = await _bind(emit_pathway, tree_registry, path, "already-here")
+    r = await tree_handler(
         "system/tree", "put",
-        {"data": {"entity": _entity("v0"), "expected_hash": b""}},
-        ctx,
+        {"data": {"entity": _entity("intruder"), "expected_hash": None}}, ctx,
     )
-    assert result["status"] == 200
+    assert (r["status"], r["result"]["data"]["code"]) == (409, "hash_mismatch")
+    assert emit_pathway.entity_tree.get(emit_pathway.entity_tree.normalize_uri(path)) == before
+
+
+@pytest.mark.asyncio
+async def test_null_expected_hash_at_an_unbound_path_creates(emit_pathway, tree_registry):
+    path = "data/cas/null-unbound"
+    ctx = _ctx(emit_pathway, tree_registry, path)
+    r = await tree_handler(
+        "system/tree", "put",
+        {"data": {"entity": _entity("v0"), "expected_hash": None}}, ctx,
+    )
+    assert r["status"] == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spelling", [b"", b"\x00", b"\x00" * 32, b"\x02"])
+async def test_other_zero_spellings_are_400_invalid_params(emit_pathway, tree_registry, spelling):
+    """Z-d (post-0.8.3.41 -A Z1/Z2): ZERO_HASH has one spelling, 0x00 + 32 zeros.
+
+    Anything else that does not decode, or has the wrong width, is a
+    parameter fault — malformed wins over the format code (`h'02'` too).
+    """
+    path = "data/cas/zd"
+    ctx, before = await _bind(emit_pathway, tree_registry, path, "already-here")
+    r = await tree_handler(
+        "system/tree", "put",
+        {"data": {"entity": _entity("v1"), "expected_hash": spelling}}, ctx,
+    )
+    assert (r["status"], r["result"]["data"]["code"]) == (400, "invalid_params")
+    assert emit_pathway.entity_tree.get(emit_pathway.entity_tree.normalize_uri(path)) == before
+
+
+@pytest.mark.asyncio
+async def test_expected_hash_under_an_unrun_format_is_400_unsupported(emit_pathway, tree_registry):
+    """Z2: a well-shaped hash under a format this peer does not run (0x02,
+    Reserved, at its 65-byte width) is `400 unsupported_content_hash_format`."""
+    path = "data/cas/unrun"
+    ctx, before = await _bind(emit_pathway, tree_registry, path, "already-here")
+    r = await tree_handler(
+        "system/tree", "put",
+        {"data": {"entity": _entity("v1"), "expected_hash": b"\x02" + b"\x11" * 64}}, ctx,
+    )
+    assert (r["status"], r["result"]["data"]["code"]) == (400, "unsupported_content_hash_format")
+    assert emit_pathway.entity_tree.get(emit_pathway.entity_tree.normalize_uri(path)) == before
 
 
 @pytest.mark.asyncio

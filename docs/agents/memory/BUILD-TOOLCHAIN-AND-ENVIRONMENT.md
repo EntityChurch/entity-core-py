@@ -10,6 +10,24 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⚠ **EDITING A SOURCE FILE WHILE THE FULL SUITE RUNS REDDENS THE `inspect.getsource` ROWS. RE-RUN THE REDS BEFORE
+  READING THEM.**
+  *2026-11-30. Enforcement point: none mechanical.*
+  Four rows (`test_outbound_sub_dispatch_authorization_pd2.py::TestTheStructureOfTheCheck`, `test_published_root.py`)
+  read `peer.py` with `inspect.getsource`, which re-reads the file at call time against line numbers taken at import.
+  An edit mid-run shifted them and they failed with *"substring not found"*; all four passed on a re-run. **A red from
+  a structural row in a file you just touched is the edit, until a re-run says otherwise.**
+
+- ⛔ **A FUNCTION-LOCAL `import X` ANYWHERE IN A FUNCTION MAKES `X` LOCAL FOR THE WHOLE FUNCTION. AN EARLIER USE OF THE
+  MODULE-LEVEL `X` THEN RAISES `UnboundLocalError`, AND THE PEER ANSWERS `500`.**
+  *2026-11-30, G2. Enforcement point: none mechanical (ruff does not flag it here); the rows it broke were
+  `test_carried_request_draft3.py::test_a_root_that_does_not_decode_as_an_execute_is_400` and one in
+  `test_closed_wrapper_and_the_name_draft7.py`.*
+  `_handle_connection` is ~900 lines and already used `readable_request_id` from the module import. A local
+  `from … import readable_request_id` added 250 lines below shadowed it for the whole function. **Before adding a
+  local import in a long function, grep the module's imports for the name.**
+
+
 - ⛔ **TWO IMAGE BUILDS AT ONCE FIGHT OVER THE uv CACHE MOUNT, AND THE LOSER FAILS AS `Permission denied`.**
   *2026-11-28. Enforcement point: none mechanical. The candidate is a `flock` around `make build`'s `podman build`.*
   `make test` was started in the background and `validate-complete.sh python` right after it. Both build an image

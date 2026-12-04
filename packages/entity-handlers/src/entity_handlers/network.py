@@ -813,6 +813,14 @@ class NetworkExtension(Extension):
             # than owned by whichever remote happened to drive maintain-peer
             # (which would then bind release-peer to that same caller).
             propagated_caller_capability=ctx.handler_grant,
+            # ⭐ **The token, its granter and its signature are CARRIED**
+            # (post-`0.8.3.41` -B G7, E3): `subscribe` reads the deliver token
+            # and its chain from the request alone, so a token this peer
+            # merely holds is not presented — not even to itself.
+            included={
+                bytes(e.compute_hash()): e.to_dict(include_hash=True)
+                for e in (token_entity, granter_identity, sig_entity)
+            },
         )
         if not result.ok:
             # Surface the upstream status/code rather than collapsing every

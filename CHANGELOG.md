@@ -51,7 +51,7 @@ DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's
 proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (issuance records; the record checked after
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
-**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built),
+**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built), **`0.8.3.41`** (its folded items were already built here), and four drafts built ahead of their fold: **`POST-0.8.3.41-A`** DRAFT 4 (the zero hash has one spelling; a present `expected_hash` never writes unconditionally; a zero value is a value), **`POST-0.8.3.41-B`** DRAFT 6 (G1, G2, G4 and G7; G6 waits), **`POST-0.8.3.41-C`** DRAFT 4 (F1, F2, F8, G9 to G12), and **`PROPOSAL-AN-EMBEDDED-CAPABILITY-IS-WHAT-THE-REQUEST-CARRIES-AND-CREATOR-AUTHORITY-READS-NO-STORE`** DRAFT 1,
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
 chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 3 (D-1 through D-5, callers and responders), the type-block proposal DRAFT 1's `authorized_data_hashes` rule, the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
@@ -65,6 +65,37 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A request is judged on what it carries, and several restrictions no reading drops (2026-11-30)**
+
+- **A request's capability chain is read only from the request itself.** Its links, the identities in it and the
+  signatures over its links come from the request's `included`. A peer that happened to hold a link or a signature
+  no longer admits a request that did not carry it, and a refusal no longer depends on what this peer's store holds.
+  The same holds where an extension checks a capability embedded in written data: a continuation `install`, a
+  subscription `subscribe` and a compute install. **A caller that relied on the peer finding its chain must now carry
+  it.** The SDK's `subscription.subscribe` takes `carried=` for this.
+- **`put` with `expected_hash: null` is a create-only write.** It overwrote the binding, which is the lost update a
+  create-only write exists to prevent. The zero hash is exactly `0x00` followed by 32 zero bytes. Any other value that
+  is not a well-formed hash is `400 invalid_params`, and a hash under a format this peer does not run is `400
+  unsupported_content_hash_format`. Before, `h''` and shorter runs of zeros meant create.
+- **A hash under a format this peer does not run is refused `400 unsupported_content_hash_format` where it is used**:
+  a request's `author`, `capability`, and the addresses inside its chain. Before, it answered `401` or `403`. A hash
+  that does not decode at all (a format byte with no digest) is malformed whatever its format byte.
+- **Fail-open restrictions closed.** A delegation caveat of the wrong type (`no_delegation: 1`) denies the link; it
+  delegated. `configure` writes only the policy entry its caller is authorized for; it wrote any. A grant entry
+  carrying a constraint the target handler does not declare is skipped in listings and resource checks too, not only
+  at dispatch. A handler declaring `max_scope: []` serves no one; it served its whole grant.
+- **Empty values are values.** An `authenticate` declaring `hash_formats: []` or `key_types: []` is refused; it was
+  read as the default. A `get` with an unknown `mode` (the empty string included) is `400 invalid_params`.
+- **Before a session is established, only an `authenticate` is answered.** Any other frame ends the connection with
+  no byte sent, not even a `CLOSE`. On an established session, a message that fails protection or is malformed also
+  ends it with no byte. An `authenticate` with a malformed envelope gets its `400`; it got none.
+- **`authenticate` with a grant token of the zero hash is accepted** and grants nothing. It was refused.
+- **A failed handshake mint leaves the granter as it was.** If recording the new token fails, the token it would
+  have replaced stays live and no record of the new one remains. Before, the old token was revoked first.
+- **Outbound dials are bounded.** A dial gives up after 10 seconds from connect to a verified `authenticate`, and
+  several requests waiting on one dial share its result. Before, one silent peer could hold every new outbound
+  connection indefinitely. Closing a connection no longer waits forever on a peer that stopped reading.
 
 **`once` is no longer part of the protocol (2026-11-28)**
 

@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-28 · public: v0.8.0 (master)_
+_Updated: 2026-11-30 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-28 at `6862 passed, 81 skipped in 226.50s`, exit 0.** The skips are
+measured 2026-11-30 at `6897 passed, 81 skipped in 201.05s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -50,7 +50,26 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## `once` is no longer part of the protocol (2026-11-28, latest)
+## A request is judged on what it carries, and restrictions no reading drops (2026-11-30, latest)
+
+- **A request's capability chain is read only from the request.** A peer that holds a link or a signature no longer
+  admits a request that did not carry it, and no refusal depends on what the store holds. The same applies where an
+  extension checks a capability embedded in written data (continuation install, subscribe, compute install). The
+  SDK's `subscription.subscribe` takes `carried=` for the token and its chain.
+- **`put` with `expected_hash: null` is create-only.** It overwrote. The zero hash has exactly one spelling, and any
+  other value that is not a well-formed hash is refused `400`.
+- **Restrictions closed:** a mistyped delegation caveat denies the link; `configure` writes only the entry its caller
+  is authorized for; an undeclared constraint is skipped in listings and resource checks too; `max_scope: []` serves
+  no one; `hash_formats: []` and `key_types: []` are refused.
+- **Before a session is established only an `authenticate` is answered**, and everything else ends the connection
+  with no byte. A message that fails protection on an established session also ends it with no byte.
+- **A failed handshake mint changes nothing**, and **an outbound dial gives up after 10 seconds** instead of holding
+  every later dial behind a silent peer.
+
+The containerized suite is green: 6897 passed, 81 expected skips. The cohort's conformance validator passes this peer
+at both hash formats, with no failures.
+
+## `once` is no longer part of the protocol (2026-11-28)
 
 - Protocol 0.8.3.40 removed `once`. An EXECUTE carrying it is now executed like any other, and the same request sent
   again is executed again. This peer used to refuse it (`501`, or `400` without a deadline or an author).

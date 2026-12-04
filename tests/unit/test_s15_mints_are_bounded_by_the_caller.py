@@ -120,6 +120,14 @@ def _manifest(pattern: str, scope: list[Grant] | None) -> dict:
 _NARROW = [Grant.create(
     handlers=["system/tree"], operations=["get"], resources=["app/foo/*"],
 )]
+
+#: F2 (post-0.8.3.41 -C, §6.2): `configure` is authorized on the entry it
+#: writes, so a configurer holds `configure` over `policy/*` — what these rows
+#: test is the bound on what the entry may GRANT, which comes after.
+_CONFIGURE_POLICY = [Grant.create(
+    handlers=["system/capability"], operations=["configure"],
+    resources=["system/capability/policy/*"],
+)]
 _WIDE = [Grant.create(
     handlers=["*"], operations=["*"], resources=["/*/*"],
 )]
@@ -218,7 +226,7 @@ async def test_configure_beyond_the_caller_is_refused() -> None:
     administration.
     """
     kp, store, tree, ep = _world()
-    caller = _caller_token(kp, store, _NARROW)
+    caller = _caller_token(kp, store, _NARROW + _CONFIGURE_POLICY)
     pattern = "default"
 
     ctx = HandlerContext(
@@ -243,6 +251,53 @@ async def test_configure_beyond_the_caller_is_refused() -> None:
     assert resp["status"] == 403, resp
     assert resp["result"]["data"]["code"] == "scope_exceeds_authority", resp
     assert tree.get(f"system/capability/policy/{pattern}") is None
+
+
+async def _configure_as(kp, store, ep, caller, pattern, resource_pattern):
+    ctx = HandlerContext(
+        emit_pathway=ep,
+        local_peer_id=kp.peer_id,
+        remote_peer_id=kp.peer_id,
+        caller_capability=caller.to_dict(),
+        handler_grant={"grants": []},
+        keypair=kp,
+        resource_targets=[f"system/capability/policy/{resource_pattern}"],
+        handler_pattern="system/capability",
+        caller_capability_hash=caller.compute_hash(),
+    )
+    return await capability_handler(
+        "system/capability", "configure",
+        {"data": {"peer_pattern": pattern, "grants": [g.to_dict() for g in _NARROW]}},
+        ctx,
+    )
+
+
+@pytest.mark.asyncio
+async def test_configure_is_authorized_on_the_entry_it_writes() -> None:
+    """F2-b (post-0.8.3.41 -C, §6.2 `[MUST]`, a new rule).
+
+    ⛔ A caller holding `configure` over `policy/{X}` wrote `policy/{Y}`
+    (go `-30-d`, `200`): nothing tied the configurer to an entry, and the
+    dispatcher's check read `resource`, which the caller chooses. Then a
+    pattern classification refuses is `400` first; the control writes X.
+    """
+    kp, store, tree, ep = _world()
+    x = Keypair.generate().peer_id
+    y = Keypair.generate().peer_id
+    caller = _caller_token(kp, store, _NARROW + [Grant.create(
+        handlers=["system/capability"], operations=["configure"],
+        resources=[f"system/capability/policy/{x}"],
+    )])
+    resp = await _configure_as(kp, store, ep, caller, y, x)
+    assert (resp["status"], resp["result"]["data"]["code"]) == (403, "capability_denied"), resp
+    assert tree.get(f"system/capability/policy/{y}") is None
+
+    resp = await _configure_as(kp, store, ep, caller, "00abc*", x)
+    assert (resp["status"], resp["result"]["data"]["code"]) == (400, "invalid_request"), resp
+
+    resp = await _configure_as(kp, store, ep, caller, x, x)
+    assert resp["status"] == 200, resp
+    assert tree.get(f"system/capability/policy/{x}") is not None
 
 
 # ---------------------------------------------------------------------------

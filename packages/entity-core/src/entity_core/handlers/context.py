@@ -351,6 +351,11 @@ class HandlerContext:
     #: nothing. ``None`` here means the mint cannot name its handler, and a
     #: reader of it refuses rather than guesses.
     handler_pattern_for: Callable[[str], str | None] | None = None
+    #: The `constraints` keys a handler declares it enforces, by pattern
+    #: (S-13; post-`0.8.3.41` -C F8). Every reader of a grant entry for a
+    #: handler skips an entry carrying a key its target does not declare.
+    #: ``None`` (a context built without a peer) leaves the test unresolved.
+    constraint_keys_for: Callable[[str], frozenset[str]] | None = None
     tree_registry: TreeRegistry | None = None
     # V7.8 Inbox Extension fields
     deliver_to: DeliverySpec | None = None
@@ -473,6 +478,7 @@ class HandlerContext:
         dispatch_capability_entity: dict[str, Any] | None = None,
         dispatch_capability_chain: list[dict[str, Any]] | None = None,
         result_delivery: dict[str, Any] | None = None,
+        included: dict[bytes, dict[str, Any]] | None = None,
     ) -> ExecuteResult:
         """Execute operation using a specific stored capability.
 
@@ -509,6 +515,10 @@ class HandlerContext:
             dispatch_capability_chain: full authority chain for the above
                 (collect_chain_bundle) → dispatched envelope `included`
                 (§4.3). Ignored unless the entity is set / target is local.
+            included: entities this sub-dispatch CARRIES, by content hash —
+                the request's view at the target handler. A handler that
+                embeds a capability in what it writes carries its chain here
+                (post-`0.8.3.41` -B G7: the store admits nothing to a request).
         """
         if self._execute_dispatcher is None:
             raise RuntimeError(
@@ -532,6 +542,7 @@ class HandlerContext:
             # Only when set: a dispatcher that predates it (test doubles
             # included) is called exactly as before.
             **({"result_delivery": result_delivery} if result_delivery else {}),
+            **({"included": included} if included is not None else {}),
         )
 
     async def deliver_async(
@@ -1018,6 +1029,14 @@ class HandlerContext:
             self.local_peer_id,
             handler_pattern=frame,
             granter_peer_id=self.caller_capability_granter_peer_id,
+            # F8 (post-`0.8.3.41` -C): the skip binds here too — every
+            # listing reaches this check per entry, and an entry whose
+            # constraint the target handler does not declare was read as
+            # unconstrained (go `-30-d` F8-a: the listing showed P).
+            declared_constraint_keys=(
+                self.constraint_keys_for(frame)
+                if self.constraint_keys_for is not None else None
+            ),
         ):
             return False
 

@@ -71,6 +71,14 @@ _NARROW = [Grant.create(
     handlers=["system/tree"], operations=["get"], resources=["app/foo/*"],
 )]
 
+#: F2 (post-0.8.3.41 -C, §6.2): `configure` is authorized on the entry it
+#: writes, so a configurer holds `configure` over `policy/*` — what these rows
+#: test is the bound on what the entry may GRANT, which comes after.
+_CONFIGURE_POLICY = [Grant.create(
+    handlers=["system/capability"], operations=["configure"],
+    resources=["system/capability/policy/*"],
+)]
+
 
 def _world() -> tuple[Keypair, ContentStore, EntityTree, EmitPathway]:
     kp = Keypair.generate()
@@ -198,7 +206,7 @@ async def test_configure_under_a_capability_expiring_now_is_refused() -> None:
     tells the operator their token was too old.
     """
     kp, store, tree, ep = _world()
-    caller = _caller_token(kp, store, _NARROW, expires_at=_NOW - 1)
+    caller = _caller_token(kp, store, _NARROW + _CONFIGURE_POLICY, expires_at=_NOW - 1)
 
     resp = await capability_handler(
         "system/capability", "configure",

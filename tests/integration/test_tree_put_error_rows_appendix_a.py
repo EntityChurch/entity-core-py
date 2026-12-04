@@ -435,6 +435,23 @@ class TestRow4UnsupportedContentHashFormat(_WirePeer):
         assert mis_sized == (400, "invalid_request")
         assert unsupported == (400, "unsupported_content_hash_format")
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("content_hash", [b"\x02", b"\x7f"])
+    async def test_a_format_code_with_no_digest_is_row_1(self, server, content_hash: bytes) -> None:
+        """G9 (post-0.8.3.41 -C): malformed wins, whatever the format code.
+
+        `h'02'` is a code with no digest after it: it does not decode, so it
+        is row 1 (`400 invalid_request`), never row 4. ⛔ This peer tested
+        the format first and answered `unsupported_content_hash_format`
+        about bytes that named no hash (go `-30-d` G9-a).
+        """
+        status, code = await self._put(
+            server,
+            f"{BASE}/g9/{content_hash.hex()}",
+            {"type": "app/probe", "data": {"v": 1}, "content_hash": content_hash},
+        )
+        assert (status, code) == (400, "invalid_request")
+
 
 class TestTheOrderIsTheRow(_WirePeer):
     """Structure is decided before the hash — behaviourally and structurally."""

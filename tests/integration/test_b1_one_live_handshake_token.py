@@ -131,12 +131,45 @@ class TestInterleavedMints:
 
 
 class TestARefusedSlotWriteDeliversNothing:
-    def test_the_fresh_token_is_revoked_and_the_step_raises(self, monkeypatch) -> None:
+    """"In the same step" is both or neither (arch `-29-h` K-29b-2, go `-29-c`
+    §2): a mint whose slot write or revocation fails leaves the granter as it
+    was — the replaced token live, no fresh record bound, nothing delivered.
+
+    ⛔ This row asserted the opposite: py revoked the replaced token FIRST and
+    gave the fresh one a marker on a refused slot write, so a refused `renew`
+    changed the remote's authority and left a fresh record bound.
+    """
+
+    def _granter_with_a_live_token(self):
+        from entity_core.capability.issuance import holds_issuance_record
+
         peer = _peer()
         remote = Keypair.generate()
         identity = create_identity_entity(remote)
         ih = identity.compute_hash()
-        fresh, _, _ = create_capability_token(peer.keypair, identity, _grants(1))
+        prior, _, _ = create_capability_token(peer.keypair, identity, _grants(1))
+        peer._record_issuance(prior)
+        peer._record_handshake_token(
+            ih, prior, remote_peer_id=remote.peer_id, remote_public_key=None,
+        )
+        fresh, _, _ = create_capability_token(peer.keypair, identity, _grants(2))
+        peer._record_issuance(fresh)  # as the mint sites do, before recording
+        assert holds_issuance_record(peer.entity_tree, fresh.compute_hash())
+        return peer, remote, ih, prior, fresh
+
+    def _left_as_it_was(self, peer, ih, prior, fresh) -> None:
+        from entity_core.capability.issuance import holds_issuance_record
+
+        assert _slot(peer, ih) == prior.compute_hash()
+        assert not peer._capability_hash_is_revoked(prior.compute_hash()), (
+            "a failed mint revoked the remote's live token"
+        )
+        assert not holds_issuance_record(peer.entity_tree, fresh.compute_hash()), (
+            "a failed mint left the undelivered token's record bound"
+        )
+
+    def test_a_refused_slot_write_leaves_the_granter_as_it_was(self, monkeypatch) -> None:
+        peer, remote, ih, prior, fresh = self._granter_with_a_live_token()
         real_emit = peer.emit_pathway.emit
 
         def refusing(uri, entity, ctx=None):
@@ -149,10 +182,23 @@ class TestARefusedSlotWriteDeliversNothing:
             peer._record_handshake_token(
                 ih, fresh, remote_peer_id=remote.peer_id, remote_public_key=None,
             )
-        assert _slot(peer, ih) is None
-        assert peer._capability_hash_is_revoked(fresh.compute_hash()), (
-            "a token the slot does not name stayed live"
-        )
+        self._left_as_it_was(peer, ih, prior, fresh)
+
+    def test_a_failed_revocation_leaves_the_granter_as_it_was(self, monkeypatch) -> None:
+        """The revocation is the LAST write, so its failure puts the slot back."""
+        from entity_core.capability import revocation
+
+        peer, remote, ih, prior, fresh = self._granter_with_a_live_token()
+
+        def failing(*_a, **_k):
+            raise revocation.RevocationMarkerError("the marker did not land")
+
+        monkeypatch.setattr(revocation, "write_revocation_marker", failing)
+        with pytest.raises(revocation.RevocationMarkerError):
+            peer._record_handshake_token(
+                ih, fresh, remote_peer_id=remote.peer_id, remote_public_key=None,
+            )
+        self._left_as_it_was(peer, ih, prior, fresh)
 
 
 class TestB1aOverTheWire:

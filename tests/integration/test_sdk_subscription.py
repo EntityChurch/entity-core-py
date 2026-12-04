@@ -91,7 +91,7 @@ def client(peer, ctx) -> EntityClient:
 
 
 @pytest.fixture
-def deliver(peer, subscriber_identity) -> tuple[str, bytes]:
+def deliver(peer, subscriber_identity) -> tuple[str, bytes, list]:
     """A deliver URI plus a token hash the peer can resolve.
 
     The subscriber here is the peer itself, delivering to its own inbox, so
@@ -100,12 +100,13 @@ def deliver(peer, subscriber_identity) -> tuple[str, bytes]:
     2 §2) and SB1 that the subscriber is in its chain, and a delivery is
     judged on it at arrival. So it is real, signed, held and recorded.
     """
-    from tests.subscription_harness import kept_deliver_token
+    from tests.subscription_harness import kept_deliver_token_bundle
 
     uri = f"entity://{peer.keypair.peer_id}/system/inbox/sub-test"
-    return uri, kept_deliver_token(
+    token, carried = kept_deliver_token_bundle(
         peer.emit_pathway, peer.keypair, peer.keypair, uri,
     )
+    return uri, token, carried
 
 
 # ---------------------------------------------------------------------------
@@ -225,10 +226,10 @@ class TestRateLimitUnit:
 
 class TestSubscribe:
     async def test_subscribe_returns_the_stored_subscription(self, client, deliver, peer):
-        uri, token = deliver
+        uri, token, carried = deliver
 
         info = await subscribe(
-            client, "data/*", deliver_to=uri, deliver_token=token
+            client, "data/*", deliver_to=uri, deliver_token=token, carried=carried
         )
 
         assert isinstance(info, SubscriptionInfo)
@@ -241,10 +242,10 @@ class TestSubscribe:
     async def test_a_filtered_subscription_stores_the_ruled_vocabulary(
         self, client, deliver
     ):
-        uri, token = deliver
+        uri, token, carried = deliver
 
         info = await subscribe(
-            client, "data/*", deliver_to=uri, deliver_token=token,
+            client, "data/*", deliver_to=uri, deliver_token=token, carried=carried,
             events=["created", "updated"],
         )
 
@@ -254,10 +255,10 @@ class TestSubscribe:
         self, client, deliver
     ):
         """Rejected client-side, so it cannot become a stored dead filter."""
-        uri, token = deliver
+        uri, token, carried = deliver
         with pytest.raises(BadRequest) as exc:
             await subscribe(
-                client, "data/*", deliver_to=uri, deliver_token=token, events=["put"]
+                client, "data/*", deliver_to=uri, deliver_token=token, carried=carried, events=["put"]
             )
         assert exc.value.code == "invalid_events"
 
@@ -266,10 +267,10 @@ class TestSubscribe:
     ):
         """§3: the server may tighten and never loosen. The effective set comes
         back so the caller can see what it got."""
-        uri, token = deliver
+        uri, token, carried = deliver
 
         info = await subscribe(
-            client, "data/*", deliver_to=uri, deliver_token=token,
+            client, "data/*", deliver_to=uri, deliver_token=token, carried=carried,
             limits=SubscriptionLimits(max_events=3, rate_limit_per_minute=12),
         )
 
@@ -277,37 +278,37 @@ class TestSubscribe:
         assert info.limits.rate_limit_per_minute == 12
 
     async def test_a_bad_event_name_never_reaches_the_peer(self, client, deliver):
-        uri, token = deliver
+        uri, token, carried = deliver
         with pytest.raises(BadRequest) as exc:
             await subscribe(
-                client, "data/*", deliver_to=uri, deliver_token=token, events=["put!"]
+                client, "data/*", deliver_to=uri, deliver_token=token, carried=carried, events=["put!"]
             )
         assert exc.value.code == "invalid_events"
 
     async def test_an_empty_pattern_is_refused(self, client, deliver):
-        uri, token = deliver
+        uri, token, carried = deliver
         with pytest.raises(BadRequest) as exc:
-            await subscribe(client, "", deliver_to=uri, deliver_token=token)
+            await subscribe(client, "", deliver_to=uri, deliver_token=token, carried=carried)
         assert exc.value.code == "missing_pattern"
 
     async def test_an_unresolvable_deliver_token_is_refused_by_the_peer(
         self, client, deliver
     ):
-        """The token is validated against the content store, so a plausible but
-        absent hash is a 400 rather than a subscription that never delivers."""
-        uri, _ = deliver
+        """The token is read from what the request carries, so a plausible but
+        absent hash is a 400 rather than a subscription that never delivers —
+        and so is the hash of a token this peer HOLDS but the request does not
+        carry (post-0.8.3.41 -B G7: the store admits nothing to a request)."""
+        uri, held_token, _carried = deliver
         from entity_sdk import EntityError
 
-        with pytest.raises(EntityError) as exc:
-            await subscribe(
-                client, "data/*", deliver_to=uri,
-                deliver_token=b"\x00" + b"\xcd" * 32,
-            )
-        assert exc.value.status in (400, 404)
+        for token in (b"\x00" + b"\xcd" * 32, held_token):
+            with pytest.raises(EntityError) as exc:
+                await subscribe(client, "data/*", deliver_to=uri, deliver_token=token)
+            assert (exc.value.status, exc.value.code) == (400, "missing_deliver_token")
 
     async def test_the_subscription_is_stored_and_readable(self, client, deliver, peer):
-        uri, token = deliver
-        info = await subscribe(client, "data/*", deliver_to=uri, deliver_token=token)
+        uri, token, carried = deliver
+        info = await subscribe(client, "data/*", deliver_to=uri, deliver_token=token, carried=carried)
 
         stored = await client.get(f"system/subscription/{info.subscription_id}")
         assert stored is not None
@@ -316,8 +317,8 @@ class TestSubscribe:
 
 class TestUnsubscribe:
     async def test_unsubscribe_removes_the_subscription(self, client, deliver):
-        uri, token = deliver
-        info = await subscribe(client, "data/*", deliver_to=uri, deliver_token=token)
+        uri, token, carried = deliver
+        info = await subscribe(client, "data/*", deliver_to=uri, deliver_token=token, carried=carried)
 
         await unsubscribe(client, info.subscription_id)
 

@@ -487,6 +487,21 @@ def verify_request_integrity(
     author_hash = _normalize_hash(execute.author)
     capability_hash = _normalize_hash(execute.capability)
 
+    from entity_core.utils.ecf import HASH_MALFORMED, HASH_UNSUPPORTED, hash_form
+
+    # ⭐ **G4 (post-`0.8.3.41` -B DRAFT 6): an address under a format this
+    # peer does not run is refused NAMED, at the step that resolves it** —
+    # `author` here, at the signature step. It is never looked up, so never a
+    # miss: this answered `401 authentication_failed` (go `-30-d` G4-a (a)).
+    if hash_form(author_hash) == HASH_UNSUPPORTED:
+        return VerificationResult(
+            valid=False,
+            error="`author` names a content_hash_format this peer does not run (§1.2)",
+            error_code="unsupported_content_hash_format",
+        )
+    # `capability` is judged at the chain step, after the signature (below).
+    capability_unrun = hash_form(capability_hash) == HASH_UNSUPPORTED
+
     # Find included entities by hash
     identity_dict = envelope.find_included(author_hash)
     if not identity_dict:
@@ -495,8 +510,8 @@ def verify_request_integrity(
             error_code="authentication_failed",
         )
 
-    capability_dict = envelope.find_included(capability_hash)
-    if not capability_dict:
+    capability_dict = None if capability_unrun else envelope.find_included(capability_hash)
+    if not capability_dict and not capability_unrun:
         return VerificationResult(valid=False, error="Capability entity not found in included")
 
     # V4: Find signature via target-matching
@@ -510,7 +525,7 @@ def verify_request_integrity(
     execute_hash = _normalize_hash(execute_hash)
 
     identity_entity = Entity.from_dict(identity_dict)
-    capability_entity = Entity.from_dict(capability_dict)
+    capability_entity = Entity.from_dict(capability_dict) if capability_dict else None
 
     # ------------------------------------------------------------------
     # ⛔ **§5.2 STEP 2 — THE REQUEST'S OWN SIGNATURE, UNDER F159**
@@ -578,6 +593,15 @@ def verify_request_integrity(
                 error_code="request_expired",
             )
 
+    # G4 at the chain step: the presented `capability` under an unrun format
+    # (go `-30-d` G4-a (b): this answered `403 capability_denied`).
+    if capability_unrun:
+        return VerificationResult(
+            valid=False,
+            error="`capability` names a content_hash_format this peer does not run (§1.2)",
+            error_code="unsupported_content_hash_format",
+        )
+
     # ⚠ **S-9's `403 peer_revoked` author check stood here and is GONE**
     # (revision 12). A request authored by a key whose peer-key revocation
     # this peer had bound was refused before the chain was ever walked. S-9
@@ -641,8 +665,20 @@ def verify_request_integrity(
     from entity_core.capability.token import grantee_is_zero
 
     grantee_lookup = entity_lookup if entity_lookup else envelope.find_included
+    # The leaf's `grantee` tests, one order (-41-C G10/G11 DRAFT 4, -41-B G4):
+    # absent or does not decode → 401; under an unrun format → the named 400;
+    # otherwise not well-formed (a wrong width, ZERO_HASH) → 401; ≠ author →
+    # 403. Malformed wins over the code (`h'02'` is 401 here).
+    grantee_form = hash_form(grantee_hash) if grantee_hash is not None else HASH_MALFORMED
+    if grantee_hash is not None and grantee_form == HASH_UNSUPPORTED:
+        return VerificationResult(
+            valid=False,
+            error="the leaf `grantee` names a content_hash_format this peer does not run (§1.2)",
+            error_code="unsupported_content_hash_format",
+        )
     if (
         grantee_hash is None
+        or grantee_form == HASH_MALFORMED
         or grantee_is_zero(grantee_hash)
         or not _is_well_formed_hash(grantee_hash)
     ):
@@ -698,67 +734,19 @@ def verify_request_integrity(
     lookup = entity_lookup if entity_lookup else envelope.find_included
 
     # The one locator every chain arm quantifies over (§5.2
-    # `signature_verifies`, F159) — and it is **core §3.5's read recipe**:
-    # the envelope's `included` first, then the signer's invariant pointer.
-    #
-    # ⛔ **IT WAS `included`-ONLY, AND THAT REFUSED EVERY DELEGATED
-    # SUB-DISPATCH FROM A CLIENT.** The old comment reasoned *"scoped to the
-    # envelope's `included`, as the spec scopes signature lookups — signatures
-    # are wire artifacts"* — which is true of a signature a caller carries and
-    # false of the one at the top of every presented chain: the parent is this
-    # peer's own minted connect grant, and **the peer keeps the signature over
-    # its own grants at its own invariant pointer** (C §3a, and §1's *what
-    # stays*: *"the dispatcher's checks of the peer's own grant signature
-    # (§6.2) and seed capability (§6.9a), which read the peer's own pointer"*).
-    # So the chain answered *"no signature over this capability by its granter
-    # verifies (depth 1)"* about a signature the peer itself wrote.
-    #
-    # ⚠ **No field is compared at the pointer** (C item 2): the path names the
-    # signer and the target, and the candidate is handed to the caller's own
-    # verification like any other.
-    #
-    # ⛔ **AND NOT FOR THE LEAF — the pointer answers for ANCESTORS ONLY.**
-    # The first build of this read the pointer at every depth, which admitted
-    # a §1.8 forgery: `test_miskeyed_resolved_included_census_1_8` substitutes
-    # each `included` entry in turn, and with the pointer open at depth 0 the
-    # peer recovered its own kept signature over the presented leaf and
-    # answered `200` to an envelope whose carried signature was a forgery.
-    # That is the *"no store fallback on this path"* property that file is
-    # written to assert, and go's `preadmission_miskeyed_included_refused`
-    # reads the same surface.
-    #
-    # The line is **what the caller is obliged to carry**: a client presents a
-    # capability, so the leaf and its supporting entities are its to supply in
-    # full. An *ancestor* is this peer's own minted connect grant, which the
-    # client never held and cannot carry — that, and only that, is what the
-    # pointer is allowed to answer for.
+    # `signature_verifies`, F159). ⛔ **It read this peer's invariant pointer
+    # for every ancestor** (C §3a), so that a client could present a child of
+    # its connect grant without carrying the grant's signature. G7 withdraws
+    # that: a signature the request does not carry is not presented, and
+    # what the peer keeps answers only for the peer's own grants (§6.2).
     def find_signatures_by_signer(
         target_hash: bytes, signer_hash: bytes,
     ) -> list[dict[str, Any]]:
-        from entity_core.crypto.identity import peer_id_from_identity_entity
-        from entity_core.protocol.signature_binding import pointer_candidate
-
-        candidates = list(envelope.signatures_by_signer(target_hash, signer_hash))
-        if capability_hash is not None and hash_equals(target_hash, capability_hash):
-            # The presented leaf. Carried or refused — never recovered.
-            return candidates
-        tree = getattr(revocation_ctx, "entity_tree", None)
-        store = getattr(revocation_ctx, "content_store", None)
-        if tree is None or store is None:
-            return candidates
-        identity = lookup(signer_hash)
-        if not isinstance(identity, dict):
-            return candidates
-        data = identity.get("data") if "data" in identity else identity
-        if not isinstance(data, dict):
-            return candidates
-        signer_peer_id = peer_id_from_identity_entity({"data": data})
-        if not signer_peer_id:
-            return candidates
-        bound = pointer_candidate(target_hash, signer_peer_id, tree, store)
-        if bound is not None:
-            candidates.append(bound)
-        return candidates
+        # G7 (post-`0.8.3.41` -B DRAFT 5): a signature over a link is read
+        # from what the request carries, for every link. The pointer to a
+        # signature this peer keeps (§7.3 *Located by signer and target*) is
+        # a stored fact, so it answers no request (go `-30-d` G7-a).
+        return list(envelope.signatures_by_signer(target_hash, signer_hash))
 
     chain_result = verify_capability_chain(
         capability_dict,

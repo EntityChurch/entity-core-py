@@ -179,6 +179,11 @@ class _PendingCall:
     request_hash: bytes | None
 
 
+#: How long teardown waits for its `CLOSE` to drain, and for the transport to
+#: close, before it closes regardless (rust `-30-b` P-30b-2).
+CLOSE_DRAIN_TIMEOUT_S: float = 2.0
+
+
 @dataclass
 class Connection:
     """Wrapper around an authenticated connection.
@@ -663,8 +668,10 @@ class Connection:
 
         params = data.get("params") or {}
         payload = params.get("data", params) if isinstance(params, dict) else {}
+        from entity_core.protocol.messages import readable_request_id
+
         response = ExecuteResponse.success(
-            data.get("request_id", ""),
+            readable_request_id(data),  # G2: text, or `""`
             {
                 "type": "system/network/pong",
                 "data": {
@@ -850,6 +857,14 @@ class Connection:
             # demuxer is dead but the socket is not provably so: fail the
             # pending callers below, leave the writer to close().
             logger.warning("F-WB28: reader loop error: %s", exc)
+            # §4.0: a message that failed protection or was malformed ends the
+            # session with no byte, so teardown then sends no `CLOSE` (the
+            # responder's half is `PeerConnectionState.end_without_byte`).
+            from entity_core.channel.noise import NoiseError
+            from entity_core.protocol.session_transport import SessionTransportError
+
+            if isinstance(exc, (NoiseError, SessionTransportError)):
+                self._end_without_byte = True
         finally:
             # Wake every pending caller so they don't hang on a closed
             # connection. Use ConnectionError so the failure mode is
@@ -916,16 +931,27 @@ class Connection:
         from entity_core.protocol.session_transport import SessionStream
 
         writer = self.writer
-        if isinstance(writer, SessionStream) and not writer.close_sent:
+        if (
+            isinstance(writer, SessionStream)
+            and not writer.close_sent
+            and not getattr(self, "_end_without_byte", False)
+        ):
             try:
-                await writer.send_close()
+                # ⛔ **Bounded** (rust `-30-b` P-30b-2): `send_close` drains
+                # under the write lock, and against a counterpart that stopped
+                # reading the drain never returned — so `close()` was never
+                # reached and the socket leaked (K-75's leak by another road).
+                await asyncio.wait_for(writer.send_close(), CLOSE_DRAIN_TIMEOUT_S)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(
                     "no `CLOSE` sent on teardown (%s): this direction ends "
                     "as a truncation (§4.0)", exc,
                 )
         self.close()
-        await self.wait_closed()
+        try:
+            await asyncio.wait_for(self.wait_closed(), CLOSE_DRAIN_TIMEOUT_S)
+        except Exception:  # noqa: BLE001
+            pass
 
     @property
     def is_closed(self) -> bool:
@@ -1209,8 +1235,11 @@ class Connection:
             # the two declarations, in ITS OWN preference order, and
             # authors everything after establishment under it.
             our_hash_formats = default_advertised_hash_formats()
+            # Only ABSENT takes §4.5's default: a responder declaring `[]`
+            # shares no format with us (post-`0.8.3.41` -A Z6, Z-j2).
+            _their_hf = their_hello_result_data.get("hash_formats")
             their_hash_formats = (
-                their_hello_result_data.get("hash_formats") or ["ecfv1-sha256"]
+                ["ecfv1-sha256"] if _their_hf is None else _their_hf
             )
             active_format = negotiate_active_hash_format(
                 our_hash_formats, their_hash_formats,
@@ -1375,7 +1404,13 @@ class Connection:
             conn._ensure_reader_started()
             return conn
 
-        except Exception:
+        except BaseException:
+            # ⚠ `BaseException`, not `Exception` (rust `-30-b` §3): the dial is
+            # bounded by a `wait_for` now, and the `CancelledError` it raises
+            # here skipped this cleanup, leaking the socket mid-handshake.
             writer.close()
-            await writer.wait_closed()
+            try:
+                await asyncio.wait_for(writer.wait_closed(), CLOSE_DRAIN_TIMEOUT_S)
+            except BaseException:  # noqa: BLE001 — the original error is the one raised
+                pass
             raise

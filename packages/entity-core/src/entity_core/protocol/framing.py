@@ -98,6 +98,9 @@ class FramingError(Exception):
     code: str = "invalid_request"
     #: Whether the next read starts on a frame boundary. See the rubric.
     stream_synchronized: bool = True
+    #: Set by :func:`recv_envelope`: the refused frame is an `authenticate`
+    #: (G1). Before establishment no other refused frame is answered.
+    names_authenticate: bool = False
 
     def __init__(
         self,
@@ -910,7 +913,33 @@ async def recv_envelope(
     # derivation: this peer has two boundaries for the same bytes and the
     # second was a hand-rolled copy that had drifted twice. See
     # `admit_decoded_frame`.
-    return admit_decoded_frame(data, validate_hashes=validate_hashes, raw=payload)
+    try:
+        return admit_decoded_frame(data, validate_hashes=validate_hashes, raw=payload)
+    except FramingError as exc:
+        # G1 (post-`0.8.3.41` -B DRAFT 5): before establishment only a frame
+        # that is an `authenticate` — by its `uri` and `operation`, §4.7 step
+        # 1a — is answered when it fails a §4.11 cause. The serve loop cannot
+        # re-read a refused frame, so the boundary says which it was.
+        exc.names_authenticate = names_authenticate(data)
+        raise
+
+
+def names_authenticate(data: Any) -> bool:
+    """Is this decoded frame an `authenticate`, by its `uri` and `operation`?"""
+    if not isinstance(data, dict):
+        return False
+    root = data.get("root")
+    if not isinstance(root, dict) or root.get("type") != "system/protocol/execute":
+        return False
+    body = root.get("data")
+    if not isinstance(body, dict):
+        return False
+    uri, operation = body.get("uri"), body.get("operation")
+    if not isinstance(uri, str) or operation != "authenticate":
+        return False
+    from entity_core.utils.path import extract_handler_path
+
+    return extract_handler_path(uri) == "system/protocol/connect"
 
 
 def _correlation_id(data: Any) -> str | None:

@@ -1367,6 +1367,15 @@ class TestContinuationInstall:
             },
         }
         carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
+        # The chain above the leaf is carried too (post-0.8.3.41 -B G7): the
+        # walk reads the request alone, so a held root is not presented.
+        uncarried = await continuation_handler(
+            "system/continuation", "install", params, ctx,
+        )
+        assert (uncarried["status"], uncarried["result"]["data"]["code"]) == (
+            404, "chain_unreachable",
+        ), uncarried
+        carry(ctx, emit_pathway, root_hash)
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )

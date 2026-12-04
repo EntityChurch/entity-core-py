@@ -259,6 +259,18 @@ def kept_deliver_token(
     *, operations: list[str] | None = None, handlers: list[str] | None = None,
     resources: list[str] | None = None, inbox_emit: EmitPathway | None = None,
 ) -> bytes:
+    """The hash of :func:`kept_deliver_token_bundle`'s token."""
+    return kept_deliver_token_bundle(
+        emit, publisher, inbox_peer, deliver_uri, operations=operations,
+        handlers=handlers, resources=resources, inbox_emit=inbox_emit,
+    )[0]
+
+
+def kept_deliver_token_bundle(
+    emit: EmitPathway, publisher: Keypair, inbox_peer: Keypair, deliver_uri: str,
+    *, operations: list[str] | None = None, handlers: list[str] | None = None,
+    resources: list[str] | None = None, inbox_emit: EmitPathway | None = None,
+) -> tuple[bytes, list]:
     """A deliver token as ``subscribe`` keeps it, for a fixture that installs a
     record directly. Returns its hash.
 
@@ -285,7 +297,8 @@ def kept_deliver_token(
     )
     h = emit.content_store.put(token)
     emit.content_store.put(granter)
-    emit.content_store.put(create_identity_entity(publisher))
+    publisher_identity = create_identity_entity(publisher)
+    emit.content_store.put(publisher_identity)
     kept = keep_signature(
         sig, dict(granter.data), emit.entity_tree, emit.content_store,
         is_held=emit.content_store.has,
@@ -300,7 +313,9 @@ def kept_deliver_token(
         issuer.entity_tree.set(
             issuer.entity_tree.normalize_uri(issuance_record_path(h)), h,
         )
-    return h
+    # What a subscriber CARRIES (post-0.8.3.41 -B G7): `subscribe` reads the
+    # token and its chain from `included` alone.
+    return h, [token, granter, publisher_identity, sig]
 
 
 def subscribe_write_context(author: str) -> EmitContext:

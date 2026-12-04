@@ -3710,8 +3710,13 @@ async def _handle_install(
                 }},
             }
 
+        # ⭐ **The embedded capability's chain is what the request carries**
+        # (post-`0.8.3.41` -B G7 DRAFT 6). This read the STORE alone, so a
+        # held `parent` P answered `403 embedded_cap_unauthorized` and an
+        # unheld one `404 chain_unreachable` (go `-30-d` G7-c) — and an
+        # honest installer's carried chain was never read at all.
         def _chain_lookup(h: bytes) -> dict[str, Any] | None:
-            ent = ep.content_store.get(h)
+            ent = handler_ctx.resolve_supplied(h)
             return ent.to_dict() if ent is not None else None
 
         # Track unique chains to persist on success (avoid re-walking

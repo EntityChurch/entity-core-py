@@ -667,13 +667,17 @@ async def _handle_subscribe(
     # ⚠ **A `has()` check and a `get()` that follows it are one question
     # asked twice**, and the first one answering from a narrower source is
     # how a resolution fix misses half of itself. One resolve, one verdict.
+    #
+    # ⭐ **And from the request's view ALONE** (post-`0.8.3.41` -B G7 DRAFT 6;
+    # the extension proposal's E3: `subscribe` reads its leaf from
+    # `included`). This was `resolve_carried`, store first, so a token named
+    # only by hash was admitted because this peer held it.
     deliver_token_hash = request.deliver_token
-    token_entity = ctx.resolve_carried(deliver_token_hash)
+    token_entity = ctx.resolve_supplied(deliver_token_hash)
     if token_entity is None:
         return _error_response(
             400, "missing_deliver_token",
-            "Deliver token resolves in neither the request's view nor the "
-            "content store",
+            "Deliver token is not carried in the request's included",
         )
 
     now_ms = int(time.time() * 1000)
@@ -717,12 +721,10 @@ async def _handle_subscribe(
         )
 
     def _chain_lookup(h: Hash) -> dict[str, Any] | None:
-        # The token's chain is carried too, and for the same reason: the
-        # subscriber authored it, so this peer has never stored it. A
-        # store-only walk answers `404 chain_unreachable` — the error string
-        # already said *"in envelope and content store"*, which is what the
-        # walk was supposed to read and did not.
-        ent = ctx.resolve_carried(h)
+        # The token's chain is what the request carries (G7 DRAFT 6): a store
+        # arm here told a subscriber whether this peer held a chain under a
+        # `parent` it named (`403` held, `404` not; go `-30-d` G7-c).
+        ent = ctx.resolve_supplied(h)
         return ent.to_dict() if ent is not None else None
 
     auth = check_creator_authority(
@@ -732,7 +734,7 @@ async def _handle_subscribe(
         return _error_response(
             404,
             "chain_unreachable",
-            "Deliver token authority chain incomplete in envelope and content store",
+            "Deliver token authority chain incomplete in the request's included",
         )
     if not auth.found:
         return _error_response(
@@ -956,10 +958,8 @@ def _deliver_token_provenance_refusal(
     minted ``token_entity`` for this peer (deliver-token DRAFT 2 §2), else
     ``None``.
 
-    The chain is read from the request's view and then the store: the
-    subscriber carries a chain it authored, and a local principal's root is
-    one this peer issued and holds. Signatures are read from the view and from
-    the invariant pointer, where a kept or self-issued signature lives.
+    The chain and its signatures are read from the request's view alone
+    (post-`0.8.3.41` -B G7): the subscriber carries the chain it presents.
 
     It judges no coverage, expiry or revocation (§3.1's MUST NOT); the
     predicate is the outbound gate's own (:func:`minted_for`).
@@ -967,8 +967,6 @@ def _deliver_token_provenance_refusal(
     from entity_core.capability.checking import NO_PEER, extract_peer
     from entity_core.capability.delegation import find_signatures_by_signer
     from entity_core.capability.provenance import minted_for
-    from entity_core.crypto.identity import peer_id_from_identity_entity
-    from entity_core.protocol.signature_binding import pointer_candidate
     from entity_core.utils.ecf import normalize_hash
 
     inbox_peer = extract_peer(deliver_uri, ctx.local_peer_id)
@@ -978,31 +976,43 @@ def _deliver_token_provenance_refusal(
             f"deliver_to {deliver_uri!r} names no peer, so no peer can have "
             f"minted the deliver token for it",
         )
-    store = ctx.emit_pathway.content_store
-    tree = ctx.emit_pathway.entity_tree
     token = token_entity.to_dict(include_hash=True)
     view: dict[bytes, dict[str, Any]] = dict(ctx.included or {})
     view[bytes(token["content_hash"])] = token
 
+    # ⛔ **The view alone** (G7 DRAFT 6). This read the store for links and
+    # this peer's invariant pointer for signatures, so a held parent passed
+    # provenance where an unheld one stopped — go's subscribe had the same
+    # step, *"one step sooner"* than the creator-authority probe.
+    #
+    # ⚠ **One reading we name rather than assume** (go `-30-d` R-30d-2): the
+    # leaf `grantee` of a deliver token is THIS peer, and its `system/peer` is
+    # answered from this peer's own identity when the request does not carry
+    # it. That is this peer's fact about itself, held by every peer from
+    # start; it says nothing about what the store holds under a caller's name.
     def _lookup(h: bytes | str) -> dict[str, Any] | None:
         key = normalize_hash(h)
         if key is None:
             return None
-        ent = ctx.resolve_carried(bytes(key))
+        ent = ctx.resolve_supplied(bytes(key))
+        if ent is None:
+            ent = _own_identity(bytes(key))
         return ent.to_dict(include_hash=True) if ent is not None else None
 
-    def _signatures(target: bytes, signer: bytes) -> list[dict[str, Any]]:
-        found = find_signatures_by_signer(target, signer, view)
-        identity = _lookup(signer)
+    def _own_identity(key: bytes) -> Entity | None:
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+
+        held = ctx.emit_pathway.content_store.get(key)
+        if held is None or held.type != "system/peer":
+            return None
         try:
-            signer_peer = peer_id_from_identity_entity(identity) if identity else None
-        except Exception:  # noqa: BLE001 — an identity that does not derive signs nothing
-            signer_peer = None
-        if signer_peer:
-            bound = pointer_candidate(target, signer_peer, tree, store)
-            if bound is not None:
-                found.append(bound)
-        return found
+            mine = peer_id_from_identity_entity(held.to_dict()) == ctx.local_peer_id
+        except Exception:  # noqa: BLE001 — an identity that does not derive is not ours
+            return None
+        return held if mine else None
+
+    def _signatures(target: bytes, signer: bytes) -> list[dict[str, Any]]:
+        return find_signatures_by_signer(target, signer, view)
 
     if minted_for(
         token,

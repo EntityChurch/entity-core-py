@@ -4092,8 +4092,12 @@ def _is_zero_hash(h: Any) -> bool:
     `base` or sending an all-zero hash. Mirrors core-go `hash.Hash.IsZero`.
     Delegates to the shared `ecf.is_zero_hash` (also the V7 §3.9 CAS-create
     sentinel) so the predicate is defined once.
+
+    An absent (``None``) `base` is this field's own "no base": §1.2's
+    ``ZERO_HASH`` is exactly 33 bytes (post-`0.8.3.41` -A Z1), and absence is
+    not a hash, so it is said here rather than inside the shared predicate.
     """
-    return is_zero_hash(h)
+    return h is None or is_zero_hash(h)
 
 
 async def _handle_fetch_diff(

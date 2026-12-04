@@ -90,6 +90,10 @@ class ChainCollectStatus(Enum):
 
     OK = "ok"
     UNREACHABLE = "unreachable"
+    #: A `parent` under a format this peer does not run (post-`0.8.3.41` -B
+    #: G4): refused named where collection reaches it, never looked up. A
+    #: parent that does not decode stays UNREACHABLE.
+    UNSUPPORTED_FORMAT = "unsupported_format"
     TOO_DEEP = "too_deep"
 
 
@@ -110,6 +114,32 @@ class ChainCollectResult:
     @property
     def ok(self) -> bool:
         return self.status == ChainCollectStatus.OK
+
+
+def _address_refusal(h: Any, depth: int, member: str) -> DelegationResult | None:
+    """G4 at an address the chain step resolves (post-`0.8.3.41` -B DRAFT 6).
+
+    Malformed wins: a value that does not decode is the chain step's `403
+    capability_denied`; one under a format this peer does not run is `400
+    unsupported_content_hash_format`, never looked up or read as a miss.
+    """
+    from entity_core.utils.ecf import HASH_MALFORMED, HASH_UNSUPPORTED, hash_form
+
+    form = hash_form(h)
+    if form == HASH_UNSUPPORTED:
+        return DelegationResult(
+            valid=False,
+            error=f"a {member} names a content_hash_format this peer does not run (depth {depth}, §1.2)",
+            chain_depth=depth,
+            error_code="unsupported_content_hash_format",
+        )
+    if form == HASH_MALFORMED:
+        return DelegationResult(
+            valid=False,
+            error=f"a {member} is not a well-formed system/hash (depth {depth})",
+            chain_depth=depth,
+        )
+    return None
 
 
 def collect_authority_chain(
@@ -162,6 +192,14 @@ def collect_authority_chain(
             )
 
         parent_hash = _normalize_hash(parent_hash)
+        from entity_core.utils.ecf import HASH_UNSUPPORTED, hash_form
+
+        if hash_form(parent_hash) == HASH_UNSUPPORTED:
+            return ChainCollectResult(
+                chain=[],
+                status=ChainCollectStatus.UNSUPPORTED_FORMAT,
+                unreachable_parent=parent_hash,
+            )
         parent = lookup(parent_hash)
         if parent is None:
             return ChainCollectResult(
@@ -773,6 +811,15 @@ def verify_capability_chain(
             chain_depth=64,
             error_code="chain_depth_exceeded",
         )
+    if collect_result.status == ChainCollectStatus.UNSUPPORTED_FORMAT:
+        # G4 (post-`0.8.3.41` -B DRAFT 6): this answered `403` (go `-30-d`
+        # G4-a (c)), reading a parent under an unrun format as a miss.
+        return DelegationResult(
+            valid=False,
+            error="a `parent` names a content_hash_format this peer does not run (§1.2)",
+            chain_depth=0,
+            error_code="unsupported_content_hash_format",
+        )
     if collect_result.status == ChainCollectStatus.UNREACHABLE:
         missing = collect_result.unreachable_parent
         return DelegationResult(
@@ -915,6 +962,14 @@ def verify_capability_chain(
                 chain_depth=depth,
                 error_code="unresolvable_grantee",
             )
+        # G4 (post-`0.8.3.41` -B DRAFT 6) for an address inside the chain:
+        # malformed wins — one that does not decode is the chain step's
+        # `403`; one under an unrun format is the named `400`, never a miss.
+        # (The leaf's own grantee tests ran in `verify_request`.)
+        if depth > 0:
+            grantee_judged = _address_refusal(grantee_hash, depth, "grantee")
+            if grantee_judged is not None:
+                return grantee_judged
         if lookup(grantee_hash) is None:
             return DelegationResult(
                 valid=False,
@@ -1009,6 +1064,9 @@ def verify_capability_chain(
                     if candidate_hash in seen:
                         continue  # defensive dedupe
                     seen.add(candidate_hash)
+                    signer_judged = _address_refusal(candidate_hash, depth, "signer")
+                    if signer_judged is not None:
+                        return signer_judged
                     candidate_identity = lookup(candidate_hash)
                     if candidate_identity is None:
                         continue
@@ -1052,6 +1110,9 @@ def verify_capability_chain(
                 # candidate, and committing is the defect. The emitted
                 # `(status, code)` is unchanged — `403 capability_denied`.
                 granter_hash = _normalize_hash(granter_value)
+                granter_judged = _address_refusal(granter_hash, depth, "granter")
+                if granter_judged is not None:
+                    return granter_judged
                 granter_identity = lookup(granter_hash)
                 if granter_identity is None:
                     return DelegationResult(
@@ -2048,6 +2109,19 @@ KNOWN_DELEGATION_CAVEATS: frozenset[str] = frozenset({
 })
 
 
+def _is_uint(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+#: §5.7's declared type per defined caveat (F1). A value failing its test is
+#: not understood, so the link is denied (:func:`unreadable_caveat_container`).
+_CAVEAT_TYPE_TESTS: dict[str, Any] = {
+    "no_delegation": lambda v: isinstance(v, bool),
+    "max_delegation_depth": _is_uint,
+    "max_delegation_ttl": _is_uint,
+}
+
+
 def check_caveats(
     parent: dict[str, Any],
     child: dict[str, Any],
@@ -2200,8 +2274,29 @@ def unreadable_caveat_container(capability_data: dict[str, Any]) -> str | None:
     if not isinstance(capability_data, dict):
         return None
     caveats = capability_data.get("delegation_caveats")
-    if not isinstance(caveats, dict) or not caveats:
+    if caveats is None:
         return None
+    # ⛔ **F1 (post-`0.8.3.41` -C, §5.7): a container that is not a map, or a
+    # defined caveat not of its declared type, is not understood, and denies
+    # the link as an unknown key does.** `check_caveats` read
+    # `no_delegation is True`, so `{no_delegation: 1}` delegated — the one
+    # reading that widens (go `-30-d` F1-a, `200`). A non-map container was
+    # passed over here and raised at `.get` there.
+    if not isinstance(caveats, dict):
+        return (
+            f"delegation_caveats is {type(caveats).__name__}, not a map "
+            "(§5.7): a restriction not understood fails closed (§2.10)"
+        )
+    mistyped = sorted(
+        k for k, v in caveats.items()
+        if v is not None and k in _CAVEAT_TYPE_TESTS and not _CAVEAT_TYPE_TESTS[k](v)
+    )
+    if mistyped:
+        return (
+            "delegation_caveats carries a defined caveat not of its declared "
+            f"type: {', '.join(mistyped)} (§5.7: `no_delegation` a boolean, "
+            "`max_delegation_depth`/`max_delegation_ttl` a `primitive/uint`)"
+        )
     unknown = sorted(set(caveats) - KNOWN_DELEGATION_CAVEATS)
     if not unknown:
         return None

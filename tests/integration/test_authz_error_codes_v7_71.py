@@ -251,3 +251,70 @@ async def test_an_absent_or_malformed_grantee_is_still_401(peer) -> None:
         assert result.error_code == "unresolvable_grantee", (
             f"grantee={broken!r}: {result.error}"
         )
+
+
+# --- post-0.8.3.41 -B G4 (DRAFT 6): an address under an unrun format is named ---
+
+UNRUN = b"\x02" + b"\xab" * 64  # 0x02 is Reserved: every peer refuses it (§1.2)
+
+
+async def _envelope_with(peer, *, capability_hash=None):
+    cap_dict, chain = await _mint_cap(peer, peer.keypair)
+    if capability_hash is not None:
+        cap_dict = {**cap_dict, "content_hash": capability_hash}
+    execute = Execute.create(
+        uri=f"entity://{peer.keypair.peer_id}/app/anything", operation="get",
+    )
+    return create_authenticated_request(
+        keypair=peer.keypair, execute=execute,
+        capability_dict=cap_dict, capability_chain=chain,
+    ).to_envelope()
+
+
+@pytest.mark.asyncio
+async def test_an_unrun_format_author_is_400_unsupported_at_the_signature_step(peer) -> None:
+    """G4-a (a): this answered `401 authentication_failed` — a lookup miss."""
+    envelope = await _valid_envelope(peer, peer.keypair)
+    envelope.root["data"]["author"] = UNRUN
+    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id, holds_issuance_record=None)
+    assert result.error_code == "unsupported_content_hash_format", result.error
+
+
+@pytest.mark.asyncio
+async def test_an_unrun_format_capability_is_400_unsupported_at_the_chain_step(peer) -> None:
+    """G4-a (b): this answered `403 capability_denied`."""
+    envelope = await _envelope_with(peer, capability_hash=UNRUN)
+    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id, holds_issuance_record=None)
+    assert result.error_code == "unsupported_content_hash_format", result.error
+
+
+def test_an_unrun_format_parent_is_named_where_collection_reaches_it() -> None:
+    """G4-a (c): a `parent` under an unrun format is never looked up."""
+    from entity_core.capability.delegation import (
+        ChainCollectStatus,
+        collect_authority_chain,
+    )
+
+    looked_up: list[bytes] = []
+    leaf = {"data": {"parent": UNRUN}}
+    result = collect_authority_chain(leaf, lambda h: looked_up.append(h))
+    assert result.status == ChainCollectStatus.UNSUPPORTED_FORMAT
+    assert looked_up == []
+    # Malformed wins: `h'02'` (a code with no digest) is unreachable, not
+    # unsupported — the chain step's `403` (G4-a arm (e)).
+    assert collect_authority_chain(
+        {"data": {"parent": b"\x02"}}, lambda h: None,
+    ).status == ChainCollectStatus.UNREACHABLE
+
+
+def test_member_types_refuse_an_author_or_capability_that_does_not_decode() -> None:
+    """G4 DRAFT 6: `h'02'` at `author`/`capability` is `400 invalid_request`."""
+    from entity_core.protocol.messages import execute_root_decode_defect
+
+    base = Execute.create(uri="entity://x/app/a", operation="get").to_entity()
+    for member in ("author", "capability"):
+        data = copy.deepcopy(base["data"])
+        data[member] = b"\x02"
+        assert execute_root_decode_defect(data) is not None, member
+        data[member] = UNRUN  # decodes: judged where it is resolved
+        assert execute_root_decode_defect(data) is None, member

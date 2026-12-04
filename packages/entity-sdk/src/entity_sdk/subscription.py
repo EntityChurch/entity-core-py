@@ -217,6 +217,7 @@ async def subscribe(
     events: Iterable[str] | None = None,
     include_payload: bool = False,
     limits: SubscriptionLimits | None = None,
+    carried: Iterable[Any] = (),
 ) -> SubscriptionInfo:
     """Register for change notifications on ``pattern`` (§3).
 
@@ -225,9 +226,13 @@ async def subscribe(
         deliver_to: URI notifications are delivered to, usually an inbox
             (``entity://{peer}/system/inbox/{name}``).
         deliver_token: Content hash of the capability token authorizing
-            delivery to ``deliver_to``. The token must already be resolvable by
-            the peer — it is validated against the content store, its expiry,
-            and (SB1) the subscriber's presence in its authority chain.
+            delivery to ``deliver_to``. **The token is read from what the
+            request carries, never from the peer's store** (core post-
+            `0.8.3.41` -B G7): pass it, its authority chain, the identities
+            and the signatures over its links in ``carried``.
+        carried: Entities (``Entity`` or wire dicts) bundled into the
+            request's ``included`` — the deliver token and everything its
+            provenance and SB1 checks walk.
         events: Which changes to notify on, in **either** vocabulary. ``None``
             means all. See :func:`normalize_events` and SA-PY-2.
         include_payload: Bundle the changed entity into the notification's
@@ -265,11 +270,16 @@ async def subscribe(
         if limit_data:
             data["limits"] = limit_data
 
+    included = [
+        e.to_dict(include_hash=True) if hasattr(e, "to_dict") else e
+        for e in carried
+    ]
     result = await client.execute(
         SUBSCRIPTION_PATTERN,
         "subscribe",
         {"type": SUBSCRIBE_REQUEST_TYPE, "data": data},
         resource_targets=[pattern],
+        **({"included": included} if included else {}),
     )
     body = _data_of(result)
     return SubscriptionInfo(

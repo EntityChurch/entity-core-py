@@ -10,6 +10,18 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⚠ **WHEN A RULE NARROWS WHAT A RECEIVER READS, OUR OWN SENDERS OF THAT OPERATION BREAK FIRST. GREP THEM BEFORE
+  READING THE RED AS FIXTURES.**
+  *2026-11-30, `-41-B` G7 (a request's chain is what it carries). Enforcement point:
+  `tests/integration/test_sdk_subscription.py::…test_an_unresolvable_deliver_token_is_refused_by_the_peer` (its
+  held-but-not-carried arm) and the network lifecycle rows.*
+  Taking the store arm out of `subscribe` reddened 24 rows. Most were not fixtures: the SDK's `subscription.subscribe`
+  sent a deliver-token **hash** and documented *"the token must already be resolvable by the peer"*, and the network
+  extension's self-subscribe did the same in-process. Both now carry the token, its chain and signatures
+  (`carried=`, `execute_with_capability(included=…)`). **A receiver-side narrowing is also a sender-side obligation;
+  find every sender in this tree before you call the failures stale fixtures.**
+
+
 - ⛔ **A CREDENTIAL HANDED OVER AS BARE `data` IS JUDGED AS A GRANT OF OURS. A RECIPIENT'S TOKEN MUST BE *PRESENTED*,
   AND "AN EMPTY CEILING CONFINES NOTHING" WAS TRUE ON ONE ARM ONLY.**
   *2026-11-26, A-25q-2, `05203a5`. Enforcement point:

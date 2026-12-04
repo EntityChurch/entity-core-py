@@ -10,6 +10,16 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **A "NO BYTE" ROW THAT READS WITH `session.recv()` CANNOT SEE A `CLOSE`: IT RAISES ON A CLOSE AND ON A BARE END
+  ALIKE. COUNT THE RAW BYTES UNTIL EOF.**
+  *2026-11-30, go `-29-c` §4 and `-30-d` G1. Enforcement point: `_bytes_until_eof` in
+  `tests/integration/test_connect.py` and its two pre-establishment rows, red with the `finally` gate removed.*
+  Every "no byte" arm in `Peer._handle_connection` logged *"§4.0: no byte is sent"* and then `break`, and the loop's
+  `finally` sent a protected `CLOSE` (19 bytes) on every exit. Our row asserted `pytest.raises(..., session.recv())`
+  and stayed green; go's row read raw TCP and saw the 19 bytes on six rows. **A row about the absence of output must
+  read the transport, not a decoder that treats the thing you forbid as one more way to end.**
+
+
 - ⚠ **A REPEATING PAYLOAD IS ONE CHUNK. A BLOB OF `bytes(range(256)) * 32` AT 1 KiB CHUNKS HAS ONE DISTINCT CHUNK, AND A
   ROW ABOUT HOW MANY ROUNDS A FETCH TAKES MEASURES NOTHING.**
   *2026-11-26, the deferred rollout's step 1. Enforcement point: `_distinct_chunks()` in

@@ -338,9 +338,34 @@ async def test_an_execute_before_establishment_ends_the_session_with_no_frame(
         )
         await session.send(Envelope(root=execute.to_entity()))
 
-        # No frame comes back, and the session ends.
-        with pytest.raises((asyncio.IncompleteReadError, Exception)):
-            await asyncio.wait_for(session.recv(), timeout=2.0)
+        # No byte comes back — not a frame and not a `CLOSE` — and the
+        # session ends (post-0.8.3.41 -B G1). ⛔ `session.recv()` cannot tell
+        # the two apart: it raises on a `CLOSE` too, and this row passed
+        # while the peer sent one (go `-30-d` G1-a: 19 bytes).
+        assert await _bytes_until_eof(session) == b""
+    finally:
+        await session.aclose()
+
+
+async def _bytes_until_eof(session) -> bytes:
+    """Every raw byte the responder sends until it ends the transport."""
+    return await asyncio.wait_for(session.stream._reader.read(), timeout=3.0)
+
+
+@pytest.mark.asyncio
+async def test_a_response_root_before_establishment_ends_with_no_byte(
+    server_peer: Peer,
+):
+    """G1-b: an EXECUTE_RESPONSE root before establishment ends the session
+    with no byte. ⛔ It was logged and the session KEPT, after its `included`
+    had been ingested (go `-30-d` G1-b)."""
+    from entity_core.protocol.messages import ExecuteResponse
+
+    session = await open_channel("127.0.0.1", 19000)
+    try:
+        response = ExecuteResponse.success("unsolicited", {"ok": True})
+        await session.send(Envelope(root=response.to_entity()))
+        assert await _bytes_until_eof(session) == b""
     finally:
         await session.aclose()
 

@@ -350,6 +350,26 @@ def execute_root_decode_defect(data: Any) -> str | None:
             "read no `request_id` (§3.3)"
         )
 
+    # §5.2's first step judges a `system/hash` by whether it DECODES (§4.11's
+    # row: a truncated varint, an empty digest). A hash under a format this
+    # peer does not run decodes, and is refused named where it is resolved
+    # (post-`0.8.3.41` -B G4 DRAFT 6); one that does not decode is malformed
+    # here, whatever its code (`h'02'`).
+    for member in ("author", "capability"):
+        value = data.get(member)
+        if isinstance(value, (bytes, bytearray)):
+            from entity_core.utils.varint import decode_leb128
+
+            try:
+                _code, consumed = decode_leb128(bytes(value))
+            except ValueError:
+                consumed = len(value)
+            if len(value) <= consumed:
+                return (
+                    f"`{member}` does not decode as a `system/hash`: a "
+                    "format code with no digest (malformed wins, §4.11)"
+                )
+
     params_defect = _params_defect(data["params"])
     if params_defect is not None:
         return params_defect

@@ -1414,6 +1414,7 @@ def check_resource_scope(
     granter_peer_id: str | None = None,
     target_peer: str | None = None,
     relax_peers: bool = False,
+    declared_constraint_keys: frozenset[str] | None = UNRESOLVED_CONSTRAINT_KEYS,
 ) -> bool:
     """Check if capability grants operation on resource scope at dispatch level.
 
@@ -1519,6 +1520,12 @@ def check_resource_scope(
         # §3.6 / §5.2 `grant_readable` (0.8.3.24) — `check_grant_covers`'s
         # precondition, before any dimension.
         for grant in readable_grants(capability_data):
+            # F8 (post-`0.8.3.41` -C DRAFT 2/3): `check_grant_covers` reads
+            # grant entries too (§3.6 item 2). The target handler is the one
+            # `handler_pattern` names; one this peer does not hold declares
+            # none, so a constrained entry fails closed for it.
+            if _entry_has_undeclared_constraint(grant, declared_constraint_keys):
+                continue
             # Check handler scope
             handlers_scope = get_scope(grant, "handlers")
             if not matches_scope(handlers_scope, handler_pattern, local_peer_id):
@@ -1622,6 +1629,7 @@ def check_path_permission(
     handler_pattern: str,
     now: int | None = None,
     granter_peer_id: str | None = None,
+    declared_constraint_keys: frozenset[str] | None = UNRESOLVED_CONSTRAINT_KEYS,
 ) -> bool:
     """Check if capability grants operation on specific path.
 
@@ -1749,6 +1757,11 @@ def check_path_permission(
     # site and the listing filter in one breath, because the filter calls this
     # per entry.
     for grant in readable_grants(capability_data):
+        # F8 (post-`0.8.3.41` -C, §5.6): an entry whose `constraints` carry a
+        # key the target handler does not declare is unreadable for it, here
+        # as at `check_handler_scope`.
+        if _entry_has_undeclared_constraint(grant, declared_constraint_keys):
+            continue
         # V6.0: operations is now a CapabilityScope
         operations_scope = get_scope(grant, "operations")
         if not matches_id_scope(operations_scope, operation):

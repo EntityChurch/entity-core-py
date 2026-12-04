@@ -149,6 +149,12 @@ class DefaultRevocationContext:
     entity_tree: EntityTree
     content_store: ContentStore
     included: dict[bytes, dict[str, Any]] | None = None
+    #: ⭐ **A request's chain is what it carries** (post-`0.8.3.41` -B G7
+    #: DRAFT 6). Set at ``verify_request``: the link walk reads ``included``
+    #: alone, and the store is read only for this peer's own facts about the
+    #: chain — its revocation markers (``entity_tree``). Unset, the walk is
+    #: over authority a handler persisted, which is the handler's to read.
+    chain_from_request_only: bool = False
     #: ⚠ **There is no ``any_key_revoked``, no ``revoked_key_cache``, no
     #: ``marker_cache`` and no ``promote_cached_marker`` hook.** Revisions 7
     #: to 10 had each of them and the proposal withdrew each in turn, and **a
@@ -163,7 +169,7 @@ class DefaultRevocationContext:
 
 def _resolve_parent(
     parent_hash: bytes,
-    content_store: ContentStore,
+    content_store: ContentStore | None,
     included: dict[bytes, dict[str, Any]] | None,
 ) -> dict[str, Any] | None:
     """Try the content store first, fall back to the envelope's ``included``.
@@ -176,14 +182,22 @@ def _resolve_parent(
     ``ROUTING-2026-11-20-c-…`` §3 item 1), and the request answers ``500
     storage_error``, never ``403 capability_revoked`` for a store fault.
     """
-    stored = content_store.get(parent_hash)
-    if stored is not None:
-        return stored.to_dict()
+    if content_store is not None:
+        stored = content_store.get(parent_hash)
+        if stored is not None:
+            return stored.to_dict()
     if included is not None:
         raw = included.get(parent_hash)
         if isinstance(raw, dict):
             return raw
     return None
+
+
+def _link_store(ctx: Any) -> ContentStore | None:
+    """The store a link walk may read: none for a request's chain (G7)."""
+    if getattr(ctx, "chain_from_request_only", False):
+        return None
+    return ctx.content_store
 
 
 def _as_entity_dict(cap: Any) -> dict[str, Any] | None:
@@ -255,7 +269,7 @@ def is_revoked(
     if current is None:
         return True
 
-    content_store = ctx.content_store
+    content_store = _link_store(ctx)
     entity_tree = ctx.entity_tree
     included = getattr(ctx, "included", None)
     visited: set[bytes] = set()
@@ -361,7 +375,7 @@ def chain_links(
         if not isinstance(parent_hash, bytes) or not parent_hash:
             return links
 
-        parent = _resolve_parent(parent_hash, ctx.content_store, getattr(ctx, "included", None))
+        parent = _resolve_parent(parent_hash, _link_store(ctx), getattr(ctx, "included", None))
         if parent is None:
             return None
         current = parent

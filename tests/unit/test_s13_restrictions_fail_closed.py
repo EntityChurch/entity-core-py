@@ -74,6 +74,42 @@ def test_an_unknown_caveat_key_denies_the_link():
     assert "does not understand" in reason
 
 
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "caveats",
+    [
+        {"no_delegation": 1},
+        {"no_delegation": "true"},
+        {"max_delegation_depth": -1},
+        {"max_delegation_depth": True},
+        {"max_delegation_depth": "3"},
+        {"max_delegation_ttl": 1.5},
+        5,
+        [True],
+        "no_delegation",
+    ],
+)
+def test_a_mistyped_caveat_or_container_denies_the_link(caveats):
+    """F1 (post-0.8.3.41 -C, §5.7): not understood → the link is denied.
+
+    ⛔ `{no_delegation: 1}` delegated here (go `-30-d` F1-a, `200`):
+    `is True` against `1` is false, the one reading that widens.
+    """
+    assert unreadable_caveat_container({"delegation_caveats": caveats}) is not None
+
+
+@pytest.mark.parametrize(
+    "caveats",
+    [None, {}, {"no_delegation": False}, {"max_delegation_depth": 0},
+     {"max_delegation_ttl": 60_000}, {"no_delegation": None}],
+)
+def test_a_well_typed_caveat_container_is_read(caveats):
+    """F1's control: `{no_delegation: false}` verifies; a null caveat is absent."""
+    assert unreadable_caveat_container({"delegation_caveats": caveats}) is None
+
+
 def test_a_leaf_with_an_unknown_caveat_is_denied_by_the_chain_walk():
     """The regression the split exists for, through the real walk.
 
@@ -289,12 +325,14 @@ def test_the_dispatcher_always_resolves_declarations():
     from entity_core.peer import peer as peer_module
 
     source = inspect.getsource(peer_module)
-    calls = source.count("check_handler_scope(")
+    # F8 (post-0.8.3.41 -C): `check_grant_covers` (`check_resource_scope`)
+    # reads grant entries too, so its dispatch sites are counted with these.
+    calls = source.count("check_handler_scope(") + source.count("check_resource_scope(")
     passed = source.count("declared_constraint_keys=")
     assert calls == passed, (
-        f"{calls} `check_handler_scope` call(s) in peer.py and only {passed} "
-        "pass `declared_constraint_keys`; a dispatch site that omits it runs "
-        "S-13's constraint arm switched off"
+        f"{calls} `check_handler_scope`/`check_resource_scope` call(s) in "
+        f"peer.py and {passed} pass `declared_constraint_keys`; a dispatch site "
+        "that omits it runs S-13's constraint arm switched off"
     )
 
 
@@ -486,4 +524,26 @@ def test_every_declared_constraint_key_states_whether_it_is_structured():
         "these declared constraint keys say nothing about their value's "
         "shape, so S-13's fail-closed rule cannot reach inside them: "
         f"{unclassified}"
+    )
+
+
+def test_check_path_permission_skips_an_entry_with_an_undeclared_constraint():
+    """F8 (post-0.8.3.41 -C, §5.6/§6.3): the skip binds at every reader of a
+    grant entry for a handler — `check_path_permission` and through it every
+    listing. ⛔ It bound only at `check_handler_scope`, so a listing showed a
+    path only the constrained entry covered (go `-30-d` F8-a)."""
+    from entity_core.capability.checking import check_path_permission
+
+    cap = {"grants": [{
+        "handlers": {"include": ["system/tree"]},
+        "resources": {"include": ["app/p"]},
+        "operations": {"include": ["get"]},
+        "constraints": {"k": 1},
+    }]}
+    args = dict(local_peer_id="1" * 46, handler_pattern="system/tree")
+    assert not check_path_permission(
+        cap, "get", "app/p", declared_constraint_keys=frozenset(), **args,
+    )
+    assert check_path_permission(
+        cap, "get", "app/p", declared_constraint_keys=frozenset({"k"}), **args,
     )

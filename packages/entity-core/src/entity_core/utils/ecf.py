@@ -89,6 +89,11 @@ DIGEST_SIZES: dict[int, int] = {
     ALG_ECFV1_SHA512: 64,
 }
 
+#: ``ZERO_HASH`` `[MUST]` (post-`0.8.3.41` -A Z1, §1.2): ``0x00`` followed by 32
+#: zero bytes. Never a content hash; recognized by value wherever the text
+#: names it, before any format test, whatever formats the peer runs.
+ZERO_HASH: bytes = b"\x00" * 33
+
 # Human-readable algorithm names (for display/logging only)
 ALGORITHM_NAMES: dict[int, str] = {
     ALG_ECFV1_SHA256: "ecfv1-sha256",
@@ -839,6 +844,22 @@ def validate_hash(h: Hash) -> None:
     if len(h) < 1:
         raise ValueError("Hash too short")
 
+    # ⭐ **Malformed wins, whatever the code** (post-`0.8.3.41` -C G9, -B G4
+    # DRAFT 6, §4.11). A value that does not decode — a truncated or
+    # non-minimal varint, or a format code with no digest after it (`h'02'`)
+    # — is `400 invalid_request` before any question of which formats this
+    # peer runs. This tested the format first, so `h'02'` answered
+    # `unsupported_content_hash_format`: a claim about a format, made of bytes
+    # that named no hash.
+    from entity_core.utils.varint import decode_leb128
+
+    _code, varint_len = decode_leb128(bytes(h))
+    if len(h) <= varint_len:
+        raise ValueError(
+            "hash does not decode: a format code with no digest after it "
+            "(malformed wins over the format code, §4.11)"
+        )
+
     algorithm, digest_offset = decode_content_hash_format(bytes(h))
     digest = h[digest_offset:]
 
@@ -850,24 +871,50 @@ def validate_hash(h: Hash) -> None:
         )
 
 
-def is_zero_hash(h: object) -> bool:
-    """True for the reserved zero/empty hash sentinel.
+HASH_OK = "ok"
+HASH_MALFORMED = "malformed"
+HASH_UNSUPPORTED = "unsupported"
 
-    The zero hash is the all-zero (or empty) byte value — never a valid
-    content hash (a real hash carries a nonzero structure). It is the V7 §3.9
-    CAS-create sentinel (zero ``expected_hash`` ⇒ "expect path unbound"), the
-    bearer-cap zero-grantee marker, and the revision "full-closure base"
-    signal.
 
-    Note ``None`` (an absent value) is also treated as zero here; callers that
-    must distinguish "field omitted" (e.g. unconditional put) from "present and
-    zero" (CAS-create) MUST check presence before calling this.
+def hash_form(h: object) -> str:
+    """Judge a value read as a ``system/hash`` address, malformed first.
+
+    ``HASH_MALFORMED`` — not bytes, or does not decode (a truncated or
+    non-minimal varint, a format code with no digest), or a run format at
+    the wrong width. ``HASH_UNSUPPORTED`` — decodes, under a format code this
+    peer does not run, whatever its length. ``HASH_OK`` otherwise.
+
+    post-`0.8.3.41` -B G4 (DRAFT 6): an address under an unrun format is
+    refused **named** where it is resolved, never looked up or read as a
+    miss; and malformed wins over the code at every G4 site.
     """
-    if h is None:
-        return True
-    if isinstance(h, (bytes, bytearray)):
-        return len(h) == 0 or not any(h)
-    return False
+    if not isinstance(h, (bytes, bytearray)):
+        return HASH_MALFORMED
+    try:
+        validate_hash(bytes(h))
+    except UnsupportedContentHashFormatError:
+        return HASH_UNSUPPORTED
+    except ValueError:
+        return HASH_MALFORMED
+    return HASH_OK
+
+
+def is_zero_hash(h: object) -> bool:
+    """True for ``ZERO_HASH`` and nothing else (post-`0.8.3.41` -A Z1, §1.2).
+
+    ``ZERO_HASH`` is exactly the 33 bytes ``0x00 ‖ 0x00×32``. It is
+    recognized by value, before any test of the format code. **No other byte
+    string is the zero hash**: an empty value, a shorter or longer run of
+    zeros, or an all-zero digest under another format code is judged as any
+    other ``system/hash`` is at that site.
+
+    ⛔ This read *"empty, or all zeros of any length"*, and ``None`` as zero
+    too. Three spellings of one sentinel meant ``h''`` was CAS-create here and
+    ``400`` elsewhere (go `-29-c` Z-d). ``None`` is not a hash: a caller that
+    gives absence or null a meaning (``put``'s ``expected_hash``, revision's
+    ``base``) says so itself.
+    """
+    return isinstance(h, (bytes, bytearray)) and bytes(h) == ZERO_HASH
 
 
 def is_hash_ref(val: object) -> bool:

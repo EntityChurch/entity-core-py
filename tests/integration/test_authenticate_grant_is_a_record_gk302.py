@@ -137,3 +137,41 @@ def test_this_peer_sends_no_authenticate_grant() -> None:
         "which form, and the answer must become `{token}` — a bare record, "
         "never the envelope (NTS §2.8)"
     )
+
+
+# ---------------------------------------------------------------------------
+# post-0.8.3.41 -A: Z-h, Z-i (CSF-14) and Z-j (Z6's wire check)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_zero_hash_grant_token_establishes(server_peer) -> None:
+    """Z-h: `grant: {token: ZERO_HASH}` establishes; the grant confers nothing.
+
+    ⛔ This peer refused it `400 invalid_request` (go `-29-c` §4,
+    `session_zero_authenticate_grant_token_establishes`). Nothing at
+    `authenticate` resolves `token` (§4.4), so a well-formed hash naming
+    nothing is refused nowhere (arch CSF-14).
+    """
+    from entity_core.utils.ecf import ZERO_HASH
+
+    status, code = await _authenticate_with_grant({"token": ZERO_HASH})
+    assert status == 200, (status, code)
+
+
+@pytest.mark.asyncio
+async def test_an_empty_hash_formats_declaration_intersects_nothing(server_peer) -> None:
+    """Z-j: `hash_formats: []` is a present value, never the absent default.
+
+    ⛔ `or ["ecfv1-sha256"]` read `[]` as absent and established (go `-30-d`
+    §3, `session_authenticate_empty_hash_formats_400_incompatible`).
+    """
+    status, code = await declare_over_the_wire("127.0.0.1", PORT, hash_formats=[])
+    assert (status, code) == (400, "incompatible_hash_format"), (status, code)
+
+
+@pytest.mark.asyncio
+async def test_an_empty_key_types_declaration_intersects_nothing(server_peer) -> None:
+    """Z-j: `key_types: []` → `400 unsupported_key_type` (§4.7 step 7)."""
+    status, code = await declare_over_the_wire("127.0.0.1", PORT, key_types=[])
+    assert (status, code) == (400, "unsupported_key_type"), (status, code)

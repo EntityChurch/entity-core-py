@@ -126,7 +126,6 @@ from entity_handlers._chain_proof import (
     persist_chain_proof,
     register_reliance_once,
     release_chain_proof,
-    request_entity,
 )
 from entity_handlers._common import (
     at_a_callers_request,
@@ -617,9 +616,7 @@ async def _handle_install(
     # as an instance of L1, and L2 makes the refusal the not-held answer, at
     # the same step. Arch A-67 §4 row *CONTINUATION §1.1, §3.2 step 4*.
     #
-    # The chain walk below still resolves parents through `request_entity`
-    # (store fallback included) — that is A-67 §13.2's placeholder row
-    # *"install's chain resolver"*, not this one.
+    # The chain walk below reads the request's view alone too (G7).
     cap_entity = _carried_dispatch_capability(ctx, dispatch_capability)
     if cap_entity is None:
         return _error_response(
@@ -638,8 +635,15 @@ async def _handle_install(
             "Writer identity not available for chain check",
         )
 
+    # ⭐ **The embedded capability's chain is what the request carries**
+    # (post-`0.8.3.41` -B G7 DRAFT 6, the extension proposal's E2). This
+    # walked `request_entity` — the view, then the store — so a `parent` P
+    # this peer held answered `403 embedded_cap_unauthorized` and one it did
+    # not `404 chain_unreachable`: whether the peer holds a chain under any
+    # hash the installer names (go `-30-d` G7-c). A second install carries
+    # its chain again.
     def _chain_lookup(h: Hash) -> dict[str, Any] | None:
-        ent = request_entity(ctx, h)
+        ent = ctx.resolve_supplied(h)
         return ent.to_dict() if ent is not None else None
 
     # Unified R1 check (PROPOSAL-UNIFIED-CHAIN-WALK-PRIMITIVE §3.2). One
@@ -666,7 +670,7 @@ async def _handle_install(
         return _error_response(
             404,
             "chain_unreachable",
-            "dispatch_capability authority chain incomplete in envelope and content store",
+            "dispatch_capability authority chain incomplete in the request's included",
         )
     if not auth.found:
         return _error_response(

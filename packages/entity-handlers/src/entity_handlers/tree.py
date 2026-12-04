@@ -33,7 +33,13 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.types.deletion_marker import is_deletion_marker
-from entity_core.utils.ecf import Hash, hash_to_display, is_zero_hash
+from entity_core.utils.ecf import (
+    Hash,
+    UnsupportedContentHashFormatError,
+    hash_to_display,
+    is_zero_hash,
+    validate_hash,
+)
 from entity_core.utils.path import validate_path_chars
 from entity_handlers._common import at_a_callers_request as _at_a_callers_request
 from entity_handlers._common import caller_authority_refusal as _caller_authority_refusal
@@ -297,6 +303,15 @@ async def _handle_get(
     mode = params.get("mode", "entity")
     limit = params.get("limit")
     offset = params.get("offset", 0)
+    # A present `mode` outside `"entity" | "hash"` — `""` included — is not a
+    # value the field defines, so it is not the default either (post-
+    # `0.8.3.41` -A Z6). `400 invalid_params`, as rust reads it (rust `-30-c`
+    # §2; A-30c-2 asks arch to say so). It was served as `"entity"`.
+    if mode not in ("entity", "hash"):
+        return _error_response(
+            400, "invalid_params",
+            f"get mode {mode!r} is not one of \"entity\" | \"hash\" (§3.9)",
+        )
 
     # §5.4's third ruled consumer (0.8.2.20) — a path that canonicalizes to
     # NEVER_MATCH MUST NOT be resolved against the tree. Structural, so it
@@ -642,6 +657,9 @@ async def _handle_put(
     else:
         request_path = params.get("path", "")
     entity_data = params.get("entity")
+    # The key's PRESENCE decides whether the put is conditional (post-`0.8.3.41`
+    # -A Z2, §3.9): a present null is CAS-create, never absent (§1.3).
+    cas_present = "expected_hash" in params
     expected_hash = params.get("expected_hash")
 
     # V7 §1.4 / v7.72 §9.5a CORE-TREE-PATH-FLEX-1: reject control characters
@@ -723,17 +741,45 @@ async def _handle_put(
                     f"for the universal tree); got {tc_prefix!r}",
                 )
 
-    # CAS check (V7 §3.9, three cases; the zero-hash case is v7.50 CAS-create).
-    # Applies to both write and remove. ABSENT (None) → unconditional.
-    if expected_hash is not None:
+    # CAS check (§3.9 as post-`0.8.3.41` -A Z2 states it). The key's presence
+    # decides: ABSENT → unconditional; `ZERO_HASH` or null → CAS-create; any
+    # other well-formed `system/hash` → CAS-replace; anything else → 400.
+    #
+    # ⛔ **A present null was read as absent, so it overwrote** (go `-29-c`
+    # Z-c: `200`, the binding moved). It is the input the normative mirror
+    # recipe sends on every created event — a `select` that misses yields
+    # null (EXTENSION-CONTINUATION §2.2) — so the recipe's bootstrap was the
+    # lost update CAS-create exists to prevent. And `h''`, `h'00'` and
+    # `0x00‖0x00×31` were CAS-create here (zeros of any length), `409` or
+    # `400` elsewhere (Z-d): one sentinel, one spelling (Z1).
+    if cas_present:
+        if expected_hash is None or is_zero_hash(expected_hash):
+            cas_create = True
+        else:
+            cas_create = False
+            # Judged as §4.11 judges a hash, malformed wins: one that does
+            # not decode or has the wrong width is `params.data`'s fault,
+            # `400 invalid_params` (§5.2); a format this peer does not run is
+            # `400 unsupported_content_hash_format`, whatever its length.
+            if not isinstance(expected_hash, (bytes, bytearray)):
+                return _error_response(
+                    400, "invalid_params",
+                    f"expected_hash is {type(expected_hash).__name__}, not a "
+                    "system/hash (§3.9)",
+                )
+            try:
+                validate_hash(bytes(expected_hash))
+            except UnsupportedContentHashFormatError as exc:
+                return _error_response(400, "unsupported_content_hash_format", str(exc))
+            except ValueError as exc:
+                return _error_response(
+                    400, "invalid_params",
+                    f"expected_hash is not a well-formed system/hash (§3.9): {exc}",
+                )
+            expected_hash = bytes(expected_hash)
         current_hash = ctx.emit_pathway.entity_tree.get(full_uri)
-        if is_zero_hash(expected_hash):
-            # CAS-create: the zero hash means "expect the path unbound". Succeed
-            # only if currently unbound; a binding already present → 409. This is
-            # what lets the mirror recipe bootstrap a fresh path from a created
-            # event (previous_hash zero/absent → expected_hash zero) as a clean
-            # create instead of an unconditional overwrite (EXTENSION-SUBSCRIPTION
-            # §2.2 mirror recipe).
+        if cas_create:
+            # CAS-create: succeed only if the path is unbound (§3.9).
             if current_hash is not None:
                 return _error_response(
                     409,
@@ -932,9 +978,11 @@ def _get_tree(ctx: HandlerContext, tree_id: str | None) -> EntityTree | None:
     Returns:
         The EntityTree if found, None if tree_id specified but not found.
     """
-    if not tree_id:
+    # Only ABSENT names the default tree: a present `""` is a value (post-
+    # `0.8.3.41` -A Z6), and no tree is registered under it.
+    if tree_id is None:
         return ctx.emit_pathway.entity_tree
-    if ctx.tree_registry:
+    if ctx.tree_registry and tree_id:
         return ctx.tree_registry.get(tree_id)
     return None
 

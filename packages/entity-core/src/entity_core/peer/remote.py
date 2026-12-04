@@ -131,6 +131,24 @@ class RemoteEndpoint(Protocol):
     async def aclose(self) -> None: ...
 
 
+#: The dialer's establishment bound: from starting a dial to a verified
+#: `authenticate` response — connect, the channel, the responder's first frame
+#: and the `authenticate` exchange (rust `-30-b` §5, recommended 10 s, A-30b-1
+#: asks arch to write it; mirrors §4.10(f)'s responder bound).
+DIAL_ESTABLISH_TIMEOUT_S: float = 10.0
+
+
+async def _bounded(attempt: Any) -> Any:
+    """One establishment attempt, failed at :data:`DIAL_ESTABLISH_TIMEOUT_S`."""
+    try:
+        return await asyncio.wait_for(attempt, DIAL_ESTABLISH_TIMEOUT_S)
+    except TimeoutError as exc:
+        raise ConnectionError(
+            f"the dial did not establish within {DIAL_ESTABLISH_TIMEOUT_S:g}s "
+            "(connect, channel and authenticate)"
+        ) from exc
+
+
 class RemoteConnectionPool:
     """Manages outbound connections to remote peers.
 
@@ -164,6 +182,10 @@ class RemoteConnectionPool:
         self._emit_pathway = emit_pathway
         self._connections: dict[str, RemoteEndpoint] = {}
         self._lock = asyncio.Lock()
+        #: One in-flight dial per peer, its outcome shared (K-73).
+        self._dials: dict[str, asyncio.Future] = {}
+        #: Teardowns in flight, held so none is collected mid-close.
+        self._closing: set[asyncio.Task] = set()
         # §5 keepalive: one loop task per pooled outbound connection
         # (outbound is what liveness tracks). MUST per §12.1 — app-level,
         # never disabled because a transport carries its own ping (§5.1).
@@ -230,83 +252,115 @@ class RemoteConnectionPool:
         """
         if peer_id in self._connections:
             return self._connections[peer_id]
-
-        async with self._lock:
-            if peer_id in self._connections:
-                return self._connections[peer_id]
-
-            candidates = self._list_profile_candidates(peer_id)
-            if not candidates:
-                raise ConnectionError(
-                    f"No live transport profile for peer {peer_id}. "
-                    f"Register a tcp or http profile under "
-                    f"system/peer/transport/<peer_id_hex>/<profile_id> "
-                    f"(V7 v7.64 §1.4 — hex of the peer's `system/peer` "
-                    f"content_hash)."
-                )
-
-            from entity_core.peer.connection import Connection
-            from entity_core.peer.http_client import HttpConnection
-
-            failures: list[str] = []
-            for profile_id, transport_type, url, channel in candidates:
-                logger.debug(
-                    "Dialing remote peer %s via %s/%s at %s over %s",
-                    peer_id[:16], transport_type, profile_id, url, channel,
-                )
-                try:
-                    if transport_type == "tcp":
-                        host, port = _parse_tcp_endpoint_url(url)
-                        endpoint: RemoteEndpoint = await Connection.connect(
-                            host, port, self._keypair, expected_peer_id=peer_id,
-                            established_via_rendezvous_key=(
-                                established_via_rendezvous_key
-                            ),
-                            # §6.5 (0.8.2.19): every envelope this connection
-                            # receives — the handshake's two responses and
-                            # every EXECUTE_RESPONSE after them — is ingested
-                            # into OUR store. The dialer is the side that has
-                            # one; a bare Connection has nowhere to bind.
-                            envelope_ingest=self.envelope_ingest,
-                            grant_for=self.grant_for,
-                            # §4.0a (S-26): the binding the ADDRESS names.
-                            # Passing it is the whole of the fix; the value
-                            # was already resolved where the profile was read.
-                            channel=channel,
-                        )
-                    elif transport_type == "http":
-                        endpoint = await HttpConnection.connect(
-                            url, self._keypair, expected_peer_id=peer_id,
-                            envelope_ingest=self.envelope_ingest,
-                        )
-                    else:
-                        failures.append(
-                            f"{profile_id}({transport_type}): unsupported transport"
-                        )
-                        continue
-                except Exception as e:
-                    failures.append(f"{profile_id}({transport_type} {url}): {e}")
-                    continue
-
-                if self.on_dialed is not None:
-                    await self.on_dialed(endpoint)
-
-                self._connections[peer_id] = endpoint
-                logger.debug(
-                    "Connected to remote peer %s via %s/%s",
-                    peer_id[:16], transport_type, profile_id,
-                )
-                self._persist_session(endpoint)
-                # Amendment 12 §A3: `connected` on establish (dialer end;
-                # the responder end writes its own at authenticate-complete).
-                self._write_connected(endpoint, transport_type, url)
-                self._start_keepalive(peer_id, endpoint)
-                return endpoint
-
-            raise ConnectionError(
-                f"Failed to connect to peer {peer_id} on any live profile: "
-                + "; ".join(failures)
+        # ⛔ **K-73 (rust `-30-b` §3, P-30b-1): one silent counterpart held
+        # every new dial.** A pool-wide lock was held across the whole
+        # candidate walk and handshake, none of which had a deadline, so a
+        # counterpart that accepted and went silent blocked dials to EVERY
+        # peer, forever, and each queued caller then redialed in turn. Now one
+        # dial is in flight per peer, every caller waiting on it shares its
+        # outcome, and each attempt is bounded (`DIAL_ESTABLISH_TIMEOUT_S`).
+        pending = self._dials.get(peer_id)
+        if pending is None:
+            pending = asyncio.ensure_future(
+                self._dial(peer_id, established_via_rendezvous_key),
             )
+            self._dials[peer_id] = pending
+
+            def _done(fut: asyncio.Future, key: str = peer_id) -> None:
+                if self._dials.get(key) is fut:
+                    del self._dials[key]
+                if not fut.cancelled():
+                    fut.exception()  # retrieved here; every waiter re-raises it
+
+            pending.add_done_callback(_done)
+        return await asyncio.shield(pending)
+
+    async def _dial(
+        self, peer_id: str, established_via_rendezvous_key: bool,
+    ) -> RemoteEndpoint:
+        """Walk ``peer_id``'s profile candidates once — the single flight."""
+        if peer_id in self._connections:
+            return self._connections[peer_id]
+
+        candidates = self._list_profile_candidates(peer_id)
+        if not candidates:
+            raise ConnectionError(
+                f"No live transport profile for peer {peer_id}. "
+                f"Register a tcp or http profile under "
+                f"system/peer/transport/<peer_id_hex>/<profile_id> "
+                f"(V7 v7.64 §1.4 — hex of the peer's `system/peer` "
+                f"content_hash)."
+            )
+
+        from entity_core.peer.connection import Connection
+        from entity_core.peer.http_client import HttpConnection
+
+        failures: list[str] = []
+        for profile_id, transport_type, url, channel in candidates:
+            logger.debug(
+                "Dialing remote peer %s via %s/%s at %s over %s",
+                peer_id[:16], transport_type, profile_id, url, channel,
+            )
+            try:
+                if transport_type == "tcp":
+                    host, port = _parse_tcp_endpoint_url(url)
+                    endpoint: RemoteEndpoint = await _bounded(Connection.connect(
+                        host, port, self._keypair, expected_peer_id=peer_id,
+                        established_via_rendezvous_key=(
+                            established_via_rendezvous_key
+                        ),
+                        # §6.5 (0.8.2.19): every envelope this connection
+                        # receives — the handshake's two responses and
+                        # every EXECUTE_RESPONSE after them — is ingested
+                        # into OUR store. The dialer is the side that has
+                        # one; a bare Connection has nowhere to bind.
+                        envelope_ingest=self.envelope_ingest,
+                        grant_for=self.grant_for,
+                        # §4.0a (S-26): the binding the ADDRESS names.
+                        # Passing it is the whole of the fix; the value
+                        # was already resolved where the profile was read.
+                        channel=channel,
+                    ))
+                elif transport_type == "http":
+                    endpoint = await _bounded(HttpConnection.connect(
+                        url, self._keypair, expected_peer_id=peer_id,
+                        envelope_ingest=self.envelope_ingest,
+                    ))
+                else:
+                    failures.append(
+                        f"{profile_id}({transport_type}): unsupported transport"
+                    )
+                    continue
+            except Exception as e:
+                failures.append(f"{profile_id}({transport_type} {url}): {e}")
+                continue
+
+            if self.on_dialed is not None:
+                try:
+                    await self.on_dialed(endpoint)
+                except BaseException:
+                    # Not pooled, so nothing else would ever close it.
+                    closing = endpoint.close()
+                    if asyncio.iscoroutine(closing):
+                        await closing
+                    raise
+
+            self._connections[peer_id] = endpoint
+            logger.debug(
+                "Connected to remote peer %s via %s/%s",
+                peer_id[:16], transport_type, profile_id,
+            )
+            self._persist_session(endpoint)
+            # Amendment 12 §A3: `connected` on establish (dialer end;
+            # the responder end writes its own at authenticate-complete).
+            self._write_connected(endpoint, transport_type, url)
+            self._start_keepalive(peer_id, endpoint)
+            return endpoint
+
+        raise ConnectionError(
+            f"Failed to connect to peer {peer_id} on any live profile: "
+            + "; ".join(failures)
+        )
 
     def _persist_session(self, endpoint: "RemoteEndpoint") -> None:
         """Write the per-peer session entity locally after a successful dial.
@@ -405,8 +459,17 @@ class RemoteConnectionPool:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            # ⛔ No loop to send a `CLOSE` on — but the socket still closes
+            # (rust `-30-b` §3: it returned here and leaked the endpoint).
+            closing = bound.close()
+            if asyncio.iscoroutine(closing):
+                closing.close()  # an async close cannot run without a loop
             return True
-        loop.create_task(bound.aclose())
+        task = loop.create_task(bound.aclose())
+        # Hold a reference until it finishes, or the task may be collected
+        # mid-close.
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
         return True
 
     # --- Amendment 12 liveness slice (rungs 1-2) -------------------------
@@ -939,8 +1002,13 @@ class RemoteConnectionPool:
             # `Connection.connect`'s signature, and re-spelling it would make
             # two homes for one default.
             channel = entity.data.get("channel")
-            if not isinstance(channel, str) or not channel:
+            if channel is None:
                 channel = DEFAULT_CHANNEL
+            elif not isinstance(channel, str) or not channel:
+                # ⛔ A present `""` names no binding (post-`0.8.3.41` -A Z6):
+                # it is not absent, so it is not `ecs`, and no binding serves
+                # it — this profile is not dialed. It read as `ecs`.
+                continue
 
             profiles.append(
                 (effective_priority, profile_id, expected_suffix, url, channel)

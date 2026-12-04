@@ -1315,6 +1315,31 @@ async def _handle_configure(
     if refusal is not None:
         return refusal
     if at_a_callers_request:
+        # ⛔ **F2 (post-`0.8.3.41` -C, §6.2 `[MUST]`): `configure` is
+        # authorized on the path it writes**, `policy/{peer_pattern}` as
+        # written, whatever `EXECUTE.resource` carries. Nothing tied a
+        # configurer to an entry: a caller holding `configure` for `policy/X`
+        # wrote `policy/Y` (go `-30-d` F2-b, `200`), `default` and the
+        # owner's entry included, and `grants: []` withdrew that peer's
+        # policy. After classification's 400s (a refused pattern names no
+        # path), before rule 1's `scope_exceeds_authority`. The same test
+        # `revoke` runs on its marker.
+        from entity_core.capability.checking import check_path_permission
+
+        policy_path = _policy_path_for(peer_pattern)
+        if not check_path_permission(
+            caller_cap,
+            operation="configure",
+            path=policy_path,
+            local_peer_id=ctx.local_peer_id,
+            handler_pattern=CAPABILITY_HANDLER_PATTERN,
+            granter_peer_id=ctx.caller_capability_granter_peer_id,
+        ):
+            return _error(
+                403, "capability_denied",
+                f"the caller's capability does not cover {policy_path}, the "
+                "policy entry this configure would write (§6.2)",
+            )
         # §5.5a surface 4 (X-12, E6): the entry in OUR frame — every later
         # handshake re-mints from it here — and the presented capability in
         # its granter's. Reading both in the granter's frame admitted a

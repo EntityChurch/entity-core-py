@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from entity_core.peer.builder import _BuilderState
     from entity_core.peer.extensions import Extension
 from entity_core.channel import DEFAULT_CHANNEL
+from entity_core.channel.noise import NoiseError
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
     ADVERTISED_PROTOCOLS,
@@ -538,7 +539,11 @@ def _serve_bound_grants(registered: Any) -> list[dict[str, Any]] | None:
     invent one.
     """
     max_scope = getattr(registered, "max_scope", None)
-    if not max_scope:
+    # ⛔ **`[]` is a present value: the handler serves no one** (post-
+    # `0.8.3.41` -A Z6, §1.3; Z6's own example). `if not max_scope` read it as
+    # absent, and absent is *"the handler's own grant is the bound"* (§3.7) —
+    # widening a handler that declared it serves nothing to its whole grant.
+    if max_scope is None:
         return None
     return [g.to_dict() if hasattr(g, "to_dict") else g for g in max_scope]
 
@@ -704,6 +709,13 @@ class PeerConnectionState:
     #: responder that never received any look identical from every
     #: instrument there is.
     discarded_response_frames: int = 0
+    #: ⭐ **§4.0 / G1: this session ends with NO byte, not a `CLOSE`.** Set
+    #: where a message failed protection or was malformed on an established
+    #: session; before establishment no `CLOSE` is sent at all (post-
+    #: `0.8.3.41` -B G1 DRAFT 6). ⛔ The `finally` below sent a protected
+    #: `CLOSE` (19 bytes) on every exit, so every *"no byte"* arm logged
+    #: *"no byte is sent"* and sent one (go `-29-c` §4, `-30-d` G1).
+    end_without_byte: bool = False
     #: The retention of the connection grant this handshake minted, released
     #: when the connection ends (companion item 6: *"an extension that
     #: declares a retention names the event that ends it"*). `keep` refuses a
@@ -4203,6 +4215,7 @@ class Peer:
                         "message exc=%s msg=%s — §4.0: no byte is sent",
                         who, type(exc).__name__, exc,
                     )
+                    conn_state.end_without_byte = True
                     break
                 except asyncio.IncompleteReadError:
                     who = (
@@ -4215,6 +4228,17 @@ class Peer:
                     )
                     break
                 except asyncio.CancelledError:
+                    break
+                except NoiseError as exc:
+                    # §4.0: a message that fails protection (a tampered AEAD
+                    # tag) ends the session with no byte — no coded refusal,
+                    # no `CLOSE` (go `-29-c` §4,
+                    # `session_tampered_transport_ends_session`).
+                    logger.info(
+                        "[conn-close] reason=failed_protection exc=%s — §4.0: "
+                        "no byte is sent", exc,
+                    )
+                    conn_state.end_without_byte = True
                     break
                 except Exception as e:
                     who = (
@@ -4267,11 +4291,21 @@ class Peer:
                     # Gap B's own point is kept in the log line above, where a
                     # validator can still read what was refused.
                     if not conn_state.connect.is_complete:
+                        # G1 (post-`0.8.3.41` -B DRAFT 5/6): an `authenticate`
+                        # that fails a §4.11 cause is §4.7 step 1's coded
+                        # refusal — so the dialer can correct its handshake;
+                        # every other frame ends with no byte. A frame refused
+                        # for its size or depth is judged before its `uri`
+                        # can be read (`recv_envelope` never tags it), so it
+                        # is never answered (DRAFT 6).
+                        # ⛔ This answered none of them (go `-30-d` G1-c: EOF).
+                        if getattr(e, "names_authenticate", False):
+                            await self._emit_decode_refusal(writer, conn_state, e)
                         logger.info(
                             "[conn-close] peer=%s reason=pre_admission_before_"
-                            "establishment — §4.11 owes no frame before the "
-                            "session is established (§4.2)", who,
+                            "establishment — G1: no further byte", who,
                         )
+                        conn_state.end_without_byte = True
                         break
                     # ⭐ **A RESPONSE THAT FAILS THE BOUNDARY IS DISCARDED,
                     # NEVER ANSWERED** (§3.3, §6.5; 0.8.3.27 F125).
@@ -4350,6 +4384,20 @@ class Peer:
                 # reject, not a broken pipe).
                 try:
                     msg_type = envelope.root.get("type", "")
+
+                    # ⛔ **G1 (post-`0.8.3.41` -B DRAFT 5/6): before
+                    # establishment only an EXECUTE can be an `authenticate`,
+                    # so any other root ends the session with no byte — and
+                    # nothing it carries is ingested.** An EXECUTE_RESPONSE
+                    # root was logged and the session KEPT, after its
+                    # `included` had been stored (go `-30-d` G1-b).
+                    if not conn_state.connect.is_complete and msg_type != Execute.TYPE:
+                        logger.info(
+                            "[conn-close] reason=pre_establishment_non_execute "
+                            "root=%s — G1: no byte is sent", msg_type,
+                        )
+                        conn_state.end_without_byte = True
+                        break
 
                     # ⭐ **An inbound EXECUTE is NOT ingested here any more**
                     # (rev 7 R-1). Its `included` is request-scoped until
@@ -4685,10 +4733,9 @@ class Peer:
                             "[conn-rx] peer=%s rejecting unknown root type=%s "
                             "(staying open)", who, msg_type,
                         )
-                        data = envelope.root.get("data", {})
-                        request_id = data.get("request_id", "") if isinstance(
-                            data, dict,
-                        ) else ""
+                        # G2 (post-`0.8.3.41` -B): the id read, if it is
+                        # text; otherwise `""`.
+                        request_id = readable_request_id(envelope.root.get("data"))
                         response = ExecuteResponse.bad_request(
                             request_id=request_id,
                             message=f"unknown message type: {msg_type!r}",
@@ -4796,7 +4843,12 @@ class Peer:
             # rule is about: `CLOSE` says *"I hold no admitted, unanswered
             # request"*, and sending it before those tasks finish would be a
             # false statement with their responses still to come.
-            if isinstance(writer, SessionStream) and not writer.close_sent:
+            if (
+                isinstance(writer, SessionStream)
+                and not writer.close_sent
+                and conn_state.connect.is_complete
+                and not conn_state.end_without_byte
+            ):
                 try:
                     await writer.send_close()
                 except Exception as close_err:  # noqa: BLE001
@@ -4947,9 +4999,8 @@ class Peer:
             root = envelope.root if isinstance(envelope.root, dict) else {}
             if root.get("type") != Execute.TYPE:
                 return
-            request_id = root.get("data", {}).get("request_id", "") if isinstance(
-                root.get("data"), dict
-            ) else ""
+            # G2: a non-text `request_id` is answered with `""`.
+            request_id = readable_request_id(root.get("data"))
             # §3a / DRAFT 6: **the envelope's name**, set at admission and
             # nowhere else. Not the root's hash — F117's reading, withdrawn —
             # because a name that does not cover `included` lets a broken copy
@@ -7063,6 +7114,27 @@ class Peer:
         the caller fails the mint rather than deliver a second live token.
         """
         from entity_core.capability.revocation import write_revocation_marker
+
+        previous_hash = self._replaced_handshake_token(
+            remote_identity_hash, new_token_hash,
+        )
+        if previous_hash is None or not remote_identity_hash:
+            return None
+        write_revocation_marker(
+            self.emit_pathway, previous_hash,
+            emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
+        )
+        logger.debug(
+            "[-P] revoked the handshake token %s replaced for %s",
+            previous_hash.hex()[:16], remote_identity_hash.hex()[:16],
+        )
+        return previous_hash
+
+    def _replaced_handshake_token(
+        self, remote_identity_hash: bytes | None, new_token_hash: bytes,
+    ) -> bytes | None:
+        """The live handshake token a fresh mint for this identity replaces,
+        as the slot names it now — or ``None``. Reads only; writes nothing."""
         from entity_core.capability.temporal import temporal_validity
         from entity_core.utils.ecf import hash_equals
 
@@ -7079,20 +7151,11 @@ class Peer:
             return None
         if self._capability_hash_is_revoked(previous_hash):
             return None
-        now = int(time.time() * 1000)
-        ok, reason = temporal_validity(previous.data or {}, now)
+        ok, reason = temporal_validity(previous.data or {}, int(time.time() * 1000))
         if not ok and reason in ("expired", "empty_interval"):
             # An ended token is already outside every withdrawal; a marker
             # would only be a record nobody reads.
             return None
-        write_revocation_marker(
-            self.emit_pathway, previous_hash,
-            emit_ctx=EmitContext.bootstrap(), revoked_at=now,
-        )
-        logger.debug(
-            "[-P] revoked the handshake token %s replaced for %s",
-            previous_hash.hex()[:16], remote_identity_hash.hex()[:16],
-        )
         return previous_hash
 
     def _record_handshake_token(
@@ -7126,18 +7189,33 @@ class Peer:
         or if a mint site writes the slot itself.
 
         Raises :class:`RevocationMarkerError` or :class:`SessionWriteRefusedError`;
-        the caller delivers nothing. On a refused slot write the fresh token is
-        revoked too, because a token the slot does not name is one a withdrawal
-        cannot find.
-        """
-        from entity_core.capability.revocation import (
-            RevocationMarkerError,
-            write_revocation_marker,
-        )
+        the caller delivers nothing, and the granter is left as it was.
 
-        self._revoke_replaced_handshake_token(
-            remote_identity_hash, token.compute_hash(),
+        ⭐ **"In the same step" is both or neither** (arch `-29-h` K-29b-2,
+        relayed in go `-29-c` §2; core §4.2). If the slot write or the
+        revocation fails, no fresh record stays bound and no earlier token is
+        revoked. ⛔ **This revoked the replaced token FIRST**, so a refused
+        slot write left the remote's live token revoked (a refused `renew`
+        changed the remote's authority), and the fresh token's issuance
+        record stayed bound — a recorded, unexpired, unrevoked token is one
+        the granter MAY return later; it got a marker instead. Now: read the
+        replaced token, snapshot the slot, write the slot, revoke the replaced
+        token LAST, and put the snapshot back on any failure.
+        """
+        from entity_core.capability.issuance import issuance_record_path
+        from entity_core.capability.revocation import write_revocation_marker
+        from entity_core.peer.session_entity import session_path
+
+        tree = self.entity_tree
+        token_hash = token.compute_hash()
+        replaced = self._replaced_handshake_token(remote_identity_hash, token_hash)
+        slot_uri = (
+            tree.normalize_uri(session_path(remote_identity_hash))
+            if remote_identity_hash else None
         )
+        slot_before = tree.get(slot_uri) if slot_uri is not None else None
+        record_uri = tree.normalize_uri(issuance_record_path(token_hash))
+
         try:
             write_session(
                 self.emit_pathway,
@@ -7148,19 +7226,26 @@ class Peer:
                 remote_public_key=remote_public_key,
                 minted_capability=(token, []),
             )
-        except SessionWriteRefusedError:
-            try:
+            if replaced is not None:
                 write_revocation_marker(
-                    self.emit_pathway, token.compute_hash(),
+                    self.emit_pathway, replaced,
                     emit_ctx=EmitContext.bootstrap(),
                     revoked_at=int(time.time() * 1000),
                 )
-            except RevocationMarkerError as exc:
-                logger.warning(
-                    "B1: the slot write was refused and the undelivered "
-                    "token %s could not be revoked either: %s",
-                    token.compute_hash().hex()[:16], exc,
+                logger.debug(
+                    "[-P] revoked the handshake token %s replaced for %s",
+                    replaced.hex()[:16], (remote_identity_hash or b"").hex()[:16],
                 )
+        except BaseException:
+            # Put back what this mint wrote: the slot as it stood, and no
+            # record of the token that was never delivered.
+            if slot_uri is not None:
+                if slot_before is None:
+                    tree.remove(slot_uri)
+                else:
+                    tree.set(slot_uri, slot_before)
+            if tree.get(record_uri) is not None:
+                tree.remove(record_uri)
             raise
 
     def _reusable_handshake_token(
@@ -7540,6 +7625,7 @@ class Peer:
             ) or NEVER_MATCH,
             target_peer=target_peer,
             relax_peers=relax_peers,
+            declared_constraint_keys=self._declared_constraint_keys(handler_path),
         ):
             return _DispatchDenied(
                 403,
@@ -7600,6 +7686,7 @@ class Peer:
             ) or NEVER_MATCH,
             target_peer=target_peer,
             relax_peers=True,
+            declared_constraint_keys=self._declared_constraint_keys(handler_path),
         ):
             return False
         return True
@@ -7854,7 +7941,10 @@ class Peer:
             return bool(decide(peer_id))
 
         try:
-            conn = await Connection.connect(
+            # Bounded like every dial road (rust `-30-b` §3: this one was not).
+            from entity_core.peer.remote import _bounded
+
+            conn = await _bounded(Connection.connect(
                 host, port, self.keypair,
                 accept_identity=_accept,
                 envelope_ingest=self.ingest_received_envelope,
@@ -7862,7 +7952,7 @@ class Peer:
                 # what this peer would hand the other were it dialed by it,
                 # and the one slot per remote makes a repeat dial reuse it.
                 grant_for=self._dial_grant_for,
-            )
+            ))
         except DiscoveryDialRefusedError as refused:
             return refused.peer_id, False
         conn.close()
@@ -8767,67 +8857,33 @@ class Peer:
             entity_tree=self.entity_tree,
             content_store=self.content_store,
             included=included_by_hash,
+            # G7 (post-`0.8.3.41` -B DRAFT 6): `is_revoked` walks the links
+            # the request carries; only the markers come from this peer.
+            chain_from_request_only=True,
             # ⚠ **No `any_key_revoked` and no key cache** — S-9 is withdrawn
             # (revision 12). S-7's chain walk now asks exactly one question
             # per link: *"is there a marker at
             # `system/capability/revocations/{hex(h)}`"*. Markers are the only
             # revocation authority, and a key is no longer a revocable thing.
         )
-        # ⛔ **THE CHAIN WALK READ THE ENVELOPE ONLY, SO A PARENT THIS PEER
-        # HOLDS WAS "NOT FOUND".** `verify_request_integrity` falls back to
-        # `envelope.find_included` when given no lookup, and nothing passed
-        # one — so a presented capability whose `parent` is **this peer's own
-        # minted connect grant** was refused `403 capability_denied` with
-        # *"Parent capability not found"*, naming a hash sitting in this
-        # peer's content store.
+        # ⭐ **A request's chain is what it carries, and nothing else**
+        # (post-`0.8.3.41` -B G7, DRAFT 5/6; §6.5 *"a capability that is not
+        # carried and is named only by hash is not presented"*, §6.8 *"that
+        # the content store holds it admits it for no one"*). Links, the
+        # `system/peer` of every granter, signer and grantee, and the
+        # signatures over the links are read from `included` alone.
         #
-        # ⚠ **Every delegated sub-dispatch from a client is that shape**, and
-        # the gate's new `signature_keep_released_at_its_end_event` row is
-        # what surfaced it: it mints a child under the connection grant and
-        # presents it, and the peer could not resolve the parent it minted
-        # itself. The row reported *"install under the delegated link answered
-        # 403/capability_denied — the release below is unattributable"*, i.e.
-        # a retention row failing on an authorization defect one layer down.
-        #
-        # ⚠ **This is not the fail-open of the same seam.** The one that
-        # failed open was a *granter* that stopped resolving and **defaulted
-        # to this peer** (`-08-a` §4.2) — a substitution. This resolves a
-        # **content-addressed** link by its hash and substitutes nothing: the
-        # parent is whatever that hash names, and every link's signature,
-        # attenuation and validity are still checked. The order is the request's
-        # view **first**, so a caller's own carried link always wins over
-        # anything the peer happens to hold under the same hash — which,
-        # being content-addressed, is the same bytes anyway.
-        #
-        # ⛔ **CAPABILITIES ONLY, and that restriction is load-bearing.**
-        # `verify_capability_chain` hands this one lookup both the chain's
-        # *parents* and each level's *granter identity*. Open to every type,
-        # it recovered a `system/peer` the envelope was carrying — and
-        # `test_miskeyed_resolved_included_census_1_8` caught it: substituting
-        # the depth-0 granter identity went from `403 chain invalid: Granter
-        # identity` to `200`, because the peer quietly repaired a forged
-        # envelope out of its own store. **An identity is the caller's to
-        # carry; only an ancestor capability is this peer's to supply**, and a
-        # parent is the one thing a client provably cannot hold — the connect
-        # grant was minted for it, one layer above what it presents.
+        # ⛔ **This fell back to the store for any `system/capability/*`**,
+        # so that a client could present a child of the connect grant this
+        # peer minted it without carrying the grant. The cost was a store
+        # probe from a name: an unsigned leaf granted to the caller, whose
+        # `parent` is any hash P, made collection walk the store from P —
+        # `400 chain_depth_exceeded` when this peer held a chain 64+ deep
+        # under P, `403` otherwise (go `-30-d` G7-b). The sender is obliged
+        # to carry its chain (§5.8), and a holder keeps its links' signatures
+        # to bundle them (§6.5), so an honest request loses nothing.
         def _chain_lookup(hash_ref: Any) -> dict[str, Any] | None:
-            carried = envelope.find_included(hash_ref)
-            if carried is not None:
-                return carried
-            from entity_core.utils.ecf import normalize_hash
-
-            try:
-                key = normalize_hash(hash_ref)
-            except Exception:  # noqa: BLE001
-                return None
-            if not key:
-                return None
-            stored = self.content_store.get(bytes(key))
-            if stored is None or not str(
-                getattr(stored, "type", "") or "",
-            ).startswith("system/capability/"):
-                return None
-            return stored.to_dict(include_hash=True)
+            return envelope.find_included(hash_ref)
 
         verification = verify_request_integrity(
             envelope,
@@ -8973,6 +9029,15 @@ class Peer:
             # refused here as an authorization verdict, paired with the
             # `401 peer_revoked` at `authenticate`. S-9 is withdrawn and
             # `verify_request_integrity` never returns the code now.
+            elif verification.error_code == "unsupported_content_hash_format":
+                # G4 (post-`0.8.3.41` -B DRAFT 6, §1.2 Reserved): an address
+                # under a format this peer does not run, refused named where
+                # it is resolved. A request-shape answer: no rejected marker.
+                response = ExecuteResponse.bad_request(
+                    request_id=request_id,
+                    message=verification.error or "unsupported content_hash_format",
+                    code="unsupported_content_hash_format",
+                )
             elif verification.error_code == "chain_depth_exceeded":
                 # V7 §4.10(b) (v7.75 resource-bounds floor): a capability
                 # chain deeper than the declared max_chain_depth is a
@@ -9297,6 +9362,7 @@ class Peer:
                     capability_data, handler_pattern, operation, resource_targets,
                     resource_exclude, self.peer_id, granter_peer_id=granter_frame,
                     target_peer=target_peer,
+                    declared_constraint_keys=self._declared_constraint_keys(handler_pattern),
                 ):
                     logger.warning("[dispatch] resource scope denied: targets=%s", resource_targets)
                     logger.debug("[dispatch] -> response status=403 code=capability_denied")
@@ -9609,6 +9675,7 @@ class Peer:
             serve_bound_grants=_serve_bound_grants(resolved),
             serve_bound_for=self._serve_bound_for,
             handler_pattern_for=self._handler_pattern_for,
+            constraint_keys_for=self._declared_constraint_keys,
             caller_capability=capability_data,
             # Core -C Amendment 1: the wire entry is a caller's request, its
             # capability verified at §5.2 (an absent one never gets here).
@@ -10232,6 +10299,7 @@ class Peer:
                     ceiling, self.peer_id, self._resolve_identity_entity,
                 ) or NEVER_MATCH,
                 target_peer=self.peer_id,
+                declared_constraint_keys=self._declared_constraint_keys(resolved.pattern),
             ):
                 denied = "its grant does not cover those resource targets"
             if denied is not None:
@@ -10665,6 +10733,7 @@ class Peer:
                 # assumed wrongly.
                 ) or NEVER_MATCH,
                 target_peer=target_peer,
+                declared_constraint_keys=self._declared_constraint_keys(handler_pattern),
             ):
                 msg = (
                     f"Capability doesn't grant {operation} on resource targets"
@@ -10787,6 +10856,7 @@ class Peer:
             serve_bound_grants=_serve_bound_grants(resolved),
             serve_bound_for=self._serve_bound_for,
             handler_pattern_for=self._handler_pattern_for,
+            constraint_keys_for=self._declared_constraint_keys,
             caller_capability=effective_caller_capability,
             # Core -C Amendment 1: carried from the dispatching context, never
             # inferred from the capability above being empty.

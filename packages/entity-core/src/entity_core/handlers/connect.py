@@ -456,27 +456,15 @@ def check_declarations(
                 f"it a `system/hash` (§4.7 step 4)",
                 code="invalid_request",
             )
-        # ⭐ **The all-zero hash is never a `system/hash`** (§3.9; 0.8.3.29
-        # G-I-3), and it is the one malformed value that passes every
-        # shape test: right length, right format byte, decodes cleanly.
-        #
-        # ⛔ **go's `session_amend_zero_authenticate_grant_token_400`
-        # measured the cost here: `200`, established** — *"200 means it was
-        # read as a well-formed grant."* It is the same value F135 refuses
-        # as a `grantee`, and F135 passed at this seat while this site did
-        # not, because the zero-hash predicate was wired to one reader and
-        # not to the other. **A malformed value with a well-formed shape
-        # needs a named predicate at every site that accepts a hash**, or
-        # it is caught wherever someone happened to think of it.
-        from entity_core.utils.ecf import is_zero_hash
-
-        if is_zero_hash(bytes(token)):
-            raise ConnectError(
-                "`grant.token` is the all-zero hash, which is never a "
-                "valid content hash (§3.9) — it names no entity and could "
-                "not have been minted (§4.7 step 4, 0.8.3.29 G-I-3)",
-                code="invalid_request",
-            )
+        # ⭐ **`ZERO_HASH` here establishes, and the grant confers nothing**
+        # (arch CSF-14; post-`0.8.3.41` -A Z-h). Nothing at `authenticate`
+        # resolves `token` (§4.4), so a well-formed hash that names nothing
+        # is refused nowhere: what it would grant is decided once the session
+        # is up (`Peer._accept_authenticate_grant`), where it names no grant.
+        # ⛔ This refused it `400` on 0.8.3.29 G-I-3's reading (*"never a
+        # valid content hash"*), which go measured as an over-refusal (go
+        # `-29-c` §4). `h''` and a grant with no `token` are still `400`,
+        # above: those are not of the declared type (Z-i).
 
     # ⚠ **And that is the END of what this responder may do with the value.**
     # §4.6 (0.8.3.22): *"its value is informational: a responder MUST NOT
@@ -611,8 +599,15 @@ def check_declarations(
     # defaults (initiator that predates v7.69 advertises nothing → SHA-256 /
     # Ed25519). Our advertised sets derive from this peer's default format
     # (a SHA-384 peer advertises ["ecfv1-sha384","ecfv1-sha256"]).
-    initiator_hash_formats = params_data.get("hash_formats") or ["ecfv1-sha256"]
-    initiator_key_types = params_data.get("key_types") or ["ed25519"]
+    #
+    # ⛔ **Only ABSENT takes the default; a present `[]` intersects nothing**
+    # (post-`0.8.3.41` -A Z6 / Z-j, §1.3: a zero value is a present value).
+    # `or [default]` read `[]` as absent and negotiated the default, so an
+    # initiator declaring no format established under one it never named.
+    _hf = params_data.get("hash_formats")
+    _kt = params_data.get("key_types")
+    initiator_hash_formats = ["ecfv1-sha256"] if _hf is None else _hf
+    initiator_key_types = ["ed25519"] if _kt is None else _kt
     our_hash_formats = default_advertised_hash_formats()
     our_key_types = DEFAULT_ADVERTISED_KEY_TYPES
 
