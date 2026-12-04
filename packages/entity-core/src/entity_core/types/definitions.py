@@ -168,14 +168,16 @@ class Peer:
     against EXTENSION-IDENTITY's `system/identity/...` namespace.
 
     Fields:
-    - peer_id: Base58-encoded peer identifier
     - public_key: Ed25519 public key bytes (base64 encoded in Python)
     - key_type: Key algorithm (e.g., "ed25519")
+
+    ⛔ **There is no `peer_id` field** (NATIVE §10.1 `[MUST]`, core §3.5). A
+    peer's id is derived from the key; it is not a member of the entity that
+    holds it. This published one, and so did go and rust (arch `-27-a` §3.2).
     """
 
     TYPE_NAME = "system/peer"
 
-    peer_id: PeerId
     public_key: WireBytes
     key_type: str
 
@@ -906,6 +908,10 @@ def type_system_protocol_execute_response() -> Entity:
                 "request_id": {"type_ref": "primitive/string"},
                 "status": {"type_ref": "primitive/uint"},
                 "result": {"type_ref": "core/entity"},
+                # Core §3.3: the type carries it, and a peer MAY emit a value.
+                # *May emit* is about the value; a published type without the
+                # field is a different type (arch `-27-a` §3.2). py emits none.
+                "budget_consumed": {"type_ref": "primitive/uint", "optional": True},
                 # ⭐ **§3a: the content hash of the EXECUTE this answers.**
                 #
                 # **A RETURN, not a new field** — `request` was removed at S-5
@@ -2200,7 +2206,9 @@ def type_system_delivery_spec() -> Entity:
             "name": "system/delivery-spec",
             "fields": {
                 "uri": {"type_ref": "system/tree/path"},
-                "operation": {"type_ref": "primitive/string"},
+                # Core §3.11, NATIVE §10.7: optional, and absent means
+                # `receive` (arch `-27-a` §3.2).
+                "operation": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )

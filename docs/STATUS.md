@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-27 at `6850 passed, 81 skipped in 202.48s`, exit 0.** The skips are
+measured 2026-11-27 at `6856 passed, 81 skipped in 194.06s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -58,8 +58,10 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
   receiver would refuse.
 - A compute subgraph with no sealed data hashes no longer carries an empty `authorized_data_hashes` list.
 - The conformance `dispatch-outbound` handler accepts a delegated credential's parent links.
+- Four published type definitions now match the specification: `compute/error`, `system/delivery-spec`,
+  `system/protocol/execute/response` and `system/peer`.
 
-The containerized suite is green: 6850 passed, 81 expected skips.
+The containerized suite is green: 6856 passed, 81 expected skips.
 
 ## A result reaches the peer that asked for it, a renewal cannot be replayed, and a cut-short fetch is finished by asking again (2026-11-26)
 

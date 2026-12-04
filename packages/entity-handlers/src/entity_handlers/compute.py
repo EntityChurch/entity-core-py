@@ -4424,9 +4424,11 @@ _COMPUTE_TYPE_DEFS: list[dict[str, Any]] = [
         "value": {"type_ref": "primitive/any"},
         "expression": {"type_ref": "system/hash"},
     }},
+    # COMPUTE §2.4: a materialized error's content is exactly `{code}`;
+    # `message` is an in-flight diagnostic, optional (arch `-27-a` §3.2).
     {"name": "compute/error", "description": "Evaluation error", "fields": {
         "code": {"type_ref": "primitive/string"},
-        "message": {"type_ref": "primitive/string"},
+        "message": {"type_ref": "primitive/string", "optional": True},
         "at": {"type_ref": "primitive/string", "optional": True},
         "expression": {"type_ref": "system/hash", "optional": True},
     }},

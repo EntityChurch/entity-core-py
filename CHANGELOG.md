@@ -80,6 +80,10 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   as optional fields.
 - **A compute subgraph installed with no sealed data hashes has no `authorized_data_hashes` member.** It was written
   as an empty list, which is a different entity from an absent one.
+- **Four published types now match the specification's definitions.** `compute/error`'s `message` and
+  `system/delivery-spec`'s `operation` are optional. `system/protocol/execute/response` lists `budget_consumed`.
+  `system/peer` no longer lists a `peer_id` field, which the specification forbids. Only the published type
+  definitions change; nothing this peer sends is different.
 - The `system/validate/dispatch-outbound` conformance handler accepts `reentry_ancestors`, a delegated credential's
   parent links, so a check set can present a chain of more than one link.
 
