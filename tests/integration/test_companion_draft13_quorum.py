@@ -53,6 +53,7 @@ from entity_handlers.quorum import (
     quorum_handler,
 )
 from entity_handlers.tree import tree_handler
+from tests.trie_envelopes import snapshot_envelope
 
 # ---------------------------------------------------------------------------
 # Fixture plumbing — the DRAFT 12 module's, so a row reads the same at both
@@ -210,11 +211,6 @@ def _publish_op(
     )
 
 
-def _snapshot(bindings: dict[str, bytes]) -> Entity:
-    """A legacy-flat `system/tree/snapshot`, which `tree:merge` accepts."""
-    return Entity(type="system/tree/snapshot", data={"bindings": dict(bindings)})
-
-
 #: A capability wide enough to reach every path a merge row writes. The rows
 #: are about what a keeper *selects* from, not about authorization, and a
 #: narrower grant would refuse the merge before the keeper ran at all.
@@ -234,7 +230,6 @@ def _merge(
     The split is item 42's: `included` is what the write *carries*, the
     snapshot's bindings are what it *binds*.
     """
-    snapshot = _snapshot(bindings)
     # ⚠ **`resource_targets` is left at the default, not set to `[]`.**
     # `system/tree:merge` reads *"you named a target and excluded it"* from an
     # empty list and answers `400 path_required` — a fixture failure that looks
@@ -251,13 +246,7 @@ def _merge(
     return asyncio.run(
         tree_handler(
             "system/tree", "merge",
-            {"data": {"source_envelope": {
-                "root": snapshot.to_dict(include_hash=True),
-                "included": {
-                    e.compute_hash().hex(): e.to_dict(include_hash=True)
-                    for e in carried
-                },
-            }}},
+            {"data": {"source_envelope": snapshot_envelope(bindings, carried)}},
             tree_ctx,
         ),
     )

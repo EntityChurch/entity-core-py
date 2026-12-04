@@ -618,9 +618,19 @@ def _sweep_role_derived_paths(
         if full_uri.endswith("/signature"):
             continue
         prev = tree.get(full_uri)
+        # ⛔ **Marker FIRST, then unbind, then count** (go
+        # `ROUTING-2026-11-20-c-…` §3 item 1). This unbound and counted the
+        # token before writing a marker whose result it discarded, so a write
+        # that did not land left the token live, unindexed, and reported
+        # revoked. `write_revocation_marker` raises on a failed write, which
+        # ends the sweep with `500 storage_error` and the index intact.
+        if prev is not None:
+            write_revocation_marker(
+                pathway, prev, emit_ctx=emit_ctx, revoked_at=_now_ms(),
+            )
+        pathway.delete(full_uri, emit_ctx)
         if prev is not None:
             revoked.append(prev)
-        pathway.delete(full_uri, emit_ctx)
         # ⭐ **S-7: write the MARKER.** This swept by unbinding the path and
         # then deleting the cap's signature, and both halves are now wrong:
         #
@@ -636,10 +646,6 @@ def _sweep_role_derived_paths(
         #
         # The unbind stays: it stops the token being **found**, which is what
         # the index is for. The marker is what revokes it.
-        if prev is not None:
-            write_revocation_marker(
-                pathway, prev, emit_ctx=emit_ctx, revoked_at=_now_ms(),
-            )
     return revoked
 
 
@@ -675,15 +681,17 @@ def _revoke_token_at_role_derived_path(
     storage_path = role_derived_token_path(context, peer_id_hex, token_hash)
     if pathway.entity_tree.get(storage_path) is None:
         return False
-    pathway.delete(storage_path, emit_ctx)
     # S-7: the marker is the revocation — see the long note in
     # `_sweep_role_derived_paths`. The signature deletion that used to be
     # here is **removed**, not moved: S-10 forbids displacing a verified
     # binding, and S-7 says an orphaned signature is harmless because a
-    # signature was never authority.
+    # signature was never authority. ⛔ Written BEFORE the unbind, and a
+    # failed write raises before anything is unbound or reported (go
+    # `-20-c` §3 item 1).
     write_revocation_marker(
         pathway, token_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
     )
+    pathway.delete(storage_path, emit_ctx)
     return True
 
 

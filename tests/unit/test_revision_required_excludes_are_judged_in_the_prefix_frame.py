@@ -193,6 +193,7 @@ def _handler_ctx() -> HandlerContext:
         remote_peer_id=LOCAL,
         handler_grant=permissive,
         caller_capability=permissive,
+        serve_bound_for=lambda _p: permissive,
         emit_pathway=EmitPathway(ContentStore(), EntityTree(LOCAL)),
         handler_pattern="system/revision",
     )
@@ -391,6 +392,7 @@ async def test_a_config_set_through_the_handler_runs_with_its_excludes(peer):
     hctx = HandlerContext(
         local_peer_id=local, remote_peer_id=local,
         handler_grant=permissive, caller_capability=permissive,
+        serve_bound_for=lambda _p: permissive,
         emit_pathway=emit, handler_pattern="system/revision",
     )
     result = await revision_handler(

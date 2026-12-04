@@ -2929,10 +2929,12 @@ def _revoke_local_peer_to_controller_cap(
     found = cap_hash is not None
     emit_ctx = EmitContext.from_handler_grant(ctx, operation)
     if found and cap_hash is not None:
-        pathway.delete(storage_path, emit_ctx)
+        # ⛔ Marker FIRST: a failed write raises with the index intact, never
+        # an unbound cap that is still live (go `-20-c` §3 item 1).
         write_revocation_marker(
             pathway, cap_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
         )
+        pathway.delete(storage_path, emit_ctx)
     # Legacy v3.5 sibling cleanup (no-op if the sibling was never written).
     legacy_sig_path = f"{storage_path}/signature"
     legacy_sig_full = pathway.entity_tree.normalize_uri(legacy_sig_path)
@@ -3130,13 +3132,15 @@ def _cascade_revoke_caps_for_grantee(
             _PEER_TO_CONTROLLER_PREFIX + rest
         )
         try:
-            # S-7: unbind the index, then write the marker that revokes it.
-            # The invariant-pointer signature deletion that used to be here
-            # is removed (S-10) — see `_revoke_local_peer_to_controller_cap`.
-            pathway.delete(cap_storage_path, emit_ctx)
+            # S-7: write the marker that revokes it, THEN unbind the index —
+            # a failed write raises into `errors` with the cap still indexed
+            # and not counted (go `-20-c` §3 item 1). The invariant-pointer
+            # signature deletion that used to be here is removed (S-10) — see
+            # `_revoke_local_peer_to_controller_cap`.
             write_revocation_marker(
                 pathway, cap_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
             )
+            pathway.delete(cap_storage_path, emit_ctx)
             # Defensive legacy sweep — v3.5 sibling sigs.
             legacy_sig_path = f"{cap_storage_path}/signature"
             legacy_sig_full = pathway.entity_tree.normalize_uri(legacy_sig_path)

@@ -44,6 +44,29 @@ def error_response(
     }
 
 
+def incomplete_walk_response(
+    exc: Any, root: bytes | None = None, declarer: bytes | None = None,
+) -> dict[str, Any]:
+    """`502 incomplete_walk` for a walk that did not complete (EXTENSION-TREE
+    §3.8 R1, Appendix A), carrying R3's ``missing_hash`` and ``declared_by``.
+
+    ``root``/``declarer`` name the entity that declared the walk's root — the
+    snapshot or version whose ``root`` field named it — for a miss on the
+    root itself, which the walk cannot know. The message is a function of
+    the two hashes only, so the answer does not depend on WHY the node did
+    not resolve: under an admitted-node view, *held for someone else* and
+    *not held* are the same miss and must read the same (core -L
+    Amendment 3 item 5).
+    """
+    exc = exc.with_declarer(root, declarer)
+    return error_response(
+        502,
+        "incomplete_walk",
+        str(exc),
+        **exc.error_fields,
+    )
+
+
 def ok_response(
     result_type: str, data: dict[str, Any], status: int = 200
 ) -> dict[str, Any]:
@@ -202,20 +225,56 @@ def at_a_callers_request(ctx: HandlerContext) -> bool:
     `403 capability_denied` with no caller to deny. rust's first build of item
     44 read exactly that way.
 
-    ⚠ **The test is *is there a presented `grants` list*, and it is shared on
-    purpose.** `register`, `configure`, QUORUM's event binding and IDENTITY's
-    derived writes all need the same answer; four copies of this predicate is
-    four chances for one of them to drift, and a site that drifts *open* is a
-    fail-open nothing refuses.
+    ⛔ **The test is ABSENCE, never decodability** (go
+    ``ROUTING-2026-11-20-c-entity-core-rust-entity-core-py-two-subscription-leaks-first-then-m-the-l-first-pass-and-the-k-nonce-as-go-built-them``
+    §3 item 4: *"A capability that is present and does not decode refuses; it
+    never skips the check"*). This read *"is there a presented `grants`
+    list"*, so a capability that was PRESENT and malformed — ``{"grants":
+    "x"}`` — was classed as the peer's own act and every check gated on it
+    was skipped: the fail-open it exists to prevent, reached by sending
+    garbage. Absent is ``None`` or the empty mapping the dispatchers pass for
+    *no capability* (``capability_data = {}`` at the wire, ``{}`` at every
+    in-process context the handlers build). Anything else is a caller's, and
+    :func:`caller_grants` says whether it decodes.
+
+    ⚠ **Shared on purpose.** `register`, `configure`, CONTINUATION's install
+    and advance, QUORUM's event binding and IDENTITY's derived writes all need
+    the same answer; a copy that drifts *open* is a fail-open nothing refuses.
+    `tests/unit/test_caller_capability_decode_refuses.py` refuses a new one.
     """
     caller = ctx.caller_capability
-    caller_data = (
-        caller.get("data")
-        if isinstance(caller, dict) and isinstance(caller.get("data"), dict)
-        else caller
-    )
-    return isinstance(caller_data, dict) and isinstance(
-        caller_data.get("grants"), list,
+    return not (caller is None or (isinstance(caller, dict) and not caller))
+
+
+def caller_capability_data(ctx: HandlerContext) -> dict[str, Any]:
+    """The presented capability's data dict (unwrapping an entity form), or
+    ``{}`` when it is not a mapping."""
+    caller = ctx.caller_capability
+    if not isinstance(caller, dict):
+        return {}
+    data = caller.get("data")
+    return data if isinstance(data, dict) else caller
+
+
+def caller_grants(ctx: HandlerContext) -> list[Any] | None:
+    """The presented capability's ``grants`` list, or ``None`` if it does not
+    decode as one.
+
+    Meaningful only when :func:`at_a_callers_request` is true: there a
+    ``None`` is a capability that is present and malformed, and the caller of
+    this MUST refuse (``403``), never fall through to the peer's-own-act arm.
+    """
+    grants = caller_capability_data(ctx).get("grants")
+    return grants if isinstance(grants, list) else None
+
+
+def refuse_undecodable_caller_capability(what: str) -> dict[str, Any]:
+    """The ``403`` for a presented capability that does not decode."""
+    return error_response(
+        403, "capability_denied",
+        f"the presented capability does not decode as one (no `grants` list), "
+        f"so it authorizes nothing — {what} is refused, never treated as the "
+        f"peer's own act",
     )
 
 

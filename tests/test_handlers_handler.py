@@ -24,6 +24,7 @@ def _ctx(ep, peer_id, keypair=None, *, resource_targets=None):
     handler pattern from ctx.resource.targets[0]. Tests must pass it.
     """
     ctx = MagicMock()
+    ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
     ctx.emit_pathway = ep
     ctx.local_peer_id = peer_id
     ctx.handler_pattern = HANDLERS_HANDLER_PATTERN
@@ -34,8 +35,8 @@ def _ctx(ep, peer_id, keypair=None, *, resource_targets=None):
 
 
 #: A declared scope, for the rows whose subject IS the grant. These tests
-#: drive the register with a `MagicMock` ctx, so `caller_capability` is not a
-#: grants-bearing dict and the register is read as the peer's **own act** —
+#: drive the register with a ctx whose `caller_capability` is `None` (a present
+#: but undecodable one now refuses), so the register is the peer's **own act** —
 #: and under B-2 an own handler whose declared scope is empty gets **no
 #: grant**. Declaring one keeps those rows about the grant's shape rather
 #: than about which arm of B-2 they landed in.

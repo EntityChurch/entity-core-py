@@ -354,6 +354,7 @@ def test_register_carries_constraint_keys_into_the_stored_handler():
     tree = EntityTree(kp.peer_id)
     pathway = EmitPathway(store, tree)
     ctx = MagicMock()
+    ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
     ctx.emit_pathway = pathway
     ctx.local_peer_id = kp.peer_id
     ctx.handler_pattern = HANDLERS_HANDLER_PATTERN

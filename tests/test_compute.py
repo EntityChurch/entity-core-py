@@ -3847,6 +3847,129 @@ class TestScopeBindingValueModel:
 
 
 # ============================================================================
+# -L first pass — a closure reached by a hash the request names (COMPUTE §2.3 N4)
+# ============================================================================
+
+class TestScopeAdmissionLFirstPass:
+    """Core -L L1-L3 and its COMPUTE instance (arch
+    ``PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ``
+    DRAFT 3 §12.3 row *COMPUTE §2.3 compute/scope, N4*): **N4 holds for a
+    closure this evaluation created**. Any other scope, and each of its
+    ``kind:"entity"`` bindings, is admitted only when *supplied* (in the
+    request's ``included`` under the hash the peer computes) or *readable*
+    (bound at a path this evaluation read). A held-but-inadmissible env answers
+    as an unheld one (§4.3 ``not_found``); a held-but-inadmissible binding
+    answers as an unheld one (N8 ``scope_unreachable``)."""
+
+    UNHELD = b"\x00" + b"\xfe" * 32
+
+    @staticmethod
+    def _ctx(included: dict | None = None) -> EvalContext:
+        # No content_store_access allowance: the store is not this caller's.
+        ctx = _make_ctx(included=included)
+        ctx.has_content_store_access = False
+        return ctx
+
+    @staticmethod
+    def _scope_naming(h: bytes) -> Entity:
+        return Entity(type="compute/scope", data={"bindings": {
+            "p": {"kind": "entity", "entity_hash": h},
+        }})
+
+    def test_a_held_env_the_request_did_not_supply_answers_as_unheld(self):
+        ctx = self._ctx()
+        env_h = ctx.content_store.put(self._scope_naming(self.UNHELD))
+        held = _load_scope(env_h, ctx)
+        unheld = _load_scope(self.UNHELD, self._ctx())
+        assert is_error(held) and held["data"]["code"] == ERR_NOT_FOUND
+        assert held == unheld
+        assert env_h not in ctx._encountered
+
+    def test_a_held_binding_the_request_did_not_supply_answers_as_unheld(self):
+        secret = Entity(type="app/user", data={"ssn": "for someone else"})
+        held_env = self._scope_naming(secret.compute_hash())
+        unheld_env = self._scope_naming(self.UNHELD)
+        ctx = self._ctx(included={
+            held_env.compute_hash(): held_env, unheld_env.compute_hash(): unheld_env,
+        })
+        secret_h = ctx.content_store.put(secret)
+        held = _load_scope(held_env.compute_hash(), ctx)
+        unheld = _load_scope(unheld_env.compute_hash(), ctx)
+        assert is_error(held) and held["data"]["code"] == ERR_SCOPE_UNREACHABLE
+        assert held == unheld
+        assert secret_h not in ctx._encountered
+
+    def test_a_callers_own_env_with_an_unheld_binding_is_scope_unreachable(self):
+        """go's ``v319b_scope_unreachable`` shape: the caller wrote the scope,
+        the closure and the apply at its own paths, and only the binding is a
+        ghost. The env is the closure's structure and loads by the closure's
+        road; the BINDING is what N8 refuses. Gating the env as well answered
+        ``not_found`` here, which is the wrong step."""
+        ctx = self._ctx()
+        env_h = ctx.content_store.put(self._scope_naming(self.UNHELD))
+        ctx.entity_tree.set("app/compute-test/scope", env_h)
+        loaded = _load_scope(env_h, ctx)
+        assert is_error(loaded) and loaded["data"]["code"] == ERR_SCOPE_UNREACHABLE
+
+    def test_a_supplied_env_and_binding_load(self):
+        user = Entity(type="app/user", data={"name": "bob"})
+        env = self._scope_naming(user.compute_hash())
+        ctx = self._ctx(included={env.compute_hash(): env, user.compute_hash(): user})
+        loaded = _load_scope(env.compute_hash(), ctx)
+        assert not is_error(loaded)
+        assert loaded.get("p").data == {"name": "bob"}
+
+    def test_an_included_entry_under_a_key_that_is_not_its_hash_supplies_nothing(self):
+        user = Entity(type="app/user", data={"name": "bob"})
+        decoy = Entity(type="app/user", data={"name": "mallory"})
+        env = self._scope_naming(user.compute_hash())
+        ctx = self._ctx(included={env.compute_hash(): env, user.compute_hash(): decoy})
+        loaded = _load_scope(env.compute_hash(), ctx)
+        assert is_error(loaded) and loaded["data"]["code"] == ERR_SCOPE_UNREACHABLE
+
+    def test_a_binding_bound_at_a_path_this_evaluation_read_is_readable(self):
+        ctx = self._ctx()
+        user = Entity(type="app/user", data={"name": "carol"})
+        user_h = ctx.content_store.put(user)
+        ctx.entity_tree.set("docs/carol", user_h)
+        assert evaluate(_lookup_tree("docs/carol"), Scope(), Budget(), ctx) == user
+        env = self._scope_naming(user_h)
+        ctx.included[env.compute_hash()] = env
+        loaded = _load_scope(env.compute_hash(), ctx)
+        assert not is_error(loaded)
+        assert loaded.get("p").data == {"name": "carol"}
+
+    def test_a_scope_this_evaluation_created_keeps_n4(self):
+        """The closure is an entity the peer computed from admitted values."""
+        ctx = self._ctx()
+        scope = Scope()
+        scope.set("u", Entity(type="app/user", data={"name": "dan"}))
+        loaded = _load_scope(_capture_scope(scope, ctx), ctx)
+        assert not is_error(loaded)
+        assert loaded.get("u").data == {"name": "dan"}
+
+    def test_a_precomputed_closure_applied_by_hash_cannot_read_a_held_binding(self):
+        """SA-1's road, end to end: a closure value the request names, whose env
+        is supplied and whose binding is held here for someone else."""
+        ctx = self._ctx()
+        secret = Entity(type="app/user", data={"ssn": "123"})
+        ctx.content_store.put(secret)
+        env = self._scope_naming(secret.compute_hash())
+        lookup = _lookup_scope("p")
+        body = _field("ssn", lookup.compute_hash())
+        closure = Entity(type="compute/closure", data={
+            "params": [], "body": body.compute_hash(), "env": env.compute_hash(),
+        })
+        for carried in (env, lookup, body, closure):  # the request carries all of it
+            ctx.included[carried.compute_hash()] = carried
+        result = evaluate(
+            _apply_closure(closure.compute_hash(), {}), Scope(), Budget(), ctx,
+        )
+        assert is_error(result)
+        assert result["data"]["code"] == ERR_SCOPE_UNREACHABLE
+
+
+# ============================================================================
 # v3.19c Part A (α) — construct materialize-to-bare
 # ============================================================================
 

@@ -1,0 +1,502 @@
+"""EXTENSION-REVISION 3.17 H-9, H-11 and H-12.
+
+`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
+§3e. H-10 is for review only and is not built.
+
+- **H-11 ⛔** (§3e.3) — one act is one version. A merge applied N bindings
+  after moving head, so under auto-version every write minted an intermediate
+  whose deletion-marker emission diffed against a parent binding all N paths:
+  ``V_i`` bound the N−i unapplied paths to the marker, and head ended on the
+  last intermediate. ``REV-ONE-ACT-ONE-VERSION`` and ``REV-APPLY-RECOVERS``.
+- **H-9** (§3e.1) — every conflict entity names `caller_side`.
+- **H-12** (§3e.4) — `pull` reads every page. ``REV-PULL-PAGES``.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from entity_core.crypto.identity import Keypair
+from entity_core.handlers.context import ExecuteResult, HandlerContext
+from entity_core.peer.extensions import ExtensionContext
+from entity_core.protocol.entity import Entity
+from entity_core.storage.content_store import ContentStore
+from entity_core.storage.emit import EmitPathway
+from entity_core.storage.entity_tree import EntityTree
+from entity_core.storage.tree_registry import TreeRegistry
+from entity_core.storage.trie import build_trie, collect_all_bindings
+from entity_core.types.deletion_marker import is_deletion_marker
+from entity_handlers.auto_version import REVISION_CONFIG_TYPE, AutoVersionExtension
+from entity_handlers.revision import (
+    CONFLICT_TYPE,
+    VERSION_ENTRY_TYPE,
+    _compute_prefix_hash,
+    _config_path_for_prefix,
+    _conflict_path,
+    _head_path,
+    revision_handler,
+    sorted_parents,
+)
+from entity_handlers.root_tracker import (
+    TRACKING_CONFIG_PREFIX,
+    TRACKING_CONFIG_TYPE,
+    RootTrackerExtension,
+)
+
+PERMISSIVE = {
+    "grants": [{
+        "handlers": {"include": ["*"]},
+        "resources": {"include": ["*"]},
+        "operations": {"include": ["*"]},
+    }],
+}
+
+
+def _ctx(emit: EmitPathway, peer_id: str) -> HandlerContext:
+    return HandlerContext(
+        local_peer_id=peer_id,
+        remote_peer_id="caller",
+        handler_grant=PERMISSIVE,
+        caller_capability=PERMISSIVE,
+        emit_pathway=emit,
+        tree_registry=TreeRegistry(emit.entity_tree, emit.content_store),
+        handler_pattern="system/revision",
+        serve_bound_for=lambda _pattern: PERMISSIVE,
+    )
+
+
+def _configure_auto_version(emit: EmitPathway, ctx: HandlerContext, prefix: str, key: str) -> None:
+    ph = _compute_prefix_hash(ctx, prefix)
+    emit.emit(
+        _config_path_for_prefix(ph),
+        Entity(type=REVISION_CONFIG_TYPE, data={"prefix": prefix, "auto_version": True}),
+    )
+    emit.emit(
+        f"{TRACKING_CONFIG_PREFIX}{key}",
+        Entity(type=TRACKING_CONFIG_TYPE, data={"prefix": prefix, "enabled": True}),
+    )
+
+
+def _start(emit: EmitPathway, keypair: Keypair) -> AutoVersionExtension:
+    ext_ctx = ExtensionContext(keypair=keypair, emit_pathway=emit)
+    RootTrackerExtension().initialize(ext_ctx)
+    av = AutoVersionExtension()
+    av.initialize(ext_ctx)
+    return av
+
+
+def _head(ctx: HandlerContext, prefix: str) -> bytes | None:
+    tree = ctx.emit_pathway.entity_tree
+    h = tree.get(tree.normalize_uri(_head_path(_compute_prefix_hash(ctx, prefix))))
+    if h is None:
+        return None
+    return ctx.emit_pathway.content_store.get(h).data["hash"]
+
+
+def _versions(cs: ContentStore) -> list[tuple[bytes, Entity]]:
+    return [
+        (h, e) for h, e in cs._store.items() if e.type == VERSION_ENTRY_TYPE
+    ]
+
+
+def _binds_a_marker(cs: ContentStore, version: Entity) -> bool:
+    return any(
+        is_deletion_marker(h) for _p, h in collect_all_bindings(version.data["root"], "", cs)
+    )
+
+
+def _remote_version(cs: ContentStore, files: dict[str, dict], parents: list[bytes]) -> bytes:
+    """A version as another peer would have made it: its entities held, its
+    trie built, its entry stored — none of it bound here."""
+    bindings = {p: cs.put(Entity(type="test/file", data=d)) for p, d in files.items()}
+    root = build_trie(sorted(bindings.items()), cs)
+    return cs.put(Entity(
+        type=VERSION_ENTRY_TYPE, data={"root": root, "parents": sorted_parents(parents)},
+    ))
+
+
+def _bind_remote_ref(ctx: HandlerContext, prefix: str, version: bytes) -> None:
+    """The remote-tracking reference a fetch would write: what makes a version
+    this peer received part of the prefix's history (core -L Amendment 2)."""
+    ph = _compute_prefix_hash(ctx, prefix)
+    tree = ctx.emit_pathway.entity_tree
+    tree.set(tree.normalize_uri(f"system/revision/{ph}/remotes/other-peer"), version)
+
+
+@pytest.fixture
+def keypair() -> Keypair:
+    return Keypair.generate()
+
+
+@pytest.fixture
+def emit(keypair: Keypair) -> EmitPathway:
+    return EmitPathway(ContentStore(), EntityTree(keypair.peer_id))
+
+
+@pytest.fixture
+def ctx(emit: EmitPathway, keypair: Keypair) -> HandlerContext:
+    return _ctx(emit, keypair.peer_id)
+
+
+N_FILES = 6
+
+
+def _applying_path(ph: str) -> str:
+    """§3e.3 item 3: where a transcription records the version it applies."""
+    return f"system/revision/{ph}/applying"
+
+
+class TestOneActIsOneVersion:
+    """REV-ONE-ACT-ONE-VERSION: head advances once, to the version the
+    operation names, and nothing between the old head and it binds a marker."""
+
+    @pytest.mark.asyncio
+    async def test_a_fast_forward_of_n_paths_mints_no_intermediate(self, emit, ctx, keypair):
+        _configure_auto_version(emit, ctx, "proj/", "proj")
+        _start(emit, keypair)
+        emit.emit("proj/seed.txt", Entity(type="test/file", data={"c": "seed"}))
+        v1 = _head(ctx, "proj/")
+        assert v1 is not None
+
+        files = {"seed.txt": {"c": "seed"}}
+        files.update({f"f{i}.txt": {"c": i} for i in range(N_FILES)})
+        remote = _remote_version(emit.content_store, files, [v1])
+        _bind_remote_ref(ctx, "proj/", remote)
+        before = {h for h, _ in _versions(emit.content_store)}
+
+        r = await revision_handler(
+            "system/revision", "merge",
+            {"data": {"prefix": "proj/", "remote_version": remote}}, ctx,
+        )
+
+        assert r["status"] == 200, r
+        assert r["result"]["data"]["status"] == "fast_forward"
+        assert _head(ctx, "proj/") == remote, (
+            "head is the version the merge named, not the last intermediate"
+        )
+        minted = [e for h, e in _versions(emit.content_store) if h not in before]
+        assert minted == [], (
+            f"{len(minted)} intermediate versions minted by the apply; "
+            f"{sum(_binds_a_marker(emit.content_store, e) for e in minted)} bind the "
+            "deletion marker at paths the merge had not applied yet"
+        )
+        for i in range(N_FILES):
+            assert emit.entity_tree.get(emit.entity_tree.normalize_uri(f"proj/f{i}.txt"))
+
+    @pytest.mark.asyncio
+    async def test_a_three_way_merge_lands_head_on_v_merge(self, emit, ctx, keypair):
+        _configure_auto_version(emit, ctx, "proj/", "proj")
+        _start(emit, keypair)
+        emit.emit("proj/seed.txt", Entity(type="test/file", data={"c": "seed"}))
+        v1 = _head(ctx, "proj/")
+        emit.emit("proj/mine.txt", Entity(type="test/file", data={"c": "mine"}))
+        local = _head(ctx, "proj/")
+
+        files = {"seed.txt": {"c": "seed"}}
+        files.update({f"f{i}.txt": {"c": i} for i in range(N_FILES)})
+        remote = _remote_version(emit.content_store, files, [v1])
+        _bind_remote_ref(ctx, "proj/", remote)
+
+        r = await revision_handler(
+            "system/revision", "merge",
+            {"data": {"prefix": "proj/", "remote_version": remote}}, ctx,
+        )
+
+        assert r["status"] == 200, r
+        v_merge = r["result"]["data"]["version"]
+        assert _head(ctx, "proj/") == v_merge
+        merged = emit.content_store.get(v_merge)
+        assert merged.data["parents"] == sorted_parents([local, remote])
+        assert not _binds_a_marker(emit.content_store, merged)
+        assert not any(
+            _binds_a_marker(emit.content_store, e) for _h, e in _versions(emit.content_store)
+        ), "no version anywhere in the DAG binds a marker — nothing was deleted"
+        assert emit.entity_tree.get(emit.entity_tree.normalize_uri("proj/mine.txt"))
+
+    @pytest.mark.asyncio
+    async def test_cherry_pick_and_revert_land_head_on_their_own_version(
+        self, emit, ctx, keypair,
+    ):
+        _configure_auto_version(emit, ctx, "proj/", "proj")
+        _start(emit, keypair)
+        emit.emit("proj/a.txt", Entity(type="test/file", data={"c": "a"}))
+        emit.emit("proj/b.txt", Entity(type="test/file", data={"c": "b1"}))
+        emit.emit("proj/b.txt", Entity(type="test/file", data={"c": "b2"}))
+        v_b2 = _head(ctx, "proj/")
+
+        r = await revision_handler(
+            "system/revision", "revert", {"data": {"prefix": "proj/", "version": v_b2}}, ctx,
+        )
+        assert r["status"] == 200, r
+        assert _head(ctx, "proj/") == r["result"]["data"]["version"]
+
+        r = await revision_handler(
+            "system/revision", "cherry-pick",
+            {"data": {"prefix": "proj/", "version": v_b2}}, ctx,
+        )
+        assert r["status"] == 200, r
+        assert _head(ctx, "proj/") == r["result"]["data"]["version"], (
+            "a cherry-pick under auto-version would deadlock or mint past its "
+            "own version if the suppression were not its own"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_covering_parent_config_still_captures_each_write(
+        self, emit, ctx, keypair,
+    ):
+        """The suppression is the transcription's OWN prefix only (§3e.3 item
+        1; §6.1 *Nested-prefix coordination*). go's first skip suppressed every
+        config on any merge write."""
+        _configure_auto_version(emit, ctx, "proj/", "proj")
+        _configure_auto_version(emit, ctx, "proj/sub/", "proj-sub")
+        _start(emit, keypair)
+        emit.emit("proj/sub/seed.txt", Entity(type="test/file", data={"c": "seed"}))
+        v1 = _head(ctx, "proj/sub/")
+        parent_before = _head(ctx, "proj/")
+
+        files = {"seed.txt": {"c": "seed"}, "x.txt": {"c": "x"}, "y.txt": {"c": "y"}}
+        remote = _remote_version(emit.content_store, files, [v1])
+        _bind_remote_ref(ctx, "proj/sub/", remote)
+        r = await revision_handler(
+            "system/revision", "merge",
+            {"data": {"prefix": "proj/sub/", "remote_version": remote}}, ctx,
+        )
+
+        assert r["status"] == 200, r
+        assert _head(ctx, "proj/sub/") == remote
+        parent_after = _head(ctx, "proj/")
+        assert parent_after != parent_before, "the parent prefix versioned the writes"
+        parent_bindings = dict(collect_all_bindings(
+            emit.content_store.get(parent_after).data["root"], "", emit.content_store,
+        ))
+        assert "sub/x.txt" in parent_bindings and "sub/y.txt" in parent_bindings
+
+    @pytest.mark.asyncio
+    async def test_dry_run_writes_no_apply_record(self, emit, ctx, keypair):
+        _configure_auto_version(emit, ctx, "proj/", "proj")
+        _start(emit, keypair)
+        emit.emit("proj/seed.txt", Entity(type="test/file", data={"c": "seed"}))
+        v1 = _head(ctx, "proj/")
+        remote = _remote_version(
+            emit.content_store, {"seed.txt": {"c": "seed"}, "n.txt": {"c": 1}}, [v1],
+        )
+        _bind_remote_ref(ctx, "proj/", remote)
+
+        r = await revision_handler(
+            "system/revision", "merge",
+            {"data": {"prefix": "proj/", "remote_version": remote, "dry_run": True}}, ctx,
+        )
+        assert r["status"] == 200
+        ph = _compute_prefix_hash(ctx, "proj/")
+        assert emit.entity_tree.get(emit.entity_tree.normalize_uri(_applying_path(ph))) is None
+        assert _head(ctx, "proj/") == v1
+
+
+def _interrupted_apply(emit: EmitPathway, ctx: HandlerContext) -> tuple[bytes, bytes]:
+    """A peer that stopped partway through a fast-forward: the record names
+    the target, one of its bindings landed, head still names the old version.
+    Written straight to the index — no hook ran, as no hook would after a kill."""
+    tree = emit.entity_tree
+    cs = emit.content_store
+    ph = _compute_prefix_hash(ctx, "proj/")
+    seed = cs.put(Entity(type="test/file", data={"c": "seed"}))
+    tree.set(tree.normalize_uri("proj/seed.txt"), seed)
+    v1 = cs.put(Entity(type=VERSION_ENTRY_TYPE, data={
+        "root": build_trie([("seed.txt", seed)], cs), "parents": [],
+    }))
+    tree.set(tree.normalize_uri(_head_path(ph)), cs.put(Entity(type="system/hash", data={"hash": v1})))
+    files = {"seed.txt": {"c": "seed"}}
+    files.update({f"f{i}.txt": {"c": i} for i in range(N_FILES)})
+    target = _remote_version(cs, files, [v1])
+    _bind_remote_ref(ctx, "proj/", target)
+    tree.set(
+        tree.normalize_uri(_applying_path(ph)),
+        cs.put(Entity(type="system/hash", data={"hash": target})),
+    )
+    tree.set(tree.normalize_uri("proj/f0.txt"), cs.put(Entity(type="test/file", data={"c": 0})))
+    return v1, target
+
+
+class TestAnApplyThatStoppedIsCompletedBeforeThePrefixIsServed:
+    """REV-APPLY-RECOVERS (§3e.3 item 3)."""
+
+    def test_at_startup(self, emit, ctx, keypair):
+        _configure_auto_version(emit, ctx, "proj/", "proj")
+        _v1, target = _interrupted_apply(emit, ctx)
+        before = {h for h, _ in _versions(emit.content_store)}
+
+        _start(emit, keypair)
+
+        assert _head(ctx, "proj/") == target
+        for i in range(N_FILES):
+            assert emit.entity_tree.get(emit.entity_tree.normalize_uri(f"proj/f{i}.txt"))
+        ph = _compute_prefix_hash(ctx, "proj/")
+        assert emit.entity_tree.get(emit.entity_tree.normalize_uri(_applying_path(ph))) is None
+        assert [h for h, _ in _versions(emit.content_store) if h not in before] == [], (
+            "the completion is the recorded version's, and mints nothing of its own"
+        )
+
+    @pytest.mark.asyncio
+    async def test_at_the_top_of_the_next_operation(self, emit, ctx):
+        """A prefix with no armed config completes at its next operation — here
+        a `status`, which reads the prefix."""
+        _v1, target = _interrupted_apply(emit, ctx)
+
+        r = await revision_handler(
+            "system/revision", "status", {"data": {"prefix": "proj/"}}, ctx,
+        )
+
+        assert r["status"] == 200
+        assert r["result"]["data"]["head"] == target
+        assert r["result"]["data"]["pending"] == 0
+
+
+class TestTheConflictNamesTheCallersSide:
+    """H-9, `REV-CONFLICT-CALLER-SIDE`: both orders of one two-sided edit; in
+    each, `caller_side` names the merging peer's own entity."""
+
+    @pytest.mark.asyncio
+    async def test_both_orders(self, emit, ctx):
+        cs = emit.content_store
+        tree = emit.entity_tree
+        ph = _compute_prefix_hash(ctx, "doc/")
+        base = _remote_version(cs, {"x.txt": {"c": "base"}}, [])
+        sides_seen = set()
+        for attempt in range(12):
+            mine = _remote_version(cs, {"x.txt": {"c": f"mine-{attempt}"}}, [base])
+            theirs = _remote_version(cs, {"x.txt": {"c": f"theirs-{attempt}"}}, [base])
+            tree.set(
+                tree.normalize_uri(_head_path(ph)),
+                cs.put(Entity(type="system/hash", data={"hash": mine})),
+            )
+            _bind_remote_ref(ctx, "doc/", theirs)
+            r = await revision_handler(
+                "system/revision", "merge",
+                {"data": {"prefix": "doc/", "remote_version": theirs, "strategy": "manual"}},
+                ctx,
+            )
+            assert r["status"] == 200, r
+            conflict = cs.get(tree.get(tree.normalize_uri(_conflict_path(ph, "x.txt"))))
+            assert conflict.type == CONFLICT_TYPE
+            side = conflict.data["caller_side"]
+            assert side in ("local", "remote")
+            mine_entity = dict(collect_all_bindings(cs.get(mine).data["root"], "", cs))["x.txt"]
+            assert conflict.data[side] == mine_entity, (
+                f"caller_side={side!r} must name the merging peer's own entity"
+            )
+            sides_seen.add(side)
+            tree.remove(tree.normalize_uri(_conflict_path(ph, "x.txt")))
+        assert sides_seen == {"local", "remote"}, (
+            "the deterministic order put the caller's side on both sides across "
+            "the attempts; a row that only ever saw one proves nothing"
+        )
+
+
+def _peer(peer_id: str) -> tuple[EmitPathway, HandlerContext]:
+    emit = EmitPathway(ContentStore(), EntityTree(peer_id))
+    return emit, _ctx(emit, peer_id)
+
+
+class TestPullReadsEveryPage:
+    """H-12, REV-PULL-PAGES: a history longer than one page pulls to the same
+    head as a short one."""
+
+    @pytest.mark.asyncio
+    async def test_a_long_history_fast_forwards_like_a_short_one(self):
+        remote_emit, remote_ctx = _peer("remote-peer")
+        follower_emit, follower_ctx = _peer("follower")
+        calls: list[str] = []
+
+        async def dispatcher(uri, op, params, cap, bounds, cid, rt=None, **kw):
+            calls.append(op)
+            resp = await revision_handler("system/revision", op, params, remote_ctx)
+            return ExecuteResult(status=resp["status"], result=resp.get("result"))
+
+        follower_ctx._execute_dispatcher = dispatcher
+
+        remote_emit.emit("data/a.txt", Entity(type="test/file", data={"n": 0}))
+        await revision_handler("system/revision", "commit", {"data": {"prefix": ""}}, remote_ctx)
+        r = await revision_handler(
+            "system/revision", "pull", {"data": {"prefix": "", "remote": "remote-peer"}},
+            follower_ctx,
+        )
+        assert r["status"] == 200, r
+
+        for n in range(1, 7):
+            remote_emit.emit("data/a.txt", Entity(type="test/file", data={"n": n}))
+            last = await revision_handler(
+                "system/revision", "commit", {"data": {"prefix": ""}}, remote_ctx,
+            )
+        remote_head = last["result"]["data"]["version"]
+
+        calls.clear()
+        r = await revision_handler(
+            "system/revision", "pull",
+            {"data": {"prefix": "", "remote": "remote-peer", "depth": 2}}, follower_ctx,
+        )
+
+        assert r["status"] == 200, r
+        assert r["result"]["data"]["status"] == "fast_forward", (
+            "a pull that merged after one page saw no path from the remote head "
+            "back to the follower's, and three-way merged an unrelated history"
+        )
+        assert _head(follower_ctx, "") == remote_head
+        assert calls.count("fetch") > 1
+
+    @pytest.mark.asyncio
+    async def test_a_history_of_exactly_depth_versions_has_no_more(self):
+        remote_emit, remote_ctx = _peer("remote-peer")
+        for n in range(2):
+            remote_emit.emit("data/a.txt", Entity(type="test/file", data={"n": n}))
+            await revision_handler(
+                "system/revision", "commit", {"data": {"prefix": ""}}, remote_ctx,
+            )
+
+        exact = await revision_handler(
+            "system/revision", "fetch", {"data": {"prefix": "", "depth": 2}}, remote_ctx,
+        )
+        short = await revision_handler(
+            "system/revision", "fetch", {"data": {"prefix": "", "depth": 1}}, remote_ctx,
+        )
+
+        exact_data = exact["result"]["data"]["root"]["data"]
+        assert len(exact_data["versions"]) == 2
+        assert exact_data["has_more"] is False
+        short_data = short["result"]["data"]["root"]["data"]
+        assert len(short_data["versions"]) == 1
+        assert short_data["has_more"] is True
+
+
+class TestARevisionWalkThatDoesNotResolveIs502:
+    """EXTENSION-TREE §3.8 R1/R3 at REVISION: the trie walkers raise
+    `IncompleteWalk`, and `revision_handler` maps it once, so no operation
+    answers a partial history as a 200. A miss on a version's root is declared
+    by the version that names it."""
+
+    @pytest.mark.asyncio
+    async def test_diff_over_a_version_whose_root_is_gone(self) -> None:
+        kp = Keypair.generate()
+        emit = EmitPathway(ContentStore(), EntityTree(kp.peer_id))
+        ctx = _ctx(emit, kp.peer_id)
+        emit.emit("app/a", Entity(type="t/d", data={"v": 1}))
+        r = await revision_handler(
+            "system/revision", "commit", {"data": {"prefix": "app/"}}, ctx)
+        assert r["status"] == 200, r
+        base = _head(ctx, "app/")
+        emit.emit("app/b", Entity(type="t/d", data={"v": 2}))
+        r = await revision_handler(
+            "system/revision", "commit", {"data": {"prefix": "app/"}}, ctx)
+        assert r["status"] == 200, r
+        target = _head(ctx, "app/")
+
+        base_root = emit.content_store.get(base).data["root"]
+        del emit.content_store._store[bytes(base_root)]
+
+        r = await revision_handler("system/revision", "diff", {"data": {
+            "prefix": "app/", "base": base, "target": target,
+        }}, ctx)
+        assert r["status"] == 502, r
+        data = r["result"]["data"]
+        assert data["code"] == "incomplete_walk"
+        assert bytes(data["missing_hash"]) == bytes(base_root)
+        assert bytes(data["declared_by"]) == bytes(base)

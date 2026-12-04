@@ -26,7 +26,13 @@ from entity_handlers._chain_proof import (
     release_chain_proof,
     retain_while_bound,
 )
+from entity_handlers._common import at_a_callers_request as _at_a_callers_request
+from entity_handlers._common import caller_capability_data as _caller_capability_data
+from entity_handlers._common import caller_grants as _caller_grants
 from entity_handlers._common import error_response as _error
+from entity_handlers._common import (
+    refuse_undecodable_caller_capability as _refuse_undecodable,
+)
 from entity_handlers._common import relative_under, require_single_resource_target
 
 HANDLERS_HANDLER_PATTERN = "system/handler"
@@ -305,10 +311,15 @@ async def _handle_register(
     # tool, a test context — which is exactly the class S-15 exempts. If a
     # bootstrap-reachable `register` is ever added, this arm becomes the hole
     # and the exemption has to be re-argued.
-    caller_cap = ctx.caller_capability or {}
-    caller_cap = caller_cap.get("data") or caller_cap
-    caller_grants = caller_cap.get("grants")
-    at_a_callers_request = isinstance(caller_grants, list)
+    #
+    # ⛔ **Absent, not undecodable** (go `-20-c` §3 item 4): a capability that
+    # is present and has no `grants` list is a caller's, and refuses here. It
+    # read as the peer's own act, which minted the handler grant UNBOUNDED.
+    at_a_callers_request = _at_a_callers_request(ctx)
+    caller_grants = _caller_grants(ctx)
+    if at_a_callers_request and caller_grants is None:
+        return _refuse_undecodable("a `register` at a caller's request")
+    caller_cap = _caller_capability_data(ctx)
 
     if grant_entries and at_a_callers_request:
         # §5.5a surface 4 (X-12): the registered handler's grant in OUR

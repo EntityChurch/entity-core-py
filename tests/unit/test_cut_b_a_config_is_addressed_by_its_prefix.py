@@ -53,6 +53,7 @@ def _ctx(kp, emit, registry, *, pattern, targets=None) -> HandlerContext:
         remote_peer_id=kp.peer_id,
         handler_grant=_PERMISSIVE,
         caller_capability=_PERMISSIVE,
+        serve_bound_for=lambda _p: _PERMISSIVE,
         emit_pathway=emit,
         tree_registry=registry,
         handler_pattern=pattern,

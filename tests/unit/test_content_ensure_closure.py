@@ -76,12 +76,28 @@ class _ServerDispatcher:
     mirrors the real wire path: dispatcher → cap-checked dispatch → handler
     returns `envelope_included`. We bypass cap-checking (the focus is the
     SDK sequencer, not the dispatcher's cap discipline — covered elsewhere).
+
+    ⚠ **The server serves only what is bound under the namespace** (CONTENT
+    §6.4.2; core -L L3: holding admits nothing). ``persist`` fills the store
+    and binds nothing, so a test publishes what it means the server to serve
+    — :meth:`publish`, the binding ``ingest`` would have written.
     """
 
     server_store: ContentStore
     call_log: list[dict[str, list[bytes]]] = field(default_factory=list)
     # Optional override: when set, returns these results on next N calls.
     canned: list[ExecuteResult] = field(default_factory=list)
+    _server: HandlerContext | None = None
+
+    def __post_init__(self) -> None:
+        self._server = _make_ctx_with_store(self.server_store)
+
+    def publish(self, result, namespace: str = "system/content") -> bytes:
+        """Bind a built blob and its chunks under ``namespace``; return the blob hash."""
+        assert self._server is not None
+        for h in [result.blob_hash, *(c.compute_hash() for c in result.chunks)]:
+            self._server.emit_pathway.emit_hash(f"{namespace}/{bytes(h).hex()}", h)
+        return result.blob_hash
 
     async def execute(self, request: ExecuteRequest) -> ExecuteResult:
         # Record the call so tests can assert batching shape.
@@ -93,7 +109,8 @@ class _ServerDispatcher:
             return self.canned.pop(0)
 
         # Serve from the server store via the real handler.
-        ctx = _make_ctx_with_store(self.server_store)
+        ctx = self._server
+        assert ctx is not None
         ctx = HandlerContext(
             local_peer_id=ctx.local_peer_id,
             remote_peer_id=ctx.remote_peer_id,
@@ -144,6 +161,7 @@ class TestEnsureClosureHappy:
 
         client_store = ContentStore()
         dispatcher = _ServerDispatcher(server_store=server_store)
+        dispatcher.publish(result)
 
         _run(ensure_closure(dispatcher, blob_hash, client_store))
 
@@ -170,6 +188,7 @@ class TestEnsureClosureHappy:
 
         client_store = ContentStore()
         dispatcher = _ServerDispatcher(server_store=server_store)
+        dispatcher.publish(result)
 
         _run(ensure_closure(dispatcher, blob_hash, client_store))
 
@@ -194,6 +213,7 @@ class TestEnsureClosureHappy:
             pre_seeded.add(client_store.put(ch))
 
         dispatcher = _ServerDispatcher(server_store=server_store)
+        dispatcher.publish(result)
         _run(ensure_closure(dispatcher, blob_hash, client_store))
 
         assert reassemble_content(blob_hash, client_store) == payload
@@ -338,6 +358,12 @@ class TestFrameBudgetRespected:
             keypair=kp,
         )
 
+    @staticmethod
+    def _publish(ctx: HandlerContext, hashes: list[bytes]) -> None:
+        """The §6.4.2 binding ``ingest`` writes — ``get`` serves nothing else."""
+        for h in hashes:
+            ctx.emit_pathway.emit_hash(f"system/content/{bytes(h).hex()}", h)
+
     def test_oversize_response_splits_to_missing_with_pending_annotation(self):
         """Per CONTENT v3.6 Amendment 1: when the ideal response would
         exceed the configured frame budget, the handler SHOULD include as
@@ -365,6 +391,7 @@ class TestFrameBudgetRespected:
                 request_hashes.append(store.put(chunk_ent))
 
             ctx = self._make_handler_ctx(store, "system/content")
+            self._publish(ctx, request_hashes)
             result = _run(content_handler(
                 CONTENT_HANDLER_PATTERN, "get",
                 {"data": {"hashes": request_hashes}}, ctx,
@@ -429,6 +456,7 @@ class TestFrameBudgetRespected:
             ent_hash = store.put(ent)
 
             ctx = self._make_handler_ctx(store, "system/content")
+            self._publish(ctx, [ent_hash])
             result = _run(content_handler(
                 CONTENT_HANDLER_PATTERN, "get",
                 {"data": {"hashes": [ent_hash]}}, ctx,

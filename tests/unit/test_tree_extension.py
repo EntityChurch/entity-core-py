@@ -100,6 +100,35 @@ def _snap_included(result: dict) -> dict:
     return result.get("envelope_included") or {}
 
 
+def _carry(ctx: HandlerContext, result: dict) -> bytes:
+    """SUPPLY a snapshot and its trie nodes in the request, and name it.
+
+    Under a caller capability a diff admits a snapshot — and every node it
+    reads — only as supplied or as the caller's current snapshot of a named
+    prefix (A-67 DRAFT 3 Amendment 1 §13.1). Held in the store is neither.
+    """
+    snap = _snap_entity(result)
+    ctx.included[snap["content_hash"]] = snap
+    ctx.included.update(_snap_included(result))
+    return snap["content_hash"]
+
+
+def _carry_with_leaves(ctx: HandlerContext, result: dict) -> bytes:
+    """:func:`_carry`, plus every leaf entity the snapshot binds.
+
+    A merge binds a leaf only if it was supplied, is already bound at its
+    target, or is readable at `source_prefix` (A-67 DRAFT 3 §1) — so a caller
+    merging a snapshot it took carries what it binds.
+    """
+    from entity_core.storage.trie import collect_all_bindings
+
+    snap_hash = _carry(ctx, result)
+    cs = ctx.emit_pathway.content_store
+    for _key, h in collect_all_bindings(_snap_entity(result)["data"]["root"], "", cs):
+        ctx.included[h] = cs.get(h).to_dict()
+    return snap_hash
+
+
 class TestTreeSnapshot:
     """Tests for snapshot operation."""
 
@@ -194,14 +223,7 @@ class TestTreeDiff:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snapshot_hash = _snap_entity(result)["content_hash"]
-
-        # Store snapshot in content store
-        snapshot_entity = Entity(
-            type="system/tree/snapshot",
-            data=_snap_entity(result)["data"],
-        )
-        handler_context.emit_pathway.content_store.put(snapshot_entity)
+        snapshot_hash = _carry(handler_context, result)
 
         # Diff with itself
         result = await tree_handler(
@@ -227,8 +249,7 @@ class TestTreeDiff:
         result1 = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap1 = Entity(type="system/tree/snapshot", data=_snap_entity(result1)["data"])
-        h1 = emit_pathway.content_store.put(snap1)
+        h1 = _carry(handler_context, result1)
 
         # Add entity
         emit_pathway.emit("data/new.txt", Entity(type="test/file", data={"content": "New"}))
@@ -237,8 +258,7 @@ class TestTreeDiff:
         result2 = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap2 = Entity(type="system/tree/snapshot", data=_snap_entity(result2)["data"])
-        h2 = emit_pathway.content_store.put(snap2)
+        h2 = _carry(handler_context, result2)
 
         # Diff
         result = await tree_handler(
@@ -261,8 +281,7 @@ class TestTreeDiff:
         result1 = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap1 = Entity(type="system/tree/snapshot", data=_snap_entity(result1)["data"])
-        h1 = emit_pathway.content_store.put(snap1)
+        h1 = _carry(handler_context, result1)
 
         # Remove an entity
         emit_pathway.delete("data/file1.txt")
@@ -271,8 +290,7 @@ class TestTreeDiff:
         result2 = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap2 = Entity(type="system/tree/snapshot", data=_snap_entity(result2)["data"])
-        h2 = emit_pathway.content_store.put(snap2)
+        h2 = _carry(handler_context, result2)
 
         # Diff
         result = await tree_handler(
@@ -294,8 +312,7 @@ class TestTreeDiff:
         result1 = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap1 = Entity(type="system/tree/snapshot", data=_snap_entity(result1)["data"])
-        h1 = emit_pathway.content_store.put(snap1)
+        h1 = _carry(handler_context, result1)
 
         # Modify an entity
         emit_pathway.emit("data/file1.txt", Entity(type="test/file", data={"content": "Modified"}))
@@ -304,8 +321,7 @@ class TestTreeDiff:
         result2 = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap2 = Entity(type="system/tree/snapshot", data=_snap_entity(result2)["data"])
-        h2 = emit_pathway.content_store.put(snap2)
+        h2 = _carry(handler_context, result2)
 
         # Diff
         result = await tree_handler(
@@ -346,8 +362,7 @@ class TestTreeMerge:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap = Entity(type="system/tree/snapshot", data=_snap_entity(result)["data"])
-        snap_hash = emit_pathway.content_store.put(snap)
+        snap_hash = _carry_with_leaves(handler_context, result)
 
         # Create empty target tree
         handler_context.tree_registry.create({
@@ -379,8 +394,7 @@ class TestTreeMerge:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap = Entity(type="system/tree/snapshot", data=_snap_entity(result)["data"])
-        snap_hash = emit_pathway.content_store.put(snap)
+        snap_hash = _carry_with_leaves(handler_context, result)
 
         # Modify entity in default tree
         emit_pathway.emit("data/file1.txt", Entity(type="test/file", data={"content": "Modified"}))
@@ -417,8 +431,7 @@ class TestTreeMerge:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap = Entity(type="system/tree/snapshot", data=_snap_entity(result)["data"])
-        snap_hash = emit_pathway.content_store.put(snap)
+        snap_hash = _carry_with_leaves(handler_context, result)
 
         # Modify entity
         emit_pathway.emit("data/file1.txt", Entity(type="test/file", data={"content": "Modified"}))
@@ -452,8 +465,7 @@ class TestTreeMerge:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap = Entity(type="system/tree/snapshot", data=_snap_entity(result)["data"])
-        snap_hash = emit_pathway.content_store.put(snap)
+        snap_hash = _carry_with_leaves(handler_context, result)
 
         # Modify entity
         modified_entity = Entity(type="test/file", data={"content": "Modified"})
@@ -490,8 +502,7 @@ class TestTreeMerge:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": ""}}, handler_context
         )
-        snap = Entity(type="system/tree/snapshot", data=_snap_entity(result)["data"])
-        snap_hash = emit_pathway.content_store.put(snap)
+        snap_hash = _carry_with_leaves(handler_context, result)
 
         # Create empty target tree
         handler_context.tree_registry.create({
@@ -533,8 +544,7 @@ class TestTreeMerge:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": "data/"}}, handler_context
         )
-        snap = Entity(type="system/tree/snapshot", data=_snap_entity(result)["data"])
-        snap_hash = emit_pathway.content_store.put(snap)
+        snap_hash = _carry_with_leaves(handler_context, result)
 
         # Create target tree
         handler_context.tree_registry.create({
@@ -873,8 +883,6 @@ class TestCapabilityChecks:
         result = await tree_handler(
             "system/tree", "snapshot", {"data": {"prefix": "data/"}}, permissive_ctx
         )
-        snap = Entity(type="system/tree/snapshot", data=_snap_entity(result)["data"])
-        snap_hash = emit_pathway.content_store.put(snap)
 
         # Create restrictive context without put permission
         restrictive_cap = {
@@ -895,6 +903,7 @@ class TestCapabilityChecks:
             tree_registry=tree_registry,
             handler_pattern="system/tree",
         )
+        snap_hash = _carry_with_leaves(restrictive_ctx, result)
 
         # Try merge
         result = await tree_handler(

@@ -31,6 +31,164 @@ deleting the thing.**
 
 ---
 
+## SA-PY-138 — what an ABSENT capability is, in process, is defined nowhere, and py read it as "no decodable `grants` list"
+
+**Status:** **open, routed** (py `ROUTING-2026-11-20-a-entity-core-go-entity-system-architecture-the-whole-round-is-built-at-py-and-the-text-does-not-say-ten-things-it-needs-to`). Found building go `-20-c` §3 item 4.
+
+**The text.** S-15: *"the peer's own acts are not at a caller's request"*, naming startup, local configuration and the
+peer's own registrations. go `-20-c` §3 item 4: *"A capability that is present and does not decode refuses; it never
+skips the check."* **No core text says what an absent capability looks like to a handler.**
+
+**Why it matters.** py's shared predicate answered *"is there a presented `grants` list"*, so `{"grants": "x"}` was the
+peer's own act and every check gated on it was skipped — at `register` and `configure`, a mint with no bound.
+
+**What we do meanwhile.** Absent is `None` or the empty mapping both dispatchers pass; anything else is a caller's, and a
+caller's that does not decode is `403 capability_denied` (`entity_handlers/_common.py`, gate
+`tests/unit/test_caller_capability_decode_refuses.py`).
+
+**Proposed edit.** One sentence in core §6.8 row 1: *"A request that presents a capability is at a caller's request,
+whether or not the capability decodes."*
+
+## SA-PY-137 — a revoking sweep's ORDER is unwritten: unbind-then-mark leaves a live token nobody can find
+
+**Status:** **open, routed** (same packet). Found building S-2.
+
+**The text.** -K §3.3: a failed bind, unbind or read is `500 storage_error`. **Nothing says which comes first in a
+sweep.** go writes the marker, then unbinds. py unbound first.
+
+**Why it matters.** Unbind-then-mark with the mark failing leaves the token live and out of every index that would let a
+later sweep find it.
+
+**What we do meanwhile.** Marker first, then unbind, then count it revoked (`role.py`, `identity.py`); a marker that did
+not land raises `RevocationMarkerError` (`capability/revocation.py`).
+
+**Also unstated:** whether a store failure in the revocation step outranks an earlier step's refusal (scope). py holds
+the revocation verdict and answers `500`.
+
+**Proposed edit.** -K §5.1: *"A sweep writes the marker before it removes any index of the token."*
+
+## SA-PY-136 — SUBSCRIPTION's stored verdict (L-5): a restart re-arms a slot record anyone with `tree:put` could plant
+
+**Status:** **open, routed** (same packet). Found building ext §13.1's L-5 row.
+
+**The text.** *"A loading engine reads both, and arms no subscription without them."* It does not say to re-decide.
+
+**Why it matters.** A record at `system/subscription/{id}` naming itself, with `disclosure: hashes` and any live
+capability hash, is re-armed at restart — at go as well. py's live path arms only the handler's own write (a mark on the
+emit context); load cannot, because no mark persists.
+
+**Also unnamed by the text:** the member that holds the capability hash (py uses go's `subscriber_capability`); that the
+notification's `uri` becomes optional (the `event` level needs it); and which serve bound decides disclosure — *"as
+`include_payload`'s read is"* is the subscription handler's bound at go and `system/tree`'s at py.
+
+**Proposed edit.** Re-decide disclosure at load from the stored capability, which makes the stored verdict an
+optimisation rather than authority; name the member; mark `uri` optional.
+
+## SA-PY-135 — a missing LEAF entity: TREE-WALK-VALUE-1 fails the walk, and go omits it
+
+**Status:** **open, routed** (same packet). Found building EXTENSION-TREE §3.8 R1.
+
+**The text.** Appendix A `TREE-WALK-VALUE-1`: *"a withheld bucket value entity, not a link, also fails"*. R2: a node's
+children are *"every bucket tuple's `value_hash` and every link"*. §6.2 says both *"`included` contains what is locally
+available"* and *"included MUST contain … all data entities referenced by leaf bindings"*. go's
+`CollectTrieEntitiesExcept`: *"A missing LEAF entity is still omitted."*
+
+**What we do meanwhile.** A missing **node** is `502 incomplete_walk` everywhere; a missing **leaf entity** is omitted
+in `extract` and `collect_trie_entities_except`, as go does. VALUE-1 is not ported.
+
+**Proposed edit.** Say whether R1 reaches leaf entities, and reconcile §6.2's two sentences.
+
+## SA-PY-134 — COMPUTE (-L first pass): an unreadable env is `not_found` in landed §4.3 and `scope_unreachable` at go
+
+**Status:** **open, routed** (same packet).
+
+**The text.** Landed §4.3: *"if env is null: return error("not_found", …)"*. Ext §12.5's row: *"`scope_unreachable`, as
+unheld"*. go answers `scope_unreachable` for the env.
+
+**Also unruled:** N4 covers *"a closure this peer's evaluation created"* — does that span evaluations (a closure stored
+and applied later in a new `EvalContext`)? And does the `content_store_access` allowance count as a read?
+
+**And the one that decides a validator row:** -L's *Readable* includes what is *"reachable from such a binding by the
+structure the operation reads (a trie under it; a version reachable from …)"*. Read for any hash reference, a caller
+writes a scope naming `H(X)` at its own path and reads `X` by structure — SA-1's attack through the tree instead of
+`included`. Read for tries and histories only, a caller's own scope at its own path is not readable through its
+closure, and go's `v319b_scope_unreachable` (env and closure at the caller's paths, one ghost binding) answers
+`not_found` instead of `scope_unreachable`. Our first build did exactly that.
+
+**What we do meanwhile.** The env is the closure's structure and loads by the closure's road (the closure still
+resolves through the placeholder `resolve`); each `kind:"entity"` binding must be supplied or readable on its own, else
+`scope_unreachable`, identical to unheld — go's build. A closure from an earlier evaluation is read the same way.
+`content_store_access` counts as readable.
+
+**Proposed edit.** Say that *"the structure the operation reads"* is a trie under the binding and a version's history,
+and that any other hash reference inside an entity admits nothing by itself.
+
+## SA-PY-133 — CONTENT (-L first pass): "readable" is a tree `get` in -L, and `system/content` in core §6.3 and CONTENT §6.4.3
+
+**Status:** **open, routed** (same packet).
+
+**The text.** -L: *"a `get` of that path by the principal would pass `check_caller_path` (§6.3)"*. Core §6.3:
+*"`EXTENSION-CONTENT`'s `get` passes `system/content`, which is conformant"*. CONTENT §6.4.3's probe-only row:
+*"`system/content:get` on `{namespace}/*` only | Probe by hash; retrieve content for known hashes"*. go checks the
+binding only, so a leaf exclude is not honoured there.
+
+**What we do meanwhile.** Served only when `{ns}/{hex(H)}` binds H **and** the caller passes `get` on that leaf in the
+`system/content` frame. A tree-`get` reading would break §6.4.3's probe row.
+
+## SA-PY-132 — REVISION: ext §13.1 stages `merge`'s `source_envelope`, and §4.4.4's `merge-params` declares none
+
+**Status:** **open, routed** (same packet).
+
+**The text.** §13.1's staging row names *"REVISION `merge`, `source_envelope`"*. Landed §4.4.4 `merge-params` has no
+such field. go has one.
+
+**What we do meanwhile.** py's REVISION `merge` has no `source_envelope`, so nothing is staged there. TREE `merge`'s
+envelope is staged (`entity_handlers/tree.py`).
+
+## SA-PY-131 — "may read the history" (-L Amendment 3 item 6) does not say whether a version needs `get` on the prefix itself
+
+**Status:** **open, routed** (same packet).
+
+**The text.** *"`get` over the bindings, per path"* and *"A principal whose `get` excludes `{prefix}/private/` reads
+every version of the prefix except what is bound under that subtree."* go's `historyReadable` requires `get` on the
+prefix path itself.
+
+**Why it matters.** A principal with `get` only on `{prefix}/pub/*` has every version refused at both seats, although
+the sentence above reads as admitting them with `pub/` visible.
+
+**What we do meanwhile.** go's reading: `get` on the prefix itself admits the history; responder reads then serve per
+path.
+
+## SA-PY-130 — the REVISION "not held" answer has four spellings across the text and go
+
+**Status:** **open, routed** (same packet).
+
+**The text vs go.** Ext §3 row: *"Otherwise `404 version_not_found`"*. go answers `404 not_found` (merge, checkout,
+branch, diff), **`200` with no ancestor** at `find-ancestor`, **`200` with an empty list** at `log`, and **`200` with
+every hash `missing`** at `fetch-entities`, where §12.3 says *"`404`, as not held"* with no code and landed text says
+`403 invalid_snapshot`.
+
+**What we do meanwhile.** The text: `404 version_not_found` for a version (branch and tag names keep `ref_not_found`),
+`404 snapshot_not_found` at `fetch-entities`, `404 base_not_found` at `fetch-diff` (`base_not_a_version` retired).
+
+**Proposed edit.** One code per refusal, named in §3, so a validator can hold a seat to it.
+
+## SA-PY-129 — H-12's paging cannot terminate as written: `fetch-params` has no cursor
+
+**Status:** **open, routed** (same packet; go's G-20d-2 is the same finding).
+
+**The text.** REVISION 3.17 H-12: *"`pull` repeats `fetch`, passing the last version received, while `has_more` is
+true."* Landed §4.4.6: `since` is an exclusive watermark and the walk starts at the remote head, so passing the oldest
+version received answers the first page again.
+
+**What we do meanwhile.** go's form: double `depth` each round until `has_more` is false; after 32 pages, `502
+incomplete_fetch`. The responder's `has_more` now walks one past the page (it was true at exactly `depth`).
+
+**Proposed edit.** Name a cursor in `fetch-params`, or define `has_more` against `depth` and say pull re-asks with a
+larger one.
+
+---
+
 ## SA-PY-128 — §3.6's operation summary says `revoke` "unbinds the token (if it has a known storage path)"; §6.2 says the handler "unbinds nothing"
 
 **Status:** **open, routed** (py `ROUTING-2026-11-13-a-entity-core-go-entity-system-architecture-h-holds-only-if-revoking-a-child-is-a-token-rule-g-h-2-refuses-go-s-own-revoke-road-and-h4-misses-what-the-peer-key-signs` §12). Found while reviewing `-H`. **We follow the wrong one.**

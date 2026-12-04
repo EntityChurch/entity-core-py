@@ -467,6 +467,7 @@ class TestQueryHandlerFind:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -695,6 +696,7 @@ class TestQueryHandlerCount:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -731,6 +733,7 @@ class TestQueryValidation:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -819,6 +822,7 @@ class TestFieldFilterOperators:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -997,6 +1001,7 @@ class TestConstraintHandling:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -1188,6 +1193,7 @@ class TestPathFilter:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
@@ -1256,6 +1262,7 @@ class TestErrorHandling:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)

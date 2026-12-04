@@ -69,6 +69,7 @@ from entity_handlers.quorum import (
     quorum_event_path,
 )
 from entity_handlers.tree import tree_handler
+from tests.trie_envelopes import snapshot_envelope
 
 #: ``hook name -> why it is not a reader of a bound statement``.
 #:
@@ -290,13 +291,13 @@ class TestTheKeepersOrderInsideOneMerge:
         # The quorum and its update arrive together, in ONE merge, with the
         # signature CARRIED and bound nowhere. Item 42's split: `included` is
         # what the write carries, the snapshot's bindings are what it binds.
-        for entity in (quorum, update, signature, signer_identity):
-            pathway.content_store.put(entity)
-        snapshot = Entity(type="system/tree/snapshot", data={"bindings": {
-            quorum_entity_path(q): q,
-            quorum_event_path(q, update.compute_hash()): update.compute_hash(),
-        }})
-        pathway.content_store.put(snapshot)
+        envelope = snapshot_envelope(
+            {
+                quorum_entity_path(q): q,
+                quorum_event_path(q, update.compute_hash()): update.compute_hash(),
+            },
+            [quorum, update, signature, signer_identity],
+        )
 
         wide = {"grants": [{
             "handlers": {"include": ["*"]},
@@ -310,15 +311,7 @@ class TestTheKeepersOrderInsideOneMerge:
         )
         merged = asyncio.run(tree_handler(
             "system/tree", "merge",
-            {"data": {"source_envelope": {
-                "root": snapshot.to_dict(include_hash=True),
-                "included": {
-                    e.compute_hash().hex(): e.to_dict(include_hash=True)
-                    for e in (
-                        quorum, update, signature, signer_identity,
-                    )
-                },
-            }}},
+            {"data": {"source_envelope": envelope}},
             tree_ctx,
         ))
         assert merged["status"] == 200, merged

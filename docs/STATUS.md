@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-19 · public: v0.8.0 (master)_
+_Updated: 2026-11-20 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-19 at `6257 passed, 81 skipped in 171.98s`, exit 0.** The skips are
+measured 2026-11-20 at `6488 passed, 81 skipped in 163.27s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,25 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A hash the caller names is authority to nothing, a merge is one version, and a subscriber sees only what it could read (2026-11-20)
+
+The largest round since the signature companion: the first pass of the proposal that a content hash named in a request
+admits nothing by itself, REVISION 3.17's data-loss repair, the third draft of the issuance-record proposal, and the
+peer-wildcard overlap rule — every one built ahead of its fold.
+
+| area | what changed here |
+|---|---|
+| **a named hash admits nothing** | CONTENT, COMPUTE, CONTINUATION, TREE `diff`/`merge`, REVISION and HISTORY serve or bind an entity a request names by hash only if the request supplied it or the caller could already read it, and a refusal reads exactly like *not held* |
+| **one act, one version** | a REVISION merge, cherry-pick or revert used to record a version per binding, some recording deletions; it now records one, and an interrupted apply is completed before the prefix is served |
+| **a walk that cannot finish says so** | a trie node that does not resolve is `502 incomplete_walk`, never a shorter answer |
+| **subscriptions** | the pattern is the request's resource, the matcher is the core matcher, and a notification carries a hash or a path only to a subscriber whose capability would reveal it, while that capability is live |
+| **issuance records, DRAFT 3** | the record check comes after revocation, and every runtime mint carries a random nonce |
+| **peer wildcards** | a grant pattern beginning `/*/` now overlaps the peer it stands for, closing five admissions of an excluded path |
+| **store failures** | a revocation read or marker write that fails is `500 storage_error`, never *not revoked* |
+
+Ten places the text does not yet say what a builder needs are logged as `SA-PY-129` to `SA-PY-138` in
+`docs/SPEC-AMBIGUITIES.md` and routed upstream.
 
 ## A revoked root stays revoked when its record is gone, records end, and the durability extension is retired (2026-11-19)
 

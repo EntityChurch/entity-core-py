@@ -365,3 +365,11 @@ if the declaration is right the fault is in the cache or the unpack, not in your
   fails identically), and reproducing the failure **at the pre-session tip** is what attributes
   it — one `git worktree add --detach <old-tip>` plus `make build` settles *is this my diff* in
   one command.
+
+- **AN AGENT WORKTREE STARTS AT A MASTER-SIDE COMMIT, 221 BEHIND `dev` — EVERY ONE OF FIVE HAD TO FAST-FORWARD.**
+  *2026-11-20. Enforcement point: the delegation prompt — tell the agent to check `git log -1` against `dev` and
+  fast-forward before any edit.* `isolation: worktree` checked out `0680cb2`, not `dev`'s tip. All five build agents
+  noticed and fast-forwarded; one that did not would have built against a tree missing the whole -K line and produced a
+  branch that conflicts with everything. **And never type a person's address into a command:** a hand-written
+  `Signed-off-by:` on a merge tripped the operator's email guard; `git merge --signoff` and `git commit -s` take the
+  identity from git config.

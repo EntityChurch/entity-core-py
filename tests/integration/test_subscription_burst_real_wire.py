@@ -134,7 +134,7 @@ async def _install_subscription(
     us focus on the burst-delivery path.
     """
     from entity_handlers.subscription import SubscriptionEntity
-    from entity_core.storage.emit import EmitContext
+    from tests.subscription_harness import subscribe_write_context, with_live_verdict
 
     subscription_id = f"burst-test-{int(time.time() * 1e6)}"
 
@@ -153,12 +153,15 @@ async def _install_subscription(
         deliver_token=token_hash,
         created_at=int(time.time() * 1000),
     )
+    sub = with_live_verdict(sub, publisher.emit_pathway, publisher.keypair)
     sub_entity = Entity(type=SubscriptionEntity.TYPE, data=sub.to_dict())
     sub_uri = publisher.emit_pathway.entity_tree.normalize_uri(
         f"system/subscription/{subscription_id}"
     )
+    # The subscription handler's own write context: the live index arms
+    # nothing else (S-3).
     publisher.emit_pathway.emit(
-        sub_uri, sub_entity, EmitContext.protocol(author=publisher.peer_id)
+        sub_uri, sub_entity, subscribe_write_context(publisher.peer_id)
     )
     return subscription_id
 

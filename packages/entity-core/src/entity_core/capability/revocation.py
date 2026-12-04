@@ -70,8 +70,17 @@ from typing import Any, Protocol, runtime_checkable
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
+from entity_core.storage.errors import StorageError
 
 REVOCATIONS_ROOT = "system/capability/revocations"
+
+
+class RevocationMarkerError(StorageError):
+    """The marker write did not land, so the revocation did not happen.
+
+    The operation that revoked answers ``status``/``code`` (the dispatcher
+    does, for a handler that lets it propagate) and reports nothing revoked.
+    """
 WITHDRAWALS_ROOT = "system/capability/withdrawals"
 GRANTS_ROOT = "system/capability/grants"
 
@@ -161,6 +170,11 @@ def _resolve_parent(
 
     Persisted caps live in the store; freshly-wired caps may only exist in the
     envelope's included map until the receiver opts to persist them.
+
+    ``None`` is *not held anywhere*, which the walk answers as an unresolvable
+    link. A store read that FAILS is not that: it raises through (go's F-6,
+    ``ROUTING-2026-11-20-c-…`` §3 item 1), and the request answers ``500
+    storage_error``, never ``403 capability_revoked`` for a store fault.
     """
     stored = content_store.get(parent_hash)
     if stored is not None:
@@ -207,6 +221,14 @@ def marker_exists(entity_tree: EntityTree, link_hash: bytes) -> bool:
     unknown here was held rather than bound. That revoke is now refused
     (`404 target_unresolved`), so the grow-only subtree is the whole answer
     and there is no second store a marker can hide in.
+
+    ⛔ **A read that fails RAISES; it is never ``False``** (-K DRAFT 3
+    Amendment 1 item 3: *"A store failure reading a marker fails the
+    operation with `500 storage_error`; it is never read as a marker that is
+    absent"*). The marker read is where that collapse fails OPEN. So there is
+    no ``try`` here and none may wrap a call of this: a backend's
+    :class:`~entity_core.storage.errors.StoreReadError` propagates to the
+    dispatcher, which answers it. ``None`` from ``get`` means *not bound*.
     """
     return entity_tree.get(f"{REVOCATIONS_ROOT}/{link_hash.hex()}") is not None
 
@@ -378,6 +400,17 @@ def write_revocation_marker(
 
     Idempotent: a marker already at the path is left alone, and a second
     revocation of the same token is not an error.
+
+    ⛔ **A write that did not land RAISES** :class:`RevocationMarkerError`
+    (``500 storage_error`` / ``507 storage_full``), the way
+    :func:`entity_core.capability.issuance.record_issuance` does. ``emit``
+    answers a refusal (cascade depth) as ``hash=None, status=503`` without
+    binding, and this discarded it: `revoke` answered ``200`` and every sweep
+    counted the token revoked while it stayed live. go had the same defect
+    (``ROUTING-2026-11-20-c-entity-core-rust-entity-core-py-two-subscription-leaks-first-then-m-the-l-first-pass-and-the-k-nonce-as-go-built-them``
+    §3 item 1: *"A sweep never reports a token revoked when its marker write
+    failed"*). A caller that unbinds an index entry writes this FIRST, so a
+    failure leaves the token both live and still findable.
     """
     from entity_core.protocol.entity import Entity as _Entity
 
@@ -390,7 +423,20 @@ def write_revocation_marker(
         marker_data["reason"] = reason
 
     marker = _Entity(type="system/capability/revocation", data=marker_data)
-    emit_pathway.emit(path, marker, emit_ctx)
+    try:
+        result = emit_pathway.emit(path, marker, emit_ctx)
+    except MemoryError as exc:
+        raise RevocationMarkerError(
+            f"revocation marker not written: {exc}", status=507, code="storage_full",
+        ) from exc
+    except StorageError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — any store failure fails the revocation
+        raise RevocationMarkerError(f"revocation marker not written: {exc}") from exc
+    if result.hash is None or result.status >= 500:
+        raise RevocationMarkerError(
+            f"revocation marker not written (emit status {result.status})",
+        )
     return marker.compute_hash()
 
 

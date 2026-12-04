@@ -154,7 +154,7 @@ class TestTheScopeIsTheInboxAndNothingElse:
         assert len(entries) == 1
         entry = entries[0]
         assert entry["operations"]["include"] == ["receive"]
-        assert entry["handlers"]["include"] == ["system/inbox/*"]
+        assert entry["handlers"]["include"] == ["system/inbox"]  # INBOX §5
         assert entry["resources"]["include"] == ["system/inbox/phase1"]
 
     def test_the_token_is_not_delegable(self, subscriber, engine):
@@ -220,3 +220,16 @@ class TestTheOneImplementation:
                 create_identity_entity(subscriber),
                 f"entity://{subscriber.peer_id}/system/inbox/phase1",
             )
+
+
+def test_a_token_py_mints_is_accepted_by_py_s_own_subscribe(subscriber, engine):
+    """INBOX §5: the grant's handler is `system/inbox`. `mint_deliver_token`
+    wrote `system/inbox/*` — the subtree below the handler under core §5.4 — so
+    the subscribe validator refused a token this package had just minted."""
+    from entity_handlers.subscription import _validate_deliver_token
+
+    cap, _granter, _sig = _mint(subscriber, engine)
+    assert _validate_deliver_token(
+        cap, f"entity://{subscriber.peer_id}/system/inbox/phase1", "receive",
+        subscriber.peer_id,
+    )

@@ -46,6 +46,7 @@ from entity_handlers.subscription import (
     SubscriptionEntity,
     SubscriptionExtension,
 )
+from tests.subscription_harness import subscribe_write_context, with_live_verdict
 
 
 HASH_IDENTITY = bytes([ALG_ECFV1_SHA256]) + b"identy" + b"\x00" * 26
@@ -92,12 +93,16 @@ def _install_subscription(
     keypair: Keypair,
     subscription: SubscriptionEntity,
 ) -> None:
-    """Emit a subscription entity so the internal hook indexes it."""
-    sub_entity = Entity(type=SubscriptionEntity.TYPE, data=subscription.to_dict())
+    """Emit a subscription entity so the internal hook indexes it — under
+    the subscription handler's own write context, the only write it arms (S-3)."""
+    sub_entity = Entity(
+        type=SubscriptionEntity.TYPE,
+        data=with_live_verdict(subscription, emit, keypair).to_dict(),
+    )
     uri = emit.entity_tree.normalize_uri(
         f"system/subscription/{subscription.subscription_id}"
     )
-    emit.emit(uri, sub_entity, EmitContext.protocol(author=keypair.peer_id))
+    emit.emit(uri, sub_entity, subscribe_write_context(keypair.peer_id))
 
 
 @pytest.fixture

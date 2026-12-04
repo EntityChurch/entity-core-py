@@ -106,7 +106,6 @@ from entity_sdk.revision import (
     RevisionStatus,
     TagListing,
     VersionDiff,
-    find_ancestor,
     revision,
 )
 from entity_sdk.registry import (
@@ -187,7 +186,6 @@ __all__ = [
     "REGISTRY_PATTERN",
     # Revision (SDK-EXTENSION-OPERATIONS §4 / EXTENSION-REVISION §4)
     "revision",
-    "find_ancestor",
     "RevisionClient",
     "RevisionStatus",
     "CommitResult",

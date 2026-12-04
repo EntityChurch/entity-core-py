@@ -4944,10 +4944,22 @@ class Peer:
             # because a name that does not cover `included` lets a broken copy
             # of this request collect a refusal under its name (F120).
             request_hash = envelope.name
-            response = ExecuteResponse.error(
-                request_id=request_id,
-                message=f"request processing failed: {type(exc).__name__}",
-            )
+            from entity_core.storage.errors import StorageError
+
+            if isinstance(exc, StorageError):
+                # §3.3's `500` row: a store failure is `storage_error` (or
+                # `507 storage_full`), as at the handler-path catch — never
+                # `internal_error`, and never the absence it could not read.
+                response = ExecuteResponse(
+                    request_id=request_id,
+                    status=Uint(exc.status),
+                    result={"code": exc.code, "message": str(exc)},
+                )
+            else:
+                response = ExecuteResponse.error(
+                    request_id=request_id,
+                    message=f"request processing failed: {type(exc).__name__}",
+                )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
                 request_hash=request_hash,
@@ -5184,6 +5196,8 @@ class Peer:
         so they don't propagate into the reader loop and tear the
         connection down.
         """
+        from entity_core.storage.errors import StorageError
+
         sem = self._inbound_sem()
         try:
             async with sem:
@@ -5195,6 +5209,16 @@ class Peer:
                 "inbound handler task failed: %s: %s",
                 type(exc).__name__, exc,
             )
+            # ⛔ **A store failure in pre-dispatch verification is answered,
+            # `500 storage_error`** (-K §3.3's `500` row; DRAFT 3 Amendment 1
+            # item 3). A marker, record or chain-parent read that fails inside
+            # `verify_request_integrity` raised to here, and here only logged
+            # it: the caller got NO response at all. Never `not revoked`, and
+            # never silence either.
+            if isinstance(exc, StorageError):
+                await self._reject_request_with_error(
+                    writer, conn_state, envelope, exc,
+                )
 
     async def _handle_connect(
         self,
@@ -9479,11 +9503,17 @@ class Peer:
                 # `507 storage_full` — and delivers nothing, at whichever
                 # handler raised it. Never `internal_error`. So does a read
                 # that did not complete (DRAFT 2 §11.1): a listing walk does
-                # not catch it, so it never answers a shorter `200`.
+                # not catch it, so it never answers a shorter `200`. A trie
+                # walk that met an unresolvable node is one too, as `502
+                # incomplete_walk` with its cut point (EXTENSION-TREE §3.8).
                 response = ExecuteResponse(
                     request_id=request_id,
                     status=Uint(e.status),
-                    result={"code": e.code, "message": str(e)},
+                    result={
+                        "code": e.code,
+                        "message": str(e),
+                        **getattr(e, "error_fields", {}),
+                    },
                 )
             else:
                 logger.debug("[dispatch] -> response status=500 code=internal_error")
@@ -10121,7 +10151,13 @@ class Peer:
                 code=carried_code,
             )
         except Exception as e:
+            from entity_core.storage.errors import StorageError
+
             logger.exception("[dispatch:internal] handler error: %s", e)
+            if isinstance(e, StorageError):
+                # The wire twin's code (§3.3's `500` row), so a store failure
+                # reads as one in process too, not as an uncoded `500`.
+                return ExecuteResult(status=e.status, error=str(e), code=e.code)
             return ExecuteResult(
                 status=500,
                 error=str(e),

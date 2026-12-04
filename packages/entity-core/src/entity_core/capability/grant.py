@@ -411,8 +411,13 @@ def mint_deliver_token(
 
     resource_path = extract_handler_path(inbox_uri)
     grants = [
+        # INBOX §5: `handlers: {include: ["system/inbox"]}`. This read
+        # `system/inbox/*`, which under core §5.4 is the subtree BELOW the
+        # handler and does not cover `system/inbox` itself — so py's own
+        # subscribe refused, `403 deliver_token_insufficient`, a token py had
+        # just minted.
         Grant.create(
-            handlers=["system/inbox/*"],
+            handlers=["system/inbox"],
             resources=[resource_path],
             operations=[inbox_operation],
         ),

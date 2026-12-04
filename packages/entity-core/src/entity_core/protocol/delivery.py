@@ -130,9 +130,19 @@ class InboxNotification:
     Attributes:
         subscription_id: ID of the subscription that generated this notification.
         event: The type of event ("created", "updated", "deleted").
-        uri: The URI that changed.
-        hash: The new content hash (None for deleted).
-        previous_hash: The previous content hash (None for created).
+        uri: The URI that changed — absent when the subscriber may neither
+            ``list`` nor ``get`` the pattern.
+        hash: The new content hash (None for deleted; absent when the
+            subscriber may not ``get`` the pattern).
+        previous_hash: The previous content hash (None for created; absent
+            as ``hash`` is).
+
+    ⛔ **Each field reaches only a subscriber whose capability would reveal
+    it** (ext ``PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-
+    COULD-ALREADY-READ`` §13.1): the hashes with ``get``, the ``uri`` with
+    ``list`` or ``get``, otherwise ``subscription_id`` and ``event`` only. So
+    ``uri`` is optional, and a reader that indexes it refuses a notification
+    the engine was right to send.
     """
 
     # EXTENSION-SUBSCRIPTION §2.2, RATIFIED 2026-08-10: renamed from
@@ -144,7 +154,7 @@ class InboxNotification:
 
     subscription_id: str
     event: str
-    uri: str
+    uri: str | None = None
     hash: Hash | None = None
     previous_hash: Hash | None = None
 
@@ -153,8 +163,9 @@ class InboxNotification:
         result: dict[str, Any] = {
             "subscription_id": self.subscription_id,
             "event": self.event,
-            "uri": self.uri,
         }
+        if self.uri is not None:
+            result["uri"] = self.uri
         if self.hash is not None:
             result["hash"] = self.hash
         if self.previous_hash is not None:
@@ -167,7 +178,7 @@ class InboxNotification:
         return cls(
             subscription_id=data["subscription_id"],
             event=data["event"],
-            uri=data["uri"],
+            uri=data.get("uri"),
             hash=data.get("hash"),
             previous_hash=data.get("previous_hash"),
         )

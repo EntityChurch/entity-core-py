@@ -57,6 +57,7 @@ from tests.identity_round_helpers import (
     quorum_event_path,
     signer,
 )
+from tests.trie_envelopes import snapshot_envelope
 
 #: Wide enough to reach every path these rows merge into. The rows are about
 #: what the arrival CONVERGENCE does, not about authorization, and a narrower
@@ -66,12 +67,6 @@ _OPEN = {"grants": [{
     "operations": {"include": ["*"]},
     "resources": {"include": ["*"]},
 }]}
-
-
-def _snapshot(bindings: dict[str, bytes]) -> Entity:
-    return Entity(
-        type="system/tree/snapshot", data={"bindings": dict(bindings)},
-    )
 
 
 def _arrive(
@@ -98,13 +93,7 @@ def _arrive(
     )
     return asyncio.run(tree_handler(
         "system/tree", "merge",
-        {"data": {"source_envelope": {
-            "root": _snapshot(bindings).to_dict(include_hash=True),
-            "included": {
-                e.compute_hash().hex(): e.to_dict(include_hash=True)
-                for e in carried
-            },
-        }}},
+        {"data": {"source_envelope": snapshot_envelope(bindings, carried)}},
         tree_ctx,
     ))
 

@@ -56,7 +56,59 @@ from typing import Any, Iterable
 
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
+from entity_core.storage.errors import StorageError
 from entity_core.utils.ecf import Hash, ecf_encode
+
+
+class IncompleteWalk(StorageError):  # noqa: N818 — the §3.8 condition's own name
+    """EXTENSION-TREE §3.8 R1/R3: a declared trie node did not resolve.
+
+    *"A node the walk needed and could not resolve → `incomplete_walk`, a
+    failure"* — never a skipped node and a shorter answer, because the two
+    are byte-identical at the consumer and the shorter one verifies.
+
+    ``missing_hash`` is the declared node that did not resolve;
+    ``declared_by`` is the node that declared it — R3's cut point, which is
+    what bounds the keys left unaccounted for. ``declared_by`` is ``None``
+    when the miss is the root the walk was handed: the walk does not know
+    what named it, and the operation that did fills it in
+    (:meth:`with_declarer` — the snapshot or version entity).
+
+    A :class:`StorageError` with Appendix A's status and code, so a site
+    that does not map it still answers ``502 incomplete_walk`` at the
+    dispatcher rather than ``internal_error``; a site that names the
+    root's declarer maps it itself, through ``incomplete_walk_response``.
+    """
+
+    def __init__(self, missing_hash: bytes, declared_by: bytes | None) -> None:
+        self.missing_hash = bytes(missing_hash)
+        self.declared_by = bytes(declared_by) if declared_by is not None else None
+        super().__init__(
+            "a trie node the walk needed did not resolve: "
+            f"{self.missing_hash.hex()} declared by "
+            f"{self.declared_by.hex() if self.declared_by else '(the caller)'}",
+            status=502,
+            code="incomplete_walk",
+        )
+
+    def with_declarer(self, root: bytes | None, declarer: bytes | None) -> IncompleteWalk:
+        """Name the declarer of a ROOT-level miss (the entity naming ``root``)."""
+        if (
+            self.declared_by is None
+            and root is not None
+            and declarer is not None
+            and self.missing_hash == bytes(root)
+        ):
+            return IncompleteWalk(self.missing_hash, declarer)
+        return self
+
+    @property
+    def error_fields(self) -> dict[str, bytes]:
+        """R3's two hashes, as the error entity carries them."""
+        fields = {"missing_hash": self.missing_hash}
+        if self.declared_by is not None:
+            fields["declared_by"] = self.declared_by
+        return fields
 
 # Entity type for trie nodes (unchanged across the v3.x → v4.0 fork — the
 # entity-type name is stable; only the data-field encoding changed).
@@ -181,7 +233,7 @@ class _Node:
     ``data`` carries entries in dense, sorted-by-position order; each entry
     is either a ``list[tuple[str, bytes]]`` (Bucket — tuples lex-sorted by
     key) or a ``bytes`` (Link — 33-byte sub-node hash). Use the
-    ``_load_node`` / ``_store_node`` helpers to round-trip via the content
+    ``_load_declared`` / ``_store_node`` helpers to round-trip via the content
     store; these enforce the canonical-form invariant on write.
     """
 
@@ -210,13 +262,23 @@ def _node_to_entity_data(node: _Node) -> dict[str, Any]:
     return {"map": _bitmap_to_bytes(node.bitmap), "data": node.data}
 
 
-def _load_node(node_hash: bytes, cs: ContentStore) -> _Node:
-    """Load a node from the content store, asserting type and shape."""
+def _load_declared(node_hash: bytes, cs: Any, declared_by: bytes | None) -> _Node:
+    """Load the trie node ``node_hash``, which ``declared_by`` declared.
+
+    §3.8 R1: a node that is absent, or present and not a trie node, did not
+    resolve, and that is :class:`IncompleteWalk` — never an empty node. This
+    replaced an ``_empty_node()`` fallback that every walk here inherited: an
+    enumeration came back short and verified, and ``trie_put`` /
+    ``trie_remove`` rebuilt over the empty subtree, dropping every binding
+    under the missing node from the new root — data loss reported as a
+    successful write.
+
+    ``cs`` is anything with ``get(hash)``: the content store, or an
+    admitted-node view that answers only for nodes the caller may reach.
+    """
     ent = cs.get(node_hash)
     if ent is None or ent.type != TRIE_NODE_TYPE:
-        # Caller may treat this as empty; the trie's root contract guarantees
-        # every reachable hash IS a trie node entity.
-        return _empty_node()
+        raise IncompleteWalk(node_hash, declared_by)
     bitmap_bytes = ent.data.get("map", b"\x00" * BITMAP_BYTES)
     data_list = ent.data.get("data", [])
     # Normalize the in-memory shape: buckets become lists of [key, hash] pairs
@@ -342,13 +404,16 @@ def trie_put(
     hash-equivalent to ``build_trie`` over the updated binding set.
     """
     routing = hash_bytes_of(relative_key)
-    root_node = _load_node(root_hash, content_store)
-    new_root = _put_at(root_node, routing, 0, relative_key, value_hash, content_store)
+    root_node = _load_declared(root_hash, content_store, None)
+    new_root = _put_at(
+        root_node, root_hash, routing, 0, relative_key, value_hash, content_store
+    )
     return _store_node(new_root, content_store)
 
 
 def _put_at(
     node: _Node,
+    node_hash: bytes,
     routing: bytes,
     level: int,
     key: str,
@@ -397,8 +462,8 @@ def _put_at(
         return _Node(bitmap=new_bitmap, data=new_data)
 
     # Link: descend into the sub-node and rewrite on ascent.
-    sub_node = _load_node(entry, cs)
-    new_sub = _put_at(sub_node, routing, level + 1, key, value_hash, cs)
+    sub_node = _load_declared(entry, cs, node_hash)
+    new_sub = _put_at(sub_node, entry, routing, level + 1, key, value_hash, cs)
     if new_sub.bitmap == sub_node.bitmap and new_sub.data == sub_node.data:
         return node  # no-op
     new_sub_hash = _store_node(new_sub, cs)
@@ -464,15 +529,16 @@ def trie_remove(
     byte-identical-output fuzzer (§12.1).
     """
     routing = hash_bytes_of(relative_key)
-    root_node = _load_node(root_hash, content_store)
+    root_node = _load_declared(root_hash, content_store, None)
     new_root, _changed = _remove_at(
-        root_node, routing, 0, relative_key, content_store, is_root=True
+        root_node, root_hash, routing, 0, relative_key, content_store, is_root=True
     )
     return _store_node(new_root, content_store)
 
 
 def _remove_at(
     node: _Node,
+    node_hash: bytes,
     routing: bytes,
     level: int,
     key: str,
@@ -511,14 +577,14 @@ def _remove_at(
         return node, False  # key not in bucket
 
     # Link: recurse, then enforce canonical form on ascent.
-    sub_node = _load_node(entry, cs)
+    sub_node = _load_declared(entry, cs, node_hash)
     new_sub, changed = _remove_at(
-        sub_node, routing, level + 1, key, cs, is_root=False
+        sub_node, entry, routing, level + 1, key, cs, is_root=False
     )
     if not changed:
         return node, False
 
-    return _replace_link_with_canonical(node, idx, p, new_sub, cs), True
+    return _replace_link_with_canonical(node, idx, p, new_sub, entry, cs), True
 
 
 def _replace_link_with_canonical(
@@ -526,6 +592,7 @@ def _replace_link_with_canonical(
     idx: int,
     position: int,
     new_sub: _Node,
+    old_sub_hash: bytes,
     cs: ContentStore,
 ) -> _Node:
     """Replace ``parent.data[idx]`` (a link) with the result of recursion.
@@ -534,8 +601,14 @@ def _replace_link_with_canonical(
     entries, collapse it: inline all reachable tuples into a single bucket
     at the position, lex-sorted by key. Otherwise re-link by the sub-node's
     new content hash.
+
+    The count walks ``new_sub``'s links, and every link it did not rewrite
+    was declared by the node it replaces (``old_sub_hash``) — the cut point a
+    miss names. Counting a sub-node it could not load as zero is what made
+    a remove BESIDE a missing node (never through it) collapse the parent
+    into a short bucket and drop every binding under the missing node.
     """
-    reachable = _collect_reachable_tuples(new_sub, cs)
+    reachable = _collect_reachable_tuples(new_sub, old_sub_hash, cs)
     new_data = list(parent.data)
 
     if len(reachable) < BUCKET_SIZE + 1:
@@ -556,12 +629,15 @@ def _replace_link_with_canonical(
 
 
 def _collect_reachable_tuples(
-    node: _Node, cs: ContentStore
+    node: _Node, node_hash: bytes | None, cs: Any
 ) -> list[tuple[str, bytes]]:
-    """Walk a sub-node and return all reachable ``(key, value_hash)`` tuples.
+    """Walk a node and return all reachable ``(key, value_hash)`` tuples.
 
-    Used by the CHAMP collapse path on delete (§3.4.2). Order is unspecified
-    here — the caller sorts before installing as a bucket.
+    Used by the CHAMP collapse path on delete (§3.4.2) and by every
+    enumeration. Order is unspecified here — callers sort. ``node_hash`` is
+    the hash that declares ``node``'s links (§3.8 R3). A declared link that
+    does not resolve raises :class:`IncompleteWalk` (R1); the children are
+    the node's DECLARED entries (R2), never the ones already present.
     """
     result: list[tuple[str, bytes]] = []
     for p in _set_bits(node.bitmap):
@@ -571,8 +647,8 @@ def _collect_reachable_tuples(
             for k, v in entry:
                 result.append((k, v))
         else:
-            sub = _load_node(entry, cs)
-            result.extend(_collect_reachable_tuples(sub, cs))
+            sub = _load_declared(entry, cs, node_hash)
+            result.extend(_collect_reachable_tuples(sub, entry, cs))
     return result
 
 
@@ -584,7 +660,7 @@ def _collect_reachable_tuples(
 def collect_all_bindings(
     node_hash: Hash,
     path_prefix: str,
-    content_store: ContentStore,
+    content_store: Any,
 ) -> list[tuple[str, bytes]]:
     """Flatten the trie at ``node_hash`` to a list of ``(key, value_hash)``.
 
@@ -597,10 +673,15 @@ def collect_all_bindings(
 
     Output order is hash-bit-traversal order; callers needing lex sort MUST
     sort at output (§4.3, §5.4).
+
+    Raises:
+        IncompleteWalk: a declared node did not resolve (§3.8 R1) — a root
+            that does not resolve carries ``declared_by=None`` for the
+            caller to name. Nothing partial is returned.
     """
-    node = _load_node(node_hash, content_store)
+    node = _load_declared(node_hash, content_store, None)
     result: list[tuple[str, bytes]] = []
-    for k, v in _collect_reachable_tuples(node, content_store):
+    for k, v in _collect_reachable_tuples(node, node_hash, content_store):
         result.append((join_path(path_prefix, k), v))
     return result
 
@@ -609,12 +690,26 @@ def collect_trie_hashes(
     node_hash: Hash,
     content_store: ContentStore,
 ) -> set[bytes]:
-    """Collect all hashes reachable through the trie (nodes + bound entities).
+    """Collect the hashes reachable through the trie (nodes + bound entities).
 
-    Used by fetch-entities to validate requested hashes against the trie
-    and by revision ``fetch-diff`` as the skip-set when threading a
-    closure bundle. Returns the trie-node hashes (root + all sub-node
-    links) plus the value_hashes from every bucket tuple.
+    ⚠ **Deliberately TOLERANT — §3.8 R4, and the only walk here that is.**
+    A node it cannot load is recorded and not descended, so the set comes
+    back SMALLER, never with a failure. That is correct only because of what
+    every caller does with the set, and each is the direction where smaller
+    is safe:
+
+    * ``fetch-diff``'s **skip set** (``EXTENSION-REVISION`` §4.4.19) — what
+      NOT to ship. A smaller skip set ships more, never less; go keeps
+      ``CollectReachableHashes`` tolerant for exactly this reason.
+    * ``fetch-entities``' and the published set's **serve set** — what MAY
+      be served. A smaller one serves less; the requester's own walk then
+      meets the miss and fails with ``incomplete_walk`` on its side.
+
+    It is never an enumeration and is never presented as one. **A caller
+    that would present the result — a listing, a diff, an extract's
+    ``included`` — must not use this**; walk with
+    :func:`collect_all_bindings` or :func:`collect_trie_entities_except`,
+    which fail instead.
     """
     result: set[bytes] = set()
     _collect_hashes_recursive(node_hash, content_store, result)
@@ -651,9 +746,8 @@ def load_trie_node(
     """Return the on-wire ``{map, data}`` data dict for a trie node.
 
     Returns ``None`` if the hash doesn't resolve to a trie node entity.
-    Callers that want the structured ``_Node`` should use ``_load_node``
-    internally; this is the public boundary for diagnostic / debugging
-    consumers.
+    A diagnostic / debugging boundary, not a walk: a walk loads through
+    ``_load_declared``, which fails on a miss (§3.8 R1).
     """
     ent = content_store.get(node_hash)
     if ent is None or ent.type != TRIE_NODE_TYPE:
@@ -666,6 +760,7 @@ def collect_trie_entities_except(
     skip: set[bytes],
     content_store: ContentStore,
     collected: dict[bytes, dict],
+    declared_by: bytes | None = None,
 ) -> None:
     """Collect trie-node + leaf-binding entities reachable from ``node_hash``,
     skipping any hash in ``skip``.
@@ -677,24 +772,28 @@ def collect_trie_entities_except(
     has is shared verbatim and need not be transmitted; same for any leaf
     data entity already in the caller's base closure.
 
-    Mirrors ``core-go`` ``tree.CollectTrieEntitiesExcept`` for wire
-    convergence.
+    **A trie node it must ship and cannot resolve raises**
+    :class:`IncompleteWalk` (§3.8 R1): a bundle missing a node of its own
+    root is a shorter answer that verifies. It returned early here, which
+    shipped the bundle without the subtree. A missing LEAF entity is still
+    omitted, as go's ``CollectTrieEntitiesExcept`` omits it — §6.2 has the
+    bundle carry *"what is locally available"*; whether §3.8's
+    ``TREE-WALK-VALUE-1`` overrides that for a bundle is open (it is not
+    settled here).
     """
     if node_hash in skip or node_hash in collected:
         return
     ent = content_store.get(node_hash)
-    if ent is None:
-        return
+    if ent is None or ent.type != TRIE_NODE_TYPE:
+        raise IncompleteWalk(node_hash, declared_by)
     collected[node_hash] = ent.to_dict()
-    if ent.type != TRIE_NODE_TYPE:
-        return
     bitmap = _bitmap_from_bytes(bytes(ent.data.get("map", b"\x00" * BITMAP_BYTES)))
     data_list = ent.data.get("data", [])
     for i, _p in enumerate(_set_bits(bitmap)):
         entry = data_list[i]
         if isinstance(entry, (bytes, bytearray)):
             collect_trie_entities_except(
-                bytes(entry), skip, content_store, collected
+                bytes(entry), skip, content_store, collected, node_hash
             )
         else:
             # Bucket — include leaf data entities at value_hashes (if local).
@@ -723,7 +822,7 @@ class _Change:
 def trie_diff(
     base_root_hash: Hash,
     target_root_hash: Hash,
-    content_store: ContentStore,
+    content_store: Any,
 ) -> tuple[
     list[tuple[str, bytes]],  # added: (key, target_hash)
     list[tuple[str, bytes]],  # removed: (key, base_hash)
@@ -737,12 +836,17 @@ def trie_diff(
     ``DecomposeEntries`` / ``ResolveAtDivergence``) is gone — IPLD HashMap
     nodes are fixed-position by bitmap, so there is no compressed-key
     divergence to resolve.
+
+    Raises:
+        IncompleteWalk: a node the diff needed did not resolve — §4.3's
+            ``null`` branches, *"what three engines each omitted"*. A root
+            miss carries ``declared_by=None``.
     """
     if base_root_hash == target_root_hash:
         return [], [], []
-    base = _load_node(base_root_hash, content_store)
-    target = _load_node(target_root_hash, content_store)
-    changes = _diff_nodes(base, target, content_store)
+    base = _load_declared(base_root_hash, content_store, None)
+    target = _load_declared(target_root_hash, content_store, None)
+    changes = _diff_nodes(base, base_root_hash, target, target_root_hash, content_store)
     added: list[tuple[str, bytes]] = []
     removed: list[tuple[str, bytes]] = []
     changed: list[tuple[str, bytes, bytes]] = []
@@ -759,7 +863,9 @@ def trie_diff(
     return added, removed, changed
 
 
-def _diff_nodes(a: _Node, b: _Node, cs: ContentStore) -> list[_Change]:
+def _diff_nodes(
+    a: _Node, a_hash: bytes, b: _Node, b_hash: bytes, cs: Any
+) -> list[_Change]:
     if a.bitmap == b.bitmap and a.data == b.data:
         return []
     out: list[_Change] = []
@@ -771,29 +877,33 @@ def _diff_nodes(a: _Node, b: _Node, cs: ContentStore) -> list[_Change]:
         entry_a = a.data[_data_index(a.bitmap, p)] if in_a else None
         entry_b = b.data[_data_index(b.bitmap, p)] if in_b else None
         if not in_a:
-            out.extend(_walk_entry_collect("added", entry_b, cs))
+            out.extend(_walk_entry_collect("added", entry_b, b_hash, cs))
             continue
         if not in_b:
-            out.extend(_walk_entry_collect("removed", entry_a, cs))
+            out.extend(_walk_entry_collect("removed", entry_a, a_hash, cs))
             continue
         if _is_bucket(entry_a) and _is_bucket(entry_b):
             out.extend(_diff_buckets(entry_a, entry_b))
         elif _is_link(entry_a) and _is_link(entry_b):
             if bytes(entry_a) == bytes(entry_b):
                 continue
-            sub_a = _load_node(bytes(entry_a), cs)
-            sub_b = _load_node(bytes(entry_b), cs)
-            out.extend(_diff_nodes(sub_a, sub_b, cs))
+            sub_a = _load_declared(bytes(entry_a), cs, a_hash)
+            sub_b = _load_declared(bytes(entry_b), cs, b_hash)
+            out.extend(
+                _diff_nodes(sub_a, bytes(entry_a), sub_b, bytes(entry_b), cs)
+            )
         elif _is_bucket(entry_a) and _is_link(entry_b):
-            bindings_b = _walk_entry_collect_bindings(entry_b, cs)
+            bindings_b = _walk_entry_collect_bindings(entry_b, b_hash, cs)
             out.extend(_diff_bucket_vs_bindings(entry_a, bindings_b))
         else:  # link, bucket
-            bindings_a = _walk_entry_collect_bindings(entry_a, cs)
+            bindings_a = _walk_entry_collect_bindings(entry_a, a_hash, cs)
             out.extend(_diff_bindings_vs_bucket(bindings_a, entry_b))
     return out
 
 
-def _walk_entry_collect(kind: str, entry: Any, cs: ContentStore) -> list[_Change]:
+def _walk_entry_collect(
+    kind: str, entry: Any, declaring_node_hash: bytes, cs: Any
+) -> list[_Change]:
     out: list[_Change] = []
     if _is_bucket(entry):
         for k, v in entry:
@@ -802,21 +912,21 @@ def _walk_entry_collect(kind: str, entry: Any, cs: ContentStore) -> list[_Change
             else:
                 out.append(_Change(kind="removed", key=k, a_hash=bytes(v)))
         return out
-    # Link: walk the sub-node
-    sub = _load_node(bytes(entry), cs)
+    # Link: walk the sub-node (§4.3 walk_entry_collect's null branch).
+    sub = _load_declared(bytes(entry), cs, declaring_node_hash)
     for p in _set_bits(sub.bitmap):
         sub_entry = sub.data[_data_index(sub.bitmap, p)]
-        out.extend(_walk_entry_collect(kind, sub_entry, cs))
+        out.extend(_walk_entry_collect(kind, sub_entry, bytes(entry), cs))
     return out
 
 
 def _walk_entry_collect_bindings(
-    entry: Any, cs: ContentStore
+    entry: Any, declaring_node_hash: bytes, cs: Any
 ) -> list[tuple[str, bytes]]:
     if _is_bucket(entry):
         return [(k, bytes(v)) for k, v in entry]
-    sub = _load_node(bytes(entry), cs)
-    return _collect_reachable_tuples(sub, cs)
+    sub = _load_declared(bytes(entry), cs, declaring_node_hash)
+    return _collect_reachable_tuples(sub, bytes(entry), cs)
 
 
 def _diff_buckets(a: list, b: list) -> list[_Change]:

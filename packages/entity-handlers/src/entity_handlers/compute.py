@@ -43,7 +43,12 @@ from entity_core.peer.extensions import Extension
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
-from entity_core.utils.ecf import ecf_encode, is_hash_ref
+from entity_core.utils.ecf import (
+    compute_ecf_hash,
+    ecf_encode,
+    get_hash_algorithm,
+    is_hash_ref,
+)
 from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
@@ -899,6 +904,49 @@ class EvalContext:
         return _validate_compute_resolvable(
             entity, h, self.has_content_store_access, self.authorized_data_hashes,
         )
+
+    def admit_named(self, h: Any) -> Entity | None:
+        """An entity this evaluation reaches by a hash the request names —
+        admitted, or ``None`` exactly as if it were not held.
+
+        Core -L (`PROPOSAL-POST-0.8.3.33-L-A-HASH-THE-CALLER-NAMES-IS-AUTHORITY-TO-NOTHING`)
+        L1: admitted only when **supplied** or **readable**, and *"that the
+        content store holds it admits it for no one"* (L3):
+
+        * **Supplied** — in the request's ``included``, under the hash the peer
+          computes from its ``{type, data}``, never under the map's key alone;
+          or an entity this evaluation computed and stored (a captured scope
+          and its entity bindings — *"an entity the peer computes from
+          admitted entities … is admitted"*), which ``_capture_scope`` marks
+          encountered.
+        * **Readable** — the principal may already read it, decided from what
+          this evaluation was granted, never by a search (-L Amendment 1):
+          bound at a path this evaluation read under ``check_read_permission``
+          (``mark_encountered``, §7.2's tree lookup); in the sealed set an
+          install audited under ``check_caller_path`` (D5); or the caller's
+          capability carries the ``content_store_access`` allowance, which is a
+          grant to read the store and is the one road on which the store
+          answers by itself.
+
+        ⚠ **Not :meth:`resolve`.** Its tier 3 admits a compute-typed hash bound
+        at *any* tree path, which is the search Amendment 1 forbids; arch moved
+        that tier to the placeholder (A-67 §13.2, *COMPUTE `resolve`*). go's
+        ``admitScopeEntity`` admits through its ``resolve``, which there reads
+        any held compute-typed entity; this does not.
+        """
+        if not isinstance(h, (bytes, bytearray)) or not h:
+            return None
+        key = bytes(h)
+        carried = self.included.get(key)
+        if carried is not None and _hash_of_carried(carried, key) == key:
+            return carried
+        if (
+            self.has_content_store_access
+            or key in self._encountered
+            or key in self.authorized_data_hashes
+        ):
+            return self.content_store.get(key)
+        return None
 
     def resolve_or_error(self, h: bytes, label: str) -> Entity | dict[str, Any]:
         """Resolve hash or return not_found error (§4.1 V31 helper)."""
@@ -2831,20 +2879,54 @@ def _capture_scope(scope: Scope, ctx: EvalContext) -> bytes | None:
     return h
 
 
-def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, Any]:
-    """Load scope from the content store, decoding kind-tagged bindings (v3.19b N4/N6/N8).
+def _hash_of_carried(entity: Entity, key: bytes) -> bytes:
+    """The hash the peer computes for a carried entity, in ``key``'s format.
 
-    Content-store-direct (N6): the scope entity and each ``kind:"entity"``
-    binding ride the closure's authorization (N4) — resolved straight from the
-    content store / envelope ``included``, bypassing the ``is_compute_type`` /
-    sealed-set tiers (a binding may be an app type like ``app/user``). A binding
-    hash that resolves nowhere yields ``compute/error{scope_unreachable}`` (N8)
-    — an error *value* (status 200), not a transport failure. An entity binding
-    is restored as its ``Entity`` so navigation reads it by kind, never by shape.
+    Never ``entity.compute_hash()``: that returns a carried ``content_hash``
+    verbatim (§1.8), which is the caller's claim, not the peer's computation.
+    """
+    return compute_ecf_hash(
+        {"type": entity.type, "data": entity.data}, get_hash_algorithm(key),
+    )
+
+
+def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, Any]:
+    """Load scope, decoding kind-tagged bindings (v3.19b N4/N6/N8), as -L bounds it.
+
+    **N4 holds for a scope this evaluation created**: the closure is an entity
+    the peer computed from admitted values, and :func:`_capture_scope` marks
+    the scope and every entity binding it stored encountered, so each is
+    *readable* below and is read content-store-direct (N6), bypassing the
+    ``is_compute_type`` / sealed-set tiers (a binding may be an app type like
+    ``app/user``). One road, not two: go keeps a separate created-scope set,
+    which here would be a branch no input can tell from this one.
+
+    ⛔ **Any other scope was reached by a hash the request names**, and N4's
+    *"the closure was authorized at creation"* is then a claim about someone
+    else's creation: a pre-computed closure (SA-1) whose env names H(X) made
+    every held X a read. So the env and each binding go through
+    :meth:`EvalContext.admit_named` — supplied or readable — and an
+    inadmissible one answers exactly as an unheld one (core -L L2): the env
+    with §4.3's ``not_found``, a binding with N8's ``scope_unreachable``, both
+    error *values* at status 200. A hash is ``mark_encountered`` only once
+    admitted, so a refusal here never becomes a resolution later.
+    (arch A-67 DRAFT 3 §12.3, row *COMPUTE §2.3 compute/scope, N4*.)
+
+    An entity binding is restored as its ``Entity`` so navigation reads it by
+    kind, never by shape.
     """
     if env_hash is None:
         return Scope()
-    env = ctx.content_store.get(env_hash)
+    # The env is the closure's own structure, so it is reached by the road
+    # the closure was — the closure itself still resolves through `resolve`,
+    # which is placeholder scope (A-67 §13.2). What a request-named closure
+    # must NOT do is make an arbitrary held entity a read, and that is the
+    # BINDINGS below, each admitted on its own (A-67 §12.3's COMPUTE row; go
+    # `-20-c` §3 item 5). Gating the env too answered `not_found` for a
+    # caller's own scope at its own path (go's `v319b_scope_unreachable`).
+    # Whether -L's "reachable by the structure the operation reads" admits
+    # past a binding is SA-PY-134.
+    env = ctx.admit_named(env_hash) or ctx.resolve(env_hash)
     if env is None:
         return make_error(ERR_NOT_FOUND, "Closure scope entity not found")
     ctx.mark_encountered(env_hash)
@@ -2860,11 +2942,7 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
                 resolved[name] = binding.get("value")
             elif kind == "entity":
                 bh = binding.get("entity_hash")
-                # N4: ride the closure's authorization — content-store-direct,
-                # not gated by is_compute_type / the sealed set.
-                ent = ctx.content_store.get(bh) if isinstance(bh, bytes) else None
-                if ent is None and ctx.included:
-                    ent = ctx.included.get(bh)
+                ent = ctx.admit_named(bh)
                 if ent is None:
                     # N8: unresolvable binding → error-as-value at apply time.
                     return make_error(

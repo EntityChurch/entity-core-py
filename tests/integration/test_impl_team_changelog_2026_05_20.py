@@ -37,6 +37,7 @@ from entity_handlers.revision import (
     VERSION_ENTRY_TYPE,
     DELETION_RESOLUTION_REJECTED,
     DELETION_RESOLUTION_VALID,
+    _compute_prefix_hash,
     revision_handler,
     sorted_parents,
     validate_merge_config,
@@ -67,6 +68,7 @@ def _make_handler_context(pattern: str = "system/revision") -> HandlerContext:
         remote_peer_id=kp.peer_id,
         handler_grant=permissive,
         caller_capability=permissive,
+        serve_bound_for=lambda _p: permissive,
         emit_pathway=pathway,
         handler_pattern=pattern,
         keypair=kp,
@@ -383,6 +385,13 @@ class TestTranscriptionInvariants:
             type=VERSION_ENTRY_TYPE,
             data={"root": remote_root, "parents": sorted_parents([v1])},
         ))
+        # As a client-mode `fetch` would leave it: under a remote-tracking
+        # reference, which is what puts a received version in the prefix's
+        # history (A-67 §13.1; a version no reference reaches is not admitted).
+        ph = _compute_prefix_hash(ctx, "")
+        pathway.entity_tree.set(
+            pathway.entity_tree.normalize_uri(f"system/revision/{ph}/remotes/remote-peer"), v2,
+        )
 
         # In-flight unversioned write before the FF.
         pathway.emit(
@@ -490,6 +499,7 @@ class TestContinuationLostErrorForwardNon2xxE2E:
             remote_peer_id=peer.peer_id,
             handler_grant=permissive,
             caller_capability=permissive,
+            serve_bound_for=lambda _p: permissive,
             emit_pathway=peer.emit_pathway,
             chain_id="validate-probe-chain",
             request_id="validate-probe-req-1",

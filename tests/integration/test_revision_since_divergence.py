@@ -62,6 +62,7 @@ def client(peer) -> EntityClient:
         remote_peer_id="test-remote",
         handler_grant=BLANKET,
         caller_capability=BLANKET,
+        serve_bound_for=lambda _p: BLANKET,
         emit_pathway=peer.emit_pathway,
         _execute_dispatcher=peer._dispatch_local_execute,
     )

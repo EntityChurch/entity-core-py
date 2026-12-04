@@ -121,7 +121,7 @@ def peer():
     return p
 
 
-def _ctx(peer, caller: dict) -> HandlerContext:
+def _ctx(peer, caller: dict, included: dict | None = None) -> HandlerContext:
     """A context whose **caller** capability is the scoped one.
 
     ``handler_grant`` stays open throughout: the tree handler's own grant is
@@ -143,12 +143,13 @@ def _ctx(peer, caller: dict) -> HandlerContext:
         # the arm where a wrong frame and a right frame agree.
         handler_pattern="system/tree",
         emit_pathway=peer.emit_pathway,
+        included=dict(included or {}),
     )
 
 
-async def _tree(peer, operation: str, data: dict, caller: dict) -> dict:
+async def _tree(peer, operation: str, data: dict, caller: dict, included: dict | None = None) -> dict:
     handler = peer.handlers.find_handler("system/tree")
-    return await handler("system/tree", operation, {"data": data}, _ctx(peer, caller))
+    return await handler("system/tree", operation, {"data": data}, _ctx(peer, caller, included))
 
 
 def _bindings_of(peer, snapshot_result: dict) -> set[str]:
@@ -339,16 +340,19 @@ class TestSnapshotIsTheRowThatSubsumes:
         scoped = await _tree(peer, "snapshot", {"prefix": "data/"}, SCOPED)
         empty = await _tree(peer, "snapshot", {"prefix": "nothing-here/"}, OPEN)
 
-        # `diff` keys on the SNAPSHOT entity's content hash, and a caller
-        # holding one stores it — over the wire that is a `tree:put` or a
-        # `content:ingest` of an entity the peer just handed them. Doing it
-        # directly here keeps the row about `diff`'s exemption rather than
-        # about which of the two ingest verbs is in scope.
-        cs = peer.emit_pathway.content_store
-        base = cs.put(Entity.from_dict(empty["result"]))
-        target = cs.put(Entity.from_dict(scoped["result"]))
+        # `diff` keys on the SNAPSHOT entity's content hash. Under a caller
+        # capability it admits a snapshot — and every node it reads — only as
+        # SUPPLIED or as the caller's current snapshot of a named prefix
+        # (A-67 DRAFT 3 Amendment 1 §13.1, which retired §11's exemption), so
+        # the caller carries both snapshots and the nodes it was handed.
+        carried: dict = {}
+        for r in (empty, scoped):
+            carried[r["result"]["content_hash"]] = r["result"]
+            carried.update(r.get("envelope_included") or {})
+        base = empty["result"]["content_hash"]
+        target = scoped["result"]["content_hash"]
 
-        d = await _tree(peer, "diff", {"base": base, "target": target}, SCOPED)
+        d = await _tree(peer, "diff", {"base": base, "target": target}, SCOPED, carried)
         assert d["status"] == 200
         added = d["result"]["data"].get("added", [])
         assert "alpha" not in added, (

@@ -230,8 +230,15 @@ class PublishedRootRepublisher:
         built, which is why ``ClosureScope`` carries them as
         ``also_serve_hashes`` rather than finding them inside the walk.
         """
+        import logging
+
         from entity_core.storage.emit import ChangeKind
-        from entity_core.storage.trie import empty_trie, trie_put, trie_remove
+        from entity_core.storage.trie import (
+            IncompleteWalk,
+            empty_trie,
+            trie_put,
+            trie_remove,
+        )
 
         cs = self._peer.content_store
         if self._root is None:
@@ -243,6 +250,17 @@ class PublishedRootRepublisher:
                 self._root = trie_put(self._root, event.uri, event.hash, cs)
             else:
                 return
+        except IncompleteWalk as walk:
+            # EXTENSION-TREE §3.8 R1: a node of the running root no longer
+            # resolves. The incremental update rebuilt over an EMPTY subtree
+            # there, so the next signed root silently dropped every binding
+            # under it. Dropping the running root makes the next publish a
+            # full rebuild from the tree — the store this peer populated,
+            # and the source the root is derived from.
+            logging.getLogger(__name__).warning(
+                "%s; the next publish rebuilds the root from the tree", walk,
+            )
+            self._root = None
         except Exception:  # pragma: no cover - defensive
             import logging
 
@@ -276,7 +294,12 @@ class PublishedRootRepublisher:
             return
         self._publishing = True
         try:
-            self._peer.publish_root(root_hash=self._root)
+            published = self._peer.publish_root(root_hash=self._root)
+            if self._root is None:
+                # A full rebuild ran: fold the next change into ITS root, not
+                # into an empty trie (which would publish one binding).
+                rebuilt = published.data.get("root_hash")
+                self._root = bytes(rebuilt) if isinstance(rebuilt, bytes) else None
             self._dirty = False
         except Exception:  # pragma: no cover - defensive
             logging.getLogger(__name__).exception(

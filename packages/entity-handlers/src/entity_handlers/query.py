@@ -28,6 +28,11 @@ from entity_core.storage.indexes import (
     InMemoryTypeIndex,
     collect_hash_refs,
 )
+from entity_handlers._common import (
+    at_a_callers_request,
+    caller_grants,
+    refuse_undecodable_caller_capability,
+)
 from entity_handlers._common import error_response as _error
 
 if TYPE_CHECKING:
@@ -117,7 +122,9 @@ def _handle_find(
         return err
 
     # §5.2 Step 1: Resolve query constraints and allowances (v7.14)
-    constraints, allowances = _resolve_grant_fields(ctx, "find")
+    constraints, allowances, err = _resolve_grant_fields(ctx, "find")
+    if err:
+        return err
     scope = allowances.get("scope", "tree")  # scope is an allowance (expands access)
     type_scope = constraints.get("type_scope")  # type_scope is a constraint (narrows)
 
@@ -219,7 +226,9 @@ def _handle_count(
     if err:
         return err
 
-    constraints, allowances = _resolve_grant_fields(ctx, "count")
+    constraints, allowances, err = _resolve_grant_fields(ctx, "count")
+    if err:
+        return err
     scope = allowances.get("scope", "tree")
     type_scope = constraints.get("type_scope")
 
@@ -339,34 +348,55 @@ _VALID_OPERATORS = {
 
 def _resolve_grant_fields(
     ctx: "HandlerContext", operation: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Extract query constraints and allowances from the matching grant.
 
     V7.14 / EXTENSION-QUERY v1.1: constraints and allowances are separate
     fields on the grant entry. Constraints narrow access (absent = unconstrained).
     Allowances expand access (absent = most restricted).
 
-    Returns (constraints_dict, allowances_dict). Both may be empty.
+    Returns ``(constraints, allowances, refusal)``; the dicts may be empty.
+
+    ⛔ **A capability that is present and does not decode refuses** (go
+    ``ROUTING-2026-11-20-c-…`` §3 item 4). A non-dict capability, or one with
+    no `grants` list, returned ``{}, {}`` here — *unconstrained* — which is
+    the widest answer for the input that authorizes least. Only an ABSENT one
+    (the peer's own act) is unconstrained. So is a `constraints` that is
+    present and not a mapping: constraints narrow, and reading an undecodable
+    narrowing as none drops it. A malformed `allowances` stays most-restricted.
     """
-    cap_data = getattr(ctx, "caller_capability", None)
-    if not cap_data or not isinstance(cap_data, dict):
-        return {}, {}
+    if not at_a_callers_request(ctx):
+        return {}, {}, None
+    if caller_grants(ctx) is None:
+        return {}, {}, refuse_undecodable_caller_capability(f"a query {operation}")
 
     grant = find_matching_grant(
-        cap_data, operation, QUERY_HANDLER_PATTERN, ctx.local_peer_id,
+        ctx.caller_capability, operation, QUERY_HANDLER_PATTERN, ctx.local_peer_id,
     )
     if grant is None:
-        return {}, {}
+        # A present capability with no READABLE grant for this operation
+        # (`readable_grants` drops one whose narrowing fields do not decode)
+        # is not unconstrained: it authorizes nothing here.
+        return {}, {}, _error(
+            403, "capability_denied",
+            f"the presented capability holds no readable grant for "
+            f"{QUERY_HANDLER_PATTERN}:{operation}",
+        )
 
-    constraints = grant.get("constraints") or {}
-    allowances = grant.get("allowances") or {}
-
-    if not isinstance(constraints, dict):
+    constraints = grant.get("constraints")
+    if constraints is None:
         constraints = {}
+    if not isinstance(constraints, dict):
+        return {}, {}, _error(
+            403, "capability_denied",
+            "the matching grant's `constraints` does not decode as a mapping, "
+            "so what it narrows is unknown — refused, never read as none",
+        )
+    allowances = grant.get("allowances") or {}
     if not isinstance(allowances, dict):
         allowances = {}
 
-    return constraints, allowances
+    return constraints, allowances, None
 
 
 def _check_type_scope(

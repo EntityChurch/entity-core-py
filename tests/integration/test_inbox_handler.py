@@ -271,8 +271,9 @@ class TestInboxHandler:
         """Receive rejects invalid notification params (missing required fields)."""
         _, ctx = setup_context
 
-        # Has subscription_id (triggers notification path) but missing required 'uri' field
-        params = {"data": {"subscription_id": "sub-invalid", "event": "created"}}
+        # Has subscription_id (triggers notification path) but missing the
+        # required `event`.
+        params = {"data": {"subscription_id": "sub-invalid"}}
 
         response = await inbox_handler(
             "system/inbox/test",
@@ -283,6 +284,23 @@ class TestInboxHandler:
 
         assert response["status"] == 400
         assert "invalid_params" in response["result"]["data"]["code"]
+
+    @pytest.mark.asyncio
+    async def test_an_event_only_notification_is_stored(self, setup_context):
+        """`uri` is optional: a subscriber that may neither `list` nor `get`
+        the pattern is sent `subscription_id` and `event` only (ext
+        binding-admits §13.1), and its inbox must take it rather than answer
+        400 to a notification the engine was right to send."""
+        _, ctx = setup_context
+
+        response = await inbox_handler(
+            "system/inbox/test",
+            "receive",
+            {"data": {"subscription_id": "sub-lean", "event": "created"}},
+            ctx,
+        )
+
+        assert response["status"] == 200, response
 
     @pytest.mark.asyncio
     async def test_unsupported_operation(self, setup_context):

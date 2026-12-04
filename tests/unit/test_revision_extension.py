@@ -53,6 +53,21 @@ def _unwrap_envelope(result: dict) -> dict:
     return result
 
 
+def _as_fetched(ctx: HandlerContext, prefix: str, version: bytes) -> None:
+    """Bind ``version`` under a remote-tracking reference, as a client-mode
+    `fetch` would after receiving its whole trie.
+
+    The versions these rows build by hand are held and in no history: a merge,
+    cherry-pick or diff naming one answers as a version not held
+    (`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-
+    READ` §1; core -L Amendment 2 item 2: *"reachability starts at every
+    reference the history keeps"*). The direct `set` is the administrative
+    road (core -L Amendment 3 item 3), which is what a test fixture is."""
+    tree = ctx.emit_pathway.entity_tree
+    ph = _compute_prefix_hash(ctx, prefix)
+    tree.set(tree.normalize_uri(f"system/revision/{ph}/remotes/remote-peer"), version)
+
+
 @pytest.fixture
 def content_store() -> ContentStore:
     return ContentStore()
@@ -89,6 +104,7 @@ def handler_context(emit_pathway, tree_registry) -> HandlerContext:
         remote_peer_id="remote-peer",
         handler_grant=permissive_capability,
         caller_capability=permissive_capability,
+        serve_bound_for=lambda _p: permissive_capability,
         emit_pathway=emit_pathway,
         tree_registry=tree_registry,
         handler_pattern="system/revision",
@@ -485,13 +501,16 @@ class TestMerge:
         from entity_core.storage.emit import EmitContext
         emit_ctx = EmitContext.protocol(author="remote-peer")
         handler_context.emit_pathway.emit(_head_path(_compute_prefix_hash(handler_context, "")), head_entity, emit_ctx)
+        # The universal prefix versions its own references, so `checkout v1`
+        # rewound `branches/feature` to v1 — v2 is in no history until kept.
+        _as_fetched(handler_context, "", v2)
 
         result = await revision_handler(
             "system/revision", "merge",
             {"data": {"prefix": "", "remote_version": v2}},
             handler_context,
         )
-        assert result["result"]["data"]["status"] == "fast_forward"
+        assert result["result"]["data"]["status"] == "fast_forward", result
 
     @pytest.mark.asyncio
     async def test_merge_diverged_with_conflict(self, handler_context, content_store):
@@ -542,6 +561,7 @@ class TestMerge:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         # Merge
         result = await revision_handler(
@@ -591,6 +611,7 @@ class TestMerge:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         # Merge
         result = await revision_handler(
@@ -714,6 +735,7 @@ class TestCherryPickAndRevert:
             data={"root": root, "parents": sorted_parents([p1_h, p2_h])},
         )
         merge_h = cs.put(merge_v)
+        _as_fetched(handler_context, "", merge_h)
 
         result = await revision_handler(
             "system/revision", "cherry-pick",
@@ -885,7 +907,10 @@ class TestFetchEntities:
             {"data": {"prefix": "", "snapshot": b"\x00" * 33, "hashes": [b"\x00" * 33]}},
             handler_context,
         )
-        assert result["status"] == 403
+        # A-67 §12.3: a caller-named root no version of this history has is
+        # `404`, as not held — it was `403 invalid_snapshot`.
+        assert result["status"] == 404
+        assert result["result"]["data"]["code"] == "snapshot_not_found"
 
 
 class TestFetchDiff:
@@ -990,20 +1015,28 @@ class TestFetchDiff:
         assert result["result"]["data"]["code"] == "base_not_found"
 
     @pytest.mark.asyncio
-    async def test_base_not_a_version(self, handler_context, sample_entities):
-        """base resolves to a non-version entity → 400 base_not_a_version."""
+    async def test_a_held_non_version_base_answers_as_one_not_held(
+        self, handler_context, sample_entities,
+    ):
+        """A-67 §3: `base_not_a_version` is retired — *"a three-valued oracle
+        over the store"*. A held leaf, a held version of no history here and
+        an unheld hash give one answer, byte for byte."""
         await revision_handler(
             "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
         )
-        # A leaf data entity hash is in the store but is not a version entry.
-        bad_base = next(iter(sample_entities.values()))
-        result = await revision_handler(
-            "system/revision", "fetch-diff",
-            {"data": {"prefix": "", "base": bad_base}},
-            handler_context,
-        )
-        assert result["status"] == 400
-        assert result["result"]["data"]["code"] == "base_not_a_version"
+        cs = handler_context.emit_pathway.content_store
+        elsewhere = cs.put(Entity(type=VERSION_ENTRY_TYPE, data={
+            "root": build_trie([], cs), "parents": []}))
+        answers = []
+        for base in (next(iter(sample_entities.values())), elsewhere, b"\x00" + b"\x42" * 32):
+            answers.append(await revision_handler(
+                "system/revision", "fetch-diff",
+                {"data": {"prefix": "", "base": base}},
+                handler_context,
+            ))
+        assert answers[0]["status"] == 404
+        assert answers[0]["result"]["data"]["code"] == "base_not_found"
+        assert answers[0] == answers[1] == answers[2]
 
     @pytest.mark.asyncio
     async def test_base_equal_head_yields_empty_diff(self, handler_context, sample_entities):
@@ -1076,6 +1109,7 @@ class TestPull:
         remote_ctx = HandlerContext(
             local_peer_id="remote-peer", remote_peer_id="follower",
             handler_grant=permissive, caller_capability=permissive,
+            serve_bound_for=lambda _p: permissive,
             emit_pathway=remote_emit, tree_registry=remote_registry,
             handler_pattern="system/revision",
         )
@@ -1093,6 +1127,7 @@ class TestPull:
         follower_ctx = HandlerContext(
             local_peer_id="follower", remote_peer_id="remote-peer",
             handler_grant=permissive, caller_capability=permissive,
+            serve_bound_for=lambda _p: permissive,
             emit_pathway=follower_emit, tree_registry=tree_registry,
             handler_pattern="system/revision",
         )
@@ -1148,6 +1183,7 @@ class TestPull:
         remote_ctx = HandlerContext(
             local_peer_id="empty-remote", remote_peer_id="follower",
             handler_grant=permissive, caller_capability=permissive,
+            serve_bound_for=lambda _p: permissive,
             emit_pathway=remote_emit, tree_registry=remote_registry,
             handler_pattern="system/revision",
         )
@@ -1159,6 +1195,7 @@ class TestPull:
         follower_ctx = HandlerContext(
             local_peer_id="follower", remote_peer_id="empty-remote",
             handler_grant=permissive, caller_capability=permissive,
+            serve_bound_for=lambda _p: permissive,
             emit_pathway=follower_emit, tree_registry=tree_registry,
             handler_pattern="system/revision",
         )
@@ -1204,6 +1241,7 @@ class TestPull:
         follower_ctx = HandlerContext(
             local_peer_id="follower", remote_peer_id="unreachable",
             handler_grant=permissive, caller_capability=permissive,
+            serve_bound_for=lambda _p: permissive,
             emit_pathway=EmitPathway(follower_cs, follower_tree),
             tree_registry=tree_registry, handler_pattern="system/revision",
         )
@@ -1600,6 +1638,7 @@ class TestResolveR2:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         await revision_handler(
             "system/revision", "merge",
@@ -1651,6 +1690,7 @@ class TestResolveR2:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         await revision_handler(
             "system/revision", "merge",
@@ -1722,6 +1762,7 @@ class TestResolveRemainingConflicts:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         await revision_handler(
             "system/revision", "merge",
@@ -1729,9 +1770,11 @@ class TestResolveRemainingConflicts:
             handler_context,
         )
 
-        # Resolve first conflict
+        # Resolve first conflict. New content is written first, then resolved
+        # by its hash (A-67 §1's resolve row: `resolved` must be bound at the
+        # original or conflict path, where the principal may `get` it).
         resolved_a = Entity(type="test/file", data={"content": "A-resolved"})
-        resolved_a_h = cs.put(resolved_a)
+        resolved_a_h = handler_context.emit_pathway.emit("data/a.txt", resolved_a).hash
         r1 = await revision_handler(
             "system/revision", "resolve",
             {"data": {"prefix": "", "path": "data/a.txt", "resolved": resolved_a_h}},
@@ -1742,7 +1785,7 @@ class TestResolveRemainingConflicts:
 
         # Resolve second conflict
         resolved_b = Entity(type="test/file", data={"content": "B-resolved"})
-        resolved_b_h = cs.put(resolved_b)
+        resolved_b_h = handler_context.emit_pathway.emit("data/b.txt", resolved_b).hash
         r2 = await revision_handler(
             "system/revision", "resolve",
             {"data": {"prefix": "", "path": "data/b.txt", "resolved": resolved_b_h}},
@@ -1795,6 +1838,7 @@ class TestKeepBoth:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         result = await revision_handler(
             "system/revision", "merge",
@@ -1883,6 +1927,7 @@ class TestKeepBoth:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         result = await revision_handler(
             "system/revision", "merge",
@@ -1930,6 +1975,7 @@ class TestKeepBoth:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         await revision_handler(
             "system/revision", "merge",
@@ -1991,6 +2037,7 @@ class TestKeepBoth:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         await revision_handler(
             "system/revision", "merge",
@@ -2495,6 +2542,7 @@ class TestMergeConfigCascade:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         # Merge WITHOUT specifying strategy — should discover keep-both from type config
         result = await revision_handler(
@@ -2560,6 +2608,7 @@ class TestMergeConfigCascade:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         result = await revision_handler(
             "system/revision", "merge",
@@ -2619,6 +2668,7 @@ class TestMergeConfigCascade:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         result = await revision_handler(
             "system/revision", "merge",
@@ -2673,6 +2723,7 @@ class TestMergeConfigCascade:
             data={"root": remote_trie_root, "parents": sorted_parents([v1])},
         )
         v_remote = cs.put(remote_version)
+        _as_fetched(handler_context, "", v_remote)
 
         result = await revision_handler(
             "system/revision", "merge",
@@ -2728,11 +2779,13 @@ class TestPerCallMergeRule:
         remote = dict(base)
         remote["data/f.txt"] = deletion_marker_hash()
         remote["data/other.txt"] = cs.put(Entity(type="test/file", data={"c": "other"}))
-        return cs.put(Entity(
+        v_remote = cs.put(Entity(
             type=VERSION_ENTRY_TYPE,
             data={"root": build_trie(sorted(remote.items()), cs),
                   "parents": sorted_parents([v1])},
         ))
+        _as_fetched(ctx, "", v_remote)
+        return v_remote
 
     def _bound(self, ctx, path) -> bool:
         tree = ctx.emit_pathway.entity_tree
@@ -2824,10 +2877,20 @@ class TestPerCallMergeRule:
         import entity_handlers.revision as rev
 
         cs = handler_context.emit_pathway.content_store
+        empty_root = build_trie([], cs)
         head = cs.put(Entity(type=VERSION_ENTRY_TYPE, data={
-            "root": build_trie([], cs), "parents": []}))
+            "root": empty_root, "parents": []}))
 
         async def dispatcher(uri, op, params, cap, bounds, cid, rt=None, **kw):
+            if op == "fetch-entities":
+                # The root is held here, but not for this principal: a pull
+                # receives it rather than skip it (A-67 §13.1).
+                return ExecuteResult(status=200, result={
+                    "type": "system/envelope",
+                    "data": {"root": {"type": "system/revision/fetch-entities-result",
+                                      "data": {"found": [empty_root], "missing": []}},
+                             "included": {empty_root: cs.get(empty_root).to_dict()}},
+                })
             return ExecuteResult(status=200, result={
                 "type": "system/envelope",
                 "data": {"root": {"type": "system/revision/fetch-result",
@@ -2838,7 +2901,7 @@ class TestPerCallMergeRule:
         handler_context._execute_dispatcher = dispatcher
         seen: list[dict] = []
 
-        async def fake_merge(params, ctx):
+        async def fake_merge(params, ctx, supplied=None):
             seen.append(params)
             return {"status": 200, "result": {}}
 

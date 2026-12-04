@@ -60,43 +60,28 @@ back from the request path to find this prefix.
 
 
 # -----------------------------------------------------------------------------
-# Deployment-topology obligation per CONTENT v3.6 §6.4.1
+# Deployment topology (CONTENT §6.4.1): namespace-scoped, and nothing else
 # -----------------------------------------------------------------------------
 #
-# This implementation currently supports **single-trust-domain topology
-# only** (CONTENT v3.6 §6.4.1) — `_handle_ingest` writes to the content
-# store directly with no namespace-keyed tree binding (no Hash Tree
-# Presence per §6.4.2). All callers of a given handler instance are
-# treated as belonging to the same trust level.
+# This handler runs the **namespace-scoped topology** (§6.4.1, the production
+# default) with §6.4.2's Hash Tree Presence, and declares no single-trust arm.
+# `ingest` into namespace N binds every entity it stores at `{N}/{hex(H)}`;
+# `get` under N serves H only when that binding names H.
 #
-# Per §6.4.1 (normative):
-#
-#   "Single-trust-domain topology is for single-trust-domain
-#    deployments only: dev/test environments, single-machine
-#    deployments, deployments where every cap-holding caller is at the
-#    same trust level by construction. Implementations supporting this
-#    topology MUST document it as explicitly opt-in and MUST NOT enable
-#    it as the default configuration. Multi-party deployments operating
-#    under single-trust-domain topology are out-of-spec and security-
-#    defective."
-#
-# **Operator obligation:** deployments using this handler in a
-# multi-party context are out-of-spec until namespace-scoped topology
-# (Shape A wiring per §6.4.2) lands. Namespace-scoped support is
-# deferred to a future cycle (estimated ~30-60 LOC); when it lands,
-# this handler becomes a dual-mode implementation with topology
-# selectable per handler instance per §6.4.1 mixed-mode language.
-#
-# **What "MUST NOT enable as default" means for the Python impl:**
-# `PeerBuilder.with_content_handler()` mounts the handler at the
-# `system/content` prefix without any namespace subdivision; this is a
-# single-trust-domain configuration. Production multi-party deployments
-# MUST NOT use this builder method as-is; they MUST wait for the
-# namespace-scoped wiring to land, or compose a custom builder that
-# applies their own cap-checked dispatcher over the broad content
-# namespace (out-of-band coordination with the deployment operator).
-#
-# This docstring is the §6.4.1 MUST-document compliance surface.
+# ⛔ **It read "single-trust-domain topology only" until -L's first pass**, and
+# that was the default every `with_content_handler()` peer ran: `get` served
+# `content_store.get(H)` for any held H to any caller with `get` on any
+# namespace. §6.4.1 says single-trust *"MUST NOT be enabled as the default
+# configuration"*, and core -L says why the default mattered:
+# **holding a hash admits it for no one** (L3) — the store holds entities for
+# every principal at once and dedups across them.
+#   core:  PROPOSAL-POST-0.8.3.33-L-A-HASH-THE-CALLER-NAMES-IS-AUTHORITY-TO-NOTHING
+#   arch:  PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ
+#          §3 row *CONTENT §6.2 get*; DRAFT 3 §12.3 row *CONTENT §4.3 inline include*
+# The arm is removed rather than made opt-in: no builder selected it, so it
+# would be code nothing runs (go declares none either). The namespace is the
+# operation's anchor, and a hash not bound under it is `missing`, exactly as
+# an unheld one — see `_admitted`.
 # -----------------------------------------------------------------------------
 
 
@@ -160,20 +145,12 @@ def _extract_params(params: Any) -> dict[str, Any]:
 async def _handle_get(
     params: dict[str, Any], ctx: HandlerContext
 ) -> dict[str, Any]:
-    """Per §6.2: hash-addressed retrieval.
+    """Per §6.2: hash-addressed retrieval, resolved through the namespace.
 
-    Algorithm (spec §6.2):
-
-        handle_get(params, ctx):
-            found, missing = [], []
-            for hash in params.hashes:
-                entity = content_store.get(hash)
-                if entity is not None:
-                    ctx.include(hash, entity)
-                    found.append(hash)
-                else:
-                    missing.append(hash)
-            return {found, missing}
+    §6.2's pseudocode reads ``content_store.get(hash)``; §6.4.2 says a
+    namespace-scoped ``get`` *"resolve[s] via tree:get({namespace}/{hex(H)})"*.
+    This follows §6.4.2, as A-67's CONTENT §6.2 row rules: each hash is
+    admitted by :func:`_admitted` or lands in ``missing``.
 
     v3.5 strengthening (§6.2 path-as-resource MUST): without a resource
     target, this returns ``path_required``.
@@ -211,7 +188,7 @@ async def _handle_get(
     # this handler does NOT auto-invoke it. Phase 2 (transport composition
     # + dispatcher tree-walk) is where consumer-side wiring lives.
 
-    store = ctx.emit_pathway.content_store
+    assert target_path is not None
     included: dict[bytes, dict[str, Any]] = {}
     found: list[Hash] = []
     missing: list[Any] = []
@@ -237,7 +214,7 @@ async def _handle_get(
             # accommodate "can't be served" for any local reason.
             missing.append(raw if isinstance(raw, (bytes, bytearray)) else b"")
             continue
-        entity = store.get(h)
+        entity = _admitted(ctx, target_path, h)
         if entity is None:
             missing.append(h)
             continue
@@ -266,7 +243,7 @@ async def _handle_get(
         # discipline; partial inlining is allowed.
         if entity.type == "system/content/blob":
             included_bytes = _inline_chunks_if_small(
-                entity, store, included, included_bytes, budget,
+                entity, ctx, target_path, included, included_bytes, budget,
             )
 
     # v3.6 F4 wire-shape convergence: result carries the
@@ -294,9 +271,41 @@ async def _handle_get(
     }
 
 
+def _admitted(
+    ctx: HandlerContext, namespace: str, h: Hash,
+) -> Entity | None:
+    """The entity ``get`` under ``namespace`` may serve for ``h``, or ``None``.
+
+    Core -L (`PROPOSAL-POST-0.8.3.33-L-A-HASH-THE-CALLER-NAMES-IS-AUTHORITY-TO-NOTHING`)
+    L1: a hash the request names is admitted only when *supplied* or
+    *readable*, and ``get`` supplies nothing, so it is *readable* or nothing:
+
+    1. **Bound at the anchor.** ``{namespace}/{hex(H)}`` binds ``h`` (§6.4.2).
+       The namespace is the path the operation names (-L Amendment 1); no
+       other path is searched, and a store hit is not a binding (L3).
+    2. **Readable there by this principal.** -L's *Readable*: *"a `get` of
+       that path by the principal would pass `check_caller_path` (§6.3)"*.
+       The frame is ``system/content`` — core §6.3: *"`EXTENSION-CONTENT`'s
+       `get` passes `system/content`, which is conformant"* — so this is
+       §6.4.3's *probe-only* grant (``system/content:get`` on
+       ``{namespace}/*``) and needs no ``tree:get``. A context with no
+       presented capability is the peer's own act and is not judged by -L.
+
+    Every refusal is ``None``, which the caller files under ``missing`` with
+    nothing in ``included`` — the answer an unheld hash gets (L2).
+    """
+    leaf = f"{namespace.rstrip('/')}/{bytes(h).hex()}"
+    if ctx.emit_pathway.entity_tree.get(leaf) != h:
+        return None
+    if ctx.caller_capability and not ctx.check_caller_permission("get", leaf):
+        return None
+    return ctx.emit_pathway.content_store.get(h)
+
+
 def _inline_chunks_if_small(
     blob: Entity,
-    store: Any,
+    ctx: HandlerContext,
+    namespace: str,
     included: dict[bytes, dict[str, Any]],
     included_bytes: int,
     budget: int,
@@ -307,9 +316,11 @@ def _inline_chunks_if_small(
 
     Returns the running ``included_bytes`` count after any chunks added.
 
-    Pragmatic SHOULD: failing to find a chunk in the local store is not
-    an error here — the caller will discover the missing chunk on
-    reassembly and refetch through normal channels.
+    Pragmatic SHOULD: a chunk that is not admitted is not an error here —
+    the caller discovers it on reassembly and refetches it. **Admitted is
+    :func:`_admitted`, exactly as for a requested hash** (A-67 DRAFT 3 §12.3,
+    *CONTENT §4.3 inline include*): the chunk list is caller-authored, so a
+    blob naming a chunk held for someone else carries out nothing of it.
 
     Frame-budget discipline (CONTENT v3.6 Amendment 1 §6.2): chunks that
     would push the included payload over budget are silently skipped — the
@@ -327,7 +338,7 @@ def _inline_chunks_if_small(
         h = bytes(chunk_hash)
         if h in included:
             continue
-        chunk = store.get(h)
+        chunk = _admitted(ctx, namespace, h)
         if chunk is None:
             continue
         chunk_dict = chunk.to_dict()

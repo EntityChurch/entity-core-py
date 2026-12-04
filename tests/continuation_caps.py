@@ -108,3 +108,17 @@ def delegated_dispatch_cap(
     return put_signed_cap(
         emit_pathway, installer, grantee=identity_hash(host), grants=grants, parent=root,
     )
+
+
+def carry(ctx: Any, emit_pathway: Any, cap_hash: bytes) -> bytes:
+    """Carry a capability in the request, as a wire installer must.
+
+    Core §6.5, restated by -L L5: *"a capability that is not carried and is
+    named only by hash is not presented"* — so ``install`` admits its
+    ``dispatch_capability`` from ``included`` only, and a fixture that only
+    *holds* it is installing a capability nobody presented.
+    """
+    entity = emit_pathway.content_store.get(cap_hash)
+    assert entity is not None, "carry() needs the capability minted first"
+    ctx.included = {**(ctx.included or {}), cap_hash: entity.to_dict()}
+    return cap_hash

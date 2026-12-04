@@ -47,7 +47,9 @@ from entity_handlers.revision import (
     _config_path_for_prefix,
     _head_path,
     _matches_any_glob,
+    complete_pending_apply,
     compute_versioned_bindings,
+    is_transcription_write,
     sorted_parents,
     validate_revision_config,
 )
@@ -324,6 +326,15 @@ class AutoVersionExtension(Extension):
         # Load existing configs.
         self._load_existing_configs()
 
+        # H-11 item 3: an apply a stop left unfinished is completed before the
+        # peer serves the prefix — here, at startup, for every armed prefix.
+        # A prefix with no config completes at its next revision operation.
+        for config in list(self._configs.values()):
+            try:
+                complete_pending_apply(self._emit, config.prefix)
+            except Exception:
+                logger.exception("AutoVersion: completing the apply at %r failed", config.prefix)
+
         logger.info("AutoVersionExtension initialized at position 7")
 
     def _load_existing_configs(self) -> None:
@@ -397,6 +408,14 @@ class AutoVersionExtension(Extension):
             return
         path_in_prefix = event.uri[len(prefix_abs):]
         if not path_in_prefix:
+            return
+
+        # H-11 item 1, §6.1's carve-out: *"…except a write made by a
+        # transcription of this prefix, which the transcription's own version
+        # records."* Keyed to THIS config's prefix, so a covering parent config
+        # still captures the write (§6.1 *Nested-prefix coordination*) — go's
+        # first skip suppressed every config on any merge write.
+        if is_transcription_write(emit, prefix_abs, event):
             return
 
         # Match exclude patterns against the in-prefix path.

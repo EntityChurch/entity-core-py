@@ -110,7 +110,12 @@ DEFINED = {
     "scope_exceeds_authority": "GUIDE-CAPABILITIES / EXTENSION-CAPABILITY",
     "path_traversal_rejected": "DOMAIN-LOCAL-FILES",
     "read_only_root": "DOMAIN-LOCAL-FILES",
-    "access_denied": "EXTENSION-HISTORY",
+    # `access_denied` was here, for EXTENSION-HISTORY. **v1.11 retired it**:
+    # §4.3.1/§4.3.2 and Appendix A spell both dual-check refusals
+    # `capability_denied` — *"an extension-local synonym for it is not a richer
+    # diagnosis — it is a second spelling a caller cannot reason about."*
+    # Deleted when history.py stopped emitting it, so re-emitting the old
+    # spelling fails the first test above.
     "cap_denied": "EXTENSION-SUBSTITUTE, EXTENSION-CONTINUATION",
     "embedded_cap_unauthorized": "EXTENSION-COMPUTE",
     "content_store_requires_type_scope": "EXTENSION-QUERY",
@@ -179,7 +184,11 @@ UNDEFINED_CEILING = {
     # after the move. A ceiling left above reality is permanent cover for a
     # violation already fixed.
     "registration_disabled": (1, "registry"),
-    "invalid_snapshot": (1, "revision — also a status smell, reads as a 400"),
+    # `invalid_snapshot` RETIRED to zero, and deleted per the rule above:
+    # REVISION `fetch-entities` answers a snapshot outside the prefix's
+    # history `404 snapshot_not_found`, the answer a snapshot not held gets
+    # (PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-
+    # READ §12.3). A 403 for *held, elsewhere* was the oracle the row closes.
     "delegation_authority_insufficient": (1, "role"),
     "token_expired": (1, "subscription"),
 }

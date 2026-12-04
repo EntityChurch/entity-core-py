@@ -71,6 +71,7 @@ from tests.identity_round_helpers import (
     quorum_event_path,
     signer,
 )
+from tests.trie_envelopes import snapshot_envelope
 
 _OPEN = {"grants": [{
     "handlers": {"include": ["*"]},
@@ -81,12 +82,6 @@ _OPEN = {"grants": [{
 
 def _sig(kp, signer_hash: bytes, target: bytes) -> Entity:
     return create_signature_entity(kp, target, signer_hash)
-
-
-def _snapshot(bindings: dict[str, bytes]) -> Entity:
-    return Entity(
-        type="system/tree/snapshot", data={"bindings": dict(bindings)},
-    )
 
 
 def _tree_ctx(ctx) -> HandlerContext:
@@ -107,13 +102,7 @@ def _arrive(
     """One `system/tree:merge` binding ``bindings``, carrying ``carried``."""
     return asyncio.run(tree_handler(
         "system/tree", "merge",
-        {"data": {"source_envelope": {
-            "root": _snapshot(bindings).to_dict(include_hash=True),
-            "included": {
-                e.compute_hash().hex(): e.to_dict(include_hash=True)
-                for e in carried
-            },
-        }}},
+        {"data": {"source_envelope": snapshot_envelope(bindings, carried)}},
         _tree_ctx(ctx),
     ))
 

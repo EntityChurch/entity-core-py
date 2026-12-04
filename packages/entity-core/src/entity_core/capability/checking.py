@@ -365,10 +365,54 @@ def strip_wildcard(pattern: str) -> str:
 
 
 def patterns_overlap(a: str, b: str) -> bool:
-    """§5.2's ``patterns_overlap`` — could any concrete path match both?"""
+    """§5.2's ``patterns_overlap`` — could any concrete path match both?
+
+    Core -M DRAFT 2 (``PROPOSAL-POST-0.8.3.33-M-A-PEER-WILDCARD-OVERLAPS-THE-
+    PEER-IT-STANDS-FOR`` §4), transcribed in its order.
+
+    ⛔ **The ERROR DIRECTION is the contract (M2).** A wrong ``True`` refuses
+    more than it must; a wrong ``False`` is an authorization hole, because the
+    pattern arms of :func:`check_resource_scope` and
+    :func:`check_path_permission` ``continue`` past a grant exclude this calls
+    disjoint. Compared as characters, ``/*/secret`` and ``/{P}/secret`` share
+    no prefix, so a grant ``/*/*`` except ``/*/secret/*`` admitted the target
+    ``/{P}/secret/*`` — and SUBSCRIPTION §2.3 then pushed the excluded bodies.
+
+    - **A concrete operand first (M3)** — answered by :func:`matches_pattern`,
+      exactly. As prefixes ``/{P}/a`` and ``/{P}/a/*`` overlap, yet §5.4
+      gives a subtree no node arm and they share no path; the prefix reading
+      refused a target ``/{P}/a/*`` under a grant excluding the node.
+    - **The peer wildcard next (M1)** — either operand beginning ``/*/``
+      drops the first segment of both, the step ``matches_pattern`` takes.
+    - The character-prefix comparison stays for the rest. It over-answers
+      (``/{P}/sec/*`` against ``/{P}/secret/*``), which is the safe direction
+      and -M §6 item 1's open question.
+    """
+    # §5.2 writes matches_pattern(path, pattern); this module's order is
+    # (pattern, uri) — see `is_covered_by`.
+    if not is_pattern(a):
+        return matches_pattern(b, a)
+    if not is_pattern(b):
+        return matches_pattern(a, b)
+    if a.startswith("/*/") or b.startswith("/*/"):
+        return patterns_overlap(after_peer(a), after_peer(b))
     prefix_a = strip_wildcard(a)
     prefix_b = strip_wildcard(b)
     return prefix_a.startswith(prefix_b) or prefix_b.startswith(prefix_a)
+
+
+def after_peer(p: str) -> str:
+    """-M's ``after_peer``: ``p`` without its first segment.
+
+    ``/{seg}/rest`` → ``rest``; a path of one segment has nothing after it,
+    ``""``; bare ``*`` matches everything and is returned unchanged.
+    """
+    if p == "*":
+        return "*"
+    second_slash = p.find("/", 1)
+    if second_slash < 0:
+        return ""
+    return p[second_slash + 1:]
 
 
 def is_covered_by(

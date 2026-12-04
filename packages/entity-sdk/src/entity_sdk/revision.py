@@ -109,7 +109,6 @@ __all__ = [
     "RevisionStatus",
     "TagListing",
     "VersionDiff",
-    "find_ancestor",
     "revision",
 ]
 
@@ -1112,6 +1111,34 @@ class RevisionClient:
             unchanged=int(body.get("unchanged") or 0),
         )
 
+    # -- §4.4.10 find-ancestor ----------------------------------------------
+
+    async def find_ancestor(self, version_a: bytes, version_b: bytes) -> bytes | None:
+        """Common ancestor of two versions of this prefix's history, or
+        ``None`` if they share none.
+
+        Sends the prefix: `PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-
+        SUPPLIED-OR-COULD-ALREADY-READ` §3 makes it REQUIRED (*"`find-ancestor`
+        gains a required `prefix`"*, kept by §13.1 as a breaking change to any
+        SDK that sends none), and both versions must be in that history. This
+        was a module-level, *prefix-independent* function — the walk is over
+        content-addressed entries that carry no prefix — and that is exactly
+        what let any caller walk any two held versions in the store. A version
+        outside the history is :class:`~entity_sdk.errors.NotFoundError`.
+        """
+        body, _ = _unwrap(
+            await self._execute(
+                "find-ancestor",
+                _ANCESTOR_PARAMS,
+                {
+                    "prefix": self._prefix,
+                    "version_a": bytes(version_a),
+                    "version_b": bytes(version_b),
+                },
+            )
+        )
+        return _hash(body.get("ancestor"))
+
     # -- §4.4.15 cherry-pick / §4.4.16 revert -------------------------------
 
     async def cherry_pick(
@@ -1302,32 +1329,6 @@ class RevisionClient:
             data["expected_hash"] = bytes(expected_hash)
         body, _ = _unwrap(await self._execute("merge-config", _MERGE_CONFIG_PARAMS, data))
         return body
-
-
-# =============================================================================
-# Prefix-independent operations
-# =============================================================================
-
-
-async def find_ancestor(client: Any, version_a: bytes, version_b: bytes) -> bytes | None:
-    """Common ancestor of two versions, or ``None`` if they share no history.
-
-    Prefix-independent — the DAG walk is over version entries, which are
-    content-addressed and carry no prefix (§4.4.10). Classified convenience
-    because *exposing* it is optional; every implementation that supports
-    `merge` already has the algorithm.
-    """
-    result = await client.execute(
-        REVISION_PATTERN,
-        "find-ancestor",
-        {
-            "type": _ANCESTOR_PARAMS,
-            "data": {"version_a": bytes(version_a), "version_b": bytes(version_b)},
-        },
-        resource_targets=[REVISION_PATTERN],
-    )
-    body, _ = _unwrap(result)
-    return _hash(body.get("ancestor"))
 
 
 def revision(client: Any, prefix: str) -> RevisionClient:

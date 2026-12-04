@@ -235,7 +235,9 @@ async def subscribe(
             resource** — a caller holding `subscribe` but not `get` is refused
             with ``403 payload_unauthorized`` rather than silently downgraded,
             because the option is a capability bypass otherwise (§2.3 v3.13).
-            Omit it and the same caller still receives lean hashes-only events.
+            Omit it and the same caller still receives lean events, each
+            carrying only what its capability could read: the hashes with
+            ``get``, the ``uri`` with ``list`` or ``get``, else the event alone.
 
     Raises:
         BadRequest: 400 for an unknown event name, a missing deliver token, or

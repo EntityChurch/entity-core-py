@@ -23,7 +23,13 @@ from typing import TYPE_CHECKING
 
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
-from entity_core.storage.trie import build_trie, empty_trie, trie_put, trie_remove
+from entity_core.storage.trie import (
+    IncompleteWalk,
+    build_trie,
+    empty_trie,
+    trie_put,
+    trie_remove,
+)
 
 if TYPE_CHECKING:
     from entity_core.storage.emit import EmitPathway
@@ -210,13 +216,27 @@ def _apply_change_to_root(
     if current is None:
         current = empty_trie(cs)
 
-    if event.kind == ChangeKind.DELETED:
-        new_root = trie_remove(current, relative, cs)
-    else:
-        # CREATED or UPDATED: event.hash is non-None
-        if event.hash is None:
-            return
-        new_root = trie_put(current, relative, event.hash, cs)
+    try:
+        if event.kind == ChangeKind.DELETED:
+            new_root = trie_remove(current, relative, cs)
+        else:
+            # CREATED or UPDATED: event.hash is non-None
+            if event.hash is None:
+                return
+            new_root = trie_put(current, relative, event.hash, cs)
+    except IncompleteWalk as walk:
+        # §3.8 R1: a node of the tracked trie no longer resolves. The
+        # incremental update used to rebuild over an EMPTY subtree there and
+        # publish a root missing every binding under it — data loss reported
+        # as a successful write. The trie is derived, and the location index
+        # is its source, so the answer is the §3.4.1a O(N) rebuild from that
+        # index: a store this peer populated itself, never a counterparty's.
+        logger.warning(
+            "RootTracker: %s; rebuilding %s from the location index",
+            walk, config.prefix,
+        )
+        _initial_build_for_prefix(emit, config, local_peer_id)
+        return
 
     if new_root != current:
         _write_root(emit, config.prefix, new_root)

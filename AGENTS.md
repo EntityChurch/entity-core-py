@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**346 entries** (measured 2026-11-19, after -K DRAFT 2; `INDEX.md` carries the per-file counts and the command that
+**349 entries** (measured 2026-11-20, after the -L round; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured with a fresh image, 2026-11-19 (-K DRAFT 2, durability retired): `6257 passed, 81 skipped in
-171.98s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6276 passed`**.
+**Measured with a fresh image, 2026-11-20 (-L first pass, -K DRAFT 3, -M): `6488 passed, 81 skipped in
+163.27s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6507 passed`**.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING
@@ -260,7 +260,7 @@ file. **Four packages exist today** — tiers `entity-core` (0) → `entity-hand
   appears in **neither** §14 nor §15 of `SDK-EXTENSION-OPERATIONS`, and the extension says
   why — *"this extension stops at the handler contract"* — so the method names are ours
   under the advisory tier while the wire is not), and `revision.py` (§4 /
-  `EXTENSION-REVISION` §4 — all nineteen handler operations plus `find_ancestor`, bound to
+  `EXTENSION-REVISION` §4 — all nineteen handler operations, `find_ancestor` included, bound to
   a prefix by `client.revision(prefix)`; the largest L3 surface, and the one where the SDK
   doc's drift stops being about names — see SA-PY-5/-6). **Depends on the kernel only** — it reaches
   handlers by dispatching to pattern strings and never imports `entity_handlers`, so the

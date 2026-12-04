@@ -48,13 +48,56 @@ single chain walk with §9.2 as step 4a, §7.8's `create_quorum` and §7.9's con
 **§7.10–§7.15**, ruled and built ahead of their fold (cuts F, G and H; §7.10 and §7.11 as amended after cut F, §7.12
 as amended after cut G), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
 DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's E-14 ruling, and three post-`0.8.3.33`
-proposals built ahead of their fold: **`-K`** DRAFT 2 with §11.1 (issuance records), **`-I`** DRAFT 1 (the sender checks only that
-the target minted a presented credential) and the live-`http` fence; wire identifier `entity-core/1.0`,
+proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (issuance records; the record checked after
+revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
+the target minted a presented credential), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for) and
+**`-L`** Amendment 3's first pass with
+**`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendment 1 (a hash the caller
+names is authority to nothing), REVISION 3.17's H-9, H-11 and H-12, and the live-`http` fence; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A hash the caller names is authority to nothing (`-L`), a merge is one version, and a revoked token stays revoked across a restart (`-K` DRAFT 3):**
+
+- ⛔ **SECURITY (data loss). A REVISION merge, cherry-pick or revert recorded one version per binding, some of them
+  recording deletions** (H-11). Each applying write fired auto-version, and each intermediate version's diff against
+  the merged one bound deletion markers for the paths not yet applied; head ended on the last of them. These operations
+  now apply with auto-version suppressed for their own prefix only, record `system/revision/{H}/applying` first, advance
+  head once after the last binding, and an unfinished apply is completed at start and before any operation on the prefix.
+- ⛔ **SECURITY (read). A hash the caller named was served because this peer held it** (`-L`). Now admitted only if
+  supplied in the request or readable from an anchor the request names, and a refusal is byte-identical to *not held*:
+  - CONTENT `get` serves a hash only as bound under the namespace it names;
+  - COMPUTE admits a request-named closure's env and bindings only if supplied or readable;
+  - CONTINUATION `install` takes its dispatch capability only from `included`;
+  - TREE `diff` and `merge` admit a snapshot only as supplied or as the caller's current snapshot of a prefix; `merge`
+    admits each leaf and interior node by supplied, already bound or readable, persists nothing on `dry_run` or a
+    refusal, and persists the whole bound set before the first binding; a conflict's `existing_hash` goes only to a
+    caller who may `get` the target;
+  - REVISION admits a named version only from the prefix's head, branches, tags or remote-tracking references, serves
+    `fetch`, `fetch-entities` and `fetch-diff` per path, fetches a node it holds for someone else rather than skipping
+    it, and `fetch` with `remote` records `remotes/{peer}` only after the whole trie has arrived;
+  - `find-ancestor` requires `prefix`. **SDK break:** `find_ancestor` is now `RevisionClient.find_ancestor`;
+  - HISTORY rollback tells a put-only caller nothing a never-bound hash would not.
+- ⛔ **SECURITY (subscriptions).** The subscription pattern was read from `params`, which no authorization covered, so a
+  caller subscribed to any path; it is now the request's resource. The subscription matcher was its own, matching
+  `/P/secret` under `/P/secret/*` and every peer under `*`; it is now the core matcher. A notification now carries a hash
+  only to a subscriber who may `get` it and a path only to one who may `get` or `list` it, and stops when the
+  subscriber's capability is no longer live. Only what `subscribe` bound at `system/subscription/{id}` is re-armed.
+- ⛔ **SECURITY (authority).** `patterns_overlap` gains the peer-wildcard arm (`-M`): five grant shapes that admitted an
+  excluded path no longer do. A marker write that did not land no longer reports a token revoked; a store failure in a
+  revocation read is `500 storage_error`, never *not revoked*, and on the wire it is answered rather than dropped. A
+  presented capability that does not decode is refused, never treated as the peer's own act.
+- **`-K` DRAFT 3.** The issuance-record check is its own step, after revocation: an expired link answers
+  `capability_expired` and an out-of-scope revoked root answers scope's code whether or not the root's record is held.
+  Every token minted at runtime, roots and the children this peer delegates, carries a 16-byte `nonce` the minter
+  chooses, so a post-restart root never reproduces a pre-restart one.
+- **EXTENSION-TREE §3.8 R1.** A trie node that does not resolve is `502 incomplete_walk` with `missing_hash` and
+  `declared_by`, never a shorter answer; tree put and remove no longer rebuild over an empty subtree.
+- **REVISION 3.17.** Conflicts carry `caller_side` (H-9); `pull` reads every page (H-12).
+- A deliver token this package mints names handler `system/inbox`, so this package's own subscribe accepts it.
 
 **Losing state never widens authority (`-K`), the sender stops judging the target's credential (`-I`), and live `http` is fenced:**
 

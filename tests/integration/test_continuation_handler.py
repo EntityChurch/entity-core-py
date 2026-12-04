@@ -19,6 +19,7 @@ from entity_handlers.continuation import (
     _synthesized_step_key,
 )
 from tests.continuation_caps import (
+    carry,
     host_dispatch_cap,
     host_grants,
     identity_hash,
@@ -954,6 +955,7 @@ class TestContinuationInstall:
                 "params": {"entity_type": "test"},
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
@@ -990,6 +992,7 @@ class TestContinuationInstall:
                 "dispatch_capability": cap_hash,
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
@@ -1018,6 +1021,7 @@ class TestContinuationInstall:
                 "dispatch_capability": cap_hash,
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
@@ -1056,11 +1060,75 @@ class TestContinuationInstall:
                 "dispatch_capability": leaf_hash,
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
         assert response["status"] == 404, response
         assert response["result"]["data"]["code"] == "chain_unreachable"
+
+    # -- -L first pass: the dispatch capability is admitted from `included` only --
+
+    @staticmethod
+    async def _install(ctx: HandlerContext, cap_hash: bytes, path: str) -> dict:
+        ctx.resource_targets = [path]
+        return await continuation_handler(
+            "system/continuation", "install",
+            {"type": "system/continuation", "data": {
+                "target": "system/tree", "operation": "put",
+                "dispatch_capability": cap_hash,
+            }}, ctx,
+        )
+
+    @staticmethod
+    def _unheld_body(response: dict) -> dict:
+        assert response["status"] == 404, response
+        assert response["result"]["data"]["code"] == "dispatch_capability_not_found"
+        return response
+
+    @pytest.mark.asyncio
+    async def test_a_held_capability_not_carried_answers_as_unheld(self, setup_context):
+        """Core §6.5 / -L L5, A-67 §4 row *CONTINUATION §1.1, §3.2 step 4*: a
+        capability the peer holds and the request does not carry is not
+        presented. It answers exactly as a hash never held — so neither the
+        install it would have made nor the 403 tells the caller what is held."""
+        emit_pathway, ctx, keypair = setup_context
+        ctx.remote_identity_hash = identity_hash(keypair)
+        held_in_chain = host_dispatch_cap(emit_pathway, keypair)
+        held_foreign = self._put_cap(
+            emit_pathway.content_store, granter=b"\x00" + b"advrsy" + b"\x00" * 26,
+        )
+        unheld = b"\x00" + b"\xfe" * 32
+        path = "system/continuation/suspended/l-first-pass"
+        answers = [
+            self._unheld_body(await self._install(ctx, h, path))
+            for h in (held_in_chain, held_foreign, unheld)
+        ]
+        assert answers[0] == answers[1] == answers[2]
+        assert emit_pathway.entity_tree.get(
+            emit_pathway.entity_tree.normalize_uri(path)
+        ) is None
+
+    @pytest.mark.asyncio
+    async def test_a_carried_entry_under_a_key_that_is_not_its_hash_is_not_carried(
+        self, setup_context,
+    ):
+        emit_pathway, ctx, keypair = setup_context
+        ctx.remote_identity_hash = identity_hash(keypair)
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        decoy = host_dispatch_cap(emit_pathway, keypair, nonce=b"\x01" * 16)
+        ctx.included = {cap_hash: emit_pathway.content_store.get(decoy).to_dict()}
+        self._unheld_body(await self._install(
+            ctx, cap_hash, "system/continuation/suspended/l-rekeyed",
+        ))
+
+    @pytest.mark.asyncio
+    async def test_a_carried_capability_installs(self, setup_context):
+        emit_pathway, ctx, keypair = setup_context
+        ctx.remote_identity_hash = identity_hash(keypair)
+        cap_hash = carry(ctx, emit_pathway, host_dispatch_cap(emit_pathway, keypair))
+        r = await self._install(ctx, cap_hash, "system/continuation/suspended/l-carried")
+        assert r["status"] == 200, r
 
     @pytest.mark.asyncio
     async def test_install_missing_required_fields(self, setup_context):
@@ -1191,6 +1259,7 @@ class TestContinuationInstall:
                 "dispatch_capability": cap_hash,
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
@@ -1233,6 +1302,7 @@ class TestContinuationInstall:
                 "dispatch_capability": leaf_hash,
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
@@ -1533,6 +1603,7 @@ class TestContinuationInstall:
             "result_merge": True,
             "result_transform": {"select": {"base": "data.previous_hash"}},
         }}
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )

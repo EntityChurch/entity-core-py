@@ -1843,8 +1843,9 @@ def _authorize_event_binding(
     handler is about to touch in service of the CALLER's request"*; startup,
     local configuration and an in-process sub-dispatch present no capability,
     and there is no caller whose authority could be the bound. The test is the
-    same one `register` and `configure` use for S-15 — *is there a presented
-    `grants` list* — so the three sites cannot drift. ⛔ **Without it this
+    same one `register` and `configure` use for S-15 — *was a capability
+    presented at all*, never *does it decode* (go `-20-c` §3 item 4) — so the
+    sites cannot drift. ⛔ **Without it this
     check refuses every in-process `update` and `publish`**, which is how
     rust's first build read, and the refusal would be `403 capability_denied`
     with no caller to deny.

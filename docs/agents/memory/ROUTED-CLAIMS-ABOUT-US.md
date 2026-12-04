@@ -743,3 +743,14 @@ the number they assumed.**
   failures §4.2a caused. **A failure list read by subject matter would have reported "seven
   pre-existing" and missed a cross-seat confirmation of go's own claim.** The mechanics are in
   `PEERS-PORTS-AND-THE-VALIDATOR.md` (`ENTITY_PYTHON_DIR` + a worktree).
+
+- **A RELAY'S PREMISE ABOUT OUR TREE IS A CLAIM TO PROBE, EVEN WHEN IT IS THE SAFE-SOUNDING HALF.**
+  *2026-11-20, go `-20-e` §1 (SIGNALING step 1). Enforcement point:
+  `tests/integration/test_reciprocal_grant.py::test_the_acceptor_carries_the_grant_when_it_wields`.*
+  go asked us to *"carry the cap and its chain"* and *"keep resolving on receipt"*, on the premise that every receiver
+  still resolves a wielded grant by reference. **Both halves were false here, in opposite directions:** py's acceptor
+  had always carried the chain (nothing to build), and py's dialer had **never** resolved by reference — a by-reference
+  wield answers `403 Capability entity not found in included`. So py was already at step 2's end state, and a rust
+  acceptor could not reach back to a py dialer. A thirty-line probe found both; building what the packet described
+  would have added a transitional resolver to a seat that never needed one. **Probe the premise, then answer the
+  packet with what the probe found.**

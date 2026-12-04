@@ -279,7 +279,7 @@ class TestHistoryFourTwo:
             "system/history", "query", {"data": {"path": VISIBLE}},
             _ctx(peer, caller, "system/history"),
         )
-        assert _code(r) != "access_denied", (
+        assert _code(r) != "capability_denied", (
             "history `query` refused a caller holding §4.2's own shape — "
             "`get` on the target path under a `system/tree` grant"
         )
@@ -293,7 +293,7 @@ class TestHistoryFourTwo:
             _ctx(peer, caller, "system/history"),
         )
         assert r["status"] == 403
-        assert _code(r) == "access_denied"
+        assert _code(r) == "capability_denied"
 
 
 class TestComputeLookupTreeIsTheWIDENING_direction:

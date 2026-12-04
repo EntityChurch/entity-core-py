@@ -17,12 +17,14 @@ import asyncio
 import logging
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from entity_core.capability.checking import NEVER_MATCH, canonicalize, matches_pattern
 from entity_core.capability.delegation import (
     ChainCollectStatus,
     check_creator_authority,
+    collect_authority_chain,
 )
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.extensions import Extension, ExtensionContext
@@ -40,6 +42,7 @@ from entity_handlers._chain_proof import (
     effect_at,
     persist_chain_proof,
     release_chain_proof,
+    request_entity,
 )
 from entity_handlers.manifest import error_response as _error_response
 
@@ -52,6 +55,15 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 # Subscription Data Types
 # =============================================================================
+
+#: The disclosure levels (ext binding-admits §13.1), decided at subscribe over
+#: the pattern: ``hashes`` with ``get`` (uri, hash, previous_hash, and an
+#: ``include_payload`` body), ``paths`` with ``list`` and not ``get`` (the uri
+#: alone), ``event`` with neither (subscription_id and event only).
+DISCLOSURE_HASHES = "hashes"
+DISCLOSURE_PATHS = "paths"
+DISCLOSURE_EVENT = "event"
+DISCLOSURE_LEVELS = (DISCLOSURE_HASHES, DISCLOSURE_PATHS, DISCLOSURE_EVENT)
 
 
 @dataclass
@@ -167,6 +179,13 @@ class SubscriptionEntity:
     # from the subscribe request only after the read-authorization check
     # (§2.3); default false keeps notifications lean (hashes only).
     include_payload: bool = False
+    # ⛔ ext binding-admits §13.1 (L-5): *"`subscribe` stores the verdict on
+    # the subscription entity, as `disclosure` (`hashes`, `paths` or
+    # `event`), with the hash of the capability the subscriber carried"*, and
+    # *"a loading engine reads both, and arms no subscription without them."*
+    # The text names no member for the hash; `subscriber_capability` is go's.
+    disclosure: str | None = None
+    subscriber_capability: Hash | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to wire format."""
@@ -184,7 +203,19 @@ class SubscriptionEntity:
             result["limits"] = self.limits.to_dict()
         if self.include_payload:
             result["include_payload"] = True
+        if self.disclosure is not None:
+            result["disclosure"] = self.disclosure
+        if self.subscriber_capability is not None:
+            result["subscriber_capability"] = self.subscriber_capability
         return result
+
+    def armable(self) -> bool:
+        """Both halves of the stored verdict are there (§13.1)."""
+        return (
+            self.disclosure in DISCLOSURE_LEVELS
+            and isinstance(self.subscriber_capability, (bytes, bytearray))
+            and bool(self.subscriber_capability)
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SubscriptionEntity:
@@ -200,6 +231,8 @@ class SubscriptionEntity:
             created_at=data["created_at"],
             limits=SubscriptionLimits.from_dict(data.get("limits")),
             include_payload=bool(data.get("include_payload", False)),
+            disclosure=data.get("disclosure"),
+            subscriber_capability=data.get("subscriber_capability"),
         )
 
 
@@ -343,6 +376,30 @@ class _SubscriptionEntry:
 # =============================================================================
 
 SUBSCRIPTION_HANDLER_PATTERN = "system/subscription"
+
+
+def subscription_write_context(ctx: HandlerContext, operation: str) -> EmitContext:
+    """The context the subscription handler writes its own records under.
+
+    ⛔ **This is what the live index arms on (S-3).** A subscription-typed
+    entity reaches ``system/subscription/{id}`` by any writer that may write
+    there, and only one of them went through §3.1. The handler frame is named
+    here rather than read from ``ctx.handler_pattern``, so the mark does not
+    depend on how the context was built; nothing a caller sends can set it,
+    because a caller's write carries the frame and operation of the handler
+    that wrote it (``system/tree`` / ``put``).
+    """
+    return replace(
+        EmitContext.from_handler_grant(ctx, operation),
+        handler_pattern=SUBSCRIPTION_HANDLER_PATTERN,
+    )
+
+
+def _is_subscription_handler_write(context: EmitContext) -> bool:
+    return (
+        context.handler_pattern == SUBSCRIPTION_HANDLER_PATTERN
+        and context.operation == "subscribe"
+    )
 
 
 async def subscription_handler(
@@ -644,6 +701,23 @@ async def _handle_subscribe(
         if not ctx.emit_pathway.content_store.has(chain_entity.compute_hash()):
             ctx.emit_pathway.put_content_only(chain_entity)
 
+    # ⛔ **The disclosure verdict, and the capability it was reached under**
+    # (ext binding-admits §13.1, L-5). Decided here, over the pattern, as
+    # include_payload's read is, and stored with the subscription: a
+    # delivery carries only what this verdict allows, and only while that
+    # capability is still live (`_subscriber_live`).
+    disclosure, subscriber_cap_hash, subscriber_chain = _subscriber_verdict(ctx, pattern)
+    if subscriber_cap_hash is None:
+        return _error_response(
+            500, "internal_error",
+            "subscribe: no capability in the request context to store the "
+            "disclosure verdict under",
+        )
+    for chain_dict in subscriber_chain:
+        chain_entity = Entity.from_dict(chain_dict)
+        if not ctx.emit_pathway.content_store.has(chain_entity.compute_hash()):
+            ctx.emit_pathway.put_content_only(chain_entity)
+
     # Get caller identity hash from capability (grantee field per spec §3.1)
     # Note: caller_capability is already the .data of the capability entity
     caller_identity = ctx.caller_capability.get("grantee")
@@ -711,6 +785,8 @@ async def _handle_subscribe(
         limits=effective_limits,
         # Persisted only after the read-auth check above passed (§2.3).
         include_payload=request.include_payload,
+        disclosure=disclosure,
+        subscriber_capability=subscriber_cap_hash,
     )
 
     # Store at system/subscription/{id}
@@ -722,7 +798,7 @@ async def _handle_subscribe(
         data=subscription.to_dict(),
     )
 
-    emit_ctx = EmitContext.from_handler_grant(ctx, "subscribe")
+    emit_ctx = subscription_write_context(ctx, "subscribe")
     content_hash = ctx.emit_pathway.emit(full_uri, subscription_entity, emit_ctx).hash
 
     # ⭐ **§3.1 step 2b stores the chain; item 20 adds its SIGNATURES** — and
@@ -732,11 +808,19 @@ async def _handle_subscribe(
     # does**: `unsubscribe`, or any end §3 gives it.
     #
     # ⚠ **After the bind**, because `keep` refuses a target that is not held.
-    # And the chain here is the DELIVER TOKEN'S, not the caller's grant — the
-    # token is what a later delivery wields, so that is the authority with a
-    # lifetime to declare.
+    # The deliver token's chain is what a later delivery wields; the
+    # subscriber's capability chain is what each delivery checks is still
+    # live (§13.1: *"whose entity `subscribe` stores"*). Both are this
+    # subscription's authority and end with it — in ONE call, because the
+    # replacement clause resets the effect to exactly the set it is given.
     chain_effect = effect_at(ctx, "subscription", full_uri)
-    persist_chain_proof(ctx, list(auth.chain), chain_effect)
+    kept: dict[bytes, dict[str, Any]] = {}
+    for link in [*auth.chain, *subscriber_chain]:
+        try:
+            kept.setdefault(Entity.from_dict(link).compute_hash(), link)
+        except (KeyError, TypeError, ValueError):
+            continue
+    persist_chain_proof(ctx, list(kept.values()), chain_effect)
 
     return {
         "status": 200,
@@ -750,6 +834,67 @@ async def _handle_subscribe(
             },
         },
     }
+
+
+def _subscriber_verdict(
+    ctx: HandlerContext, pattern: str,
+) -> tuple[str, Hash | None, list[dict[str, Any]]]:
+    """``(disclosure, capability hash, its chain)`` for a subscribe (§13.1).
+
+    > *"each field is carried only to a subscriber whose capability would
+    > reveal it, decided at subscribe, over the pattern, as `include_payload`'s
+    > read is: a hash with `get`, the `uri` with `list` or `get`, and
+    > otherwise `subscription_id` and `event` only … Partial coverage takes
+    > the narrower answer."*
+
+    *Readable* is :meth:`HandlerContext.caller_may_get` — the presented
+    capability in its granter's frame, framed on ``system/tree``, under
+    ``system/tree``'s serve bound, with the pattern as §6.3's pattern subject
+    (so a pattern only partly covered is not covered). ``list`` is the same
+    reading with the operation ``list``. A granter that did not resolve, or a
+    chain that does not, is ``event``: the verdict fails closed.
+
+    **A context with no presented capability is the peer's own act**: it is
+    answered ``hashes``, under the handler's own grant, which is then the
+    capability stored and checked live at each delivery.
+    """
+    token_type = "system/capability/token"
+    own_act = not ctx.caller_capability
+    if own_act:
+        if not ctx.handler_grant_hash:
+            return DISCLOSURE_HASHES, None, []
+        cap_hash = bytes(ctx.handler_grant_hash)
+        leaf = request_entity(ctx, cap_hash)
+    else:
+        presented = Entity(type=token_type, data=dict(ctx.caller_capability))
+        cap_hash = bytes(ctx.caller_capability_hash or presented.compute_hash())
+        leaf = request_entity(ctx, cap_hash)
+        if leaf is None and hash_equals(presented.compute_hash(), cap_hash):
+            leaf = presented
+    if leaf is None:
+        return DISCLOSURE_EVENT, cap_hash, []
+
+    def _lookup(h: Hash) -> dict[str, Any] | None:
+        ent = request_entity(ctx, h)
+        return ent.to_dict(include_hash=True) if ent is not None else None
+
+    try:
+        collected = collect_authority_chain(leaf.to_dict(include_hash=True), _lookup)
+    except Exception:  # noqa: BLE001 — a walk that fails resolves nothing
+        collected = None
+    if collected is None or collected.status != ChainCollectStatus.OK or not collected.chain:
+        return DISCLOSURE_EVENT, cap_hash, [leaf.to_dict(include_hash=True)]
+    chain = list(collected.chain)
+
+    if own_act:
+        return DISCLOSURE_HASHES, cap_hash, chain
+    if ctx.caller_capability_granter_peer_id == NEVER_MATCH:
+        return DISCLOSURE_EVENT, cap_hash, chain
+    if ctx.caller_may_get(pattern):
+        return DISCLOSURE_HASHES, cap_hash, chain
+    if ctx.caller_may_list(pattern):
+        return DISCLOSURE_PATHS, cap_hash, chain
+    return DISCLOSURE_EVENT, cap_hash, chain
 
 
 def _validate_deliver_token(
@@ -1000,25 +1145,71 @@ class SubscriptionExtension(Extension):
         self._notification_trigger = _NotificationTrigger(self)
         emit.subscribe("*", self._notification_trigger)
 
-    def _load_existing_subscriptions(self, emit: EmitPathway) -> None:
-        """Load existing subscriptions from the tree.
+    def _slot_of(self, uri: str) -> str | None:
+        """The subscription id ``uri`` is the slot of, or ``None``.
 
-        Called during initialization to restore subscription state.
+        A slot is exactly one segment below ``system/subscription/`` in this
+        peer's namespace (SUBSCRIPTION §1.1, §2.1). A record anywhere deeper
+        was written by whoever could write that path and never went through
+        §3.1.
+        """
+        if self._ctx is None or self._ctx.emit_pathway is None:
+            return None
+        prefix = self._ctx.emit_pathway.entity_tree.normalize_uri("system/subscription/")
+        if not uri.startswith(prefix):
+            return None
+        slot = uri[len(prefix):]
+        if not slot or "/" in slot:
+            return None
+        return slot
+
+    @staticmethod
+    def _record_at(slot: str, entity: Entity | None) -> SubscriptionEntity | None:
+        """The subscription a slot's entity records, if it names that slot.
+
+        ⛔ **The record must name its own slot** (as go built S-3): the index
+        is keyed by ``data.subscription_id`` and torn down by slot, so a record
+        at slot ``a`` naming ``b`` armed a second id that no delete of ``a``
+        ever removed.
+        """
+        if entity is None or entity.type != SubscriptionEntity.TYPE:
+            return None
+        try:
+            sub = SubscriptionEntity.from_dict(entity.data)
+        except (KeyError, TypeError):
+            return None
+        if sub.subscription_id != slot:
+            return None
+        # ext binding-admits §13.1: *"A loading engine reads both, and arms no
+        # subscription without them"* — no default is guessed for either, so a
+        # record written before the pair existed does not re-arm; its
+        # subscriber subscribes again.
+        if not sub.armable():
+            return None
+        return sub
+
+    def _load_existing_subscriptions(self, emit: EmitPathway) -> None:
+        """Re-arm the subscriptions bound in the tree (S-3).
+
+        Only a record at a slot (:meth:`_slot_of`) that names that slot
+        (:meth:`_record_at`) is armed. Anything else under the prefix was not
+        live before a restart, and arming it after one is an exfiltration
+        plant by any caller who could write there.
         """
         prefix = emit.entity_tree.normalize_uri("system/subscription/")
         for uri in emit.entity_tree.list_prefix(prefix):
+            slot = self._slot_of(uri)
+            if slot is None:
+                continue
             h = emit.entity_tree.get(uri)
             if h is None:
                 continue
-            entity = emit.content_store.get(h)
-            if entity is None or entity.type != SubscriptionEntity.TYPE:
+            sub = self._record_at(slot, emit.content_store.get(h))
+            if sub is None:
+                logger.debug("Not arming the record at %s", uri)
                 continue
-            try:
-                sub = SubscriptionEntity.from_dict(entity.data)
-                self._index[sub.subscription_id] = _SubscriptionEntry(subscription=sub)
-                logger.debug(f"Loaded subscription: {sub.subscription_id}")
-            except (KeyError, TypeError) as e:
-                logger.warning(f"Failed to load subscription from {uri}: {e}")
+            self._index[slot] = _SubscriptionEntry(subscription=sub)
+            logger.debug(f"Loaded subscription: {slot}")
 
     def shutdown(self) -> None:
         """Clean up extension resources."""
@@ -1056,38 +1247,36 @@ class SubscriptionExtension(Extension):
         return [entry.subscription for entry in self._index.values()]
 
     def _on_subscription_change(self, event: ChangeEvent) -> None:
-        """Handle subscription entity changes (sync, must be fast).
+        """Keep the index in step with the slots (sync, must be fast).
 
         Called by _IndexUpdater for changes under system/subscription/*.
-        """
-        # Extract subscription_id from URI
-        # URI format: entity://peer/system/subscription/{id}
-        uri = event.uri
-        parts = uri.split("/")
-        if len(parts) < 2:
-            return
-        subscription_id = parts[-1]
 
-        if event.kind == ChangeKind.DELETED:
-            # Remove from index
-            if subscription_id in self._index:
-                del self._index[subscription_id]
-                logger.debug(f"Removed subscription: {subscription_id}")
+        ⛔ **Arms only what the subscription handler wrote** (S-3). This hook
+        armed any subscription-typed entity written anywhere under the prefix
+        by anyone, and mixed its keys: it deleted by slot and added by
+        ``data.subscription_id``. A record is armed live only from the
+        handler's own write (:func:`subscription_write_context`), at a slot,
+        naming that slot; any other write to a slot **disarms** it, because
+        the slot no longer holds what subscribe wrote.
+        """
+        slot = self._slot_of(event.uri)
+        if slot is None:
+            return
+
+        sub = None
+        if event.kind != ChangeKind.DELETED and _is_subscription_handler_write(event.context):
+            sub = self._record_at(slot, event.entity)
+
+        if sub is None:
+            if self._index.pop(slot, None) is not None:
+                logger.debug(f"Removed subscription: {slot}")
             # Class H F1: tear down the delivery worker so we don't leak a
             # task per ever-created subscription.
-            self._drop_delivery_worker(subscription_id)
-        else:
-            # Created or updated - add/update in index
-            if event.entity is None:
-                return
-            if event.entity.type != SubscriptionEntity.TYPE:
-                return
-            try:
-                sub = SubscriptionEntity.from_dict(event.entity.data)
-                self._index[sub.subscription_id] = _SubscriptionEntry(subscription=sub)
-                logger.debug(f"Added/updated subscription: {subscription_id}")
-            except (KeyError, TypeError) as e:
-                logger.warning(f"Failed to parse subscription: {e}")
+            self._drop_delivery_worker(slot)
+            return
+
+        self._index[slot] = _SubscriptionEntry(subscription=sub)
+        logger.debug(f"Added/updated subscription: {slot}")
 
     async def _on_tree_change(self, event: ChangeEvent) -> None:
         """Fan tree changes out to per-subscription delivery queues.
@@ -1284,6 +1473,23 @@ class SubscriptionExtension(Extension):
                         subscription_id, "token_expired"
                     )
                     break
+                # ⛔ Delivery-time liveness (ext binding-admits §13.1): the
+                # capability the disclosure verdict was reached under must
+                # still be live when each notification — and any body with it
+                # — leaves. One that is not ends the subscription, as
+                # unsubscribe would. Synchronous, and before the task is
+                # created, so the send-order chain `_deliver_one` documents
+                # gains no yield.
+                not_live = self._subscriber_not_live(entry.subscription)
+                if not_live is not None:
+                    logger.info(
+                        "Subscription %s: subscriber capability not live (%s)",
+                        subscription_id, not_live,
+                    )
+                    await self._terminate_subscription(
+                        subscription_id, "subscriber_capability_not_live"
+                    )
+                    break
 
                 # F-CIMP-2 / F1b: bound the in-flight pipeline. Semaphore
                 # acquire is FIFO; combined with the FIFO queue drain and
@@ -1320,28 +1526,81 @@ class SubscriptionExtension(Extension):
         self._delivery_queues.pop(subscription_id, None)
 
     def _pattern_matches(self, pattern: str, uri: str) -> bool:
-        """Check if a subscription pattern matches an absolute path.
+        """Does a subscription pattern match an absolute path? §5.4's matcher.
 
-        Patterns:
-        - Exact: "/peer/path" matches only that path
-        - Glob: "path/*" matches anything under path/
-        - Wildcard: "*" matches everything
+        ⛔ **SUBSCRIPTION §4.3: *"Subscription patterns use the same matching
+        rules as capability patterns (ENTITY-CORE-PROTOCOL.md §5.4)"*** — so
+        this is the core matcher over both sides canonicalized, not a copy of
+        it (go's G-3). The copy that stood here differed three ways, and each
+        was a delivery the authorization never decided:
+
+        - no ``/*/`` arm — a ``/*/data/*`` subscription was admitted and
+          matched nothing;
+        - a **node arm** (``uri == prefix[:-1]``) — ``/{P}/secret/*`` also
+          matched ``/{P}/secret``, which §5.4 keeps disjoint from it, so a
+          grant excluding the node admitted the subscription (-M M3) and the
+          node was delivered;
+        - bare ``*`` matched every namespace, where authorization read it as
+          ``/{local}/*``.
+
+        ⚠ **Rides with -M, never alone** (-M §7): reading ``/*/`` here while
+        ``patterns_overlap`` could not starts delivering through an exclude
+        the subscribe-time check skipped.
         """
-        if pattern == "*":
-            return True
+        if self._ctx is None:
+            return False
+        local = self._ctx.peer_id
+        return matches_pattern(canonicalize(pattern, local), canonicalize(uri, local))
 
-        # Normalize pattern to absolute path if needed
-        if self._ctx and self._ctx.emit_pathway:
-            if not pattern.startswith("/"):
-                pattern = self._ctx.emit_pathway.entity_tree.normalize_uri(pattern)
+    def _subscriber_not_live(self, sub: SubscriptionEntity) -> str | None:
+        """Why the subscription's stored capability is not live, or ``None``.
 
-        # Handle trailing wildcard as prefix match
-        if pattern.endswith("/*"):
-            prefix = pattern[:-1]  # Keep the trailing slash
-            return uri.startswith(prefix) or uri == prefix[:-1]
+        §13.1: *"at each delivery the engine checks that the stored capability
+        is still live (not revoked, not expired, its record held under -K)."*
+        Read here as: held, its chain resolves from this peer's store, every
+        link temporally valid now (S-8), no link revoked (S-7), and the
+        chain's root bound in its issuance record (-K K2).
 
-        # Exact match
-        return pattern == uri
+        ⛔ **A read that fails is not live** — never *"not revoked"* or
+        *"held"* (core -K DRAFT 3 §3.3).
+        """
+        from entity_core.capability.issuance import holds_issuance_record
+        from entity_core.capability.revocation import (
+            DefaultRevocationContext,
+            chain_links,
+            is_revoked,
+        )
+        from entity_core.capability.temporal import temporal_validity
+
+        if not sub.armable():
+            return "no stored disclosure verdict or capability"
+        if self._ctx is None or self._ctx.emit_pathway is None:
+            return "no store to read it from"
+        tree = self._ctx.emit_pathway.entity_tree
+        store = self._ctx.emit_pathway.content_store
+        try:
+            cap = store.get(bytes(sub.subscriber_capability))
+            if cap is None:
+                return "not held"
+            cap_dict = cap.to_dict(include_hash=True)
+            revocation_ctx = DefaultRevocationContext(entity_tree=tree, content_store=store)
+            links = chain_links(cap_dict, revocation_ctx)
+            if not links:
+                return "chain does not resolve"
+            now_ms = int(time.time() * 1000)
+            for link in links:
+                ok, reason = temporal_validity(link.get("data") or {}, now_ms)
+                if not ok:
+                    return f"a link is {reason}"
+            if is_revoked(cap_dict, revocation_ctx):
+                return "revoked"
+            root = links[-1]
+            root_hash = root.get("content_hash") or Entity.from_dict(root).compute_hash()
+            if not holds_issuance_record(tree, root_hash):
+                return "no issuance record of its root"
+        except Exception as exc:  # noqa: BLE001 — a failed read is not live
+            return f"read failed: {exc}"
+        return None
 
     async def _validate_deliver_token(self, token_hash: Hash) -> bool:
         """Validate that a deliver token is still valid.
@@ -1389,14 +1648,21 @@ class SubscriptionExtension(Extension):
         """
         sub = entry.subscription
 
-        # V7.8: Create inbox notification (not callback notification)
+        # ⛔ Each field reaches only a subscriber whose capability would reveal
+        # it, as decided at subscribe (ext binding-admits §13.1): the hashes
+        # with `get`, the uri with `list` or `get`, otherwise subscription_id
+        # and event alone. A level this engine does not know discloses
+        # nothing beyond the event. A `uri` is a path name, and under a
+        # content namespace or a signature slot the leaf IS a hash.
         notification = InboxNotification(
             subscription_id=sub.subscription_id,
             event=event.kind.value,
-            uri=event.uri,
-            hash=event.hash,
-            previous_hash=event.previous_hash,
         )
+        if sub.disclosure in (DISCLOSURE_HASHES, DISCLOSURE_PATHS):
+            notification.uri = event.uri
+        if sub.disclosure == DISCLOSURE_HASHES:
+            notification.hash = event.hash
+            notification.previous_hash = event.previous_hash
 
         # include_payload (EXTENSION-SUBSCRIPTION §2.2/§4.2): when the
         # subscription opted in (and passed the §2.3 read-auth check at
@@ -1409,8 +1675,15 @@ class SubscriptionExtension(Extension):
         # map (V7 §3.3 v7.51), threaded through the dispatch surface so the
         # subscriber's continuation can `deref_included` it (a pure transform
         # reads the map, not the store). Removed events bundle nothing.
+        #
+        # The body names more than the hash does, so it rides only a
+        # subscription that discloses hashes (§13.1).
         payload_included: dict[bytes, dict[str, Any]] | None = None
-        if sub.include_payload and event.hash is not None:
+        if (
+            sub.include_payload
+            and sub.disclosure == DISCLOSURE_HASHES
+            and event.hash is not None
+        ):
             cs = self._ctx.emit_pathway.content_store if self._ctx else None
             changed = cs.get(event.hash) if cs is not None else None
             if changed is not None:

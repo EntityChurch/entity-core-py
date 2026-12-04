@@ -40,6 +40,50 @@ logger = logging.getLogger(__name__)
 _DISPATCHING_HANDLER = "\0dispatching-handler"
 
 
+def supplied_entity(content_hash: Any, *carried: Any) -> Any:
+    """The entity this operation carried under ``content_hash``, or ``None``.
+
+    ``carried`` are hash-keyed maps of what arrived (``ctx.included``, a
+    merge's staged envelope), holding wire dicts or :class:`Entity`
+    objects. A member supplies ``content_hash`` only if ``content_hash`` is
+    the hash this peer computes over its ``{type, data}`` (§1.8) — the key
+    and any carried ``content_hash`` are the sender's claims, never the
+    proof. **Nothing here reads the store.** See
+    :meth:`HandlerContext.resolve_supplied`.
+    """
+    if not isinstance(content_hash, (bytes, bytearray)) or not content_hash:
+        return None
+    from entity_core.protocol.entity import Entity
+    from entity_core.utils.ecf import compute_ecf_hash, get_hash_algorithm
+
+    key = bytes(content_hash)
+    for members in carried:
+        if not members:
+            continue
+        member = members.get(key)
+        if isinstance(member, Entity):
+            type_, data = member.type, member.data
+        elif isinstance(member, dict) and isinstance(member.get("type"), str):
+            type_, data = member["type"], member.get("data")
+        else:
+            continue
+        try:
+            computed = compute_ecf_hash(
+                {"type": type_, "data": data}, get_hash_algorithm(key),
+            )
+        except (TypeError, ValueError):
+            continue
+        if computed != key:
+            continue
+        if isinstance(member, Entity):
+            return member
+        try:
+            return Entity.from_wire_dict({**member, "content_hash": key})[0]
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
 @dataclass
 class ExecuteResult:
     """Result from ctx.execute() call.
@@ -609,11 +653,25 @@ class HandlerContext:
         ceiling"* — go built it that way and its three red-first arms are this
         method's three ``False`` returns.
         """
+        return self._caller_may_tree("get", path)
+
+    def caller_may_list(self, path: str) -> bool:
+        """Would a `system/tree:list` of ``path`` by this caller pass §6.3?
+
+        :meth:`caller_may_get`'s reading with the operation ``list``: the
+        presented capability in its granter's frame, framed on
+        ``system/tree``, under ``system/tree``'s serve bound. SUBSCRIPTION's
+        disclosure verdict asks it (ext A-67 DRAFT 3 Amendment 1 §13.1: *"the
+        `uri` with `list` or `get`"*).
+        """
+        return self._caller_may_tree("list", path)
+
+    def _caller_may_tree(self, operation: str, path: str) -> bool:
         from entity_core.capability.checking import check_path_permission
 
         if not check_path_permission(
             self.caller_capability,
-            "get",
+            operation,
             path,
             self.local_peer_id,
             handler_pattern="system/tree",
@@ -626,7 +684,7 @@ class HandlerContext:
         if not bound:
             return False
         return check_path_permission(
-            bound, "get", path, self.local_peer_id,
+            bound, operation, path, self.local_peer_id,
             handler_pattern="system/tree",
         )
 
@@ -733,6 +791,30 @@ class HandlerContext:
             return Entity.from_dict(carried)
         except (KeyError, TypeError, ValueError):
             return None
+
+    def resolve_supplied(self, content_hash: Any) -> Any:
+        """Resolve a hash among the entities this request **supplied** — its
+        ``included`` alone, never the store.
+
+        Core -L L1 (``PROPOSAL-POST-0.8.3.33-L-A-HASH-THE-CALLER-NAMES-IS-
+        AUTHORITY-TO-NOTHING`` §3): an entity reached by a hash the request
+        names is admitted when it was *supplied* — *"its bytes arrived in
+        this operation … and the peer computed its hash"* — or is readable
+        from an anchor the request names. **That the content store holds it
+        admits it for no one.**
+
+        ⛔ :meth:`resolve_carried` is not this, and reading it as *supplied*
+        is the -L hole: it reads the **store first**, so a hash held for
+        anyone resolves for every caller who names it. It is the right
+        resolver for *"may this request's own entities be seen"*; it is the
+        wrong one for *"may this caller have this entity"*.
+
+        The match is on the hash this peer **computes** over ``{type,
+        data}`` under the key's own format (§1.8), so a carried member
+        filed under a key it does not hash to supplies nothing (go
+        ``suppliedEntity``, keyed after ``VerifyIncludedKeyBinding``).
+        """
+        return supplied_entity(content_hash, self.included)
 
     def check_caller_permission(
         self,

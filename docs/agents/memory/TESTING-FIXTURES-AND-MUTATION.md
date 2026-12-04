@@ -1889,3 +1889,12 @@ in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.
   `expires_at = now - 1_000` dispatched, and the first reading was "the verifier ignores expiry". Tracing it (A1)
   found `DEFAULT_SKEW_MS = 30_000` in `capability/temporal.py`: §5.2 admits a link up to `S` past its end. An expiry
   fixture has to sit outside the skew, and so does a `created_at` meant to be safely in the past.
+
+- **OUR OWN SDK WAS THE FIXTURE THAT HID A LEAK: A CLIENT WE SHIP IS EVIDENCE ONLY ABOUT THE PATH IT TAKES.**
+  *2026-11-20, G-20c-3. Enforcement point:
+  `tests/integration/test_subscription_handler.py::TestThePatternIsTheResourceNeverAParam`.*
+  The subscribe handler read the pattern from `params` before the authorized resource. Every SDK, CLI and integration
+  row passed, because `entity_sdk.subscription.subscribe` sent the pattern **only** in `params` and no resource at
+  all — so the SDK depended on the leak, and fixing the handler first broke our own client. **A row driven through our
+  SDK proves the SDK's request shape works; it proves nothing about a request shape the SDK never sends.** Write the
+  hostile shape (the param disagreeing with the resource) directly at the handler.

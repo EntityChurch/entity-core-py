@@ -25,7 +25,6 @@ from entity_sdk import (
     BadRequest,
     EntityClient,
     content_hash,
-    find_ancestor,
     revision,
 )
 from entity_sdk.revision import REVISION_PATTERN, RevisionClient
@@ -408,6 +407,11 @@ async def _diverge(client: EntityClient, rev: RevisionClient) -> tuple[bytes, by
 
     await _write(client, "a.txt", "theirs")
     theirs = (await rev.commit()).version
+    # Kept under a reference: once head moves to `feature`, a version no
+    # reference reaches is outside the prefix's history and a merge naming it
+    # answers as not held (core -L Amendment 3 item 4: *"A version the caller
+    # means to name again is kept under a branch or a tag"*).
+    await rev.create_branch("theirs")
 
     await rev.checkout(branch="feature")
     await _write(client, "a.txt", "ours")
@@ -488,7 +492,12 @@ class TestResolve:
         merged = await rev.merge(theirs)
         assert merged.conflicts == ["a.txt"]
 
-        winner = content_hash(FILE_TYPE, {"c": "ours"})
+        # New content is written first, then resolved by its hash: `resolved`
+        # is admitted only as bound at the conflict's path, where the caller
+        # may `get` it (A-67 §1's resolve row). Under the deterministic order
+        # the entity left at the path is whichever side sorts first.
+        winner = await _write(client, "a.txt", "ours")
+        assert winner == content_hash(FILE_TYPE, {"c": "ours"})
         result = await rev.resolve("a.txt", winner)
 
         assert result.path == "a.txt"
@@ -732,6 +741,8 @@ class TestCherryPickAndRevert:
         base = (await rev.commit()).version
         await _write(client, "b.txt", "added-later")
         with_b = (await rev.commit()).version
+        # Kept under a tag: after the checkout no reference reaches it.
+        await rev.create_tag("with-b")
 
         await rev.checkout(version=base)
         assert await client.has(PREFIX + "b.txt") is False
@@ -827,13 +838,13 @@ class TestFindAncestor:
     @pytest.mark.asyncio
     async def test_it_finds_the_fork_point(self, client, rev):
         base, ours, theirs = await _diverge(client, rev)
-        assert await find_ancestor(client, ours, theirs) == base
+        assert await rev.find_ancestor(ours, theirs) == base
 
     @pytest.mark.asyncio
     async def test_a_version_is_its_own_ancestor_with_itself(self, client, rev):
         await _write(client, "a.txt", "one")
         head = (await rev.commit()).version
-        assert await find_ancestor(client, head, head) == head
+        assert await rev.find_ancestor(head, head) == head
 
 
 # =============================================================================

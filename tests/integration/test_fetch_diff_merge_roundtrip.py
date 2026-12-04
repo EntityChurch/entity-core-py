@@ -54,6 +54,7 @@ def _make_ctx(peer_id: str, handler_pattern: str) -> HandlerContext:
         remote_peer_id="remote",
         handler_grant=cap,
         caller_capability=cap,
+        serve_bound_for=lambda _p: cap,
         emit_pathway=emit,
         tree_registry=treg,
         handler_pattern=handler_pattern,

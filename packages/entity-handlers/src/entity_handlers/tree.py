@@ -35,6 +35,7 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_core.types.deletion_marker import is_deletion_marker
 from entity_core.utils.ecf import Hash, hash_to_display, is_zero_hash
 from entity_core.utils.path import validate_path_chars
+from entity_handlers._common import incomplete_walk_response as _incomplete_walk_response
 from entity_handlers._common import (
     refuse_an_emptied_resource as _refuse_an_emptied_resource,
 )
@@ -965,7 +966,7 @@ async def _handle_snapshot(
             bindings[relative] = h
 
     # Build content-addressed trie per EXTENSION-TREE v3.2 §3
-    from entity_core.storage.trie import TRIE_NODE_TYPE, build_trie, collect_trie_hashes
+    from entity_core.storage.trie import IncompleteWalk, build_trie
 
     sorted_bindings = sorted(bindings.items())
     trie_root = build_trie(sorted_bindings, ctx.emit_pathway.content_store)
@@ -984,12 +985,15 @@ async def _handle_snapshot(
     # send time). This matches the cross-impl wire convention Go's
     # validate-peer expects — decoding result.data as snapshot shape
     # rather than peeling a system/envelope wrapper off first.
+    #
+    # The nodes are PRESENTED, so the walk is the strict one (§3.8 R1): a
+    # node of the root just built that does not resolve is `502
+    # incomplete_walk`, never a shorter bundle.
     included: dict[bytes, dict[str, Any]] = {}
-    trie_hashes = collect_trie_hashes(trie_root, ctx.emit_pathway.content_store)
-    for th in trie_hashes:
-        node = ctx.emit_pathway.content_store.get(th)
-        if node and node.type == TRIE_NODE_TYPE:
-            included[th] = node.to_dict()
+    try:
+        _collect_trie_entities(ctx.emit_pathway.content_store, trie_root, included)
+    except IncompleteWalk as walk:
+        return _incomplete_walk_response(walk, trie_root, snapshot.compute_hash())
 
     return {
         "status": 200,
@@ -999,9 +1003,10 @@ async def _handle_snapshot(
 
 
 def _collect_trie_entities(
-    content_store: ContentStore,
+    content_store: Any,
     node_hash: bytes,
     collected: dict[bytes, dict[str, Any]],
+    declared_by: bytes | None = None,
 ) -> None:
     """Recursively collect trie node entities for extract envelope.
 
@@ -1010,43 +1015,261 @@ def _collect_trie_entities(
     ``{map, data}`` shape — buckets terminate (their tuples reference
     leaf data entities, not child nodes); only ``Link`` entries (33-byte
     sub-node hashes encoded as CBOR byte strings) recurse.
+
+    §3.8 R1: a declared node that does not resolve — absent, or not a trie
+    node — raises :class:`IncompleteWalk`. It returned early here, which
+    shipped an envelope missing a subtree of its own root, and §6.2's
+    *"walking the returned root MUST NOT reach an entity outside
+    `included`"* is exactly what that broke.
     """
+    from entity_core.storage.trie import TRIE_NODE_TYPE, IncompleteWalk
+
     if node_hash in collected:
         return
     ent = content_store.get(node_hash)
-    if ent is None:
-        return
+    if ent is None or ent.type != TRIE_NODE_TYPE:
+        raise IncompleteWalk(node_hash, declared_by)
     collected[node_hash] = ent.to_dict()
-    if ent.type != "system/tree/snapshot/node":
-        return
     # v4.0 node shape: data is a dense array of Entry (Bucket | Link).
     # Bucket = list[[key, value_hash]] — terminates here; Link = 33-byte
     # sub-node hash — recurse.
     for entry in ent.data.get("data", []):
         if isinstance(entry, (bytes, bytearray)):
-            _collect_trie_entities(content_store, bytes(entry), collected)
+            _collect_trie_entities(content_store, bytes(entry), collected, node_hash)
+
+
+# ---------------------------------------------------------------------------
+# Admission of a hash the request names (core -L; A-67 DRAFT 3 + Amendment 1)
+# ---------------------------------------------------------------------------
+#
+# Core -L L1-L3 (entity-core-protocol
+# PROPOSAL-POST-0.8.3.33-L-A-HASH-THE-CALLER-NAMES-IS-AUTHORITY-TO-NOTHING;
+# its TREE instances are entity-system-architecture
+# PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ
+# §1, §3, §12.3, §13.1): an entity a handler reaches by a hash the request
+# names is admitted only when the caller SUPPLIED it in this operation, or may
+# already READ it from an anchor the request names. Holding is never
+# admission, and an inadmissible hash answers exactly as a hash not held.
+#
+# "Readable" is `ctx.caller_may_get(path)`: a `system/tree:get` of the path by
+# this caller, under `system/tree`'s serve bound. A context with no presented
+# capability is the peer's own act and reads the store directly.
+
+
+def _is_prefix(prefix: Any) -> bool:
+    return isinstance(prefix, str) and (prefix == "" or prefix.endswith("/"))
+
+
+def _at_callers_request(ctx: HandlerContext) -> bool:
+    """Does this request present a capability — is it a caller's, not ours?
+
+    The discriminator ``system/handler:register`` uses (S-15): a presented
+    capability carries a ``grants`` list; the peer's own act carries none.
+    """
+    cap = ctx.caller_capability or {}
+    if isinstance(cap, dict) and isinstance(cap.get("data"), dict):
+        cap = cap["data"]
+    return isinstance(cap, dict) and isinstance(cap.get("grants"), list)
+
+
+class _CarriedNodes:
+    """The peer's own act: the store, then the request's view (S-10)."""
+
+    def __init__(self, ctx: HandlerContext) -> None:
+        self._ctx = ctx
+
+    def get(self, h: bytes) -> Any:
+        return self._ctx.resolve_carried(h)
+
+
+class _AdmittedNodes:
+    """The node source a walk reads under a caller capability (-L Am. 3 item 5).
+
+    A node resolves only if it was SUPPLIED in this operation (``staged``,
+    then the request's ``included``, both matched on the hash this peer
+    computes) or is READABLE — a node of a trie the caller reads at an anchor
+    the request names, built lazily on the first miss. **The store is never a
+    source**, so *held for someone else* and *not held* are one code path and
+    one answer, at the same step, by construction. Read-only.
+    """
+
+    def __init__(
+        self,
+        ctx: HandlerContext,
+        *,
+        staged: dict[bytes, Entity] | None = None,
+        lazy: list[Any] | None = None,
+    ) -> None:
+        self._supplied = [staged or {}, ctx.included]
+        self._readable: list[Any] = []
+        self._lazy = list(lazy or [])
+
+    def get(self, h: bytes) -> Any:
+        from entity_core.handlers.context import supplied_entity
+
+        ent = supplied_entity(h, *self._supplied)
+        if ent is not None:
+            return ent
+        while True:
+            for store in self._readable:
+                ent = store.get(h)
+                if ent is not None:
+                    return ent
+            if not self._lazy:
+                return None
+            store = self._lazy.pop(0)()
+            if store is not None:
+                self._readable.append(store)
+
+
+def _caller_current_trie(
+    ctx: HandlerContext, tree: EntityTree, prefix: str,
+) -> tuple[bytes, ContentStore]:
+    """The trie ``snapshot`` of ``prefix`` answers this caller now, built into
+    a scratch store: every binding under ``prefix`` the caller may ``get``
+    (§6.3's per-entry filter, re-rooted as §6.2 re-roots). Its nodes are
+    exactly the nodes of a trie the caller reads, so the scratch store IS the
+    readable node set. Building into scratch persists nothing: an admission
+    question never writes to the peer's store."""
+    from entity_core.storage.trie import build_trie
+
+    full_prefix = tree.normalize_uri(prefix)
+    bindings: list[tuple[str, bytes]] = []
+    for uri in tree.list_prefix(full_prefix):
+        h = tree.get(uri)
+        relative = uri[len(full_prefix):]
+        if h and ctx.caller_may_get(prefix + relative):
+            bindings.append((relative, h))
+    scratch = ContentStore()
+    return build_trie(sorted(bindings), scratch), scratch
+
+
+class _AnchorTrie:
+    """The trie a caller reads now at one prefix the request names, computed
+    at most once per operation.
+
+    As a snapshot ANCHOR (A-67 DRAFT 3 Amendment 1 §13.1) the prefix must be
+    named and one the caller may ``get`` under; it then admits exactly ONE
+    snapshot, the one ``snapshot`` of that prefix answers this caller now.
+    A request that names no prefix has no anchor and admits by supplied
+    only. As a READABLE source (``as_anchor=False`` — a merge's target,
+    whose every binding already passed the caller's ``get``) no
+    prefix-level check is asked.
+    """
+
+    def __init__(
+        self,
+        ctx: HandlerContext,
+        prefix: str | None,
+        *,
+        tree: EntityTree | None = None,
+        as_anchor: bool = True,
+    ) -> None:
+        self._ctx = ctx
+        self._prefix = prefix
+        self._tree = tree if tree is not None else ctx.emit_pathway.entity_tree
+        self._as_anchor = as_anchor
+        self._done = False
+        self._root: bytes | None = None
+        self._nodes: ContentStore | None = None
+
+    def _load(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        prefix = self._prefix
+        if not _is_prefix(prefix):
+            return
+        if self._as_anchor and not self._ctx.caller_may_get(prefix):
+            return
+        self._root, self._nodes = _caller_current_trie(self._ctx, self._tree, prefix)
+
+    def current(self, named: bytes) -> Entity | None:
+        """The snapshot ``named`` names, if it is the caller's current one."""
+        self._load()
+        if self._root is None:
+            return None
+        snapshot = Entity(type="system/tree/snapshot", data={"root": self._root})
+        return snapshot if snapshot.compute_hash() == bytes(named) else None
+
+    def readable(self) -> ContentStore | None:
+        self._load()
+        return self._nodes
+
+
+class _OwnNodes:
+    """The peer's own merge: what it staged, then its store and the view."""
+
+    def __init__(self, ctx: HandlerContext, staged: dict[bytes, Entity]) -> None:
+        self._ctx = ctx
+        self._staged = staged
+
+    def get(self, h: bytes) -> Any:
+        staged = self._staged.get(bytes(h))
+        return staged if staged is not None else self._ctx.resolve_carried(h)
+
+
+def _stage(stage: ContentStore, entity_data: dict[str, Any]) -> tuple[Any, Any]:
+    """Stage one supplied entity: ``(its hash, None)`` or ``(None, a 400)``.
+
+    §1.8: a carried ``content_hash`` is validated against ``{type, data}`` —
+    the scratch store refuses one that is not its own — and then trusted.
+    """
+    from entity_core.storage.content_store import ContentHashMismatchError
+
+    try:
+        if "content_hash" in entity_data:
+            entity, _claimed = Entity.from_wire_dict(entity_data)
+        else:
+            entity = Entity.from_dict(entity_data)
+        return stage.put(entity), None
+    except (ContentHashMismatchError, KeyError, TypeError, ValueError) as exc:
+        return None, _error_response(
+            400, "invalid_params", f"source_envelope entity rejected: {exc}",
+        )
+
+
+def _admit_snapshot(ctx: HandlerContext, named: Any, anchor: _AnchorTrie) -> Entity | None:
+    """A snapshot the request names: supplied, or the anchor's current one.
+
+    ``None`` is *not held*, whether the peer holds it or not.
+    """
+    if not isinstance(named, (bytes, bytearray)):
+        return None
+    supplied = ctx.resolve_supplied(named)
+    if supplied is not None:
+        return supplied
+    return anchor.current(bytes(named))
 
 
 def _extract_bindings_from_snapshot(
     snapshot: Entity,
-    content_store: ContentStore,
+    content_store: Any,
 ) -> dict[str, bytes]:
-    """Extract flat bindings from a snapshot (handles both trie and legacy formats).
+    """Extract flat bindings from a snapshot's trie (§3.1: a snapshot is
+    ``{root}``; the v3.x flat ``bindings`` form is gone, and with it a road
+    that bound hashes no trie node ever declared).
 
     Args:
-        snapshot: A system/tree/snapshot entity.
-        content_store: Content store for loading trie nodes.
+        snapshot: A system/tree/snapshot entity (callers check ``root``).
+        content_store: Where the walk reads nodes — the store for the peer's
+            own act, an admitted-node view under a caller capability.
 
     Returns:
         Dict mapping relative paths to entity hashes.
-    """
-    root_hash = snapshot.data.get("root")
-    if root_hash is not None:
-        from entity_core.storage.trie import collect_all_bindings
-        return dict(collect_all_bindings(root_hash, "", content_store))
 
-    # Legacy flat format fallback
-    return snapshot.data.get("bindings", {})
+    Raises:
+        IncompleteWalk: a declared node did not resolve (§3.8 R1).
+    """
+    from entity_core.storage.trie import collect_all_bindings
+
+    return dict(collect_all_bindings(bytes(snapshot.data["root"]), "", content_store))
+
+
+def _is_snapshot(entity: Entity) -> bool:
+    return entity.type == "system/tree/snapshot" and isinstance(
+        entity.data.get("root"), (bytes, bytearray),
+    )
 
 
 async def _handle_diff(
@@ -1055,13 +1278,13 @@ async def _handle_diff(
 ) -> dict[str, Any]:
     """Handle diff operation - compare two snapshots.
 
-    Per EXTENSION-TREE.md §4:
-    - Pure computation on snapshot entities
-    - No tree access required
-    - Both snapshots must be in content store or included
+    Per EXTENSION-TREE.md §4, under A-67 DRAFT 3 Amendment 1 §13.1: each
+    snapshot (and every trie node the diff reads) is supplied in the request
+    or is the caller's current snapshot of ``prefix``. §4's *"does not
+    require tree access"* stays true of a client diffing entities it holds.
 
     Args:
-        params: Request parameters (base, target hashes).
+        params: Request parameters (base, target hashes, optional prefix).
         ctx: Handler context.
 
     Returns:
@@ -1073,14 +1296,37 @@ async def _handle_diff(
     if not base_hash or not target_hash:
         return _error_response(400, "invalid_request", "Both base and target hashes required")
 
-    # S-10 rev 8/9: the two snapshots are hashes **the caller supplied**, so
-    # they resolve through the request's view and then the store. A
-    # store-only read answers `404 snapshot_not_found` for a snapshot
-    # sitting in the very request that asked, because carriage persists
-    # nothing (rev 9) — eight `tree_operations.diff_*` rows, all cascading
-    # from one.
-    base_entity = ctx.resolve_carried(base_hash)
-    target_entity = ctx.resolve_carried(target_hash)
+    prefix = params.get("prefix")
+    if prefix is not None and not _is_prefix(prefix):
+        return _error_response(400, "invalid_prefix", "Non-empty prefix must end with /")
+
+    if _at_callers_request(ctx):
+        # ⛔ A-67 DRAFT 3 Amendment 1 §13.1, the TREE §4.2 row (core -L
+        # L1-L3, Amendment 2 item 3, Amendment 3 item 5). §4.2's *"no
+        # path-level authorization"* made any held root a full listing for
+        # any caller who named it — a snapshot is a small entity naming a
+        # root, and anyone who knows a root can build one. Each snapshot is
+        # admitted by SUPPLIED (carried in this request) or as the CURRENT
+        # snapshot of `prefix`, which the caller may `get` under. **No
+        # version arm:** a non-current snapshot by hash is `404
+        # snapshot_not_found`, the same answer as one not held, with and
+        # without `prefix` — no peer can tell an old root of this prefix
+        # from a root of any other.
+        anchor = _AnchorTrie(ctx, prefix)
+        base_entity = _admit_snapshot(ctx, base_hash, anchor)
+        target_entity = _admit_snapshot(ctx, target_hash, anchor)
+        # Every node the diff reads is admitted like a leaf: supplied, or a
+        # node of the trie the caller reads at `prefix` now. The store is not
+        # a source, so a node held for someone else and a node not held are
+        # one miss at one step, and the walk answers both `502
+        # incomplete_walk` (§3.8 R1, Amendment 3 item 5).
+        nodes: Any = _AdmittedNodes(ctx, lazy=[anchor.readable])
+    else:
+        # No presented capability: the peer's own act, over what it holds.
+        # S-10 rev 8/9: the request's view first-class beside the store.
+        base_entity = ctx.resolve_carried(base_hash)
+        target_entity = ctx.resolve_carried(target_hash)
+        nodes = _CarriedNodes(ctx)
 
     if base_entity is None:
         return _error_response(404, "snapshot_not_found", "Base snapshot not found")
@@ -1088,14 +1334,24 @@ async def _handle_diff(
         return _error_response(404, "snapshot_not_found", "Target snapshot not found")
 
     # Verify they are snapshots
-    if base_entity.type != "system/tree/snapshot":
+    if not _is_snapshot(base_entity):
         return _error_response(400, "invalid_type", "Base is not a snapshot")
-    if target_entity.type != "system/tree/snapshot":
+    if not _is_snapshot(target_entity):
         return _error_response(400, "invalid_type", "Target is not a snapshot")
 
-    # Extract bindings (handles both trie and legacy formats)
-    base_bindings = _extract_bindings_from_snapshot(base_entity, ctx.emit_pathway.content_store)
-    target_bindings = _extract_bindings_from_snapshot(target_entity, ctx.emit_pathway.content_store)
+    from entity_core.storage.trie import IncompleteWalk
+
+    # §3.8 R1 / §4.3's `null` branches: a node either walk needed that does
+    # not resolve is `502 incomplete_walk`, never a shorter diff. A missing
+    # root is declared by the snapshot that named it (R3).
+    try:
+        base_bindings = _extract_bindings_from_snapshot(base_entity, nodes)
+    except IncompleteWalk as walk:
+        return _incomplete_walk_response(walk, base_entity.data.get("root"), base_hash)
+    try:
+        target_bindings = _extract_bindings_from_snapshot(target_entity, nodes)
+    except IncompleteWalk as walk:
+        return _incomplete_walk_response(walk, target_entity.data.get("root"), target_hash)
 
     # Compute diff
     added: dict[str, bytes] = {}
@@ -1187,6 +1443,12 @@ async def _handle_merge(
     - Pre-checks all paths for put permission (atomic)
     - Merge is additive (does not remove paths)
 
+    Under a caller capability (A-67 DRAFT 3 §1/§3, Amendment 1 §13.1): the
+    source, every trie node and every leaf it binds are admitted only as
+    supplied or readable; a conflict names the bound hash only to a caller
+    that may ``get`` it; the envelope is staged, and only the bound set is
+    persisted — before the first binding, never on ``dry_run`` or a refusal.
+
     Args:
         params: Request parameters (source, target_tree, strategy, prefixes, dry_run).
         ctx: Handler context.
@@ -1206,6 +1468,8 @@ async def _handle_merge(
     #: is where a synced statement's signatures ride (item 22). Kept apart from
     #: `did_bind` below, because item 42 turns on exactly that distinction.
     carried_included: Any = None
+    #: The envelope's members and root, staged by the hash this peer computed.
+    staged: dict[bytes, Entity] = {}
 
     # If source_envelope is provided, ingest its entities and use root as source.
     # Accepts either a raw envelope or an entity wrapping an envelope
@@ -1268,15 +1532,22 @@ async def _handle_merge(
                 f'source_envelope root is a {root_type!r}, not a "system/tree/snapshot"',
             )
 
-        # Ingest all included entities into content store.
+        # ⭐ STAGED, never stored on receipt — A-67 DRAFT 3 Amendment 1 §13.1
+        # `[MUST]`: *"supplied bytes are staged for the operation, and the
+        # peer persists only what the operation binds and the nodes it
+        # computes. `dry_run` and a refused merge persist nothing."* This
+        # `cs.put` every member first, `dry_run` included, so any principal
+        # could grow the store without bound by asking for a merge it was
+        # refused. The stage is a scratch store, so a member the store would
+        # refuse (§1.8: a carried `content_hash` that is not its own) is
+        # refused here, `400`, before anything is bound — and the merge reads
+        # what was supplied keyed by the hash THIS peer computed, never by
+        # the map's key.
         #
         # The same structural guard `put` carries, at the second site that
         # decodes a caller-supplied entity. Appendix A has no `merge` row for
-        # an undecodable entity, so this is §3.3's generic 400 default. Without
-        # it a malformed `source_envelope` member reaches `Entity.from_dict`
-        # and dies as a KeyError/TypeError — i.e. as a client-triggerable 500,
-        # which is the same defect `put` had, in the copy nobody drove.
-        cs = ctx.emit_pathway.content_store
+        # an undecodable entity, so this is §3.3's generic 400 default.
+        stage = ContentStore()
         for entity_data in (included.values() if isinstance(included, dict) else included):
             if isinstance(entity_data, dict):
                 member_error = validate_entity_structure(entity_data)
@@ -1286,12 +1557,14 @@ async def _handle_merge(
                         "invalid_request",
                         f"source_envelope included entity does not decode: {member_error}",
                     )
-                ent = Entity.from_dict(entity_data)
-                cs.put(ent)
+                _member, staged_error = _stage(stage, entity_data)
+                if staged_error is not None:
+                    return staged_error
 
-        # Store the root (snapshot) entity and use its hash as source.
-        root_ent = Entity.from_dict(root_entity)
-        source_hash = cs.put(root_ent)
+        source_hash, staged_error = _stage(stage, root_entity)
+        if staged_error is not None:
+            return staged_error
+        staged = dict(stage.iter_all())
 
     if not source_hash:
         return _error_response(400, "invalid_request", "Source snapshot hash or source_envelope required")
@@ -1301,12 +1574,34 @@ async def _handle_merge(
     if strategy not in valid_strategies:
         return _error_response(400, "invalid_strategy", f"Strategy must be one of: {valid_strategies}")
 
-    # Get source snapshot
-    # S-10 rev 8/9: a caller-supplied hash, so the request's view counts.
-    snapshot = ctx.resolve_carried(source_hash)
+    capped = _at_callers_request(ctx)
+
+    # The source snapshot.
+    #
+    # ⛔ A-67 DRAFT 3 Amendment 1 §13.1, merge `source` (core -L L1-L3): a
+    # snapshot named by hash is admitted only if SUPPLIED (the envelope's
+    # root, or carried in the request) or as `source_prefix`'s CURRENT
+    # snapshot for this caller. *"The result of an extract the principal
+    # could run now"* is withdrawn (§12.3), and so is the version arm (§13.1:
+    # a merge from a version is REVISION `merge`). Otherwise `404
+    # snapshot_not_found`, the answer a snapshot not held gets, at the same
+    # step. `from_anchor`: its leaves are bindings this caller reads at
+    # `source_prefix` now.
+    from_anchor = False
+    source_anchor = _AnchorTrie(ctx, source_prefix)
+    if staged:
+        snapshot = staged.get(bytes(source_hash))
+    elif capped:
+        snapshot = ctx.resolve_supplied(source_hash)
+        if snapshot is None:
+            snapshot = source_anchor.current(bytes(source_hash))
+            from_anchor = snapshot is not None
+    else:
+        # The peer's own act: its store and the request's view (S-10).
+        snapshot = ctx.resolve_carried(source_hash)
     if snapshot is None:
         return _error_response(404, "snapshot_not_found", "Source snapshot not found")
-    if snapshot.type != "system/tree/snapshot":
+    if not _is_snapshot(snapshot):
         return _error_response(400, "invalid_type", "Source is not a snapshot")
 
     # Get target tree
@@ -1314,8 +1609,35 @@ async def _handle_merge(
     if tree is None:
         return _error_response(404, "tree_not_found", f"Tree not found: {target_tree_id}")
 
+    # The walk's node source.
+    #
+    # Core -L Amendment 3 item 5 `[MUST]` (§13.1, merge interior nodes):
+    # under a caller capability every trie node the merge reads is admitted
+    # like a leaf — SUPPLIED (staged, or the request's `included`) or
+    # READABLE: a node of the trie the caller reads at the target now (nodes
+    # an envelope omits as unchanged are the target's), or of
+    # `source_prefix`'s current trie when the source was admitted through it.
+    # The store is not a source, so held-not-admitted answers as not held.
+    if capped:
+        readable = [source_anchor.readable] if from_anchor else []
+        placed_at = target_prefix if target_prefix is not None else source_prefix
+        readable.append(
+            _AnchorTrie(ctx, placed_at or "", tree=tree, as_anchor=False).readable,
+        )
+        nodes: Any = _AdmittedNodes(ctx, staged=staged, lazy=readable)
+    else:
+        nodes = _OwnNodes(ctx, staged)
+
     # Per I3: snapshot has no prefix — use source_prefix/target_prefix from params
-    bindings = _extract_bindings_from_snapshot(snapshot, ctx.emit_pathway.content_store)
+    #
+    # §3.8 R1: a source node that does not resolve is `502 incomplete_walk`
+    # before anything is bound — never a merge of whatever did resolve.
+    from entity_core.storage.trie import IncompleteWalk
+
+    try:
+        bindings = _extract_bindings_from_snapshot(snapshot, nodes)
+    except IncompleteWalk as walk:
+        return _incomplete_walk_response(walk, snapshot.data.get("root"), source_hash)
 
     # Pre-check: verify put authorization on all target paths (atomic).
     #
@@ -1341,6 +1663,38 @@ async def _handle_merge(
                 f"Capability doesn't grant put on path: {target_path}",
             )
 
+    # ⛔ A-67 DRAFT 3 §1, merge leaves (core -L L1-L3). A `put` check on the
+    # target says the caller may WRITE there; it says nothing about whether
+    # the caller may have the bytes it is binding. Each leaf hash is admitted
+    # only if SUPPLIED (keyed by the hash this peer computes), already bound
+    # at its target, or READABLE at `source_prefix` + its relative path.
+    # Otherwise the whole merge is `403` before anything is bound, `dry_run`
+    # alike — §1's *"road 1 does not depend on what the peer holds, so it
+    # confirms nothing"*.
+    from entity_core.handlers.context import supplied_entity
+
+    if capped:
+        default_tree = ctx.emit_pathway.entity_tree
+        for relative, h in bindings.items():
+            if supplied_entity(h, staged, ctx.included) is not None:
+                continue
+            target_path = _apply_prefix(relative, source_prefix, target_prefix)
+            if tree.get(tree.normalize_uri(target_path)) == h:
+                continue
+            if source_prefix is not None:
+                source_path = source_prefix + relative
+                if ctx.caller_may_get(source_path) and (
+                    from_anchor
+                    or default_tree.get(default_tree.normalize_uri(source_path)) == h
+                ):
+                    continue
+            return _error_response(
+                403,
+                "capability_denied",
+                f"merge binding at {target_path} names an entity this request "
+                "did not supply and the caller may not read at source_prefix",
+            )
+
     # Execute merge
     applied = 0
     skipped = 0
@@ -1351,13 +1705,37 @@ async def _handle_merge(
     # a bare `tree.set` binds the hash but never fires the index hook, so
     # synced entities become fetchable via listing+get yet invisible to
     # `system/query:find` (the psync_query_namespace 0-match WARN). The
-    # entities are already in the content store (ingested from the snapshot),
-    # so `emit_hash` is the right primitive (its own docstring names merge as
-    # the use case). Only the *default* tree is wired to the IndexManager;
-    # a non-default registry tree isn't, and `emit_hash` would mis-route to
-    # the default tree — so fall back to `tree.set` there.
+    # entities are in the content store by the time they bind (persisted
+    # below), so `emit_hash` is the right primitive (its own docstring names
+    # merge as the use case). Only the *default* tree is wired to the
+    # IndexManager; a non-default registry tree isn't, and `emit_hash` would
+    # mis-route to the default tree — so fall back to `tree.set` there.
     emit_ctx = EmitContext.from_handler_context(ctx, "put")
     is_default_tree = tree is ctx.emit_pathway.entity_tree
+
+    # Each binding's disposition, decided before ANY is applied.
+    plan: list[tuple[str, str, bytes, Any]] = []
+    for relative, h in bindings.items():
+        target_path = _apply_prefix(relative, source_prefix, target_prefix)
+        uri = tree.normalize_uri(target_path)
+        plan.append((target_path, uri, bytes(h), tree.get(uri)))
+
+    # ⭐ PERSIST THE WHOLE BOUND SET BEFORE THE FIRST BINDING (§13.1's staging
+    # row; go ROUTING-2026-11-20-e §2): a hook on one binding reads by hash
+    # what ANOTHER binding of this merge names — an identity statement's
+    # cert. go persisted each leaf at its own bind and broke
+    # `identity_d17_two_peer_one_merge_is_judged_after_its_last_binding`: a
+    # statement bound ahead of its cert was judged without it. Reached only
+    # past every refusal and never on `dry_run`, so a refused merge and a
+    # dry run still persist nothing. What persists is exactly what binds:
+    # a supplied member that is only carried stays staged.
+    if not dry_run:
+        content_store = ctx.emit_pathway.content_store
+        for _path, _uri, h, existing in plan:
+            if existing is None or (existing != h and strategy == "source-wins"):
+                supplied = supplied_entity(h, staged, ctx.included)
+                if supplied is not None:
+                    content_store.put(supplied)
 
     #: Every hash this write **binds** — companion item 42's *binds, not
     #: carries*. Collected as the bindings are applied and handed to the sync
@@ -1375,11 +1753,17 @@ async def _handle_merge(
         did_bind.append(bytes(h))
         did_bind_at.append((uri, bytes(h)))
 
-    for relative, h in bindings.items():
-        target_path = _apply_prefix(relative, source_prefix, target_prefix)
-        uri = tree.normalize_uri(target_path)
-        existing = tree.get(uri)
+    def _conflict(target_path: str, existing: bytes, h: bytes, resolution: str) -> None:
+        # A-67 DRAFT 3 §3, conflict `existing_hash`: *"reported only when a
+        # `get` of the target path by the principal would pass
+        # `check_caller_path`; otherwise the conflict carries `incoming_hash`
+        # and `resolution` only."* A put-only caller learned the bound hash.
+        conflict: dict[str, Any] = {"incoming_hash": h, "resolution": resolution}
+        if not capped or ctx.caller_may_get(target_path):
+            conflict["existing_hash"] = existing
+        conflicts[target_path] = conflict
 
+    for target_path, uri, h, existing in plan:
         if existing is None:
             # New path - apply (and count as applied even in dry-run, so
             # `applied` reports the would-apply count). Cross-impl: this
@@ -1397,25 +1781,13 @@ async def _handle_merge(
                 if not dry_run:
                     _apply_binding(uri, h)
                 applied += 1
-                conflicts[target_path] = {
-                    "existing_hash": existing,
-                    "incoming_hash": h,
-                    "resolution": "used-incoming",
-                }
+                _conflict(target_path, existing, h, "used-incoming")
             elif strategy == "target-wins":
                 skipped += 1
-                conflicts[target_path] = {
-                    "existing_hash": existing,
-                    "incoming_hash": h,
-                    "resolution": "kept-existing",
-                }
+                _conflict(target_path, existing, h, "kept-existing")
             else:  # no-overwrite
                 skipped += 1
-                conflicts[target_path] = {
-                    "existing_hash": existing,
-                    "incoming_hash": h,
-                    "resolution": "unresolved",
-                }
+                _conflict(target_path, existing, h, "unresolved")
 
     # ⭐ **THE KEEPER ON THE SYNC PATH** — companion items 22, 34 and 42
     # `[MUST]`: *"no reader sees a synced statement before its entitled
@@ -1563,9 +1935,14 @@ async def _handle_extract(
     )
 
     # Bundle trie node entities (per TREE §6.2 — MUST include all reachable nodes).
+    from entity_core.storage.trie import IncompleteWalk
+
     cs = ctx.emit_pathway.content_store
     included: dict[bytes, dict[str, Any]] = {}
-    _collect_trie_entities(cs, trie_root, included)
+    try:
+        _collect_trie_entities(cs, trie_root, included)
+    except IncompleteWalk as walk:
+        return _incomplete_walk_response(walk, trie_root, snapshot.compute_hash())
 
     # Bundle data entities from bindings.
     for h in bindings.values():

@@ -775,3 +775,124 @@ class TestHistoryIntegration:
         assert transition.data["clock"] == clock_state
         assert transition.data["clock"]["mode"] == "logical"
         assert transition.data["clock"]["logical"]["counter"] == 42
+
+
+# ============================================================================
+# Rollback: -L placeholder row, and §4.2's refusal code
+# ============================================================================
+
+
+def _hgrant(handler: str, ops: list[str], path: str) -> dict:
+    return {
+        "handlers": {"include": [handler]},
+        "operations": {"include": ops},
+        "resources": {"include": [path]},
+    }
+
+
+_OPEN = {"grants": [_hgrant("*", ["*"], "/*/*")]}
+
+
+class TestRollbackAnswersOnlyWhatTheCallerCouldRead:
+    """go's HISTORY rollback row (`handleRollback`, d4f7c010), carried in arch
+    ``PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ``
+    §6 / DRAFT 3 §12.4's placeholder; core -L L2. A caller that may ``put``
+    the path but not ``get`` it learns nothing a never-bound hash would not
+    tell it: *"in this history, bytes gone"* and *"never in this history"* are
+    one answer, ``404 not_in_history``. Only a caller that may read the path
+    learns which."""
+
+    NEVER = b"\x00" + b"\xfe" * 32
+
+    @pytest.fixture
+    def gone(self, history_ext, emit_pathway, local_peer_id):
+        """A path with two versions whose first version's bytes are gone."""
+        cfg = Entity(type=CONFIG_TYPE, data=HistoryConfig(pattern="*", enabled=True).to_dict())
+        emit_pathway.emit(
+            emit_pathway.entity_tree.normalize_uri("system/history/config/all"),
+            cfg, EmitContext.bootstrap(),
+        )
+        path = f"/{local_peer_id}/docs/r"
+        h0 = emit_pathway.emit(path, Entity(type="t/d", data={"v": 0}), EmitContext.protocol(author="a")).hash
+        emit_pathway.emit(path, Entity(type="t/d", data={"v": 1}), EmitContext.protocol(author="a"))
+        del emit_pathway.content_store._store[h0]  # collected (§6.3: the implementation's choice)
+        return path, h0
+
+    @staticmethod
+    def _ctx(emit_pathway, local_peer_id, grants: list[dict] | None):
+        from entity_core.handlers.context import HandlerContext
+
+        return HandlerContext(
+            local_peer_id=local_peer_id,
+            remote_peer_id="test-remote",
+            handler_grant=_OPEN,
+            caller_capability={} if grants is None else {"grants": grants},
+            emit_pathway=emit_pathway,
+            handler_pattern=HISTORY_HANDLER_PATTERN,
+            serve_bound_for=lambda _pattern: _OPEN,
+        )
+
+    @staticmethod
+    def _rollback(history_ext, ctx, path, target):
+        import asyncio
+
+        return asyncio.run(history_ext.handler()(
+            HISTORY_HANDLER_PATTERN, "rollback",
+            {"data": {"path": path, "target_hash": target}}, ctx,
+        ))
+
+    def test_a_put_only_caller_cannot_tell_bytes_gone_from_never_bound(
+        self, history_ext, emit_pathway, local_peer_id, gone,
+    ):
+        path, h0 = gone
+        ctx = self._ctx(emit_pathway, local_peer_id, [
+            _hgrant(HISTORY_HANDLER_PATTERN, ["rollback"], "*"),
+            _hgrant("system/tree", ["put"], path),
+        ])
+        held_once = self._rollback(history_ext, ctx, path, h0)
+        never = self._rollback(history_ext, ctx, path, self.NEVER)
+        assert held_once["status"] == 404
+        assert held_once["result"]["data"]["code"] == "not_in_history"
+        assert held_once == never
+
+    def test_a_caller_that_may_read_the_path_learns_the_bytes_are_gone(
+        self, history_ext, emit_pathway, local_peer_id, gone,
+    ):
+        path, h0 = gone
+        ctx = self._ctx(emit_pathway, local_peer_id, [
+            _hgrant(HISTORY_HANDLER_PATTERN, ["rollback"], "*"),
+            _hgrant("system/tree", ["get", "put"], path),
+        ])
+        r = self._rollback(history_ext, ctx, path, h0)
+        assert r["status"] == 404
+        assert r["result"]["data"]["code"] == "entity_not_found"
+
+    def test_rollback_refusal_is_capability_denied(
+        self, history_ext, emit_pathway, local_peer_id, gone,
+    ):
+        """§4.3.2 and Appendix A (v1.11): *"return error(403, "capability_denied")"*
+        — never the extension-local ``access_denied``."""
+        path, h0 = gone
+        ctx = self._ctx(emit_pathway, local_peer_id, [
+            _hgrant(HISTORY_HANDLER_PATTERN, ["rollback"], "*"),
+            _hgrant("system/tree", ["get"], path),
+        ])
+        r = self._rollback(history_ext, ctx, path, h0)
+        assert r["status"] == 403
+        assert r["result"]["data"]["code"] == "capability_denied"
+
+    def test_query_refusal_is_capability_denied(
+        self, history_ext, emit_pathway, local_peer_id, gone,
+    ):
+        """§4.3.1: *"return error(403, "capability_denied")"*."""
+        import asyncio
+
+        path, _ = gone
+        ctx = self._ctx(emit_pathway, local_peer_id, [
+            _hgrant(HISTORY_HANDLER_PATTERN, ["query"], "*"),
+        ])
+        r = asyncio.run(history_ext.handler()(
+            HISTORY_HANDLER_PATTERN, "query", {"data": {"path": path}}, ctx,
+        ))
+        assert r["status"] == 403
+        assert r["result"]["data"]["code"] == "capability_denied"

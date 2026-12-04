@@ -368,6 +368,7 @@ class TestRegisterEmitsSignedGrant:
         ep = EmitPathway(cs, et)
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = ep
         ctx.local_peer_id = kp.peer_id
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN
@@ -376,8 +377,8 @@ class TestRegisterEmitsSignedGrant:
         ctx.resource_targets = ["system/handler/local/foo"]
 
         # ⚠ **The manifest declares a scope deliberately, since B-2.** This
-        # ctx is a `MagicMock`, so `caller_capability.get("grants")` is not a
-        # list and the register is read as the peer's **own act** — and B-2
+        # ctx carries no caller capability (`None`, set above), so
+        # the register is read as the peer's **own act** — and B-2
         # gives an own handler with an empty scope *no grant*, which is the
         # one state this row cannot be written against. Declaring a scope
         # keeps the row about what it is about: the granter and the signature
@@ -415,6 +416,7 @@ class TestRegisterEmitsSignedGrant:
         ep = EmitPathway(cs, et)
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = ep
         ctx.local_peer_id = "peer1"
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN
@@ -423,8 +425,8 @@ class TestRegisterEmitsSignedGrant:
         ctx.resource_targets = ["system/handler/local/foo"]
 
         # ⚠ **The manifest declares a scope deliberately, since B-2.** This
-        # ctx is a `MagicMock`, so `caller_capability.get("grants")` is not a
-        # list and the register is read as the peer's **own act** — and B-2
+        # ctx carries no caller capability (`None`, set above), so
+        # the register is read as the peer's **own act** — and B-2
         # gives an own handler with an empty scope *no grant*, which is the
         # one state this row cannot be written against. Declaring a scope
         # keeps the row about what it is about: the granter and the signature

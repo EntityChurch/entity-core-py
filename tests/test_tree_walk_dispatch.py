@@ -161,6 +161,7 @@ class TestRegisterDispatchUnregister:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = peer.emit_pathway
         ctx.local_peer_id = peer.peer_id
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN
@@ -192,6 +193,7 @@ class TestRegisterDispatchUnregister:
         from unittest.mock import MagicMock
 
         ctx = MagicMock()
+        ctx.caller_capability = None  # no caller: the peer's own act, never a present mock
         ctx.emit_pathway = peer.emit_pathway
         ctx.local_peer_id = peer.peer_id
         ctx.handler_pattern = HANDLERS_HANDLER_PATTERN

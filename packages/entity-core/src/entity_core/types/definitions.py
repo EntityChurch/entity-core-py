@@ -321,28 +321,32 @@ class TreeDiffRequest:
 
     - base: Content hash of base snapshot
     - target: Content hash of target snapshot
+    - prefix: The anchor a snapshot not supplied is admitted through (A-67
+      DRAFT 3 Amendment 1 §13.1)
     """
 
     TYPE_NAME = "system/tree/diff-request"
 
     base: Hash
     target: Hash
+    prefix: str | None = None
 
 
 @dataclass
 class TreeMergeConflict:
     """Single conflict in a merge result (EXTENSION-TREE.md §5.1).
 
-    - existing_hash: Hash already at target path
+    - existing_hash: Hash already at target path — only to a caller that may
+      `get` it (A-67 DRAFT 3 §3)
     - incoming_hash: Hash from source snapshot
     - resolution: "kept-existing" | "used-incoming" | "unresolved"
     """
 
     TYPE_NAME = "system/tree/merge-result/conflict"
 
-    existing_hash: Hash
     incoming_hash: Hash
     resolution: str
+    existing_hash: Hash | None = None
 
 
 @dataclass
@@ -733,6 +737,12 @@ def type_system_protocol_error() -> Entity:
                 # arrives.
                 "now": {"type_ref": "primitive/uint", "optional": True},
                 "bound": {"type_ref": "primitive/uint", "optional": True},
+                # EXTENSION-TREE §3.8 R3 / Appendix A: `502 incomplete_walk`
+                # carries the declared node that did not resolve and the
+                # node that declared it — the cut point (go carries the same
+                # two, `types.ErrorData`).
+                "missing_hash": {"type_ref": "system/hash", "optional": True},
+                "declared_by": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -1185,6 +1195,10 @@ def type_system_tree_diff_request() -> Entity:
             "fields": {
                 "base": {"type_ref": "system/hash"},
                 "target": {"type_ref": "system/hash"},
+                # A-67 DRAFT 3 §12.3 / Amendment 1 §13.1: the anchor a
+                # snapshot is admitted through when it was not supplied —
+                # the caller's CURRENT snapshot of this prefix.
+                "prefix": {"type_ref": "system/tree/path", "optional": True},
             },
         },
     )
@@ -1197,7 +1211,8 @@ def type_system_tree_merge_conflict() -> Entity:
         data={
             "name": "system/tree/merge-result/conflict",
             "fields": {
-                "existing_hash": {"type_ref": "system/hash"},
+                # A-67 DRAFT 3 §3: only to a caller that may `get` the target.
+                "existing_hash": {"type_ref": "system/hash", "optional": True},
                 "incoming_hash": {"type_ref": "system/hash"},
                 "resolution": {"type_ref": "primitive/string"},
             },
@@ -2457,7 +2472,10 @@ def type_system_subscription_notification() -> Entity:
             "fields": {
                 "subscription_id": {"type_ref": "primitive/string"},
                 "event": {"type_ref": "primitive/string"},
-                "uri": {"type_ref": "system/tree/path"},
+                # Each carried only to a subscriber whose capability would
+                # reveal it (ext binding-admits §13.1): the hashes with
+                # `get`, the uri with `list` or `get`.
+                "uri": {"type_ref": "system/tree/path", "optional": True},
                 "hash": {"type_ref": "system/hash", "optional": True},
                 "previous_hash": {"type_ref": "system/hash", "optional": True},
             },
@@ -2507,6 +2525,14 @@ def type_system_subscription() -> Entity:
                 # EXTENSION-SUBSCRIPTION v3.14 §2.1 — persisted from the
                 # subscribe request; engine reads it at delivery. Default false.
                 "include_payload": {"type_ref": "primitive/bool", "optional": True},
+                # ext binding-admits §13.1: the disclosure verdict subscribe
+                # reached over the pattern (`hashes` | `paths` | `event`) and
+                # the hash of the capability it was reached under. The text
+                # names no member; `subscriber_capability` is go's. Optional
+                # in the type, required to arm: a record lacking either is
+                # never armed.
+                "disclosure": {"type_ref": "primitive/string", "optional": True},
+                "subscriber_capability": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -2718,6 +2744,11 @@ def type_system_revision_conflict() -> Entity:
                 "version_local": {"type_ref": "system/hash"},
                 "version_remote": {"type_ref": "system/hash"},
                 "supersedes": {"type_ref": "system/hash", "optional": True},
+                # EXTENSION-REVISION 3.17 H-9: `local` | `remote` — which
+                # ordered side is the merging peer's own head. `local` is the
+                # side bound at the path, which is the caller's only when this
+                # says so.
+                "caller_side": {"type_ref": "primitive/string"},
             },
         },
     )
@@ -3109,6 +3140,9 @@ def type_system_revision_ancestor_params() -> Entity:
         data={
             "name": "system/revision/ancestor-params",
             "fields": {
+                # A-67 §3 / §12.2 (G-20a-3): required — the history both
+                # versions are admitted in.
+                "prefix": {"type_ref": "system/tree/path"},
                 "version_a": {"type_ref": "system/hash"},
                 "version_b": {"type_ref": "system/hash"},
             },

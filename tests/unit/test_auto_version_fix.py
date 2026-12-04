@@ -104,6 +104,7 @@ def handler_context(emit_pathway, tree_registry) -> HandlerContext:
         remote_peer_id="remote-peer",
         handler_grant=permissive,
         caller_capability=permissive,
+        serve_bound_for=lambda _p: permissive,
         emit_pathway=emit_pathway,
         tree_registry=tree_registry,
         handler_pattern="system/revision",
@@ -118,12 +119,38 @@ async def _commit(ctx, prefix=""):
     return res["result"]["data"]["version"]
 
 
-class TestOrderingHooks:
-    """The structural rule (§6A): head advance MUST precede binding application.
+def _assert_one_act_order(recorder: list[str], data_path: str) -> None:
+    """H-11 items 2-3: `applying` is written before the binding and head is
+    advanced after it. (The LAST head write: these rows version the universal
+    prefix with no excludes, so the version trie carries the head path itself
+    and a diff can rewrite it mid-apply — the fixture's artifact, not the
+    operation's head advance.)"""
+    applying_idx = next(
+        i for i, u in enumerate(recorder) if "system/revision/" in u and u.endswith("/applying")
+    )
+    data_idx = next(i for i, u in enumerate(recorder) if data_path in u)
+    last_head = max(
+        i for i, u in enumerate(recorder) if "system/revision/" in u and u.endswith("/head")
+    )
+    assert applying_idx < data_idx, "the apply is recorded before its first binding"
+    assert data_idx < last_head, "head advances after the last binding"
 
-    We verify by attaching an emit-path hook that records the sequence of
-    writes and checking that `system/revision/head/...` appears before any
-    non-revision tree write within the same operation.
+
+class TestOrderingHooks:
+    """The structural rule, both halves.
+
+    **checkout** keeps §6A's *head before bindings*: it is carried outside
+    H-11 (§3e.3 *"Not in H-11"*), so its order is unchanged.
+
+    **merge, cherry-pick and revert** are H-11 (EXTENSION-REVISION 3.17,
+    `PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-
+    ITS-PREFIX` §3e.3 item 2): *"Head, and the active branch, advance once,
+    after the last binding lands"*, and the version being applied is recorded
+    at `system/revision/{H}/applying` before the first binding. These three
+    rows asserted the old order until H-11 — the order that minted
+    intermediates binding the unapplied paths to the deletion marker.
+
+    Verified by an emit-path hook that records the sequence of writes.
     """
 
     @pytest.fixture
@@ -138,7 +165,7 @@ class TestOrderingHooks:
         return events
 
     @pytest.mark.asyncio
-    async def test_merge_fast_forward_head_before_bindings(
+    async def test_merge_fast_forward_head_after_bindings(
         self, handler_context, emit_pathway, recorder,
     ):
         # Peer A has no commits. Peer B has one commit with a file.
@@ -147,6 +174,13 @@ class TestOrderingHooks:
         entity = Entity(type="test/file", data={"content": "v1"})
         emit_pathway.emit("data/f.txt", entity)
         source_hash = await _commit(handler_context, "")
+        # Kept under a tag, so the version stays in the prefix's history once
+        # head is cleared (core -L Amendment 3 item 4).
+        tagged = await revision_handler(
+            "system/revision", "tag", {"data": {"prefix": "", "name": "keep"}},
+            handler_context,
+        )
+        assert tagged["status"] == 200
 
         # Clear HEAD to simulate "no local commits" fast-forward path.
         head_uri = emit_pathway.entity_tree.normalize_uri(
@@ -165,17 +199,7 @@ class TestOrderingHooks:
             handler_context,
         )
         assert res["status"] == 200
-
-        head_idx = next(
-            i for i, u in enumerate(recorder) if "system/revision/" in u and "/head" in u
-        )
-        data_idx = next(
-            (i for i, u in enumerate(recorder) if "/data/f.txt" in u), None
-        )
-        if data_idx is not None:
-            assert head_idx < data_idx, (
-                "head advance must precede binding application"
-            )
+        _assert_one_act_order(recorder, "/data/f.txt")
 
     @pytest.mark.asyncio
     async def test_checkout_head_before_bindings(
@@ -205,7 +229,7 @@ class TestOrderingHooks:
             assert head_idx < data_idx
 
     @pytest.mark.asyncio
-    async def test_cherry_pick_head_before_bindings(
+    async def test_cherry_pick_head_after_bindings(
         self, handler_context, emit_pathway, recorder,
     ):
         emit_pathway.emit("data/a.txt", Entity(type="test/file", data={"c": "a"}))
@@ -225,18 +249,10 @@ class TestOrderingHooks:
             {"data": {"prefix": "", "version": v2}}, handler_context,
         )
         assert res["status"] == 200
-
-        head_idx = next(
-            i for i, u in enumerate(recorder) if "system/revision/" in u and "/head" in u
-        )
-        data_idx = next(
-            (i for i, u in enumerate(recorder) if "/data/b.txt" in u), None
-        )
-        if data_idx is not None:
-            assert head_idx < data_idx
+        _assert_one_act_order(recorder, "/data/b.txt")
 
     @pytest.mark.asyncio
-    async def test_revert_head_before_bindings(
+    async def test_revert_head_after_bindings(
         self, handler_context, emit_pathway, recorder,
     ):
         emit_pathway.emit("data/a.txt", Entity(type="test/file", data={"c": "a"}))
@@ -250,15 +266,7 @@ class TestOrderingHooks:
             {"data": {"prefix": "", "version": v2}}, handler_context,
         )
         assert res["status"] == 200
-
-        head_idx = next(
-            i for i, u in enumerate(recorder) if "system/revision/" in u and "/head" in u
-        )
-        data_idx = next(
-            (i for i, u in enumerate(recorder) if "/data/a.txt" in u), None
-        )
-        if data_idx is not None:
-            assert head_idx < data_idx
+        _assert_one_act_order(recorder, "/data/a.txt")
 
 
 # =============================================================================

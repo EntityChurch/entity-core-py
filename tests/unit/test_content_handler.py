@@ -52,7 +52,16 @@ class Ctx:
         return self.pathway.content_store
 
 
-def _make_ctx(*, resource_targets: list[str] | None = None) -> Ctx:
+def _make_ctx(
+    *,
+    resource_targets: list[str] | None = None,
+    caller_grants: list[dict] | None = None,
+) -> Ctx:
+    """``caller_grants=None`` is the peer's own act (no capability presented).
+
+    With grants, the caller is a principal and the handler's own grant is the
+    §6.3 serve bound — the default self-grant, which every grant fits under.
+    """
     kp = Keypair.generate()
     content_store = ContentStore()
     entity_tree = EntityTree(kp.peer_id)
@@ -60,8 +69,10 @@ def _make_ctx(*, resource_targets: list[str] | None = None) -> Ctx:
     handler = HandlerContext(
         local_peer_id=kp.peer_id,
         remote_peer_id=kp.peer_id,
-        handler_grant={},
-        caller_capability={},
+        handler_grant=(
+            {} if caller_grants is None else {"grants": [_grant("*", "/*/*")]}
+        ),
+        caller_capability={} if caller_grants is None else {"grants": caller_grants},
         emit_pathway=pathway,
         handler_pattern=CONTENT_HANDLER_PATTERN,
         resource_targets=resource_targets,
@@ -72,6 +83,39 @@ def _make_ctx(*, resource_targets: list[str] | None = None) -> Ctx:
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+def _grant(op: str, resource: str, *, exclude: list[str] | None = None) -> dict:
+    resources: dict = {"include": [resource]}
+    if exclude:
+        resources["exclude"] = exclude
+    return {
+        "handlers": {"include": [CONTENT_HANDLER_PATTERN]},
+        "operations": {"include": [op]},
+        "resources": resources,
+    }
+
+
+def _ingest(ctx: Ctx, entity: Entity) -> bytes:
+    """Seed the way a wire caller does: ``ingest`` stores AND binds (§6.4.2)."""
+    r = _run(content_handler(
+        CONTENT_HANDLER_PATTERN, "ingest",
+        {"data": {"entity": {"type": entity.type, "data": entity.data}}},
+        ctx.handler,
+    ))
+    assert r["status"] == 200, r
+    return r["result"]["data"]["root_hash"]
+
+
+def _bind(ctx: Ctx, namespace: str, h: bytes) -> None:
+    """The §6.4.2 binding alone, for a hash already in the store."""
+    ctx.pathway.emit_hash(f"{namespace}/{bytes(h).hex()}", h)
+
+
+def _get(ctx: Ctx, hashes: list) -> dict:
+    return _run(content_handler(
+        CONTENT_HANDLER_PATTERN, "get", {"data": {"hashes": hashes}}, ctx.handler,
+    ))
 
 
 # -----------------------------------------------------------------------------
@@ -119,8 +163,8 @@ class TestGet:
         ctx = _make_ctx(resource_targets=["system/content"])
         e1 = Entity(type="custom/thing", data={"x": 1})
         e2 = Entity(type="custom/thing", data={"x": 2})
-        h1 = ctx.store.put(e1)
-        h2 = ctx.store.put(e2)
+        h1 = _ingest(ctx, e1)
+        h2 = _ingest(ctx, e2)
         result = _run(
             content_handler(
                 CONTENT_HANDLER_PATTERN, "get",
@@ -168,6 +212,95 @@ class TestGet:
 
 
 # -----------------------------------------------------------------------------
+# -L: a hash the caller names is authority to nothing (CONTENT §6.2 / §6.4.2)
+# -----------------------------------------------------------------------------
+
+
+class TestGetAdmitsOnlyWhatIsBoundUnderTheNamespace:
+    """Core -L L1-L3 and its CONTENT instance — arch
+    ``PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ``
+    §3 row *CONTENT §6.2 get* and DRAFT 3 §12.3 row *CONTENT §4.3 inline
+    include*: ``get`` under N serves H only when ``{N}/{hex(H)}`` binds H.
+    Anything else — held for another namespace, held loose, bound to another
+    hash — is ``missing``, **byte-identical** to a hash the peer never held (L2).
+    """
+
+    NS = "system/content/alice"
+
+    def _unheld_answer(self, ctx: Ctx) -> dict:
+        never = Entity(type="custom/thing", data={"never": "held"})
+        r = _get(ctx, [never.compute_hash()])
+        return {"r": r, "h": never.compute_hash()}
+
+    def _assert_answers_as_not_held(self, ctx: Ctx, h: bytes) -> None:
+        held = _get(ctx, [h])
+        unheld = self._unheld_answer(ctx)
+        assert held["status"] == unheld["r"]["status"] == 200
+        assert held["result"]["data"] == {"found": [], "missing": [h]}
+        assert held["envelope_included"] == {} == unheld["r"]["envelope_included"]
+        assert unheld["r"]["result"]["data"] == {"found": [], "missing": [unheld["h"]]}
+
+    def test_held_but_unbound_is_missing_as_unheld(self):
+        ctx = _make_ctx(resource_targets=[self.NS])
+        h = ctx.store.put(Entity(type="custom/thing", data={"secret": 1}))
+        self._assert_answers_as_not_held(ctx, h)
+
+    def test_bound_under_another_namespace_is_missing_as_unheld(self):
+        ctx = _make_ctx(resource_targets=["system/content/bob"])
+        h = _ingest(ctx, Entity(type="custom/thing", data={"bobs": 1}))
+        ctx.handler.resource_targets = [self.NS]
+        self._assert_answers_as_not_held(ctx, h)
+
+    def test_a_binding_naming_another_hash_admits_nothing(self):
+        ctx = _make_ctx(resource_targets=[self.NS])
+        h = ctx.store.put(Entity(type="custom/thing", data={"target": 1}))
+        other = ctx.store.put(Entity(type="custom/thing", data={"other": 1}))
+        ctx.pathway.emit_hash(f"{self.NS}/{h.hex()}", other)
+        self._assert_answers_as_not_held(ctx, h)
+
+    def test_ingested_into_the_namespace_is_found(self):
+        ctx = _make_ctx(resource_targets=[self.NS])
+        h = _ingest(ctx, Entity(type="custom/thing", data={"mine": 1}))
+        r = _get(ctx, [h])
+        assert r["result"]["data"] == {"found": [h], "missing": []}
+        assert h in r["envelope_included"]
+
+    def test_inline_chunks_are_admitted_like_the_blob(self):
+        """§12.3: a caller's own blob carries out no chunk it could not read."""
+        ctx = _make_ctx(resource_targets=[self.NS])
+        built = build_fixed_size(b"Y" * 100 + b"Z" * 100, chunk_size=100)
+        persist(built, ctx.store)
+        chunks = [c.compute_hash() for c in built.chunks]
+        assert len(chunks) == 2 and chunks[0] != chunks[1]
+        _bind(ctx, self.NS, built.blob_hash)
+        _bind(ctx, self.NS, chunks[0])  # chunks[1] is held, not bound here
+        r = _get(ctx, [built.blob_hash])
+        assert r["result"]["data"]["found"] == [built.blob_hash]
+        assert chunks[0] in r["envelope_included"]
+        assert chunks[1] not in r["envelope_included"]
+
+    def test_a_principal_reads_a_binding_its_get_covers(self):
+        ctx = _make_ctx(
+            resource_targets=[self.NS], caller_grants=[_grant("*", f"{self.NS}/*")],
+        )
+        h = _ingest(ctx, Entity(type="custom/thing", data={"mine": 2}))
+        assert _get(ctx, [h])["result"]["data"]["found"] == [h]
+
+    def test_a_binding_the_principals_get_excludes_is_missing(self):
+        """*Readable* is a ``get`` of ``{N}/{hex(H)}`` passing ``check_caller_path``
+        (core §6.3, the content handler's own frame) — not the namespace dispatch
+        alone. An exclude over the leaf answers as not held."""
+        ctx = _make_ctx(resource_targets=[self.NS])
+        h = _ingest(ctx, Entity(type="custom/thing", data={"fenced": 1}))
+        leaf = f"{self.NS}/{h.hex()}"
+        ctx.handler.caller_capability = {"grants": [
+            _grant("*", f"{self.NS}/*", exclude=[leaf]),
+        ]}
+        ctx.handler.handler_grant = {"grants": [_grant("*", "/*/*")]}
+        self._assert_answers_as_not_held(ctx, h)
+
+
+# -----------------------------------------------------------------------------
 # §4.3 small-content inline-include — the 64 KiB boundary edges
 # -----------------------------------------------------------------------------
 
@@ -188,7 +321,10 @@ class TestInlineInclude64KiB:
         data = b"X" * total_size
         result = build_fixed_size(data, chunk_size=max(1, total_size))
         persist(result, ctx.store)
-        return result.blob_hash, [c.compute_hash() for c in result.chunks]
+        chunk_hashes = [c.compute_hash() for c in result.chunks]
+        for h in [result.blob_hash, *chunk_hashes]:
+            _bind(ctx, "system/content", h)
+        return result.blob_hash, chunk_hashes
 
     def test_inline_at_below_threshold(self):
         ctx = _make_ctx(resource_targets=["system/content"])

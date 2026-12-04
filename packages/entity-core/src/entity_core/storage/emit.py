@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from entity_core.capability.checking import matches_pattern
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -288,15 +290,25 @@ from entity_core.storage.retention import Retentions
 
 
 def _pattern_matches(pattern: str, uri: str) -> bool:
-    """Check if a subscription pattern matches an absolute path.
+    """Does a listener's or hook's pattern match an absolute path?
 
-    Patterns:
-    - Exact: "/peer/data/users/alice" matches only that path
-    - Glob: "/peer/data/users/*" matches anything under data/users/
-    - Wildcard: "*" matches everything
+    Patterns arrive here already absolute (``subscribe`` and
+    ``_add_internal_hook`` normalize them), so past the one arm below this is
+    §5.4's matcher: ``/*/`` reads any peer, and ``/{P}/a/*`` does **not**
+    match the node ``/{P}/a``. The copy that stood here had no ``/*/`` arm and
+    a node arm, the same two defects the subscription engine's copy had; no
+    hook registered in this tree relies on either (every hook pattern is a
+    subtree of records, never the node above them).
+
+    ⚠ **Bare ``*`` is "every event", deliberately not §5.4's ``/{local}/*``.**
+    Here it is a listener registration, not a capability pattern: the
+    subscription engine, the SDK's ``subscribe_events`` and the local-files
+    mirror register ``*`` to see every change and filter afterwards, and
+    narrowing it to the local namespace would drop events those consumers
+    decide on themselves.
 
     Args:
-        pattern: The subscription pattern (absolute path or "*").
+        pattern: The registered pattern (absolute path or "*").
         uri: The full absolute path to match against.
 
     Returns:
@@ -304,14 +316,7 @@ def _pattern_matches(pattern: str, uri: str) -> bool:
     """
     if pattern == "*":
         return True
-
-    # Handle trailing wildcard as prefix match
-    if pattern.endswith("/*"):
-        prefix = pattern[:-1]  # Keep the trailing slash
-        return uri.startswith(prefix) or uri == prefix[:-1]
-
-    # Exact match
-    return pattern == uri
+    return matches_pattern(pattern, uri)
 
 
 @dataclass

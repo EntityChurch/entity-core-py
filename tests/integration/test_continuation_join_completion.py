@@ -37,7 +37,7 @@ from entity_handlers.continuation import (
     CONTINUATION_JOIN_TYPE,
     _note_join_path,
 )
-from tests.continuation_caps import host_dispatch_cap, identity_hash
+from tests.continuation_caps import carry, host_dispatch_cap, identity_hash
 
 
 @pytest.fixture
@@ -119,6 +119,7 @@ class TestInstallRoundIdAdditive:
                 "dispatch_capability": cap_hash,
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
@@ -150,6 +151,7 @@ class TestInstallRoundIdAdditive:
                 "completion_deadline_ms": 5000,
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )
@@ -240,6 +242,7 @@ class TestInstallRoundIdAdditive:
                 "on_incomplete": "fire-partial",
             },
         }
+        carry(ctx, emit_pathway, params["data"]["dispatch_capability"])
         response = await continuation_handler(
             "system/continuation", "install", params, ctx,
         )

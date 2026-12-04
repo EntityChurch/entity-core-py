@@ -25,6 +25,7 @@ from entity_handlers.subscription import (
     SubscriptionExtension,
     SubscriptionLimits,
 )
+from tests.subscription_harness import subscribe_write_context, with_live_verdict
 
 
 # Test hash values
@@ -73,7 +74,10 @@ class TestSubscriptionExtension:
             deliver_token=HASH_TOKEN,
             created_at=int(time.time() * 1000),
         )
-        sub_entity = Entity(type=SubscriptionEntity.TYPE, data=sub.to_dict())
+        sub_entity = Entity(
+            type=SubscriptionEntity.TYPE,
+            data=with_live_verdict(sub, emit_pathway, keypair).to_dict(),
+        )
         uri = emit_pathway.entity_tree.normalize_uri(f"system/subscription/{sub.subscription_id}")
         emit_pathway.emit(uri, sub_entity, EmitContext.bootstrap())
 
@@ -101,9 +105,12 @@ class TestSubscriptionExtension:
             deliver_token=HASH_TOKEN,
             created_at=int(time.time() * 1000),
         )
-        sub_entity = Entity(type=SubscriptionEntity.TYPE, data=sub.to_dict())
+        sub_entity = Entity(
+            type=SubscriptionEntity.TYPE,
+            data=with_live_verdict(sub, emit_pathway, keypair).to_dict(),
+        )
         uri = emit_pathway.entity_tree.normalize_uri(f"system/subscription/{sub.subscription_id}")
-        emit_pathway.emit(uri, sub_entity, EmitContext.protocol(author=keypair.peer_id))
+        emit_pathway.emit(uri, sub_entity, subscribe_write_context(keypair.peer_id))
 
         # Check index is updated
         assert extension.get_subscription("new-sub") is not None
@@ -124,9 +131,12 @@ class TestSubscriptionExtension:
             deliver_token=HASH_TOKEN,
             created_at=int(time.time() * 1000),
         )
-        sub_entity = Entity(type=SubscriptionEntity.TYPE, data=sub.to_dict())
+        sub_entity = Entity(
+            type=SubscriptionEntity.TYPE,
+            data=with_live_verdict(sub, emit_pathway, keypair).to_dict(),
+        )
         uri = emit_pathway.entity_tree.normalize_uri(f"system/subscription/{sub.subscription_id}")
-        emit_pathway.emit(uri, sub_entity, EmitContext.protocol(author=keypair.peer_id))
+        emit_pathway.emit(uri, sub_entity, subscribe_write_context(keypair.peer_id))
 
         assert extension.get_subscription("to-delete") is not None
 
@@ -150,9 +160,12 @@ class TestSubscriptionExtension:
             deliver_token=HASH_TOKEN,
             created_at=int(time.time() * 1000),
         )
-        sub_entity = Entity(type=SubscriptionEntity.TYPE, data=sub.to_dict())
+        sub_entity = Entity(
+            type=SubscriptionEntity.TYPE,
+            data=with_live_verdict(sub, emit_pathway, keypair).to_dict(),
+        )
         uri = emit_pathway.entity_tree.normalize_uri(f"system/subscription/{sub.subscription_id}")
-        emit_pathway.emit(uri, sub_entity, EmitContext.protocol(author=keypair.peer_id))
+        emit_pathway.emit(uri, sub_entity, subscribe_write_context(keypair.peer_id))
 
         assert len(extension.list_subscriptions()) == 1
 
@@ -286,12 +299,14 @@ class TestSubscriptionPatternMatching:
 
         return extension, emit_pathway, keypair
 
-    def test_pattern_wildcard_matches_all(self, extension_with_emit):
-        """Wildcard pattern * matches all URIs."""
-        extension, emit_pathway, _ = extension_with_emit
+    def test_pattern_wildcard_matches_the_local_namespace(self, extension_with_emit):
+        """Bare ``*`` is ``/{local}/*`` (§5.4), as authorization reads it —
+        not every namespace (SUBSCRIPTION §4.3, go's G-3)."""
+        extension, emit_pathway, keypair = extension_with_emit
 
-        assert extension._pattern_matches("*", "/peer/data/file.txt")
-        assert extension._pattern_matches("*", "/peer/system/status")
+        assert extension._pattern_matches("*", f"/{keypair.peer_id}/data/file.txt")
+        assert extension._pattern_matches("*", f"/{keypair.peer_id}/system/status")
+        assert not extension._pattern_matches("*", "/peer/data/file.txt")
 
     def test_pattern_exact_match(self, extension_with_emit):
         """Exact pattern matches only exact path."""

@@ -422,8 +422,15 @@ def _handle_query(
     # §4.2's `check_history_access` writes the handler frame as the literal
     # `"system/tree"` — the target path is a TREE read, and a grant scoped to
     # `system/history` is not what authorizes it.
+    #
+    # `capability_denied`, not `access_denied`: §4.3.1 writes *"return
+    # error(403, "capability_denied")"*, and v1.11 explains why — a 403 for a
+    # capability DENY is core's authorization code, and `access_denied` occurs
+    # nowhere in the core protocol.
     if not ctx.check_caller_permission("get", raw_path, handler_pattern="system/tree"):
-        return _error_response(403, "access_denied", f"No get permission on path: {raw_path}")
+        return _error_response(
+            403, "capability_denied", f"No get permission on path: {raw_path}",
+        )
 
     # Walk history chain
     head_path = f"system/history/head{path}"
@@ -512,15 +519,34 @@ def _handle_rollback(
     # Dual capability check: rollback needs put on target path (§4.2's
     # `target_operation = "put"` arm; same `"system/tree"` frame as `query`).
     if not ctx.check_caller_permission("put", raw_path, handler_pattern="system/tree"):
-        return _error_response(403, "access_denied", f"No put permission on path: {raw_path}")
+        return _error_response(
+            403, "capability_denied", f"No put permission on path: {raw_path}",
+        )
+
+    def not_in_history() -> dict[str, Any]:
+        return _error_response(
+            404, "not_in_history", "Target hash not found in history for this path",
+        )
 
     # Verify target_hash is in history for this path
     if not _is_in_history(ctx.emit_pathway, path, target_hash):
-        return _error_response(404, "not_in_history", "Target hash not found in history for this path")
+        return not_in_history()
 
-    # Verify entity exists in content store
+    # Verify entity exists in content store.
+    #
+    # ⛔ **A put-only caller is told nothing a never-bound hash would not tell
+    # it** (core -L L2; go's `handleRollback` row, which arch carries in
+    # A-67 §6's residue and DRAFT 3 §12.4's placeholder). Answering
+    # `entity_not_found` here, after `not_in_history` above, let a caller that
+    # may write P but not read it confirm *"this hash was once bound at P"*.
+    # Only a caller whose `get` of P would pass `check_caller_path` learns that
+    # the bytes are gone. A context with no presented capability is the peer's
+    # own act. (`entity_not_found` is not in landed §4.3.2, whose algorithm
+    # assumes the entity is held; the code is kept as go keeps it.)
     entity = ctx.emit_pathway.content_store.get(target_hash)
     if entity is None:
+        if ctx.caller_capability and not ctx.caller_may_get(raw_path):
+            return not_in_history()
         return _error_response(404, "entity_not_found", "Target entity not found in content store")
 
     # Restore by emitting (triggers normal history recording of the rollback)

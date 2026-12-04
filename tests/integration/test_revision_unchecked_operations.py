@@ -100,6 +100,7 @@ def _ctx(env, capability: dict) -> HandlerContext:
         remote_peer_id="remote-peer",
         handler_grant=OPEN,
         caller_capability=capability,
+        serve_bound_for=lambda _p: OPEN,
         emit_pathway=ep,
         tree_registry=registry,
         # What the wire dispatch supplies. Note there is no `resource_targets`

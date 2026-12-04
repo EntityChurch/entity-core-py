@@ -129,8 +129,13 @@ from entity_handlers._chain_proof import (
     request_entity,
 )
 from entity_handlers._common import (
-    refuse_an_emptied_resource as _refuse_an_emptied_resource,
+    at_a_callers_request,
+    caller_grants,
+    refuse_undecodable_caller_capability,
     require_single_resource_target,
+)
+from entity_handlers._common import (
+    refuse_an_emptied_resource as _refuse_an_emptied_resource,
 )
 from entity_handlers.manifest import error_response as _error_response
 
@@ -435,6 +440,30 @@ async def continuation_handler(
         )
 
 
+def _carried_dispatch_capability(ctx: HandlerContext, h: Any) -> Entity | None:
+    """``install``'s dispatch capability, admitted only as CARRIED.
+
+    An entry of the request's ``included`` whose hash **the peer computes**
+    from ``{type, data}`` is ``h`` — never the map key alone, and never the
+    content store. go's ``resolveCap`` is the same shape. The entity keeps the
+    carried hash verbatim (§1.8) once it has been checked against it.
+    """
+    from entity_core.utils.ecf import compute_ecf_hash, get_hash_algorithm
+
+    if not isinstance(h, (bytes, bytearray)) or not h:
+        return None
+    key = bytes(h)
+    carried = (ctx.included or {}).get(key)
+    if not isinstance(carried, dict):
+        return None
+    t, data = carried.get("type"), carried.get("data")
+    if not isinstance(t, str) or not isinstance(data, dict):
+        return None
+    if compute_ecf_hash({"type": t, "data": data}, get_hash_algorithm(key)) != key:
+        return None
+    return Entity(type=t, data=data, content_hash=key)
+
+
 async def _handle_install(
     params: dict[str, Any],
     ctx: HandlerContext,
@@ -576,21 +605,27 @@ async def _handle_install(
                 "completion_deadline_ms must be a positive integer (milliseconds)",
             )
 
-    # Step 4: resolve dispatch_capability and run the §3.1a in-chain check.
+    # Step 4: admit dispatch_capability and run the §3.1a in-chain check.
     #
-    # ⚠ **The request's view, then the store** (rev 7 R-1). The store alone
-    # was enough while ingestion persisted every inbound `included`; now an
-    # inbound EXECUTE's entities live only in `ctx.included` until this
-    # handler decides to keep them, so a store-only read answers
-    # `dispatch_capability_not_found` for a perfectly well-formed cross-peer
-    # install. The message even says *"or envelope"* — the code never looked
-    # there.
-    cap_entity = request_entity(ctx, dispatch_capability)
+    # ⛔ **Carried, or not presented** (-L first pass). This read the
+    # request's view and then FELL BACK TO THE STORE, so a capability the peer
+    # held for anyone installed (writer in its chain) or answered 403
+    # `embedded_cap_unauthorized` (writer not in it), while an unheld hash
+    # answered 404: a three-valued oracle over the store, and an install of
+    # authority nobody presented. Core §6.5: *"a capability that is not
+    # carried and is named only by hash is not presented"*; -L L5 restates it
+    # as an instance of L1, and L2 makes the refusal the not-held answer, at
+    # the same step. Arch A-67 §4 row *CONTINUATION §1.1, §3.2 step 4*.
+    #
+    # The chain walk below still resolves parents through `request_entity`
+    # (store fallback included) — that is A-67 §13.2's placeholder row
+    # *"install's chain resolver"*, not this one.
+    cap_entity = _carried_dispatch_capability(ctx, dispatch_capability)
     if cap_entity is None:
         return _error_response(
             404,
             "dispatch_capability_not_found",
-            "Referenced capability entity not in content store or envelope",
+            "dispatch_capability is not carried in this request's included",
         )
 
     if (
@@ -965,7 +1000,12 @@ async def _handle_advance(
     # (administrative, present-but-insufficient capability, no
     # `resource.targets` -> still 403 via THIS gate) are proven live over a
     # real connection in `tests/integration/test_continuation_advance_authority_wire.py`.
-    if not ctx.reactive_trigger and ctx.caller_capability:
+    #
+    # ⛔ **Absent, never falsy** (go `-20-c` §3 item 4). The guard was the
+    # capability's truthiness, so a PRESENT capability that is falsy and not
+    # the absent sentinel skipped the check. `at_a_callers_request` exempts
+    # only `None`/`{}`; anything else is checked, and a malformed one fails it.
+    if not ctx.reactive_trigger and at_a_callers_request(ctx):
         if not ctx.check_caller_permission("advance", continuation_path):
             return _error_response(
                 403,
@@ -3069,11 +3109,13 @@ def _bound_deliver_to_by_installer(
     """
     from entity_core.capability.delegation import mint_within_presented
 
-    caller_cap = ctx.caller_capability or {}
-    caller_cap = caller_cap.get("data") or caller_cap
-    caller_grants = caller_cap.get("grants") if isinstance(caller_cap, dict) else None
-    if not isinstance(caller_grants, list):
+    # ⛔ Absent is exempt; present and undecodable refuses (go `-20-c` §3
+    # item 4) — it read as a system-created install and skipped the bound.
+    if not at_a_callers_request(ctx):
         return None
+    presented = caller_grants(ctx)
+    if presented is None:
+        return refuse_undecodable_caller_capability("an install's deliver_to")
     if not isinstance(deliver_to_data, dict) or not isinstance(deliver_to_data.get("uri"), str):
         return _error_response(
             400, "invalid_continuation", "deliver_to must carry a uri (§2.1)",
@@ -3087,7 +3129,7 @@ def _bound_deliver_to_by_installer(
             f"(§3.6a)",
         )
     bound = mint_within_presented(
-        [grant], caller_grants, ctx.local_peer_id,
+        [grant], presented, ctx.local_peer_id,
         ctx.caller_capability_granter_peer_id or ctx.local_peer_id,
     )
     if not bound.valid:

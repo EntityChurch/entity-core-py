@@ -53,6 +53,7 @@ def handler_context() -> HandlerContext:
         remote_peer_id="remote-peer",
         handler_grant=permissive,
         caller_capability=permissive,
+        serve_bound_for=lambda _p: permissive,
         emit_pathway=emit_pathway,
         tree_registry=TreeRegistry(entity_tree, content_store),
         handler_pattern="system/revision",
