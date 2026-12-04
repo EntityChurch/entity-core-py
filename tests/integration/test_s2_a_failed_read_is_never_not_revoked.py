@@ -324,6 +324,13 @@ class TestRoleSweepsNeverReportAnUnwrittenMarker:
                 ))
         assert _marker_of(tree, token) is None
         assert tree.get(role_derived_token_path("admin", assignee, token)) == token
+        # ROLE 2.10 §6.4.1 (arch -25-a §1 item 1): the markers precede the
+        # assignment's removal too, so a failed one leaves the assignment and
+        # its linkage entity where the next `unassign` finds them. It removed
+        # the assignment first: a live token behind no assignment.
+        from entity_handlers.role import role_derived_token_link_path
+        assert tree.get(assign_path) is not None, "the assignment was removed before its marker"
+        assert tree.get(role_derived_token_link_path("admin", assignee, "operator")) is not None
 
     def test_exclude_over_a_failed_listing_refuses(self) -> None:
         """A sweep whose listing fails is not a sweep of nothing: `exclude`

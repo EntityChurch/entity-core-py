@@ -1597,10 +1597,13 @@ def _unassign_one_role(
     Used by both the specific-role unassign branch (parses to one
     role_name) and the all-roles branch (iterates over each role found
     under the peer's assignment subtree, per §4.4).
-    """
-    if pathway.entity_tree.get(assignment_path) is not None:
-        pathway.delete(assignment_path, emit_ctx)
 
+    ⛔ **Marker, then linkage, then assignment** (ROLE 2.10 §6.4.1; arch
+    `-25-a` §1 item 1). The assignment was removed first, so a marker write
+    that failed (it raises, `500 storage_error`) left a live token behind an
+    assignment that no longer existed — `-K` Amendment 5's fail-open order,
+    one index further out than the token's own binding.
+    """
     revoked: list[bytes] = []
     link = _read_derived_token_link(
         pathway,
@@ -1622,6 +1625,8 @@ def _unassign_one_role(
             role_derived_token_link_path(context, peer_id_hex, role_name),
             emit_ctx,
         )
+    if pathway.entity_tree.get(assignment_path) is not None:
+        pathway.delete(assignment_path, emit_ctx)
     return revoked
 
 

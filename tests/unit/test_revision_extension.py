@@ -35,6 +35,12 @@ from entity_handlers.revision import (
     _dispatch_merge_handler,
     _merge_bindings,
 )
+from tests.peer_ids import fixture_peer_id
+
+REMOTE_PEER = fixture_peer_id("revision_extension-remote-peer")
+PEER_X = fixture_peer_id("revision_extension-peer-x")
+EMPTY_REMOTE = fixture_peer_id("revision_extension-empty-remote")
+UNREACHABLE_PEER = fixture_peer_id("revision_extension-unreachable")
 
 
 def _unwrap_envelope(result: dict) -> dict:
@@ -101,7 +107,7 @@ def handler_context(emit_pathway, tree_registry) -> HandlerContext:
     }
     return HandlerContext(
         local_peer_id="test-peer",
-        remote_peer_id="remote-peer",
+        remote_peer_id=REMOTE_PEER,
         handler_grant=permissive_capability,
         caller_capability=permissive_capability,
         serve_bound_for=lambda _p: permissive_capability,
@@ -499,7 +505,7 @@ class TestMerge:
         # Reset HEAD to v1
         head_entity = Entity(type="system/hash", data={"hash": v1})
         from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author="remote-peer")
+        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
         handler_context.emit_pathway.emit(_head_path(_compute_prefix_hash(handler_context, "")), head_entity, emit_ctx)
         # The universal prefix versions its own references, so `checkout v1`
         # rewound `branches/feature` to v1 — v2 is in no history until kept.
@@ -1063,7 +1069,7 @@ class TestPull:
     @pytest.mark.asyncio
     async def test_missing_prefix_rejected(self, handler_context):
         result = await revision_handler(
-            "system/revision", "pull", {"data": {"remote": "peer-x"}},
+            "system/revision", "pull", {"data": {"remote": PEER_X}},
             handler_context,
         )
         assert result["status"] == 400
@@ -1086,7 +1092,7 @@ class TestPull:
         which still confirms recognition (cross-impl probe semantics)."""
         result = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "peer-x"}},
+            {"data": {"prefix": "", "remote": PEER_X}},
             handler_context,
         )
         assert result["status"] == 502
@@ -1100,14 +1106,14 @@ class TestPull:
         revision handlers (a true in-process round trip)."""
         # --- Remote peer: commit data so it has a head + closure. ---
         remote_cs = ContentStore()
-        remote_tree = EntityTree("remote-peer")
+        remote_tree = EntityTree(REMOTE_PEER)
         remote_emit = EmitPathway(remote_cs, remote_tree)
         remote_registry = TreeRegistry(remote_tree, remote_cs)
         permissive = {"grants": [{"handlers": {"include": ["*"]},
                                   "resources": {"include": ["*"]},
                                   "operations": {"include": ["*"]}}]}
         remote_ctx = HandlerContext(
-            local_peer_id="remote-peer", remote_peer_id="follower",
+            local_peer_id=REMOTE_PEER, remote_peer_id="follower",
             handler_grant=permissive, caller_capability=permissive,
             serve_bound_for=lambda _p: permissive,
             emit_pathway=remote_emit, tree_registry=remote_registry,
@@ -1125,7 +1131,7 @@ class TestPull:
         follower_tree = EntityTree("follower")
         follower_emit = EmitPathway(follower_cs, follower_tree)
         follower_ctx = HandlerContext(
-            local_peer_id="follower", remote_peer_id="remote-peer",
+            local_peer_id="follower", remote_peer_id=REMOTE_PEER,
             handler_grant=permissive, caller_capability=permissive,
             serve_bound_for=lambda _p: permissive,
             emit_pathway=follower_emit, tree_registry=tree_registry,
@@ -1141,7 +1147,7 @@ class TestPull:
 
         result = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "remote-peer"}}, follower_ctx,
+            {"data": {"prefix": "", "remote": REMOTE_PEER}}, follower_ctx,
         )
         assert result["status"] == 200, result
         # Follower fast-forwarded to the remote head.
@@ -1174,14 +1180,14 @@ class TestPull:
         field for it. Same rule, two directions, in one session.
         """
         remote_cs = ContentStore()
-        remote_tree = EntityTree("empty-remote")
+        remote_tree = EntityTree(EMPTY_REMOTE)
         remote_emit = EmitPathway(remote_cs, remote_tree)
         remote_registry = TreeRegistry(remote_tree, remote_cs)
         permissive = {"grants": [{"handlers": {"include": ["*"]},
                                   "resources": {"include": ["*"]},
                                   "operations": {"include": ["*"]}}]}
         remote_ctx = HandlerContext(
-            local_peer_id="empty-remote", remote_peer_id="follower",
+            local_peer_id=EMPTY_REMOTE, remote_peer_id="follower",
             handler_grant=permissive, caller_capability=permissive,
             serve_bound_for=lambda _p: permissive,
             emit_pathway=remote_emit, tree_registry=remote_registry,
@@ -1193,7 +1199,7 @@ class TestPull:
         follower_tree = EntityTree("follower")
         follower_emit = EmitPathway(follower_cs, follower_tree)
         follower_ctx = HandlerContext(
-            local_peer_id="follower", remote_peer_id="empty-remote",
+            local_peer_id="follower", remote_peer_id=EMPTY_REMOTE,
             handler_grant=permissive, caller_capability=permissive,
             serve_bound_for=lambda _p: permissive,
             emit_pathway=follower_emit, tree_registry=tree_registry,
@@ -1208,7 +1214,7 @@ class TestPull:
 
         result = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "empty-remote"}}, follower_ctx,
+            {"data": {"prefix": "", "remote": EMPTY_REMOTE}}, follower_ctx,
         )
 
         assert result["status"] == 200, (
@@ -1239,7 +1245,7 @@ class TestPull:
         follower_cs = ContentStore()
         follower_tree = EntityTree("follower")
         follower_ctx = HandlerContext(
-            local_peer_id="follower", remote_peer_id="unreachable",
+            local_peer_id="follower", remote_peer_id=UNREACHABLE_PEER,
             handler_grant=permissive, caller_capability=permissive,
             serve_bound_for=lambda _p: permissive,
             emit_pathway=EmitPathway(follower_cs, follower_tree),
@@ -1253,7 +1259,7 @@ class TestPull:
 
         result = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "unreachable"}}, follower_ctx,
+            {"data": {"prefix": "", "remote": UNREACHABLE_PEER}}, follower_ctx,
         )
         assert result["status"] == 502, (
             "an unreachable remote is still an error — the v3.13 ruling moves the "
@@ -1493,7 +1499,7 @@ class TestRevertMergeParent:
         # Need a HEAD so revert can create its version
         head_entity = Entity(type="system/hash", data={"hash": merge_h})
         from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author="remote-peer")
+        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
         handler_context.emit_pathway.emit(_head_path(_compute_prefix_hash(handler_context, "")), head_entity, emit_ctx)
 
         result = await revision_handler(
@@ -1530,7 +1536,7 @@ class TestRevertMergeParent:
 
         head_entity = Entity(type="system/hash", data={"hash": merge_h})
         from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author="remote-peer")
+        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
         handler_context.emit_pathway.emit(_head_path(_compute_prefix_hash(handler_context, "")), head_entity, emit_ctx)
         handler_context.emit_pathway.emit("data/a.txt", Entity(type="test/file", data={"content": "Parent1"}), emit_ctx)
 
@@ -1559,7 +1565,7 @@ class TestRevertMergeParent:
 
         head_entity = Entity(type="system/hash", data={"hash": merge_h})
         from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author="remote-peer")
+        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
         handler_context.emit_pathway.emit(_head_path(_compute_prefix_hash(handler_context, "")), head_entity, emit_ctx)
 
         bogus_parent = b"\x00" + b"\xff" * 32
@@ -2506,7 +2512,7 @@ class TestMergeConfigCascade:
 
         # Store a per-type merge config for "test/file"
         from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author="remote-peer")
+        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
         type_config = Entity(
             type="system/revision/merge-config",
             data={"strategy": "keep-both"},
@@ -2570,7 +2576,7 @@ class TestMergeConfigCascade:
         emit = handler_context.emit_pathway
 
         from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author="remote-peer")
+        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
         # `data/*` (form 2), not `data/*.txt` — the infix spelling this test
         # carried is inert under §2.4's four forms, which is SA-PY-12's
         # subject. Form 2 is the expressible way to say "under data/".
@@ -2626,7 +2632,7 @@ class TestMergeConfigCascade:
         emit = handler_context.emit_pathway
 
         from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author="remote-peer")
+        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
 
         # Per-path config: source-wins (would resolve without keep-both path)
         path_config = Entity(
@@ -2856,7 +2862,7 @@ class TestPerCallMergeRule:
         `502 remote_fetch_failed`; the `400` proves the check ran first."""
         r = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "peer-x", field: value}},
+            {"data": {"prefix": "", "remote": PEER_X, field: value}},
             handler_context,
         )
         assert r["status"] == 400, r
@@ -2901,14 +2907,14 @@ class TestPerCallMergeRule:
         handler_context._execute_dispatcher = dispatcher
         seen: list[dict] = []
 
-        async def fake_merge(params, ctx, supplied=None):
+        async def fake_merge(params, ctx, supplied=None, *, as_operation="merge"):
             seen.append(params)
             return {"status": 200, "result": {}}
 
         monkeypatch.setattr(rev, "_handle_merge", fake_merge)
         r = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "peer-x", **rule}}, handler_context,
+            {"data": {"prefix": "", "remote": PEER_X, **rule}}, handler_context,
         )
         assert r["status"] == 200, r
         assert seen == [{"prefix": "", "remote_version": head, **rule}]

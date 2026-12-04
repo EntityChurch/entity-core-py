@@ -10,6 +10,16 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⛔ **RUN `validate-complete.sh` FROM A `tar` COPY OF GO'S TREE, NEVER IN `../entity-core-go`. GO MAY BE EDITING THE
+  VALIDATOR WHILE YOU MEASURE.**
+  *2026-11-25. Enforcement point: none mechanical. The candidate is a make target that copies go's tree into `/tmp` and
+  runs the validator there.*
+  This session ran it in place while go's seat was adding the P-25c rows and running its own `make test`. The SHA-256
+  run stopped after pass 2. SHA-384 stopped at pass 0b with *"2 check(s) newly have no resolved normative home"*: rows
+  go had written but not yet registered. That reads like a py failure and is not one. **The run is void**, and it broke
+  the read-only rule for sibling trees. The fleet hook forbids `kill`, so a run started in the wrong place cannot be
+  stopped by the agent. **Choose the place before you start the run.**
+
 - ⭐⭐ **RUN SHA-384 WHENEVER YOU CITE A NUMBER, AND A FAILURE "BISECTED PRE-EXISTING" IS STILL A DEFECT: A BISECT SAYS
   WHEN, NOT WHY.**
   *2026-11-22, the go `98527c7d` freeze. Enforcement point: none mechanical yet. The candidate is one make target that

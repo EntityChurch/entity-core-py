@@ -49,6 +49,10 @@ ROWS = [
     ("M-h", "/*/*", "/*/secret/*", "secret/*", None, False),
     ("M-i", "/*/*", f"/{Q}/secret/*", f"/{P}/secret/*", None, True),
     ("M-j", f"/{P}/*", f"/{P}/data", f"/{P}/data/*", None, True),
+    # Amendment 1's check, CORE-OVERLAP-ROOT-WILDCARD: `/*` is every path of
+    # every peer, so its remainder is `*`, which overlaps `secret/*`.
+    ("Am1-B", "/*", "/*/secret/*", "/*", None, False),
+    ("Am1-C", "/*", "/*/secret/*", "/*", "/*/secret/*", True),
 ]
 
 
@@ -105,6 +109,7 @@ class TestTheFunction:
         ("/*/secret/*", "secret/*"),
         (f"/{P}", ""),
         (f"/{P}/*", "*"),
+        ("/*", "*"),  # -M Amendment 1: every path of every peer
     ])
     def test_after_peer(self, p, want):
         assert after_peer(p) == want
@@ -157,3 +162,56 @@ class TestTheReachMe:
         await settle()
         assert len(h.deliveries) == 1
         assert doc in (h.deliveries[0].included or {})
+
+
+class TestTheRootWildcardAtDispatch:
+    """-M Amendment 1 at the check `subscribe` relies on: the dispatcher's
+    §5.2 resource check (go's ``subscriptions.peer_wildcard_exclude_subscribe``
+    arms A and B). The subscribe handler does no resource check of its own
+    without ``include_payload``, so this is the gate a `/*` subscription
+    meets. A probe sink records whether dispatch let it through.
+    Measured before the fix: B reached the sink, 200."""
+
+    class _Sink:
+        def __init__(self) -> None:
+            self.reached = 0
+
+        async def __call__(self, path, operation, params, ctx):
+            self.reached += 1
+            return {"status": 200, "result": {"type": "probe/ok", "data": {}}}
+
+    async def _dispatch(self, exclude: list[str]) -> tuple[int, int]:
+        from entity_core.crypto.identity import Keypair
+        from entity_core.peer import PeerBuilder
+
+        sink = self._Sink()
+        peer = (
+            PeerBuilder().with_keypair(Keypair.generate()).with_default_handlers()
+            .with_handler("probe/sink", sink, priority=200, name="probe/sink")
+            .build()
+        )
+        cap = {"grants": [{
+            "handlers": {"include": ["*"]},
+            "operations": {"include": ["*"]},
+            "peers": {"include": ["*"]},
+            "resources": {"include": ["/*"], "exclude": exclude},
+        }]}
+        r = await peer._dispatch_local_execute(
+            "probe/sink", "subscribe", {"type": "probe/params", "data": {}},
+            cap, None, None, resource_targets=["/*"],
+        )
+        return r.status, sink.reached
+
+    @pytest.mark.asyncio
+    async def test_b_the_excluded_subtree_refuses_the_root_pattern(self):
+        status, reached = await self._dispatch(["/*/secret/*"])
+        assert (status, reached) == (403, 0), (
+            f"Am1-B: `/*` except `/*/secret/*` let `/*` through dispatch "
+            f"(status {status}, reached {reached})"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_control_an_unexcluded_root_grant_is_admitted(self):
+        """Without this, B passes on a dispatcher that refuses `/*` outright."""
+        status, reached = await self._dispatch([])
+        assert (status, reached) == (200, 1)

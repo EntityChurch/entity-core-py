@@ -10,6 +10,16 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐ **A HANDLER HARNESS CANNOT SEE A HOLE WHOSE GATE IS THE DISPATCHER. DRIVE `_dispatch_local_execute` FOR IT.**
+  *2026-11-25, `-M` Amendment 1 (`2221f45`). Enforcement point: the dispatch-level row
+  `TestTheRootWildcardAtDispatch` in `tests/integration/test_m_peer_wildcard_overlaps_the_peer_it_stands_for.py`.*
+  The first subscribe row for `/*` except `/*/secret/*` used `tests/subscription_harness.py`, which calls
+  `subscription_handler` directly. It stayed **red with the fix in**: without `include_payload`, `subscribe` does no
+  resource check of its own, because §5.2's check at dispatch is its gate, and the harness skips dispatch. A row like
+  that is red for the wrong reason before the fix and green for the wrong reason after it. **Before writing a row,
+  name the function that refuses**, then drive the seam that calls it: a probe sink under
+  `peer._dispatch_local_execute(..., resource_targets=[…])` records the dispatcher's own verdict.
+
 - ⭐ **A FIX'S ROW HAS TO OBSERVE WHAT THE FAILING CHECK OBSERVES. ONE THAT STOPS AT A STATE THE CHECK NEVER READS
   CAN PASS WHILE THE CHECK STILL FAILS.**
   *2026-11-24, `c7014c4`. Enforcement point:

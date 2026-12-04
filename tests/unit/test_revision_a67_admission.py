@@ -33,6 +33,9 @@ from entity_handlers.revision import (
     revision_handler,
     sorted_parents,
 )
+from tests.peer_ids import fixture_peer_id
+
+REMOTE_PEER = fixture_peer_id("revision_a67_admission-remote-peer")
 
 
 def _g(handlers: list[str], resources: list[str], ops: list[str]) -> dict:
@@ -348,10 +351,12 @@ class TestTheResponderServesPerPath:
         assert r["result"]["data"]["included"] == {}, "the carried base already holds c/'s trie"
 
     @pytest.mark.asyncio
-    async def test_fetch_omits_a_root_whose_every_leaf_is_unreadable(self, rig):
+    async def test_fetch_omits_a_root_with_any_unreadable_leaf(self, rig):
         """`sec/` v1 binds only `sec/x`; v2 adds `sec/pub/y`. C4 reads the
         prefix and `sec/pub/*`: v1's root is omitted (the follower asks for it
-        and is answered `missing`), v2's mixed root is served whole."""
+        and is answered `missing`), and so is v2's mixed root (A-67 §14.1, a
+        mixed node; P-25c-1). Measured before the fix: v2's root served.
+        The readable leaf itself is still carried."""
         rig.emit.emit("sec/x", Entity(type="test/file", data={"secret": "S"}))
         v1 = await _commit(rig.owner, "sec/")
         rig.emit.emit("sec/pub/y", Entity(type="test/file", data={"open": "S"}))
@@ -366,7 +371,22 @@ class TestTheResponderServesPerPath:
         included = r["result"]["data"]["included"]
         assert v1 in included and v2 in included
         assert cs.get(v1).data["root"] not in included
-        assert cs.get(v2).data["root"] in included, "a root with a readable leaf is served whole"
+        assert cs.get(v2).data["root"] not in included, (
+            "a mixed root was served: it names `sec/x`'s key and hash, which C4 "
+            "may not `get`"
+        )
+
+    @pytest.mark.asyncio
+    async def test_fetch_entities_answers_a_mixed_node_as_not_held(self, rig):
+        """The same rule at `fetch-entities`: C2 reads `other/pub/*` and not
+        `other/x`, so `other/`'s root, which names both, is `missing`. The
+        owner, who reads every binding, is served it (the control)."""
+        req = {"prefix": "other/", "snapshot": rig.other_root, "hashes": [rig.other_root]}
+        c2 = await _op(_ctx(rig.emit, C2), "fetch-entities", req)
+        assert c2["status"] == 200, c2
+        assert c2["result"]["data"]["root"]["data"]["missing"] == [rig.other_root]
+        owner = await _op(rig.owner, "fetch-entities", req)
+        assert owner["result"]["data"]["root"]["data"]["found"] == [rig.other_root]
 
 
 def _peer(peer_id: str, cap: dict) -> tuple[EmitPathway, HandlerContext]:
@@ -377,7 +397,7 @@ def _peer(peer_id: str, cap: dict) -> tuple[EmitPathway, HandlerContext]:
 async def _remote_and_follower(*, withhold: bytes | None = None):
     """A remote binding `c/x` to X's bytes; a follower holding X for someone
     else at `other/x`. ``withhold`` makes the remote never send that hash."""
-    remote_emit, remote = _peer("remote-peer", OWNER)
+    remote_emit, remote = _peer(REMOTE_PEER, OWNER)
     x = remote_emit.emit("c/x", Entity(type="test/file", data={"secret": "X"})).hash
     remote_head = await _commit(remote, "c/")
     follower_emit, follower = _peer("follower", C)
@@ -412,7 +432,7 @@ class TestAHeldNodeTheRemoteNamesIsFetched:
         emit, follower, x_bound, _head, requested = await _remote_and_follower(withhold=x)
         assert x_bound == x
 
-        r = await _op(follower, "pull", {"prefix": "c/", "remote": "remote-peer"})
+        r = await _op(follower, "pull", {"prefix": "c/", "remote": REMOTE_PEER})
 
         assert r["status"] == 502, r
         assert r["result"]["data"]["code"] == "incomplete_fetch"
@@ -420,7 +440,7 @@ class TestAHeldNodeTheRemoteNamesIsFetched:
         assert emit.entity_tree.get(emit.entity_tree.normalize_uri("c/x")) is None, (
             "the follower bound the other principal's X because it held it"
         )
-        assert _remote_ref(emit, follower, "c/", "remote-peer") is None, (
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) is None, (
             "no reference is written until the whole trie has arrived"
         )
 
@@ -428,12 +448,65 @@ class TestAHeldNodeTheRemoteNamesIsFetched:
     async def test_a_remote_that_sends_x_is_merged(self):
         emit, follower, x, remote_head, requested = await _remote_and_follower()
 
-        r = await _op(follower, "pull", {"prefix": "c/", "remote": "remote-peer"})
+        r = await _op(follower, "pull", {"prefix": "c/", "remote": REMOTE_PEER})
 
         assert r["status"] == 200, r
         assert x in requested
         assert emit.entity_tree.get(emit.entity_tree.normalize_uri("c/x")) == x
-        assert _remote_ref(emit, follower, "c/", "remote-peer") == remote_head
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) == remote_head
+
+
+class TestEveryVersionTheReferenceReachesIsAdmitted:
+    """A-67 Amendment 2 §14.1 (core -L Amendment 5 item 1): the trie of EVERY
+    version a reference makes reachable is admitted before it is written,
+    ancestors included (P-25c-2). The remote's v1 binds `c/x` to X, which the
+    follower holds for another principal at `other/x`; its head v2 rebinds
+    `c/x`. Measured before the fix: the head's trie alone was walked, the
+    reference was written, and v1, naming X, became readable history."""
+
+    async def _two_versions(self, *, withhold: bool):
+        remote_emit, remote = _peer(REMOTE_PEER, OWNER)
+        x = remote_emit.emit("c/x", Entity(type="test/file", data={"secret": "X"})).hash
+        v1 = await _commit(remote, "c/")
+        remote_emit.emit("c/x", Entity(type="test/file", data={"open": "Y"}))
+        v2 = await _commit(remote, "c/")
+        follower_emit, follower = _peer("follower", C)
+        follower_emit.emit("other/x", Entity(type="test/file", data={"secret": "X"}))
+        requested: list[bytes] = []
+
+        async def dispatcher(uri, op, params, cap, bounds, cid, rt=None, **kw):
+            resp = await revision_handler("system/revision", op, params, remote)
+            if op == "fetch-entities":
+                requested.extend(params["data"]["hashes"])
+                if withhold:
+                    resp["result"]["data"]["included"].pop(x, None)
+            return ExecuteResult(status=resp["status"], result=resp.get("result"))
+
+        follower._execute_dispatcher = dispatcher
+        return follower_emit, follower, x, v1, v2, requested
+
+    @pytest.mark.parametrize("operation", ["pull", "fetch"])
+    @pytest.mark.asyncio
+    async def test_an_ancestor_naming_a_held_leaf_is_fetched_or_nothing_is_written(
+        self, operation,
+    ):
+        emit, follower, x, v1, _v2, requested = await self._two_versions(withhold=True)
+        r = await _op(follower, operation, {"prefix": "c/", "remote": REMOTE_PEER})
+        assert x in requested, "the ancestor's held leaf was asked for, not skipped"
+        assert (r["status"], r["result"]["data"]["code"]) == (502, "incomplete_fetch"), r
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) is None, (
+            "the reference was written over an ancestor whose trie names a leaf "
+            "held here for another principal"
+        )
+
+    @pytest.mark.parametrize("operation", ["pull", "fetch"])
+    @pytest.mark.asyncio
+    async def test_control_a_remote_that_sends_it_is_admitted(self, operation):
+        emit, follower, x, _v1, v2, requested = await self._two_versions(withhold=False)
+        r = await _op(follower, operation, {"prefix": "c/", "remote": REMOTE_PEER})
+        assert r["status"] == 200, r
+        assert x in requested
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) == v2
 
 
 class TestClientModeFetch:
@@ -445,12 +518,12 @@ class TestClientModeFetch:
     async def test_fetch_then_merge_needs_nothing_carried(self):
         emit, follower, x, remote_head, _ = await _remote_and_follower()
 
-        f = await _op(follower, "fetch", {"prefix": "c/", "remote": "remote-peer"})
+        f = await _op(follower, "fetch", {"prefix": "c/", "remote": REMOTE_PEER})
 
         assert f["status"] == 200, f
         assert f["result"]["data"]["root"]["data"]["head"] == remote_head
         assert emit.entity_tree.get(emit.entity_tree.normalize_uri("c/x")) is None, "no merge"
-        assert _remote_ref(emit, follower, "c/", "remote-peer") == remote_head
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) == remote_head
         m = await _op(follower, "merge", {"prefix": "c/", "remote_version": remote_head})
         assert m["status"] == 200, m
         assert emit.entity_tree.get(emit.entity_tree.normalize_uri("c/x")) == x
@@ -459,16 +532,61 @@ class TestClientModeFetch:
     async def test_an_incomplete_trie_writes_no_reference(self):
         x = Entity(type="test/file", data={"secret": "X"}).compute_hash()
         emit, follower, _x, _head, _ = await _remote_and_follower(withhold=x)
-        f = await _op(follower, "fetch", {"prefix": "c/", "remote": "remote-peer"})
+        f = await _op(follower, "fetch", {"prefix": "c/", "remote": REMOTE_PEER})
         assert f["status"] == 502
-        assert _remote_ref(emit, follower, "c/", "remote-peer") is None
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) is None
 
-    @pytest.mark.parametrize("remote", ["a/b", "..", "."])
+    @pytest.mark.parametrize("remote", ["a/b", "..", ".", "not-a-peer-id"])
     @pytest.mark.asyncio
     async def test_a_remote_names_one_reference(self, remote):
         _, follower = _peer("follower", C)
         r = await _op(follower, "fetch", {"prefix": "c/", "remote": remote})
         assert (r["status"], r["result"]["data"]["code"]) == (400, "invalid_params")
+
+
+class TestClientModeFetchIsAuthorizedAsPull:
+    """A-67 Amendment 2 §14.1, the client-mode `fetch` row (P-25c-3): it
+    dials a third peer and writes this peer's reference, so it is authorized
+    as `pull`, and a caller holding only `fetch` is refused `403` before any
+    outbound act. Measured before the fix: 200, the remote dialed, and
+    `remotes/{remote}` written under a read grant."""
+
+    FETCH_ONLY = {"grants": [
+        _g(["system/revision"], ["c/", "c/*"], ["fetch"]),
+        _g(["system/tree"], ["c/", "c/*"], ["get", "put"]),
+    ]}
+    PULL = {"grants": [
+        _g(["system/revision"], ["c/", "c/*"], ["pull"]),
+        _g(["system/tree"], ["c/", "c/*"], ["get", "put"]),
+    ]}
+
+    async def _drive(self, cap: dict) -> tuple[dict, list[str], EmitPathway, HandlerContext]:
+        emit, follower, _x, _head, _ = await _remote_and_follower()
+        follower.caller_capability = cap
+        dialed: list[str] = []
+        inner = follower._execute_dispatcher
+
+        async def counting(uri, op, *a, **kw):
+            dialed.append(op)
+            return await inner(uri, op, *a, **kw)
+
+        follower._execute_dispatcher = counting
+        r = await _op(follower, "fetch", {"prefix": "c/", "remote": REMOTE_PEER})
+        return r, dialed, emit, follower
+
+    @pytest.mark.asyncio
+    async def test_a_fetch_only_caller_is_refused_before_any_outbound_act(self):
+        r, dialed, emit, follower = await self._drive(self.FETCH_ONLY)
+        assert (r["status"], r["result"]["data"]["code"]) == (403, "capability_denied"), r
+        assert dialed == [], "the remote was dialed under a grant to read this peer's history"
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) is None
+
+    @pytest.mark.asyncio
+    async def test_control_a_pull_grant_runs_it(self):
+        r, dialed, emit, follower = await self._drive(self.PULL)
+        assert r["status"] == 200, r
+        assert "fetch" in dialed
+        assert _remote_ref(emit, follower, "c/", REMOTE_PEER) is not None
 
 
 #: §15.3's eight: every operation that reads a history's references or walks

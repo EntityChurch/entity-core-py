@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 import weakref
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as _field
@@ -1633,6 +1633,65 @@ def _transcribe_bindings(
     )
 
 
+def _binding_writes(
+    emit: EmitPathway,
+    prefix: str,
+    bindings: dict[str, bytes],
+    removals: Iterable[str] = (),
+) -> list[str]:
+    """The paths an apply of ``bindings`` (then an unbind of ``removals``)
+    would actually write in the live tree under ``prefix``: a binding to a
+    different hash, a marker over a bound path, an unbind of a bound path.
+    Reserved revision metadata is the handler's own write and is left out,
+    as the apply leaves it out."""
+    tree = emit.entity_tree
+    out: list[str] = []
+    for rel, h in bindings.items():
+        uri = tree.normalize_uri(prefix + rel)
+        if _is_reserved(uri):
+            continue
+        live = tree.get(uri)
+        if (live is not None) if is_deletion_marker(h) else (live != h):
+            out.append(rel)
+    for rel in removals:
+        uri = tree.normalize_uri(prefix + rel)
+        if not _is_reserved(uri) and tree.get(uri) is not None:
+            out.append(rel)
+    return out
+
+
+def _diff_binding_writes(emit: EmitPathway, prefix: str, diff: dict[str, Any]) -> list[str]:
+    """:func:`_binding_writes` for an `_apply_version_diff` apply."""
+    bindings = dict(diff["added"])
+    bindings.update({p: c["target_hash"] for p, c in diff["changed"].items()})
+    return _binding_writes(emit, prefix, bindings, diff["removed"])
+
+
+def _binding_write_refusal(
+    ctx: HandlerContext, prefix: str, operation: str, rels: Iterable[str],
+) -> dict[str, Any] | None:
+    """EXTENSION-REVISION §9.5's caller-authorized binding write: every path
+    the operation binds or unbinds is `put` on that path under the caller's
+    capability, in the tree's frame, with the handler's grant as the ceiling.
+    *"If any path is denied, the entire operation MUST fail — no partial
+    writes"*, so this runs over the whole write set before head or any
+    binding moves.
+
+    It was one check of the operation on the prefix, then every binding
+    under the handler's grant: a caller with `merge`, `pull`, `checkout`,
+    `cherry-pick` or `revert` on a prefix bound paths under it it held no
+    `put` on (go `-25-a` §2, measured by `revision.write_put_per_path_checkout`)."""
+    for rel in rels:
+        path = prefix + rel
+        if not ctx.check_caller_permission("put", path, handler_pattern="system/tree"):
+            return _error_response(
+                403, "capability_denied",
+                f"{operation}: the caller's capability does not cover put on "
+                f"{path} (EXTENSION-REVISION §9.5)",
+            )
+    return None
+
+
 def _apply_version_diff(
     emit: EmitPathway,
     prefix: str,
@@ -2018,14 +2077,14 @@ class _PathReader:
     a trie this peer serves to the principal.
 
     A leaf is servable exactly when the principal may `get` a path it is bound
-    at in that trie (``prefix + key``), now. A trie node is servable unless
-    every leaf below it is unreadable. A node mixing readable and unreadable
-    bindings IS served: a HAMT node cannot be filtered (a filtered node has a
-    different hash, and the follower verifies what it receives against the
-    version's root), and withholding it would withhold the readable bindings
-    it carries. What such a node exposes is the unreadable tuples' keys and
-    value hashes, never their entities. On the peer's own act (core -C
-    Amendment 1) everything held is served."""
+    at in that trie (``prefix + key``), now. A trie node is servable only when
+    EVERY binding below it is readable (A-67 Amendment 2 §14.1, *a mixed
+    node*): a node names its bindings' keys and value hashes, and a hash is a
+    read, so a node with one unreadable binding beneath it discloses that
+    binding and answers as not held. A HAMT node cannot be filtered, so a
+    partial reader cannot follow a whole history by transfer; its road is a
+    view. On the peer's own act (core -C Amendment 1) everything held is
+    served."""
 
     def __init__(self, ctx: HandlerContext, prefix: str) -> None:
         self._ctx = ctx
@@ -2063,8 +2122,10 @@ class _PathReader:
     def servable_node(self, h: bytes) -> bool:
         if self.all:
             return True
-        readable, unreadable = self.walk(h)
-        return readable or not unreadable
+        # It was `readable or not unreadable`: a mixed node was served, and
+        # with it the names and hashes under an excluded subtree (P-25c-1).
+        _, unreadable = self.walk(h)
+        return not unreadable
 
     def serves(self, h: bytes) -> bool:
         """Is ``h`` — a node or leaf of a trie already walked — servable?"""
@@ -2625,11 +2686,15 @@ async def _handle_merge(
     params: dict[str, Any],
     ctx: HandlerContext,
     supplied: set[bytes] | None = None,
+    *,
+    as_operation: str = "merge",
 ) -> dict[str, Any]:
     """Three-way merge per EXTENSION-REVISION v2.1 section 4.4.4.
 
     ``supplied`` is what this operation received (a `pull` passes the hashes
-    its transfer took in, A-67 §1 *"received by pull"*). There is no
+    its transfer took in, A-67 §1 *"received by pull"*), and
+    ``as_operation="pull"``: a pull's merge step is the pull's, checked as
+    `pull` (§4.3 names no `merge` grant for it). There is no
     `source_envelope`: §4.4.4's `merge-params` declares none, so nothing a
     merge here is handed is staged — the -L staging row has no site.
 
@@ -2651,8 +2716,14 @@ async def _handle_merge(
     if (err := _per_call_rule_error(params)) is not None:
         return err
 
-    if not ctx.check_caller_permission("merge", prefix):
-        return _error_response(403, "capability_denied", f"Capability doesn't grant merge on: {prefix}")
+    # §4.3: *"Version operations require capability for the `system/revision`
+    # handler plus capability for the prefixes being operated on"* — for a
+    # pull, the pull's. Re-checking its merge step as `merge` refused a
+    # pull-only grant the first time there was anything to merge (go -25-a §3).
+    if not ctx.check_caller_permission(as_operation, prefix):
+        return _error_response(
+            403, "capability_denied", f"Capability doesn't grant {as_operation} on: {prefix}",
+        )
 
     # Resolve source
     # A-67 §1: the version is admitted — supplied in this operation (a pull
@@ -2674,9 +2745,13 @@ async def _handle_merge(
             # preserved; deletions in source come through as markers and
             # `_apply_bindings_to_tree` translates them to live unbinds
             # (§4.4.4 Amendment 3). H-11: applied first, head moves once.
+            ff_bindings = _get_version_bindings(ctx, source_hash) or {}
+            if (refused := _binding_write_refusal(
+                ctx, prefix, as_operation, _binding_writes(ctx.emit_pathway, prefix, ff_bindings),
+            )) is not None:
+                return refused
             cascade_warnings = _transcribe_bindings(
-                ctx, prefix, ph, source_hash, "merge",
-                _get_version_bindings(ctx, source_hash) or {},
+                ctx, prefix, ph, source_hash, "merge", ff_bindings,
             )
 
         result_data: dict[str, Any] = {
@@ -2723,9 +2798,14 @@ async def _handle_merge(
             # preserve_unknown so in-flight unversioned writes are NOT
             # wiped by FF; explicit deletions in source come through as
             # marker bindings and translate to live unbinds.
+            behind_bindings = _get_version_bindings(ctx, source_hash) or {}
+            if (refused := _binding_write_refusal(
+                ctx, prefix, as_operation,
+                _binding_writes(ctx.emit_pathway, prefix, behind_bindings),
+            )) is not None:
+                return refused
             cascade_warnings_ff = _transcribe_bindings(
-                ctx, prefix, ph, source_hash, "merge",
-                _get_version_bindings(ctx, source_hash) or {},
+                ctx, prefix, ph, source_hash, "merge", behind_bindings,
             )
 
         result_data_ff: dict[str, Any] = {
@@ -2876,6 +2956,13 @@ async def _handle_merge(
         }
 
     if not dry_run:
+        # §9.5: the whole write set is `put`-checked before the first write —
+        # the conflict records below included, so a refusal moves nothing.
+        if (refused := _binding_write_refusal(
+            ctx, prefix, as_operation,
+            _binding_writes(ctx.emit_pathway, prefix, merged_bindings),
+        )) is not None:
+            return refused
         emit_ctx = EmitContext.from_handler_grant(ctx, "merge")
 
         # Store conflicts as side-channel metadata
@@ -3281,6 +3368,18 @@ async def _handle_checkout(
         if source_head_hash else {}
     )
 
+    # §9.5: every path the checkout binds or force-removes is `put`-checked
+    # before head or any binding moves.
+    if (refused := _binding_write_refusal(
+        ctx, prefix, "checkout",
+        _binding_writes(
+            ctx.emit_pathway, prefix, version_bindings,
+            (p for p in source_bindings.keys() - version_bindings.keys()
+             if not is_deletion_marker(source_bindings[p])),
+        ),
+    )) is not None:
+        return refused
+
     # Advance head + active branch BEFORE applying bindings (§6A.4).
     emit_ctx = EmitContext.from_handler_grant(ctx, "checkout")
     head_entity = Entity(type="system/hash", data={"hash": version_hash})
@@ -3547,6 +3646,12 @@ async def _handle_cherry_pick(
     content_store = ctx.emit_pathway.content_store
     trie_root = build_trie(sorted(target_bindings.items()), content_store)
 
+    # §9.5: the diff's whole write set is `put`-checked before anything moves.
+    if (refused := _binding_write_refusal(
+        ctx, prefix, "cherry-pick", _diff_binding_writes(ctx.emit_pathway, prefix, diff),
+    )) is not None:
+        return refused
+
     # Create cherry-pick commit (single parent = current HEAD)
     head_entity = _get_entity_at_path(ctx, _head_path(ph))
     head_hash = head_entity.data.get("hash") if head_entity else None
@@ -3656,6 +3761,12 @@ async def _handle_revert(
 
     content_store = ctx.emit_pathway.content_store
     trie_root = build_trie(sorted(target_bindings.items()), content_store)
+
+    # §9.5: the diff's whole write set is `put`-checked before anything moves.
+    if (refused := _binding_write_refusal(
+        ctx, prefix, "revert", _diff_binding_writes(ctx.emit_pathway, prefix, diff),
+    )) is not None:
+        return refused
 
     # Create revert commit
     head_entity = _get_entity_at_path(ctx, _head_path(ph))
@@ -3836,11 +3947,10 @@ async def _handle_fetch_client(
     carried, because the reference now reaches the version (§13.3 *"`fetch`
     then `merge` of the fetched head: admitted, with nothing carried"*).
 
-    ⚠ **This is go's reading, back at arch for text (G-20d-1).** Landed
-    §4.4.6 has one `fetch`, the responder, and the ruling gives `fetch` a
-    reference write only the follower can make. `fetch-params` already
-    carries `remote` (it said *"`fetch` itself ignores it"*), so its presence
-    selects the follower half; without it, fetch is the responder, unchanged.
+    A-67 Amendment 2 §14.1 states it: `fetch-params.remote` selects the
+    follower half, which is authorized as `pull` and writes
+    `remotes/{peer_id of the responder}`; without it, fetch is the
+    responder, unchanged.
     """
     prefix = params.get("prefix")
     if prefix is None:
@@ -3848,9 +3958,15 @@ async def _handle_fetch_client(
     remote = params.get("remote")
     if (err := _remote_name_error(remote, "fetch")) is not None:
         return err
-    if not ctx.check_caller_permission("fetch", prefix):
+    # ⛔ Authorized as `pull`, the operation whose effect it has (A-67 §14.1;
+    # P-25c-3): client mode dials a third peer and writes this peer's
+    # reference, so a caller holding only `fetch` — a grant to READ this
+    # peer's history — is refused before any outbound act. Checking `fetch`
+    # here was a confused deputy.
+    if not ctx.check_caller_permission("pull", prefix):
         return _error_response(
-            403, "capability_denied", f"Capability doesn't grant fetch on: {prefix}",
+            403, "capability_denied",
+            f"Capability doesn't grant pull on: {prefix} (client-mode fetch is authorized as pull)",
         )
     transfer = await _transfer(ctx, params, prefix, remote, "fetch", all_pages=False)
     if transfer.error is not None:
@@ -4398,7 +4514,7 @@ async def _handle_pull(
     for name in ("strategy", "deletion_resolution"):
         if params.get(name) is not None:
             merge_params[name] = params[name]
-    return await _handle_merge(merge_params, ctx, transfer.received)
+    return await _handle_merge(merge_params, ctx, transfer.received, as_operation="pull")
 
 
 def _remote_name_error(remote: Any, operation: str) -> dict[str, Any] | None:
@@ -4412,6 +4528,15 @@ def _remote_name_error(remote: Any, operation: str) -> dict[str, Any] | None:
     if "/" in remote or "\\" in remote or remote in (".", ".."):
         return _error_response(
             400, "invalid_params", "remote must be a peer-id: one path segment",
+        )
+    # The reference is `remotes/{peer_id of the responder}`, never a
+    # caller-chosen string (A-67 §14.1, the client-mode `fetch` row; P-25c-3):
+    # the transfer dials exactly this peer and the session authenticates it,
+    # so it must decode as one (go `validRemoteName`).
+    from entity_core.crypto.identity import is_canonical_peer_id
+    if not is_canonical_peer_id(remote):
+        return _error_response(
+            400, "invalid_params", f"remote must be a peer-id: {remote!r} does not decode as one",
         )
     return None
 
@@ -4429,6 +4554,31 @@ class _Transfer:
     error: dict[str, Any] | None = None
 
 
+def _versions_to_admit(
+    ctx: HandlerContext, head: bytes, history: set[bytes],
+) -> list[bytes]:
+    """Every version a reference to ``head`` makes reachable that this
+    prefix's history does not already hold: ``head`` and its ancestors over
+    the version entries held now, breadth-first, stopping at ``history``
+    (go ``versionsToAdmit``). An ancestor not held is not reachable here."""
+    out: list[bytes] = []
+    seen = {head}
+    queue = [head]
+    while queue:
+        cur = queue.pop(0)
+        if cur in history:
+            continue
+        version = _get_version_entity(ctx, cur)
+        if version is None:
+            continue
+        out.append(cur)
+        for parent in version.data.get("parents") or []:
+            if isinstance(parent, (bytes, bytearray)) and bytes(parent) not in seen:
+                seen.add(bytes(parent))
+                queue.append(bytes(parent))
+    return out
+
+
 async def _transfer(
     ctx: HandlerContext,
     params: dict[str, Any],
@@ -4440,8 +4590,8 @@ async def _transfer(
 ) -> _Transfer:
     """The client half of `fetch`, shared by `pull` and client-mode `fetch`:
     the outbound `fetch` (every page when ``all_pages``), then `fetch-entities`
-    rounds until the received head's WHOLE trie is usable, then the
-    remote-tracking reference.
+    rounds until the WHOLE trie of every version the head makes reachable is
+    usable, then the remote-tracking reference.
 
     ⛔ The reference is written only after the whole trie is in (core -L
     Amendment 3 item 2: a reference admits a trie only because the operation
@@ -4473,14 +4623,15 @@ async def _transfer(
         fetch_data["since"] = params["since"]
     if params.get("depth") is not None:
         fetch_data["depth"] = params["depth"]
+    # This prefix's history as it stood before any page lands: "in the local
+    # history" (§3f.4), and where the admission walk below stops.
+    local_history = set(
+        _walk_history(ctx, _version_anchors(ctx, _compute_prefix_hash(ctx, prefix)))
+    )
     fetched, err = await _fetch_every_page(
         ctx, remote, remote_uri, fetch_data,
         ingest=ingest, included_out=out.included, all_pages=all_pages,
-        # Read before any page lands: "in the local history" (§3f.4).
-        local_versions=(
-            set(_walk_history(ctx, _version_anchors(ctx, _compute_prefix_hash(ctx, prefix))))
-            if all_pages else frozenset()
-        ),
+        local_versions=local_history if all_pages else frozenset(),
     )
     if err is not None:
         out.error = err
@@ -4490,13 +4641,11 @@ async def _transfer(
     if not head:
         return out
 
-    version_ent = _get_version_entity(ctx, head)
-    if version_ent is None:
+    if _get_version_entity(ctx, head) is None:
         out.error = _error_response(
             502, "remote_fetch_failed", "remote fetch did not carry its head version entry",
         )
         return out
-    root = version_ent.data.get("root")
 
     # A node the remote names is used only if it was received in this
     # operation or the principal may read it locally; one held here for
@@ -4509,53 +4658,61 @@ async def _transfer(
             return True
         return h in (leaves if leaf else nodes)
 
-    for round_no in range(1, PULL_MAX_ROUNDS + 1):
-        missing = _collect_missing_pull_hashes(cs, root, admitted)
-        if not missing:
-            break
-        fe_data = {"prefix": remote_query_prefix, "snapshot": root, "hashes": missing}
-        try:
-            fe_resp = await ctx.execute(
-                remote_uri, "fetch-entities",
-                {"type": "system/revision/fetch-entities-params", "data": fe_data},
-            )
-        except Exception as e:
-            out.error = _error_response(
-                502, "remote_fetch_failed", f"revision/fetch-entities on {remote}: {e}",
-            )
-            return out
-        if fe_resp is None or fe_resp.status >= 400:
-            status = fe_resp.status if fe_resp else 0
-            out.error = _error_response(
-                502, "remote_fetch_failed",
-                f"revision/fetch-entities on {remote}: status={status}",
-            )
-            return out
-        fe_result = fe_resp.result if isinstance(fe_resp.result, dict) else {}
-        if fe_result.get("type") != "system/envelope":
-            out.error = _error_response(
-                502, "remote_fetch_failed",
-                f"revision/fetch-entities on {remote}: unexpected result "
-                f"type {fe_result.get('type')!r}",
-            )
-            return out
-        if ingest(fe_result.get("data", {}).get("included") or {}) == 0:
-            # 2xx and nothing new: the remote does not hold what its own
-            # version names, or refuses the hashes. Merging, or pointing a
-            # reference, now would advance onto a version whose trie is not
-            # here.
-            out.error = _error_response(
-                502, "incomplete_fetch",
-                f"round {round_no}: {len(missing)} entities still missing, "
-                "remote returned none new",
-            )
-            return out
-    else:
-        out.error = _error_response(
+    async def make_whole(root: Any) -> dict[str, Any] | None:
+        for round_no in range(1, PULL_MAX_ROUNDS + 1):
+            missing = _collect_missing_pull_hashes(cs, root, admitted)
+            if not missing:
+                return None
+            fe_data = {"prefix": remote_query_prefix, "snapshot": root, "hashes": missing}
+            try:
+                fe_resp = await ctx.execute(
+                    remote_uri, "fetch-entities",
+                    {"type": "system/revision/fetch-entities-params", "data": fe_data},
+                )
+            except Exception as e:
+                return _error_response(
+                    502, "remote_fetch_failed", f"revision/fetch-entities on {remote}: {e}",
+                )
+            if fe_resp is None or fe_resp.status >= 400:
+                status = fe_resp.status if fe_resp else 0
+                return _error_response(
+                    502, "remote_fetch_failed",
+                    f"revision/fetch-entities on {remote}: status={status}",
+                )
+            fe_result = fe_resp.result if isinstance(fe_resp.result, dict) else {}
+            if fe_result.get("type") != "system/envelope":
+                return _error_response(
+                    502, "remote_fetch_failed",
+                    f"revision/fetch-entities on {remote}: unexpected result "
+                    f"type {fe_result.get('type')!r}",
+                )
+            if ingest(fe_result.get("data", {}).get("included") or {}) == 0:
+                # 2xx and nothing new: the remote does not hold what its own
+                # version names, or refuses the hashes. Merging, or pointing a
+                # reference, now would advance onto a version whose trie is
+                # not here.
+                return _error_response(
+                    502, "incomplete_fetch",
+                    f"round {round_no}: {len(missing)} entities still missing, "
+                    "remote returned none new",
+                )
+        return _error_response(
             502, "incomplete_fetch",
             f"after {PULL_MAX_ROUNDS} rounds the remote head's trie is still incomplete",
         )
-        return out
+
+    # ⛔ The trie of EVERY version the reference makes reachable is admitted,
+    # ancestors included (A-67 Amendment 2 §14.1; core -L Amendment 5 item 1).
+    # It walked only the head's: a remote could name, in a parent version, a
+    # root held here for another principal, and the reference then made that
+    # parent readable (P-25c-2). The walk follows parent links over the
+    # version entries held now and stops at this prefix's own history.
+    for version_hash in _versions_to_admit(ctx, head, local_history):
+        root = _get_version_entity(ctx, version_hash).data.get("root")
+        err = await make_whole(root)
+        if err is not None:
+            out.error = err
+            return out
 
     # The remote-tracking reference (A-67 §13.1, the `fetch` row; §9.5's
     # table), under the handler grant, now that the whole trie is in.

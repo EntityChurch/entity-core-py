@@ -406,8 +406,13 @@ def after_peer(p: str) -> str:
 
     ``/{seg}/rest`` → ``rest``; a path of one segment has nothing after it,
     ``""``; bare ``*`` matches everything and is returned unchanged.
+
+    ``/*`` is one segment, but it is a pattern for every path of every peer,
+    so what follows its peer is every path: ``*`` (-M Amendment 1). Returned
+    as ``""`` it made ``/*`` disjoint from ``/*/secret/*``, and an exclude of
+    the second under a grant of the first was skipped.
     """
-    if p == "*":
+    if p == "*" or p == "/*":
         return "*"
     second_slash = p.find("/", 1)
     if second_slash < 0:

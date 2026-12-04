@@ -62,6 +62,7 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
+from tests.peer_ids import fixture_peer_id
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = sorted((ROOT / "packages").glob("*/src/**/*.py"))
@@ -461,7 +462,7 @@ class TestH13:
         ("tag", {"prefix": "test/", "action": "create", "name": "t"}),
         ("resolve", {"prefix": "test/", "path": "doc", "resolved": "V1"}),
         ("push", {"prefix": "test/", "remote": "origin"}),
-        ("pull", {"prefix": "test/", "remote": "test-peer"}),
+        ("pull", {"prefix": "test/", "remote": fixture_peer_id("dispatch-origin-pull-remote")}),
         ("config", {"name": "c", "action": "set", "config": {"prefix": "test/"}}),
         ("merge-config", {"scope": "path", "name": "doc", "action": "set",
                           "config": {"pattern": "doc", "strategy": "source-wins"}}),

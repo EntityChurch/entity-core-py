@@ -42,6 +42,9 @@ from entity_handlers.root_tracker import (
     TRACKING_CONFIG_TYPE,
     RootTrackerExtension,
 )
+from tests.peer_ids import fixture_peer_id
+
+REMOTE_PEER = fixture_peer_id("revision_h9_h11_h12-remote-peer")
 
 PERMISSIVE = {
     "grants": [{
@@ -403,7 +406,7 @@ class TestPullReadsEveryPage:
 
     @pytest.mark.asyncio
     async def test_a_long_history_fast_forwards_like_a_short_one(self):
-        remote_emit, remote_ctx = _peer("remote-peer")
+        remote_emit, remote_ctx = _peer(REMOTE_PEER)
         follower_emit, follower_ctx = _peer("follower")
         calls: list[str] = []
 
@@ -417,7 +420,7 @@ class TestPullReadsEveryPage:
         remote_emit.emit("data/a.txt", Entity(type="test/file", data={"n": 0}))
         await revision_handler("system/revision", "commit", {"data": {"prefix": ""}}, remote_ctx)
         r = await revision_handler(
-            "system/revision", "pull", {"data": {"prefix": "", "remote": "remote-peer"}},
+            "system/revision", "pull", {"data": {"prefix": "", "remote": REMOTE_PEER}},
             follower_ctx,
         )
         assert r["status"] == 200, r
@@ -432,7 +435,7 @@ class TestPullReadsEveryPage:
         calls.clear()
         r = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "remote-peer", "depth": 2}}, follower_ctx,
+            {"data": {"prefix": "", "remote": REMOTE_PEER, "depth": 2}}, follower_ctx,
         )
 
         assert r["status"] == 200, r
@@ -445,7 +448,7 @@ class TestPullReadsEveryPage:
 
     @pytest.mark.asyncio
     async def test_a_history_of_exactly_depth_versions_has_no_more(self):
-        remote_emit, remote_ctx = _peer("remote-peer")
+        remote_emit, remote_ctx = _peer(REMOTE_PEER)
         for n in range(2):
             remote_emit.emit("data/a.txt", Entity(type="test/file", data={"n": n}))
             await revision_handler(

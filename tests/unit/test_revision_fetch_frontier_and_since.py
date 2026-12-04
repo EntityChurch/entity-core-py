@@ -34,6 +34,9 @@ from entity_handlers.revision import (
     revision_handler,
     sorted_parents,
 )
+from tests.peer_ids import fixture_peer_id
+
+REMOTE_PEER = fixture_peer_id("revision_fetch_frontier_and_since-remote-peer")
 
 OPEN = {"grants": [{
     "handlers": {"include": ["*"]},
@@ -58,8 +61,8 @@ def _ctx(emit: EmitPathway, peer_id: str) -> HandlerContext:
 
 class History:
     def __init__(self) -> None:
-        self.emit = EmitPathway(ContentStore(), EntityTree("remote-peer"))
-        self.ctx = _ctx(self.emit, "remote-peer")
+        self.emit = EmitPathway(ContentStore(), EntityTree(REMOTE_PEER))
+        self.ctx = _ctx(self.emit, REMOTE_PEER)
         cs = self.emit.content_store
         doc = cs.put(Entity(type="test/file", data={"n": 0}))
         root = build_trie([("doc", doc)], cs)
@@ -177,7 +180,7 @@ class TestPullDrivesTheFrontier:
         ctx, sent = self._follower(hist)
         r = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "remote-peer", "depth": 2}}, ctx,
+            {"data": {"prefix": "", "remote": REMOTE_PEER, "depth": 2}}, ctx,
         )
         assert r["status"] == 200, r
         assert len(sent) > 1 and "frontier" not in sent[0]
@@ -192,7 +195,7 @@ class TestPullDrivesTheFrontier:
         ctx, sent = self._follower(hist, rewrite=lambda d: {k: v for k, v in d.items() if k != "frontier"})
         r = await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": "remote-peer", "depth": 2}}, ctx,
+            {"data": {"prefix": "", "remote": REMOTE_PEER, "depth": 2}}, ctx,
         )
         assert (r["status"], r["result"]["data"]["code"]) == (502, "incomplete_fetch"), r
         assert len(sent) == 2, "the second page added nothing and ended the pull"

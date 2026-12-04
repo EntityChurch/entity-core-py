@@ -63,6 +63,25 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
 
+**A history serves and admits only what its principal may read, and every binding a version operation writes is the caller's to `put` (`-L` Amendment 5, `PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ` Amendment 2 §14.1, EXTENSION-REVISION §9.5, `-M` Amendment 1, ROLE 2.10):**
+
+- **A root wildcard's exclude binds.** A grant of `/*` except `/*/secret/*` no longer admits the pattern `/*`
+  (`after_peer("/*")` is `*`).
+- **A trie node is served only to a principal who may read every binding beneath it.** A node mixing readable and
+  unreadable bindings is answered as not held. A partial reader can no longer follow a whole history by transfer.
+- **`pull` and client-mode `fetch` admit the trie of every version the new reference reaches**, ancestors included,
+  before writing it. A transfer that cannot complete an ancestor's trie writes nothing and answers
+  `502 incomplete_fetch`.
+- ⚠ **Breaking: client-mode `fetch` is authorized as `pull`**, and is refused `403` before any outbound act under a
+  `fetch`-only grant. **`remote` on `pull` and `fetch` must be a peer id**, and `400 invalid_params` otherwise.
+- ⚠ **Breaking: merge, pull, checkout, cherry-pick and revert need `put` on every path they write**, in the tree's frame.
+  If one path is denied, the whole operation fails with `403 capability_denied` before head or any binding moves. A path
+  the operation leaves as it is needs no `put`.
+- **A pull's merge step is checked as `pull`.** A pull-only grant merges; it was refused the first time there was
+  anything to merge.
+- **`unassign` writes the token's revocation marker before it removes the assignment.** A failed marker write now
+  leaves the assignment and its linkage entity in place for the next `unassign`.
+
 **A subscription delivers under the subscriber's deliver token, and the inbox's peer judges it (EXTENSION-SUBSCRIPTION 3.23):**
 
 - **`subscribe` checks where the deliver token came from, not what it covers.** The peer the delivery uri names must

@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-24 · public: v0.8.0 (master)_
+_Updated: 2026-11-25 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -49,6 +49,23 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A history serves only what its reader may read, and a version operation writes only what its caller may put (2026-11-25)
+
+The last fixes before the tag. Each was found by another implementation reading this one's source, and none was
+visible to the frozen conformance set:
+
+- a root-wildcard grant (`/*`) with an exclude now refuses the pattern that spans the exclude;
+- a revision trie node is served only to a principal who may read every binding under it;
+- a `pull` or client-mode `fetch` admits the tries of every version the new reference reaches, ancestors included;
+- client-mode `fetch` is authorized as `pull`, and a remote must be a peer id;
+- merge, pull, checkout, cherry-pick and revert check `put` on every path they write, and fail whole before anything
+  moves;
+- a pull's merge step is authorized as the pull;
+- `unassign` writes the revocation marker before it removes the assignment.
+
+The containerized suite is green: 6762 passed, 81 expected skips. The cross-implementation re-run is the next
+measurement.
 
 ## A subscription delivers under its deliver token, a replaced handshake token is revoked, and a peer builds only on roots it computed (2026-11-24)
 
