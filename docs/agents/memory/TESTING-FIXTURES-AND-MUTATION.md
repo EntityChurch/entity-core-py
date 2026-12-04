@@ -10,6 +10,62 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **TWENTY ROWS THAT ALL STUB THE SAME SEAM ARE ONE ROW — AND IT IS A ROW ABOUT THE STUB.**
+  *2026-10-19, PASS 7's five route/relay reds. Enforcement point:
+  `tests/integration/test_route.py`'s last five rows (the real gate, the real producer, the real
+  refusal) plus
+  `tests/unit/test_a_sub_dispatching_builtin_declares_its_authority.py`.*
+  `tests/integration/test_route.py` had **twenty** rows for RELAY §3.1.1's intermediate hop and
+  its file header says why: *"capturing the outbound forward via a recording dispatcher."* Every
+  one of them therefore asserted what the handler *passed to* `ctx.execute` — the popped route,
+  the rewritten `next_hop`, the opaque inner — and **not one could observe what `ctx.execute`
+  did**, which was refuse the dispatch `403` before the dial, because `system/relay` declared an
+  empty own grant. Five cohort rows saw it the first time a second peer existed.
+  ⛔ **The count is what makes this worth an entry.** One stubbed row is a known trade; twenty
+  reads as thorough coverage of the hop, and the depth of the file is what stopped anyone asking
+  whether the seam under all of them was ever driven. **Coverage of a seam's INPUTS is not
+  coverage of the seam.**
+  ⚠ **And a stub is not fixed by making it faithful once.** The repair here is two-sided: rows
+  that drive the real collaborator for the properties that live in it, and a **producer pin** for
+  the stub's own shape (below), so the remaining stubbed rows cannot drift.
+  ⭐ **The cheap general move is to ask, per stubbed seam, *what does the real one do that this
+  cannot?*** Here the answer was *"refuse"* — a whole outcome class the fake had no
+  representation for.
+
+- ⭐⭐ **A STUB ONE FIELD SHORT OF ITS PRODUCER DEFINES AWAY THE DISCRIMINATOR, AND THE CODE THEN
+  CANNOT TELL THE TWO CAUSES APART EITHER.**
+  *2026-10-19, srcr5. Enforcement point:
+  `tests/integration/test_route.py::test_remote_execute_transport_failure_carries_bad_gateway`
+  — the stub is now pinned against `Peer._remote_execute`.*
+  srcr5's fixture built a transport failure as
+  `ExecuteResult(status=502, error="Remote execute failed: no route to peer")`. The real producer
+  sets a third field on all three of its transport-failure returns: `code="bad_gateway"`. That
+  field is **the entire discriminator** between *"the next hop is unreachable"* and *"our own
+  PD-2 gate refused this dispatch"* — both are `not ok`, both are bodyless, and only one carries
+  a code.
+  ⛔ **So the handler was written against the stub's world, where the two are indistinguishable,
+  and it treated them as one thing**: a refusal took §6.2.1's fallback and this peer answered
+  `200 queued-fallback` for a hop it was never authorized to make. **A fixture missing a field
+  does not merely fail to test that field — it teaches the code that the field does not exist.**
+  ⭐ **The rule: a hand-built stand-in for a real return value is asserted against the real
+  producer, in a row of its own.** It is two lines, it names the producer, and it is what stops
+  *"the shape I remembered"* from becoming the shape the code is designed for.
+
+- ⭐ **SECOND SHAPE OF *"A GREEN ROW WHOSE GREEN COMES FROM SOMEWHERE ELSE"* — AND THIS TIME IT
+  CAME FROM THE DEFECT ITSELF.** ***RATIFIED 2026-10-19.***
+  *Enforcement point: the same srcr5 row, now reaching the fallback on the transport code rather
+  than on any failure.*
+  The first instance (2026-10-14) was a row that passed *because another rule* happened to catch
+  it. This one is worse: `relay_source_route.srcr5` — *"unreachable intermediate → §6.2.1
+  fallback"* — **passed only because of the bug.** Its stranger next hop produced a PD-2
+  `403`, the handler misread the refusal as unreachability, and the fallback fired. Remove the
+  defect without care and the row goes red for the right reason, which is exactly what happened
+  mid-fix.
+  ⚠ **So a row that must keep passing across a fix is a constraint on the fix, not a
+  reassurance.** The question to ask of every still-green row beside a defect is *does its green
+  depend on what I am about to delete?* Here it did, and the answer was to make unreachability
+  establishable on its own evidence (the transport's code) instead of by elimination.
+
 - ⭐⭐ **A ROW THAT DRIVES ONE GRANT CANNOT SEE *WHERE IN THE CHAIN* ITS ANSWER CAME FROM. TO
   PIN AN ORDERING, DRIVE TWO SCOPES WHOSE ANSWERS DIFFER.**
   *2026-10-19, post-`0.8.3.29` D-16. Enforcement point:

@@ -83,6 +83,37 @@ def _g(
     )
 
 
+def _g_at_any_peer(
+    handlers: list[str],
+    operations: list[str],
+    resources: list[str],
+) -> Grant:
+    """One grant entry **carrying `peers: ["*"]`** — a declared cross-peer reach.
+
+    ⚠ **Read `_g`'s warning first: omitting `peers` is the default and is
+    what bounds every other entry in this file to the local peer.** This
+    constructor is its deliberate opposite and there is exactly one caller.
+
+    §3.6 names `peers: ["*"]` as the spelling for *"full cross-peer
+    coverage"*, and §5.2 Dimension 4's own note says what the absent-field
+    default is there to stop: *"an unscoped grant authorizing an outbound
+    sub-dispatch at a peer it was never scoped to."* **The operative word is
+    unscoped.** S-15's rule is that a handler receives exactly the scope it
+    *declares*; a handler whose function is to dispatch at a peer it is
+    handed has to declare that, and the declaration is signed and readable.
+
+    The bound on such a grant is therefore Dimensions 1-2, which stay
+    narrow: one handler pattern, one operation. It is **not** a licence to
+    reach anything else at those peers.
+    """
+    return Grant.create(
+        handlers=handlers,
+        operations=operations,
+        resources=resources,
+        peers=["*"],
+    )
+
+
 #: Everything a caller may be authorized to reach. Used as a **serve bound**
 #: only — never as an own grant — for the handlers whose job is to serve a
 #: path the caller names. The caller's own capability is the real bound; this
@@ -248,6 +279,32 @@ _declare(
            "network-lifecycle rows.",
 )
 _declare(
+    "system/relay",
+    own=[_g_at_any_peer(["system/relay"], ["forward"], ["/*/*"])],
+    reason="⛔ **RELAY HAS TWO HOPS AND THIS ENTRY USED TO DESCRIBE ONE OF "
+           "THEM.** It read *\"the terminal hop re-enters the destination's "
+           "own inbound EXECUTE entrypoint; it authors nothing\"* — true, and "
+           "the whole reason an empty grant looked right. The **intermediate** "
+           "hop (§3.1.1) authors a NEW `forward-request` EXECUTE naming the "
+           "next relay and sends it with `ctx.execute`, so §1.4 PD-2 reads "
+           "this grant as the authority for it, on all four dimensions. With "
+           "none, every intermediate hop was refused `403` before the dial.\n"
+           "        ⚠ **It is the one built-in here that declares `peers`, "
+           "because its function is dispatch at a peer it is HANDED** — the "
+           "next hop comes from the source route, the route table or the "
+           "caller, and no scope written at build time can enumerate them. "
+           "Dimensions 1-2 are what bound it: `system/relay`, `forward`, and "
+           "nothing else, at any peer. The abuse bound is where RELAY §5.2 "
+           "puts it — *\"each relay in `route` independently enforces "
+           "`relay-forward`\"* — i.e. at the NEXT hop's inbound check, not at "
+           "our Dimension 4.\n"
+           "        ⭐ **No local test could see this and five cohort rows "
+           "could.** Every in-tree row for the intermediate hop stubs "
+           "`ctx.execute`, so all of them scored the stub; PASS 7 drives a "
+           "real second peer. A stub dispatcher cannot be evidence about the "
+           "dispatcher.",
+)
+_declare(
     "system/continuation", serves=True,
     own=[_g(["*"], ["*"], ["/*/*"])],
     reason="⚠ **The whole space, and the reason is a reading only go holds "
@@ -284,8 +341,8 @@ for _pattern, _why in (
     ("system/attestation", "pure over the entity and signatures it is handed: it reaches no path of its own."),
     ("system/registry", "writes its own subtree directly."),
     ("system/discovery", "announce and browse act on its own subtree; it makes no sub-dispatch and serves no caller-named path under its own grant."),
-    ("system/relay", "the terminal hop re-enters the destination's own "
-                     "inbound EXECUTE entrypoint; it authors nothing."),
+    # `system/relay` is declared below, not here — the reason it sat in this
+    # list was true of ONE of its two hops. See its entry.
     # `system/network` is declared below, not here — it is the one built-in
     # at this seat that reads its own grant in BOTH of go's senses at once.
     ("system/quorum", "pure over the votes it is handed: it reaches no path and dispatches nothing."),

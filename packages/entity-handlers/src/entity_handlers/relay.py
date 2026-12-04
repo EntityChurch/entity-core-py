@@ -998,6 +998,45 @@ async def _handle_forward(
             {"status": "forwarded", "next_hop": next, "stored_at": None},
         )
 
+    # ⛔ **A REFUSAL IS NOT AN UNREACHABLE HOP, AND THIS IS WHERE THEY WERE
+    # THE SAME THING.** The predicate above answers *"did the next hop
+    # answer?"*, and a dispatch refused by our OWN §1.4 PD-2 gate never
+    # reached a hop to answer — it is bodyless and not-ok exactly like a dead
+    # socket. Everything below is §6.2.1's fallback, so a locally-refused
+    # forward fell into it and this peer answered `200 queued-fallback`:
+    # **a delivery claimed as queued for a hop we were not authorized to
+    # make.** The caller cannot see the difference, and neither could we.
+    #
+    # §6.2.1 is conditioned on the DESTINATION (or hop) being unreachable, and
+    # unreachability is a transport fact. `_remote_execute` reports it as the
+    # §3.3 default for an upstream failure — `502`/`bad_gateway`, no body
+    # (Y-1) — which is the mirror of go's `errors.Is(err,
+    # ErrDestinationUnreachable)`: go reaches the fallback on that one error
+    # and answers `500 internal_error` for every other dispatcher failure.
+    #
+    # So the fallback is gated on the transport's own code, and an
+    # authorization refusal takes RELAY §5.2's stated answer instead —
+    # *"a mid-route relay without the grant → `capability_denied`/403 at that
+    # hop; the route does not complete"*. We are that hop, and we know it
+    # before the dial rather than after.
+    if result.code == "capability_denied" or result.status == 403:
+        return _error(
+            403,
+            "capability_denied",
+            f"not authorized to forward to next hop {next} (§5.2 per-hop "
+            f"authority; §1.4 PD-2 refused the dispatch before it left): "
+            f"{result.error}",
+        )
+    if not (result.status == 502 and result.code == "bad_gateway"):
+        # Any other bodyless failure is this relay's own, not the hop's. §3.3
+        # gives RELAY no code for it, so it takes the default — the same arm
+        # go lands on for a non-unreachable dispatcher error.
+        return _error(
+            500,
+            "internal_error",
+            f"forward to next hop {next} failed: {result.error}",
+        )
+
     # Unreachable intermediate `next` → §6.2.1 Mode-S fallback (srcr5), the same
     # codepath as the terminal-unreachable case. The fallback namespace is the
     # ultimate `destination` (NOT the unreachable hop): the destination polls

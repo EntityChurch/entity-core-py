@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-19 at `5705 passed, 78 skipped in 142.05s`, 0 failures.** The skips are
+measured 2026-10-19 at `5714 passed, 78 skipped in 135.72s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,104 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## PASS 7's six are closed, and five of them were one line of ours (2026-10-19)
+
+**No packet asked for this.** The six multi-peer failures this repo has carried as *"ours, and
+the next protocol-facing work here"* since the pass was added are closed. **Pass 7 is
+`201 · 196 P · 1 W · 0 F · 4 S` — zero failures, where every previous round carried six.**
+
+*(This file publishes, so it cites no internal commit — [ADR-0012] Am. 1. The shas are on the
+internal trackers.)*
+
+### Five of the six were one declaration, and its reason was true
+
+`system/relay` declared an **empty** own grant, with the reason *"the terminal hop re-enters
+the destination's own inbound EXECUTE entrypoint; it authors nothing."* Every word of that is
+correct, and it is about **one of the handler's two hops.** The *intermediate* hop authors a
+new `forward-request` EXECUTE naming the next relay and sends it as a sub-dispatch, so the
+outbound authorization gate reads that grant as the authority for it — and an empty grant
+supplies the handler, operation and resource dimensions with nothing. **Every intermediate
+hop was refused before the dial**, table-resolved and source-routed alike, for as long as the
+no-default-self-grant rule has been built here.
+
+It is the one built-in that declares the peer dimension, because its function is dispatch at a
+peer it is **handed**: the next hop comes from the source route, the route table or the
+caller, and no scope written at build time can enumerate them. What bounds it is the other two
+dimensions — one handler pattern, one operation — and the next hop's own per-hop check, which
+is where the specification puts the abuse bound.
+
+### ⛔ And the refusal was shaped exactly like a dead socket
+
+The handler could not tell its own refusal from an unreachable hop. Both are not-ok and
+bodyless, and the gate's denial carried **no code at all** — so the offline-delivery fallback
+swallowed it and this peer answered **`200 queued-fallback`: a delivery claimed as queued for
+a hop it was never authorized to make.** Fixed at the producer rather than the reader: the
+denial carries its code, the fallback is conditioned on the transport's own `502 bad_gateway`
+(positive evidence, not *"everything that is not success"*), a refused hop answers `403
+capability_denied`, and any other dispatch failure answers `500 internal_error`.
+
+⚠ **One still-green row was green BECAUSE of the defect.** The *unreachable-intermediate*
+row passed only because its refusal was misread as unreachability; it went red mid-fix, for
+the right reason. **A row that must survive a fix is a constraint on the fix, not a
+reassurance.**
+
+### The sixth was an answer, not a binding
+
+The registry forged-signature row reported that this peer *"BOUND a stranger's signature at
+the destination's slot."* **Nothing was mis-bound.** The slot was already derived from the
+signature's resolved signer rather than from the path, so the signature landed at the
+stranger's own slot where a resolver reading the destination's slot never finds it — the
+security property held and every local row stayed green. **What was wrong is the answer:
+`200`, for a `put` at a path that stayed empty**, with the real path in a result field nobody
+reads. One slot exists per (signer, target), so a write naming another is a request the
+operation cannot perform, and the honest answer is a refusal.
+
+### ⛔ Why no local test could see any of it
+
+**Twenty rows covered the intermediate hop and every one of them stubbed the dispatcher.**
+The file says so in its own header. So all twenty asserted what the handler *passed to* the
+sub-dispatch — the popped route, the rewritten next hop, the opaque inner — and not one could
+observe what the sub-dispatch *did*. **Coverage of a seam's inputs is not coverage of the
+seam**, and the depth of the file is what stopped anyone asking.
+
+⚠ **And the stub was one field short of its producer.** It built the transport failure without
+the code field — which is precisely the discriminator between an unreachable hop and a refused
+dispatch. **A fixture missing a field does not merely fail to test it; it teaches the code
+that the field does not exist.** The stub is now pinned against the real producer.
+
+### Measured
+
+- **`make test`: `5714 passed, 78 skipped`**, exit 0 (+9 rows). Ruff delta **0** (725,
+  per-rule identical).
+- **Cohort gate**, all ten passes: pass 1 `1797 · 1781 P · 15 W · 0 F · 1 S`; pass 1b
+  `907 · 782 P · 11 W · 0 F · 114 profile-keyed S`; passes 2, 3, 4 and 6 (`plain`) all `0 F`;
+  **pass 7 `201 · 196 P · 1 W · 0 F · 4 S`**. **Eight of ten ran and exited 0.**
+- ⚠ **Pass 7 still exits non-zero, and it is not a failure of this peer**: three role-stage
+  rows skip because they need a cohort whose peers do **not** grant unknown peers open access,
+  and the harness does not arm that posture — its own comment says the skip should fail the
+  pass until the cohort is built without it. Quote pass 7 as **`0 F` with three posture
+  skips**, never as exit 0.
+- Each of the four fixes was verified by reverting it; each reddens exactly its own row.
+
+### The ratchet
+
+The declaration class now has an enforcement point rather than an entry: a built-in whose
+module makes a bare sub-dispatch while declaring no authority is a contradiction findable
+without running a peer, and the pattern-to-module mapping is read off a built peer's registry
+so a handler cannot drift out of coverage. **A correction also landed in memory**: the
+standing note telling the next session not to attribute a multi-peer forged-signature red to
+this peer was wrong, and it held a real defect out of scope for four days — *two rows in one
+category share a fixture, not a cause.*
+
+### Still open
+
+- **The intermittent `published_root` content-get row** did not fire in this gate run either.
+  **Not fixed — unreproduced**, and still unexplained. It is now the only unexplained item here.
+- **The `bisync_a_to_b` warning** is unchanged and pre-existing (bisected at the sibling's end
+  against their own tree).
+- **The three role-stage skips** need a cohort without open access, which is the harness's to
+  arm.
 
 ## post-`0.8.3.29` DRAFT 1 is built, `plain` is green, and F160 had an eighth site (2026-10-19)
 

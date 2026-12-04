@@ -240,3 +240,108 @@ def test_set_reclaiming_reserved_has_exactly_the_s10_callers():
         "every use of the reservation's escape hatch outside S-10's bind "
         f"path is a hole in the grow-only set: {offenders}"
     )
+
+
+# ===========================================================================
+# The slot the CALLER names (S-10 × §4658), at the `tree:put` boundary
+#
+# Everything above drives `bind_verified_signature`, which derives the slot
+# and therefore cannot disagree with one. The disagreement is only
+# representable one level up, where a caller names a path — and there this
+# peer bound at the derived slot and answered `200`, i.e. reported success
+# for a path that stayed empty. Measured by go's `odr3`.
+# ===========================================================================
+
+
+async def _tree_put_signature(peer, path, signature, identity):
+    """Drive `system/tree:put` of `signature` at `path`, carrying `identity`
+    in `included` so the peer can resolve the signer (S-10: verify first)."""
+    from entity_core.handlers.context import HandlerContext
+
+    blanket = {
+        "grants": [{
+            "handlers": {"include": ["*"]},
+            "resources": {"include": ["*"]},
+            "operations": {"include": ["*"]},
+        }]
+    }
+    ctx = HandlerContext(
+        local_peer_id=peer.keypair.peer_id,
+        remote_peer_id=peer.keypair.peer_id,
+        handler_grant=blanket,
+        caller_capability=blanket,
+        emit_pathway=peer.emit_pathway,
+        handler_pattern="system/tree",
+        included={identity.compute_hash(): identity.to_dict()},
+    )
+    handler = peer.handlers.find_handler("system/tree")
+    return await handler(
+        f"system/tree/{path.lstrip('/')}", "put",
+        {"data": {"path": path, "entity": signature.to_dict()}},
+        ctx,
+    )
+
+
+def _stranger_signature_over(target):
+    """A stranger's VALID signature over `target` — the forgery S-10 leaves
+    an attacker, who needs no key of the destination's to make one."""
+    stranger = Keypair.from_seed(b"s" * 32)
+    identity = create_identity_entity(stranger)
+    signature = create_signature_entity(
+        stranger, target_hash=target, signer_identity_hash=identity.compute_hash(),
+    )
+    return stranger, identity, signature
+
+
+import pytest  # noqa: E402  (the rows below are the file's only async ones)
+
+
+@pytest.mark.asyncio
+async def test_a_strangers_signature_is_refused_at_another_peers_slot():
+    """⛔ **The forged-redirection half.** A stranger's valid signature over a
+    target, filed at the DESTINATION's slot, must be refused — it binds only
+    at its signer's. This peer bound it (at the signer's slot, correctly) and
+    answered `200`, so the caller was told a write succeeded at a path that
+    holds nothing.
+    """
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    destination = Keypair.from_seed(b"d" * 32)
+    _stranger, identity, signature = _stranger_signature_over(TARGET)
+
+    res = await _tree_put_signature(
+        peer, invariant_signature_path(destination.peer_id, TARGET),
+        signature, identity,
+    )
+
+    assert res["status"] == 403, res
+    assert res["result"]["data"]["code"] == "permission_denied"
+    # And nothing was bound under the path's spelling.
+    tree = peer.emit_pathway.entity_tree
+    assert tree.get(tree.normalize_uri(
+        invariant_signature_path(destination.peer_id, TARGET),
+    )) is None
+
+
+@pytest.mark.asyncio
+async def test_the_same_signature_binds_at_its_own_slot():
+    """The admitted twin (F165): the refusal above is about the SLOT, not
+    about the signature, so the identical bytes at the signer's own slot bind.
+
+    Without this row the check above is satisfied by a peer that refuses
+    every signature write, which is the failure mode a refusal-only row
+    cannot see.
+    """
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    stranger, identity, signature = _stranger_signature_over(TARGET)
+    path = invariant_signature_path(stranger.peer_id, TARGET)
+
+    res = await _tree_put_signature(peer, path, signature, identity)
+
+    assert res["status"] == 200, res
+    assert res["result"]["data"]["status"] == "bound"
+    tree = peer.emit_pathway.entity_tree
+    assert tree.get(tree.normalize_uri(path)) == signature.compute_hash()

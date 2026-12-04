@@ -9350,6 +9350,21 @@ class Peer:
                 )
                 return ExecuteResult(
                     status=outbound_denied.status,
+                    # ⭐ **§3.3's 403 row: a coverage check that RAN and
+                    # DENIED is `capability_denied`** — which is exactly what
+                    # this gate is. This site returned a bare status and a
+                    # prose message, i.e. the shape `ExecuteResult.code` was
+                    # added for (arch `2026-10-01-d` §4.3) and then not given
+                    # to the one caller that most needs it.
+                    #
+                    # ⛔ **Without it a REFUSAL and a TRANSPORT FAILURE were
+                    # the same object in process**: both non-ok, both
+                    # bodyless, both `code=None`. `system/relay` read that
+                    # pair as *"next hop unreachable"* and answered `200
+                    # queued-fallback` — a delivery it claimed to have queued
+                    # for a hop it was never authorized to make. A caller
+                    # cannot discriminate what the producer did not say.
+                    code="capability_denied",
                     error=outbound_denied.message,
                 )
             return await self._remote_execute(

@@ -210,8 +210,21 @@ async def test_srcr5_intermediate_unreachable_falls_back_to_mode_s(peer):
     )
     # Transport failure: bodyless 502 (no result dict) — what the remote
     # dispatch returns when it can't dial / has no route to the next hop.
+    #
+    # ⛔ **`code` is NOT decoration here, and this stub omitted it.** The real
+    # producer (`Peer._remote_execute`) sets `code="bad_gateway"` on all three
+    # of its transport-failure returns (Y-1), and `code` is what tells an
+    # unreachable hop from a dispatch our OWN PD-2 gate refused — which is
+    # also bodyless and also not-ok. A stub one field short of its producer
+    # made the two indistinguishable *in the test*, which is how the handler
+    # came to treat them as one thing and answer `queued-fallback` to a
+    # refusal. Pinned against the producer by
+    # `test_remote_execute_transport_failure_carries_bad_gateway`.
     disp, calls = _recording_dispatcher(
-        ExecuteResult(status=502, error="Remote execute failed: no route to peer")
+        ExecuteResult(
+            status=502, code="bad_gateway",
+            error="Remote execute failed: no route to peer",
+        )
     )
     res = await _forward(peer, fr, included=included, dispatcher=disp)
     assert res["status"] == 200
@@ -471,3 +484,131 @@ def test_route_entity_omitempty_shape():
     assert r3.data == {
         "match": "Q", "action": "forward", "via": "V", "metric": 3, "expires_at": 99,
     }
+
+
+# ===========================================================================
+# The intermediate hop's own authority (§1.4 PD-2 × RELAY §3.1.1)
+#
+# ⛔ **Everything above captures the outbound forward with a RECORDING
+# DISPATCHER, so not one row in this file could see the defect PASS 7 found:
+# `system/relay` declared an EMPTY own grant, so the real gate refused every
+# intermediate hop `403` before the dial — and the handler read that refusal
+# as an unreachable hop and answered `200 queued-fallback`.** A stub
+# dispatcher cannot be evidence about the dispatcher. These rows drive the
+# real gate and the real producer instead.
+# ===========================================================================
+
+
+def test_relay_grant_authorizes_the_intermediate_hop_at_a_foreign_peer(peer):
+    """§1.4 PD-2 with `system/relay`'s REAL declared grant: a `forward` on
+    `system/relay` in another peer's namespace is authorized.
+
+    The intermediate hop authors a new forward-request EXECUTE naming the next
+    relay (§3.1.1), so the gate reads this grant on all four dimensions. An
+    empty grant supplies Dimensions 1-3 with nothing and the hop never leaves.
+    """
+    grant = peer._get_handler_grant("system/relay")
+    assert grant is not None, "system/relay has no validated own grant"
+    denial = peer._authorize_outbound_sub_dispatch(
+        f"entity://{_peer_id()}/system/relay",
+        "forward",
+        grant,
+        resource_targets=["system/relay"],
+        dispatch_capability_entity=None,
+        dispatch_capability_chain=None,
+    )
+    assert denial is None, (
+        f"the intermediate hop is refused before it leaves the peer: "
+        f"{denial.status if denial else ''} "
+        f"{denial.message if denial else ''}"
+    )
+
+
+def test_relay_grant_does_not_reach_anything_else_at_a_foreign_peer(peer):
+    """The teeth for the row above: the declared `peers: ["*"]` is bounded by
+    Dimensions 1-2, so the same grant authorizes NOTHING else at that peer.
+
+    Without this, handing the relay a blanket grant would pass the row above
+    for the wrong reason — and a blanket is what S-15 deleted.
+    """
+    grant = peer._get_handler_grant("system/relay")
+    stranger = _peer_id()
+    for handler_path, operation in (
+        ("system/tree", "put"),          # the whole point of S-15
+        ("system/capability", "request"),
+        ("system/relay", "put"),         # right handler, WRONG operation
+    ):
+        denial = peer._authorize_outbound_sub_dispatch(
+            f"entity://{stranger}/{handler_path}", operation, grant,
+            resource_targets=[handler_path],
+            dispatch_capability_entity=None,
+            dispatch_capability_chain=None,
+        )
+        assert denial is not None and denial.status == 403, (
+            f"system/relay's grant reaches {handler_path}:{operation} at a "
+            f"foreign peer — Dimensions 1-2 are not bounding it"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_forward_is_not_reported_as_queued_fallback(peer):
+    """⛔ **A REFUSAL IS NOT AN UNREACHABLE HOP.** The §1.4 PD-2 gate's denial
+    is bodyless and not-ok — byte-for-byte the shape of a dead socket — so the
+    §6.2.1 fallback swallowed it and this peer answered `200 queued-fallback`:
+    a delivery claimed as queued for a hop it was never authorized to make.
+
+    RELAY §5.2: *"a mid-route relay without the grant → `capability_denied`/403
+    at that hop; the route does not complete."*
+    """
+    dest = _peer_id()
+    via = _peer_id()
+    _seed_route(peer, match=dest, action=ROUTE_ACTION_FORWARD, via=via)
+    _, inner_hash, included = _inner_entity()
+    fr = make_forward_request(
+        destination=dest, envelope_inner=inner_hash, ttl_hops=4,
+    )
+    # Exactly what `_dispatch_local_execute` returns when the gate refuses.
+    disp, _calls = _recording_dispatcher(
+        ExecuteResult(
+            status=403, code="capability_denied",
+            error="Outbound sub-dispatch refused: …(§1.4 PD-2)",
+        )
+    )
+    res = await _forward(peer, fr, included=included, dispatcher=disp)
+    assert res["status"] == 403
+    assert res["result"]["data"]["code"] == "capability_denied"
+
+
+@pytest.mark.asyncio
+async def test_remote_execute_transport_failure_carries_bad_gateway(peer):
+    """The producer pin for srcr5's stub: a dispatch to a peer with no dialable
+    route answers `502`/`bad_gateway` with NO body (Y-1).
+
+    That `code` is the whole discriminator between an unreachable hop and a
+    refused one, and srcr5's fixture omitted it for as long as nothing read it.
+    """
+    result = await peer._remote_execute(
+        f"entity://{_peer_id()}/system/tree", "get", {"data": {"path": "x"}},
+    )
+    assert result.status == 502
+    assert result.code == "bad_gateway"
+    assert result.result is None
+
+
+@pytest.mark.asyncio
+async def test_pd2_denial_carries_capability_denied(peer):
+    """The producer pin for the refusal row: `_dispatch_local_execute` gives
+    the §1.4 PD-2 denial §3.3's 403 code — *a coverage check that ran and
+    denied*.
+
+    A grant with no `peers` scope defaults to the local peer (§5.2 Dimension
+    4) and is still checked, so this is refused. Carrying no `code` is what
+    made the refusal indistinguishable in process from a dead socket.
+    """
+    result = await peer._dispatch_local_execute(
+        f"entity://{_peer_id()}/system/tree", "put", {"data": {"path": "x"}},
+        _BLANKET, None, None, ["system/tree"],
+    )
+    assert result.status == 403
+    assert result.code == "capability_denied"
+    assert result.result is None

@@ -131,7 +131,7 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-19: `5705 passed, 78 skipped in 142.05s`, exit 0.**
+**Measured on a warm image, 2026-10-19: `5714 passed, 78 skipped in 135.72s`, exit 0.**
 A cold run adds the image build. **The 78 skips are `tests/interop/` with no sibling peer
 running, the rows that only asserted live `http`** — which the cohort's C-16 ruling withdrew,
 so they skip rather than lie — **and three `tests/conformance/` rows that read a vector file

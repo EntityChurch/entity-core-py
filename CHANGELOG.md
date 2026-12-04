@@ -71,11 +71,34 @@ V7 §8.4)._
   deadline §4.2a requires of an unprotected request — it authored none on any binding, which
   the receive-side defect had made free.
 
-**Measured:** `make test` `5705 passed, 78 skipped`, exit 0. Cohort gate
-(`entity-core-go/scripts/validate-complete.sh python` at go `fa80b4f`): pass 1
-`1797 · 1781 P · 15 W · 0 F · 1 S`, pass 6 (`plain`) `1791 · 1775 P · 15 W · 0 F · 1 S`.
-**Eight of ten passes ran and exited 0**; pass 7 (multi-peer) carries six pre-existing
-route/relay failures, and passes 5 and 8 do not run against this peer.
+**Relay forwarding, and the authority a second hop needs:**
+
+- **An intermediate relay hop is authorized, and a refused one is no longer reported as a
+  queued delivery.** `system/relay` declared an empty own grant on a reason true of only one
+  of its two hops: the terminal hop re-enters the destination's own entrypoint and authors
+  nothing, but the **intermediate** hop (`EXTENSION-RELAY` §3.1.1) authors a new
+  `forward-request` naming the next relay, so §1.4 PD-2 reads that grant as the authority for
+  it. With none, **every** table-resolved and source-routed hop was refused `403` before the
+  dial. The handler then could not tell that refusal from an unreachable next hop — both are
+  bodyless and the denial carried no code — so §6.2.1's fallback swallowed it and the peer
+  answered `200 queued-fallback` for a hop it was never authorized to make. The denial now
+  carries `capability_denied`, the fallback is conditioned on the transport's own
+  `502 bad_gateway`, a refused hop answers RELAY §5.2's `403 capability_denied`, and any other
+  dispatch failure answers `500 internal_error`.
+- **A signature `put` naming a slot that is not its signer's is refused** rather than bound
+  elsewhere and reported as success (§3.5/§4658). The slot was already derived from the
+  signature's resolved signer, so nothing was ever mis-bound; what changed is that a write
+  naming another peer's slot no longer answers `200` for a path that stays empty.
+
+**Measured:** `make test` `5714 passed, 78 skipped`, exit 0. Cohort gate
+(`entity-core-go/scripts/validate-complete.sh python`, check set at its 2026-10-19 tip — the
+commit is on the internal tracker, which does not publish, because a `dev` sha resolves to
+nothing for a reader of `master` ([ADR-0012] Am. 1)): pass 1
+`1797 · 1781 P · 15 W · 0 F · 1 S`, pass 6 (`plain`) `1791 · 1775 P · 15 W · 0 F · 1 S`,
+pass 7 (multi-peer) **`201 · 196 P · 1 W · 0 F · 4 S`** — zero failures, where the previous
+round carried six. **Eight of ten passes ran and exited 0**; pass 7 still exits non-zero on
+three skips that need a cohort started without open access, a posture the harness does not
+arm. Passes 5 and 8 do not run against this peer.
 
 **The 0.8.3 line is absorbed.** Unreleased and already breaking on the wire: the connect
 refusal order changes which `(status, code)` a refused handshake answers, and two 403 codes

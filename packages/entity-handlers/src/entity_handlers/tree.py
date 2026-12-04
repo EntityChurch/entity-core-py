@@ -193,6 +193,38 @@ def _put_signature_through_s10(
             403, "permission_denied", "the signature's `signer` names no key",
         )
 
+    # ⛔ **AND A MISMATCH IS A REFUSAL, NOT A REDIRECT.** The paragraph above
+    # is right that the peer-id comes from the signer and never from the URI,
+    # and it was discharged by handing the derived path to
+    # `bind_verified_signature` — which binds there and **answers `200`**. So
+    # a caller putting a stranger's signature at the destination's slot got
+    # *"bound"* for a path that stayed empty, and the one artifact saying
+    # otherwise was the `path` field of a success.
+    #
+    # Nothing was mis-bound: the signature landed at the stranger's own slot
+    # and a resolver reading the destination's slot never found it, which is
+    # why every local row stayed green and why the security property held.
+    # What was wrong is the **answer**. §4658 binds a signature at *"the §3.5
+    # invariant pointer … deriving `signer_peer_id` from the signer's
+    # `(public_key, key_type)`"* — one slot per (signer, target) — so a `put`
+    # naming any other slot is a request this operation cannot perform, and
+    # go's gate asserts the refusal (`odr3`'s `plantForgedSignature`).
+    #
+    # ⚠ **Compared as the WHOLE path, not just the peer segment**, which
+    # costs nothing and also refuses a signature over target T filed at the
+    # slot for target T' — the same smuggle through the other segment.
+    from entity_core.utils.path import invariant_signature_path
+
+    canonical = ctx.emit_pathway.entity_tree.normalize_uri(
+        invariant_signature_path(signer_peer_id, bytes(target)),
+    )
+    if ctx.emit_pathway.entity_tree.normalize_uri(full_uri) != canonical:
+        return _error_response(
+            403, "permission_denied",
+            "a signature binds only at its signer's slot (S-10): this one "
+            f"belongs at {canonical}, and the write named a different slot",
+        )
+
     store.put(entity)
     outcome = bind_verified_signature(
         entity, signer_peer_id, bytes(target),

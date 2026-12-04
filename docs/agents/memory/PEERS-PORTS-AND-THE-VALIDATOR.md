@@ -343,18 +343,31 @@ Nine instances of one class: a fixed port held by something that is not the peer
   *And the reasoning was right: the measurement that "disagreed" with it was never a
   measurement of the same thing.*
 
-- **PASS 7 is the multi-peer pass, it is NEW, and a non-go peer in the A role cannot pass
-  `odr2`/`odr3` for a reason that is in the harness.** *Candidate, 2026-10-15.*
-  `peer-manager start` resolves `--inbox-relay-registry <name>` to
-  `state.Peers[name].PeerID` (`cmd/peer-manager/start.go:288`), and **for every python and
-  rust peer that field holds the literal string `(connect to discover)`** — `peer-manager
-  list` shows it on every py/rust row and a real id on every go row. So PASS 7 starts B with
-  `-inbox-relay-registry (connect to discover)`, read live off `/proc` in two separate runs,
-  and `odr2`'s own failure text names that exact state. **`odr3` fails behind the same cause
-  and reports something else** (an S-10 signature-slot observation), so it cannot be
-  attributed while `odr2`'s cause stands. Routed in
-  `ROUTING-2026-10-15-a` §3.1. **Do not take a PASS 7 `odr*` red as a py defect without
-  reading B's command line first.**
+- ⛔ **SUPERSEDED, AND IT WAS WRONG IN THE DIRECTION THAT COSTS MOST: PASS 7's `odr3` WAS OURS
+  ALL ALONG, AND THIS ENTRY TOLD THE NEXT SESSION NOT TO LOOK.**
+  *Rewritten 2026-10-19. Enforcement point:
+  `tests/unit/test_s10_verify_before_bind.py::test_a_strangers_signature_is_refused_at_another_peers_slot`.*
+  What this entry said (2026-10-15): `peer-manager start` resolved `--inbox-relay-registry <name>`
+  to a peer-id field holding the literal string `(connect to discover)` for every python and rust
+  peer, so `odr2` failed for a harness reason — **true, and measured** — and therefore *"`odr3`
+  fails behind the same cause and reports something else, so it cannot be attributed while
+  `odr2`'s cause stands. Do not take a PASS 7 `odr*` red as a py defect without reading B's
+  command line first."*
+  **The inference was wrong.** `odr3`'s message was not a symptom of `odr2`'s cause; it was a
+  precise report of a different defect — *"the peer BOUND a stranger's signature at the
+  destination's slot: a signature binds only at its signer's slot (S-10)"* — and it was ours.
+  Measured 2026-10-19: `odr2` **passes** (the harness cause is gone) and `odr3` failed on its own
+  stated ground until we fixed the answer `tree:put` gives a signature filed at another peer's
+  slot.
+  ⭐ **The lesson is about the shape of the inference, not about `odr*`.** *"A neighbouring row
+  fails for a harness reason"* is evidence about the neighbour. **Two rows in one category share
+  a fixture, not a cause** — and `odr3`'s failure text named its own rule, which is exactly the
+  artifact that should have outranked the adjacency argument. ⚠ **A deferral written into memory
+  is read as a ruling**: this entry's last line was an instruction to the next session, and it
+  held a real security-adjacent defect out of scope for four days.
+  **What to keep:** `peer-manager list` is still worth reading before attributing a multi-peer
+  red (the `(connect to discover)` field was real), and B's command line is still cheap to check.
+  **What to drop:** using it to explain a row that reports something else.
 
 - **BISECT A NEW PASS BEFORE REPORTING IT, and the cheap way is `ENTITY_PYTHON_DIR`.**
   *Candidate, 2026-10-15.* PASS 7's first run against py showed 7 failures and the

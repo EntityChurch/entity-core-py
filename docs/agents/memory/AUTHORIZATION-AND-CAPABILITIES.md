@@ -10,6 +10,101 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A DECLARATION WRITTEN FROM A HANDLER'S TYPICAL PATH DESCRIBES A HANDLER THAT DOES NOT
+  EXIST. S-15 MADE EVERY BUILT-IN DECLARE, AND EACH DECLARATION WAS WRITTEN BY READING ONE
+  CODE PATH.**
+  *2026-10-19, PASS 7's five route/relay reds. Enforcement point:
+  `tests/unit/test_a_sub_dispatching_builtin_declares_its_authority.py` — a bare `ctx.execute(`
+  site in a handler's module and an empty declaration cannot both be true.*
+  `builtin_scopes` gave `system/relay` an **empty** own grant with the reason *"the terminal hop
+  re-enters the destination's own inbound EXECUTE entrypoint; it authors nothing."* **Every word
+  of that is true, and it is about one of the handler's two hops.** RELAY §3.1.1's
+  *intermediate* hop authors a new `forward-request` EXECUTE naming the next relay and sends it
+  with `ctx.execute`, so §1.4 PD-2 reads that grant as the authority for it — and an empty grant
+  supplies Dimensions 1-3 with nothing. Every intermediate hop was refused `403` before the dial,
+  for as long as S-15 has existed here.
+  ⛔ **The shape to distrust is a declaration whose REASON is a sentence about behaviour** —
+  *"it authors nothing"*, *"it writes its own subtree"*, *"it is pure over what it is handed"*.
+  Each is a claim about every path through the handler, and it was arrived at by reading the
+  path the author had in mind. Twenty-four were written in one sitting (revision 14) and the
+  table is worth re-auditing against *call sites* rather than against intent.
+  ⭐ **Which is now mechanical, and that is the point:** the authority for `ctx.execute` is
+  always `ctx.handler_grant`, so a module containing a bare `ctx.execute(` whose pattern
+  declares nothing is a contradiction a reader can find without running a peer. The check reads
+  the pattern → module mapping off a **built peer's registry**, so a handler cannot drift out of
+  coverage.
+  ⚠ **`execute_with_capability` is excluded deliberately** — it spends a capability the caller
+  presented, and §6.2 says such a grant *"authorizes nothing by itself."* `system/compute` is
+  exactly that shape and is gate-green, so counting the two forms together would have needed an
+  allowlist on the check's first run. **A check whose first run needs an exception is measuring
+  the wrong predicate.**
+
+- ⭐⭐ **A REFUSAL AND A DEAD SOCKET ARE THE SAME OBJECT UNLESS THE REFUSAL CARRIES A CODE — AND
+  THE PRODUCER IS THE ONLY PLACE THAT CAN SAY WHICH IT IS.**
+  *2026-10-19. Enforcement point:
+  `tests/integration/test_route.py::test_pd2_denial_carries_capability_denied` (the producer) and
+  `::test_a_refused_forward_is_not_reported_as_queued_fallback` (the reader).*
+  `_dispatch_local_execute`'s PD-2 denial returned `ExecuteResult(status=…, error=<prose>)` with
+  **no `code`**, which is precisely the field `ExecuteResult.code` was added for — arch routed
+  its absence to us in `2026-10-01-d` §4.3 — and then the gate, the one caller that most needs
+  it, was never given one. A transport failure returns `502` + `bad_gateway` + no body; the
+  denial returned `403` + no code + no body. **A reader holding only `ok` and `result` cannot
+  tell them apart**, and `system/relay`'s reader did not: it answered `200 queued-fallback` to a
+  refusal, claiming a delivery queued for a hop it was not authorized to make.
+  ⭐ **The fix belongs at the producer even though the symptom is at the reader.** Each reader
+  that compensates invents its own discriminator from the prose message, and they drift; one code
+  at the refusal site serves every reader. The general form: **an in-process refusal that any
+  caller must discriminate carries its §3.3 code where it is raised.**
+  ⚠ **And the fallback must be gated on the POSITIVE evidence**, not on *"everything that is not
+  success"*. §6.2.1 is conditioned on unreachability, so unreachability has to be
+  establishable — here the transport's own `502`/`bad_gateway` — which is the mirror of go's
+  `errors.Is(err, ErrDestinationUnreachable)`. A fallback reached by elimination fires for every
+  cause nobody enumerated, and silently.
+
+- ⭐ **`peers` IS THE ONE DIMENSION WHERE *DECLARING IT* AND *WIDENING IT* LOOK IDENTICAL — AND
+  READING THE PROHIBITION AS A BLANKET ONE IS WHAT KEPT THE RELAY EMPTY.**
+  *Candidate, 2026-10-19. Enforcement point: `builtin_scopes._g_at_any_peer`, which is the one
+  constructor that sets `peers` and carries the argument in its docstring.*
+  `builtin_scopes._g` omits `peers` on purpose, under a docstring quoting `peers: ["*"]` as
+  *"specifically wrong … the one direction that must not be widened"*. The landed text is
+  narrower than that: §5.2 Dimension 4's note says the absent-field default exists to stop *"an
+  **unscoped** grant authorizing an outbound sub-dispatch at a peer it was never scoped to"*,
+  and §3.6 names `peers: ["*"]` as the spelling for *"full cross-peer coverage"* in a cap that
+  means it.
+  ⛔ **So the prohibition is about grants nobody scoped, and S-15 is the rule that a handler gets
+  exactly what it DECLARES.** A handler whose function is dispatch at a peer it is *handed* — a
+  relay's next hop comes from the source route, the route table or the caller — cannot enumerate
+  its targets at build time, and declaring the dimension is the honest statement. What bounds it
+  is Dimensions 1-2 (`system/relay`, `forward`, nothing else) and the **next hop's own**
+  `relay-forward` check, which is where RELAY §5.2 puts the abuse bound: *"each relay in `route`
+  independently enforces `relay-forward`."*
+  ⚠ **Read the spec sentence before honouring a paraphrase of it in our own docstring.** The
+  paraphrase was load-bearing for a wrong decision for as long as S-15 has been built here, and
+  it is in a file whose whole job is to be the auditable table.
+
+- ⭐ **BINDING AT THE RIGHT PLACE AND ANSWERING ABOUT THE WRONG ONE: A SILENT REDIRECT REPORTED
+  AS SUCCESS.**
+  *2026-10-19, go's `odr3`. Enforcement point:
+  `tests/unit/test_s10_verify_before_bind.py::test_a_strangers_signature_is_refused_at_another_peers_slot`
+  and its admitted twin.*
+  go reported *"the peer BOUND a stranger's signature at the destination's slot."* **Nothing was
+  mis-bound.** `_put_signature_through_s10` already derived the slot from the signature's
+  resolved signer rather than from the URI — its own comment says a path naming one peer and a
+  `signer` naming another *"must not bind under the path's spelling"* — and the signature landed
+  at the stranger's own slot, where a resolver reading the destination's slot never finds it. The
+  security property held and every local row stayed green.
+  ⛔ **What was wrong is the ANSWER: `200`, for a `put` at a path that stayed empty**, with the
+  real path in a result field nobody reads. §4658 gives one slot per (signer, target), so a
+  write naming another slot is a request the operation cannot perform, and the honest answer is a
+  refusal.
+  ⭐ **The class: an operation that silently relocates a caller's write and reports success.**
+  It is invisible to a test that then reads the *derived* path — which is what every row above
+  this one did, because they drive the binder, which derives the slot and therefore cannot
+  disagree with one. **The disagreement is only representable one level up, at the boundary
+  where a caller names a path**, and that boundary had no row.
+  ⚠ Compare the **whole** path, not the peer segment: it costs nothing and also refuses a
+  signature over target T filed at the slot for T'.
+
 - ⭐⭐ **SWEEP FOR THE QUESTION, NOT FOR THE STRING — THE F159 SWEEP SAW SEVEN SITES AND THE
   CLASS HAD EIGHT.**
   *2026-10-19, post-`0.8.3.29` F160. Enforcement point:
