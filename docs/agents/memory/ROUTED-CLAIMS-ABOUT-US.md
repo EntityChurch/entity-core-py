@@ -613,3 +613,29 @@ the number they assumed.**
   "missing plumbing" items this session were missing loops**, which is a much smaller change
   than the review implied, and believing the review would have bought a transport change we did
   not need.
+
+- **A HOLD THAT WAS RIGHT BECOMES WRONG WHEN THE OTHER SEAT BUILDS, AND NOTHING TELLS YOU.**
+  ***RATIFIED 2026-10-15.*** Our `session-proof` type definition deliberately withheld
+  `channel` (K-1) with a note saying publishing it *"would make this peer's type census
+  disagree with the specification it cites"*. That was correct while go had built neither K-1
+  nor K-2. **go then built both and declared them optional** — and the same reasoning now
+  says the opposite: withholding them is what makes the census disagree. The note was a
+  decision with a condition and no watcher on the condition.
+  **What to do when you hold a clause for sequencing reasons: write the CONDITION that ends
+  the hold into the note, and make it something a gate run reads.** The flipped note now
+  names the measurement (go declares both optional) rather than only the reasoning, and the
+  one flag that ends the whole transition is
+  `entity_core.channel.OBJECT_PROTECTION_FOLD_LANDED` — with a row that *executes* the flip
+  rather than asserting in prose that it is one line.
+  *Second instance of the class: the first was the `preadmission_miskeyed_included_refused`
+  coin, where a row's verdict depended on a go-side selection we were waiting on.*
+
+- **"PRE-EXISTING" IS A CLAIM THAT NEEDS A BISECT, AND THE BISECT MAY SAY SOMETHING BETTER.**
+  ***RATIFIED 2026-10-15.*** PASS 7 (new in go's `-15-b`) showed 7 failures on its first run
+  against py, all on relay/route subject matter that looked obviously untouched by the round.
+  The honest move was `AGENTS-STANDARD`'s — *"never label a failure 'pre-existing' without
+  bisecting"* — and it paid: **9 failures before the round, 7 after.** The round had **closed
+  two**, and they were the delegated-controller rows go named as two of the nine multi-peer
+  failures §4.2a caused. **A failure list read by subject matter would have reported "seven
+  pre-existing" and missed a cross-seat confirmation of go's own claim.** The mechanics are in
+  `PEERS-PORTS-AND-THE-VALIDATOR.md` (`ENTITY_PYTHON_DIR` + a worktree).

@@ -31,12 +31,150 @@ deleting the thing.**
 
 ---
 
+## SA-PY-94 — §3's "longest lifetime a peer accepts" has a field for a `once` request and none for any other
+
+**Status:** 🔴 **Open, found building carried-request DRAFT 3, routed 2026-10-15.**
+
+**Sections:** carried-request DRAFT 3 **§3** (the `expires_at` paragraph) · **§4.2b items 4
+and 7** · **§10 Q-1**.
+
+### The two sentences
+
+§3, on `expires_at`, for **every** unprotected request:
+
+> *"A peer MAY declare a longest lifetime it accepts, and refuse a later `expires_at`
+> `400 invalid_request`."*
+
+§4.2b item 7, on where a declaration lives, for a **`once`** request:
+
+> *"`once_max_ms`, in **both** `hello` and `authenticate` … present means offered, and its
+> value is item 4's longest lifetime."*
+
+### The gap
+
+**`once_max_ms` is the only declared lifetime bound, and it is `once`'s.** Item 4 scopes it in
+terms — *"the peer declares the longest `expires_at` it accepts **for a `once` request**"* —
+and §9's row is `session_once_past_longest_lifetime_400`. So for an **ordinary unprotected
+request** (a carried one, or any authored request over a binding that is not secure) §3's MAY
+names a bound with **no field to declare it in**: a peer may refuse a far-future `expires_at`
+`400`, and no counterparty can discover the threshold before being refused.
+
+That is reachable and cheap to hit. A carried request is exactly the class whose author is
+*not* in a session with the audience — it may never have seen the audience's `hello` — so
+"ask the peer first" is not available to it either.
+
+**And a peer that does offer `once` has the opposite problem**: `once_max_ms` is one value
+with two jobs if §3's bound is read as the same number. If a peer wants a 7-day deadline on
+ordinary carried requests and a 5-minute one on `once` records (which is the sensible shape —
+the first costs the author nothing and the second costs the receiver a record), one field
+cannot carry both.
+
+### What we did
+
+**Declared no bound and accept any `expires_at`**, which is §3's own default (*"MAY"*) and
+Q-1's recommendation (*"this proposal says no [core ceiling]: the receiver keeps no state, so
+a long lifetime costs only its author"*). The `400` arm is unbuilt here, deliberately: an
+unreachable refusal with no declared threshold is a refusal no caller can avoid.
+
+### What upstream could rule
+
+1. **A second declared field**, e.g. `request_max_ms` beside `once_max_ms` in `hello` and
+   `authenticate` — *"present means the peer refuses a later `expires_at`"*. One number per
+   job, discoverable before the first refusal. This is what we would propose.
+2. **Say §3's MAY is `once_max_ms`'s number**, applied to every unprotected request. Cheap in
+   text, and it couples two bounds whose costs are not the same — and a peer that does **not**
+   offer `once` then has no way to declare any bound at all, which is the case this entry
+   starts from.
+3. **Delete §3's MAY.** Q-1 already says the receiver keeps no state for a request without
+   `once`, so the bound protects nothing the receiver pays for. The honest minimum, and it
+   makes `once_max_ms` the only lifetime bound in the protocol by design rather than by
+   omission.
+
+We have a stake only in (2) being under-specified for a peer that refuses `once`.
+
+---
+
+## SA-PY-93 — F114's "the hash recomputed over the bytes received" is unmatchable for the one member whose bytes are the defect
+
+**Status:** 🔴 **Open, found building §3a's F114, routed 2026-10-15.**
+
+**Sections:** carried-request DRAFT 3 **§3a** (*A refusal before admission names what it can*)
+and **§12 F114** · core **§4.11** (the `non_canonical_ecf` member) · `ENTITY-CBOR-ENCODING`
+§9.2.
+
+### The rule, and the conditional inside it
+
+> *"A frame whose root decoded, refused **for its encoding** or its hash, names it by the hash
+> recomputed over the bytes received; **if they arrived intact, that is the hash the author
+> signed, and the wait ends at once.**"*
+
+The conditional is the whole value of the rule: the caller matches the named hash against the
+request it sent, and its wait ends on the refusal instead of at its deadline.
+
+### Where it does not hold
+
+**For the `400 non_canonical_ecf` member it is false even when the bytes arrived intact.** That
+member's defect *is* the encoding: the frame decoded, nothing was lost in transit, and the
+sender's own `content_hash` was computed over its non-canonical bytes. A recompute produces
+the **canonical** encoding's hash, which is a different value — so the refusal names a hash the
+caller never sent and cannot match, and its wait runs to the deadline exactly as if the
+refusal carried nothing.
+
+The row reads as satisfied throughout: a refusal was sent, it was signed, and it named *a*
+hash.
+
+**The same reading applies to the malformed-but-accepted member** (`cbor2` admitting a break
+marker in a value position; go's `C-18`), for the same reason — the bytes that produced the
+author's hash are not the bytes a recompute re-encodes.
+
+### What we did
+
+**Named the recomputed hash on every decoded-root refusal, go's behaviour exactly**
+(`core/peer/connection.go`'s `decodeRefusal` calls `hash.ComputeFormat` on the decoded root for
+both members). It is a strict improvement on naming nothing — the `request_id` is carried
+beside it and the caller can still match on that — and converging with go matters more than
+being locally right about one member. Recorded so the local behaviour traces to a decision.
+
+### What upstream could rule
+
+1. **Scope §3a's first half to the hash member and send the encoding member to the second
+   half** — *"a frame refused for its encoding carries `request_id` and no `request`"*. One
+   clause, and it makes the conditional true wherever the rule applies. This is what we would
+   propose.
+2. **Keep it as written and say the conditional is advisory** — the hash is named
+   best-effort, and a caller that cannot match it falls back to `request_id`. Costs nothing to
+   build (it is what all three seats do) and leaves a sentence that is false of one member.
+3. **Require the refusal to carry both** `request` and `request_id` on every pre-admission
+   refusal that can read either, dropping the either/or. Simplest for a caller; it makes
+   `request` mean *"a hash I derived"* rather than *"the request you sent"*, which is a
+   meaning change for the field §3a otherwise defines precisely.
+
+---
+
 ## SA-PY-92 — B-2 makes an absent handler grant legitimate; the entity-native proposal makes it fatal
 
-**Status:** 🔴 **Open, found by go's check set against our build, routed 2026-10-14.**
+**Status:** ✅ **RULED 2026-10-15 (proposal B DRAFT 4) and BUILT here the same day.** Arch
+narrowed B-2's no-grant case to a **compiled** own handler — one with no `expression_path` —
+and confirmed go's `entity_native.missing_grant_fail_closed` as it stands: *"an entity-native
+handler always receives its grant, empty or not, and dispatch refuses an entity-native
+handler whose grant is absent, `403 permission_denied`."* §6.8's home becomes *"mandatory at
+every dispatch, except for a compiled handler the peer installed itself with an empty grant
+scope, whose absence admits nothing."*
 
-**Sections:** proposal B DRAFT 3 **B-2** (as split) and **F107** · core §6.8 · the
-entity-native/compute proposal **§7.1** · go's `entity_native.missing_grant_fail_closed`.
+⭐ **The ruling took neither of the two readings we offered, and the reason is the one we
+filed.** We said the installed-by discriminator *"is not in the state"*; arch agreed and
+found one that **is** — `expression_path`, which records whether the handler's code came from
+the tree. The property it protects is sharper than the one we described: *"installing code is
+a different authority from writing data, and the grant is where the two are told apart."*
+Without the refusal, tree write at a path is code install at that path.
+
+**What this leaves of `SA-PY-90`:** the peer's own *entity-native* handlers with an empty
+scope, whose grants differ by `created_at` alone. Named in the ruling; not a live defect here
+(this peer registers no such handler), and watched rather than filed again.
+
+**Sections:** proposal B **DRAFT 4** **B-2** (as narrowed) and **F107** · core §6.8 · the
+entity-native/compute proposal **§7.1** · `GUIDE-COMPUTE-PROGRAMMING` §6.6 · go's
+`entity_native.missing_grant_fail_closed`.
 
 ### The two rules
 
@@ -74,7 +212,18 @@ handler grant, got status 200"*), and it is right under §7.1.
 So we are on B-2's reading and **one row red, deliberately**. We are not settling it locally
 in either direction: whichever way it is ruled, one of the two documents needs a sentence.
 
-### What upstream could rule
+### What was built, 2026-10-15
+
+`Peer._handler_is_entity_native` reads the stored `system/handler` — **the tree, never the
+in-memory registry**, since a handler written in by a tree write appears in no registry and
+is exactly the install the rule exists to catch. `_authorize_handler_grant`'s B-2 exception
+is scoped by it: an absent grant at an entity-native pattern is `403 permission_denied`, and
+at a compiled one it is still the empty authority. Held by
+`tests/unit/test_sa_py_92_an_entity_native_handler_always_has_a_grant.py`, mutation-checked
+in both directions — widening the refusal to every handler re-breaks B-2's exception, which
+is the 311-row regression.
+
+### What upstream could rule (as filed; (1) is what was ruled, with a discriminator we had not found)
 
 1. **Scope §7.1 to caller-installed handlers** and say so in B-2's own words — *"a handler
    bound by `register` has a grant; its absence is damage and dispatch refuses it, while an

@@ -1,0 +1,250 @@
+"""§3a — every response is signed by its responder and names its request.
+
+> **Carried-request proposal DRAFT 2 §3a, DRAFT 3's F112/F113/F114.** *"Every
+> EXECUTE_RESPONSE is signed by its responder `[MUST]`, with a
+> `system/signature` over the response's content hash in `included`, found by
+> target-matching exactly as an EXECUTE's is (§3.2), and **carries `request`**,
+> the content hash of the EXECUTE it answers, computed over the bytes received,
+> under the format they were encoded in. `request` is absent in exactly two
+> cases, and nowhere else."*
+
+.. rubric:: What this closes, and it had been open in every version
+
+A response was the only statement on the wire that **claimed an origin and
+verified by nothing of its own**. Before `0.8.3.26` a party on the path could
+alter one; since `0.8.3.26` only the channel prevents it. The operator's design
+rule is what forced the fix: *the protocol is secure on any channel, and a
+secure channel adds guarantees on top of it.* Over a secure binding §3a is
+depth of defense — an attacker who breaks the channel can read, but to alter or
+forge a response must also forge a signature. Over a binding that is not
+secure, it is the only integrity a response has.
+
+.. rubric:: The caller's test, and why a failure must not end the wait
+
+> *"A caller accepts a response only when its signature verifies under the
+> identity key of the peer the request was sent to, and its `request` is the
+> content hash of a request the caller sent and has not had answered. A
+> response that fails either test is **discarded**, and the request it claims
+> to answer **stays outstanding**; at the request's deadline it fails as
+> §6.12's `recv_timeout`. A forged response must not be able to end a wait it
+> could not answer."*
+
+That sentence is the design: *discard*, not *fail*. A caller that surfaced a
+bad response as an error would let anyone on the path end any wait with one
+frame, which is the denial §3a is meant to remove rather than relocate.
+
+.. rubric:: Two details borrowed from go's build, both load-bearing
+
+* **Every signature targeting the root is tried, never the first.** *"A
+  verifier that took the first would let the sender choose which one is
+  checked"* — the same defect C-5 names for session proofs, in a second place.
+* **A response carrying EITHER field is held to BOTH, always.** The transitional
+  case is a response carrying **neither**, which is what a peer built to the
+  landed §3.3 sends. Anything else is a peer that has built §3a and got it
+  wrong.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from entity_core.protocol.auth import create_signature_entity
+from entity_core.protocol.entity import Entity
+from entity_core.protocol.envelope import Envelope
+from entity_core.protocol.messages import ExecuteResponse
+
+__all__ = [
+    "ResponseVerdict",
+    "response_signatures",
+    "sign_response_envelope",
+    "verify_response",
+]
+
+
+class ResponseVerdict:
+    """§3a's caller verdicts. ``None`` from :func:`verify_response` is accept.
+
+    The names are the reasons, because the reason decides what the caller does
+    next and the four outcomes are not interchangeable.
+    """
+
+    #: Neither a signature nor `request`, where absence is refused.
+    UNSIGNED = "unsigned"
+    #: No signature over this response by the peer the request was sent to.
+    SIGNATURE = "signature"
+    #: `request` names another request, or one already answered.
+    REQUEST = "request"
+    #: Validly signed, naming **no** request — F114's id-only refusal. The
+    #: caller MAY match it by `request_id` alone, on a session, from the
+    #: session's peer; off a session it is information only.
+    ID_ONLY = "id_only"
+
+
+def sign_response_envelope(
+    keypair,
+    identity_hash: bytes,
+    envelope: Envelope,
+    request_hash: bytes | None,
+) -> Envelope:
+    """Set `request` on an EXECUTE_RESPONSE root and sign it (§3a).
+
+    Returns a **new** envelope: the root is re-encoded (its content hash
+    changes when `request` is added, and the signature targets the final
+    hash), and the signature is appended to whatever `included` already
+    carried.
+
+    ``request_hash`` is ``None`` for the two cases §3a allows — §4.11's
+    uncorrelated refusal, and F114's id-only refusal of a frame whose root did
+    not decode. **The signature is produced either way**: an id-only refusal
+    *"is signed, it ends nothing"*, and a caller matches it by `request_id`
+    only because the signature told it who sent it.
+
+    A root that is not an EXECUTE_RESPONSE is returned unchanged. The one
+    caller that can hit that arm is the responder's `hello` first frame, which
+    carries its own proof and is not a response to anything.
+
+    ⚠ **No identity entity is added.** The caller holds the responder's
+    `system/peer` from the handshake, and a response's signer is that peer by
+    definition (§3a: *"the session's peer for a response on a session; the
+    request's `audience` for one forwarded or delivered by `deliver_to`"*).
+    Including it would put a resolvable-looking identity in a frame whose
+    signer is already fixed by the session, which is a second way to answer
+    *"whose signature is this"* — and two ways is one too many.
+    """
+    root = envelope.root
+    if not isinstance(root, dict) or root.get("type") != ExecuteResponse.TYPE:
+        return envelope
+    data = root.get("data")
+    if not isinstance(data, dict):
+        return envelope
+
+    out_data = dict(data)
+    if request_hash is not None:
+        out_data["request"] = bytes(request_hash)
+    else:
+        out_data.pop("request", None)
+    # S-11: *"a signer is never handed a bare hash — it obtains the entity,
+    # decodes it, **recomputes its content hash**, checks its type, and decides
+    # from the decoded fields."* The entity is built here and hashed here, in
+    # one expression, so there is no second value that could be the one signed.
+    response_entity = Entity(type=ExecuteResponse.TYPE, data=out_data)
+    signature = create_signature_entity(
+        keypair, response_entity.compute_hash(), identity_hash,
+    )
+    return Envelope(
+        root=response_entity.to_dict(include_hash=True),
+        included=[*(envelope.included or []), signature.to_dict(include_hash=True)],
+    )
+
+
+def response_signatures(envelope: Envelope) -> list[dict[str, Any]]:
+    """Every `system/signature` in `included` whose target is the root.
+
+    ⚠ **All of them, and the plural is the point.** *"A verifier that took the
+    first would let the sender choose which one is checked"* — append a junk
+    signature ahead of the real one and a first-match verifier refuses a sound
+    response; append a real one ahead of a junk one and it accepts a response
+    it should not have. C-5 refuses *more than one session proof* for the same
+    reason; here the right answer is to try them all, because unlike a proof a
+    response has no *"exactly one"* rule to lean on.
+    """
+    root = envelope.root if isinstance(envelope.root, dict) else {}
+    target = root.get("content_hash")
+    if not isinstance(target, (bytes, bytearray)) or not target:
+        return []
+    out: list[dict[str, Any]] = []
+    for entity in envelope.included or []:
+        if not isinstance(entity, dict) or entity.get("type") != "system/signature":
+            continue
+        sig_data = entity.get("data")
+        if not isinstance(sig_data, dict):
+            continue
+        if sig_data.get("target") == bytes(target):
+            out.append(sig_data)
+    return out
+
+
+def verify_response(
+    envelope: Envelope,
+    *,
+    responder_identity: dict[str, Any] | None,
+    request_hash: bytes | None,
+    require_signed: bool,
+) -> str | None:
+    """§3a's caller test. ``None`` accepts; a :class:`ResponseVerdict` refuses.
+
+    Args:
+        envelope: the response envelope as received.
+        responder_identity: the `system/peer` entity dict of **the peer the
+            request was sent to** — the session's peer on a session. ``None``
+            means the caller cannot name a responder, and then no signature
+            can be attributed, so a signed response is refused rather than
+            accepted on the strength of a signature by nobody in particular.
+        request_hash: the content hash of the request the caller sent.
+        require_signed: the DRAFT 4 trigger
+            (:func:`entity_core.channel.enforce_object_protection`) for the one
+            transitional case — a response carrying **neither** field.
+
+    ⚠ **The transitional arm is narrow on purpose.** A response that carries a
+    signature or `request` is held to both on every binding, always. Only *both
+    absent* is a peer built to the landed §3.3, and only that arm reads the
+    trigger.
+    """
+    root = envelope.root if isinstance(envelope.root, dict) else {}
+    data = root.get("data") if isinstance(root.get("data"), dict) else {}
+    carried_request = data.get("request")
+    signatures = response_signatures(envelope)
+
+    if not signatures and carried_request is None:
+        return ResponseVerdict.UNSIGNED if require_signed else None
+
+    if responder_identity is None:
+        return ResponseVerdict.SIGNATURE
+    identity_data = responder_identity.get("data")
+    if not isinstance(identity_data, dict):
+        return ResponseVerdict.SIGNATURE
+    public_key = identity_data.get("public_key")
+    key_type = identity_data.get("key_type", "ed25519")
+    if not isinstance(public_key, (bytes, bytearray)) or not public_key:
+        return ResponseVerdict.SIGNATURE
+    identity_hash = Entity(
+        type="system/peer", data=identity_data,
+    ).compute_hash()
+
+    from entity_core.crypto.identity import (
+        UnsupportedKeyTypeError,
+        key_type_byte_from_entity_data,
+    )
+    from entity_core.crypto.signing import verify_for_key_type
+
+    try:
+        key_type_byte = key_type_byte_from_entity_data(key_type)
+    except UnsupportedKeyTypeError:
+        return ResponseVerdict.SIGNATURE
+
+    target = root.get("content_hash")
+    verified = False
+    for sig_data in signatures:
+        if sig_data.get("signer") != identity_hash:
+            continue
+        algorithm = sig_data.get("algorithm")
+        if algorithm is not None and algorithm != key_type:
+            continue
+        sig_bytes = sig_data.get("signature")
+        if not isinstance(sig_bytes, (bytes, bytearray)):
+            continue
+        if verify_for_key_type(
+            key_type_byte, bytes(public_key), bytes(target), bytes(sig_bytes),
+        ):
+            verified = True
+            break
+    if not verified:
+        return ResponseVerdict.SIGNATURE
+
+    if carried_request is None:
+        # F114: validly signed, naming no request. The caller decides whether
+        # a `request_id` match is enough, and that decision is a session's.
+        return ResponseVerdict.ID_ONLY
+    if request_hash is None or bytes(carried_request) != bytes(request_hash):
+        return ResponseVerdict.REQUEST
+    return None

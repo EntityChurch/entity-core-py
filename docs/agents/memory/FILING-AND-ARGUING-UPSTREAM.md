@@ -501,3 +501,32 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   condition fired **as written** and which flipped rather than being deleted — the second
   recorded instance of a deferral's forward half executing, and the reason nobody had to
   re-litigate whether the arm was ever going to move.
+
+- **SCAN THE COUNTERPART THAT IS BUILDING THE SAME THING YOU ARE, FIRST — a ruling can reach you
+  through a tree that is neither its author's nor your relay's.** *Candidate, 2026-10-15.* We
+  built carried-request DRAFT 3 whole, measured the gate, and **reported it done** — and the
+  reading we had just built had been **withdrawn as F117 hours earlier**. The watermark protocol
+  was satisfied: go's outbox scanned (go had not relayed DRAFT 4 yet), arch's scanned (arch
+  addressed go and keystone, not us). **The only tree carrying the ruling was `entity-core-rust`'s**,
+  in a packet addressed to us, because rust had hit the same row and gone looking.
+  *"Receiving is a watermark, not a grep"* is satisfied by scanning every counterpart; this is
+  the case that makes the **order** matter. **When two seats are building the same draft, the
+  other builder's outbox is the highest-value scan of the round** — higher than the spec seat's,
+  because a peer that just built the thing writes down what moved under it.
+  ⭐ **The upside is the same fact from the other side**: rust's packet also answered a question
+  of ours and asked one we could answer (arch's G-E-1, which they could not construct and we
+  could), and corrected a sentence of go's about `request_id` generation. **A build report from
+  the seat beside you is worth more than a ruling from the seat above you**, because it is the
+  only document that says what the ruling cost.
+
+- **REPORT A FILING THAT WAS SUPERSEDED BEFORE IT WAS SENT, as superseded — do not silently drop
+  it.** *Candidate, 2026-10-15.* `SA-PY-93` argued that F114's *"if they arrived intact, that is
+  the hash the author signed"* is false for the `non_canonical_ecf` member, and proposed sending
+  that member to the id-only arm. **F117 ruled the opposite direction** (name the computed hash
+  whatever the refusal is for), which forecloses the remedy and keeps the observation. Deleting
+  the filing would have lost the observation; sending it as if open would have asked for a
+  ruling that exists. **It goes out marked superseded, with the one clause that would still make
+  the sentence true** (*"if they arrived intact **and canonically encoded**"*) and *"nothing
+  waits on it"*. From the other side, a withdrawn filing and a forgotten one are
+  indistinguishable — which is the same argument as the tracker's *"deliberately-not-sent"*
+  section, one level down.

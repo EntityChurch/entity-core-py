@@ -88,6 +88,158 @@ def compute_content_hash(
     return compute_ecf_hash(hashable, algorithm)
 
 
+#: Each declared member of `system/protocol/execute`, and the Python type its
+#: wire type decodes to. **This mirrors the type definition and nothing else** —
+#: a member added there without a row here is a member nothing checks.
+_EXECUTE_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
+    "request_id": (str,),
+    "uri": (str,),
+    "operation": (str,),
+    "bounds": (dict,),
+    "author": (bytes, bytearray),
+    "capability": (bytes, bytearray),
+    "audience": (str,),
+    "expires_at": (int,),
+    "once": (bool,),
+    "resource": (dict,),
+    "deliver_to": (dict,),
+    "deliver_token": (bytes, bytearray),
+    "durability_request": (dict,),
+}
+
+
+def execute_root_decode_defect(data: Any) -> str | None:
+    """Does this EXECUTE's `data` decode as an EXECUTE? ``None`` if it does.
+
+    > **§4.11 / §3a's F114.** *"A frame whose root did not decode but whose
+    > `request_id` was read is refused with `request_id` and no `request`."*
+
+    ⛔ **This check exists because PYTHON IS THE SEAT THAT HAS TO WRITE IT.**
+    In go the root is decoded into `ExecuteData` and a member of the wrong CBOR
+    type fails the decode before any dispatch runs — the refusal is free. Here
+    `data.get("operation")` returns whatever arrived, so an `operation` that is
+    the **integer 5** flows all the way to `verify_request_integrity` and is
+    refused `401 authentication_failed` for having no `author`: *the right
+    status for the wrong reason, from the wrong layer, with a remedy
+    (authenticate) that cannot help a caller whose frame is malformed.*
+    Measured by go's `session_undecoded_root_refused_with_request_id`.
+
+    ⚠ **Type mismatches on PRESENT members only, which is exactly what "does
+    not decode" means in the typed seats.** A *missing* `request_id` decodes in
+    go to `""` and dispatches, so refusing absence here would make this peer
+    stricter than the cohort on an input no rule names — and the whole point of
+    mirroring the typed decode is that the three seats refuse the same frames.
+
+    ⚠ **`bool` is checked before `int`** by listing it in its own row: in
+    Python `True` *is* an `int`, so an `expires_at` of `True` would pass an
+    `isinstance(..., int)` test. The guard is below, not in the table.
+    """
+    if not isinstance(data, dict):
+        return "the EXECUTE root carries no `data` object"
+    for member, expected in _EXECUTE_MEMBER_TYPES.items():
+        if member not in data:
+            continue
+        value = data[member]
+        if expected == (int,):
+            # `primitive/uint`: an integer, and **not** a bool masquerading as
+            # one. Negative is a defect too — the declared type is unsigned.
+            if isinstance(value, bool) or not isinstance(value, int):
+                return (
+                    f"`{member}` is {type(value).__name__}, and the type "
+                    f"declares `primitive/uint`"
+                )
+            if value < 0:
+                return f"`{member}` is negative, and `primitive/uint` is not"
+            continue
+        if expected == (bool,):
+            if not isinstance(value, bool):
+                return (
+                    f"`{member}` is {type(value).__name__}, and the type "
+                    f"declares `primitive/bool`"
+                )
+            continue
+        if not isinstance(value, expected):
+            return (
+                f"`{member}` is {type(value).__name__}, and the type declares "
+                f"{' or '.join(t.__name__ for t in expected)}"
+            )
+    return None
+
+
+def recomputable_root_hash(root: Any) -> bytes | None:
+    """The `request` a pre-admission refusal names (§3a, **F117**), or ``None``.
+
+    > **Carried-request DRAFT 4, F117.** *"**A root whose content hash the
+    > responder can compute, under the format received, is named by that
+    > hash**, whatever it is refused for: its encoding, its hash, fields that
+    > do not type as an EXECUTE, a required member missing. … A root whose hash
+    > **cannot** be computed but whose `request_id` was read is refused with
+    > `request_id` and no `request`."*
+    >
+    > *"A response names its request by the strongest name the responder holds.
+    > The hash matches exactly the bytes the author sent and needs no *exactly
+    > one* test; the `request_id` match is the fallback for a root no one can
+    > hash, **never a second way to name one that can be**. One rule instead of
+    > a judgement of how far a frame decoded."*
+
+    ⛔ **F117 WITHDREW the reading this seat shipped first**, which was DRAFT
+    3's F114: name the hash when the root decoded *as an EXECUTE*, and fall to
+    `request_id` otherwise. go and keystone's spike read it the same way, and
+    arch replaced all three with one rule. The old reading made the naming
+    depend on **how far a frame decoded** — a judgement each seat made
+    differently, and go's `session_undecoded_root_refused_with_request_id`
+    still asserts it.
+
+    **The predicate is simply "can this be hashed":** a `type` string and a
+    `data` value. ``None`` is a root that never became an entity at all, which
+    is the fallback arm and, at this seat, is only reachable for a root with no
+    `type` — see `SA-PY-93` for why the arm may be empty in practice.
+
+    ⚠ **Hashed under the root's CLAIMED format**, read off the format byte of
+    whatever `content_hash` it presented. *"Under the format received"* — a
+    refusal naming a hash computed under some other format names a value the
+    caller computed for nothing, and the format byte is the one part of a
+    failed `content_hash` that is still information (§1.2).
+
+    ⚠ **Recomputed, never read off `content_hash`.** On the path this rule
+    exists for, the frame was refused *because* a hash did not bind, so the
+    carried value is precisely the one not to trust. The two agree everywhere
+    else, which is exactly why reading the field would pass every test but the
+    one that matters. (rust found the same shape at its own naming sites and
+    says so in its `-15-b` §3.)
+    """
+    if not isinstance(root, dict):
+        return None
+    root_type = root.get("type")
+    root_data = root.get("data")
+    if not isinstance(root_type, str) or root_data is None:
+        return None
+    claimed = root.get("content_hash")
+    algorithm = (
+        claimed[0] if isinstance(claimed, (bytes, bytearray)) and claimed else None
+    )
+    try:
+        return compute_content_hash(root_type, root_data, algorithm)
+    except Exception:
+        # Best-effort by construction: these bytes are untrusted and the
+        # connection may be closing. A root that cannot be hashed names
+        # nothing, which is F117's fallback arm, not a failure to report.
+        return None
+
+
+def readable_request_id(data: Any) -> str:
+    """The `request_id` a refusal of an undecodable root can correlate by.
+
+    ``""`` when there is none to read, which is §4.11's uncorrelated refusal.
+    **A non-string id is not coerced** — correlating by `str(42)` would answer
+    a caller that never asked, and the honest alternative is an empty id.
+    """
+    if not isinstance(data, dict):
+        return ""
+    candidate = data.get("request_id")
+    return candidate if isinstance(candidate, str) else ""
+
+
 def _as_entity(value: Any) -> dict[str, Any]:
     """Normalize a value to entity shape ``{type, data, content_hash}``.
 
@@ -153,7 +305,20 @@ class Execute:
     to appropriate handlers.
 
     Required fields: request_id, uri, operation, params
-    Optional fields: stream, author, capability, resource, deliver_to, deliver_token
+    Optional fields: author, capability, audience, expires_at, once, resource,
+    deliver_to, deliver_token
+
+    ⛔ **`stream` is GONE** (2026-10-15). It was declared on this dataclass and
+    written to the wire whenever set — and **§3.2 declares no such member**,
+    nothing in this tree ever set it, and no counterpart reads it. An invented
+    wire field with no producer is exactly what *"do not invent wire formats,
+    primitives, opcodes or handler semantics with no proposal behind them"*
+    forbids, and `AGENTS.md` says to delete rather than keep it.
+    **Found by `tests/unit/test_a_published_type_matches_the_wire.py` on its
+    first run** — and it is the one member of the class **go's §12.3 census
+    cannot see**, because the census compares two *declarations* and neither
+    seat declared `stream`: only a check that reads the WRITER finds a field
+    nobody admits.
 
     - author and capability are bytes (Hash) in data, not refs
     - Signature found via target-matching, not in refs
@@ -165,7 +330,6 @@ class Execute:
     uri: TreePath
     operation: str
     params: Any  # Any JSON value (required per spec 2.4)
-    stream: bool | None = None  # Whether to stream the response
     bounds: Bounds | None = None  # Resource bounds
 
     # Authentication fields (in data per refless architecture)
@@ -192,6 +356,46 @@ class Execute:
     #: authentication field on this type that is not a `system/hash`.
     audience: str | None = None
 
+    #: ⭐ **§3 — the AUTHOR'S DEADLINE, signed with the request.**
+    #:
+    #: > *"`expires_at` is the author's deadline, signed with the request. It
+    #: > is judged by §5.5's one validity predicate: the request is expired at
+    #: > or past `expires_at + S`, and is refused `403 request_expired`
+    #: > **immediately after the signature step**."*
+    #:
+    #: ⛔ **This is what replaces the core record of every request.** Revisions
+    #: 1–12 kept one for up to 7 days in every peer; revision 13 deleted it and
+    #: made the session the only replay defense, which forced *"a session
+    #: carries only frames its authenticated peer authored"* — and with it the
+    #: relay's last hop becoming an INBOX deposit, no relayed request at a peer
+    #: without INBOX, nothing carried by hand or stored runnable in core, and
+    #: two identities needing two sessions. **The bound moves into the object,
+    #: where the author sets it and no receiver stores anything.**
+    #:
+    #: ⚠ **It is the AUTHOR's, so it is judged AFTER the signature.** Judged
+    #: earlier it is a field anyone on the path could have set — *"a request
+    #: that is both forged and expired is a forgery first."*
+    expires_at: int | None = None
+
+    #: ⭐ **§4.2b — AT-MOST-ONCE, at the author's request.**
+    #:
+    #: > *"A request with `once: true` executes at most once at its `audience`
+    #: > before its `expires_at`, or is refused."*
+    #:
+    #: **The receiver cannot know which requests need it; the author can.** A
+    #: receiver-side guarantee has to record all of them, which is the cost
+    #: this proposal exists to remove. One signed field moves the choice to the
+    #: party that knows.
+    #:
+    #: ⚠ **This peer does NOT offer `once`** — it refuses it, `501
+    #: once_unsupported`, which §6 Q-5 makes the floor: *"a peer MAY offer it
+    #: and MUST refuse it if it does not. The refusal is what keeps the
+    #: guarantee honest."* The field is carried on this type so the refusal can
+    #: read it; nothing in this peer sets it, because *"an author MUST NOT send
+    #: `once` to a peer that has not declared it"* (RP-2) and we have no
+    #: counterpart declaring `once_max_ms` to send it to.
+    once: bool | None = None
+
     # Resource authorization
     resource: ResourceTarget | None = None  # Resource targets for dispatch-level auth
 
@@ -213,7 +417,6 @@ class Execute:
         uri: str,
         operation: str,
         params: dict[str, Any] | None = None,
-        stream: bool | None = None,
         bounds: Bounds | None = None,
         resource: ResourceTarget | None = None,
         deliver_to: DeliverySpec | None = None,
@@ -226,7 +429,6 @@ class Execute:
             uri: Target entity URI.
             operation: Operation to perform (read, write, list, etc.).
             params: Operation-specific parameters.
-            stream: Whether to stream the response.
             bounds: Resource bounds.
             resource: Resource targets for dispatch-level auth.
             deliver_to: Async delivery destination (v7.8 inbox).
@@ -240,7 +442,6 @@ class Execute:
             uri=uri,
             operation=operation,
             params=params if params is not None else {},
-            stream=stream,
             bounds=bounds,
             resource=resource,
             deliver_to=deliver_to,
@@ -266,8 +467,6 @@ class Execute:
             "operation": self.operation,
             "params": _as_entity(self.params),
         }
-        if self.stream is not None:
-            data["stream"] = self.stream
         if self.bounds is not None:
             bounds_dict = self.bounds.to_dict()
             if bounds_dict:  # Only include if non-empty
@@ -278,6 +477,10 @@ class Execute:
             data["capability"] = self.capability
         if self.audience:
             data["audience"] = self.audience
+        if self.expires_at is not None:
+            data["expires_at"] = Uint(self.expires_at)
+        if self.once is not None:
+            data["once"] = self.once
         if self.resource is not None:
             data["resource"] = self.resource.to_dict()
         if self.deliver_to is not None:
@@ -315,11 +518,12 @@ class Execute:
             uri=data["uri"],
             operation=data["operation"],
             params=data.get("params", {}),
-            stream=data.get("stream"),
             bounds=Bounds.from_dict(bounds_data) if bounds_data else None,
             author=data.get("author"),
             capability=data.get("capability"),
             audience=data.get("audience"),
+            expires_at=data.get("expires_at"),
+            once=data.get("once"),
             resource=ResourceTarget.from_dict(resource_data) if resource_data else None,
             deliver_to=DeliverySpec.from_dict(deliver_to_data) if deliver_to_data else None,
             deliver_token=data.get("deliver_token"),
@@ -350,6 +554,34 @@ class ExecuteResponse:
     # and additive — present only when a durability/deliver_to request
     # was reconciled; durability-unaware consumers ignore it.
     durability: DurabilityResult | None = None
+
+    #: ⭐ **§3a — the content hash of the EXECUTE this answers.**
+    #:
+    #: > *"Every EXECUTE_RESPONSE is signed by its responder `[MUST]`, with a
+    #: > `system/signature` over the response's content hash in `included`,
+    #: > found by target-matching exactly as an EXECUTE's is, and **carries
+    #: > `request`**, the content hash of the EXECUTE it answers, computed over
+    #: > the bytes received, under the format they were encoded in."*
+    #:
+    #: ⛔ **A response was the only statement on the wire that claimed an
+    #: origin and verified by nothing of its own.** Before `0.8.3.26` a party
+    #: on the path could alter one; since `0.8.3.26` only the channel prevents
+    #: it. §3a closes a gap every version has had, and it is the request's own
+    #: rule turned around (DC-4): *a thing verifies by its own bytes, whatever
+    #: carried it.*
+    #:
+    #: ⚠ **Correlation, not just integrity.** On a session a caller routes by
+    #: `request_id` (§6.11 (b)) — and **two authors on one session may choose
+    #: the same `request_id`**, which §4.2a now permits. `request` is what
+    #: tells them apart, so a caller that verified the signature and skipped
+    #: this field would accept the wrong author's answer.
+    #:
+    #: ⚠ **Set at the WIRE boundary, not by the handlers.** It is
+    #: :meth:`Peer._send_locked`'s, so no response path can forget it — and
+    #: that is deliberate: 38 call sites each remembering a MUST is 38 chances
+    #: to ship an unsigned refusal, which is exactly the defect go found in
+    #: its own build (five unsigned refusals, all on paths no check drove).
+    request: bytes | None = None
 
     # v3.6 F4-cycle wire-shape: the outer wire envelope's `included`
     # map, surfaced on the response object so wire-level consumers
@@ -657,6 +889,12 @@ class ExecuteResponse:
         }
         if self.durability is not None:
             data["durability"] = self.durability.to_dict()
+        # §3a. Absent in exactly two cases (§4.11's uncorrelated refusal, and
+        # F114's id-only refusal of a frame whose root did not decode) and
+        # nowhere else — which is a rule, not a type constraint, so `None`
+        # here means *one of those two*, never *nobody set it*.
+        if self.request is not None:
+            data["request"] = bytes(self.request)
         h = compute_content_hash(self.TYPE, data)
         return {
             "type": self.TYPE,
@@ -695,4 +933,5 @@ class ExecuteResponse:
                 if durability_data
                 else None
             ),
+            request=data.get("request"),
         )

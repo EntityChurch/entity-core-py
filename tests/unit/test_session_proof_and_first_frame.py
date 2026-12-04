@@ -43,6 +43,13 @@ _BINDING = bytes(range(32))
 _OTHER_BINDING = bytes(reversed(range(32)))
 _PROTOCOLS = ["entity-core/1.0"]
 
+#: A stand-in declaration hash for the rows that are **not** about K-2. It is
+#: a value, not a shape: these rows build a proof directly rather than off a
+#: `hello`, so what matters is only that the proof's `declarations` and the
+#: verifier's expectation are the same value. K-2's own arms live in
+#: `test_k2_the_proof_covers_the_declarations.py`.
+_DECLS = b"\x00" + bytes(range(1, 33))
+
 
 def _frame(keypair: Keypair, binding: bytes = _BINDING, **kw) -> Envelope:
     return build_responder_first_frame(
@@ -60,13 +67,14 @@ def _frame(keypair: Keypair, binding: bytes = _BINDING, **kw) -> Envelope:
 
 def test_a_sound_proof_verifies() -> None:
     kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL)
+    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
     assert verify_session_proof(
         parts.included(),
         expected_role=ROLE_INITIATOR,
         expected_peer_id=kp.peer_id,
         expected_binding=_BINDING,
         expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
     ) is None
@@ -80,13 +88,14 @@ def test_a_reflected_proof_is_refused() -> None:
     themselves.
     """
     kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL)
+    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
     defect = verify_session_proof(
         parts.included(),
         expected_role=ROLE_RESPONDER,  # the verifier wanted the other role
         expected_peer_id=kp.peer_id,
         expected_binding=_BINDING,
         expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
     )
@@ -102,13 +111,14 @@ def test_a_proof_from_another_session_is_refused() -> None:
     make them equal.
     """
     kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _OTHER_BINDING, DEFAULT_CHANNEL)
+    parts = build_session_proof(kp, ROLE_INITIATOR, _OTHER_BINDING, DEFAULT_CHANNEL, _DECLS)
     defect = verify_session_proof(
         parts.included(),
         expected_role=ROLE_INITIATOR,
         expected_peer_id=kp.peer_id,
         expected_binding=_BINDING,
         expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
     )
@@ -125,13 +135,14 @@ def test_a_proof_naming_another_binding_is_refused() -> None:
     the one the session runs, is a failed proof."*
     """
     kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, "tls13")
+    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, "tls13", _DECLS)
     defect = verify_session_proof(
         parts.included(),
         expected_role=ROLE_INITIATOR,
         expected_peer_id=kp.peer_id,
         expected_binding=_BINDING,
         expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
     )
@@ -159,15 +170,16 @@ def test_an_absent_channel_is_accepted_until_gos_oracle_carries_k1() -> None:
     false statement, and refusing that costs no interoperability.
     """
     kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL)
+    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
     stripped = parts.proof.to_dict()
     del stripped["data"]["channel"]
 
-    import entity_core.protocol.session_proof as sp
+    from entity_core.channel import enforce_object_protection
 
-    assert sp.K1_CHANNEL_REQUIRED is False, (
-        "K-1's refusal is held until go's check set carries the row; "
-        "flipping this constant is the whole of the work"
+    assert enforce_object_protection(DEFAULT_CHANNEL) is False, (
+        "the absence of K-1's `channel` is refused on `ecs` already; the "
+        "trigger is *from the fold* over a secure binding (channel DRAFT 4), "
+        "and flipping `OBJECT_PROTECTION_FOLD_LANDED` is the whole of the work"
     )
     # ⚠ The signature still covers the proof **with** `channel`, so this
     # stripped proof fails step 2 — which is correct and is not what the row
@@ -178,12 +190,13 @@ def test_an_absent_channel_is_accepted_until_gos_oracle_carries_k1() -> None:
         expected_peer_id=kp.peer_id,
         expected_binding=_BINDING,
         expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
     )
     assert defect is not None and "channel" not in defect, (
         f"an absent `channel` was refused as a channel defect ({defect!r}); "
-        f"the clause is held until go's oracle carries K-1"
+        f"over a secure binding the clause binds from the fold"
     )
 
 
@@ -221,6 +234,7 @@ def test_a_peer_that_has_not_built_k1_still_authenticates() -> None:
         expected_peer_id=kp.peer_id,
         expected_binding=_BINDING,
         expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(),
         key_type=kp.key_type,
     ) is None, (
@@ -238,13 +252,14 @@ def test_a_proof_claimed_by_another_key_is_refused() -> None:
     the signature would accept a proof whose `signer` named someone else.
     """
     alice, bob = Keypair.generate(), Keypair.generate()
-    parts = build_session_proof(alice, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL)
+    parts = build_session_proof(alice, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
     defect = verify_session_proof(
         parts.included(),
         expected_role=ROLE_INITIATOR,
         expected_peer_id=alice.peer_id,
         expected_binding=_BINDING,
         expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=bob.public_key_bytes(),
         key_type=bob.key_type,
     )
@@ -259,13 +274,14 @@ def test_an_absent_signature_and_an_invalid_one_are_the_same_failure() -> None:
     found.
     """
     kp = Keypair.generate()
-    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL)
+    parts = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
 
     without = [parts.identity.to_dict(), parts.proof.to_dict()]
     absent = verify_session_proof(
         without,
         expected_role=ROLE_INITIATOR, expected_peer_id=kp.peer_id,
         expected_binding=_BINDING, expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(), key_type=kp.key_type,
     )
     assert absent is not None
@@ -277,6 +293,7 @@ def test_an_absent_signature_and_an_invalid_one_are_the_same_failure() -> None:
         [parts.identity.to_dict(), parts.proof.to_dict(), broken],
         expected_role=ROLE_INITIATOR, expected_peer_id=kp.peer_id,
         expected_binding=_BINDING, expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(), key_type=kp.key_type,
     )
     assert invalid is not None
@@ -291,7 +308,7 @@ def test_a_wire_supplied_content_hash_does_not_decide_what_was_signed() -> None:
     verifier recomputes from `{type, data}`.
     """
     kp = Keypair.generate()
-    honest = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL)
+    honest = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
 
     hostile = Entity(
         type=PROOF_TYPE,
@@ -300,6 +317,7 @@ def test_a_wire_supplied_content_hash_does_not_decide_what_was_signed() -> None:
             "peer_id": kp.peer_id,
             "binding": _OTHER_BINDING,  # another session
             "channel": DEFAULT_CHANNEL,
+            "declarations": _DECLS,
         },
         hash_algorithm=ALG_ECFV1_SHA256,
     ).to_dict()
@@ -310,6 +328,7 @@ def test_a_wire_supplied_content_hash_does_not_decide_what_was_signed() -> None:
         [kp and honest.identity.to_dict(), hostile, honest.signature.to_dict()],
         expected_role=ROLE_INITIATOR, expected_peer_id=kp.peer_id,
         expected_binding=_OTHER_BINDING, expected_channel=DEFAULT_CHANNEL,
+        expected_declarations=_DECLS,
         public_key=kp.public_key_bytes(), key_type=kp.key_type,
     )
     assert defect is not None, (
@@ -333,9 +352,9 @@ def test_two_proofs_are_refused_rather_than_one_being_picked() -> None:
     choice to the sender.
     """
     kp = Keypair.generate()
-    first = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL)
+    first = build_session_proof(kp, ROLE_INITIATOR, _BINDING, DEFAULT_CHANNEL, _DECLS)
     second = build_session_proof(
-        kp, ROLE_INITIATOR, _OTHER_BINDING, DEFAULT_CHANNEL,
+        kp, ROLE_INITIATOR, _OTHER_BINDING, DEFAULT_CHANNEL, _DECLS
     )
 
     proof, defect = find_session_proof(

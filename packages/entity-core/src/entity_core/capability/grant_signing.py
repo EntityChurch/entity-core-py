@@ -54,7 +54,7 @@ def build_signed_handler_grant(
     *,
     expires_at: int | None = None,
     not_before: int | None = None,
-    parent: bytes | None = None,
+    minted_under: bytes | None = None,
 ) -> tuple[Entity, Entity, Entity]:
     """Build (grant_entity, signature_entity, identity_entity) for a handler.
 
@@ -67,19 +67,29 @@ def build_signed_handler_grant(
     should also be retained (in content store at minimum) so the granter
     hash resolves.
 
-    .. rubric:: ``expires_at`` and ``parent`` are S-15 rules 2 and 3
+    .. rubric:: ``expires_at`` and ``minted_under`` are S-15 rules 2 and 3
 
     A grant the peer mints **because a caller asked** (``register``) carries
     `expires_at` no later than the presented capability's and records that
-    capability's content hash as ``parent``. The peer sets both; the caller
-    does not. Whatever reads the grant — dispatch reading a handler's grant —
-    then checks that link's validity and revocation, so **revoking the
+    capability's content hash as ``minted_under``. The peer sets both; the
+    caller does not. Whatever reads the grant — dispatch reading a handler's
+    grant — then checks that link's validity and revocation, so **revoking the
     caller's token revokes what it minted**.
 
     ⚠ **A grant the peer mints on its OWN act passes neither** — startup,
     local configuration, the handlers it registers itself. S-15: *"the peer's
-    own acts are not at a caller's request, carry no `parent`, and are
+    own acts are not at a caller's request, carry no `minted_under`, and are
     bounded by what they declare."*
+
+    ⭐ **The field is ``minted_under`` and NOT ``parent`` — C-10, ruled.**
+    `parent` is §5.5's chain link and nothing else. The two meanings shared
+    one name until proposal B DRAFT 3, and the collision was observable: a
+    stored grant presented as a `deliver_token` was chain-walked across
+    `parent` and failed linkage. **The rename alone would be a fail-open** —
+    the walker would see no link, and the grant, signed by this peer, would
+    verify as a **root** token with the registering token never consulted. So
+    the rename lands with its refusal (`delegation.py`), and the two are one
+    change.
     """
     identity_entity = create_identity_entity(keypair)
     identity_hash = identity_entity.compute_hash()
@@ -94,8 +104,8 @@ def build_signed_handler_grant(
         grant_data["expires_at"] = expires_at
     if not_before is not None:
         grant_data["not_before"] = not_before
-    if parent is not None:
-        grant_data["parent"] = bytes(parent)
+    if minted_under is not None:
+        grant_data["minted_under"] = bytes(minted_under)
 
     grant_entity = Entity(type="system/capability/token", data=grant_data)
 

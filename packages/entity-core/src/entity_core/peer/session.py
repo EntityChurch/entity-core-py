@@ -6,6 +6,7 @@ Represents the result of a successful connect handshake.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from entity_core.protocol.entity import Entity
 
@@ -66,3 +67,39 @@ class Session:
 
             identity_entity = create_peer_entity(self.remote_public_key, key_type)
             self.remote_identity_hash = identity_entity.compute_hash()
+
+    def remote_identity_entity(self) -> dict[str, Any] | None:
+        """The peer's `system/peer`, rebuilt from what the handshake proved.
+
+        **§3a's responder identity.** *"The session's peer for a response on a
+        session; the request's `audience` for a response forwarded or delivered
+        by `deliver_to`."* A caller verifying a response needs the key, and
+        this is the one place that always has it: the handshake proved
+        possession of `remote_public_key` (§4.6 step 2) and derived the
+        `key_type` from the peer-id, so the pair is exactly what
+        :meth:`_derive_identity_hash` already hashes.
+
+        ⚠ **Not the `remote_identity` the dial lifted off the authenticate
+        response.** That field is the acceptor's entity *verbatim*, which is
+        what the §6.5 (b) mint needs — and it is `None` whenever no capability
+        was granted, which is a legitimate establishment. A response-verifying
+        caller that read it would stop checking signatures on exactly those
+        sessions, silently.
+        """
+        if not self.remote_public_key:
+            return None
+        from entity_core.crypto.identity import (
+            KEY_TYPE_BYTE_TO_ENTITY_DATA,
+            decode_peer_id,
+        )
+        from entity_core.protocol.auth import create_peer_entity
+
+        key_type = "ed25519"
+        try:
+            kt_byte, _ht, _digest = decode_peer_id(self.remote_peer_id)
+            key_type = KEY_TYPE_BYTE_TO_ENTITY_DATA.get(kt_byte, "ed25519")
+        except Exception:
+            pass
+        return create_peer_entity(self.remote_public_key, key_type).to_dict(
+            include_hash=True,
+        )

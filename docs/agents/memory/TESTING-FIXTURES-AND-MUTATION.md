@@ -1007,3 +1007,38 @@ vector that passes before the fix is not a vector.
 ⚠ **Never `git checkout <file>` to undo a mutation.** It reverts to `HEAD`, which discards
 every uncommitted edit in that file — it cost a full re-do of five edits to `handlers/connect.py`
 in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.
+
+- **`Connection.connect` STARTS A READER TASK, so a row that hand-builds an envelope and then
+  calls `recv_envelope(conn.reader)` races it — and the symptom reads as a peer fault.**
+  *Candidate, 2026-10-15.* `RuntimeError: readexactly() called while another coroutine is
+  already waiting for incoming data`, raised from the session transport, looks like a
+  transport defect and is a harness defect. Several older rows use that pattern and pass by
+  winning the race. **Use `tests/session_helpers.open_established` for anything hand-built**:
+  it drives the channel and `authenticate` by hand and starts no demuxer. The capability the
+  row needs is in the authenticate response — `find_included(result.data.token)`, plus the
+  signature and the granter identity for its chain. `tests/integration/test_carried_request_draft3.py::_established`
+  is the helper.
+
+- **AN ORDERING ROW NEEDS A REFUSAL THAT IS ACTUALLY REACHABLE, and "out of scope" is not one
+  on this peer.** *Candidate, 2026-10-15.* Three §5.2-order rows needed a request that the
+  authority steps would refuse. The obvious constructions do **not** refuse:
+  `path="../../elsewhere"` with `operation="write"` is **inside** the default session grant,
+  and a handler path nobody registered still resolves — this peer registers `*` and `system/*`
+  as catchalls, so the walk finds a handler and `handlers: ["*"]` covers it. Both make the row
+  pass **vacuously**. What works: **present a capability whose `grantee` is another
+  identity** (§5.2's chain step refuses it whatever the policy grants), which is also the
+  construction the lent-authority row needs, so one shape serves both.
+  ⚠ And when you break a signature to test an order, **rebuild the signature entity so its own
+  `content_hash` is right** — mutating `data` in place leaves a mis-keyed `included` entry and
+  the admission boundary answers `400 hash_mismatch` before §5.2 runs at all. The row then
+  reads as measuring the refusal order while measuring the hash gate.
+
+- **A STUB THAT DRIFTS FROM THE REAL SIGNATURE READS AS "NOTHING HAPPENED" ON ANY PATH THAT
+  SWALLOWS EXCEPTIONS.** *Candidate, 2026-10-15.* `_reject_request_with_error` catches
+  everything by design (it is the path that keeps a bad request from tearing the connection
+  down). When §3a added a keyword to `_send_locked`, the test's three-argument capture stub
+  raised `TypeError`, the handler swallowed it, and the row failed as *"nothing was sent"* —
+  pointing at the peer rather than at the stub. **Fix the stub AND assert the new argument**,
+  so the stub is a check rather than a silencer:
+  `tests/integration/test_connection_robustness.py::test_reject_request_with_error_answers_execute`
+  now returns `(envelope, request_hash)` and asserts both.

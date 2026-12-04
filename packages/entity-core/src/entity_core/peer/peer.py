@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from entity_core.handlers.registry import RegisteredHandler
     from entity_core.peer.builder import _BuilderState
     from entity_core.peer.extensions import Extension
+from entity_core.channel import DEFAULT_CHANNEL
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
     ADVERTISED_PROTOCOLS,
@@ -175,7 +176,13 @@ from entity_core.protocol.carriage import carriage_scope
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import recv_envelope, send_envelope
-from entity_core.protocol.messages import Execute, ExecuteResponse
+from entity_core.protocol.messages import (
+    Execute,
+    ExecuteResponse,
+    execute_root_decode_defect,
+    readable_request_id,
+    recomputable_root_hash,
+)
 from entity_core.storage.content_store import NotifyingContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
@@ -774,6 +781,22 @@ class PeerConnectionState:
     # "the endpoint I dial to reach this peer", and an ephemeral NAT source
     # port written there is a routable-LOOKING value that routes nowhere.
     observed_address: str | None = None
+    #: ⭐ **The channel binding this connection runs over** (§4.3), recorded
+    #: here because the **core reads whether a binding is secure in exactly
+    #: three places** (channel §3, DRAFT 3) and two of them are on this
+    #: serving path: §4.2a's *"a request on its author's own session needs no
+    #: `expires_at` only over a secure binding"*, and what a received `CLOSE`
+    #: proves.
+    #:
+    #: ⚠ **Not a default standing in for a fact.** One binding is registered
+    #: today, so `ecs` is the only value this ever holds — and it is a field
+    #: rather than a constant at the readers because a second binding makes it
+    #: a variable without making any reader wrong. That is the same argument
+    #: §4.3 gives for `system/connection.parameters.channel` being required
+    #: even for `ecs`: *"a record of what happened, where a default would make
+    #: 'ran on ecs' and 'the peer did not write the field' the same
+    #: observable."*
+    channel: str = DEFAULT_CHANNEL
 
     def get_originating_ready(self) -> asyncio.Event:
         """Lazy in-loop accessor for the grant-received signal."""
@@ -1639,14 +1662,21 @@ class Peer:
             )
             return None, None
 
-        # ⭐ **S-15 rule 3 — dispatch reads the grant's `parent`, from durable
-        # state, BEFORE the grant's own interval.**
+        # ⭐ **S-15 rule 3 — dispatch reads the grant's `minted_under`, from
+        # durable state, BEFORE the grant's own interval.**
         #
-        # > *"It records the presented capability's content hash as `parent`,
-        # > and whatever reads it — dispatch reading a handler's grant, a mint
-        # > reading a policy entry — checks that link's validity and
-        # > revocation (S-7, S-8). **Revoking the caller's token revokes what
-        # > it minted.**"*
+        # > *"It records the presented capability's content hash as
+        # > `minted_under`, and whatever reads it — dispatch reading a
+        # > handler's grant, a mint reading a policy entry — checks that
+        # > link's validity and revocation (S-7, S-8). **Revoking the
+        # > caller's token revokes what it minted.**"*
+        #
+        # ⭐ **The field was `parent` until C-10** (proposal B DRAFT 3,
+        # ruled). `parent` is §5.5's chain link and keeps that meaning alone;
+        # this link is `minted_under`. **A reader left on the old name reads
+        # an absent link**, and an absent link means *"the peer wrote this
+        # itself, bounded by what it declares"* — so the rename, missed here,
+        # would silently retire rule 3 at the one site that enforces it.
         #
         # This is what makes S-15 more than a scope check: before it, *"a
         # one-hour token leaves a permanent handler, and revoking the token
@@ -1678,9 +1708,9 @@ class Peer:
         # ⚠ **Read from DURABLE state, never from a request view.** The grant
         # is persisted and so is its parent chain (S-10's *"a handler that
         # stores authority for later persists exactly what verifying it later
-        # needs"*), and a `parent` a caller could satisfy by carrying it is
-        # a parent that bounds nothing.
-        parent = grant_entity.data.get("parent")
+        # needs"*), and a `minted_under` a caller could satisfy by carrying it
+        # is a link that bounds nothing.
+        parent = grant_entity.data.get("minted_under")
         if isinstance(parent, bytes) and parent:
             from entity_core.capability.revocation import (
                 DefaultRevocationContext,
@@ -1720,6 +1750,178 @@ class Peer:
                 return None, "permission_denied"
 
         return grant_entity.data, None
+
+    def _request_is_unprotected(
+        self, data: dict[str, Any], conn_state: PeerConnectionState | None,
+    ) -> bool:
+        """Must this authored request carry its own `expires_at`? (§4.2a)
+
+        > *"A request whose `author` is the session's peer, **on a session
+        > whose binding is secure** (§4.0, C-2), is protected by the channel:
+        > it cannot be replayed onto this session or another (P-3), so it
+        > needs no `expires_at`. **Every other authored request is
+        > *unprotected*:** a **carried** request, one whose `author` is not the
+        > session's peer, and **any authored request on a session whose binding
+        > is not secure**. An unprotected request MUST carry `expires_at`, and
+        > is refused without one, `400 invalid_request`. *The receiver knows
+        > its own binding, so this needs no field: a request the channel cannot
+        > protect protects itself.*"*
+
+        ⚠ ***Carried* and *unprotected* are TWO WORDS** (DRAFT 3, F111), and
+        conflating them is a measured defect: *"one reading refused an author's
+        own session grant over `plain`."* **Carried** carries the authority
+        rule — a carried request runs under its own capability and nothing
+        else. **Unprotected** names only what must carry `expires_at`. A
+        request whose `author` is the session's peer runs under that session's
+        grant on **every** binding, `plain` included; over a binding that is
+        not secure it merely also needs a deadline.
+
+        ⚠ **No session at all counts as unprotected**, which is the
+        fail-closed direction: an authored request arriving with no
+        authenticated counterpart has nothing whose replay protection could be
+        relied on.
+        """
+        from entity_core.channel import SECURE_BINDINGS
+        from entity_core.utils.ecf import normalize_hash
+
+        session = conn_state.session if conn_state is not None else None
+        if session is None:
+            return True
+        channel = getattr(conn_state, "channel", None) or DEFAULT_CHANNEL
+        if channel not in SECURE_BINDINGS:
+            return True
+        session_peer_hash = session.remote_identity_hash
+        if not session_peer_hash:
+            return True
+        author_hash = normalize_hash(data.get("author"))
+        if not author_hash:
+            return True
+        return bytes(author_hash) != bytes(session_peer_hash)
+
+    def _author_deadline_defect(self, data: dict[str, Any]) -> str | None:
+        """§5.2 step 4 — has the author's `expires_at` passed? (§3, M-1)
+
+        ``None`` when the request is still within its author's deadline, or
+        carries none. A string is `403 request_expired`.
+
+        ⭐ **Judged by S-8's ONE validity predicate**, which keystone's M-1
+        asked for and arch ruled in: *"it is judged by §5.5's one validity
+        predicate: the request is expired at or past `expires_at + S`."* S-8
+        collapsed **four** expiry inequalities that were all live in this code
+        base at once, and *"two verifiers that apply different inequalities to
+        the same instant disagree on whether a request is authorized."* S-5's
+        request deadline was one of the four, so reaching for
+        `temporal_validity` here is not reuse for its own sake — it is the
+        rule.
+
+        ⚠ **`S` widens validity at both ends**, so a request *"expired one
+        second ago"* is still inside the skew. That is the predicate's
+        behaviour for every other temporal bound here, and a request deadline
+        that applied a tighter rule than a capability's would make the two
+        disagree about the same millisecond.
+
+        ⚠ **A malformed `expires_at` is NOT an expiry.** An unrepresentable
+        bound is a structural defect (`400`), and this function reports
+        nothing for it: under Python a bignum compares cleanly rather than
+        failing to decode, so a *"malformed"* verdict answered as `403
+        request_expired` would tell a caller to re-sign a request whose field
+        no conformant peer can read.
+        """
+        expires_at = data.get("expires_at")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+            return None
+
+        from entity_core.capability.temporal import temporal_validity
+
+        ok, reason = temporal_validity(
+            {"expires_at": expires_at}, int(time.time() * 1000),
+        )
+        if ok or reason != "expired":
+            return None
+        return (
+            f"the author's deadline has passed: `expires_at` is {expires_at} "
+            f"and this verifier's clock is past it by more than its declared "
+            f"skew (§3, §5.5's validity predicate). A resend is a new "
+            f"request under a new `request_id` (§4.2a)"
+        )
+
+    def _unprotected_structure_defect(
+        self, data: dict[str, Any], conn_state: PeerConnectionState | None,
+    ) -> str | None:
+        """§5.2 step 2's structural members, over a non-connect EXECUTE.
+
+        ``None`` when the request's structure is sound. Every return is a
+        `400 invalid_request`, and each is judged **without a signature**
+        because that is what makes the step the same at every peer.
+        """
+        expires_at = data.get("expires_at")
+        has_expiry = isinstance(expires_at, int) and not isinstance(
+            expires_at, bool,
+        )
+
+        # ⭐ §4.2b item 1, both arms: *"`expires_at` is required with `once`.
+        # Without one: `400 invalid_request`. **`once` on an EXECUTE with no
+        # `author` has no key, and is `400 invalid_request`**"* (keystone
+        # O-7). The second arm is the reason this predicate is not gated on
+        # `author`: `once`'s record is keyed `(author, request_id)`, so an
+        # unauthored `once` asks for a guarantee with no key to record it
+        # under — a structural impossibility, not an authentication failure.
+        if data.get("once") is True:
+            if data.get("author") is None:
+                return (
+                    "`once` on an EXECUTE with no `author` has no key: the "
+                    "record is keyed `(author, request_id)` (§4.2b item 1, "
+                    "keystone O-7)"
+                )
+            if not has_expiry:
+                return (
+                    "`once` requires `expires_at` (§4.2b item 1): the record "
+                    "a peer that offers at-most-once keeps is bounded by the "
+                    "author's deadline, so a `once` with no deadline asks "
+                    "for an unbounded record"
+                )
+
+        if data.get("author") is None:
+            # Unauthored and not a `once`: nothing structural here applies.
+            # §5.2's signature step is what an absent author fails (C-14).
+            return None
+
+        if self._request_is_unprotected(data, conn_state) and not has_expiry:
+            return (
+                "an unprotected request carries `expires_at` (§4.2a): this "
+                "request's author is not this session's peer, or the session's "
+                "binding is not secure, so the channel cannot bound its "
+                "replay and the request must bound its own — a request the "
+                "channel cannot protect protects itself"
+            )
+        return None
+
+    def _handler_is_entity_native(self, handler_pattern: str) -> bool:
+        """Does the stored handler at this pattern run code from the tree?
+
+        **B-2's discriminator, as DRAFT 4 narrows it (`SA-PY-92`): the
+        presence of `expression_path` on the stored `system/handler`.**
+
+        > *"What decides which case applies is recorded in the stored
+        > handler, namely whether it has `expression_path`. Who installed the
+        > handler is not recorded, and is not the test."*
+
+        ⚠ **Read from the TREE, never from the in-memory registry.** The
+        question is what the peer's durable state says this handler *is*, and
+        the registry is a process-lifetime binding — a handler written into
+        the tree by a party with write authority appears in no registry at
+        all, and that is precisely the party this discriminator exists to
+        catch. An absent or unreadable handler entity answers ``False``: with
+        nothing to dispatch there is no code to install, and the dispatch path
+        refuses it for its own reasons.
+        """
+        h = self.entity_tree.get(self.entity_tree.normalize_uri(handler_pattern))
+        if not h:
+            return False
+        entity = self.content_store.get(h)
+        if entity is None or entity.type != "system/handler":
+            return False
+        return entity.data.get("expression_path") is not None
 
     def _get_local_identity_hash(self) -> bytes:
         """Cached hash of the local peer's identity entity."""
@@ -2365,7 +2567,12 @@ class Peer:
                 request_id="",
                 message=f"http transport accepts only EXECUTE, got {msg_type}",
             )
-            await send_envelope(writer, Envelope(root=response.to_entity()))
+            # §3a: signed, like every other response. `request_hash=None` is
+            # §4.11's uncorrelated refusal — this frame is not an EXECUTE, so
+            # there is no request to name.
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
             return
 
         data = envelope.root.get("data", {})
@@ -2386,7 +2593,10 @@ class Peer:
                 uri=data.get("uri", ""),
                 local_peer_id=self.peer_id,
             )
-            await send_envelope(writer, Envelope(root=response.to_entity()))
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=envelope.root.get("content_hash"),
+            )
             return
 
         # Authenticated EXECUTE — await inline so the HTTP response carries
@@ -3898,15 +4108,27 @@ class Peer:
                             message=f"unknown message type: {msg_type!r}",
                         )
                         try:
-                            if conn_state.is_connected:
-                                await self._send_locked(
-                                    writer, conn_state,
-                                    Envelope(root=response.to_entity()),
-                                )
-                            else:
-                                await send_envelope(
-                                    writer, Envelope(root=response.to_entity()),
-                                )
+                            # ⛔ **The `else` arm here wrote this refusal
+                            # UNSIGNED**, which is §3a's defect class exactly:
+                            # a refusal on a path no probe drives. The split
+                            # existed to skip the write lock before
+                            # establishment, and the lock is harmless there —
+                            # so both arms take the one signing seam.
+                            #
+                            # **F117 names the request here too, when it can
+                            # be hashed.** This root is not an EXECUTE at all,
+                            # which under DRAFT 3 put it in the `request_id`
+                            # arm; under DRAFT 4 *"whatever it is refused
+                            # for"* includes *"this is not a message type I
+                            # serve"*. A root with no `type` still falls to
+                            # the id arm, which is the one case left.
+                            await self._send_locked(
+                                writer, conn_state,
+                                Envelope(root=response.to_entity()),
+                                request_hash=recomputable_root_hash(
+                                    envelope.root,
+                                ),
+                            )
                         except Exception as send_err:
                             logger.info(
                                 "[conn-close] peer=%s reason=write_failed "
@@ -4123,12 +4345,17 @@ class Peer:
             request_id = root.get("data", {}).get("request_id", "") if isinstance(
                 root.get("data"), dict
             ) else ""
+            # §3a: the hash **as received** (F112). The root decoded and its
+            # hash was validated at admission (§1.8 item 1), so this is the
+            # hash the author signed — trusted, not recomputed.
+            request_hash = root.get("content_hash")
             response = ExecuteResponse.error(
                 request_id=request_id,
                 message=f"request processing failed: {type(exc).__name__}",
             )
             await self._send_locked(
-                writer, conn_state, Envelope(root=response.to_entity())
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
         except Exception:
             logger.debug(
@@ -4235,6 +4462,27 @@ class Peer:
             request_id = ""
             message = f"frame did not decode (§4.11): {exc}"
 
+        # ⭐ **F114 — A PRE-ADMISSION REFUSAL NAMES WHAT IT CAN** (§3a, DRAFT 3;
+        # go A-84). Both halves land here, and the exception carries which:
+        #
+        # * **the root DECODED** (a hash-binding failure, a non-canonical
+        #   frame, a malformed one `cbor2` accepted) → the refusal names it by
+        #   `root_hash`, the hash **recomputed** over the decoded root. *"If
+        #   they arrived intact, that is the hash the author signed, and the
+        #   wait ends at once."*
+        # * **the root did NOT decode** → `root_hash` is `None`, and the
+        #   refusal carries the `request_id` it could read and no `request`.
+        #   **On a session the caller matches it by `request_id` alone**, which
+        #   is safe only because a resend is a new request (F108): a kept
+        #   refusal names bytes no later presentation carries.
+        #
+        # ⛔ **Signed either way.** §4.11's uncorrelated refusal has neither
+        # field, *"it is signed, it ends nothing"* — and that is not decoration:
+        # over a binding that is not secure an unsigned refusal is discarded by
+        # a conformant caller, which turns a coded refusal back into the
+        # timeout §4.11 exists to remove. Five of go's own refusals shipped
+        # unsigned on exactly these paths.
+        root_hash = getattr(exc, "root_hash", None)
         try:
             response = ExecuteResponse(
                 request_id=request_id,
@@ -4243,10 +4491,13 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=root_hash,
             )
             logger.debug(
-                "[decode-refusal] -> response status=%d code=%s request_id=%s",
+                "[decode-refusal] -> response status=%d code=%s request_id=%s "
+                "request=%s",
                 status, code, request_id or "<none>",
+                root_hash.hex()[:16] + "…" if root_hash else "<none> (F114)",
             )
         except Exception as write_error:  # pragma: no cover - best effort
             logger.info(
@@ -4259,14 +4510,54 @@ class Peer:
         writer: asyncio.StreamWriter,
         conn_state: PeerConnectionState,
         envelope: Envelope,
+        *,
+        request_hash: bytes | None = None,
     ) -> None:
-        """Serialized outbound write helper (V7 v7.48 §4.8, A.2).
+        """Serialized outbound write helper (V7 v7.48 §4.8, A.2) — **and §3a**.
 
         Acquires the per-connection write lock so multiple concurrent
         handler tasks cannot interleave bytes mid-frame on the same
         StreamWriter. Failures are logged at debug; the caller's task
         context decides whether to escalate.
+
+        .. rubric:: §3a is applied HERE, and that placement is the design
+
+        > *"Every EXECUTE_RESPONSE is signed by its responder `[MUST]` … and
+        > carries `request`, the content hash of the EXECUTE it answers."*
+
+        ⛔ **go shipped FIVE unsigned refusals** in its own build of §3a — the
+        `503 session_closing` and four replies the connection reader builds
+        itself — *"and no existing check sent those frames over plain."* Over
+        plain a caller throws an unsigned reply away and waits out its
+        timeout, so the defect is a hang rather than an error. The cause is
+        structural: a MUST applied at 38 call sites is 38 chances to forget
+        it, and the paths that get forgotten are the refusal paths no probe
+        drives.
+
+        **So every response this peer writes to a connection passes through
+        this one function, and this function signs it.** A new refusal path
+        added tomorrow is signed because it writes here, not because its
+        author read §3a.
+
+        ``request_hash`` is the content hash of the EXECUTE being answered,
+        **as received** (F112). ``None`` is the two cases §3a allows — §4.11's
+        uncorrelated refusal and F114's id-only refusal — and is never *"the
+        caller did not thread it through"*: an unanswerable frame is the only
+        thing that reaches here without one, and the signature is produced
+        either way.
         """
+        if (
+            isinstance(envelope.root, dict)
+            and envelope.root.get("type") == ExecuteResponse.TYPE
+        ):
+            from entity_core.protocol.signed_response import sign_response_envelope
+
+            envelope = sign_response_envelope(
+                self.keypair,
+                self._get_local_identity_hash(),
+                envelope,
+                request_hash,
+            )
         async with conn_state.get_write_lock():
             await send_envelope(writer, envelope)
 
@@ -4312,6 +4603,15 @@ class Peer:
         data = envelope.root.get("data", {})
         request_id = data.get("request_id", "")
         operation = data.get("operation", "")
+        # ⭐ **§3a: every response names the request it answers**, and the
+        # `authenticate` response is one of them
+        # (`session_authenticate_response_signed_names_its_request`). The hash
+        # is the root's **as received** (F112): *"the `authenticate` EXECUTE is
+        # hashed under ECFv1-SHA-256 (§4.5a item 1b) even when the response is
+        # authored under another format"* — which holds here by construction,
+        # because the value is the one the wire carried and the admission
+        # boundary validated, not a local re-encode under the active format.
+        request_hash = envelope.root.get("content_hash")
         # Per §3.4, params is entity-shaped on the wire. We keep it
         # entity-shaped for handlers — connect authenticate needs the
         # envelope (including content_hash) for signature verification,
@@ -4345,7 +4645,9 @@ class Peer:
                 request_id=request_id,
                 message=f"Unimplemented connect operation: {operation}",
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         if conn_state.connect.is_complete:
@@ -4365,7 +4667,9 @@ class Peer:
                 ),
                 code="connection_already_established",
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         try:
@@ -4414,8 +4718,10 @@ class Peer:
                         request_id=request_id,
                         message="No capability grant for this peer",
                     )
-                    await send_envelope(
-                        writer, Envelope(root=response.to_entity())
+                    await self._send_locked(
+                        writer, conn_state,
+                        Envelope(root=response.to_entity()),
+                        request_hash=request_hash,
                     )
                     return
 
@@ -4546,7 +4852,9 @@ class Peer:
                     included=response_envelope.included,
                 )
 
-                await self._send_locked(writer, conn_state, response_envelope)
+                await self._send_locked(writer, conn_state, response_envelope,
+                    request_hash=request_hash,
+                )
 
                 # Create session from connect state
                 conn_state.session = Session(
@@ -4716,7 +5024,9 @@ class Peer:
                 response = ExecuteResponse.bad_request(
                     request_id=request_id, message=str(e), code=code,
                 )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
 
     async def establish_via_rendezvous(self, peer_id: str) -> Any:
         """Establish with ``peer_id`` as a §3-rendezvous-met counterpart.
@@ -5573,6 +5883,7 @@ class Peer:
         conn_state: PeerConnectionState,
         writer: asyncio.StreamWriter,
         request_id: str,
+        request_hash: bytes | None = None,
     ) -> None:
         """S-6 — `connect:renew` on this established session `[MUST]`.
 
@@ -5630,6 +5941,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
@@ -5656,6 +5968,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
@@ -5674,6 +5987,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
@@ -5727,6 +6041,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
@@ -5746,6 +6061,7 @@ class Peer:
         await self._send_locked(
             writer, conn_state,
             Envelope(root=response.to_entity(), included=included),
+            request_hash=request_hash,
         )
         logger.debug(
             "[connect] renew -> fresh grant for %s", remote_peer_id[:8],
@@ -6509,6 +6825,50 @@ class Peer:
                 f"system/capability/grants/{handler_pattern}"
             )
             if not self.emit_pathway.entity_tree.get(grant_uri):
+                # ⭐ **B-2 NARROWED — the no-grant case is a COMPILED own
+                # handler only** (proposal B DRAFT 4, from our own
+                # `SA-PY-92`; arch confirmed go's
+                # `entity_native.missing_grant_fail_closed`).
+                #
+                # > *"An entity-native handler always receives its grant,
+                # > empty or not, and dispatch refuses an entity-native
+                # > handler whose grant is absent, `403 permission_denied`."*
+                #
+                # ⛔ **The authority this separates is INSTALLING CODE from
+                # WRITING DATA, and the grant is where the two are told
+                # apart.** Without the refusal, a party holding tree write at
+                # a path — and **not** `register` — writes a `system/handler`
+                # entity with an `expression_path`, makes tree-supplied code
+                # dispatchable there, and has it run with **each caller's**
+                # authority up to its own `max_scope`. Being able to write a
+                # path would mean being able to install code.
+                #
+                # ⚠ **The discriminator is `expression_path`, NOT who
+                # installed the handler** — and that choice is the whole of
+                # `SA-PY-92`'s answer. Nothing in the stored state records the
+                # installer: `register` writes the handler entity and the
+                # grant, and a direct tree write produces the same handler
+                # entity with no grant. **A rule keyed on the installer
+                # cannot be checked.** What the state *does* record is
+                # whether the code came from the tree.
+                #
+                # ⚠ **And a compiled handler's missing grant opens nothing**,
+                # which is why the line falls here and not elsewhere: a
+                # handler with no `expression_path` runs only code the peer
+                # bound itself, and one written into the tree directly has no
+                # body at all and is `501` (§6.1, *No runnable body*).
+                if self._handler_is_entity_native(handler_pattern):
+                    return _DispatchDenied(
+                        403,
+                        f"The entity-native handler {handler_pattern} has no "
+                        f"grant entity. An entity-native handler always "
+                        f"receives one at `register`, so its absence is "
+                        f"revocation, a partial restore or damage — and its "
+                        f"grant is the only evidence its code came through "
+                        f"`register` rather than through a tree write "
+                        f"(§6.8, proposal B B-2 as DRAFT 4 narrows it)",
+                        code="permission_denied",
+                    )
                 return {"grants": []}, None
 
         if handler_grant is None:
@@ -6625,9 +6985,76 @@ class Peer:
         request_id = data.get("request_id", "")
         uri = data.get("uri", "")
         operation = data.get("operation", "")
+        # ⭐ **§3a — the hash every response from this function names.**
+        #
+        # **As received** (F112): the root decoded and the admission boundary
+        # validated its hash (§1.8 item 1, §5.2a), so this is the hash the
+        # author signed. §1.8's rule is not advice here — *"trust it: MUST NOT
+        # recompute"* — and a local re-encode under the connection's **active**
+        # format would answer a floor-authored request with a `request` naming
+        # bytes the author never signed.
+        #
+        # ⚠ **It is read ONCE, at the top, deliberately.** Twenty-four refusal
+        # and result paths leave this function, and a per-site read is a
+        # per-site chance to read it after something mutated `data`.
+        request_hash = execute_entity.get("content_hash")
         # Per §3.4, params is entity-shaped on the wire. Handlers use a
         # ``params.get("data", params)`` shim to extract the payload.
         params = data.get("params", {})
+
+        # ------------------------------------------------------------------
+        # ⭐ **F114 — DOES THIS ROOT DECODE AS AN EXECUTE AT ALL?**
+        #
+        # > *"A frame whose root did not decode but whose `request_id` was read
+        # > is refused with `request_id` and no `request`."* (§3a, DRAFT 3)
+        #
+        # ⛔ **The seat that has to write this check is this one.** go decodes
+        # the root into a typed `ExecuteData`, so a member of the wrong CBOR
+        # type fails before dispatch; here `data.get("operation")` returns
+        # whatever arrived. An `operation` that is the integer `5` flowed to
+        # `verify_request_integrity` and came back `401 authentication_failed`
+        # for having no `author` — the right status for the wrong reason, from
+        # the wrong layer, telling a caller with a malformed frame to
+        # authenticate. Measured by go's
+        # `session_undecoded_root_refused_with_request_id`.
+        #
+        # ⚠ **First, before the address gate**, because this is §4.11's
+        # frame class and not §6.5's: nothing in the frame can be read as a
+        # request, so there is no address to evaluate.
+        #
+        # ⚠ **It NAMES the recomputed hash — F117, which withdrew the reading
+        # this seat shipped first.** DRAFT 3's F114 said a root that did not
+        # decode *as an EXECUTE* was named by `request_id` alone, and go and
+        # keystone's spike read it the same way. DRAFT 4 replaced all three
+        # with one rule: *"a root whose content hash the responder can compute,
+        # under the format received, is named by that hash, **whatever it is
+        # refused for**: its encoding, its hash, fields that do not type as an
+        # EXECUTE, a required member missing."* This root decoded as an
+        # entity, so it can be hashed, so it is named.
+        #
+        # ⭐ **Why that is the better rule**, in arch's words, because it is
+        # not obvious from either previous position: *"a response names its
+        # request by the strongest name the responder holds."* The hash matches
+        # exactly the bytes the author sent, so it needs **no *exactly one
+        # outstanding id* test** — and it is one rule instead of a judgement
+        # about how far a frame decoded, which is a judgement three seats made
+        # three ways.
+        decode_defect = execute_root_decode_defect(data)
+        if decode_defect is not None:
+            response = ExecuteResponse.bad_request(
+                request_id=readable_request_id(data),
+                message=(
+                    f"the EXECUTE root does not decode: {decode_defect} "
+                    f"(§4.11 pre-admission refusal; carried-request §3a, "
+                    f"F114/F117)"
+                ),
+                code="invalid_request",
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=recomputable_root_hash(execute_entity),
+            )
+            return
 
         # V1: Validate dispatch path per R12
         # Canonicalize(normalize(uri)) then validate_absolute_path
@@ -6652,7 +7079,9 @@ class Peer:
                 # emitted the generic here only because we never stated a code.
                 code="invalid_path",
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         # V7 §5.2 peers dimension: the target peer is read from the request
@@ -6695,43 +7124,53 @@ class Peer:
                 ),
                 code="invalid_request",
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         # ------------------------------------------------------------------
-        # ⭐ **§4.2a — WHAT A SESSION CARRIES**, and §4.7's own ordering puts
-        # it here: *"on an established session an EXECUTE's address is
-        # evaluated before session authorship (§4.2a) and before
-        # `verify_request` (§6.5)."*
+        # ⭐ **§4.2a, REPLACED — WHAT A SESSION CARRIES** (carried-request
+        # proposal DRAFT 3; it retires `401 not_session_author`).
         #
-        # > *"A session carries only frames its authenticated peer authored
-        # > `[MUST]`. An EXECUTE on a session has no `author` and targets
-        # > `system/protocol/connect` (the session's own operations), or has
-        # > `author` equal to the session's peer. Otherwise it is **401
-        # > `not_session_author`**, after the address gate and before the
-        # > signature check (§5.2)."*
+        # > *"A session carries frames. An EXECUTE on a session either targets
+        # > `system/protocol/connect` with no `author` (the session's own
+        # > operations), or carries `author`, `capability`, `audience` and a
+        # > signature, and is verified on them (§5.2), **whoever sent it**."*
         #
-        # This is what makes the core record **no requests**: a request
-        # arrives only on its author's own authenticated session, the session
-        # refuses a replayed message, and sending one on another session
-        # requires the author's identity key. So `request_id` is per session
-        # and nothing needs a replay table.
+        # ⛔ **`401 not_session_author` IS GONE, and the thing it protected has
+        # moved into the object.** The rule it came from — *"a session carries
+        # only frames its authenticated peer authored"* — became load-bearing
+        # at revision 13, when the core's record of every request was deleted
+        # and the session became the only replay defense. Its consequences were
+        # the cost: the relay's last hop had to become an INBOX deposit; a peer
+        # without INBOX could receive no relayed request; nothing carried by
+        # hand or stored could run in core; two identities needed two sessions.
+        # go measured §4.2a as the cause of **nine** multi-peer failures.
         #
-        # ⚠ **C-14 is the arm with two readings, and the ruling is `401
-        # authentication_failed` for an ABSENT author** (proposal B DRAFT 3):
-        # *"§4.2a's `[MUST]` makes it `401 not_session_author`; the tree's arm
-        # is 'author present and not the session's peer', so an absent author
-        # falls to `verify_request`."* M1 followed §4.2a; the ruling follows
-        # §6.5's tree — *"because §5.2's signature step is what an absent
-        # author fails"* — and that is what is built here. The two answers
-        # have the same status and differ in code, which is exactly the shape
-        # §4.7 exists to settle, so following the ruling rather than our own
-        # reading is the point.
+        # **What replaces it is `expires_at`, signed by the author** (below):
+        # a request that leaves its author's session carries its own deadline,
+        # and *"the replay that remains is bounded by what the author signed,
+        # and the core says so."* No receiver stores anything.
         #
-        # ⚠ **`not_session_author` is for a frame carrying SOMEONE ELSE's
-        # author**, which under the landed text is the only thing it can be:
-        # the replay proposal would retire the code entirely, and it is held,
-        # *"so the landed §4.2a, `not_session_author` included, is the text."*
+        # ⚠ **The confused deputy `not_session_author` prevented BY ACCIDENT is
+        # named here so its removal does not reopen it:** *"a carried request
+        # runs under its own `capability` and nothing else. The carrying
+        # session's grant, the floor and the policy entry for the session's
+        # peer never apply to it."* At this seat that holds **by
+        # construction** — authority comes only from `execute.capability`, and
+        # nothing in this function consults the session's grant — which is why
+        # there is no check here and a test asserts the absence instead.
+        #
+        # ⚠ **C-14's arm stands unchanged**: an EXECUTE with no `author` is
+        # `401 authentication_failed` at §5.2's signature step, *"because
+        # §5.2's signature step is what an absent author fails"*. It was never
+        # `not_session_author`'s, so retiring that code does not touch it.
+        #
+        # ⚠ **Two authors on one session may now choose the same
+        # `request_id`.** §3.2's *"`(author, request_id)` uniquely identifies a
+        # request"* becomes *"`request_id` is chosen by the author"*, and
+        # `request` on the response (§3a) is what tells their answers apart.
         # ------------------------------------------------------------------
         path = extract_handler_path(canonical_path)
         author = data.get("author")
@@ -6770,33 +7209,9 @@ class Peer:
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
                 )
                 return
-            session_peer_hash = (
-                conn_state.session.remote_identity_hash
-                if conn_state.session else None
-            )
-            if author is not None and session_peer_hash:
-                from entity_core.utils.ecf import normalize_hash
-
-                author_hash = normalize_hash(author)
-                if author_hash and bytes(author_hash) != bytes(
-                    session_peer_hash,
-                ):
-                    response = ExecuteResponse.unauthorized(
-                        request_id=request_id,
-                        message=(
-                            "this session carries only frames its "
-                            "authenticated peer authored (§4.2a); the "
-                            "`author` is another identity"
-                        ),
-                        code="not_session_author",
-                    )
-                    await self._send_locked(
-                        writer, conn_state,
-                        Envelope(root=response.to_entity()),
-                    )
-                    return
             # **C-6, ruled: `audience` is required with `author` (§3.2), so
             # its absence is STRUCTURE** — `400 invalid_request` at the
             # address gate. keystone found it had no code at all; all five
@@ -6813,6 +7228,45 @@ class Peer:
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
+                )
+                return
+
+            # --------------------------------------------------------------
+            # ⭐ **§5.2's ORDER, STEP 2 — STRUCTURE** (carried-request DRAFT 3
+            # §3, F110; the whole order is placed, and these are its
+            # structural `400 invalid_request` members).
+            #
+            # > *address gate (`400`) → **structure** (`400 invalid_request`:
+            # > an unprotected request with no `expires_at`; `once` with no
+            # > `expires_at` or no `author`; at a peer that offers `once`, an
+            # > `expires_at` past its longest lifetime) → signature (`401`) →
+            # > the author's deadline (`403 request_expired`) → chain, scope,
+            # > validity, revocation → … → the `once` step, last → the
+            # > handler.*
+            #
+            # **Structure needs no signature to judge**, which is why it sits
+            # ahead of one: *"a request that fails it is refused at the same
+            # step everywhere."* The deadline itself is the opposite case and
+            # is judged after the signature — see the `request_expired` site.
+            # --------------------------------------------------------------
+            # ⚠ **NOT gated on `author`.** `once` with no `author` has no key
+            # and is `400 invalid_request` (keystone O-7) — and that arm is
+            # only reachable on an **unauthored** frame, so a guard here would
+            # delete it. The `expires_at` arm reads `author` itself, inside the
+            # predicate, where the rule it comes from is stated.
+            structure_defect = self._unprotected_structure_defect(
+                data, conn_state,
+            )
+            if structure_defect is not None:
+                response = ExecuteResponse.bad_request(
+                    request_id=request_id,
+                    message=structure_defect,
+                    code="invalid_request",
+                )
+                await self._send_locked(
+                    writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
                 )
                 return
 
@@ -6840,7 +7294,8 @@ class Peer:
                     message=f"Unimplemented connect operation: {operation}",
                 )
                 await self._send_locked(
-                    writer, conn_state, Envelope(root=response.to_entity())
+                    writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
                 )
                 return
             if operation == "ping":
@@ -6869,12 +7324,13 @@ class Peer:
                 }
                 response = ExecuteResponse.success(request_id, pong)
                 await self._send_locked(
-                    writer, conn_state, Envelope(root=response.to_entity())
+                    writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
                 )
                 return
             if operation == "renew":
                 await self._serve_connect_renew(
-                    conn_state, writer, request_id,
+                    conn_state, writer, request_id, request_hash,
                 )
                 return
             # ⛔ **The `401 invalid_nonce` arm for a second `authenticate`
@@ -6900,7 +7356,9 @@ class Peer:
                 ),
                 code="connection_already_established",
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         # Build detailed execute log
@@ -6959,7 +7417,9 @@ class Peer:
                 message=TTL_EXHAUSTED_MESSAGE,
                 code=TTL_EXHAUSTED_CODE,
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         if bounds.budget_exhausted:
@@ -6968,7 +7428,9 @@ class Peer:
                 message=BUDGET_EXHAUSTED_MESSAGE,
                 code=BUDGET_EXHAUSTED_CODE,
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         # Decrement TTL on dispatch
@@ -7017,6 +7479,14 @@ class Peer:
             # `capability_expired` here and `capability_denied` at a seat
             # that happened to check the other way round.
             defer_validity_and_revocation=True,
+            # ⭐ **§5.2 STEP 4, invoked from inside the order** (F110). It
+            # runs after the signature step and before the chain step, and
+            # both of those live in `verify_request_integrity` — so handing
+            # it in is what puts it in the right place. Applying it to the
+            # RESULT instead put `capability_denied` ahead of
+            # `request_expired`, which is the order inverted; see the
+            # parameter's own docstring.
+            author_deadline=lambda: self._author_deadline_defect(data),
         )
         if not verification.valid:
             logger.warning("[dispatch] auth failed: %s", verification.error)
@@ -7072,6 +7542,30 @@ class Peer:
                 )
                 if isinstance(response.result, dict):
                     response.result["code"] = "capability_revoked"
+            elif verification.error_code == "request_expired":
+                # ⭐ **§5.2 step 4 — `403 request_expired`, a NEW code** (Q-2,
+                # ruled): *"the author's deadline and the capability's
+                # lifetime are different facts with different owners."* The
+                # remedies differ too — re-sign the request versus get a fresh
+                # token — which is the whole reason it is not
+                # `capability_expired`.
+                #
+                # ⚠ **No rejected marker.** The WB-27 marker records a
+                # *chain-dispatch denial*, and nothing of the chain was read
+                # here: the request was refused for a field its own author
+                # set. A marker would file this under the caller's authority
+                # having failed, which it did not.
+                logger.debug(
+                    "[dispatch] -> response status=403 code=request_expired",
+                )
+                response = ExecuteResponse(
+                    request_id=request_id,
+                    status=Uint(403),
+                    result={
+                        "code": "request_expired",
+                        "message": verification.error or "Request expired",
+                    },
+                )
             elif verification.error_code in (
                 "capability_expired", "capability_not_yet_valid",
             ):
@@ -7135,7 +7629,9 @@ class Peer:
                 response = _forbidden_with_rejected_marker(
                     request_id, msg, marker_hash,
                 )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         capability_data: dict[str, Any] = {}
@@ -7243,6 +7739,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
@@ -7330,7 +7827,9 @@ class Peer:
                     response.result["code"] = resolved.code
                     if isinstance(response.result.get("data"), dict):
                         response.result["data"]["code"] = resolved.code
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         handler = resolved.handler
@@ -7358,7 +7857,9 @@ class Peer:
                             message=f"Invalid resource target: {target_error}",
                             code="invalid_path",  # §3.3 — same seam, same code.
                         )
-                        await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+                        await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                            request_hash=request_hash,
+                        )
                         return
 
             # V7 §5.2: Dispatch-level resource check when resource is present
@@ -7387,7 +7888,9 @@ class Peer:
                     response = _forbidden_with_rejected_marker(
                         request_id, msg, marker_hash,
                     )
-                    await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+                    await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                        request_hash=request_hash,
+                    )
                     return
 
             # F68 — the handler is handed the EFFECTIVE set, never the raw one.
@@ -7461,6 +7964,7 @@ class Peer:
                 response.result["code"] = code
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
@@ -7487,7 +7991,9 @@ class Peer:
                     request_id=request_id,
                     message="deliver_to requires deliver_token",
                 )
-                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
+                )
                 return
 
             # ⛔ **Resolved through the REQUEST'S VIEW, not the store** — S-10
@@ -7531,7 +8037,9 @@ class Peer:
                     request_id=request_id,
                     message="deliver_token not found",
                 )
-                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
+                )
                 return
 
             # Check token authorizes inbox handler with receive operation
@@ -7563,7 +8071,9 @@ class Peer:
                 response = _forbidden_with_rejected_marker(
                     request_id, msg, marker_hash,
                 )
-                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
+                )
                 return
 
         # Step 2.5 — resolve and validate the executing handler's OWN grant
@@ -7623,9 +8133,70 @@ class Peer:
                 response.result["code"] = refusal_code
                 if isinstance(response.result.get("data"), dict):
                     response.result["data"]["code"] = refusal_code
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
         handler_grant, handler_grant_hash = authorized
+
+        # ------------------------------------------------------------------
+        # ⭐ **§5.2's ORDER, LAST STEP — THE `once` STEP**, after every refusal
+        # that could stop the handler and immediately before it (§4.2b,
+        # DRAFT 3's F110).
+        #
+        # > *"The `once` step comes last, after every refusal that could stop
+        # > the handler. `0.8.3.26` §3.3 makes every `501` reachable only after
+        # > `check_permission` passes, and `once_unsupported` keeps that
+        # > one-line rule. **A record written for a request that is then
+        # > refused would make a later `409` say "it was admitted" when it was
+        # > not.**"*
+        #
+        # ⚠ **The second sentence is why the position is normative and not
+        # cosmetic**, even at a peer like this one that keeps no record: the
+        # row that measures it is
+        # `session_order_once_outside_capability_403_not_501` — a `once`
+        # request outside its capability answers `403`, never `501`. A peer
+        # that refused `once` early would tell a caller *"I don't support
+        # this"* about a request it would have refused anyway, which leaks
+        # nothing but misdirects every remedy.
+        #
+        # ⭐ **THIS PEER DOES NOT OFFER `once`, AND THE REFUSAL IS THE POINT.**
+        # §6 Q-5, ruled: *"a peer MAY offer it and MUST refuse it if it does
+        # not. Offering costs a bounded record and a restart rule … **The
+        # refusal is what keeps the guarantee honest, so the refusal is the
+        # floor.**"* And §4.2b item 2 says why it cannot simply be ignored:
+        # *"It MUST NOT execute it as if the field were absent: an ignored
+        # `once` is a guarantee the author was told it had. **This is why the
+        # field is core and not an extension's: an unknown field is ignored
+        # (ADR-0002), so only a core field can oblige a refusal.**"*
+        #
+        # ⚠ **We also declare no `once_max_ms`** in `hello`/`authenticate`
+        # (§4.2b item 7), which is the other half of the same answer: present
+        # means offered, so a peer that does not offer it says nothing — and
+        # *"an author MUST NOT send `once` to a peer that has not declared
+        # it"* (RP-2). The declaration and the refusal are consistent by
+        # construction rather than by a check keeping them in step.
+        if data.get("once") is True:
+            logger.debug("[dispatch] -> response status=501 code=once_unsupported")
+            response = ExecuteResponse(
+                request_id=request_id,
+                status=Uint(501),
+                result={
+                    "code": "once_unsupported",
+                    "message": (
+                        "this peer does not offer at-most-once execution "
+                        "(§4.2b item 2): it declares no `once_max_ms` and "
+                        "refuses rather than running the request as if the "
+                        "field were absent, because an ignored `once` is a "
+                        "guarantee the author was told it had"
+                    ),
+                },
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
+            return
 
         # Step 3: Dispatch to handler (handler does path-level checks)
         # Extract chain_id/parent_chain_id from bounds for tracing
@@ -7793,7 +8364,9 @@ class Peer:
                     },
                     durability=conflict_durability,
                 )
-                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                    request_hash=request_hash,
+                )
                 return
 
             # §6: write-ahead preserve the originating EXECUTE so the
@@ -7875,7 +8448,9 @@ class Peer:
             response = ExecuteResponse.precondition_failed(
                 request_id=request_id, durability=durability_field,
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
             return
 
         # V7.8: Async delivery — return 202 immediately, process in
@@ -7891,7 +8466,9 @@ class Peer:
                 result=None,
                 durability=durability_field,
             )
-            await self._send_locked(writer, conn_state, Envelope(root=response_202.to_entity()))
+            await self._send_locked(writer, conn_state, Envelope(root=response_202.to_entity()),
+                request_hash=request_hash,
+            )
 
             # Launch async processing task
             asyncio.create_task(
@@ -7967,6 +8544,7 @@ class Peer:
                 root=response.to_entity(),
                 included=wire_included_list,
             ),
+            request_hash=request_hash,
         )
 
     async def _process_async_delivery(

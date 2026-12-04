@@ -135,7 +135,13 @@ def build_responder_first_frame(
         data["skew_ms"] = Uint(skew_ms)
 
     hello = Entity(type=HELLO_TYPE, data=data, hash_algorithm=ALG_ECFV1_SHA256)
-    proof = build_session_proof(keypair, ROLE_RESPONDER, binding, channel)
+    # K-2 (channel §3, DRAFT 3): the proof covers the declaration it travels
+    # with, which on this frame is the `hello` itself. Built from the entity
+    # we are about to send, so the two cannot disagree by construction — a
+    # hash threaded in from a caller is a hash that can be stale.
+    proof = build_session_proof(
+        keypair, ROLE_RESPONDER, binding, channel, hello.compute_hash(),
+    )
     return Envelope(root=hello.to_dict(), included=proof.included())
 
 
@@ -225,23 +231,42 @@ def first_frame_defect(
             f"cannot verify"
         )
 
-    # `role`, `binding`, `channel`, and the signature — §4.6 steps 1-2's
-    # predicate, which is one function so the two legs cannot drift.
+    # ⚠ **K-2 moves ONE check ahead of step 1, and only one.** The proof's
+    # `declarations` is compared against the hash of the `hello` this frame
+    # carries, so step 1 now has the hello's shape as an input: a root with no
+    # `data` object has no declaration hash to compute, and comparing against
+    # a hash of `{}` would report *"the declarations do not match"* for a
+    # frame whose defect is that it carries no declaration at all. Every
+    # refusal on this leg is a silent close and the log line is the whole
+    # observable, so **attributing it correctly is the entire value of the
+    # §4.7 order** — which is why this is a hoist of the shape guard rather
+    # than a vacuous compare.
+    hello_data = root.get("data")
+    if not isinstance(hello_data, dict):
+        return "the hello carries no `data`"
+
+    # `role`, `binding`, `channel`, `declarations`, and the signature — §4.6
+    # steps 1-2's predicate, which is one function so the two legs cannot
+    # drift.
     defect = verify_session_proof(
         envelope.included,
         expected_role=ROLE_RESPONDER,
         expected_peer_id=claimed,
         expected_binding=our_binding,
         expected_channel=channel,
+        # Recomputed from the received `data`, never read off the frame's
+        # `content_hash` (§5.2's validate-before-trust): a wire-supplied hash
+        # would let a sender nominate which declaration its proof covers,
+        # which is K-2 with its one job removed.
+        expected_declarations=Entity(
+            type=HELLO_TYPE, data=hello_data, hash_algorithm=ALG_ECFV1_SHA256,
+        ).compute_hash(),
         public_key=bytes(public_key),
         key_type=key_type,
     )
     if defect is not None:
         return defect
 
-    hello_data = root.get("data")
-    if not isinstance(hello_data, dict):
-        return "the hello carries no `data`"
     if hello_data.get("peer_id") != claimed:
         return "the hello's `peer_id` is not the proof's"
     if not is_canonical_peer_id(claimed):

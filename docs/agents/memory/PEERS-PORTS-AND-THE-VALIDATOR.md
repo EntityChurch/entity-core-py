@@ -342,3 +342,43 @@ Nine instances of one class: a fixed port held by something that is not the peer
   log has one line per pass per check and no two of them are claims about the same peer.
   *And the reasoning was right: the measurement that "disagreed" with it was never a
   measurement of the same thing.*
+
+- **PASS 7 is the multi-peer pass, it is NEW, and a non-go peer in the A role cannot pass
+  `odr2`/`odr3` for a reason that is in the harness.** *Candidate, 2026-10-15.*
+  `peer-manager start` resolves `--inbox-relay-registry <name>` to
+  `state.Peers[name].PeerID` (`cmd/peer-manager/start.go:288`), and **for every python and
+  rust peer that field holds the literal string `(connect to discover)`** — `peer-manager
+  list` shows it on every py/rust row and a real id on every go row. So PASS 7 starts B with
+  `-inbox-relay-registry (connect to discover)`, read live off `/proc` in two separate runs,
+  and `odr2`'s own failure text names that exact state. **`odr3` fails behind the same cause
+  and reports something else** (an S-10 signature-slot observation), so it cannot be
+  attributed while `odr2`'s cause stands. Routed in
+  `ROUTING-2026-10-15-a` §3.1. **Do not take a PASS 7 `odr*` red as a py defect without
+  reading B's command line first.**
+
+- **BISECT A NEW PASS BEFORE REPORTING IT, and the cheap way is `ENTITY_PYTHON_DIR`.**
+  *Candidate, 2026-10-15.* PASS 7's first run against py showed 7 failures and the
+  temptation was to call them pre-existing on their subject matter (route tables, relay
+  hops). `git worktree add /tmp/py-pre <pre-change-sha>` + `make build` there +
+  `ENTITY_PYTHON_DIR=/tmp/py-pre go run ./cmd/peer-manager start --type python …` measures
+  the old tree in fifteen minutes. **The result was better than "pre-existing": 9 failures
+  before, 7 after — the round under test had CLOSED two** (`acme_14_1_*`, the delegated-
+  controller rows §4.2a caused), which is a claim worth making and one nobody would have made
+  from the failure list alone. ⚠ The image tag is fixed (`entity-core-py:latest`), so the
+  worktree build **clobbers** it: `make build` from the real tree again before any further
+  measurement, and `peer-manager`'s *"image is current (already built from <sha>)"* line is
+  how you confirm which tree you just measured.
+
+- **A failed gate run leaves peers that NO instrument on this box can reap, and the ports
+  stay held.** *Candidate, 2026-10-15.* `validate-complete.sh` exiting non-zero skips its
+  cleanup; `peer-manager` has already removed the state entry, so `peer-manager stop <name>`
+  answers *"not found"* while the process runs on. This box's fleet policy denies `kill` to an
+  agent seat **outright, by pattern and by PID** (`~/.claude/hooks/block-process-kill.sh`), and
+  `podman stop` on the container is refused as the same action by another route — correctly, since
+  a seat cannot prove whose container it is. **So the only move is: pick new ports and record the
+  orphans for the operator.** Four were held from one session's runs (`18453`, `18457`–`18459`)
+  plus three from a bisect (`18487`–`18489`). The standing rule *"reap after a non-zero exit,
+  before re-measuring"* is **not performable by an agent seat on this box** — what is
+  performable is the pre-flight (`ss -ltn` plus a grep of both trees) and a fresh port block.
+  Asked of go in `ROUTING-2026-10-15-a` §6: `peer-manager stop` should fall back to the
+  deterministic `entity-pm-<name>` container when the state entry is gone.

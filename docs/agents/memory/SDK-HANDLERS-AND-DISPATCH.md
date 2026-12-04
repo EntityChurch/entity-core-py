@@ -278,3 +278,53 @@
   `test_remove_is_idempotent` + `test_a_404_from_a_peer_that_reports_one_is_also_absorbed`
   are the pair. A single-sided test proves nothing here: our peer only ever produces one
   of the two answers, so the untested branch is the one that breaks on contact.
+
+- **A `[MUST]` APPLIED AT N CALL SITES IS N CHANCES TO FORGET IT, AND THE SITES THAT GET
+  FORGOTTEN ARE THE REFUSAL SITES.** ***RATIFIED 2026-10-15.*** §3a makes every
+  EXECUTE_RESPONSE signed; `Peer._send_locked` had **38** callers and four more response
+  paths written around it, and **all four of the ones that bypassed it were refusals**: the
+  HTTP path's two (a non-EXECUTE root, the pre-establishment `401`), the TCP
+  pre-establishment unknown-root-type refusal **on its `else` arm**, and `_handle_connect`'s
+  *"No capability grant for this peer"* `403`. Three are on paths no cohort probe drives, and
+  over a binding without C-1 the symptom is a **hang at the far end with every step here
+  reporting success** (a conformant caller discards an unsigned response). go shipped five of
+  exactly these and named the cause: *"no existing check sent those frames over plain."*
+  **What to do: put the rule at the ONE seam and gate the seam.**
+  `tests/unit/test_every_response_is_signed_3a.py` walks `peer.py`'s AST for a
+  `send_envelope` call mentioning `response` outside `_send_locked` — **plus a second row
+  asserting the seam still CALLS the signer**, because the first is satisfiable by deleting
+  the signing. ⚠ That second row was itself wrong first time: `ast.dump` over the function
+  body matches the function-local `from … import sign_response_envelope`, so a seam that
+  imported the helper and called something else read clean. **Look for a Call node, not a
+  name.** Measured, both ways.
+
+- **AN ORDERING STEP THAT SITS BETWEEN TWO STEPS OF ONE FUNCTION CANNOT BE APPLIED TO THAT
+  FUNCTION'S RESULT.** *Candidate, 2026-10-15.* §5.2's order puts the author's deadline
+  after the **signature** step and before the **chain** step; both live inside
+  `verify_request_integrity`. Checking the deadline on the returned
+  `VerificationResult` therefore puts `capability_denied` ahead of `request_expired` — the
+  order inverted — and it looks right at the call site, where the two reads are adjacent
+  lines. `author_deadline` is now a parameter of the function that owns the order, invoked at
+  the boundary. **Caught by our own row before it left the seat**
+  (`test_expired_and_outside_its_capability_answers_request_expired`), which is why that row
+  presents a capability whose **grantee is another identity** rather than a path that happens
+  to be out of scope: this peer's default policy covers almost everything, and a "denied"
+  request that is actually permitted makes an ordering row pass vacuously.
+
+- **`entity_sdk`'s §16.1 MUST list is COMPLETE, and `register_handler` is where the detail
+  lives.** *Moved out of `AGENTS.md` 2026-10-15, under its own rule: "would a newcomer need
+  this before their first change?" — no; "only when they hit the thing it describes?" — yes.*
+  `entity_sdk/handlers.py` carries §11.6's contract: the **four §11.6.1 paired writes in
+  order**; the collision check on **both** sides before any write; §11.6.2's handle
+  (idempotent close, `async with`, and **no finalizer at all** — §11.6.2 forbids relying on
+  GC, and *a cleanup that only sometimes runs is worse than one that never does*); §11.6.4
+  compensation with types exempt; and §12.5's four code strings as constants.
+  **§11.6.9 service-owning handlers is deliberately unbuilt**: §16.1's MUST line does not
+  name it, §11.6.9 says to prove the contract on a new extension first, and publishing its
+  two type definitions **with no producer** would manufacture the type-census divergence
+  §6a.9.3 warns about — which is the same class
+  `tests/unit/test_a_published_type_matches_the_wire.py` now gates from the other direction.
+  ⚠ **The dispatch index is not public surface** (§11.6 MUST NOT): `EntityClient` holds its
+  peer privately, `HandlerRegistration` is the only way back out, and **a test asserts the
+  public names** — because *"we didn't add an accessor"* is exactly what a later convenience
+  method erases.

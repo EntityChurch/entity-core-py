@@ -777,20 +777,40 @@ class TestTypeFieldsContent:
     """Tests verifying V7.7 field content matches protocol spec."""
 
     def test_connect_hello_fields(self):
-        """system/protocol/connect/hello fields match IMPLEMENTATION-SPEC §3.5 V7.7."""
+        """§3.8 `system/protocol/connect/hello`, field for field.
+
+        ⛔ **This row ASSERTED the four fields the wire does not have.** It
+        required `nonce` — retired by the session fold, and a code
+        implementations MUST NOT emit — plus `compression` and `encryption`,
+        which are in no §3.8 declaration and which this peer has never sent;
+        and it said nothing about `skew_ms`, which this peer DOES send. So the
+        row was pinning the drift rather than catching it, and go's §12.3
+        census found all four in one line.
+
+        **Written as one equality now**, for the reason the `authenticate` row
+        below gives: a row that checks members one at a time passes on every
+        state in which a member is missing.
+        """
         entities = get_all_type_entities()
         hello = next(e for e in entities if e.data["name"] == "system/protocol/connect/hello")
 
-        fields = hello.data["fields"]
-        assert fields["peer_id"] == {"type_ref": "system/peer-id"}
-        assert fields["nonce"] == {"type_ref": "primitive/bytes"}  # bytes per spec
-        assert fields["protocols"] == {"array_of": {"type_ref": "primitive/string"}}
-        assert fields["timestamp"] == {"type_ref": "primitive/uint"}
-        # Optional fields per spec §9.2
-        assert fields["hash_formats"]["optional"] is True
-        assert fields["key_types"]["optional"] is True
-        assert fields["compression"]["optional"] is True
-        assert fields["encryption"]["optional"] is True
+        assert hello.data["fields"] == {
+            "peer_id": {"type_ref": "system/peer-id"},
+            "protocols": {"array_of": {"type_ref": "primitive/string"}},
+            "timestamp": {"type_ref": "primitive/uint"},
+            "hash_formats": {
+                "array_of": {"type_ref": "primitive/string"},
+                "optional": True,
+            },
+            "key_types": {
+                "array_of": {"type_ref": "primitive/string"},
+                "optional": True,
+            },
+            "skew_ms": {"type_ref": "primitive/uint", "optional": True},
+            # §4.2b item 7 — in the type on both legs; presence in an
+            # INSTANCE is the offer, and this peer sets it in neither.
+            "once_max_ms": {"type_ref": "primitive/uint", "optional": True},
+        }
 
     def test_connect_authenticate_fields(self):
         """§3.8 `system/protocol/connect/authenticate`, field for field.
@@ -826,6 +846,7 @@ class TestTypeFieldsContent:
             "grant": {
                 "type_ref": "system/capability/grant", "optional": True,
             },
+            "once_max_ms": {"type_ref": "primitive/uint", "optional": True},
         }
 
     def test_connect_session_proof_fields(self):
@@ -833,9 +854,15 @@ class TestTypeFieldsContent:
 
         It was not: a counterparty resolving the entity the handshake's
         authentication rests on got a `404`, and go's `types_all_present`
-        scored a §9.5 core-floor type missing. `channel` (K-1) is emitted on
-        the wire and deliberately not declared here — the channel proposal
-        is non-binding until folded.
+        scored a §9.5 core-floor type missing.
+
+        ⭐ **`channel` (K-1) and `declarations` (K-2) are declared optional
+        now, and the decision flipped on a measurement.** While go had built
+        neither, declaring them would have made our census disagree with the
+        landed §3.8 we cite; go has now built both and declares them optional,
+        so withholding them makes the census disagree the other way. The
+        constant rule is that the published type is a claim about the wire,
+        and this peer emits both.
         """
         entities = get_all_type_entities()
         proof = next(
@@ -846,6 +873,8 @@ class TestTypeFieldsContent:
             "role": {"type_ref": "primitive/string"},
             "peer_id": {"type_ref": "system/peer-id"},
             "binding": {"type_ref": "primitive/bytes"},
+            "channel": {"type_ref": "primitive/string", "optional": True},
+            "declarations": {"type_ref": "system/hash", "optional": True},
         }
 
     def test_execute_fields(self):

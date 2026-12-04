@@ -499,7 +499,10 @@ async def _handle_register(
                     and not isinstance(caller_expires, bool)
                     else None
                 ),
-                parent=(
+                # C-10, ruled: rule 3's link is `minted_under`, never §5.5's
+                # `parent`. One meaning, one name — and `delegation.py`
+                # refuses this grant if it is ever *presented*.
+                minted_under=(
                     ctx.caller_capability_hash if at_a_callers_request else None
                 ),
             )

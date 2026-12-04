@@ -73,6 +73,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from entity_core.channel import DEFAULT_CHANNEL, enforce_object_protection
 from entity_core.channel.ecs import EcsHandshake, build_offer
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
@@ -96,6 +97,10 @@ from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.protocol.session_transport import (
     SessionStream,
     TruncatedSessionError,
+)
+from entity_core.protocol.signed_response import (
+    ResponseVerdict,
+    verify_response,
 )
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
@@ -135,6 +140,22 @@ def _ingest_handshake_envelope(
 
 
 @dataclass
+class _PendingCall:
+    """One in-flight request: the Future to resolve, and what it sent.
+
+    ⭐ **The `request_hash` is why this is a pair and not a bare Future.**
+    §3a's caller test needs *"the content hash of a request the caller sent and
+    has not had answered"*, which only the sender knows — and `request_id`
+    cannot stand in for it: §4.2a now lets **two authors share one session**,
+    so two outstanding requests may carry the same `request_id` and `request`
+    is the field that tells their answers apart.
+    """
+
+    future: asyncio.Future[Envelope]
+    request_hash: bytes | None
+
+
+@dataclass
 class Connection:
     """Wrapper around an authenticated connection.
 
@@ -162,10 +183,23 @@ class Connection:
     # (must be inside the running event loop). Initialized by
     # :meth:`_ensure_reader_started`, which is called at the tail of
     # :meth:`connect` after the handshake-time recv() calls complete.
-    _pending: dict[str, asyncio.Future[Envelope]] = field(default_factory=dict)
+    _pending: dict[str, _PendingCall] = field(default_factory=dict)
     _reader_task: asyncio.Task[None] | None = None
     _write_lock: asyncio.Lock | None = None
     _closed: bool = False  # signature, granter identity, etc.
+    #: The channel binding this connection runs over (§4.3). Read by §3a's
+    #: caller test to decide the one transitional case — an unsigned response
+    #: is discarded from the first build over a binding that is not secure,
+    #: and from the fold over a secure one.
+    channel: str = DEFAULT_CHANNEL
+    #: ⭐ **§3a: *"A caller SHOULD count the responses it discards. It is the
+    #: only sign that someone on the path is writing them."***
+    #:
+    #: A discarded response is otherwise **invisible**: the request stays
+    #: outstanding and fails as `recv_timeout`, which is indistinguishable
+    #: from a peer that never answered. The counter is the difference between
+    #: *"the network is slow"* and *"someone is forging responses at us."*
+    discarded_responses: int = 0
     # V7 §6.11(b) dialer-side reentry / EXTENSION-SIGNALING §6.5 (b)
     # "Reach-back serving" [MUST] — see the module docstring. Set by the
     # owning Peer when it dials; ``None`` on a bare Connection, which then
@@ -400,7 +434,13 @@ class Connection:
                 f"F-WB28: duplicate request_id {request_id!r} on this "
                 f"Connection — refusing to clobber pending Future"
             )
-        self._pending[request_id] = future
+        # §3a: the hash of what we are about to send, kept beside the Future
+        # because the caller's test compares the response's `request` against
+        # it. Taken from the wire envelope so it is the hash of the bytes that
+        # actually cross — a response names what arrived, not what we meant.
+        self._pending[request_id] = _PendingCall(
+            future, wire_envelope.root.get("content_hash"),
+        )
 
         try:
             # Per-connection write serialization so frame bytes from
@@ -569,6 +609,104 @@ class Connection:
             logger.debug("failed to answer inbound keepalive ping: %s", e)
         return True
 
+    def demux_response(self, env: Envelope) -> None:
+        """Route one EXECUTE_RESPONSE to its waiting caller, or discard it.
+
+        **§3a's caller test, and the reason it is a named method.** The
+        reader loop called this inline, and a row that wanted to drive a
+        forged response had no way in short of standing up a hostile
+        responder. go has the same seam (`handleResponse`) for the same
+        reason. It is public because a test is a legitimate caller: the
+        behaviour it holds — *discard, do not fail* — is not observable from
+        outside the connection, since a discarded response looks exactly like
+        a peer that never answered.
+
+        > *"A caller accepts a response only when its signature verifies
+        > under the identity key of the peer the request was sent to, and its
+        > `request` is the content hash of a request the caller sent and has
+        > not had answered. A response that fails either test is **discarded**,
+        > and the request it claims to answer **stays outstanding**; at the
+        > request's deadline it fails as §6.12's `recv_timeout`. **A forged
+        > response must not be able to end a wait it could not answer.**"*
+        """
+        rid = env.root.get("data", {}).get("request_id", "")
+        # ⚠ **PEEKED, not popped** — §3a. A response that fails the caller's
+        # test is discarded and the request stays outstanding. Popping first
+        # and then refusing would hand anyone on the path a one-frame denial
+        # of every request, which relocates the attack rather than closing it.
+        call = self._pending.get(rid)
+        if call is None:
+            # Unmatched response — the caller may have timed out and cleaned
+            # up its pending entry, or the request_id is corrupted. Log;
+            # don't crash.
+            logger.warning(
+                "F-WB28: unmatched EXECUTE_RESPONSE request_id=%r "
+                "(no pending caller; likely timed out)", rid,
+            )
+            return
+        verdict = verify_response(
+            env,
+            responder_identity=self.session.remote_identity_entity(),
+            request_hash=call.request_hash,
+            require_signed=enforce_object_protection(self.channel),
+        )
+        if verdict is not None and not self._id_only_refusal_matches(
+            env, verdict,
+        ):
+            # §3a: *"A caller SHOULD count the responses it discards. It is
+            # the only sign that someone on the path is writing them."* The
+            # request stays outstanding and ends as §6.12's `recv_timeout` if
+            # nothing valid arrives.
+            self.discarded_responses += 1
+            logger.warning(
+                "§3a: response to request_id=%r discarded (%s); the request "
+                "stays outstanding and will end as `recv_timeout` unless a "
+                "valid answer arrives", rid, verdict,
+            )
+            return
+        self._pending.pop(rid, None)
+        if not call.future.done():
+            call.future.set_result(env)
+
+    def _id_only_refusal_matches(self, env: Envelope, verdict: str) -> bool:
+        """F114 — does this signed, request-less refusal answer our request?
+
+        > **§3a, DRAFT 3's F114 (go A-84).** *"A frame whose root did not
+        > decode but whose `request_id` was read is refused with `request_id`
+        > and no `request`. **On a session**, a caller matches it by
+        > `request_id` alone, only when it is signed by the session's peer and
+        > exactly one request the caller has outstanding on that session
+        > carries that `request_id`; it then means *not admitted*. Otherwise it
+        > is information only."*
+
+        Three conditions, and each closes something:
+
+        * **the verdict is `ID_ONLY`** — which `verify_response` returns only
+          *after* the signature verified, so *"signed by the session's peer"*
+          is already established and cannot be claimed by a party on the path;
+        * **a session** — off one there is no peer whose signature means
+          anything, so it is information only;
+        * **a refusal status** — it means *not admitted*, and a `200` claiming
+          to answer a request nobody could decode is not that.
+
+        *"Exactly one request carries that `request_id`"* holds by
+        construction: :attr:`_pending` is keyed by `request_id` per
+        connection, and :meth:`execute` refuses to clobber a live key.
+
+        ⚠ **Safe only because a resend is a new request** (§4.2a, F108). A
+        kept refusal names bytes no later presentation carries, so this match
+        cannot end a wait it did not answer.
+        """
+        if verdict != ResponseVerdict.ID_ONLY or self.session is None:
+            return False
+        data = env.root.get("data") if isinstance(env.root, dict) else None
+        if not isinstance(data, dict):
+            return False
+        try:
+            return int(data.get("status", 0)) >= 400
+        except (TypeError, ValueError):
+            return False
+
     async def _reader_loop(self) -> None:
         """Read frames; demux ``EXECUTE_RESPONSE`` by request_id.
 
@@ -635,19 +773,7 @@ class Connection:
                         msg_type,
                     )
                     continue
-                rid = env.root.get("data", {}).get("request_id", "")
-                fut = self._pending.pop(rid, None)
-                if fut is None:
-                    # Unmatched response — caller may have timed out and
-                    # cleaned up its pending entry, or the request_id is
-                    # corrupted. Log; don't crash.
-                    logger.warning(
-                        "F-WB28: unmatched EXECUTE_RESPONSE request_id=%r "
-                        "(no pending caller; likely timed out)", rid,
-                    )
-                    continue
-                if not fut.done():
-                    fut.set_result(env)
+                self.demux_response(env)
         except (asyncio.IncompleteReadError, TruncatedSessionError):
             # ⚠ **A TRUNCATION belongs here, with the remote-initiated
             # drop, and not with the reader errors below** (0.8.3.26).
@@ -689,7 +815,8 @@ class Connection:
             # Wake every pending caller so they don't hang on a closed
             # connection. Use ConnectionError so the failure mode is
             # uniform across "remote disconnected" and "we closed".
-            for rid, fut in list(self._pending.items()):
+            for rid, call in list(self._pending.items()):
+                fut = call.future
                 if not fut.done():
                     fut.set_exception(
                         ConnectionError(
@@ -899,6 +1026,24 @@ class Connection:
             their_hello_result_data = first.root.get("data", {})
             their_peer_id = their_hello_result_data.get("peer_id", "")
 
+            # §3a's responder identity, lifted from the frame whose proof just
+            # verified. The `system/peer` in that frame is the key
+            # `first_frame_defect` checked the proof's signature against, so
+            # using it here is the same key by construction — not a second
+            # lookup that could resolve to a different one.
+            first_frame_identity = next(
+                (
+                    e for e in (first.included or [])
+                    if isinstance(e, dict) and e.get("type") == "system/peer"
+                ),
+                None,
+            )
+            # The binding this connection runs over. One registered binding
+            # today, so this is a constant — named rather than inlined because
+            # §3a's trigger reads it, and a second binding makes it a variable
+            # without making the readers wrong.
+            channel_name = DEFAULT_CHANNEL
+
             if expected_peer_id and their_peer_id != expected_peer_id:
                 raise ConnectError(
                     f"peer ID mismatch: expected {expected_peer_id}, "
@@ -947,12 +1092,15 @@ class Connection:
                     keypair, binding, algorithm=active_format,
                 )
             )
+            # Encoded ONCE and kept: §3a compares the response's `request`
+            # against the hash of the bytes that actually crossed. A second
+            # `to_entity()` call at the compare would re-encode under whatever
+            # the default format is then, and the two values would differ for
+            # a reason nothing on the wire explains.
+            authenticate_sent = authenticate_execute.to_entity()
             await send_envelope(
                 stream,
-                Envelope(
-                    root=authenticate_execute.to_entity(),
-                    included=proof_included,
-                ),
+                Envelope(root=authenticate_sent, included=proof_included),
             )
 
             authenticate_response_env = await recv_envelope(stream)
@@ -967,6 +1115,31 @@ class Connection:
             if authenticate_root.get("type") != ExecuteResponse.TYPE:
                 raise ConnectError(
                     f"Expected EXECUTE_RESPONSE, got {authenticate_root.get('type')}"
+                )
+
+            # ⭐ **§3a on the handshake's own response**
+            # (`session_authenticate_response_signed_names_its_request`). The
+            # responder whose proof just verified on the first frame is the
+            # one that must have signed this, and the identity is the one that
+            # proof carried — so this check has a key to verify against
+            # *before* any capability is extracted below.
+            #
+            # ⚠ **Checked before the status**, because a refusal is a response:
+            # a `401` nobody signed is a party on the path ending our
+            # handshake, and treating it as the peer's answer is exactly the
+            # confusion §3a removes.
+            auth_verdict = verify_response(
+                authenticate_response_env,
+                responder_identity=first_frame_identity,
+                request_hash=authenticate_sent.get("content_hash"),
+                require_signed=enforce_object_protection(channel_name),
+            )
+            if auth_verdict is not None:
+                raise ConnectError(
+                    f"the authenticate response failed §3a's caller test "
+                    f"({auth_verdict}): a response verifies by its own bytes, "
+                    f"whatever carried it",
+                    code="authentication_failed",
                 )
 
             response = ExecuteResponse.from_entity(authenticate_root)
@@ -1028,6 +1201,7 @@ class Connection:
             conn = cls(
                 stream, stream, session, keypair, capability, capability_chain,
                 active_hash_format=active_format,
+                channel=channel_name,
                 established_via_rendezvous_key=established_via_rendezvous_key,
                 remote_identity=remote_identity,
                 envelope_ingest=envelope_ingest,

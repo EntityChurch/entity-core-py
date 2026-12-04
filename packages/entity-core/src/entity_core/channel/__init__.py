@@ -74,10 +74,14 @@ __all__ = [
     "DEFAULT_CHANNEL",
     "ECS_NAME",
     "LARGEST_DATA_BODY",
+    "OBJECT_PROTECTION_FOLD_LANDED",
+    "SECURE_BINDINGS",
+    "UNBOUND_POST",
     "EcsError",
     "EcsHandshake",
     "NoiseError",
     "REGISTERED_BINDINGS",
+    "enforce_object_protection",
 ]
 
 #: §3.13 `system/transport.channel`, where **absent means `ecs`** (channel
@@ -88,3 +92,78 @@ DEFAULT_CHANNEL = ECS_NAME
 #: The bindings this peer can complete. A name here is a claim that layer A
 #: and S run over it unchanged, which is the only thing the registry means.
 REGISTERED_BINDINGS = (ECS_NAME,)
+
+#: ⭐ **NOT a registered binding, and the name says so.** `EXTENSION-NETWORK`
+#: §6.5.2c's live `http` is a POST per request, and **a POST is not a
+#: channel** (channel proposal §6; keystone D-3 found it *"has no conformant
+#: definition"* at `0.8.3.26`). What a POSTed request IS has an answer, from
+#: the sibling: *"a POST of one signed request is a **carried request**,
+#: verified on its own, protected hop by hop by HTTPS."*
+#:
+#: ⛔ **So this constant exists to stop a default from making a claim.** The
+#: HTTP serving path holds a `PeerConnectionState`, and that type's `channel`
+#: defaults to `ecs` — which would have every authored HTTP request read as
+#: *"on its author's own session over a secure binding"* and therefore exempt
+#: from `expires_at`. It is exempt from nothing: no key exchange ran, there is
+#: no binding value, and C-1 to C-4 are provided by nothing this protocol can
+#: see. A name outside `SECURE_BINDINGS` is what makes
+#: :func:`enforce_object_protection` and §4.2a answer honestly for it.
+UNBOUND_POST = "http-post"
+
+#: The registered bindings that provide **C-1 to C-4** as well as C-0 and C-5
+#: (channel §3, DRAFT 3's split contract). Every binding provides C-0 and C-5;
+#: only a *secure* one adds confidentiality, no-replay, an exclusive binding
+#: value and a protected negotiation.
+#:
+#: ⚠ **The core reads *secure* in exactly THREE places** (channel §3, DRAFT 3),
+#: and a proposal that adds a fourth has to say so and why (DC-3): the
+#: sibling's §4.2a (a request on its author's own session needs no `expires_at`
+#: only over a secure binding); what a received `CLOSE` proves; and §1.12's
+#: rows P-2, P-3 and P-5. :func:`enforce_object_protection` below is the
+#: fourth *reader* and is **not** a fourth place — it is the transition's, and
+#: it is gone at the fold.
+SECURE_BINDINGS = frozenset({ECS_NAME})
+
+#: ⛔ **ONE FLAG FOR *emit first, enforce second*, and flipping it is the whole
+#: of the fold's cost at this seat.**
+#:
+#: The trigger was unnamed until channel DRAFT 4 / carried-request DRAFT 3
+#: (go A-79, A-82; F113). It is now one rule for **three** changes — K-1
+#: (`channel` in the proof), K-2 (`declarations` in the proof) and the
+#: sibling's §3a (every response signed, naming its request):
+#:
+#: > *"A peer signs every response, and sets `request`, and sends `channel`
+#: > and `declarations`, **as soon as it builds them**. On a binding that is
+#: > not secure it refuses their absence **from its first build**, since no
+#: > peer runs such a binding without them. On a secure binding it refuses
+#: > their absence **from the fold**, and hears it until then, since the
+#: > channel protects them and the seats that have not built them are still
+#: > conformant to the landed text."*
+#:
+#: ⚠ **Emission is never gated.** One shape is emitted — the final one — so no
+#: counterpart ever sees two shapes from us. What this gates is one
+#: *verification* clause per rule, and that distinction is why this is not the
+#: dual-format path `AGENTS.md` forbids.
+#:
+#: ⚠ **A WRONG field is refused from the start, on every binding, and the
+#: asymmetry is the point.** A proof naming another binding, or
+#: `declarations` naming another hash, or a response carrying a signature
+#: that does not verify, is a peer making a false statement — and no
+#: conformant peer sends one. An *absent* field is a peer built to the landed
+#: text. Only absence is held.
+OBJECT_PROTECTION_FOLD_LANDED = False
+
+
+def enforce_object_protection(channel: str) -> bool:
+    """Is the ABSENCE of K-1, K-2 or §3a a refusal on this binding, today?
+
+    The channel DRAFT 4 trigger, in one predicate so the three rules cannot
+    drift apart about when they bind. ``True`` means refuse an absent
+    `channel`, an absent `declarations`, or an unsigned response.
+
+    ⚠ **An unregistered binding name counts as not secure**, which is the
+    fail-closed direction: a binding this peer does not know cannot be
+    asserted to provide C-1 to C-4, and the object protections are then the
+    only thing standing.
+    """
+    return channel not in SECURE_BINDINGS or OBJECT_PROTECTION_FOLD_LANDED

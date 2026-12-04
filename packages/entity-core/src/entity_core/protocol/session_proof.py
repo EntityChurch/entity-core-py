@@ -3,13 +3,14 @@
 > ```
 > proof = Entity {
 >   type: "system/protocol/connect/session-proof",
->   data: { role, peer_id, binding, channel }
+>   data: { role, peer_id, binding, channel, declarations }
 > }
 > ```
 
 A proof *"cannot be reflected (`role`), replayed on another session
 (`binding`), or claimed by another key (`peer_id`)"*, and under the channel
-proposal's **K-1** it also names the binding its value came from (`channel`).
+proposal's **K-1** it also names the binding its value came from (`channel`)
+and under **K-2** the declaration it travelled with (`declarations`).
 
 **Layer A reads exactly one value from the channel: the binding value.**
 Nothing here knows what a Noise message is, and that is the property the
@@ -26,6 +27,27 @@ name in with the binding data (RFC 5802 §6).
 ⚠ **K-1 changes the signed proof's bytes for `ecs` too**, so it is built in
 the same pass as the session here, exactly as go's `-10-14-a` §4 asks: *"then
 the proof shape you ship is the final one, and you never carry two."*
+
+.. rubric:: K-2, and what it closes that K-1 does not
+
+> **Channel DRAFT 3, §3:** *"`session-proof` gains `declarations:
+> {type_ref: "system/hash"}`, the content hash of the declaration entity it
+> is sent with: the responder's `hello`, the initiator's `authenticate`
+> params. §4.6's *"It signs no declaration"* is deleted: the declarations
+> (`protocols`, `hash_formats`, `key_types`, `skew_ms`, the sibling's
+> `once_max_ms`) then cannot be altered on any binding, where today only C-1
+> protects them."*
+
+**That is the gap go's differential found: declaration integrity was resting
+on the channel.** §4.5's negotiation is computed from the two declarations, so
+a party able to alter one picks the format, the key type and the skew the two
+peers agree on — and over a binding that is not secure (the proposal's
+`plain`) nothing stopped it. The proof already covered the channel; now it
+covers what the session negotiated over it.
+
+⚠ **K-1 and K-2 change the SAME entity, so they are one change** (channel §10
+step 1) and the handshake vectors regenerate once. They are built here in one
+pass for that reason, not for convenience.
 
 ⛔ **AND IT IS A SEQUENCING HAZARD FOR THIS SEAT.** K-1 is oracle-first
 (channel §10 step 1): go's check set carries `channel` first, then go and M1
@@ -70,46 +92,35 @@ PROOF_TYPE = "system/protocol/connect/session-proof"
 ROLE_INITIATOR = "initiator"
 ROLE_RESPONDER = "responder"
 
-#: ⛔ **K-1's REFUSAL is held; K-1's EMISSION is not. Measured, not assumed.**
+#: ⛔ **The REFUSAL of an absent `channel`/`declarations` is held; the
+#: EMISSION of both is not.** The trigger is
+#: :func:`entity_core.channel.enforce_object_protection` — channel DRAFT 4's
+#: *emit first, enforce second*, one rule for K-1, K-2 and the sibling's §3a.
 #:
-#: go's `ROUTING-2026-10-14-a` §4 says: *"**K-1, from the channel proposal.**
-#: The identity proof carries `channel`, and a mismatch is refused (channel
-#: §10 step 1). Build it in the same pass as the session … then the proof
-#: shape you ship is the final one, and you never carry two."* So we build
-#: it — and the channel proposal's own §10 step 1 says the opposite about
-#: **order**: *"K-1 alone, first, on `ecs` (keystone CH-K1). **go's oracle
-#: carries it**, then go and M1 build it."*
+#: On `ecs`, the only binding this peer completes, the trigger says **accept
+#: absence until the fold**: the channel protects the proof's fields there, and
+#: a seat that has not built the proposal is still conformant to the landed
+#: §3.8, which declares `{role, peer_id, binding}` and nothing more. go's
+#: `-15-f` §3 states the counterpart half: *"Over `ecs` and `tls13`, it accepts
+#: both until the fold."*
 #:
-#: **go has not built it**, and this is measured rather than inferred. At go
-#: `2c50a62` neither `channel` nor `minted_under` appears anywhere in their
-#: tree, and driving `validate-peer -category session_layer` against this
-#: peer gives:
-#:
-#: * `session_hello_verified` **PASS** — go's verifier accepts *our* proof
-#:   **with** `channel`, ignoring the field it does not know (§2.10's
-#:   MUST-ignore-unknowns doing its job);
-#: * `authenticate_response_status` **FAIL**, `401` — because we refused
-#:   *go's* proof for carrying no `channel`.
-#:
-#: So the field is **safe to send and not yet safe to require**, which is
-#: exactly what an oracle-first ordering means.
-#:
-#: ⚠ **And the landed text does not require it either.** §3.8's
-#: `session-proof` declares `{role, peer_id, binding}`; `channel` is the
-#: channel **proposal**'s, *"non-binding until folded"*. A verifier enforcing
-#: a proposed field ahead of the seat whose oracle leads is refusing a
-#: conformant peer.
+#: ⚠ **A WRONG value is refused from the start** — see the mismatch arms
+#: below. *"A proof naming another binding, or whose `declarations` names
+#: another hash, is refused from the start: no conformant peer sends one."*
 #:
 #: ⚠ **This is NOT a dual-format path**, which `AGENTS.md` forbids and which
 #: would be the obvious wrong fix here. One shape is emitted — the final one —
 #: so no peer ever sees two proof shapes from us. What is held is one
-#: *verification* clause, for as long as the cohort's build order says go
-#: goes first.
+#: *verification* clause per field, for exactly as long as the trigger says.
 #:
-#: **Flipping this to `True` is the whole of the work when go's check set
-#: carries the K-1 mismatch row.** `test_session_proof_and_first_frame.py`
-#: drives both arms, so the flip is one line and the rows prove it.
-K1_CHANNEL_REQUIRED = False
+#: `test_session_proof_and_first_frame.py` and
+#: `test_k2_the_proof_covers_the_declarations.py` drive both arms of both
+#: fields, so the fold is one flag in `entity_core.channel` and the rows prove
+#: it.
+def _absence_refused(channel: str) -> bool:
+    from entity_core.channel import enforce_object_protection
+
+    return enforce_object_protection(channel)
 
 
 @dataclass(frozen=True)
@@ -144,8 +155,20 @@ def build_session_proof(
     role: str,
     binding: bytes,
     channel: str,
+    declarations: bytes,
 ) -> SessionProofParts:
     """Build and sign a session proof for this end of this channel.
+
+    ``declarations`` is **K-2**: the content hash of the declaration entity
+    this proof travels with — the responder's `hello`, or the initiator's
+    `authenticate` params. *"It is computed as the proof's own hash is
+    (§4.5a)"*, which is the floor, and both declarations are authored there.
+
+    ⚠ **Required, not optional, at this constructor.** A default would make
+    *"the caller did not thread the hash through"* indistinguishable on the
+    wire from *"this peer has not built K-2"*, and the first is a defect while
+    the second is a conformant state. Two call sites exist; both know their
+    declaration.
 
     ⚠ **Authored at the floor, unconditionally.** §4.5a item 1b: the
     responder's first frame and `authenticate` *"cross before a format is
@@ -164,6 +187,8 @@ def build_session_proof(
             "binding": bytes(binding),
             # K-1 (channel proposal §3): the binding this value came from.
             "channel": channel,
+            # K-2 (channel §3, DRAFT 3): the declaration it travels with.
+            "declarations": bytes(declarations),
         },
         hash_algorithm=ALG_ECFV1_SHA256,
     )
@@ -221,6 +246,7 @@ def verify_session_proof(
     expected_peer_id: str,
     expected_binding: bytes,
     expected_channel: str,
+    expected_declarations: bytes,
     public_key: bytes,
     key_type: str,
 ) -> str | None:
@@ -234,8 +260,9 @@ def verify_session_proof(
     The checks, in §4.6's order:
 
     1. **Session binding** — the proof's `role`, its `peer_id`, its
-       `binding` (this end's own binding value) and, under K-1, its
-       `channel`.
+       `binding` (this end's own binding value), under K-1 its `channel`, and
+       under K-2 its `declarations` (the hash of the `hello` or `authenticate`
+       it arrived with).
     2. **Proof of possession** — a `system/signature` in `included` whose
        `target` is the proof's content hash, whose `signer` is the content
        hash of the identity built from `{public_key, key_type}`, and which
@@ -278,17 +305,17 @@ def verify_session_proof(
         )
     # K-1 (channel §3, DRAFT 2): *"a session proof with no `channel`, or one
     # naming a binding other than the one the session runs, is a failed
-    # proof."* Held for the ABSENT arm only — see `K1_CHANNEL_REQUIRED`.
+    # proof."* Held for the ABSENT arm only — see `_absence_refused`.
     channel = data.get("channel")
     if channel is None:
-        if K1_CHANNEL_REQUIRED:
+        if _absence_refused(expected_channel):
             return (
                 "the proof carries no `channel` — K-1 makes that a failed "
                 "proof"
             )
         # A conformant 0.8.3.26 peer that has not built K-1. Accepting it is
-        # the held clause, not a gap: the field is not in landed §3.8, and
-        # go's oracle leads on it (channel §10 step 1).
+        # the held clause, not a gap: the field is not in landed §3.8, and the
+        # trigger says *from the fold* over a secure binding.
     elif channel != expected_channel:
         # ⚠ **The MISMATCH arm is NOT held, and the asymmetry is the point.**
         # A proof naming *another* binding is the attack K-1 exists to
@@ -301,6 +328,39 @@ def verify_session_proof(
             f"the proof's `channel` is {channel!r}, not "
             f"{expected_channel!r} — the proof names a binding this session "
             f"does not run on (K-1)"
+        )
+
+    # ⭐ **K-2 (channel §3, DRAFT 3): the proof covers the declarations.**
+    #
+    # > §4.6 step 1 gains *"and its `declarations` is the content hash of the
+    # > `authenticate` it arrived with"*; §4.7's check of the responder's
+    # > proof gains the same against `hello`.
+    #
+    # ⛔ **What this closes is DECLARATION INTEGRITY, which was resting on the
+    # channel.** §4.5's negotiation is computed from the two declarations, so a
+    # party able to alter one chooses the content-hash format, the key type and
+    # the skew the two peers agree on — and §4.6 used to say, in terms, *"it
+    # signs no declaration."* That sentence is deleted.
+    #
+    # ⚠ **Same asymmetry as K-1, for the same reason.** Absence is held to the
+    # trigger; **a `declarations` naming another hash is refused from the
+    # start** — that is a peer asserting it signed a declaration other than the
+    # one it sent, and it is the alteration this field exists to catch.
+    declarations = data.get("declarations")
+    if declarations is None:
+        if _absence_refused(expected_channel):
+            return (
+                "the proof carries no `declarations` — K-2 makes that a "
+                "failed proof"
+            )
+    elif not isinstance(declarations, (bytes, bytearray)) or bytes(
+        declarations,
+    ) != bytes(expected_declarations):
+        return (
+            "the proof's `declarations` is not the content hash of the "
+            "declaration it arrived with — the declaration was altered "
+            "after the proof was made, or the proof belongs to another "
+            "frame (K-2)"
         )
 
     rebuilt = Entity(type=PROOF_TYPE, data=data, hash_algorithm=ALG_ECFV1_SHA256)

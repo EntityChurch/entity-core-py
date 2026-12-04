@@ -103,7 +103,7 @@ def _write_entry(
     if expires_at is not None:
         data["expires_at"] = expires_at
     if parent is not None:
-        data["parent"] = parent
+        data["minted_under"] = parent
     entry = Entity(type="system/capability/policy-entry", data=data)
     ep.emit(
         f"system/capability/policy/{pattern}", entry, EmitContext.bootstrap(),

@@ -937,3 +937,40 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
     Same shape as the validator-vs-consumer lesson above (§2.4 `exclude`), one layer down:
     there the field had a validator and no consumer; here it had a *parser* and no
     consumer.
+
+- **ONE FIELD NAME FOR TWO MEANINGS FAILED CLOSED BY ACCIDENT, AND THE RENAME THAT FIXED THE
+  NAME WOULD HAVE OPENED IT.** ***RATIFIED 2026-10-15*** (C-10). `parent` carried §5.5's
+  chain link **and** S-15 rule 3's record of the token a mint was authorized by. The
+  collision happened to be safe: present a stored handler grant as a `deliver_token` and the
+  walker chain-walked across `parent`, found a token the grant does not attenuate, and refused
+  linkage. **Rename the field and that accident is gone** — the walker sees no link, so the
+  grant is a **root**, and a handler grant is granted by this peer, to this peer, signed by
+  this peer. It verifies, and the registering token is never consulted.
+  So the rename lands with its refusal: a presented capability carrying `minted_under` is
+  `403 capability_denied` at §5.2 step 3, **at every link of the presented chain** — a
+  leaf-only check leaves the same credential usable one delegation deeper.
+  **The general shape: when a field is renamed, ask what the OLD name's wrong reading was
+  doing for you.** Four readers had to move with this one (dispatch's rule-3 liveness read,
+  `policy_entry_is_live`, and the two mint sites), and **a reader left on `parent` reads an
+  ABSENT link** — which means *"the peer wrote this itself, bounded by what it declares"*, so
+  the miss retires rule 3 at the one site that enforces it, silently.
+  `capability/delegation.py` (the refusal, mutation-checked both ways),
+  `tests/unit/test_c10_minted_under_is_never_presented.py`.
+
+- **A RULE WHOSE DISCRIMINATOR IS NOT IN THE STATE CANNOT BE CHECKED — and the fix is to find
+  one that is, not to weaken the rule.** ***RATIFIED 2026-10-15*** (`SA-PY-92`, ruled). We
+  filed that B-2's no-grant case and §7.1's fail-closed case are *"the same observable"* and
+  that reconciling them needed the dispatcher to know **who installed the handler**, which
+  nothing records. Arch agreed and named a discriminator that **is** recorded:
+  `expression_path` — whether the handler's code came from the tree. The property it protects
+  is sharper than the one we described: **installing code is a different authority from
+  writing data, and the grant is where the two are told apart.** Without the refusal, tree
+  write at a path *is* code install at that path, running with every caller's authority up to
+  its own `max_scope`.
+  ⚠ **Read the discriminator from the TREE, never from the in-memory registry**: a handler
+  written in by a tree write appears in no registry, and that is the install the rule exists
+  to catch. `Peer._handler_is_entity_native`.
+  **The filing lesson, for `FILING-AND-ARGUING-UPSTREAM`:** we offered three readings and the
+  ruling took none of them — it took our *argument* (the discriminator is not in the state)
+  and found a better discriminator. **Name the property that is missing, not only the readings
+  you can see.**

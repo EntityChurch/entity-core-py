@@ -1097,12 +1097,29 @@ def handle_connect_authenticate(
         verify_session_proof,
     )
 
+    # ⭐ **K-2's step-1 clause** (channel §3, DRAFT 3): *"and its
+    # `declarations` is the content hash of the `authenticate` it arrived
+    # with."* **Recomputed from the received `data`**, never read off
+    # `params["content_hash"]` — §5.2's validate-before-trust, and here it is
+    # load-bearing in a way it was not before: the wire hash is a field the
+    # sender controls, so trusting it would let an initiator nominate which
+    # declaration its proof covers and K-2 would assert nothing.
+    #
+    # Authored at the floor (§4.5a item 1b), as the proof is, because
+    # `authenticate` crosses before a format is negotiated.
+    declarations_hash = Entity(
+        type="system/protocol/connect/authenticate",
+        data=params_data,
+        hash_algorithm=ALG_ECFV1_SHA256,
+    ).compute_hash()
+
     proof_defect = verify_session_proof(
         envelope.included,
         expected_role=ROLE_INITIATOR,
         expected_peer_id=remote_peer_id,
         expected_binding=state.binding,
         expected_channel=state.channel,
+        expected_declarations=declarations_hash,
         public_key=public_key_bytes,
         key_type=key_type,
     )
@@ -1210,15 +1227,41 @@ def handle_connect_authenticate(
     # none. The value is the same — one identity, floor-authored (§4.5a item
     # 1a) — and the §1.8 rail is the same: take the bytes the peer authored
     # rather than bytes we derived.
+    # ⛔ **THIS TOOK THE FIRST `system/signature` IN `included`, AND THE
+    # COMMENT ABOVE SAYS IT TAKES THE PROOF'S.** The two are the same only
+    # when the frame carries exactly one signature — and `included` is the
+    # initiator's to fill. A frame with a junk signature ahead of the real one
+    # made `signer_hash` that junk's `signer`, so the **grantee of the
+    # capability this handshake mints** was read from a field the caller
+    # chose. The authority does not widen (a token whose grantee is not the
+    # session's peer fails `grantee == author` at every later request, so it is
+    # a self-denial rather than an escalation) but the session's own grant then
+    # names an identity that is not its peer, and `system/peer/session`
+    # records it.
+    #
+    # ⭐ **Found from `entity-core-rust`'s `ROUTING-2026-10-15-b` §5(b)**, which
+    # flags the class for all three seats because §3a now puts a **second**
+    # signature in every response's `included`: *"a `find(|e| e.entity_type ==
+    # SIGNATURE)` anywhere near a response is now a coin flip."* This site is
+    # on a **request** path, so §3a does not reach it — the defect predates
+    # §3a and the packet is what made us look.
+    #
+    # **Target-matched, like every other signature in this protocol.** §4.6
+    # step 2's signature is the one whose `target` is the proof's content
+    # hash; `find_session_proof` already names the one admissible proof (C-5),
+    # and the hash is recomputed rather than read off the wire for §5.2's
+    # validate-before-trust.
+    from entity_core.protocol.session_proof import PROOF_TYPE, find_session_proof
+
+    _proof_dict, _proof_defect = find_session_proof(envelope.included)
     _proof_sig = None
-    for _entity in envelope.included or []:
-        if (
-            isinstance(_entity, dict)
-            and _entity.get("type") == "system/signature"
-            and isinstance(_entity.get("data"), dict)
-        ):
-            _proof_sig = _entity
-            break
+    if _proof_defect is None and _proof_dict is not None:
+        _proof_hash = _Entity(
+            type=PROOF_TYPE,
+            data=_proof_dict.get("data"),
+            hash_algorithm=ALG_ECFV1_SHA256,
+        ).compute_hash()
+        _proof_sig = envelope.find_signature_for_target(_proof_hash)
     signer_hash = _normalize_hash(
         (_proof_sig or {}).get("data", {}).get("signer"),
     )
@@ -1481,7 +1524,13 @@ def create_connect_authenticate_execute(
         build_session_proof,
     )
 
-    proof = build_session_proof(keypair, ROLE_INITIATOR, binding, channel)
+    # K-2 (channel §3, DRAFT 3): the proof covers the declaration it travels
+    # with — here the `authenticate` params entity, built immediately above,
+    # so the proof and the declaration cannot disagree by construction.
+    proof = build_session_proof(
+        keypair, ROLE_INITIATOR, binding, channel,
+        authenticate_entity.compute_hash(),
+    )
 
     execute = Execute.create(
         uri=CONNECT_URI,

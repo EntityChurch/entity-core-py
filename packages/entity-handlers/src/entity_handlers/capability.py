@@ -1349,12 +1349,15 @@ async def _handle_configure(
         entry_data["notes"] = notes
 
     # S-15 rules 2 and 3, on the entry itself. §3.6's
-    # `system/capability/policy-entry` gains `expires_at` and `parent`.
+    # `system/capability/policy-entry` gains `expires_at` and
+    # **`minted_under`** — C-10's second reading (DRAFT 4): *"the rename
+    # reaches every field rule 3 stamps, the policy entry's (`configure`)
+    # included. One meaning, one name."*
     #
     # ⚠ **The peer sets both and DROPS whatever the caller put there.** A
     # caller-chosen `expires_at` would let the configurer outlive its own
-    # token, which is the whole point of rule 2; a caller-chosen `parent`
-    # would let it name a capability that is never revoked.
+    # token, which is the whole point of rule 2; a caller-chosen
+    # `minted_under` would let it name a capability that is never revoked.
     if at_a_callers_request:
         caller_expires = caller_cap.get("expires_at")
         if isinstance(caller_expires, int) and not isinstance(
@@ -1362,7 +1365,7 @@ async def _handle_configure(
         ):
             entry_data["expires_at"] = caller_expires
         if ctx.caller_capability_hash:
-            entry_data["parent"] = bytes(ctx.caller_capability_hash)
+            entry_data["minted_under"] = bytes(ctx.caller_capability_hash)
 
         # ⭐ **Rule 2's born-empty refusal — revision 15 ruling 5.**
         #
@@ -1389,7 +1392,7 @@ async def _handle_configure(
 
     if at_a_callers_request:
         # S-15, as at `register`: the configuring token's chain is persisted
-        # so a later mint reading this entry's `parent` can answer.
+        # so a later mint reading this entry's `minted_under` can answer.
         _persist_callers_chain(ctx)
 
     entry_entity = Entity(type="system/capability/policy-entry", data=entry_data)

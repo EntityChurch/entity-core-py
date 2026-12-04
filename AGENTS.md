@@ -100,7 +100,8 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-~100 entries, most naming an enforcement point. What is still owed is the **promotion pass**:
+**212 entries** (measured 2026-10-15; `INDEX.md` carries the per-file counts and the one command
+that reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones that
 become one. The near-term native candidate is the encoding
 class this stack forces — cbor2 float16 minimization is a known Rule-4 gap, and any
@@ -130,20 +131,22 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-12: `5372 passed, 58 skipped in 123.77s`, exit 0.**
-A cold run adds the image build. **The 58 skips are `tests/interop/` with no sibling peer
-running** — that is the expected state for a plain `make test`, and it is the one place a skip
-here is not a failure.
+**Measured on a warm image, 2026-10-15: `5495 passed, 75 skipped in 127.07s`, exit 0.**
+A cold run adds the image build. **The 75 skips are `tests/interop/` with no sibling peer
+running, plus the rows that only asserted live `http`** — which the cohort's C-16 ruling
+withdrew, so they skip rather than lie. That is the expected state for a plain `make test`, and
+it is the one place a skip here is not a failure.
 
-⚠ **`make check` is NOT green and has not been: `make lint` reports ~719 ruff findings**, a
-standing pre-existing count (a local `ruff check .` says ~740 — the image excludes files). So
+⚠ **`make check` is NOT green and has not been: `make lint` reports ~700 ruff findings**, a
+standing pre-existing count (a local `ruff check .` says **722** — the image excludes files). So
 **cite `make test`**; `check`'s first step fails on tree-wide style debt, not on your change.
 Judge a change by the ruff **delta** (`ruff check . --statistics`, ≤ 0) and by `make test`.
 *(This read "the green gate" for months. It was never true.)*
 
-⚠ **A local `uv run pytest` reports a different pair** (`5380 passed, 51 skipped`), and neither
-is wrong: seven `tests/interop/` rows find a peer on this host and run, which the container
-cannot reach. **Cite the container number — `make test` is the gate.**
+⚠ **A local `uv run pytest tests/ --ignore=tests/interop` reports a different number**
+(`5508 passed`, 2026-10-15), and neither is wrong: some `tests/interop/` rows find a peer on
+this host and run, which the container cannot reach. **Cite the container number — `make test`
+is the gate.**
 
 ⚠ **It goes stale silently** — it read `4758 @ 2026-09-17` while the suite grew by 664 tests.
 Re-measure in the same session as anything that adds tests.
@@ -253,19 +256,11 @@ file. **Four packages exist today** — tiers `entity-core` (0) → `entity-hand
   a prefix by `client.revision(prefix)`; the largest L3 surface, and the one where the SDK
   doc's drift stops being about names — see SA-PY-5/-6). **Depends on the kernel only** — it reaches
   handlers by dispatching to pattern strings and never imports `entity_handlers`, so the
-  tier boundary holds by construction. **The §16.1 MUST list is COMPLETE** — the last row,
-  §11.6 `register_handler`, is `handlers.py`: the four §11.6.1 paired writes in order, the
-  collision check on **both** sides before any write, §11.6.2's handle (idempotent close,
-  `async with`, and **no finalizer at all** — §11.6.2 forbids relying on GC, and a cleanup
-  that only sometimes runs is worse than one that never does), §11.6.4 compensation with
-  types exempt, and §12.5's four code strings as constants. **§11.6.9 service-owning
-  handlers is deliberately unbuilt**: §16.1's MUST line does not name it, §11.6.9 says to
-  prove the contract on a new extension first, and publishing its two type definitions with
-  no producer would manufacture the type-census divergence §6a.9.3 warns about.
-  **The dispatch index is not public surface** (§11.6 MUST NOT): `EntityClient` holds its
-  peer privately, `HandlerRegistration` is the only way back out, and a test asserts the
-  public names — because *"we didn't add an accessor"* is exactly what a later convenience
-  method erases.
+  tier boundary holds by construction. **The §16.1 MUST list is COMPLETE**, and what each row
+  cost — §11.6 `register_handler`'s paired writes, its handle with no finalizer, why §11.6.9 is
+  deliberately unbuilt, and why the dispatch index is not public surface — is in
+  `docs/agents/memory/SDK-HANDLERS-AND-DISPATCH.md`, where you need it when you touch
+  `handlers.py` rather than before your first change.
   - **Spec gaps found here go in `docs/SPEC-AMBIGUITIES.md`** and get routed upstream — not
     papered over at the call site. First entry: **SA-PY-1**, `SDK-OPERATIONS` §9's
     *"implemented as `list(...)`"* note contradicts §3.3's single-level-`list` MUST, because

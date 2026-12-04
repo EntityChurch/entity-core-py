@@ -71,9 +71,15 @@ def policy_entry_is_live(
     Two questions, both about the entry's own liveness:
 
     * its `expires_at` has not passed (S-8's predicate, the verifier's clock);
-    * its `parent` — the capability the configurer presented — still resolves,
-      is unrevoked and is itself valid. *"Revoking the configurer's token
-      revokes what it configured."*
+    * its `minted_under` — the capability the configurer presented — still
+      resolves, is unrevoked and is itself valid. *"Revoking the configurer's
+      token revokes what it configured."*
+
+    ⭐ **The field is `minted_under`, not `parent` — C-10's second reading
+    (DRAFT 4).** This entry type never had §5.5's sense, so the rename here is
+    total. **A reader left on `parent` reads an absent link and answers
+    `True`**, which is rule 3 inverted: a configurer's revoked token would
+    keep its policy entry alive.
 
     ⭐ **F98 is RULED (revision 15) and it changed this predicate's callers,
     exactly as the note here predicted.** The question was what an expired or
@@ -105,7 +111,7 @@ def policy_entry_is_live(
         if not ok:
             return False
 
-    parent = entry.get("parent")
+    parent = entry.get("minted_under")
     if isinstance(parent, (bytes, bytearray)) and parent:
         from entity_core.capability.revocation import (
             DefaultRevocationContext,

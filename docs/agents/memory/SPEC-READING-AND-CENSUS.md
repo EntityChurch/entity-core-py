@@ -928,3 +928,50 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
   this peer already answered `401 authentication_failed` for the identical frame one state
   later, so it had been disagreeing with **itself** the whole time. *A cross-impl divergence
   that is also an internal one was never a spec question.*
+
+- **A PUBLISHED TYPE IS A CLAIM ABOUT THE WIRE, AND THE ONLY INSTRUMENT THAT CHECKS IT IS
+  go's §12.3 CENSUS. Four of ours were false at once.** ***RATIFIED 2026-10-15*** — this file
+  already carried the finding for `connect/authenticate`; it has now bitten in a second shape,
+  on four types in one run. `type_system_*_match` warns are **not** cosmetic: they read
+  field-by-field against go's definition. What the 2026-10-15 run found:
+  `connect/hello` declared **`nonce`** (retired by the session fold, a code implementations
+  MUST NOT emit), **`compression`** and **`encryption`** (in no §3.8 declaration, never sent
+  by this peer) and omitted **`skew_ms`**, which this peer does send;
+  `connect/authenticate` lacked `once_max_ms`; `execute.audience` was `primitive/string`
+  where §3.2 declares `system/peer-id`; `connect/session-proof` lacked `channel` and
+  `declarations`. **The handshake worked throughout, on every seat, for the whole 0.8.3
+  line** — a behavioural test cannot see this class at all.
+  **What to do: when you add or change a field on the wire, change the type definition in the
+  same commit, and read the next run's `type_system_*_match` warns.** The warn count is the
+  check; `grep -c '^  WARN' ` on the gate log, attributed per row.
+
+- **AND OUR OWN TEST WAS PINNING THE DRIFT, because it checked members one at a time.**
+  ***RATIFIED 2026-10-15.*** `test_connect_hello_fields` **asserted** `nonce`, `compression`
+  and `encryption` and said nothing about `skew_ms` — so it would have gone **red on the
+  correction** and green on every broken state, including the four-field-wrong one it was
+  sitting on. The row beside it (`test_connect_authenticate_fields`) already carried the
+  lesson in its own docstring — *"a row that only checks 'nothing here is optional' passes on
+  every one of those states"* — written when the same defect was found one type over, and not
+  applied here. **A type-fields row is ONE EQUALITY against the whole `fields` dict, never a
+  sequence of member assertions.** `tests/unit/test_types.py::TestTypeFieldsContent`; all
+  four rows are equalities now. *The second instance is what makes this ratified: the first
+  was a type, the second was the test that was supposed to catch types.*
+
+- **A TYPED SEAT GETS A STRUCTURAL REFUSAL FREE AND PYTHON HAS TO WRITE IT.**
+  ***RATIFIED 2026-10-15*** — third instance of the class. go decodes a frame's root into a
+  typed `ExecuteData`, so a member of the wrong CBOR type fails the decode before dispatch
+  and the refusal costs nothing. In py `data.get("operation")` returns whatever arrived: an
+  `operation` that was the integer `5` flowed to `verify_request_integrity` and came back
+  **`401 authentication_failed`** for having no `author` — *the right status for the wrong
+  reason, from the wrong layer, telling a caller whose frame is malformed to authenticate.*
+  §4.11's frame class answered as §5.2's signature step. Found by go's
+  `session_undecoded_root_refused_with_request_id`.
+  Now `protocol/messages.py::execute_root_decode_defect`, mirroring the declared member types
+  and running first in `_handle_execute`, ahead of the address gate.
+  ⚠ **Scope it to TYPE MISMATCHES ON PRESENT MEMBERS, to match the typed seats**: an absent
+  `request_id` decodes to `""` in go and dispatches, so refusing absence makes this peer
+  stricter than the cohort on an input no rule names. A control row pins both halves.
+  ⚠ **`True` is an `int` in Python**, so a `primitive/uint` member is checked for `bool`
+  first — the one trap the mirror introduces. **The other two members of this class are
+  DR-5's ingress census and the `included` key-binding walk**: when a rule says *"the frame
+  does not decode"*, ask what the typed seats get for free and write that.

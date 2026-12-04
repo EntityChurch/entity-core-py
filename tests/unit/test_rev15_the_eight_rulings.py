@@ -347,7 +347,7 @@ def test_a_failed_parent_is_permission_denied() -> None:
     grant_entity, sig_entity, identity = build_signed_handler_grant(
         peer.keypair,
         [g.to_dict() for g in _NARROW],
-        parent=caller.compute_hash(),
+        minted_under=caller.compute_hash(),
     )
     emit_ctx = EmitContext.bootstrap()
     peer.content_store.put(identity)
@@ -397,11 +397,12 @@ def test_a_stored_grants_parent_is_not_a_chain_link() -> None:
     and it is checked against the caller's capability at `register`, not
     re-derived at every dispatch.
 
-    ⚠ **This row is here because C-10 is about to rename this field to
-    `minted_under`.** The rename exists precisely because one field name
-    carried two meanings; a rename that brought §5.5's linkage check along
-    with it would refuse every handler grant whose scope is not an
-    attenuation of its registrant's token — which is most of them.
+    ⭐ **C-10 has since renamed this field to `minted_under`** (proposal B
+    DRAFT 3, built 2026-10-15), and this row is what says the rename brought
+    §5.5's **linkage check** along with it or not: it did not. A rename that
+    had would refuse every handler grant whose scope is not an attenuation of
+    its registrant's token — which is most of them. The grant below grants
+    strictly more than the token it names, and it still resolves.
     """
     from entity_core.peer import PeerBuilder
 
@@ -420,7 +421,7 @@ def test_a_stored_grants_parent_is_not_a_chain_link() -> None:
     grant_entity, sig_entity, identity = build_signed_handler_grant(
         peer.keypair,
         [g.to_dict() for g in wider],
-        parent=narrow_parent.compute_hash(),
+        minted_under=narrow_parent.compute_hash(),
     )
     emit_ctx = EmitContext.bootstrap()
     peer.content_store.put(identity)

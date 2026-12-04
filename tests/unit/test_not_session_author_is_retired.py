@@ -1,0 +1,101 @@
+"""`401 not_session_author` is retired, and a POST is not a channel.
+
+Two consequences of the carried-request proposal that are **absences**, and an
+absence needs a gate or it comes back.
+
+.. rubric:: The code, and what went with it
+
+> *"**Overturns:** `0.8.3.26` §4.2a's *'a session carries only frames its
+> authenticated peer authored'* and `401 not_session_author`. … With it, the
+> extension text that existed only to repair its consequences: INBOX 5.10
+> §3.2a as the **only** executor of a carried request, and RELAY 1.6 §3.1.1's
+> terminal hop."*
+
+⚠ **Nothing in this repo's suite ever drove the code**, which is why it is
+gated by source rather than by behaviour: there was no row to delete and
+therefore no row that would have gone red if the arm had been left in. A
+grep is the honest instrument for *"this string no longer exists"*.
+
+.. rubric:: The POST, and the default that would have made a claim
+
+The HTTP serving path holds a `PeerConnectionState`, whose `channel` defaults
+to `ecs`. Left at the default, every authored HTTP request would read as *"on
+its author's own session over a secure binding"* and be **exempt from
+`expires_at`** — when no key exchange ran, there is no binding value, and C-1
+to C-4 are provided by nothing this protocol can see.
+
+> *"A POST per request is not a channel"* (channel §6, keystone D-3) and *"a
+> POST of one signed request is a **carried request**, verified on its own,
+> protected hop by hop by HTTPS"* (the sibling's §8).
+"""
+
+from __future__ import annotations
+
+import pathlib
+
+CORE = (
+    pathlib.Path(__file__).resolve().parents[2]
+    / "packages/entity-core/src/entity_core"
+)
+
+
+def test_the_code_string_is_gone_from_every_emission_site() -> None:
+    """A retired code is retired in the source or it is not retired.
+
+    ⚠ **Prose mentions are allowed and counted separately**: the comment
+    recording *why* the arm went is worth keeping, and a gate that could not
+    tell a `code=` from a sentence would force the history out of the file to
+    stay green. The discriminator is the keyword — the same one the
+    presentation-tier gate uses on `uri=` for the same reason.
+    """
+    offenders: list[str] = []
+    for path in sorted(CORE.rglob("*.py")):
+        for number, line in enumerate(path.read_text().split("\n"), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#") or stripped.startswith("*"):
+                continue
+            if 'code="not_session_author"' in line or (
+                "'not_session_author'" in line and "code=" in line
+            ):
+                offenders.append(f"{path.name}:{number}")
+    assert offenders == [], (
+        "`401 not_session_author` is emitted again. The carried-request "
+        "proposal retires it: a session carries frames 'whoever sent it', "
+        "and what bounds the replay is the author's own `expires_at`.\n  "
+        + "\n  ".join(offenders)
+    )
+
+
+def test_a_posted_request_is_not_on_a_secure_binding() -> None:
+    """The HTTP session's binding name is outside `SECURE_BINDINGS`.
+
+    Driven through the predicate that reads it, not by comparing the string:
+    what matters is that §4.2a and §3a answer honestly for this state, and
+    `enforce_object_protection` is where both of them ask.
+    """
+    from entity_core.channel import (
+        SECURE_BINDINGS,
+        UNBOUND_POST,
+        enforce_object_protection,
+    )
+
+    assert UNBOUND_POST not in SECURE_BINDINGS
+    assert enforce_object_protection(UNBOUND_POST) is True, (
+        "a POSTed response may go unsigned: nothing but §3a protects it, "
+        "because no channel ran"
+    )
+
+
+def test_the_http_session_carries_that_name() -> None:
+    """And the serving path actually sets it, rather than taking the default.
+
+    ⛔ **The default is `ecs`**, so this row is the whole of the change: a
+    `PeerConnectionState()` built with no argument on the HTTP path claims a
+    key exchange that never happened.
+    """
+    from entity_core.channel import DEFAULT_CHANNEL, UNBOUND_POST
+    from entity_core.peer.http_server import _HttpSession
+    from entity_core.peer.peer import PeerConnectionState
+
+    assert PeerConnectionState().channel == DEFAULT_CHANNEL
+    assert _HttpSession().conn_state.channel == UNBOUND_POST

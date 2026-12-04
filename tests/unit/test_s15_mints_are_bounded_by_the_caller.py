@@ -181,7 +181,7 @@ async def test_register_within_the_caller_is_that_grant() -> None:
         "the handler grant outlives the token that caused it (S-15 rule 2)"
     )
     # Rule 3 — `parent` is that capability's hash.
-    assert grant.data.get("parent") == caller.compute_hash(), (
+    assert grant.data.get("minted_under") == caller.compute_hash(), (
         "the handler grant records no `parent`, so revoking the caller's "
         "token would leave the handler running (S-15 rule 3)"
     )
@@ -284,7 +284,7 @@ def test_a_handler_grant_whose_parent_is_revoked_is_refused() -> None:
     grant_entity, sig_entity, identity = build_signed_handler_grant(
         peer.keypair,
         [g.to_dict() for g in _NARROW],
-        parent=caller.compute_hash(),
+        minted_under=caller.compute_hash(),
     )
     from entity_core.capability.grant_signing import grant_signature_path
 
@@ -342,7 +342,7 @@ def test_a_handler_grant_whose_parent_is_unresolvable_is_refused() -> None:
     grant_entity, sig_entity, identity = build_signed_handler_grant(
         peer.keypair,
         [g.to_dict() for g in _NARROW],
-        parent=b"\x00" + b"\xab" * 32,  # never stored
+        minted_under=b"\x00" + b"\xab" * 32,  # never stored
     )
     emit_ctx = EmitContext.bootstrap()
     peer.content_store.put(identity)
@@ -391,7 +391,7 @@ def test_the_peers_own_registrations_carry_no_parent() -> None:
         "a built-in that declares an `internal_scope` must still hold a "
         "grant; B-2 removes only the empty ones"
     )
-    assert "parent" not in grant, (
+    assert "minted_under" not in grant, (
         "a built-in's own grant records a `parent`, but the peer registering "
         "its own handlers is not a mint at a caller's request"
     )
@@ -476,7 +476,7 @@ async def test_register_persists_the_callers_chain_so_parent_resolves_later(
     assert resp["status"] == 200, resp
 
     grant = store.get(tree.get("system/capability/grants/app/wire"))
-    assert grant.data.get("parent") == token.compute_hash()
+    assert grant.data.get("minted_under") == token.compute_hash()
 
     assert store.get(token.compute_hash()) is not None, (
         "the caller's token was NOT persisted, so the `parent` it is recorded "

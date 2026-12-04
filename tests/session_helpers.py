@@ -138,6 +138,7 @@ async def declare_over_the_wire(
     timestamp=_ABSENT,
     claimed_peer_id: str | None = None,
     keypair: Keypair | None = None,
+    declarations=_ABSENT,
 ) -> tuple[int, str]:
     """Drive one declaration and return the responder's `(status, code)`.
 
@@ -215,14 +216,27 @@ async def declare_over_the_wire(
             data=data,
             hash_algorithm=ALG_ECFV1_SHA256,
         )
+        # **K-2**: the proof covers the declaration it rides with. Built from
+        # the `authenticate` entity above by default, so the helper stays
+        # conformant and no row accidentally drives K-2's mismatch arm while
+        # claiming to drive step 0. ``declarations=<bytes>`` is the override a
+        # K-2 row uses to drive that arm **deliberately**, and
+        # ``declarations=None`` omits the field, which is a pre-K-2 peer.
+        proof_data: dict = {
+            "role": ROLE_INITIATOR,
+            "peer_id": peer_id,
+            "binding": session.binding,
+            "channel": "ecs",
+            "declarations": (
+                authenticate.compute_hash() if declarations is _ABSENT
+                else declarations
+            ),
+        }
+        if proof_data["declarations"] is None:
+            del proof_data["declarations"]
         proof = Entity(
             type=PROOF_TYPE,
-            data={
-                "role": ROLE_INITIATOR,
-                "peer_id": peer_id,
-                "binding": session.binding,
-                "channel": "ecs",
-            },
+            data=proof_data,
             hash_algorithm=ALG_ECFV1_SHA256,
         )
         identity = create_peer_entity(kp.public_key_bytes(), kp.key_type)

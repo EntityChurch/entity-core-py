@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-12 · public: v0.8.0 (master)_
+_Updated: 2026-10-15 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-14 at `5435 passed, 75 skipped in 129.79s`, 0 failures.** The skips are
+measured 2026-10-15 at `5495 passed, 75 skipped in 127.07s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,85 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## All three post-session drafts are built, and the round's own measurements found six defects (2026-10-15)
+
+**Five commits**, in the order the cohort gave: **C-10** (`minted_under`), **K-1 + K-2 as one
+change** (the session proof covers its channel and its declarations), **carried-request DRAFT 3**
+(a request carried by another is verified on its own; every response signed), then **F117** and
+the type-census corrections. `SA-PY-92` is ruled and built with them.
+
+**The cohort gate: `1766 · 1750 P · 14 W · 1 F · 1 S @ core-go `e5b31c4``**, passes 1, 1b, 2, 3
+and 4 — seven of ten ran (`plain`, `tls13` and a Go-only flag are the three that did not).
+⭐ **The one `F` is go's `session_undecoded_root_refused_with_request_id`, red because this peer
+is AHEAD of the oracle**: arch withdrew the reading that row asserts, as F117, and arch has
+already asked go to cut the row. Reverting to make the number green was the one move not
+available.
+
+**What the three drafts changed here, in one line each:**
+
+- **§4.2a replaced — `401 not_session_author` is retired.** A session carries frames, and an
+  authored EXECUTE is verified on its own signature, `audience` and capability chain *whoever
+  sent it*. What bounds the replay instead is `expires_at`, signed by the author, and **no
+  receiver stores anything**.
+- **§5.2's order placed whole** — structure, signature, **the author's deadline**, then chain,
+  scope, validity, revocation, and the **`once` step last**. This peer does not offer `once` and
+  refuses it `501 once_unsupported`, which §6 Q-5 makes the floor.
+- **§3a — every response is signed and names its request**, applied at the one seam every
+  response passes through, with a gate that nothing bypasses it.
+- **C-10** — S-15 rule 3's link is `minted_under`; `parent` keeps §5.5's meaning alone, and a
+  presented capability carrying `minted_under` is refused at **every link** of its chain.
+- **K-1, K-2** — the proof names its binding and covers its declarations, closing the third of
+  the three guarantees that had been resting on the channel.
+
+⛔ **Six defects of our own, and the three instruments that found them were all different.**
+
+| # | defect | what found it |
+|---|---|---|
+| D-1 | **four refusals written around the response-signing seam** — the HTTP path's two, the TCP pre-establishment `else` arm, and `_handle_connect`'s no-grant `403`. Three are on paths no cohort probe drives | go's own report of **five** of the same, and a sweep for the shape |
+| D-2 | §5.2 step 4 applied to `verify_request_integrity`'s **result**, which inverts the order (`capability_denied` ahead of `request_expired`) | our own ordering row, before it left the seat |
+| D-3 | the HTTP serving path claimed the `ecs` binding by **default**, exempting every POSTed request from `expires_at` | reading the default against *"a POST is not a channel"* |
+| D-4 | **four published types disagreed with the wire**, two of them for the whole 0.8.3 line (`hello` declared the retired `nonce` plus `compression`/`encryption` and omitted `skew_ms`) | go's §12.3 census, the only instrument that can see it |
+| D-5 | `bounds.chain_depth` and `peer/status.failing_since` written and **undeclared** | the same census, plus rust's list of twelve |
+| D-6 | `Execute` was **writing `stream`**, which no seat declares anywhere | **our own new gate, on its first run** — and it is the member the census cannot see, because the census compares two *declarations* |
+
+⭐ **The class behind D-4/D-5/D-6 now has an enforcement point.** `AGENTS.md`'s rule is that an
+entry which could become a check should become one:
+`tests/unit/test_a_published_type_matches_the_wire.py` reads the **writer** and requires every
+field it sets to be declared. `entity-core-rust` named the cause on the same day — go's
+descriptors come from reflection over its wire structs and move with the wire by construction;
+ours are hand-written and do not — and building them *from* the writers is the structural fix,
+still owed.
+
+⚠ **And two of our own tests were pinning the drift.** `test_connect_hello_fields` *asserted*
+the three fields the wire does not have; `test_type_registered_with_3_13_fields` was a whole-set
+equality and still missed `failing_since`, because it was written from the spec delta rather than
+from the code that writes the entity. **An equality against a spec list is not an equality
+against the writer.**
+
+### PASS 7 is new, and it was bisected rather than reported
+
+go added a multi-peer pass; its first run against py showed 7 failures. At the tip **before**
+this round there were **9** — so the round **closed two**, and the two are the delegated-controller
+rows go attributed to §4.2a. `odr2`/`odr3` cannot pass against a python or rust A because
+`peer-manager` resolves `--inbox-relay-registry` to a peer-id field that is the literal string
+`(connect to discover)` for every non-go peer. **The five that are ours are pre-existing and are
+the next work**: `srcr2_3hop_a_to_d` and `route3`/`4`/`6`/`7` — a route-table resolver that does
+not select, not a surface that does not exist.
+
+### Open after this round
+
+- **The five PASS 7 route/relay rows above** — ours, bisected, first.
+- **`plain`** is unbuilt and is a MAY; it is a day's work and would make three bindings carry
+  one set of layer A and S checks.
+- **`SA-PY-94`** is open upstream (§3's *"longest lifetime a peer accepts"* has a field for a
+  `once` request and none for any other). **`SA-PY-93`** went out **superseded** — F117 ruled the
+  opposite direction to the remedy it proposed.
+- **Live `http` is still refused by citation** (C-16). The sibling now says what a POSTed request
+  *is* — a carried request — so the refusal is liftable the moment the extension companion lands.
+- **The remaining 14 census warns**: twelve extension-type rows carried on the arch tracker, plus
+  `bisync_a_to_b` (go bisected it against their own tree; we have not re-bisected) and three
+  watch/offline rows.
 
 ## The session is built, measured against the cohort gate, and it found five defects (2026-10-14)
 

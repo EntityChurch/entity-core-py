@@ -51,28 +51,46 @@ class SystemType:
 
 @dataclass
 class ConnectHello:
-    """Connect hello params carried in EXECUTE.
+    """§3.8 `system/protocol/connect/hello` — the responder's declaration (§4.1).
 
-    - peer_id: Base58-encoded peer identifier
-    - nonce: Raw bytes (base64 encoded in Python)
-    - protocols: Supported protocol versions
-    - timestamp: Milliseconds since Unix epoch
-    - hash_formats: Optional supported hash formats
-    - key_types: Optional supported key types
-    - compression: Optional supported compression algorithms
-    - encryption: Optional supported encryption algorithms
+    ⛔ **This published FOUR fields the wire does not have and omitted one it
+    does**, and go's §12.3 type census is the only instrument that can see it:
+    *"field `nonce`: extra on remote; field `compression`: extra on remote;
+    field `encryption`: extra on remote; field `skew_ms`: optional locally,
+    missing remotely."*
+
+    * **`nonce` is RETIRED** by the session fold — *"there is no issued
+      nonce"*, and `invalid_nonce` is a code implementations MUST NOT emit.
+      `build_responder_first_frame` has never set it;
+    * **`compression` and `encryption` are in no §3.8 declaration** and this
+      peer has never sent either;
+    * **`skew_ms` IS sent** (the responder's declared `S`, §5.5) and was not
+      declared.
+
+    ⭐ **The same defect this file already records for `ConnectAuthenticate`,
+    one type over, found the same way.** *"A published type is a claim about
+    the wire, and nothing checks it against the code that writes the wire."*
+    The handshake worked throughout, on every seat, for the whole of the
+    0.8.3 line.
+
+    ⚠ **`once_max_ms` is declared and this peer never sets it**, which is not
+    a contradiction: §4.2b item 7 puts the field in the type *"in both `hello`
+    and `authenticate`, because the session is symmetric"*, and **presence in
+    an instance is the offer** — *"present means offered"*. A peer that does
+    not offer `once` omits it from its hello and refuses `once` with `501`.
+    Leaving it out of the *type* would instead say the field does not exist,
+    which is a claim about the protocol rather than about this peer.
     """
 
     TYPE_NAME = "system/protocol/connect/hello"
 
     peer_id: PeerId
-    nonce: WireBytes
     protocols: list[str]
     timestamp: Uint
     hash_formats: list[str] | None = None
     key_types: list[str] | None = None
-    compression: list[str] | None = None
-    encryption: list[str] | None = None
+    skew_ms: Uint | None = None
+    once_max_ms: Uint | None = None
 
 
 @dataclass
@@ -115,13 +133,21 @@ class ConnectSessionProof:
     a §9.5 core-floor type missing and a consumer could not resolve the
     entity the handshake's whole authentication rests on.
 
-    ⚠ **`channel` is NOT here, and that is K-1's state and not an
-    oversight.** The channel proposal adds it (*"the name of the binding the
-    value came from"*) and this peer **emits** it, but the proposal is
-    *"non-binding until folded"* and §3.8's landed declaration is these three
-    fields. Publishing a fourth would make this peer's type census disagree
-    with the specification it cites — see `K1_CHANNEL_REQUIRED` in
-    `protocol/session_proof.py` for the other half of the same hold.
+    ⭐ **`channel` (K-1) and `declarations` (K-2) ARE declared now, and the
+    decision flipped on a measurement.** This note used to say the opposite —
+    that publishing them *"would make this peer's type census disagree with
+    the specification it cites"* — and that was right while go had built
+    neither. go has now built both and **declares them optional**, so the
+    census disagrees the other way round: *"field `channel`: optional locally,
+    missing remotely; field `declarations`: optional locally, missing
+    remotely."*
+
+    The rule the flip follows is the one the hold was serving all along: **the
+    published type is a claim about the wire, and this peer emits both
+    fields.** Declaring them optional says exactly that — they are in the type,
+    and a peer built to the landed §3.8 sends neither, which is what the
+    emit-first-enforce-second trigger already permits
+    (`entity_core.channel.enforce_object_protection`).
     """
 
     TYPE_NAME = "system/protocol/connect/session-proof"
@@ -129,6 +155,8 @@ class ConnectSessionProof:
     role: str
     peer_id: PeerId
     binding: WireBytes
+    channel: str | None = None
+    declarations: Hash | None = None
 
 
 @dataclass
@@ -739,6 +767,12 @@ def type_system_protocol_connect_authenticate() -> Entity:
                 "grant": {
                     "type_ref": "system/capability/grant", "optional": True,
                 },
+                # §4.2b item 7: `once_max_ms` is declared in **both** `hello`
+                # and `authenticate`, *"because the session is symmetric
+                # (§4.1): present means offered."* In the TYPE it is simply a
+                # member; **presence in an instance is the offer**, and this
+                # peer sets it in neither and refuses `once` with `501`.
+                "once_max_ms": {"type_ref": "primitive/uint", "optional": True},
             },
         },
     )
@@ -747,8 +781,9 @@ def type_system_protocol_connect_authenticate() -> Entity:
 def type_system_protocol_connect_session_proof() -> Entity:
     """§3.8 `system/protocol/connect/session-proof` — a §9.5 core-floor type.
 
-    See :class:`ConnectSessionProof` for why `channel` (K-1) is not declared
-    here while this peer emits it.
+    `channel` (K-1) and `declarations` (K-2) are declared optional, matching
+    go. See :class:`ConnectSessionProof` for why that decision flipped and on
+    what measurement.
     """
     return Entity(
         type="system/type",
@@ -758,6 +793,8 @@ def type_system_protocol_connect_session_proof() -> Entity:
                 "role": {"type_ref": "primitive/string"},
                 "peer_id": {"type_ref": "system/peer-id"},
                 "binding": {"type_ref": "primitive/bytes"},
+                "channel": {"type_ref": "primitive/string", "optional": True},
+                "declarations": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -876,6 +913,36 @@ def type_system_protocol_execute() -> Entity:
                 "deliver_to": {"type_ref": "system/delivery-spec", "optional": True},
                 "deliver_token": {"type_ref": "system/hash", "optional": True},
                 "durability_request": {"type_ref": "system/durability-request", "optional": True},
+                # ⭐ **C-7, ruled editorial: §9.4 LACKED `audience`.** The
+                # field has been required with `author` since `0.8.3.26` §3.2
+                # and this type never declared it — a census compares the
+                # definitions, so a peer behaving correctly while describing
+                # itself differently is the one defect no behavioural test
+                # sees. C-7's ruling pairs the three edits: *"add it (and
+                # `expires_at` and `once`, if the replay proposal folds; the
+                # edits go together)."*
+                #
+                # ⚠ **`system/peer-id`, not `primitive/string`.** §3.2's
+                # landed declaration is `{type_ref: "system/peer-id",
+                # optional: true}`, and go's census read the difference in one
+                # line: *"field `audience`: spec mismatch (local:
+                # system/peer-id?, remote: primitive/string?)."* It is the one
+                # authentication field on this type that is a peer-id string
+                # rather than a hash, and `primitive/string` loses exactly
+                # that.
+                "audience": {"type_ref": "system/peer-id", "optional": True},
+                # ⭐ **The author's deadline** (carried-request §3). Ms since
+                # the epoch, signed with the request, judged by §5.5's one
+                # validity predicate. Optional on a request sent on its
+                # author's own session over a **secure** binding; required on
+                # every other authored request.
+                "expires_at": {"type_ref": "primitive/uint", "optional": True},
+                # ⭐ **At-most-once, at the author's request** (§4.2b). *"An
+                # unknown field is ignored (ADR-0002), so only a core field
+                # can oblige a refusal"* — which is why this is core and not
+                # an extension's: a peer that does not offer it MUST refuse
+                # the request rather than run it as if the field were absent.
+                "once": {"type_ref": "primitive/bool", "optional": True},
             },
         },
     )
@@ -885,7 +952,8 @@ def type_system_protocol_execute_response() -> Entity:
     """Type for execute response.
 
     Per TYPE-SYSTEM spec §9.5 + EXTENSION-DURABILITY v0.1 §5 (durability
-    — optional, additive; durability-unaware consumers are unaffected).
+    — optional, additive; durability-unaware consumers are unaffected) +
+    the carried-request proposal §3a (``request``).
     """
     return Entity(
         type="system/type",
@@ -896,6 +964,20 @@ def type_system_protocol_execute_response() -> Entity:
                 "status": {"type_ref": "primitive/uint"},
                 "result": {"type_ref": "core/entity"},
                 "durability": {"type_ref": "system/durability-result", "optional": True},
+                # ⭐ **§3a: the content hash of the EXECUTE this answers.**
+                #
+                # **A RETURN, not a new field** — `request` was removed at S-5
+                # and go gated its absence
+                # (`TestExecuteResponseFieldsAreTheSpecs`). It comes back under
+                # the same name and type, and the fold says so, so no seat
+                # treats it as new.
+                #
+                # ⚠ **Optional by TYPE, required by RULE** (DRAFT 3, F112).
+                # The two cases it is absent in are §4.11's uncorrelated
+                # refusal and F114's id-only refusal — a frame whose root did
+                # not decode. Everywhere else its absence is a defect, which
+                # is a rule a type declaration cannot express.
+                "request": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -924,6 +1006,25 @@ def type_system_capability_token() -> Entity:
                 },
                 "grantee": {"type_ref": "system/hash"},
                 "parent": {"type_ref": "system/hash", "optional": True},
+                # ⭐ **C-10 (proposal B DRAFT 3, ruled): `parent` had TWO
+                # MEANINGS and this is the second one, under its own name.**
+                #
+                # > *"`parent` keeps §5.5's meaning only. S-15's field is
+                # > `minted_under`. A presented capability that carries
+                # > `minted_under` is refused `403 capability_denied`."*
+                #
+                # On a grant minted at a caller's `register`, this is the
+                # caller's token that authorized it — S-15 rule 3's only link
+                # from the installed handler back to that token. It is **not**
+                # a §5.5 chain link, and the rename alone would have been a
+                # fail-OPEN: a stored grant presented as a `deliver_token`
+                # used to be chain-walked across `parent` and fail linkage,
+                # so the path failed closed by accident. Rename the field and
+                # the walker sees no link, the peer's own signature verifies
+                # it as a **root**, and the registering token is never
+                # consulted. The refusal in `delegation.py` is the other half
+                # and neither half is safe without the other.
+                "minted_under": {"type_ref": "system/hash", "optional": True},
                 "created_at": {"type_ref": "primitive/uint"},
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
                 "not_before": {"type_ref": "primitive/uint", "optional": True},
@@ -1969,6 +2070,15 @@ def type_system_capability_policy_entry() -> Entity:
                 # optional), set by `configure` as above and absent on an
                 # entry the peer writes itself."*
                 #
+                # ⭐ **C-10's second reading (DRAFT 4): the rename reaches
+                # EVERY field rule 3 stamps, the policy entry's included.**
+                # *"One meaning, one name."* This entry's field was `parent`
+                # and is now `minted_under`; unlike the token type it has no
+                # §5.5 sense to keep, so this is a rename and not an
+                # addition. A reader that kept the old name reads an absent
+                # link, and an absent link is *"the peer wrote this itself"*
+                # — which is rule 3 inverted into a fail-open.
+                #
                 # ⚠ **This type's hash is a CROSS-IMPL value.** go published
                 # `00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282
                 # db1300482` for it and keystone's five generated peers agree,
@@ -1977,7 +2087,7 @@ def type_system_capability_policy_entry() -> Entity:
                 # peer that behaves correctly while describing itself
                 # differently is the one defect no behavioural test can see.
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
-                "parent": {"type_ref": "system/hash", "optional": True},
+                "minted_under": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -2033,6 +2143,14 @@ def type_system_bounds() -> Entity:
                 "parent_chain_id": {"type_ref": "primitive/string", "optional": True},
                 "cascade_depth": {"type_ref": "primitive/uint", "optional": True},
                 "visited": {"array_of": {"type_ref": "system/tree/path"}, "optional": True},
+                # ⛔ **THIS PEER WRITES `chain_depth` AND DID NOT DECLARE IT**
+                # (`protocol/bounds.py:140`). Same defect as `hello.skew_ms`,
+                # in a second type: a published type is a claim about the
+                # wire, and the only instrument that reads the two against
+                # each other is go's §12.3 census —
+                # `type_system_bounds_match`, *"field `chain_depth`: optional
+                # locally, missing remotely."*
+                "chain_depth": {"type_ref": "primitive/uint", "optional": True},
             },
         },
     )
@@ -5384,6 +5502,12 @@ def type_system_peer_status() -> Entity:
                 # §3.13 declaration delta travels upstream at fold).
                 "reason": {"type_ref": "primitive/string", "optional": True},
                 "last_error": {"type_ref": "primitive/string", "optional": True},
+                # ⛔ **Written by `peer/liveness.py:231` and undeclared** —
+                # the third instance of the same class in one round
+                # (`hello.skew_ms`, `bounds.chain_depth`, this).
+                # `type_system_peer_status_match`: *"field `failing_since`:
+                # optional locally, missing remotely."*
+                "failing_since": {"type_ref": "primitive/uint", "optional": True},
             },
         },
     )

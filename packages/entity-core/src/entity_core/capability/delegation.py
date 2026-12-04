@@ -670,6 +670,48 @@ def verify_capability_chain(
     if not chain:
         return DelegationResult(valid=False, error="Empty chain", chain_depth=0)
 
+    # ⭐ **C-10's REFUSAL (proposal B DRAFT 3, ruled; §5.2 step 3, one new row
+    # in §5.2a): a presented capability that carries `minted_under` is
+    # `403 capability_denied`.**
+    #
+    # > *"Why the rename alone is unsafe: today a stored grant presented as a
+    # > token is chain-walked across `parent` and fails linkage, so the path
+    # > fails closed. Rename the field and the walker sees no link. The same
+    # > grant, signed by the peer, then verifies as a **root** token, and the
+    # > registering token is never consulted: the path fails **open**."*
+    #
+    # ⛔ **So this is not belt-and-braces beside the rename — it is the half
+    # that makes the rename survivable.** A handler grant's granter and
+    # grantee are both this peer, and this peer signs it; drop the accidental
+    # linkage failure and the grant is a valid root credential naming us as
+    # grantee. The refusal is what keeps *"a stored grant is never presented"*
+    # (B-2's (b)) a property a verifier can **see from the field** rather than
+    # a convention every caller is trusted to keep.
+    #
+    # ⚠ **Every LINK of the presented chain, not the leaf alone** — C-10's
+    # first reading, confirmed at DRAFT 4: *"a stored grant reached as an
+    # ancestor is still presented, and (b) says it never is."* A leaf-only
+    # check leaves the same credential usable one delegation deeper.
+    #
+    # ⚠ **Not reached by a handler grant's own validation**, which is
+    # `verify_handler_grant` plus the `minted_under` liveness read at dispatch
+    # — a grant carrying the field is perfectly valid *as a grant*. What is
+    # refused is **presenting** it, and the two paths are different functions
+    # for exactly this reason.
+    for depth, current in enumerate(chain):
+        if (current.get("data") or {}).get("minted_under"):
+            return DelegationResult(
+                valid=False,
+                error=(
+                    f"Capability at depth {depth} carries `minted_under`: a "
+                    f"grant minted at a caller's request is never presented "
+                    f"(§5.2 step 3, proposal B C-10). Its grantee is the peer "
+                    f"itself, so it names the wrong grantee remotely in any "
+                    f"case"
+                ),
+                chain_depth=depth,
+            )
+
     # V7 v7.66 §5.3 / CAP-FREEZE-1 — cap-chain format-code freeze (Reading A).
     # Every chain link's own content_hash MUST share the same format-code
     # byte. Cross-format chains require a continuous re-signing event by

@@ -825,13 +825,25 @@ class TestStatusShape:
 
         status_type = type_system_peer_status()
         fields = status_type.data["fields"]
+        # ⛔ **`failing_since` was WRITTEN by `peer/liveness.py:231` and not
+        # declared**, and this equality is what should have caught it: it did
+        # not, because it was written from the §3.13 delta rather than from
+        # the code that writes the entity. go's §12.3 census found it
+        # (`type_system_peer_status_match`). **The lesson is the one this
+        # round learned three times over** (`hello.skew_ms`,
+        # `bounds.chain_depth`, this): a published type is a claim about the
+        # wire, and an equality against a spec list is not an equality
+        # against the writer.
         assert set(fields) == {
             "peer_id", "status", "connected_at", "last_seen", "connection",
-            "reason", "last_error",
+            "reason", "last_error", "failing_since",
         }
         assert not fields["peer_id"].get("optional")
         assert not fields["status"].get("optional")
-        for optional in ("connected_at", "last_seen", "connection", "reason", "last_error"):
+        for optional in (
+            "connected_at", "last_seen", "connection", "reason", "last_error",
+            "failing_since",
+        ):
             assert fields[optional]["optional"] is True
 
         conn_type = type_system_connection()

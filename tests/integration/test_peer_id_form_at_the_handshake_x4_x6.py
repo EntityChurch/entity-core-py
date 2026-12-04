@@ -298,16 +298,20 @@ class _RogueResponder:
 
             # The rogue part: a hello whose `peer_id` is under test, with an
             # otherwise sound proof over this channel — so the only thing
-            # wrong with the frame is the form of the id.
+            # wrong with the frame is the form of the id. K-2 means the proof
+            # has to cover THIS hello, or the refusal attributes to a
+            # `declarations` mismatch instead of to the id's form.
+            hello_entity = Entity(
+                type="system/protocol/connect/hello",
+                data=self.hello_data,
+                hash_algorithm=ALG_ECFV1_SHA256,
+            )
             proof = build_session_proof(
                 self.keypair, ROLE_RESPONDER, handshake.binding, "ecs",
+                hello_entity.compute_hash(),
             )
             await send_envelope(stream, Envelope(
-                root=Entity(
-                    type="system/protocol/connect/hello",
-                    data=self.hello_data,
-                    hash_algorithm=ALG_ECFV1_SHA256,
-                ).to_dict(),
+                root=hello_entity.to_dict(),
                 included=proof.included(),
             ))
             await stream.drain()

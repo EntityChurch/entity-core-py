@@ -368,6 +368,7 @@ def verify_request_integrity(
     revocation_ctx: RevocationContext | None = None,
     local_identity_hash: bytes | None = None,
     defer_validity_and_revocation: bool = False,
+    author_deadline: Callable[[], str | None] | None = None,
 ) -> VerificationResult:
     """Verify request integrity per V7 §5.2.
 
@@ -410,6 +411,28 @@ def verify_request_integrity(
             or revoked chain, so the behaviour is opt-in and the one caller
             that opts in is covered by a test that an expired, out-of-scope
             capability answers `capability_denied`.
+        author_deadline: **§5.2 step 4, the author's `expires_at`**
+            (carried-request proposal §3, DRAFT 3's F110). A predicate
+            returning a refusal reason, invoked **between the signature step
+            and the chain step** — which is where the order puts it and why
+            it is a parameter here rather than a check at the call site:
+
+            > *"The deadline comes after the signature, because `expires_at`
+            > is the author's only once the signature says the author wrote
+            > it. Judging it earlier judges a field anyone could have set. A
+            > request that is both forged and expired is a forgery first."*
+
+            ⛔ **Checking it after this whole function returns is WRONG and
+            was measured so.** The chain step lives in here too, so a
+            deadline applied to the result put `capability_denied` ahead of
+            `request_expired` — the opposite of the order, caught by
+            `test_expired_and_outside_its_capability_answers_request_expired`
+            before it left this seat. **A step between two steps of this
+            function has to be invoked by this function**; the alternative is
+            a second copy of the signature check, which is how two verifiers
+            come to disagree about which refusal wins.
+
+            A refusal surfaces as ``error_code = "request_expired"``.
 
     Returns:
         VerificationResult indicating validity. Rejection by ``is_revoked``
@@ -536,6 +559,26 @@ def verify_request_integrity(
             valid=False, error=f"Signature verification error: {e}",
             error_code="authentication_failed",
         )
+
+    # ------------------------------------------------------------------
+    # ⭐ **§5.2 STEP 4 — THE AUTHOR'S DEADLINE**, and this is the one place
+    # in the order it can be (carried-request §3, DRAFT 3's F110).
+    #
+    # Above this line the signature has verified, so `expires_at` is now
+    # **the author's** statement rather than a field anyone on the path could
+    # have set. Below it the chain step begins. The deadline belongs between
+    # the two, and both neighbours are inside this function — so the check is
+    # invoked here, by the function that owns the order, rather than applied
+    # to its result.
+    # ------------------------------------------------------------------
+    if author_deadline is not None:
+        deadline_defect = author_deadline()
+        if deadline_defect is not None:
+            return VerificationResult(
+                valid=False,
+                error=deadline_defect,
+                error_code="request_expired",
+            )
 
     # ⚠ **S-9's `403 peer_revoked` author check stood here and is GONE**
     # (revision 12). A request authored by a key whose peer-key revocation

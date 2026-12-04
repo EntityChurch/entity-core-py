@@ -191,9 +191,19 @@ class MalformedFrameError(FramingError):
     code = "invalid_request"
     stream_synchronized = True
 
-    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str | None = None,
+        root_hash: bytes | None = None,
+    ) -> None:
         super().__init__(message)
         self.request_id = request_id
+        #: §3a / F114 — the `request` the refusal names, recomputed over the
+        #: decoded root. ``None`` when there is no decoded root to hash, which
+        #: is F114's other half (an id, or nothing) and not a failure.
+        self.root_hash = root_hash
 
 
 class NonCanonicalEcfError(FramingError):
@@ -266,7 +276,13 @@ class NonCanonicalEcfError(FramingError):
     code = "non_canonical_ecf"
     stream_synchronized = True
 
-    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str | None = None,
+        root_hash: bytes | None = None,
+    ) -> None:
         """``request_id`` — the correlation §5.2a asks for, and this member HAS one.
 
         §5.2a: *"A peer that refuses at the decode boundary MUST emit the coded
@@ -291,9 +307,15 @@ class NonCanonicalEcfError(FramingError):
 
         ``None`` keeps the best-effort arm for a caller that cannot reach an
         id — a non-canonical frame whose root is not a map, for instance.
+
+        ``root_hash`` is §3a / F114's ``request``: *"a frame whose root
+        decoded, refused for its encoding or its hash, names it by the hash
+        recomputed over the bytes received."* This member's frame **decoded**,
+        so it is nameable.
         """
         super().__init__(message)
         self.request_id = request_id
+        self.root_hash = root_hash
 
 
 class HashValidationError(Exception):
@@ -316,9 +338,19 @@ class HashValidationError(Exception):
     and the caller emits the best-effort frame with an empty id.
     """
 
-    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str | None = None,
+        root_hash: bytes | None = None,
+    ) -> None:
         super().__init__(message)
         self.request_id = request_id
+        #: §3a / F114 — the `request` the refusal names, recomputed over the
+        #: decoded root. ``None`` when there is no decoded root to hash, which
+        #: is F114's other half (an id, or nothing) and not a failure.
+        self.root_hash = root_hash
 
 
 def _format_value_for_debug(value: Any, max_bytes: int = 64) -> str:
@@ -750,6 +782,22 @@ def _correlation_id(data: Any) -> str | None:
     return candidate if isinstance(candidate, str) else None
 
 
+def _best_effort_root_hash(data: Any) -> bytes | None:
+    """The `request` a decode-boundary refusal names (§3a, **F117**).
+
+    One line, because the rule has one implementation:
+    :func:`entity_core.protocol.messages.recomputable_root_hash`. **F117
+    replaced DRAFT 3's F114 reading** — *"a root whose content hash the
+    responder can compute, under the format received, is named by that hash,
+    **whatever it is refused for**"* — so the decode boundary and the
+    dispatcher must answer the same way, and a second copy here is how they
+    would come to disagree.
+    """
+    from entity_core.protocol.messages import recomputable_root_hash
+
+    return recomputable_root_hash(data.get("root") if isinstance(data, dict) else None)
+
+
 def enforce_receive_depth_bound(payload: bytes) -> None:
     """§4.10(d) `[MUST]` (0.8.3.24) — the bound, **before the first walk**.
 
@@ -990,6 +1038,7 @@ def admit_decoded_frame(
             "§5.4/§6.3; major type 6 is forbidden at any depth) — re-encode "
             "without the tag",
             request_id=_correlation_id(data),
+            root_hash=_best_effort_root_hash(data),
         )
 
     # §4.11 / `ENTITY-CBOR-ENCODING` 1.10 (0.8.3.23) — THE WHOLE FRAME, on the
@@ -1051,6 +1100,7 @@ def admit_decoded_frame(
                 "line, X-9) — `cbor2` accepted these bytes and they are not "
                 "CBOR",
                 request_id=_correlation_id(data),
+                root_hash=_best_effort_root_hash(data),
             )
 
         violation = canonical_ecf_violation(raw)
@@ -1064,6 +1114,7 @@ def admit_decoded_frame(
                 # Correlated, because this member's frame DECODED and §5.2a
                 # asks for the id *where it is available*. See the class.
                 request_id=_correlation_id(data),
+                root_hash=_best_effort_root_hash(data),
             )
 
     # §4.11 (0.8.2.25) — "NEVER BECOMES AN ENVELOPE" IS WIDER THAN "DOES NOT
@@ -1108,7 +1159,15 @@ def _validate_envelope_hashes(data: dict[str, Any]) -> None:
             logger.error("Hash validation failed for ROOT entity")
             # No correlation: the root is the thing that failed, so its
             # `request_id` is not a value this peer may rely on (§4.10(a)).
-            raise HashValidationError(str(e), request_id=None) from e
+            # F114's FIRST half: the root decoded, and what failed is its
+            # hash — so the refusal names it by the hash recomputed over the
+            # bytes received. **The correlation id stays `None`** (§4.10 (a)):
+            # the root is the thing that failed, so a value it CLAIMS is not
+            # one this peer relies on, while a hash this peer DERIVES from the
+            # same bytes is not a claim at all.
+            raise HashValidationError(
+                str(e), request_id=None, root_hash=_best_effort_root_hash(data),
+            ) from e
 
     # §5.2a/N4 (0.8.2.24): the id to correlate a decode-boundary refusal by.
     # Read only AFTER the root has validated, so it is the id of a frame
@@ -1130,7 +1189,16 @@ def _validate_envelope_hashes(data: dict[str, Any]) -> None:
                     "Hash validation failed for INCLUDED entity at key=%s",
                     key_display[:16] + "...",
                 )
-                raise HashValidationError(str(e), request_id=request_id) from e
+                # The root is VALID here — an `included` entry is what
+                # failed — so the response answers a decoded, hash-sound
+                # EXECUTE and names it. §1.8: the root's validated hash is
+                # trusted, not recomputed.
+                raise HashValidationError(
+                    str(e), request_id=request_id,
+                    root_hash=root.get("content_hash") if isinstance(
+                        root, dict,
+                    ) else None,
+                ) from e
     elif isinstance(included, list):
         for idx, entity in enumerate(included):
             if isinstance(entity, dict) and entity.get("content_hash"):
@@ -1141,7 +1209,12 @@ def _validate_envelope_hashes(data: dict[str, Any]) -> None:
                         "Hash validation failed for INCLUDED entity at index=%d",
                         idx,
                     )
-                    raise HashValidationError(str(e), request_id=request_id) from e
+                    raise HashValidationError(
+                        str(e), request_id=request_id,
+                        root_hash=root.get("content_hash") if isinstance(
+                            root, dict,
+                        ) else None,
+                    ) from e
 
 
 async def send_message(writer: asyncio.StreamWriter, message: dict[str, Any]) -> None:

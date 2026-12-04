@@ -104,8 +104,18 @@ class _HttpSession:
     def __post_init__(self) -> None:
         if self.conn_state is None:
             # Defer import to avoid circular: peer.py imports http_server lazily.
+            from entity_core.channel import UNBOUND_POST
             from entity_core.peer.peer import PeerConnectionState
-            self.conn_state = PeerConnectionState()
+
+            # ⭐ **A POST is not a channel** (channel proposal §6), so this
+            # state names no registered binding — see `UNBOUND_POST`. The
+            # default would be `ecs`, and that default is a claim: it would
+            # make every authored HTTP request read as *"on its author's own
+            # session over a secure binding"* and exempt it from `expires_at`,
+            # when no key exchange ran and C-1 to C-4 are provided by nothing
+            # this protocol can see. Under the sibling's §4.2a a POSTed
+            # request is a **carried request** and carries its own deadline.
+            self.conn_state = PeerConnectionState(channel=UNBOUND_POST)
 
 
 class _CollectingWriter:

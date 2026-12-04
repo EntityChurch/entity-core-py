@@ -160,8 +160,13 @@ class _RogueResponder:
                 data=self.hello_data,
                 hash_algorithm=ALG_ECFV1_SHA256,
             )
+            # K-2: the proof covers THIS hello, rogue membership included, so
+            # the frame's only defect is still the declaration's content and
+            # the refusal attributes to it rather than to a `declarations`
+            # mismatch the rogue did not mean to introduce.
             proof = build_session_proof(
                 self.keypair, ROLE_RESPONDER, handshake.binding, "ecs",
+                hello_entity.compute_hash(),
             )
             await send_envelope(stream, Envelope(
                 root=hello_entity.to_dict(), included=proof.included(),
