@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-20 · public: v0.8.0 (master)_
+_Updated: 2026-11-22 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-20 at `6488 passed, 81 skipped in 163.27s`, exit 0.** The skips are
+measured 2026-11-22 at `6542 passed, 81 skipped in 167.99s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,26 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A grant is read one way: four confidentiality holes close, and a stored subscription is re-decided at restart (2026-11-22)
+
+All ten of the previous round's spec questions were ruled upstream, and the rulings, with the third amendment to the
+proposal that a binding admits only what its caller supplied or could already read, are built here.
+
+| area | what changed here |
+|---|---|
+| **stored subscriptions** | a record loaded at restart is re-decided from its capability (held, verified, live, the subscriber's own, granting `subscribe` over an absolute pattern); a planted record arms nothing, or arms at the level its capability earns |
+| **notification levels** | two levels, `hashes` or `event`, decided under the subscription handler's own declared bound |
+| **REVISION reads** | a history is read only under `get` of its prefix (`403` otherwise, before anything is read); `diff` and `status` answer per path |
+| **REVISION paging** | `fetch` takes a `frontier`; *behind `since`* is every ancestor of it; `pull` follows the frontier with no page cap |
+| **LOCAL-FILES content mode** | a blob and its chunks are written only if supplied or bound where the caller may read them |
+| **COMPUTE Tier 1** | a compute-typed entity resolves only if supplied, created by the evaluation, sealed, or bound where the evaluating grant may read it; a handler's grant must cover its own program |
+
+**Still open here:** a deposited carried request (INBOX §3.2a carried admission) is filed rather than executed; an
+incomplete `pull` keeps the pages it received rather than nothing; `extract` and `fetch-diff` omit an unheld leaf
+rather than answering `502 incomplete_walk`; a REVISION mixed node is not yet withheld whole; a subscription ended by a
+failed liveness check binds no `lost` marker; REVISION `config` and `merge-config` do not yet refuse an operation that
+serves no principal; and three readers treat an absent capability as the peer's own act, pending an audit.
 
 ## A hash the caller names is authority to nothing, a merge is one version, and a subscriber sees only what it could read (2026-11-20)
 

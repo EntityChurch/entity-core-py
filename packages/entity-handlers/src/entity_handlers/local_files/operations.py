@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.framing import MAX_MESSAGE_SIZE
+from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import Hash
 
@@ -40,6 +41,7 @@ _BYTES_MODE_MAX_SIZE: int = MAX_MESSAGE_SIZE
 
 from entity_handlers._common import error_response, resource_target
 from entity_handlers.content.chunking import (
+    CHUNK_TYPE,
     DEFAULT_CHUNK_SIZE,
     MIN_CHUNK_SIZE,
     build_blob_streaming,
@@ -344,6 +346,51 @@ def atomic_write_file_stream(fs_path: str, blocks) -> int:
 # -----------------------------------------------------------------------------
 # Helpers: chunk + persist via the CONTENT v3.5 substrate
 # -----------------------------------------------------------------------------
+
+#: The namespace a content-mode `write` admits a blob in: the one LOCAL-FILES'
+#: own grant names (A-67 §15.5, G-22a-4 as go reads it).
+_CONTENT_NAMESPACE = "system/content"
+
+
+def _admit_by_hash(ctx: HandlerContext, h: Hash) -> Entity | None:
+    """⛔ A-67 §15.5 / `-L` Amendment 5 item 3: the entity a content-mode
+    `write` may read for ``h``, or ``None`` (answered as not held).
+
+    Supplied in ``included`` (validated against the key it arrived under),
+    or bound at ``system/content/{hex(H)}`` with a `get` of that leaf passing
+    in ``system/content``'s frame under the principal's own capability. A
+    store hit is neither: a caller holding `write` could otherwise put any
+    blob this peer holds into a file it can read. A context with no
+    presented capability is the peer's own act, as at CONTENT `get`.
+    """
+    from entity_core.capability.checking import check_path_permission
+    from entity_core.protocol.framing import HashValidationError, validate_entity_hash
+    from entity_core.utils.ecf import hash_equals
+
+    for key, d in (ctx.included or {}).items():
+        if not (isinstance(d, dict) and hash_equals(key, h)):
+            continue
+        keyed = {**d, "content_hash": bytes(key)}
+        try:
+            validate_entity_hash(keyed)
+        except HashValidationError:
+            return None
+        return Entity.from_wire_dict(keyed)[0]
+    store = ctx.emit_pathway.content_store
+    if not ctx.caller_capability:
+        return store.get(h)
+    leaf = f"{_CONTENT_NAMESPACE}/{bytes(h).hex()}"
+    tree = ctx.emit_pathway.entity_tree
+    if tree.get(tree.normalize_uri(leaf)) != h:
+        return None
+    if not check_path_permission(
+        ctx.caller_capability, "get", leaf, ctx.local_peer_id,
+        handler_pattern=_CONTENT_NAMESPACE,
+        granter_peer_id=ctx.caller_capability_granter_peer_id,
+    ):
+        return None
+    return store.get(h)
+
 
 def _chunk_and_persist(
     raw_bytes: bytes, ctx: HandlerContext
@@ -677,18 +724,42 @@ async def handle_write(
         # Dedup write — the bytes already live in the content store as
         # a blob + chunks; reassemble for the disk write but don't
         # re-chunk (the input blob hash is preserved verbatim).
+        # The blob and every chunk it lists are admitted, and reassembly
+        # reads only what was admitted (A-67 §15.5). Every refusal is the
+        # not-held answer; a listed entity of the wrong type is the caller's
+        # malformed request, refused before anything is written.
         blob_hash = bytes(content_ref)
-        blob_entity = store.get(blob_hash)
+        blob_entity = _admit_by_hash(ctx, blob_hash)
         if blob_entity is None:
             return error_response(
                 404, "content_not_found", "blob not found in content store"
             )
+        if blob_entity.type != "system/content/blob" or not isinstance(
+            blob_entity.data.get("chunks"), list,
+        ):
+            return error_response(400, "invalid_params", "`content` does not name a blob")
+        admitted = ContentStore()
+        admitted.put(blob_entity)
+        for chunk_hash in blob_entity.data["chunks"]:
+            chunk = _admit_by_hash(ctx, bytes(chunk_hash)) if isinstance(chunk_hash, bytes) else None
+            if chunk is None:
+                return error_response(
+                    404, "content_not_found", "a chunk the blob lists is not held"
+                )
+            if chunk.type != CHUNK_TYPE:
+                return error_response(400, "invalid_params", "the blob lists a non-chunk")
+            admitted.put(chunk)
         try:
-            raw_bytes = reassemble_content(blob_hash, store)
+            raw_bytes = reassemble_content(blob_hash, admitted)
         except Exception as exc:  # noqa: BLE001
             return error_response(
                 500, "internal_error", f"reassemble blob: {exc}"
             )
+        # Supplied entities are kept, as a supplied blob always was: the
+        # file entity names it, and a `read` reassembles from the store.
+        for h in [blob_hash, *blob_entity.data["chunks"]]:
+            if not store.has(h):
+                store.put(admitted.get(h))
         blob = blob_entity
 
     if params.get("create_dirs"):

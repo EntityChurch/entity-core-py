@@ -25,8 +25,10 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
 from entity_core.storage.trie import build_trie, collect_all_bindings, collect_trie_hashes
 from entity_handlers.revision import (
+    CONFLICT_TYPE,
     VERSION_ENTRY_TYPE,
     _compute_prefix_hash,
+    _conflict_path,
     _head_path,
     revision_handler,
     sorted_parents,
@@ -119,6 +121,14 @@ async def rig() -> Rig:
     return await Rig.build()
 
 
+def _plant_conflict(rig: Rig, prefix: str, path: str) -> None:
+    """A conflict record as `merge` writes one, at `path` under `prefix`."""
+    rig.emit.emit(
+        _conflict_path(_compute_prefix_hash(rig.c, prefix), path),
+        Entity(type=CONFLICT_TYPE, data={"path": path, "base": None, "local": None, "remote": None}),
+    )
+
+
 async def _identical(ctx: HandlerContext, operation: str, data: dict, key: str, held: bytes) -> dict:
     """Drive ``operation`` naming a held-but-inadmissible hash and an unheld
     one; the two answers must be the same bytes (core -L L2)."""
@@ -191,16 +201,49 @@ class TestAVersionIsAdmittedOnlyFromThePrefixsHistory:
 
     @pytest.mark.asyncio
     async def test_resolve_admits_only_what_is_bound_where_the_caller_reads(self, rig):
+        _plant_conflict(rig, "c/", "doc")
         a = await _identical(rig.c, "resolve", {"prefix": "c/", "path": "doc"}, "resolved", rig.x)
         assert (a["status"], a["result"]["data"]["code"]) == (404, "resolved_not_found")
 
     @pytest.mark.asyncio
+    async def test_a_re_resolve_is_no_conflict_whatever_resolved_names(self, rig):
+        """EXTENSION-REVISION `handle_resolve` asks the conflict's existence
+        first: `404 no_conflict` (go `-21-a` §3, `resolve_idempotent`). py
+        answered `conflict_not_found`, and asked `resolved` first, so a
+        re-resolve naming a hash answered `resolved_not_found`."""
+        _plant_conflict(rig, "c/", "doc")
+        doc = rig.emit.entity_tree.get(rig.emit.entity_tree.normalize_uri("c/doc"))
+        first = await _op(rig.c, "resolve", {"prefix": "c/", "path": "doc", "resolved": doc})
+        assert first["status"] == 200, first
+        for resolved in (doc, rig.x, None):
+            again = await _op(rig.c, "resolve", {"prefix": "c/", "path": "doc", "resolved": resolved})
+            assert (again["status"], again["result"]["data"]["code"]) == (404, "no_conflict")
+
+    @pytest.mark.parametrize("operation,data", [
+        ("merge", {"remote_version": "no-such-branch"}),
+        ("diff", {"base": "no-such-branch"}),
+        ("cherry-pick", {"version": "no-such-branch"}),
+        ("revert", {"version": "no-such-branch"}),
+    ])
+    @pytest.mark.asyncio
+    async def test_a_name_in_a_version_slot_that_resolves_nowhere_is_version_not_found(
+        self, rig, operation, data,
+    ):
+        """A-67 §14.1, *"one code per object"*: a version slot answers
+        `version_not_found` whatever form the ref took. py answered
+        `ref_not_found` for a name, which is not a landed code (`-21-r` §7,
+        SA-PY-130)."""
+        r = await _op(rig.c, operation, {"prefix": "c/", "target": rig.c_v1, **data})
+        assert (r["status"], r["result"]["data"]["code"]) == (404, "version_not_found"), r
+
+    @pytest.mark.asyncio
     async def test_history_unreadable_without_get_even_with_the_operation(self, rig):
         """C3 may dispatch REVISION's operations on `other/` and may not `get`
-        there: the prefix's own versions are not admitted."""
+        there: A-67 §15.3 refuses the history read `403`, by the capability
+        alone, before anything is read (py answered `404 version_not_found`)."""
         c3 = _ctx(rig.emit, C3)
-        a = await _identical(c3, "log", {"prefix": "other/"}, "start_at", rig.other_v1)
-        assert (a["status"], a["result"]["data"]["code"]) == (404, "version_not_found")
+        a = await _op(c3, "log", {"prefix": "other/", "start_at": rig.other_v1})
+        assert (a["status"], a["result"]["data"]["code"]) == (403, "capability_denied")
         owner_log = await _op(rig.owner, "log", {"prefix": "other/", "start_at": rig.other_v1})
         assert owner_log["status"] == 200, "CONTROL: the owner reads the same history"
 
@@ -408,3 +451,73 @@ class TestClientModeFetch:
         _, follower = _peer("follower", C)
         r = await _op(follower, "fetch", {"prefix": "c/", "remote": remote})
         assert (r["status"], r["result"]["data"]["code"]) == (400, "invalid_params")
+
+
+#: §15.3's eight: every operation that reads a history's references or walks
+#: from them, with the params each needs to get past its own validation.
+HISTORY_READS = [
+    ("log", {}),
+    ("fetch", {}),
+    ("fetch-diff", {"base": UNHELD}),
+    ("diff", {"base": UNHELD, "target": UNHELD}),
+    ("find-ancestor", {"version_a": UNHELD, "version_b": UNHELD}),
+    ("status", {}),
+    ("branch", {"action": "list"}),
+    ("tag", {"action": "list"}),
+]
+
+
+class TestAHistoryIsReadableOnlyUnderGetOfItsPrefix:
+    """A-67 §15.3 / `-L` Amendment 5 item 2: `403 capability_denied`, decided
+    by the capability alone, the same whether or not the history exists."""
+
+    @pytest.mark.parametrize("operation,data", HISTORY_READS)
+    @pytest.mark.asyncio
+    async def test_without_get_on_the_prefix_is_403_and_discloses_nothing(
+        self, rig, operation, data,
+    ):
+        grants = {"grants": [_g(["system/revision"], ["other/", "other/*", "none/", "none/*"], ["*"])]}
+        c3 = _ctx(rig.emit, grants)
+        held = await _op(c3, operation, {"prefix": "other/", **data})
+        empty = await _op(c3, operation, {"prefix": "none/", **data})
+        assert (held["status"], held["result"]["data"]["code"]) == (403, "capability_denied"), held
+        assert held == empty, "a history that exists answered differently from one that does not"
+
+    @pytest.mark.parametrize("operation,data", HISTORY_READS)
+    @pytest.mark.asyncio
+    async def test_control_get_on_the_prefix_passes_the_gate(self, rig, operation, data):
+        r = await _op(_ctx(rig.emit, C2), operation, {"prefix": "other/", **data})
+        assert r["status"] != 403, r
+
+    @pytest.mark.asyncio
+    async def test_a_branch_create_is_not_read_gated(self, rig):
+        """G-22a-2: `create` returns no hash; its own grant governs it."""
+        c3 = _ctx(rig.emit, C3)
+        r = await _op(c3, "branch", {"prefix": "other/", "action": "create", "name": "b1"})
+        assert r["status"] == 200, r
+
+
+class TestDiffAndStatusAnswerPerPath:
+    """A-67 §15.3: *"a path the caller cannot `get` does not appear in
+    `added`, `removed`, `changed` or `unchanged`."* C2 reads `other/` and
+    `other/pub/*`, not `other/x`; v1→v2 changed `other/x` only."""
+
+    @pytest.mark.asyncio
+    async def test_diff_omits_an_excluded_change(self, rig):
+        q = {"prefix": "other/", "base": rig.other_v1, "target": rig.other_v2}
+        owner = (await _op(rig.owner, "diff", q))["result"]["data"]
+        assert "x" in owner["changed"], "CONTROL: the owner sees the change"
+        c2 = await _op(_ctx(rig.emit, C2), "diff", q)
+        assert c2["status"] == 200, c2
+        d = c2["result"]["data"]
+        assert d["changed"] == {} and d["added"] == {} and d["removed"] == {}
+        assert d["unchanged"] == 1, "only `pub/y` is readable"
+
+    @pytest.mark.asyncio
+    async def test_status_counts_only_readable_paths(self, rig):
+        rig.emit.emit("other/x", Entity(type="test/file", data={"secret": "pending"}))
+        _plant_conflict(rig, "other/", "x")
+        owner = (await _op(rig.owner, "status", {"prefix": "other/"}))["result"]["data"]
+        assert (owner["pending"], owner["conflicts"]) == (1, 1), "CONTROL"
+        c2 = (await _op(_ctx(rig.emit, C2), "status", {"prefix": "other/"}))["result"]["data"]
+        assert (c2["pending"], c2["conflicts"]) == (0, 0), c2

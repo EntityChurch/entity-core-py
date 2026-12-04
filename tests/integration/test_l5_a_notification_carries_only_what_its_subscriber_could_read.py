@@ -4,22 +4,24 @@ ext ``PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-
 READ`` §13.1, the three SUBSCRIPTION rows, built as go built them (go
 ``ROUTING-2026-11-20-e-…`` §2, last row):
 
-(a) **disclosure, decided at subscribe over the pattern** — a hash with
-    ``get``, the ``uri`` with ``list`` or ``get``, otherwise
-    ``subscription_id`` and ``event`` only; partial coverage takes the
-    narrower answer, and an ``include_payload`` body rides only at
-    ``hashes``. Every notification carried ``uri`` and both hashes to every
+(a) **disclosure, decided at subscribe over the pattern** — A-67 §14.1
+    replaces §13.1's three levels with two: ``hashes`` (uri and both hashes)
+    with ``get``, otherwise ``subscription_id`` and ``event`` only, decided
+    under the subscription handler's own serve bound (§996); partial
+    coverage takes the narrower answer, and an ``include_payload`` body rides
+    only at ``hashes``. Every notification carried ``uri`` and both hashes to every
     subscriber before, whatever it could read.
-(b) **the verdict is stored** — ``disclosure`` and the carried capability's
-    hash on the subscription entity, the capability entity kept; a loading
-    engine arms nothing without both.
+(b) **the verdict is stored, and is never authority** — ``disclosure`` and
+    the carried capability's hash on the subscription entity, the capability
+    kept; a loading engine **re-decides** from that capability (A-67 §14.1):
+    held, verifies, live, its grantee the subscriber, granting ``subscribe``
+    over an absolute pattern, and arms the narrower level.
 (c) **liveness at each delivery** — the stored capability must still be held,
     resolve, be valid now, be unrevoked, and have its root's -K record held,
     or the subscription ends. A failed read counts as not live.
 
-§13.3's two rows are here by name: *"A subscriber with `list` and not `get`:
-a `uri` and no hash. With neither: `event` only"* and *"A subscriber whose
-capability is revoked after subscribing: no further notification."*
+§13.3's row *"A subscriber whose capability is revoked after subscribing: no
+further notification"* is here by name.
 """
 
 from __future__ import annotations
@@ -87,14 +89,13 @@ class TestDisclosure:
         assert set(n) == {"subscription_id", "event", "uri", "hash", "previous_hash"}
 
     @pytest.mark.asyncio
-    async def test_list_and_not_get_discloses_the_uri_and_no_hash(self, h):
-        """§13.3, by name."""
+    async def test_list_and_not_get_is_event_only(self, h):
+        """A-67 §14.1: there is no ``paths`` level. No `list` operation
+        exists, so a grant naming one reads nothing."""
         _cap, sid = await _subscribed(h, [grant(["/*/*"], operations=["list", "subscribe"])])
-        assert _record(h, sid).disclosure == "paths"
+        assert _record(h, sid).disclosure == "event"
         n = await _one_update(h)
-        assert set(n) == {"subscription_id", "event", "uri"}, (
-            f"a subscriber with `list` and not `get` was sent {sorted(n)}"
-        )
+        assert set(n) == {"subscription_id", "event"}, sorted(n)
 
     @pytest.mark.asyncio
     async def test_neither_discloses_the_event_only(self, h):
@@ -109,50 +110,41 @@ class TestDisclosure:
 
     @pytest.mark.asyncio
     async def test_partial_coverage_takes_the_narrower_answer(self, h):
-        """``get`` over ``data/*`` except ``data/secret``, ``list`` over all
-        of it: not ``hashes``, because the pattern is only partly readable."""
+        """``get`` over ``data/*`` except ``data/secret``: the pattern is only
+        partly readable, so not ``hashes``."""
         _cap, sid = await _subscribed(h, [
             grant(["data/*"], exclude=["data/secret"], operations=["get"]),
-            grant(["/*/*"], operations=["list", "subscribe"]),
-        ])
-        assert _record(h, sid).disclosure == "paths"
-
-    @pytest.mark.asyncio
-    async def test_partial_coverage_of_both_is_event(self, h):
-        _cap, sid = await _subscribed(h, [
-            grant(["data/*"], exclude=["data/secret"], operations=["get", "list"]),
             grant(["/*/*"], operations=["subscribe"]),
         ])
         assert _record(h, sid).disclosure == "event"
 
     @pytest.mark.asyncio
-    async def test_the_tree_serve_bound_narrows_the_verdict(self, h):
-        """*Readable* is ``caller_may_get``: the presented capability AND
-        ``system/tree``'s serve bound."""
-        bound = {"grants": [grant(["/*/*"], operations=["list"]).to_dict()]}
-        _cap, sid = await _subscribed(h, [grant(["/*/*"])], tree_bound=bound)
-        assert _record(h, sid).disclosure == "paths"
+    async def test_the_subscription_serve_bound_narrows_the_verdict(self, h):
+        """*Covers* is the capability AND the subscription handler's own
+        serve bound (§996, SA-PY-136 as ruled), not ``system/tree``'s."""
+        bound = [grant(["/*/*"], operations=["put"]).to_dict()]
+        _cap, sid = await _subscribed(h, [grant(["/*/*"])], serve_bound=bound)
+        assert _record(h, sid).disclosure == "event"
+
+    @pytest.mark.asyncio
+    async def test_control_the_declared_bound_admits_get(self, h):
+        _cap, sid = await _subscribed(h, [grant(["/*/*"])])
+        assert _record(h, sid).disclosure == "hashes"
+
+    @pytest.mark.asyncio
+    async def test_include_payload_and_the_verdict_read_under_one_bound(self, h):
+        """The body's read and the verdict ask the same question: a bound
+        that refuses `get` refuses the body at subscribe, rather than storing
+        a subscription whose body could never ride."""
+        bound = [grant(["/*/*"], operations=["put"]).to_dict()]
+        r = await subscribe(h, mint_caller_cap(h, [grant(["/*/*"])]), "data/*",
+                            include_payload=True, serve_bound=bound)
+        assert (r["status"], r["result"]["data"]["code"]) == (403, "payload_unauthorized")
 
     @pytest.mark.asyncio
     async def test_a_granter_that_does_not_resolve_is_event(self, h):
         _cap, sid = await _subscribed(h, [grant(["/*/*"])], granter_frame=NEVER_MATCH)
         assert _record(h, sid).disclosure == "event"
-
-    @pytest.mark.asyncio
-    async def test_a_payload_body_rides_only_at_hashes(self, h):
-        """``include_payload``'s own read passes (it is framed under the
-        subscription handler's bound), but ``system/tree``'s bound refuses
-        ``get``: the verdict is ``paths`` and no body leaves."""
-        bound = {"grants": [grant(["/*/*"], operations=["list"]).to_dict()]}
-        _cap, sid = await _subscribed(
-            h, [grant(["/*/*"])], include_payload=True, tree_bound=bound,
-        )
-        assert _record(h, sid).disclosure == "paths"
-        bind(h, "data/x", {"body": "not readable here"})
-        await settle()
-        assert len(h.deliveries) == 1
-        assert not h.deliveries[0].included
-        assert "hash" not in h.deliveries[0].data
 
     @pytest.mark.asyncio
     async def test_control_a_payload_body_rides_at_hashes(self, h):
@@ -225,6 +217,111 @@ class TestTheStoredVerdict:
             subscribe_write_context(h.peer),
         )
         assert h.extension.get_subscription("a") is None
+
+
+class TestLoadReDecides:
+    """⛔ A-67 §14.1, SA-PY-136: *"the stored verdict is never authority."*
+
+    Each row subscribes honestly, then overwrites the stored record in
+    exactly one field — what a principal with `put` on the slot could write —
+    and restarts. Before this, load checked the slot and the shape only, so
+    every plant below was armed at its stored level.
+    """
+
+    @staticmethod
+    def _restart(h, **change) -> SubscriptionExtension:
+        from dataclasses import replace
+
+        from entity_core.protocol.entity import Entity
+
+        (sid,) = [s.subscription_id for s in h.extension.list_subscriptions()]
+        sub = replace(_record(h, sid), **change)
+        h.tree.set(
+            h.tree.normalize_uri(f"system/subscription/{sid}"),
+            h.store.put(Entity(type=SubscriptionEntity.TYPE, data=sub.to_dict())),
+        )
+        execute = h.extension._ctx.execute
+        h.extension.shutdown()
+        ext = SubscriptionExtension()
+        ext.initialize(ExtensionContext(keypair=h.engine, emit_pathway=h.emit, execute=execute))
+        h.extension = ext
+        return ext
+
+    @staticmethod
+    def _hold(h, cap) -> None:
+        """Hold ``cap`` verifiably, as a peer holds any capability it kept."""
+        from entity_core.protocol.signature_binding import keep_signature
+
+        granter, sig = h.carried_with[cap.compute_hash()]
+        h.store.put(cap)
+        h.store.put(granter)
+        assert keep_signature(sig, dict(granter.data), h.tree, h.store, is_held=h.store.has).ok
+
+    @pytest.mark.asyncio
+    async def test_control_an_honest_record_re_arms_at_its_level(self, h):
+        _cap, sid = await _subscribed(h, [grant(["/*/*"])])
+        ext = self._restart(h)
+        assert ext.get_subscription(sid).disclosure == "hashes"
+
+    @pytest.mark.asyncio
+    async def test_a_capability_granting_no_subscribe_arms_nothing(self, h):
+        """The change feed: `put` on a slot, naming a capability the
+        subscriber holds that grants `get` and no `subscribe`."""
+        await _subscribed(h, [grant(["/*/*"])])
+        # Control: a capability held the same way that DOES grant
+        # `subscribe` re-arms, so the refusal below is the grant's.
+        sibling = mint_caller_cap(h, [grant(["/*/*"], operations=["get", "subscribe"])])
+        self._hold(h, sibling)
+        assert self._restart(h, subscriber_capability=sibling.compute_hash()).list_subscriptions()
+        other = mint_caller_cap(h, [grant(["/*/*"], operations=["get"])])
+        self._hold(h, other)
+        assert self._restart(h, subscriber_capability=other.compute_hash()).list_subscriptions() == []
+
+    @pytest.mark.asyncio
+    async def test_a_grantee_other_than_the_subscriber_arms_nothing(self, h):
+        await _subscribed(h, [grant(["/*/*"])])
+        ext = self._restart(h, subscriber_identity=b"\x00" + b"\x07" * 32)
+        assert ext.list_subscriptions() == []
+
+    @pytest.mark.asyncio
+    async def test_a_relative_pattern_arms_nothing(self, h):
+        """go `1ba25560`: a peer-relative `*` passes a check reading it as
+        this peer's and is matched as every peer's."""
+        await _subscribed(h, [grant(["/*/*"])])
+        assert self._restart(h, pattern="*").list_subscriptions() == []
+
+    @pytest.mark.asyncio
+    async def test_a_stored_paths_level_arms_nothing(self, h):
+        await _subscribed(h, [grant(["/*/*"])])
+        assert self._restart(h, disclosure="paths").list_subscriptions() == []
+
+    @pytest.mark.asyncio
+    async def test_an_unheld_capability_arms_nothing(self, h):
+        await _subscribed(h, [grant(["/*/*"])])
+        ext = self._restart(h, subscriber_capability=b"\x00" + b"\x5a" * 32)
+        assert ext.list_subscriptions() == []
+
+    @pytest.mark.asyncio
+    async def test_a_revoked_capability_arms_nothing(self, h):
+        cap, _sid = await _subscribed(h, [grant(["/*/*"])])
+        write_revocation_marker(
+            h.emit, cap.compute_hash(), emit_ctx=EmitContext.bootstrap(),
+            revoked_at=int(time.time() * 1000),
+        )
+        assert self._restart(h).list_subscriptions() == []
+
+    @pytest.mark.asyncio
+    async def test_a_planted_hashes_claim_arms_at_the_re_derived_level(self, h):
+        """The narrower of stored and re-derived: a subscriber with
+        `subscribe` and no `get` writes `hashes` over its own record."""
+        _cap, sid = await _subscribed(h, [grant(["/*/*"], operations=["subscribe"])])
+        assert _record(h, sid).disclosure == "event"
+        ext = self._restart(h, disclosure="hashes", include_payload=True)
+        assert ext.get_subscription(sid).disclosure == "event"
+        bind(h, "data/x", {"body": "not readable to it"})
+        await settle()
+        assert [set(d.data) for d in h.deliveries] == [{"subscription_id", "event"}]
+        assert not h.deliveries[0].included
 
 
 class TestLivenessAtEachDelivery:

@@ -408,7 +408,7 @@ class TestThePatternIsTheResourceNeverAParam:
             extra_params={"pattern": "data/secret/*"},
         )
         assert r["status"] == 200, r
-        assert r["result"]["data"]["pattern"] == "data/public/*", (
+        assert r["result"]["data"]["pattern"].endswith("/data/public/*"), (
             "the subscription took its pattern from params, which dispatch "
             "never authorized"
         )

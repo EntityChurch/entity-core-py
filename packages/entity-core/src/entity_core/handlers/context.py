@@ -655,17 +655,6 @@ class HandlerContext:
         """
         return self._caller_may_tree("get", path)
 
-    def caller_may_list(self, path: str) -> bool:
-        """Would a `system/tree:list` of ``path`` by this caller pass §6.3?
-
-        :meth:`caller_may_get`'s reading with the operation ``list``: the
-        presented capability in its granter's frame, framed on
-        ``system/tree``, under ``system/tree``'s serve bound. SUBSCRIPTION's
-        disclosure verdict asks it (ext A-67 DRAFT 3 Amendment 1 §13.1: *"the
-        `uri` with `list` or `get`"*).
-        """
-        return self._caller_may_tree("list", path)
-
     def _caller_may_tree(self, operation: str, path: str) -> bool:
         from entity_core.capability.checking import check_path_permission
 

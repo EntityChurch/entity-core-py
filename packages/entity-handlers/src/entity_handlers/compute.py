@@ -851,7 +851,7 @@ class EvalContext:
     subgraph_root: str = ""
     _execute_fn: Callable[..., Any] | None = None
     _encountered: set[bytes] = field(default_factory=set)
-    _tree_hashes: set[bytes] | None = field(default=None, repr=False)
+    _tree_paths: dict[bytes, list[str]] | None = field(default=None, repr=False)
     authorized_data_hashes: set[bytes] = field(default_factory=set)
 
     def resolve(self, h: bytes) -> Entity | None:
@@ -878,19 +878,24 @@ class EvalContext:
         if self.has_content_store_access:
             return self.content_store.get(h)
 
-        # Tier 3: tree-scoped — hash is resolvable if it is the content hash
-        # of an entity bound at any tree path. Per §4.2: "if the hash
-        # corresponds to a tree-bound entity within capability scope,
-        # resolution MUST succeed."
+        # Tier 3: tree-scoped. §4.2: *"if the hash corresponds to a
+        # tree-bound entity within capability scope, resolution MUST
+        # succeed"* — and ⛔ A-67 §15.4: ONLY within it. Bound at any path
+        # made Tier 1 a by-hash read of every compute-typed entity this peer
+        # holds (`compute/literal` carries arbitrary data, `compute/result`
+        # another principal's result). A hash resolves here when this
+        # evaluation created or read it (`_encountered`, N4), or it is bound
+        # at a path this evaluation's grant may `get` — so a handler's own
+        # program resolves only where its grant reaches (G-22a-5).
         entity = None
         if h in self._encountered:
             entity = self.content_store.get(h)
         else:
-            if self._tree_hashes is None:
-                self._tree_hashes = {
-                    bound_hash for _, bound_hash in self.entity_tree.all_bindings()
-                }
-            if h in self._tree_hashes:
+            if self._tree_paths is None:
+                self._tree_paths = {}
+                for uri, bound_hash in self.entity_tree.all_bindings():
+                    self._tree_paths.setdefault(bound_hash, []).append(uri)
+            if any(self.check_read_permission(uri) for uri in self._tree_paths.get(h, ())):
                 entity = self.content_store.get(h)
 
         if entity is None:

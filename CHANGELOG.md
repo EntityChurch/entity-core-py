@@ -52,13 +52,45 @@ proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (iss
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for) and
 **`-L`** Amendment 3's first pass with
-**`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendment 1 (a hash the caller
-names is authority to nothing), REVISION 3.17's H-9, H-11 and H-12, and the live-`http` fence; wire identifier `entity-core/1.0`,
+**`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 (a hash the caller
+names is authority to nothing; Amendments 2 and 3 in part, see below), REVISION 3.17's H-9, H-11 and H-12, the kept-version
+proposal's §3f.4 and §3g.1 (a `fetch` cursor), and the live-`http` fence; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A grant is read one way: four confidentiality holes close, and a stored subscription is never its own authority:**
+
+- ⛔ **SECURITY. A planted subscription record was re-armed at restart at the level it claimed.** Loading checked a
+  record's slot and shape, then armed its stored `disclosure` verbatim, so a principal able to write a subscription
+  slot could claim `hashes` beside any capability hash and receive every change under the pattern, with payloads,
+  after the next restart. Load now re-decides from the stored capability: it must be held, verify, be live, name the
+  subscriber as its grantee and grant `subscribe` over an absolute pattern, and the narrower of the stored and the
+  re-derived level is armed. `subscribe` now stores its pattern in absolute form.
+- ⛔ **SECURITY. REVISION `diff` returned the hash of every changed path, whatever the caller's `exclude`**, and `status`
+  counted and named excluded paths. Both now answer per path. `log`, `fetch`, `fetch-diff`, `diff`, `find-ancestor`,
+  `status` and `branch`/`tag` `list` refuse `403 capability_denied` to a caller without `get` on the prefix itself,
+  before reading anything.
+- ⛔ **SECURITY. A LOCAL-FILES content-mode `write` reassembled any blob this peer held**, so `write` could copy another
+  principal's content into a readable file. The blob and each chunk it lists are now admitted only when supplied or
+  bound in `system/content` where the caller may `get`; otherwise `404 content_not_found`.
+- ⛔ **SECURITY. COMPUTE resolved any compute-typed entity bound at any path**, a by-hash read of every literal and
+  result the peer held. It now resolves one only when supplied, created by the evaluation, sealed, or bound where the
+  evaluating grant may `get`. ⚠ **Breaking for entity-native handlers:** a handler evaluates under its own grant, its
+  program included, so a handler registered without `system/tree` `get` over its program's paths no longer runs it.
+  `PeerBuilder.with_entity_native_handler`'s docstring said a missing `internal_scope` meant full access; it has meant
+  an empty grant since handlers stopped receiving a default self-grant.
+- **Subscription notifications have two disclosure levels, `hashes` and `event`**; the `paths` level is removed, and a
+  notification carries `uri` only at `hashes`. The level is decided under the subscription handler's own declared
+  serve bound (`system/tree` `get` on `/*/*`), the same bound its `include_payload` read uses.
+- **REVISION `fetch` takes `frontier`**: the walk starts at each listed version (each must be in the prefix's history,
+  else `404 version_not_found`). *Behind `since`* is now `since` and every ancestor of it by any parent, and `has_more`
+  is exact. `pull` follows the frontier at the caller's `depth` with no page cap, and refuses `502 incomplete_fetch`
+  when a page adds nothing.
+- **REVISION codes:** a re-resolve is `404 no_conflict` (was `conflict_not_found`, and was asked after `resolved`); a
+  name in a version slot that resolves to nothing is `404 version_not_found` (was `ref_not_found`, not a defined code).
 
 **A hash the caller names is authority to nothing (`-L`), a merge is one version, and a revoked token stays revoked across a restart (`-K` DRAFT 3):**
 

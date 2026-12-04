@@ -56,14 +56,15 @@ logger = logging.getLogger(__name__)
 # Subscription Data Types
 # =============================================================================
 
-#: The disclosure levels (ext binding-admits §13.1), decided at subscribe over
-#: the pattern: ``hashes`` with ``get`` (uri, hash, previous_hash, and an
-#: ``include_payload`` body), ``paths`` with ``list`` and not ``get`` (the uri
-#: alone), ``event`` with neither (subscription_id and event only).
+#: The disclosure levels (A-67 §14.1, replacing §13.1's three), decided at
+#: subscribe over the pattern: ``hashes`` with ``get`` (uri, hash,
+#: previous_hash, and an ``include_payload`` body), otherwise ``event``
+#: (subscription_id and event only). There is no ``paths`` level: no
+#: capability reveals a path without its hash, so it could not be reached,
+#: and a stored ``paths`` record is not armed.
 DISCLOSURE_HASHES = "hashes"
-DISCLOSURE_PATHS = "paths"
 DISCLOSURE_EVENT = "event"
-DISCLOSURE_LEVELS = (DISCLOSURE_HASHES, DISCLOSURE_PATHS, DISCLOSURE_EVENT)
+DISCLOSURE_LEVELS = (DISCLOSURE_HASHES, DISCLOSURE_EVENT)
 
 
 @dataclass
@@ -180,7 +181,7 @@ class SubscriptionEntity:
     # (§2.3); default false keeps notifications lean (hashes only).
     include_payload: bool = False
     # ⛔ ext binding-admits §13.1 (L-5): *"`subscribe` stores the verdict on
-    # the subscription entity, as `disclosure` (`hashes`, `paths` or
+    # the subscription entity, as `disclosure` (`hashes` or
     # `event`), with the hash of the capability the subscriber carried"*, and
     # *"a loading engine reads both, and arms no subscription without them."*
     # The text names no member for the hash; `subscriber_capability` is go's.
@@ -585,7 +586,13 @@ async def _handle_subscribe(
             400, "ambiguous_resource",
             "subscribe requires exactly one resource target (the subscription pattern)",
         )
-    pattern = effective[0]
+    # Stored absolute (A-67 §14.1: a re-armed record's pattern is absolute).
+    # The target reaches the handler in the caller's spelling; every reader
+    # here canonicalizes it in this peer's frame, so this changes no match,
+    # and it lets load refuse a planted relative one by its shape.
+    pattern = canonicalize(effective[0], ctx.local_peer_id)
+    if pattern == NEVER_MATCH:
+        return _error_response(400, "invalid_path", "subscription pattern is not a path")
 
     # include_payload read-authorization (EXTENSION-SUBSCRIPTION §2.3 v3.13):
     # subscribing is distinct from reading. A caller may hold `subscribe`
@@ -841,18 +848,17 @@ def _subscriber_verdict(
 ) -> tuple[str, Hash | None, list[dict[str, Any]]]:
     """``(disclosure, capability hash, its chain)`` for a subscribe (§13.1).
 
-    > *"each field is carried only to a subscriber whose capability would
-    > reveal it, decided at subscribe, over the pattern, as `include_payload`'s
-    > read is: a hash with `get`, the `uri` with `list` or `get`, and
-    > otherwise `subscription_id` and `event` only … Partial coverage takes
-    > the narrower answer."*
+    A-67 §14.1 (replacing §13.1's three levels): *"two levels: `hashes`
+    (the subscriber's capability covers `get` over the pattern) or
+    `event`."*
 
-    *Readable* is :meth:`HandlerContext.caller_may_get` — the presented
-    capability in its granter's frame, framed on ``system/tree``, under
-    ``system/tree``'s serve bound, with the pattern as §6.3's pattern subject
-    (so a pattern only partly covered is not covered). ``list`` is the same
-    reading with the operation ``list``. A granter that did not resolve, or a
-    chain that does not, is ``event``: the verdict fails closed.
+    *Covers* is :meth:`HandlerContext.check_caller_permission` framed on
+    ``system/tree``: the presented capability in its granter's frame, under
+    **this handler's** serve bound (§996's declared `max_scope`, the bound
+    `include_payload`'s read is checked under), with the pattern as §6.3's
+    pattern subject (so a pattern only partly covered is not covered). A
+    granter that did not resolve, or a chain that does not, is ``event``:
+    the verdict fails closed.
 
     **A context with no presented capability is the peer's own act**: it is
     answered ``hashes``, under the handler's own grant, which is then the
@@ -890,10 +896,10 @@ def _subscriber_verdict(
         return DISCLOSURE_HASHES, cap_hash, chain
     if ctx.caller_capability_granter_peer_id == NEVER_MATCH:
         return DISCLOSURE_EVENT, cap_hash, chain
-    if ctx.caller_may_get(pattern):
+    # §996's bound, the subscription handler's own serve bound: the same
+    # ceiling `include_payload`'s read is checked under (SA-PY-136, `-21-l`).
+    if ctx.check_caller_permission("get", pattern, handler_pattern="system/tree"):
         return DISCLOSURE_HASHES, cap_hash, chain
-    if ctx.caller_may_list(pattern):
-        return DISCLOSURE_PATHS, cap_hash, chain
     return DISCLOSURE_EVENT, cap_hash, chain
 
 
@@ -1205,11 +1211,85 @@ class SubscriptionExtension(Extension):
             if h is None:
                 continue
             sub = self._record_at(slot, emit.content_store.get(h))
-            if sub is None:
-                logger.debug("Not arming the record at %s", uri)
+            refused = "not a record subscribe wrote" if sub is None else self._not_rearmable(sub)
+            if refused is not None:
+                logger.debug("Not arming the record at %s: %s", uri, refused)
                 continue
+            assert sub is not None
             self._index[slot] = _SubscriptionEntry(subscription=sub)
             logger.debug(f"Loaded subscription: {slot}")
+
+    def _not_rearmable(self, sub: SubscriptionEntity) -> str | None:
+        """Why a stored record may not be re-armed, or ``None`` — and on
+        ``None``, ``sub.disclosure`` is the level to arm.
+
+        ⛔ A-67 §14.1: *"the stored verdict is never authority."* A record is
+        input a `put` could have written, so the engine **re-decides** from the
+        stored capability, which must be held, decode, verify and be live;
+        its leaf grantee equals ``subscriber_identity``; it grants
+        ``subscribe`` over the stored pattern (§325's check asked again of the
+        same immutable token, so true for any record `subscribe` wrote); and
+        the pattern is absolute. Disclosure is re-derived under §996's bound,
+        and the narrower of stored and re-derived is armed (SA-PY-136).
+
+        Without this, a principal with `put` on a slot planted ``disclosure:
+        hashes`` beside any capability hash it could name, and after a
+        restart received every change under the pattern with its payload.
+        """
+        from entity_core.capability.builtin_scopes import subscription_serve_bound
+        from entity_core.capability.checking import (
+            check_path_permission,
+            granter_frame_peer_id,
+        )
+        from entity_core.capability.standing import verify_standing_capability
+
+        if self._ctx is None or self._ctx.emit_pathway is None:
+            return "no store to read it from"
+        local = self._ctx.peer_id
+        store = self._ctx.emit_pathway.content_store
+        tree = self._ctx.emit_pathway.entity_tree
+
+        # `subscribe` stores the effective resource target, which is
+        # canonical; a peer-relative `*` would be read at load as this peer's
+        # and armed as every peer's (go `1ba25560`).
+        if not sub.pattern.startswith("/") or sub.pattern.startswith("//"):
+            return "pattern is not absolute"
+        cap = store.get(bytes(sub.subscriber_capability or b""))
+        if cap is None:
+            return "capability not held"
+        if cap.type != "system/capability/token" or not isinstance(cap.data, dict):
+            return "capability does not decode"
+        refused = verify_standing_capability(
+            cap.to_dict(include_hash=True),
+            content_store=store, entity_tree=tree, local_peer_id=local,
+        )
+        if refused is not None:
+            return f"capability {refused[0]}: {refused[1]}"
+        if not hash_equals(cap.data.get("grantee"), sub.subscriber_identity):
+            return "capability's grantee is not the subscriber"
+
+        def _identity(h: bytes) -> dict[str, Any] | None:
+            ent = store.get(bytes(h))
+            return ent.to_dict() if ent is not None else None
+
+        frame = granter_frame_peer_id(cap.data, local, _identity)
+        if frame is None:
+            return "capability's granter does not derive"
+        if not check_path_permission(
+            cap.data, "subscribe", sub.pattern, local,
+            handler_pattern="system/subscription", granter_peer_id=frame,
+        ):
+            return "capability grants no subscribe over the pattern"
+        may_get = check_path_permission(
+            cap.data, "get", sub.pattern, local,
+            handler_pattern="system/tree", granter_peer_id=frame,
+        ) and check_path_permission(
+            {"grants": [g.to_dict() for g in subscription_serve_bound()]},
+            "get", sub.pattern, local, handler_pattern="system/tree",
+        )
+        if not may_get:
+            sub.disclosure = DISCLOSURE_EVENT
+        return None
 
     def shutdown(self) -> None:
         """Clean up extension resources."""
@@ -1658,9 +1738,8 @@ class SubscriptionExtension(Extension):
             subscription_id=sub.subscription_id,
             event=event.kind.value,
         )
-        if sub.disclosure in (DISCLOSURE_HASHES, DISCLOSURE_PATHS):
-            notification.uri = event.uri
         if sub.disclosure == DISCLOSURE_HASHES:
+            notification.uri = event.uri
             notification.hash = event.hash
             notification.previous_hash = event.previous_hash
 

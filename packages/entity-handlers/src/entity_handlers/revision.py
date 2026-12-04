@@ -416,16 +416,20 @@ def _get_version_entity(ctx: HandlerContext, version_hash: bytes) -> Entity | No
 
 def _walk_history(
     ctx: HandlerContext,
-    start_hash: bytes,
+    start: bytes | list[bytes],
     limit: int | None = None,
+    *,
+    behind: set[bytes] | frozenset[bytes] = frozenset(),
 ) -> list[bytes]:
-    """BFS through version parents."""
-    if not start_hash:
+    """BFS through version parents, from one version or several, never
+    entering ``behind``."""
+    starts = [start] if isinstance(start, bytes) else [h for h in start if h]
+    if not starts:
         return []
 
     visited: list[bytes] = []
-    queue: deque[bytes] = deque([start_hash])
-    seen: set[bytes] = set()
+    queue: deque[bytes] = deque(h for h in starts if h not in behind)
+    seen: set[bytes] = set(behind)
 
     while queue:
         if limit and len(visited) >= limit:
@@ -1477,15 +1481,6 @@ def _resolve_ref(
     return None
 
 
-def _ref_not_admitted(ref: Any, what: str) -> dict[str, Any]:
-    """The refusal for a ref `_resolve_ref` did not admit: a hash gets the one
-    not-held answer (`_version_not_found`); a name that resolves to nothing
-    keeps its own `ref_not_found`."""
-    if isinstance(ref, bytes):
-        return _version_not_found()
-    return _error_response(404, "ref_not_found", f"{what} not found: {ref}")
-
-
 def _get_config(ctx: HandlerContext, ph: str) -> dict[str, Any]:
     """Get revision config by prefix hash, or defaults."""
     config_entity = _get_entity_at_path(ctx, _config_path_for_prefix(ph))
@@ -1805,6 +1800,41 @@ def _presents_capability(ctx: HandlerContext) -> bool:
         return False
     data = cap.get("data") if isinstance(cap.get("data"), dict) else cap
     return isinstance(data.get("grants"), list)
+
+
+def _history_refusal(ctx: HandlerContext, prefix: str) -> dict[str, Any] | None:
+    """A-67 §15.3 / `-L` Amendment 5 item 2: a history is readable only under
+    `get` of the prefix itself. The refusal is `403 capability_denied`,
+    decided by the caller's capability alone and before anything is read, so
+    it is the same answer whether or not the history exists. It gates every
+    operation that reads a history's references or walks from them: `log`,
+    `fetch`, `fetch-diff`, `diff`, `find-ancestor`, `status`, and `branch` and
+    `tag` `list`."""
+    if not _presents_capability(ctx):
+        return None
+    from entity_core.capability.checking import check_path_permission
+
+    if check_path_permission(
+        ctx.caller_capability, "get", prefix, ctx.local_peer_id,
+        handler_pattern="system/tree",
+        granter_peer_id=ctx.caller_capability_granter_peer_id,
+    ):
+        return None
+    return _error_response(
+        403, "capability_denied", "Capability doesn't grant get on the history's prefix",
+    )
+
+
+def _readable_bindings(
+    ctx: HandlerContext, prefix: str, bindings: dict[str, bytes],
+) -> dict[str, bytes]:
+    """``bindings`` (prefix-relative) at the paths the principal may `get`.
+
+    A-67 §15.3: *"within an admitted history, `diff` and `status` answer per
+    path. A path the caller cannot `get` does not appear."*"""
+    if not _presents_capability(ctx):
+        return bindings
+    return {p: h for p, h in bindings.items() if _principal_may_get(ctx, prefix + p)}
 
 
 def _principal_may_get(ctx: HandlerContext, path: str) -> bool:
@@ -2303,6 +2333,8 @@ async def _handle_log(
             403, "capability_denied",
             f"Capability doesn't grant log on: {prefix}",
         )
+    if (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
 
 
     # `since` is REFUSED on log, and the refusal is deliberate rather than
@@ -2407,6 +2439,8 @@ async def _handle_status(
             403, "capability_denied",
             f"Capability doesn't grant status on: {prefix}",
         )
+    if (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
 
 
     # Get local HEAD
@@ -2429,7 +2463,13 @@ async def _handle_status(
     # Count conflicts
     conflicts_prefix = f"system/revision/{ph}/conflicts/"
     full_conflicts_prefix = tree.normalize_uri(conflicts_prefix)
-    conflict_count = len(list(tree.list_prefix(full_conflicts_prefix)))
+    # §15.3: `pending`, `conflicts` and `keep_both_paths` answer per path
+    # under the caller's grant; `head` and `remotes` are the history's
+    # references, behind its gate.
+    conflict_count = sum(
+        1 for uri in tree.list_prefix(full_conflicts_prefix)
+        if _principal_may_get(ctx, prefix + uri[len(full_conflicts_prefix):])
+    )
 
     # Count pending changes (compare HEAD trie root against current tree).
     #
@@ -2451,14 +2491,19 @@ async def _handle_status(
         # Filtered, for the same reason the head arm filters: the count is
         # about paths a version could have captured, so excluded paths are not
         # pending against a version that would never have contained them.
-        pending = len(_get_snapshot_bindings(ctx, prefix, _get_config(ctx, ph)))
+        pending = len(_readable_bindings(
+            ctx, prefix, _get_snapshot_bindings(ctx, prefix, _get_config(ctx, ph)),
+        ))
     else:
         head_bindings = _get_version_bindings(ctx, local_hash)
         if head_bindings is not None:
             # Filtered, because this count is compared against a version's
             # own bindings — an unfiltered live read would report every
             # excluded path as a pending change, forever.
-            current_bindings = _get_snapshot_bindings(ctx, prefix, _get_config(ctx, ph))
+            head_bindings = _readable_bindings(ctx, prefix, head_bindings)
+            current_bindings = _readable_bindings(
+                ctx, prefix, _get_snapshot_bindings(ctx, prefix, _get_config(ctx, ph)),
+            )
             for path in current_bindings:
                 if path not in head_bindings:
                     pending += 1
@@ -2480,7 +2525,7 @@ async def _handle_status(
     full_prefix = resolve_prefix(prefix, tree.local_peer_id)
     for uri in tree.list_prefix(full_prefix):
         relative = uri[len(full_prefix):]
-        if ".keep-both-" in relative:
+        if ".keep-both-" in relative and _principal_may_get(ctx, prefix + relative):
             keep_both_paths.append(relative)
 
     status_data: dict[str, Any] = {
@@ -2528,6 +2573,8 @@ async def _handle_find_ancestor(
             403, "capability_denied",
             f"Capability doesn't grant find-ancestor on: {prefix}",
         )
+    if (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
 
     ph = _compute_prefix_hash(ctx, prefix)
     if not (
@@ -2591,7 +2638,7 @@ async def _handle_merge(
     # is a merge and is admitted the same way.
     source_hash = _resolve_ref(ctx, ph, source_ref, prefix, supplied)
     if source_hash is None:
-        return _ref_not_admitted(source_ref, "Source")
+        return _version_not_found()
 
     # Get local HEAD
     head_entity = _get_entity_at_path(ctx, _head_path(ph))
@@ -2913,6 +2960,12 @@ async def _handle_resolve(
         return _error_response(403, "capability_denied", f"Capability doesn't grant resolve on: {prefix}")
 
     conflict_full_path = _conflict_path(ph,path)
+    # The spec's order: the conflict's existence is asked first, so a
+    # re-resolve answers `no_conflict` whatever `resolved` names.
+    conflict_entity = _get_entity_at_path(ctx, conflict_full_path)
+    if conflict_entity is None:
+        return _error_response(404, "no_conflict", f"No conflict at path: {path}")
+
     if resolved is not None:
         # A-67 §1's resolve row: `resolved` is admitted only if it is bound at
         # the conflict's original path or its conflict path AND the principal
@@ -2925,10 +2978,6 @@ async def _handle_resolve(
             for p in (prefix + path, conflict_full_path)
         ):
             return _error_response(404, "resolved_not_found", "Resolved entity not found")
-
-    conflict_entity = _get_entity_at_path(ctx, conflict_full_path)
-    if conflict_entity is None:
-        return _error_response(404, "conflict_not_found", f"No conflict at path: {path}")
 
     tree = ctx.emit_pathway.entity_tree
     uri = tree.normalize_uri(prefix + path)
@@ -2976,6 +3025,8 @@ async def _handle_diff(
             403, "capability_denied",
             f"Capability doesn't grant diff on: {prefix}",
         )
+    if (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
 
 
     if not base_ref or not target_ref:
@@ -2986,9 +3037,9 @@ async def _handle_diff(
     target_hash = _resolve_ref(ctx, ph, target_ref, prefix)
 
     if base_hash is None:
-        return _ref_not_admitted(base_ref, "Base")
+        return _version_not_found()
     if target_hash is None:
-        return _ref_not_admitted(target_ref, "Target")
+        return _version_not_found()
 
     base_bindings = _get_version_bindings(ctx, base_hash)
     target_bindings = _get_version_bindings(ctx, target_hash)
@@ -2996,7 +3047,13 @@ async def _handle_diff(
     if base_bindings is None or target_bindings is None:
         return _error_response(500, "invalid_version", "Could not load version bindings")
 
-    diff = _compute_snapshot_diff(base_bindings, target_bindings)
+    # §15.3: per path. Both sides are narrowed before comparing, so an
+    # excluded path is in none of `added`/`removed`/`changed`, and
+    # `unchanged` counts readable bindings only.
+    diff = _compute_snapshot_diff(
+        _readable_bindings(ctx, prefix, base_bindings),
+        _readable_bindings(ctx, prefix, target_bindings),
+    )
 
     return {
         "status": 200,
@@ -3044,6 +3101,11 @@ async def _handle_branch(
     if name and action == "list":
         action = "create"
 
+    # §15.3: `list` discloses version hashes, so it reads the history; a
+    # `create` returns no hash and is governed by its own grant (G-22a-2).
+    if action == "list" and (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
+
     emit_ctx = EmitContext.from_handler_grant(ctx, "branch")
 
     if action == "create":
@@ -3074,7 +3136,7 @@ async def _handle_branch(
             # any held version reachable from a reference until now.
             start_hash = _resolve_ref(ctx, ph, from_ref, prefix)
             if start_hash is None:
-                return _ref_not_admitted(from_ref, "Version")
+                return _version_not_found()
         else:
             head_entity = _get_entity_at_path(ctx, _head_path(ph))
             if head_entity is None:
@@ -3313,6 +3375,11 @@ async def _handle_tag(
     if name and action == "list":
         action = "create"
 
+    # §15.3: `list` discloses version hashes, so it reads the history; a
+    # `create` returns no hash and is governed by its own grant (G-22a-2).
+    if action == "list" and (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
+
     emit_ctx = EmitContext.from_handler_grant(ctx, "tag")
 
     if action == "delete":
@@ -3346,7 +3413,7 @@ async def _handle_tag(
             # A-67 §2, the same row as branch `from`.
             target_hash = _resolve_ref(ctx, ph, version_param, prefix)
             if target_hash is None:
-                return _ref_not_admitted(version_param, "Version")
+                return _version_not_found()
         else:
             head_entity = _get_entity_at_path(ctx, _head_path(ph))
             if head_entity is None:
@@ -3403,7 +3470,7 @@ async def _handle_cherry_pick(
     # may read (§3's parent-ladder row).
     version_hash = _resolve_ref(ctx, ph, version_ref, prefix)
     if version_hash is None:
-        return _ref_not_admitted(version_ref, "Version")
+        return _version_not_found()
 
     version = _get_version_entity(ctx, version_hash)
     if not version:
@@ -3515,7 +3582,7 @@ async def _handle_revert(
     # may read (§3's parent-ladder row).
     version_hash = _resolve_ref(ctx, ph, version_ref, prefix)
     if version_hash is None:
-        return _ref_not_admitted(version_ref, "Version")
+        return _version_not_found()
 
     version = _get_version_entity(ctx, version_hash)
     if not version:
@@ -3639,11 +3706,15 @@ async def _handle_fetch(
             403, "capability_denied",
             f"Capability doesn't grant fetch on: {prefix}",
         )
+    if (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
 
 
     # Get HEAD
     head_entity = _get_entity_at_path(ctx, _head_path(ph))
     if head_entity is None:
+        if params.get("frontier"):
+            return _version_not_found()  # no history holds any version
         return {
             "status": 200,
             "result": {
@@ -3660,22 +3731,27 @@ async def _handle_fetch(
 
     head_hash = head_entity.data.get("hash")
 
-    # Walk one past the page, so `has_more` says whether a version beyond it
-    # exists. It read `len >= depth`, which answered `true` for a history of
-    # exactly `depth` versions — harmless to a single fetch, and one wasted
-    # round to a pull that now reads every page (H-12). `log` already walks
-    # `limit + 1` for the same reason.
-    walk_limit = depth + 1 if isinstance(depth, int) and depth >= 0 else None
-    version_hashes = _walk_history(ctx, head_hash, walk_limit)
+    # KEPT §3f.4: the walk begins AT each `frontier` version, inclusive,
+    # instead of the head; each must be a version of this history, or the
+    # answer is the one not-held answer.
+    frontier = params.get("frontier")
+    if frontier is not None:
+        if not isinstance(frontier, list) or not all(isinstance(v, bytes) for v in frontier):
+            return _error_response(400, "invalid_params", "frontier must be an array of hashes")
+        if not all(_version_in_history(ctx, prefix, ph, v) for v in frontier):
+            return _version_not_found()
+    starts = list(frontier) if frontier else [head_hash]
 
-    # Filter by since (stop at since hash)
-    if since:
-        filtered = []
-        for vh in version_hashes:
-            if vh == since:
-                break
-            filtered.append(vh)
-        version_hashes = filtered
+    # §3g.1: *behind `since`* is `since` and every ancestor of it by any
+    # parent. Stopping at `since` in walk order returned the ancestors a
+    # merge's other parent reaches (G-21b-3).
+    behind: set[bytes] = set(_walk_history(ctx, since)) | {since} if isinstance(since, bytes) else set()
+
+    # Walk one past the page, so `has_more` is exact: true exactly when a
+    # version reachable from the start, and not behind `since`, was not
+    # returned (§3f.4).
+    walk_limit = depth + 1 if isinstance(depth, int) and depth >= 0 else None
+    version_hashes = _walk_history(ctx, starts, walk_limit, behind=behind)
 
     has_more = walk_limit is not None and len(version_hashes) > depth
     if has_more:
@@ -3912,6 +3988,8 @@ async def _handle_fetch_diff(
             403, "capability_denied",
             f"Capability doesn't grant fetch-diff on: {prefix}",
         )
+    if (refused := _history_refusal(ctx, prefix)) is not None:
+        return refused
 
     cs = ctx.emit_pathway.content_store
     ph = _compute_prefix_hash(ctx, prefix)
@@ -4087,12 +4165,6 @@ def _collect_missing_pull_hashes(
     return missing
 
 
-#: H-12's page bound: a history still paging after this many fetches is not
-#: merged (502 `incomplete_fetch`), as a trie still missing nodes is not.
-#: Mirrors core-go `pullMaxPages`.
-PULL_MAX_PAGES = 32
-
-
 async def _fetch_one_page(
     ctx: HandlerContext, remote: str, remote_uri: str, fetch_data: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
@@ -4137,21 +4209,24 @@ async def _fetch_every_page(
     ingest: Callable[[dict[Any, Any]], int],
     included_out: dict[bytes, dict[str, Any]],
     all_pages: bool = True,
+    local_versions: set[bytes] | frozenset[bytes] = frozenset(),
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """H-12 (`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-
-    DELETE-NAMES-ITS-PREFIX` §3e.4 [MUST]): `pull` reads every page of the
-    remote's `fetch` before it merges, ingesting each page's `included`.
+    """H-12 / KEPT §3f.4 [MUST]: `pull` reads every page of the remote's
+    `fetch` before it merges, ingesting each page's `included`.
 
-    ⚠ **Not as the text words it, because the text's form cannot terminate.**
-    It says *"`pull` repeats `fetch`, passing the last version received, while
-    `has_more` is true"*. Landed `fetch-params` (§4.4.6) has no cursor: `since`
-    is an EXCLUSIVE watermark and the walk always starts at the remote head,
-    newest first, so the last (oldest) version received passed as `since`
-    answers the first page again. Built as go built it (`transferRemainingPages`,
-    open at arch as G-20d-2): each repeat asks the same head for twice as many
-    versions, landed fields only, until `has_more` is false; after
-    `PULL_MAX_PAGES` the pull is refused rather than merged against a truncated
-    history. The caller's `since` rides every page.
+    > *"`pull` repeats `fetch` with `frontier` set to the parents named by
+    > received versions that are neither received nor in the local history,
+    > while `has_more` holds."*
+
+    An empty frontier ends it too: `has_more` can still count versions the
+    follower holds, and §0 reads *"until the merge base is reachable"*.
+
+    The caller's `since` and `depth` ride every page. **There is no page
+    cap**: *"a page cap is not a code"*, so the doubling and the cap this
+    replaced are gone (§3f.4). What stops a remote that pages forever is that
+    each page must add a version; one that adds none refuses the pull `502
+    incomplete_fetch` (go's progress rule; G-22a-3: only *keeps nothing* is
+    required, and the code is ours).
 
     Client-mode `fetch` reads one page and reports `has_more` (go's reading;
     ``all_pages=False``).
@@ -4161,8 +4236,7 @@ async def _fetch_every_page(
     data = dict(fetch_data)
     versions: list[bytes] = []
     seen: set[bytes] = set()
-    fetched: dict[str, Any] = {}
-    for _page in range(PULL_MAX_PAGES):
+    while True:
         fetched, included, err = await _fetch_one_page(ctx, remote, remote_uri, data)
         if err is not None:
             return {}, err
@@ -4170,24 +4244,32 @@ async def _fetch_every_page(
         for k, v in (included or {}).items():
             if isinstance(k, bytes) and isinstance(v, dict):
                 included_out[k] = v
+        added = 0
         for v in fetched.get("versions") or []:
             if isinstance(v, bytes) and v not in seen:
                 seen.add(v)
                 versions.append(v)
+                added += 1
         if not all_pages or not fetched.get("has_more"):
-            fetched = {**fetched, "versions": versions}
-            return fetched, None
-        if not versions:
-            break
-        depth = data.get("depth")
-        nxt = 2 * len(versions)
-        if isinstance(depth, int) and 2 * depth > nxt:
-            nxt = 2 * depth
-        data["depth"] = nxt
-    return {}, _error_response(
-        502, "incomplete_fetch",
-        f"remote history still paging after {PULL_MAX_PAGES} pages — not merged",
-    )
+            return {**fetched, "versions": versions}, None
+        frontier: list[bytes] = []
+        for v in versions:
+            entry = included_out.get(v)
+            parents = ((entry or {}).get("data") or {}).get("parents") or []
+            for parent in parents:
+                if isinstance(parent, bytes) and parent not in seen and parent not in local_versions \
+                        and parent not in frontier:
+                    frontier.append(parent)
+        if not frontier:
+            # Every parent left is received or already held: the merge base
+            # is reachable (§0's *"until the merge base is reachable"*).
+            return {**fetched, "versions": versions}, None
+        if not added:
+            return {}, _error_response(
+                502, "incomplete_fetch",
+                "remote history reports more versions and a page added none",
+            )
+        data["frontier"] = frontier
 
 
 async def _handle_pull(
@@ -4359,6 +4441,11 @@ async def _transfer(
     fetched, err = await _fetch_every_page(
         ctx, remote, remote_uri, fetch_data,
         ingest=ingest, included_out=out.included, all_pages=all_pages,
+        # Read before any page lands: "in the local history" (§3f.4).
+        local_versions=(
+            set(_walk_history(ctx, _version_anchors(ctx, _compute_prefix_hash(ctx, prefix))))
+            if all_pages else frozenset()
+        ),
     )
     if err is not None:
         out.error = err

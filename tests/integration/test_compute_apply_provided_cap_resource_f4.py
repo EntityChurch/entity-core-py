@@ -35,6 +35,7 @@ import time
 import pytest
 
 from entity_core.capability.issuance import issuance_record_path
+from entity_core.capability.token import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
@@ -65,6 +66,11 @@ def _peer():
             "app/native",
             "app/native/expr",
             {"compute": {"input_type": "primitive/any", "output_type": "primitive/any"}},
+            # A-67 §15.4 / G-22a-5: a handler's authority is its grant, its
+            # own program included, so the registrant grants it the read.
+            internal_scope=[Grant.create(
+                handlers=["system/tree"], operations=["get"], resources=["app/native/*"],
+            )],
         )
         .build()
     )

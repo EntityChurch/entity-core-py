@@ -1269,9 +1269,12 @@ class PeerBuilder:
             priority: Higher = checked first in the in-memory dispatch
                 index.
             internal_scope: Drives the handler grant created at
-                `system/capability/grants/{pattern}`. If None, defaults to
-                a full-access grant (most entity-native handlers should
-                supply a tight scope).
+                `system/capability/grants/{pattern}`. If None, the handler
+                gets an EMPTY grant (S-15: no default self-grant). The
+                expression evaluates under this grant (COMPUTE §7.2), and
+                ⛔ that includes reading its own program: a node bound
+                where the grant cannot `get` does not resolve (A-67 §15.4,
+                G-22a-5). Grant `system/tree` `get` over the program's paths.
 
         Returns:
             Self for method chaining.

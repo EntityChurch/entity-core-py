@@ -19,6 +19,8 @@ import asyncio
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from entity_core.capability.builtin_scopes import subscription_serve_bound
+from entity_core.capability.checking import canonicalize
 from entity_core.capability.grant import create_capability_token
 from entity_core.capability.issuance import issuance_record_path
 from entity_core.capability.token import Grant
@@ -27,6 +29,7 @@ from entity_core.handlers.context import ExecuteResult, HandlerContext
 from entity_core.peer.extensions import ExtensionContext
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
+from entity_core.protocol.signature_binding import keep_signature
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
@@ -63,6 +66,9 @@ class Harness:
     emit: EmitPathway
     extension: SubscriptionExtension
     deliveries: list[Delivery] = field(default_factory=list)
+    #: What a wire caller carries beside each capability it presents: the
+    #: granter's identity and the signature, keyed by the capability's hash.
+    carried_with: dict[bytes, list[Entity]] = field(default_factory=dict)
 
     @property
     def peer(self) -> str:
@@ -80,6 +86,9 @@ class Harness:
 def build_harness() -> Harness:
     engine = Keypair.generate()
     emit = EmitPathway(ContentStore(), EntityTree(engine.peer_id))
+    # A peer holds its own identity from start (`Peer`'s init does this), and
+    # load verifies a stored chain against the store alone.
+    emit.content_store.put(create_identity_entity(engine))
     deliveries: list[Delivery] = []
 
     async def record(uri, operation, params, resource_targets=None, bounds=None,
@@ -109,10 +118,11 @@ def mint_caller_cap(
 
     Not stored: the subscriber carries it, and the subscribe is what keeps it.
     """
-    cap, _granter_identity, _sig = create_capability_token(
+    cap, granter_identity, sig = create_capability_token(
         h.engine, create_identity_entity(h.subscriber), grants,
         expires_in_ms=expires_in_ms,
     )
+    h.carried_with[cap.compute_hash()] = [granter_identity, sig]
     if record:
         h.tree.set(
             h.tree.normalize_uri(issuance_record_path(cap.compute_hash())),
@@ -124,14 +134,17 @@ def mint_caller_cap(
 def caller_context(
     h: Harness, cap: Entity | None, pattern: str,
     included: dict[bytes, dict[str, Any]] | None = None,
-    *, tree_bound: dict[str, Any] | None = None, granter_frame: str | None = None,
+    *, serve_bound: list[dict[str, Any]] | None = None, granter_frame: str | None = None,
 ) -> HandlerContext:
-    """``tree_bound`` is ``system/tree``'s serve bound (default: open);
-    ``granter_frame`` overrides the resolved granter frame."""
+    """``serve_bound`` is the subscription handler's own serve bound (default:
+    §996's declared `max_scope`, as the peer wires it); ``granter_frame``
+    overrides the resolved granter frame."""
     subscriber_identity = create_identity_entity(h.subscriber)
     carried = dict(included or {})
     if cap is not None:
         carried[cap.compute_hash()] = cap.to_dict(include_hash=True)
+        for e in h.carried_with.get(cap.compute_hash(), []):
+            carried[e.compute_hash()] = e.to_dict(include_hash=True)
     return HandlerContext(
         local_peer_id=h.peer,
         remote_peer_id=h.subscriber.peer_id,
@@ -147,7 +160,11 @@ def caller_context(
         handler_pattern=SUBSCRIPTION_HANDLER_PATTERN,
         remote_identity_hash=subscriber_identity.compute_hash(),
         author_identity_hash=subscriber_identity.compute_hash(),
-        serve_bound_for=lambda _pattern: tree_bound if tree_bound is not None else OPEN,
+        serve_bound_for=lambda _pattern: OPEN,
+        serve_bound_grants=(
+            serve_bound if serve_bound is not None
+            else [g.to_dict() for g in subscription_serve_bound()]
+        ),
         included=carried,
     )
 
@@ -155,7 +172,7 @@ def caller_context(
 async def subscribe(
     h: Harness, cap: Entity | None, pattern: str, *,
     include_payload: bool = False, events: list[str] | None = None,
-    tree_bound: dict[str, Any] | None = None, granter_frame: str | None = None,
+    serve_bound: list[dict[str, Any]] | None = None, granter_frame: str | None = None,
 ) -> dict[str, Any]:
     """`subscribe` on ``pattern`` under ``cap``, carrying a fresh deliver token."""
     inbox = f"/{h.subscriber.peer_id}/system/inbox/probe"
@@ -182,7 +199,7 @@ async def subscribe(
     return await subscription_handler(
         SUBSCRIPTION_HANDLER_PATTERN, "subscribe", {"data": params},
         caller_context(h, cap, pattern, included,
-                       tree_bound=tree_bound, granter_frame=granter_frame),
+                       serve_bound=serve_bound, granter_frame=granter_frame),
     )
 
 
@@ -207,14 +224,30 @@ def with_live_verdict(
     -K record bound.
     """
     engine_identity = create_identity_entity(engine)
-    cap, _granter, _sig = create_capability_token(
+    cap, granter, sig = create_capability_token(
         engine, engine_identity, [grant(["/*/*"])], expires_in_ms=600_000,
     )
     h = emit.content_store.put(cap)
+    # Verifiable from the store alone, as load requires: the identity held
+    # and the signature kept at its invariant pointer.
+    emit.content_store.put(engine_identity)
+    emit.content_store.put(granter)
+    kept = keep_signature(
+        sig, dict(granter.data), emit.entity_tree, emit.content_store,
+        is_held=emit.content_store.has,
+    )
+    assert kept.ok, kept
     emit.entity_tree.set(
         emit.entity_tree.normalize_uri(issuance_record_path(h)), h,
     )
-    return replace(sub, disclosure=disclosure, subscriber_capability=h)
+    # What `subscribe` writes: the subscriber is the capability's grantee,
+    # and the pattern is canonical. Load re-decides from exactly these
+    # (A-67 §14.1), so a fixture writing anything else plants a record.
+    return replace(
+        sub, disclosure=disclosure, subscriber_capability=h,
+        subscriber_identity=cap.data["grantee"],
+        pattern=canonicalize(sub.pattern, emit.entity_tree.local_peer_id),
+    )
 
 
 def subscribe_write_context(author: str) -> EmitContext:

@@ -235,7 +235,7 @@ class TestRateLimitUnit:
 
 
 class TestSubscribe:
-    async def test_subscribe_returns_the_stored_subscription(self, client, deliver):
+    async def test_subscribe_returns_the_stored_subscription(self, client, deliver, peer):
         uri, token = deliver
 
         info = await subscribe(
@@ -244,7 +244,8 @@ class TestSubscribe:
 
         assert isinstance(info, SubscriptionInfo)
         assert info.subscription_id
-        assert info.pattern == "data/*"
+        # Stored absolute (A-67 §14.1), in the serving peer's frame.
+        assert info.pattern == f"/{peer.keypair.peer_id}/data/*"
         # No `events` requested → the handler's documented default, all three.
         assert info.events == list(WIRE_EVENTS)
 
@@ -315,13 +316,13 @@ class TestSubscribe:
             )
         assert exc.value.status in (400, 404)
 
-    async def test_the_subscription_is_stored_and_readable(self, client, deliver):
+    async def test_the_subscription_is_stored_and_readable(self, client, deliver, peer):
         uri, token = deliver
         info = await subscribe(client, "data/*", deliver_to=uri, deliver_token=token)
 
         stored = await client.get(f"system/subscription/{info.subscription_id}")
         assert stored is not None
-        assert stored["data"]["pattern"] == "data/*"
+        assert stored["data"]["pattern"] == f"/{peer.keypair.peer_id}/data/*"
 
 
 class TestUnsubscribe:

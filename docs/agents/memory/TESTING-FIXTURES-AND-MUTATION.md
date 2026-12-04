@@ -28,6 +28,23 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   recovery outright, so no effect ever ran. It now seeds the contact's publish, so that the recovery is **accepted**,
   and it asserts the 200 before asserting that nothing was marked. **A negative row about an effect has to prove the
   effect's road was open.** The mutation found it; reading the row had not.
+  ⭐ **2026-11-22, the A-67 §14/§15 round: four more, in three shapes — a promotion candidate (§3).**
+  *Enforcement points: `tests/subscription_harness.py` (`with_live_verdict`, `mint_caller_cap`,
+  `build_harness`), `tests/unit/test_local_files_content_mode_admits_by_l.py`'s module docstring, and the
+  `internal_scope=` on the three entity-native fixtures named in the COMPUTE Tier 1 commit.*
+  ① **A fixture written beside the defect.** `resolve`'s `resolved_not_found` row reached that code only because
+  the handler asked `resolved` before the conflict's existence; its rig had no conflict at all. ② **A harness
+  that lies about the wire.** Load's new chain verification found that the subscription harness's caller never
+  carried its capability's signature, the engine never held its own identity (a `Peer` does from init), and
+  `with_live_verdict` planted a record whose subscriber was not its capability's grantee — three things no
+  real peer or wire caller does, invisible until something verified. ③ **A fixture that runs as the peer's
+  own act cannot see a per-principal rule.** Every LOCAL-FILES row ran with `caller_capability={}`, which -L
+  does not judge, so a `write` copying any held blob was green for months; and three entity-native fixtures
+  registered a handler with an EMPTY grant (S-15) and ran only because COMPUTE searched every binding.
+  ⭐ **The shape across all four: the fixture held a privilege no real caller has** — a missing check, a
+  better-formed request, the peer's own authority, a search. It is arch `-21-r` §8.1's cohort rule in local
+  form: *a check run under a wildcard drives nothing*. **Before trusting a green row about a refusal, ask what
+  authority the fixture is running under, and drive at least one row as a least-granted principal.**
 
 - ⭐⭐ **"A LATER MINT IS DIFFERENT BYTES" IS TRUE ONLY ACROSS MILLISECONDS — AND WE ROUTED IT AS A
   PROPERTY OF THE SEAT.**

@@ -75,9 +75,16 @@ OPEN = {"grants": [{"handlers": {"include": ["*"]},
 #: A cap granting EVERY revision operation — but only over ``app/*``. The
 #: operations scope is deliberately wide: this class is about the **resource**
 #: dimension, and a narrow operations scope would refuse for the other reason.
+#: It also carries tree `get` on its own prefix: reading a history takes that
+#: (A-67 §15.3), so without it the own-prefix rows would refuse for a reason
+#: this class is not about.
 NARROW = {"grants": [{
     "handlers": {"include": ["system/revision"]},
     "operations": {"include": ["*"]},
+    "resources": {"include": [f"{MINE}*", MINE]},
+}, {
+    "handlers": {"include": ["system/tree"]},
+    "operations": {"include": ["get"]},
     "resources": {"include": [f"{MINE}*", MINE]},
 }]}
 

@@ -136,14 +136,28 @@ def _declare(
     pattern: str,
     *,
     serves: bool = False,
+    bound: list[Grant] | None = None,
     own: list[Grant] | None = None,
     reason: str,
 ) -> None:
+    """``bound`` is a serve bound the handler's text names exactly; ``serves``
+    is the wide one, for a handler whose text names none."""
     _DECLARATIONS[pattern] = (
-        _serves_any_caller_path() if serves else None,
+        bound if bound is not None else (_serves_any_caller_path() if serves else None),
         own,
         reason,
     )
+
+
+def subscription_serve_bound() -> list[Grant]:
+    """`EXTENSION-SUBSCRIPTION` §996's declared `max_scope`, verbatim.
+
+    It bounds both reads the handler serves its subscriber: the
+    `include_payload` body and what a notification discloses (A-67 §14.1:
+    two levels, `hashes` with `get` or `event`). A-67 §14.1 removes the
+    `list` entry a seat had added for a `paths` level no capability can reach.
+    """
+    return [_g(["system/tree"], ["get"], ["/*/*"])]
 
 
 # --- the handlers that serve a caller-directed path -------------------------
@@ -267,7 +281,7 @@ _declare(
            "held the default\"*; delivery presents its own grant now.",
 )
 _declare(
-    "system/subscription", serves=True,
+    "system/subscription", bound=subscription_serve_bound(),
     own=[_g(["*"], ["receive"], ["/*/*"])],
     reason="delivery dispatches `receive` at the subscriber's handler. This "
            "is reader (3): it presents its OWN grant, not the inbox's.",

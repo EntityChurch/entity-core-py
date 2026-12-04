@@ -33,7 +33,7 @@ deleting the thing.**
 
 ## SA-PY-138 — what an ABSENT capability is, in process, is defined nowhere, and py read it as "no decodable `grants` list"
 
-**Status:** **open, routed** (py `ROUTING-2026-11-20-a-entity-core-go-entity-system-architecture-the-whole-round-is-built-at-py-and-the-text-does-not-say-ten-things-it-needs-to`). Found building go `-20-c` §3 item 4.
+**Status:** ✅ **RULED IN OUR SHAPE 2026-11-21** (`-C` Am. 1): an act is the peer's own only by its origin; an undecodable capability is `403`. ⚠ py has no origin marker, and three readers treat an *absent* capability as the peer's own act (`_subscriber_verdict`, revision's `_principal_may_get`, LOCAL-FILES/CONTENT `_admitted`); audit owed. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (py `ROUTING-2026-11-20-a-entity-core-go-entity-system-architecture-the-whole-round-is-built-at-py-and-the-text-does-not-say-ten-things-it-needs-to`). Found building go `-20-c` §3 item 4.
 
 **The text.** S-15: *"the peer's own acts are not at a caller's request"*, naming startup, local configuration and the
 peer's own registrations. go `-20-c` §3 item 4: *"A capability that is present and does not decode refuses; it never
@@ -51,7 +51,7 @@ whether or not the capability decodes."*
 
 ## SA-PY-137 — a revoking sweep's ORDER is unwritten: unbind-then-mark leaves a live token nobody can find
 
-**Status:** **open, routed** (same packet). Found building S-2.
+**Status:** ✅ **RULED 2026-11-21** (`-K` Am. 5): marker before any index is removed; a marker that did not land is `500 storage_error`. Already built. ⚠ Arch's unverified point is still ours to check: under §6.5's order the first failing step answers, so `500` must not come before an earlier scope refusal. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet). Found building S-2.
 
 **The text.** -K §3.3: a failed bind, unbind or read is `500 storage_error`. **Nothing says which comes first in a
 sweep.** go writes the marker, then unbinds. py unbound first.
@@ -69,7 +69,7 @@ the revocation verdict and answers `500`.
 
 ## SA-PY-136 — SUBSCRIPTION's stored verdict (L-5): a restart re-arms a slot record anyone with `tree:put` could plant
 
-**Status:** **open, routed** (same packet). Found building ext §13.1's L-5 row.
+**Status:** ✅ **RULED 2026-11-21** (A-67 §14.1): the bound is §996's declared value, not `system/tree`'s (against us, `-21-l`); load **re-decides** from the stored capability. **Built**. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet). Found building ext §13.1's L-5 row.
 
 **The text.** *"A loading engine reads both, and arms no subscription without them."* It does not say to re-decide.
 
@@ -86,7 +86,7 @@ optimisation rather than authority; name the member; mark `uri` optional.
 
 ## SA-PY-135 — a missing LEAF entity: TREE-WALK-VALUE-1 fails the walk, and go omits it
 
-**Status:** **open, routed** (same packet). Found building EXTENSION-TREE §3.8 R1.
+**Status:** ✅ **RULED 2026-11-21, against our build** (= G-20d-8): an unheld leaf at `extract`/`fetch-diff` is `502 incomplete_walk`, never omitted. ⚠ **Not yet built at py.** arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet). Found building EXTENSION-TREE §3.8 R1.
 
 **The text.** Appendix A `TREE-WALK-VALUE-1`: *"a withheld bucket value entity, not a link, also fails"*. R2: a node's
 children are *"every bucket tuple's `value_hash` and every link"*. §6.2 says both *"`included` contains what is locally
@@ -100,7 +100,7 @@ in `extract` and `collect_trie_entities_except`, as go does. VALUE-1 is not port
 
 ## SA-PY-134 — COMPUTE (-L first pass): an unreadable env is `not_found` in landed §4.3 and `scope_unreachable` at go
 
-**Status:** **open, routed** (same packet).
+**Status:** ✅ **RULED IN OUR SHAPE 2026-11-21** (`-L` Am. 5 item 4, A-67 §14.1): our edit to *structure* taken; `scope_unreachable`; N4 within one evaluation; `content_store_access` on the principal's own authority. Already built. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet).
 
 **The text.** Landed §4.3: *"if env is null: return error("not_found", …)"*. Ext §12.5's row: *"`scope_unreachable`, as
 unheld"*. go answers `scope_unreachable` for the env.
@@ -125,7 +125,7 @@ and that any other hash reference inside an entity admits nothing by itself.
 
 ## SA-PY-133 — CONTENT (-L first pass): "readable" is a tree `get` in -L, and `system/content` in core §6.3 and CONTENT §6.4.3
 
-**Status:** **open, routed** (same packet).
+**Status:** ✅ **RULED 2026-11-21** — in the frame of the handler that owns the read (`-L` Am. 5 item 3). Already built. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet).
 
 **The text.** -L: *"a `get` of that path by the principal would pass `check_caller_path` (§6.3)"*. Core §6.3:
 *"`EXTENSION-CONTENT`'s `get` passes `system/content`, which is conformant"*. CONTENT §6.4.3's probe-only row:
@@ -137,7 +137,7 @@ binding only, so a leaf exclude is not honoured there.
 
 ## SA-PY-132 — REVISION: ext §13.1 stages `merge`'s `source_envelope`, and §4.4.4's `merge-params` declares none
 
-**Status:** **open, routed** (same packet).
+**Status:** ✅ **RULED IN OUR SHAPE 2026-11-21** — REVISION `merge` has no `source_envelope` (A-67 §14.1). Not built here; nothing to remove. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet).
 
 **The text.** §13.1's staging row names *"REVISION `merge`, `source_envelope`"*. Landed §4.4.4 `merge-params` has no
 such field. go has one.
@@ -147,7 +147,7 @@ envelope is staged (`entity_handlers/tree.py`).
 
 ## SA-PY-131 — "may read the history" (-L Amendment 3 item 6) does not say whether a version needs `get` on the prefix itself
 
-**Status:** **open, routed** (same packet).
+**Status:** ✅ **RULED 2026-11-21 — no**: `get` under a subtree does not admit the prefix's history (`-L` Am. 5 item 2). Its refusal is `403 capability_denied` (A-67 §15.3), **built**. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet).
 
 **The text.** *"`get` over the bindings, per path"* and *"A principal whose `get` excludes `{prefix}/private/` reads
 every version of the prefix except what is bound under that subtree."* go's `historyReadable` requires `get` on the
@@ -161,7 +161,7 @@ path.
 
 ## SA-PY-130 — the REVISION "not held" answer has four spellings across the text and go
 
-**Status:** **open, routed** (same packet).
+**Status:** ✅ **RULED 2026-11-21 — one code per object** (A-67 §14.1): `version_not_found`/`snapshot_not_found`/`base_not_found`; names keep `branch_not_found`/`tag_not_found`. ⚠ Arch's correction: `403 invalid_snapshot` was our own former answer, not landed text, and `ref_not_found` is not a landed code. **Built** (`ref_not_found` removed; `resolve` → `no_conflict`). arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet).
 
 **The text vs go.** Ext §3 row: *"Otherwise `404 version_not_found`"*. go answers `404 not_found` (merge, checkout,
 branch, diff), **`200` with no ancestor** at `find-ancestor`, **`200` with an empty list** at `log`, and **`200` with
@@ -175,7 +175,7 @@ every hash `missing`** at `fetch-entities`, where §12.3 says *"`404`, as not he
 
 ## SA-PY-129 — H-12's paging cannot terminate as written: `fetch-params` has no cursor
 
-**Status:** **open, routed** (same packet; go's G-20d-2 is the same finding).
+**Status:** ✅ **RULED 2026-11-21 — `frontier`** (KEPT §3f.4), our second option not taken. **Built**, with §3g.1's *behind `since`*. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet; go's G-20d-2 is the same finding).
 
 **The text.** REVISION 3.17 H-12: *"`pull` repeats `fetch`, passing the last version received, while `has_more` is
 true."* Landed §4.4.6: `since` is an exclusive watermark and the walk starts at the remote head, so passing the oldest

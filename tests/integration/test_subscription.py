@@ -114,7 +114,7 @@ class TestSubscriptionExtension:
 
         # Check index is updated
         assert extension.get_subscription("new-sub") is not None
-        assert extension.get_subscription("new-sub").pattern == "files/*"
+        assert extension.get_subscription("new-sub").pattern == f"/{keypair.peer_id}/files/*"
 
     def test_subscription_index_updated_on_delete(self, setup_extension):
         """Index updates when subscription is deleted."""
