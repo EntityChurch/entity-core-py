@@ -130,6 +130,9 @@ class TestTheCodelessRefusalOnTheWire:
         status, code = await _hello_over_the_wire(
             {
                 "peer_id": keypair.peer_id,
+                # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+                # its VALUE, so a fixed past instant is the correct fixture.
+                "timestamp": 1760000000000,
                 "protocols": list(ADVERTISED_PROTOCOLS),
                 "hash_formats": default_advertised_hash_formats(),
                 "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
@@ -153,6 +156,9 @@ class TestTheCodelessRefusalOnTheWire:
         base = {
             "peer_id": keypair.peer_id,
             "nonce": b"\x07" * 32,
+            # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+            # its VALUE, so a fixed past instant is the correct fixture.
+            "timestamp": 1760000000000,
             "protocols": list(ADVERTISED_PROTOCOLS),
             "hash_formats": default_advertised_hash_formats(),
             "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),

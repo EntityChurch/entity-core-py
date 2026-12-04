@@ -78,8 +78,12 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.peer_ids import fixture_peer_id
 
-PEER = "2KTestPatternSubjectPeerJdaaaaaaaaaaaaaaaaaaaa"
+# §1.5 (0.8.3.21) — minted, not typed: a fabricated Base58 string decodes,
+# so `is_canonical_peer_id` judges its form and refuses it, and the path /
+# scope-readability / dispatch-target gates then deny. See tests/peer_ids.py.
+PEER = fixture_peer_id("pattern-subject-handler-level")
 
 
 def _cap(include: list[str], exclude: list[str] | None = None) -> dict:

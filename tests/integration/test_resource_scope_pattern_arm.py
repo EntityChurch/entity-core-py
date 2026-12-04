@@ -61,8 +61,12 @@ from entity_core.capability.checking import (
     patterns_overlap,
     strip_wildcard,
 )
+from tests.peer_ids import fixture_peer_id
 
-PEER = "2KTestPatternArmScopePeerJdaaaaaaaaaaaaaaaaaaaa"
+# §1.5 (0.8.3.21) — minted, not typed: a fabricated Base58 string decodes,
+# so `is_canonical_peer_id` judges its form and refuses it, and the path /
+# scope-readability / dispatch-target gates then deny. See tests/peer_ids.py.
+PEER = fixture_peer_id("resource-scope-pattern-arm")
 
 GRANT_EXCLUDE = f"/{PEER}/data/secret"
 

@@ -13,18 +13,29 @@ and is a ``primitive/string`` (lowercase ASCII: ``"ed25519"``,
 The two surfaces share a name but encode separately, occupy separate
 namespaces, and SHALL NOT be conflated.
 
-**Canonical form per key_type (v7.65 §4 + v7.66 §4.4 MUST):**
-- ``key_type = 0x01`` (Ed25519) → canonical ``hash_type = 0x00`` (identity multihash).
-- ``key_type = 0xFE`` (experimental-test, 64-byte pubkey) → canonical
-  ``hash_type = 0x01`` (SHA-256-form), forced by size (identity-form
-  would yield a 66-byte raw segment, above the v7.65 §10 informative floor).
-  Peer-ID construction MUST use canonical form per key_type; mint-side
-  legacy paths (SHA-256-form for Ed25519) are removed (v7.66 §3).
+**ONE form per key_type `[MUST]` (§1.5, 0.8.3.21):**
+- ``key_type = 0x01`` (Ed25519) → the only ``hash_type`` is ``0x00`` (identity multihash).
+- ``key_type = 0x02`` (Ed448) → ``0x01`` (SHA-256-form), forced by size (the raw
+  57-byte key exceeds the §10 informative floor).
+- ``key_type = 0xFE`` (experimental-test, 64-byte pubkey) → ``0x01``, same reason.
 
-**Wire-acceptance carve-out (v7.65 §5 MAY decode + MUST canonicalize):**
-- ``derive_peer_from_peer_id`` retains SHA-256-form decode for legacy peers.
-- ``decode_peer_id`` is length-agnostic (PIM-5) and accepts non-canonical
-  ``(key_type, hash_type)`` pairs for wire-decode round-trip.
+A value decoding with any **other** ``hash_type`` — notably the SHA-256 form of
+an Ed25519 key — **is not a peer-id**. It is refused wherever a peer-id is
+presented, and in a received signed capability it makes its grant satisfy
+nothing. :func:`is_canonical_peer_id` is the predicate; comparison of peer-ids
+is **byte equality** and needs no public key.
+
+**There is no wire-acceptance carve-out.** Until `.21` §1.5 admitted the second
+spelling *"for backwards compatibility with older implementations"* and
+required canonicalizing it on acceptance; there are no older implementations,
+and the key lookups that permission forced were the source of every `peers`
+defect ruled at `0.8.2.29` and `0.8.3.20`. What is left of the old shape:
+- ``decode_peer_id`` is still **form-agnostic** by design (§7.4: *"It does NOT
+  check the form"*) — it is the inverse of the encoding and nothing more, so
+  that a non-canonical string can be *recognized* in order to be refused. The
+  form question is :func:`is_canonical_peer_id`'s alone.
+- ``derive_peer_from_peer_id`` still returns ``None`` for a SHA-256-form input,
+  which is now simply *"not a peer-id"* rather than *"resolve it out-of-band"*.
 
 Per §4: digest forms by hash_type —
 - ``hash_type = 0x00`` (identity): ``digest = public_key`` (raw key bytes).
@@ -74,9 +85,12 @@ _IDENTITY_DIGEST_LEN = {
 }
 
 # V7 v7.67 §3.2 — canonical (key_type, hash_type) pair per key_type.
-# Used by canonicalize_peer_id() and peer_canon to recognize "already canonical"
-# without an Ed25519-specific short-circuit. Update this table when a new
-# key_type is allocated, per v7.65 §4 size-cutoff principle.
+# Read by canonical_hash_type() / is_canonical_peer_id() — the one place the
+# form question is answered, with no Ed25519-specific short-circuit. Update
+# this table when a new key_type is allocated, per the §4 size-cutoff
+# principle: a key whose raw form fits the §10 floor takes identity-multihash,
+# one that exceeds it takes SHA-256-form. **Adding a row here allocates a new
+# peer-id form, so it is a wire change, not a local one.**
 CANONICAL_HASH_TYPE_FOR_KEY_TYPE: dict[int, int] = {
     KEY_TYPE_ED25519: HASH_TYPE_IDENTITY,       # (0x01, 0x00) — identity multihash (32 B fits floor)
     KEY_TYPE_ED448: HASH_TYPE_SHA256,           # (0x02, 0x01) — SHA-256-form (57 B exceeds floor)
@@ -147,38 +161,102 @@ class UnsupportedKeyTypeError(ValueError):
 ALLOCATED_HASH_TYPES: frozenset[int] = frozenset({HASH_TYPE_IDENTITY, HASH_TYPE_SHA256})
 
 
+def canonical_hash_type(key_type: int) -> int | None:
+    """§1.5 — the ONE `hash_type` a peer-id of this `key_type` may carry.
+
+    ``None`` for a `key_type` §1.5 does not allocate. Public since 0.8.3.21,
+    where *"the only one a peer-id may carry"* became the rule rather than a
+    mint-side preference: :func:`is_canonical_peer_id` is the single reader.
+    """
+    return CANONICAL_HASH_TYPE_FOR_KEY_TYPE.get(key_type)
+
+
+def is_canonical_peer_id(peer_id: str) -> bool:
+    """§1.5 / §5.2 `is_canonical_peer_id` — is this string a peer-id at all?
+
+    0.8.3.21: *"For each `key_type` the canonical `hash_type` in the table is
+    the only one a peer-id may carry: a value that decodes with any other
+    `hash_type` — for example the SHA-256 form of an Ed25519 key — is **not a
+    peer-id**."*
+
+    True iff ``peer_id`` decodes (§7.4 `decode_peer_id`), its `key_type` is
+    allocated, and its `hash_type` is that `key_type`'s canonical one. False
+    is not *"unknown"* — it is *"this names no peer"*, and every caller fails
+    closed on it.
+
+    .. rubric:: Why this replaced a canonicalizer rather than joining it
+
+    Until `.21` §1.5 admitted a **second spelling** of an Ed25519 identity,
+    its SHA-256 form, and this repo carried the machinery that implied: a
+    `canonicalize_peer_id`, a `peer_canon` module with a
+    ``pending-canonicalization`` state, and a lazy rewrite on first contact.
+    A hash-form spelling cannot be turned back into the key, so **every
+    comparison against it needed a key lookup** — and the lookups were the
+    source of the `peers` defects ruled at `0.8.2.29` and `0.8.3.20`. `.21`
+    deletes the permission, and with it all four canonicalization rules.
+
+    What remains is this predicate and byte equality. Each identity has
+    exactly one peer-id string, so equal identities are equal strings and **no
+    comparison needs a public key**.
+    """
+    try:
+        key_type, hash_type, digest = decode_peer_id(peer_id)
+    except Exception:
+        return False
+    if not digest:
+        # §7.4: "if either varint is malformed, or digest is empty: return
+        # does-not-decode". `decode_peer_id` is length-agnostic (PIM-5) and
+        # answers the empty digest structurally rather than by raising.
+        return False
+    canonical = canonical_hash_type(key_type)
+    return canonical is not None and canonical == hash_type
+
+
 def validate_supported_hash_type(hash_type: int, key_type: int) -> None:
-    """0.8.3.16 — reject a `peer_id`'s `hash_type` this peer cannot dispatch on.
+    """§1.5 / §4.7 step 7 — reject a `peer_id` whose form §1.5 does not admit.
 
-    *"A `peer_id` whose `hash_type` is unallocated, or allocated but not one
-    this peer implements for its `key_type`, is refused* **`400
-    unsupported_key_type`** *; `invalid_request` only if it does not decode."*
+    *"Implementations MUST NOT construct one and MUST refuse one wherever a
+    peer-id is presented: in a `peer_id` field (§4.6, §4.7 step 7) … the
+    refusal is `400 unsupported_key_type`."* (0.8.3.21)
 
-    Both halves are here deliberately. **Unallocated** is the registry
-    question above. **Allocated-but-not-implemented** is the per-key-type
-    one: Ed448's identity form is 57 bytes and exceeds the floor, so a peer
-    implementing Ed448 implements it in SHA-256-form only — an Ed448 peer_id
-    in identity form is a well-formed address this peer cannot resolve, which
-    is the same refusal for the same reason.
+    .. rubric:: 0.8.3.21 made this ONE rule, and the generalization is the fix
+
+    `0.8.3.16` wrote two arms here — **unallocated** `hash_type`, and
+    **allocated-but-not-implemented-for-this-`key_type`** (Ed448's identity
+    form, 57 bytes, above the floor). The second arm was a per-key-type
+    carve-out spelled as a special case, and it left the symmetric input —
+    an **Ed25519 key in SHA-256 form** — accepted, because §1.5 still
+    admitted it as a legal second spelling.
+
+    ⛔ **That acceptance was measured at this seat** (arch's `2026-10-02-a`
+    §5, py column: *"accepts → refuse"*). The single `.21` rule covers all
+    three inputs: the `hash_type` must be the canonical one for the
+    `key_type`, and nothing else is a peer-id. Ed448-identity is still
+    refused, for the same reason, by the general rule rather than by its name.
 
     Raises :class:`UnsupportedKeyTypeError` — one exception type for one wire
-    code, because §4.7 gives the two inputs one row and `hash_type` has no
-    code of its own. Ordered at §4.7 step 7 with the key types, never at step
-    4: *"a value the version does not allocate is not structure"*.
+    code, because §4.7 gives these inputs one row and `hash_type` has no code
+    of its own. Ordered at §4.7 step 7 with the key types, never at step 4:
+    *"a value that decodes but names a value the protocol version does not
+    allocate is not structure"*.
     """
     if hash_type not in ALLOCATED_HASH_TYPES:
         raise UnsupportedKeyTypeError(
             f"unallocated hash_type {hash_type:#x} in peer_id; "
             f"§1.5 allocates {sorted(ALLOCATED_HASH_TYPES)}"
         )
-    # Ed448 (and any key whose raw form exceeds the floor) is implemented in
-    # SHA-256-form only; identity-form is allocated but unreachable for it.
-    if key_type == KEY_TYPE_ED448 and hash_type == HASH_TYPE_IDENTITY:
+    canonical = canonical_hash_type(key_type)
+    if canonical is None:
         raise UnsupportedKeyTypeError(
-            f"hash_type {hash_type:#x} (identity) is allocated but not "
-            f"implemented for key_type {key_type:#x} (ed448): the raw key "
-            "exceeds the floor digest size, so this peer reads ed448 "
-            "peer-ids in SHA-256-form only"
+            f"key_type {key_type:#x} is not allocated by §1.5, so no "
+            "hash_type makes this string a peer-id"
+        )
+    if hash_type != canonical:
+        raise UnsupportedKeyTypeError(
+            f"hash_type {hash_type:#x} is not the one form §1.5 admits for "
+            f"key_type {key_type:#x} (canonical is {canonical:#x}): a value "
+            "that decodes with any other hash_type is not a peer-id "
+            "(§1.5, 0.8.3.21)"
         )
 
 
@@ -380,41 +458,18 @@ def peer_id_from_identity_entity(id_ent: dict) -> str:
     return peer_id_from_public_key_bytes(bytes(pkey), key_type=kt_byte)
 
 
-def canonicalize_peer_id(
-    peer_id: str,
-    *,
-    public_key: bytes | None = None,
-) -> str | None:
-    """V7 v7.65 §5 — canonicalize a wire peer_id to its canonical form per
-    its key_type.
-
-    Behavior:
-    - Already-canonical input: returned unchanged.
-    - Non-canonical input with derivable pubkey (identity-form per §1.5 of
-      the original key_type): canonical form recomputed and returned.
-    - Non-canonical input without pubkey AND not derivable from peer_id
-      (e.g. SHA-256-form, opaque): if ``public_key`` is supplied, canonical
-      form recomputed. Otherwise returns ``None`` — the caller MUST handle
-      via the §6 lazy-canonicalization path (store as
-      ``pending-canonicalization``, rewrite at first handshake when
-      pubkey becomes available).
-
-    SHOULD-tier: callers SHOULD debug-log non-canonical acceptance per §5.
-    """
-    try:
-        key_type, hash_type, _digest = decode_peer_id(peer_id)
-    except (ValueError, Exception):
-        return None
-    # V7 v7.66 §4.4 surface 3 — per-key_type canonical check (no Ed25519 short-circuit).
-    if is_canonical_pair(key_type, hash_type):
-        return peer_id  # already canonical
-    # Non-canonical. Try to derive pubkey from peer_id (works only for identity-form).
-    if public_key is None:
-        derived = derive_peer_from_peer_id(peer_id)
-        if derived is None:
-            return None  # caller falls to §6 lazy-canon
-        public_key, _ = derived
-    return peer_id_from_public_key_bytes(public_key, key_type=key_type)
+#: ⛔ **`canonicalize_peer_id` is DELETED (0.8.3.21) and is not coming back.**
+#:
+#: It mapped a second spelling of an identity onto the first, returning
+#: ``None`` when it had no public key to do it with — which is why its callers
+#: needed a third state (`peer_canon.PolicyEntryCanonState.PENDING`, also
+#: deleted) and why `0.8.3.20` had to say what *"recorded"* meant. §1.5 now
+#: admits one form per `key_type`, so there is nothing to map **from**:
+#: :func:`is_canonical_peer_id` answers *"is this a peer-id"* and comparison is
+#: byte equality. A reintroduction would need §1.5 to re-admit the second
+#: spelling first, and the proposal that removed it recorded that its only
+#: stated justification — compatibility with older implementations — had no
+#: referent.
 
 
 def derive_peer_from_peer_id(

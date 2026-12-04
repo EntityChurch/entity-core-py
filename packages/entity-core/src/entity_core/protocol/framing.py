@@ -13,6 +13,7 @@ import logging
 import struct
 from typing import Any
 
+from entity_core.conformance.strict import canonical_ecf_violation
 from entity_core.protocol.envelope import Envelope
 from entity_core.utils.ecf import (
     Hash,
@@ -135,12 +136,36 @@ class FrameTruncatedError(FramingError):
 
 
 class NonCanonicalEcfError(FramingError):
-    """The frame DECODED and carries a CBOR tag in a data-field position.
+    """The frame DECODED and is not canonical ECF — anywhere in the frame.
 
-    **400** ``non_canonical_ecf`` (``ENTITY-CBOR-ENCODING`` §5.4), and the
-    close is a **choice**: the length prefix completed and the payload was
-    consumed whole, so the next read starts on a frame boundary and §9 arm
-    (f) binds this member. ``stream_synchronized = True``.
+    **400** ``non_canonical_ecf`` (``ENTITY-CBOR-ENCODING`` §9.2, §5.4;
+    ``ENTITY-CORE-PROTOCOL`` §1.11, §4.11), and the close is a **choice**: the
+    length prefix completed and the payload was consumed whole, so the next
+    read starts on a frame boundary and §9 arm (f) binds this member.
+    ``stream_synchronized = True``.
+
+    .. rubric:: 0.8.3.23 widened this class TWICE, and both widenings were
+       already required
+
+    * **By position.** It was *"a tag in a data-field position"*. §4.11 now
+      says a CBOR major-type-6 item **anywhere in the frame** — within `data`
+      at any depth, **or in the envelope, or in an entity wrapper, or wrapping
+      the whole frame**. py already drove the wide reading inside `data` and
+      routed the narrow wording as `SA-PY-66`; what it did *not* cover was a
+      tag outside every `data` field, which decoded and was admitted.
+    * **By member.** The code was never the tag rule's alone. §1.11 and ECF
+      §9.2 have required refusing **every** non-canonical encoding since
+      **0.8.2.27** — non-minimal integers, indefinite lengths, keys out of
+      §1.3 order, non-shortest floats, `undefined`. ⛔ arch's
+      `ROUTING-2026-09-16-h` told this cohort those members were *"optional
+      new work"* and that existing behaviour was *"conformant and
+      unchanged"*; **both halves were wrong**, corrected in arch's
+      `2026-10-02-a` §3.1. A decoder running only a tag check admits all of
+      them.
+
+    Together those make the enforcement point the **raw frame bytes at the
+    receive boundary**, which is where `admit_decoded_frame` now runs
+    `conformance.strict.canonical_ecf_violation`.
 
     .. rubric:: 0.8.2.26 ``DR-3`` — this is not the framing arm, and the
        partition is the whole ruling
@@ -179,6 +204,35 @@ class NonCanonicalEcfError(FramingError):
     status = 400
     code = "non_canonical_ecf"
     stream_synchronized = True
+
+    def __init__(self, message: str, *, request_id: str | None = None) -> None:
+        """``request_id`` — the correlation §5.2a asks for, and this member HAS one.
+
+        §5.2a: *"A peer that refuses at the decode boundary MUST emit the coded
+        response correlated by ``request_id`` where the id is available, and
+        otherwise MUST make a best-effort coded frame before closing."*
+
+        ⛔ **Every other `FramingError` answers with an empty id, and that was
+        right until 0.8.3.23 made this member reachable on a frame that
+        DECODED.** An undecodable or truncated frame has no readable id — there
+        is nothing to correlate by. A non-canonical one is the opposite case:
+        the envelope parsed, the root is an EXECUTE, and its `request_id` is
+        sitting there. Answering it with an empty id leaves the caller blocked
+        to its own §6.11(c) deadline on a response that was actually sent,
+        which is §4.11's *"a drop blocks the caller"* failure wearing the
+        costume of a coded refusal.
+
+        Measured while landing `.23`: the whole-frame check fired on
+        `test_merge_byte_fidelity_and_nul_path_1_8` and the caller did not see
+        a `400` — it saw a **`TimeoutError`**, with the peer logging
+        *"unmatched EXECUTE_RESPONSE request_id=''"*. The refusal was correct
+        and unreceivable.
+
+        ``None`` keeps the best-effort arm for a caller that cannot reach an
+        id — a non-canonical frame whose root is not a map, for instance.
+        """
+        super().__init__(message)
+        self.request_id = request_id
 
 
 class HashValidationError(Exception):
@@ -598,19 +652,52 @@ async def recv_envelope(
     # derivation: this peer has two boundaries for the same bytes and the
     # second was a hand-rolled copy that had drifted twice. See
     # `admit_decoded_frame`.
-    return admit_decoded_frame(data, validate_hashes=validate_hashes)
+    return admit_decoded_frame(data, validate_hashes=validate_hashes, raw=payload)
+
+
+def _correlation_id(data: Any) -> str | None:
+    """The `request_id` a decode-boundary refusal correlates by, or ``None``.
+
+    §5.2a (0.8.2.24 N4). One derivation, because **two** refusal paths now
+    need it and they reach it from different causes: the hash-binding failure
+    (`HashValidationError`) and, since 0.8.3.23, the whole-frame canonical
+    failure (`NonCanonicalEcfError`). A second hand-rolled read is the shape
+    this file already carries two scars from — see `admit_decoded_frame`.
+
+    ``None`` whenever the frame does not actually offer one, which is the
+    best-effort arm: no root, a non-map root, no `data`, or a `request_id`
+    that is not a text string. **A non-string id is `None` rather than
+    coerced** — correlating by `str(42)` would answer a caller that never
+    asked, and §5.2a's alternative is an honest empty id.
+    """
+    if not isinstance(data, dict):
+        return None
+    root = data.get("root")
+    if not isinstance(root, dict):
+        return None
+    root_data = root.get("data")
+    if not isinstance(root_data, dict):
+        return None
+    candidate = root_data.get("request_id")
+    return candidate if isinstance(candidate, str) else None
 
 
 def admit_decoded_frame(
     data: Any,
     *,
     validate_hashes: bool = True,
+    raw: bytes | None = None,
 ) -> Envelope:
     """The pre-admission checks a decoded frame owes, at EVERY boundary.
 
-    ``data`` is the already-decoded CBOR of one frame. Returns the
-    :class:`Envelope` if the frame is admissible; raises the refusal carrying
-    its own ``(status, code, stream_synchronized)`` otherwise.
+    ``data`` is the already-decoded CBOR of one frame. ``raw`` is the exact
+    bytes it decoded from, when the caller has them — every ingress does, and
+    **omitting it silently skips the whole-frame canonical check** (0.8.3.23),
+    so new call sites pass it. ``None`` is tolerated only for callers that
+    legitimately hold no bytes (a frame constructed in-process).
+
+    Returns the :class:`Envelope` if the frame is admissible; raises the
+    refusal carrying its own ``(status, code, stream_synchronized)`` otherwise.
 
     .. rubric:: ⛔ Why this is a function and not two correct-looking copies
 
@@ -657,14 +744,59 @@ def admit_decoded_frame(
     #   without the tag" is the caller's remedy, and "your hash is wrong" is
     #   not even true.
     #
-    # ⚠ §4.11's row says *"in a data-field position"* and ECF §6.3 says *"at
-    # any depth"*. py implements the WIDER reading; routed as SA-PY-66.
+    # ⚠ §4.11's row said *"in a data-field position"* and ECF §6.3 said *"at
+    # any depth"*. py implemented the WIDER reading and routed it as SA-PY-66;
+    # 0.8.3.23 settles it in that direction and goes further — see below.
     if contains_cbor_tag(data):
         raise NonCanonicalEcfError(
             "frame decoded but carries a CBOR tag (ENTITY-CBOR-ENCODING "
             "§5.4/§6.3; major type 6 is forbidden at any depth) — re-encode "
             "without the tag",
+            request_id=_correlation_id(data),
         )
+
+    # §4.11 / `ENTITY-CBOR-ENCODING` 1.10 (0.8.3.23) — THE WHOLE FRAME, on the
+    # RAW BYTES, and both halves of that sentence are the fold.
+    #
+    # *"A tag outside `data` — in the envelope, in an entity wrapper, or
+    # wrapping the whole frame — is the same member with the same code."* And
+    # the member list was never only tags: §1.11 and ECF §9.2 have required
+    # refusing **every** non-canonical encoding since 0.8.2.27 — non-minimal
+    # integers, indefinite lengths, keys out of §1.3 order, non-shortest
+    # floats, `undefined`. ⛔ **arch's `2026-09-16-h` told this cohort those
+    # members were "optional new work" and that our existing behaviour was
+    # conformant; both halves were wrong** (arch `2026-10-02-a` §3.1).
+    #
+    # ⚠ **Why the check above cannot be deleted even though this one subsumes
+    # it.** `contains_cbor_tag` walks the DECODED object; this walks the bytes.
+    # They are two derivations of one rule and the standing discipline is to
+    # pin them against each other rather than to keep one — the pairing is
+    # what caught `_CBOR_TAG_TYPES` naming the same class twice, a detector
+    # blind on exactly the path it guarded. `test_tag_policy_preadmission_5a`
+    # holds that agreement.
+    #
+    # ⚠ **The code is chosen by the CAUSE, and `cbor2` keeps the other half.**
+    # `canonical_ecf_violation` reports canonical-FORM members only and is
+    # silent on well-formedness, because the payload reaching here has already
+    # decoded. §4.11 arm (a1) partitions it: bytes that do not decode are
+    # `400 invalid_request` and never get here; bytes that decode and are not
+    # canonical are this. A walker that also claimed truncation would answer
+    # *"re-encode"* about bytes that are actually cut short, and it could
+    # start refusing frames our own encoder produced — which is the one
+    # failure mode a receive-path validator must not have.
+    if raw is not None:
+        violation = canonical_ecf_violation(raw)
+        if violation is not None:
+            raise NonCanonicalEcfError(
+                f"frame decoded but is not canonical ECF: {violation} "
+                "(ENTITY-CBOR-ENCODING §9.2 / ENTITY-CORE-PROTOCOL §1.11, "
+                "§4.11; the member's scope is the WHOLE FRAME — envelope, "
+                "entity wrapper and `data` alike, 0.8.3.23) — re-encode "
+                "canonically",
+                # Correlated, because this member's frame DECODED and §5.2a
+                # asks for the id *where it is available*. See the class.
+                request_id=_correlation_id(data),
+            )
 
     # §4.11 (0.8.2.25) — "NEVER BECOMES AN ENVELOPE" IS WIDER THAN "DOES NOT
     # DECODE". `\xf6` is a valid CBOR null, `\xff` a break marker, `42` an
@@ -714,13 +846,7 @@ def _validate_envelope_hashes(data: dict[str, Any]) -> None:
     # Read only AFTER the root has validated, so it is the id of a frame
     # whose envelope really is what it says it is — which is the forgery
     # shape: valid EXECUTE root, mis-stamped `included` entry.
-    request_id = None
-    if isinstance(root, dict):
-        root_data = root.get("data")
-        if isinstance(root_data, dict):
-            candidate = root_data.get("request_id")
-            if isinstance(candidate, str):
-                request_id = candidate
+    request_id = _correlation_id(data)
 
     included = data.get("included", {})
     if isinstance(included, dict):

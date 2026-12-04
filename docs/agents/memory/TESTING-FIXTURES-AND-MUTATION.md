@@ -10,6 +10,109 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔⭐ **MINTING A FIXTURE TO MAKE A TEST PASS CAN HIDE THE DEFECT THE TEST WAS ABOUT.**
+  *2026-10-02. The most expensive lesson of the `.23` build.*
+  `test_dispatch_foreign_namespace_pd1.py::test_a_foreign_handler_uri_is_refused_400_invalid_request`
+  broke under `0.8.3.21` with *"code was `invalid_path`; §3.3 pins `invalid_request`"*. It was
+  one of 26 fixture breaks, every other one of which really was a fixture, so it got the same
+  mechanical repair: mint the `FOREIGN` placeholder into a canonical peer-id. **The test went
+  green and the defect was still there** — a *canonical* foreign peer-id does not trip the new
+  path arm, so minting the fixture moved the test off the failing input instead of fixing the
+  code. The cohort gate caught it: `authz.dispatch_inbound_foreign_namespace_refused` still
+  answered `(400, invalid_path)` where it wants `(400, invalid_request)`, because the oracle
+  uses a **synthetic** foreign peer-id.
+  ⚠ **The tell was in the failure message and I read past it.** *"code was `invalid_path`"* is
+  not a fixture complaint — a wrong-fixture failure says *denied* or *not found*, never *the
+  code is wrong*. **A test that fails on a CODE is reporting a behaviour, not a fixture**, and
+  it should never be repaired by changing its input.
+  **The discipline:** when a batch of tests breaks for one reason, the one whose message does
+  not match the pattern is the one to read twice. A mechanical sweep is right for the batch and
+  wrong for the outlier, and the sweep is exactly when an outlier stops being visible.
+
+- **AN UNRULED PACKET AND AN ASSERTED CHECK ARE NOT THE SAME WEIGHT OF EVIDENCE.**
+  *2026-10-02, the policy `peer_pattern` surface.*
+  `entity-core-go` routed a reading (`.21` reaches the §6.2 policy table) to arch for
+  confirmation and advised us to *"hold your own decision … or match go's fail-closed choice."*
+  §1.5's enumeration omits the policy table, so holding looked right and we held.
+  ⛔ **The oracle already asserted it** —
+  `policy_dual_form.poldf_configure_sha256_form_peer_pattern_rejected` — and we had read only
+  the packet. **Conformance is the contract; a packet is a conversation about it.**
+  **The cheap check we skipped:** before holding on a surface because a ruling is pending,
+  `grep` the check set for it. The question *"is anyone already measuring this?"* is one grep
+  in the oracle's tree, and a check that exists outranks a packet that is still arguing.
+
+- ⭐ **A VACUOUS GATE PASSES EVERY TEST WRITTEN ABOUT THE THING IT GATES — so the test has to
+  drive the socket, not the predicate.** *2026-10-02, `EXTENSION-NETWORK` 1.15 ①.*
+  The rule: the accepting end MUST NOT ping a client-style initiator until it has shown it
+  serves inbound requests. The first implementation gated on py's §6.11(b) reentry binding,
+  which **is registered for every accepted established connection** — so the predicate was
+  **always true**, the gate never closed, and the peer went on doing exactly the forbidden
+  thing. Every unit test on the predicate passed, because the predicate answered *"yes, probe
+  it"* and the tests asked *"may we probe a counterpart that has shown it serves?"*
+  **What caught it:** an end-to-end test that connected a real socket, stopped reading inbound
+  EXECUTEs, waited ~20 keepalive intervals and then looked at **what was sitting in the
+  socket**. The MUST is about the counterpart's next read, so the only faithful instrument is
+  one that reads like the counterpart the MUST protects.
+  **The general form, and it is not about keepalives:** a guard whose predicate can be
+  trivially true needs a test that observes the guarded SIDE EFFECT, not the predicate. A
+  predicate test and a vacuous predicate are indistinguishable. ⚠ And note the enforcement
+  point here is a *behavioural* test, which this repo has few of — the pull toward a unit test
+  on `_initiator_serves_inbound` was strong and would have shipped the defect green.
+  **Enforcement point:** `tests/integration/test_keepalive_network_1_14_and_1_15.py::TestTheAcceptingEndWaitsForTheInitiator`
+  — both arms, because *"never ping"* also passes the negative row alone.
+
+- ⭐ **A FABRICATED PLACEHOLDER PEER-ID IS NOW A DENY, AND THE DENY READS AS A BUG IN THE THING
+  UNDER TEST.** *2026-10-02, `0.8.3.21`.*
+  §1.5 admits one `hash_type` per `key_type`, so a peer-id is no longer *"≥46 Base58
+  characters"* — it is a string that decodes to a triple whose `hash_type` is canonical for its
+  `key_type`. **26 tests broke here and not one of them was testing peer-ids**: they were
+  testing authorization, path validation, compute and dispatch, with hand-typed placeholders
+  (`"2KTestComputePeerJdaaaa…"`, `"peer123"`, `"1FZfarForeignPeer…"`) that satisfied the old
+  shape floor and nothing else.
+  ⚠ **The failure mode is the expensive part.** A non-canonical fixture peer-id makes
+  `grant_allows_peer` fail its *target* predicate, so a test asserting *"this grant covers this
+  peer"* fails with **no mention of peer-ids anywhere in the output**. `entity-core-go`'s
+  advance warning (`ROUTING-2026-10-02-d` §2) is what turned an hour of misattribution into a
+  mechanical sweep — the single most valuable paragraph in that packet.
+  **Mint fixtures, never type them:** `tests/peer_ids.py::fixture_peer_id(label)` — canonical by
+  construction, deterministic per label (so golden hashes stay stable), and **distinct per
+  label**, which matters because two fixtures sharing a peer-id turn a *foreign*-namespace test
+  into a local one **and it still passes**.
+  ⚠ **One fixture could not be repaired in place and the reason generalizes:**
+  `LONGER_PEER = PEER + "a"` was the witness for §5.4's *"46 is a minimum, not an equality"*.
+  Appending a character changes the decoded pair, and **every canonical Ed25519 peer-id is
+  exactly 46 characters** — so that rule can only be witnessed with a **non-Ed25519
+  `key_type`** (we use the experimental-test `0xFE`, 47 chars). A seat with no non-Ed25519
+  allocation cannot test §5.4's floor at all.
+  **Enforcement point:** `tests/peer_ids.py` asserts its own output canonical, so a mint-path
+  regression fails there rather than making every gate in the repo permissive while green.
+
+- **A CHECK THAT ASSERTED THE OLD BEHAVIOUR IS INVERTED, NOT DELETED.** *2026-10-02.*
+  `0.8.3.21` withdrew four checks here that asserted a non-canonical peer-id form was *accepted
+  and canonicalized* — arch: *"checks that assert acceptance of a non-canonical form now assert
+  a non-conformance and are withdrawn."* `PEER-CANON-2` ×2 and `PEER-PATTERN-1/-2` **keep their
+  ids** and now test the refusal.
+  **Why not delete:** deleted, the next reader has no record that this seat ever accepted the
+  form; left green, the seat is measurably wrong. The id is the thread back to the behaviour,
+  and a withdrawn rule with no tombstone is re-derivable only from a changelog nobody opens.
+  Same move applied to `merge_noncanonical_byte_fidelity`'s py twin under `PY-4`.
+
+- ⭐ **INVERTING A CHECK CAN DELETE THE ONLY COVERAGE OF THE DEFECT IT EXISTED FOR — keep the
+  teeth on a fixture the new rule ADMITS.** *2026-10-02, `PY-4`.*
+  py's merge byte-fidelity check caught a peer that rebuilds entity `data` from decoded values,
+  using a **non-canonical** fixture (`{"v": 1}` with the 1 as `0x18 0x01`). `.23` strict
+  admission refuses that input, so inverting the check to expect `400 non_canonical_ecf` was
+  correct **and would have left the re-encoding defect untested**.
+  arch asked for both halves (`-a` §3.2): invert, **and** keep the fidelity teeth with a
+  canonical fixture a lossy decoder breaks. Three were added — f16 `32768.0`, uint64 max, and
+  `null` vs absent — all of which a strict-admission peer accepts and a re-encoding peer hands
+  back under a different hash.
+  ⚠ **`32768.0` and not `1.5`, and the difference is measured:** our encoder emits `f9 7800`
+  for it and cbor2's C extension emits `fa 47000000`. The two agree at `1.5`, so a `1.5`
+  fixture would not catch a regression back to the C encoder. **Put the fixture on the gap, not
+  near it.**
+  **Enforcement point:** `tests/integration/test_merge_byte_fidelity_and_nul_path_1_8.py::test_a_canonical_entity_keeps_its_bytes_through_a_merge`.
+
 - **A vector whose expected value is unfilled RUNS your code and measures nothing — and it is
   green, every time, for the life of the corpus.** *Candidate, 2026-09-16.* Arch's `.26` note
   is *"nobody had ever EXECUTED a Class-B category… reading a normative artifact and running it

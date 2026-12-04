@@ -10,14 +10,20 @@ reserved words are a URL-layer concept, not a tree-path concept.
 from __future__ import annotations
 
 from entity_handlers.substitute.http_poll_urls import (
+
     RESERVED_X_SEGMENTS,
     classify_x_segment,
     is_valid_x_segment,
 )
+from tests.peer_ids import fixture_peer_id
 
 
 # Valid peer ID: 46 Base58 chars
-VALID_PEER = "2KcvGosJAZ8ssTzM1FqnnbvVYgdtJtLun9GmZ2Y3oGkZNY"
+
+# §1.5 (0.8.3.21) — minted, not typed: a fabricated Base58 string decodes,
+# so `is_canonical_peer_id` judges its form and refuses it, and the path /
+# scope-readability / dispatch-target gates then deny. See tests/peer_ids.py.
+VALID_PEER = fixture_peer_id("http-poll-urls")
 
 
 class TestClassifyXSegment:

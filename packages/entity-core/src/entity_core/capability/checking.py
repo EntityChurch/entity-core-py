@@ -37,6 +37,7 @@ from typing import Any, Callable
 
 from entity_core.capability.temporal import temporal_validity
 from entity_core.capability.token import CapabilityScope, get_scope
+from entity_core.crypto.identity import is_canonical_peer_id
 from entity_core.utils.identity import is_peer_id
 from entity_core.utils.path import validate_absolute_path
 
@@ -566,6 +567,48 @@ def extract_peer(uri_or_path: str, local_peer_id: str) -> str:
     return segment or local_peer_id
 
 
+def peers_scope_readable(peers_scope: dict[str, Any] | Any) -> bool:
+    """§5.2 `peers_scope_readable` — can the verifier READ this scope at all?
+
+    0.8.3.21: *"Every value is `*` or a peer-id (§3.6 rule 2). A grant whose
+    scope fails this satisfies no dispatch, WHICHEVER position the value sits
+    in: an unreadable exclude must not carve out nothing, and an unreadable
+    include must not grant. A received capability is signed and is not
+    repaired."*
+
+    .. rubric:: ⛔ The include/exclude ASYMMETRY is what this deletes
+
+    The rule this replaces dropped an unresolvable `include` and refused the
+    whole grant on an unresolvable `exclude` — two dispositions, because a
+    canonicalizer that could fail needed a policy for each position. That
+    asymmetry is where the **exclude fail-open** lived: a non-canonical
+    `exclude:[Y]` that could not be resolved carved out *nothing*, so Y was
+    admitted by a grant written to deny it.
+
+    One disposition now serves both positions and **fails closed in both**:
+    authority is never computed from a scope the verifier cannot read. The
+    fail-open closes *structurally* — there is no "unresolvable exclude admits
+    the peer" path left to guard, which is why no tri-state is needed here.
+    """
+    if not isinstance(peers_scope, dict):
+        # Not a scope at all; nothing readable to compute authority from.
+        return False
+    values: list[Any] = []
+    for position in ("include", "exclude"):
+        entry = peers_scope.get(position)
+        if entry is None:
+            continue
+        if not isinstance(entry, list):
+            return False
+        values.extend(entry)
+    for value in values:
+        if value == "*":
+            continue
+        if not isinstance(value, str) or not is_canonical_peer_id(value):
+            return False
+    return True
+
+
 def grant_allows_peer(
     grant: dict[str, Any],
     target_peer: str,
@@ -582,10 +625,34 @@ def grant_allows_peer(
     `peers` is an ``id-scope`` (§5.2 F40, 0.8.1): values are compared as
     literal identifiers, never canonicalized as paths. Canonicalizing a peer
     id would turn it into ``/{local}/{id}`` and match nothing.
+
+    .. rubric:: The two 0.8.3.21 predicates, and they bind BEFORE the match
+
+    §5.2's grant loop runs both before `matches_scope`, and the order is not
+    incidental — a scope the verifier cannot read must not reach a matcher
+    that would answer *no-match* and let an `exclude` evaporate:
+
+    1. :func:`peers_scope_readable` — a scope holding a value that is neither
+       ``*`` nor a peer-id satisfies **no** dispatch, either position.
+    2. :func:`is_canonical_peer_id` on the **target** — a comparand that is
+       not a peer-id satisfies **no** grant. §5.2 notes why this one is not
+       redundant with the handshake refusal: *"on §1.4's internal-dispatch
+       class the target comes from a URI a handler built, which nothing
+       received and nothing validated."* The handshake gate cannot see that
+       target, so this is the only check that does.
+
+    ⚠ The local default ``{include: [local_peer_id]}`` is synthesized from
+    this peer's **own** minted id, which is canonical by construction — so
+    predicate 1 cannot fail on an absent field, and a failure there always
+    names a value that really arrived in a grant.
     """
     peers_scope = grant.get("peers")
     if peers_scope is None:
         peers_scope = {"include": [local_peer_id]}
+    if not peers_scope_readable(peers_scope):
+        return False
+    if not is_canonical_peer_id(target_peer):
+        return False
     return matches_id_scope(peers_scope, target_peer)
 
 

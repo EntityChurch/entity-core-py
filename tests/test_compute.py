@@ -10,6 +10,7 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_core.utils.ecf import ALG_ECFV1_SHA256
 
 from entity_handlers.compute import (
+
     COMPUTE_EXPRESSION_TYPES,
     DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_OPS,
@@ -45,6 +46,7 @@ from entity_handlers.compute import (
     truthy,
     walk_tree_lookups,
 )
+from tests.peer_ids import fixture_peer_id
 
 # 46 Base58 characters — §5.4's minimum, and the alphabet excludes `0 O I l`
 # (hence `Bui1tin`-style spellings elsewhere). This was `"test-peer-id"`: 12
@@ -53,7 +55,11 @@ from entity_handlers.compute import (
 # authorization path — a peer-relative target qualifies to `/{PEER_ID}/...`,
 # whose first segment was then not a peer_id, so the handler-grant ceiling
 # check refused targets its own wildcard grant covers.
-PEER_ID = "2KTestComputePeerJdaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+# §1.5 (0.8.3.21) — minted, not typed: a fabricated Base58 string decodes,
+# so `is_canonical_peer_id` judges its form and refuses it, and the path /
+# scope-readability / dispatch-target gates then deny. See tests/peer_ids.py.
+PEER_ID = fixture_peer_id("compute-local-peer")
 
 WILDCARD_CAP = {
     "grants": [{

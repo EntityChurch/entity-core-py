@@ -273,7 +273,10 @@ def _decode_envelope_body(body: bytes) -> Envelope:
     # And it is the boundary NO cohort probe reaches: every prober in this
     # ecosystem dials TCP, so a defect here stays green indefinitely. One
     # derivation, both ingresses — see `admit_decoded_frame`.
-    return admit_decoded_frame(data)
+    # `raw=body` — the §4.11 whole-frame canonical check (0.8.3.23) is only
+    # as wide as its narrowest ingress, and this is the one no cohort probe
+    # reaches: every conformance prober in this ecosystem dials TCP.
+    return admit_decoded_frame(data, raw=body)
 
 
 class HttpServer:

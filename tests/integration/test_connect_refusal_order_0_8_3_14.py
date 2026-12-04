@@ -104,6 +104,9 @@ def _hello_execute(
             data={
                 "peer_id": peer_id,
                 "nonce": nonce,
+                # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+                # its VALUE, so a fixed past instant is the correct fixture.
+                "timestamp": 1760000000000,
                 "protocols": (
                     list(ADVERTISED_PROTOCOLS) if protocols is None else protocols
                 ),
@@ -339,6 +342,9 @@ class TestKeyTypesAreStepSeven:
                     data={
                         "peer_id": bad_peer_id,
                         "nonce": os.urandom(32),
+                        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+                        # its VALUE, so a fixed past instant is the correct fixture.
+                        "timestamp": 1760000000000,
                         "protocols": list(ADVERTISED_PROTOCOLS),
                         "hash_formats": ["ecfv1-nonesuch"],
                         "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),

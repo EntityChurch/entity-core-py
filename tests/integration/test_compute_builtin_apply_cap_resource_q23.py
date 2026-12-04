@@ -60,6 +60,7 @@ from entity_handlers.compute import (
     evaluate,
     is_error,
 )
+from tests.peer_ids import fixture_peer_id
 
 # 46 Base58 characters — §5.4's minimum, and the alphabet excludes `0 O I l`,
 # which is why this reads `Bui1tin`/`App1y`/`PeerJd`. It was 44 characters and
@@ -68,7 +69,11 @@ from entity_handlers.compute import (
 # the authorization path: `app/data/y` qualifies to `/{PEER_ID}/app/data/y`,
 # whose first segment was then not a peer_id, so the handler-grant ceiling
 # check refused a target the wildcard grant covers.
-PEER_ID = "2KTestBui1tinApp1yQ23PeerJdaaaaaaaaaaaaaaaaaaa"
+
+# §1.5 (0.8.3.21) — minted, not typed: a fabricated Base58 string decodes,
+# so `is_canonical_peer_id` judges its form and refuses it, and the path /
+# scope-readability / dispatch-target gates then deny. See tests/peer_ids.py.
+PEER_ID = fixture_peer_id("compute-builtin-apply-q23")
 
 WILDCARD_CAP = {
     "grants": [{

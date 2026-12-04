@@ -519,6 +519,36 @@ class PeerConnectionState:
     pending_reentry: dict[str, asyncio.Future[Envelope]] = field(
         default_factory=dict,
     )
+    #: `EXTENSION-NETWORK` 1.15 ① — has the INITIATOR shown it serves inbound
+    #: requests on this connection?
+    #:
+    #: *"The accepting end does not ping a client-style initiator `[MUST]`. A
+    #: ping is a request, and core forbids a responder to send an unsolicited
+    #: request to an initiator that has not indicated it accepts inbound
+    #: dispatch: such a client-style initiator does not read inbound EXECUTEs,
+    #: and the request corrupts its next read (core §4.1)."*
+    #:
+    #: ⛔ **This flag is the gate 1.12 did not have.** py built the acceptor
+    #: loop at 1.12 and started it unconditionally at establishment, which is
+    #: precisely the input 1.15 forbids: a dial-only client gets an
+    #: unsolicited EXECUTE it never reads. The damage is not a failed ping —
+    #: it is the *initiator's* next read, which now begins mid-frame.
+    #:
+    #: §5.0 names **two** qualifying signals and this records either:
+    #:
+    #: * **core's inbound-dispatch signal** — a §6.11 reentry binding on this
+    #:   connection. A client-style initiator never establishes one.
+    #: * **the initiator sent a `connect:ping` of its own** — sufficient
+    #:   because *"every end that implements this extension serves pings"*, so
+    #:   an end that pings has proved it reads inbound requests.
+    #:
+    #: Until one arrives the accepting end detects loss of this connection by
+    #: **transport failure alone**, which the spec states as the accepted cost:
+    #: *"A core-only client that never pings is never probed, and a silent one
+    #: is detected only when the transport fails."* Between two peers nothing
+    #: is lost — the dialer's loop runs from establishment, so its first ping
+    #: arrives within one idle interval.
+    initiator_serves_inbound: bool = False
     #: `EXTENSION-NETWORK` 1.12 — the acceptor half of the keepalive.
     #:
     #: ``last_activity`` is a monotonic stamp bumped by **inbound traffic we
@@ -3022,7 +3052,25 @@ class Peer:
             # the right family is still wrong."*
             status = exc.status
             code = exc.code
-            request_id = ""
+            # §5.2a — **and the CORRELATION belongs to the cause too** (0.8.3.23).
+            # This was a flat `""` for every `FramingError`, which was right
+            # while every one of them meant *the bytes did not parse*: there is
+            # no id to read in a truncated or undecodable frame. `.23` adds a
+            # member whose frame **decoded** — a non-canonical encoding — and
+            # that one is carrying a readable `request_id`.
+            #
+            # ⛔ Measured while landing `.23`: with the id dropped, a caller
+            # that sent a non-canonical frame got a **`TimeoutError`**, not a
+            # `400`. The peer logged *"unmatched EXECUTE_RESPONSE
+            # request_id=''"* and the refusal was correct and unreceivable —
+            # §4.11's *"a drop blocks the caller to its own §6.11(c)
+            # deadline"* reached through a coded frame that was actually sent.
+            #
+            # `getattr`, not `isinstance`, because the question is *"does this
+            # cause know its id"* and the answer belongs to each exception
+            # class rather than to a list maintained here. A fifth cause that
+            # can correlate opts in by carrying the attribute.
+            request_id = getattr(exc, "request_id", None) or ""
             message = f"frame did not decode (§4.11): {exc}"
         else:
             status = 400
@@ -3561,6 +3609,42 @@ class Peer:
         if task is not None and not task.done():
             task.cancel()
 
+    def _initiator_serves_inbound(self, conn_state: PeerConnectionState) -> bool:
+        """`EXTENSION-NETWORK` 1.15 ① — may we send this initiator a request?
+
+        §5.0 offers two qualifying signals: *"by core's inbound-dispatch
+        signal, or by sending a `connect:ping` of its own."*
+
+        ⛔ **Only the second is implementable, and that is a finding, not a
+        shortcut.** Core **§4.1 defers the first**, in terms: *"The signalling
+        mechanism by which a serving initiator opts into leg 3 (a `hello`
+        "accepts-inbound" capability, or initiator-requested reverse
+        capability) is **deferred** — no reference impl currently sends leg 3."*
+        There is no field to read and no state to observe, so a peer that
+        believes it is gating on core's signal is gating on something else.
+        Routed as `SA-PY-68`.
+
+        **This was measured here, not reasoned about.** The first draft read
+        py's §6.11 reentry binding as the inbound-dispatch signal, on the same
+        reasoning `entity-core-go` gives for its own gate (*"a client-style
+        initiator never establishes one"* —
+        `ROUTING-2026-10-02-d` §2, routed to arch for confirmation as their
+        `-c` §3.1). ⚠ **At this seat that binding is registered for EVERY
+        accepted established connection** (`_register_inbound_reentry`, called
+        unconditionally at establishment), so the gate was **vacuous** — and
+        the end-to-end test caught the acceptor still pinging an idle
+        client-style initiator. A gate whose predicate is always true is worse
+        than no gate: it reads as compliance.
+
+        So the signal is the inbound `connect:ping` alone, which is sound
+        because *"every end that implements this extension serves pings"* — an
+        end that pings has demonstrated it reads inbound requests. The cost is
+        the one §5.0 states and accepts: *"A core-only client that never pings
+        is never probed, and a silent one is detected only when the transport
+        fails."*
+        """
+        return conn_state.initiator_serves_inbound
+
     async def _accepted_ping(
         self,
         conn_state: PeerConnectionState,
@@ -3606,7 +3690,32 @@ class Peer:
             response_env = await asyncio.wait_for(future, timeout=timeout_s)
         finally:
             conn_state.pending_reentry.pop(request_id, None)
-        return int(ExecuteResponse.from_entity(response_env.root).status) == 200
+        # `EXTENSION-NETWORK` 1.14 — **ANY correlated response is an answer.**
+        #
+        # ⛔ This read `== 200`. §5.4 now says the loop *"counts any correlated
+        # EXECUTE_RESPONSE as an answer, whatever its status, and counts a miss
+        # only when none arrives within `timeout_ms` or the connection fails."*
+        #
+        # The reasoning is what makes the status irrelevant rather than
+        # lenient: a `501 unsupported_operation` from a core-only end *"arrives
+        # on the connection, correlated to the ping, from an end whose dispatch
+        # is running — which is everything a keepalive exists to learn."* A
+        # `429 rate_limited` is the same fact. Counting either as a miss
+        # demotes a demonstrably live counterpart and closes a connection that
+        # was never broken, with no error at either end.
+        #
+        # Reaching this line at all means the future resolved with a
+        # correlated frame; a timeout or transport failure raised past it.
+        # So the answer is unconditionally True, and the `status` is read only
+        # to log what kind of answer it was.
+        status = int(ExecuteResponse.from_entity(response_env.root).status)
+        if status != 200:
+            logger.debug(
+                "keepalive ping %d answered %d — a correlated response is an "
+                "answer (EXTENSION-NETWORK 1.14), not a miss",
+                sequence, status,
+            )
+        return True
 
     async def _accepted_keepalive_loop(
         self,
@@ -3649,6 +3758,27 @@ class Peer:
                 await asyncio.sleep(interval_s * (0.75 + 0.25 * phase))
                 if conn_state.keepalive_task is not asyncio.current_task():
                     return  # superseded by a re-handshake on this state
+                # `EXTENSION-NETWORK` 1.15 ① — DO NOT PING A CLIENT-STYLE
+                # INITIATOR. The loop stays armed and silent until the
+                # counterpart has shown it serves inbound requests, by either
+                # of §5.0's two signals: an inbound ping (stamped by the ping
+                # handler) or a §6.11 reentry binding (core's inbound-dispatch
+                # signal — a client-style initiator never establishes one).
+                #
+                # ⚠ `continue`, not `return`. The gate is not a decision made
+                # once at establishment: the dialer's loop runs from
+                # establishment, so for a real peer its first ping arrives
+                # within one idle interval and this unlocks on its own. A
+                # `return` here would make the acceptor's loop depend on
+                # losing a race it has no reason to lose.
+                #
+                # ⚠ And `missed` is NOT advanced while gated. A counterpart we
+                # are forbidden to probe cannot be missing a probe; counting
+                # it would demote every dial-only client after the detection
+                # bound, which is the 1.14 defect in a different costume.
+                if not self._initiator_serves_inbound(conn_state):
+                    missed = 0
+                    continue
                 # §5.4 adaptive suppression. `last_activity` is bumped by
                 # inbound frames only — see `PeerConnectionState`.
                 if time.monotonic() - conn_state.last_activity < interval_s:
@@ -4941,6 +5071,19 @@ class Peer:
                 )
                 return
             if operation == "ping":
+                # `EXTENSION-NETWORK` 1.15 ① — an inbound ping is one of the
+                # two signals that unlock OUR loop toward this counterpart.
+                # §5.0: the accepting end probes an initiator *"once the
+                # initiator has shown it serves inbound requests on that
+                # connection — by core's inbound-dispatch signal, or by
+                # sending a `connect:ping` of its own, since every end that
+                # implements this extension serves pings."*
+                #
+                # Set here rather than at the loop, because this is the only
+                # place that knows a ping arrived. The flag is sticky: having
+                # served one inbound request, the counterpart reads inbound
+                # frames, and nothing it does later un-proves that.
+                conn_state.initiator_serves_inbound = True
                 payload = params.get("data", params) if isinstance(params, dict) else {}
                 pong = {
                     "type": "system/network/pong",

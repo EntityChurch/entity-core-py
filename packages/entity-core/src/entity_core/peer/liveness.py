@@ -96,15 +96,44 @@ REASON_LOCAL_RELEASE = "local-release"
 class KeepaliveConfig:
     """§2.3 keepalive parameters (defaults per spec; impl-defined §12.4).
 
-    The §A3 floor's consumer latency contract: an idle-dead connection is
-    demoted within ``interval_ms × max_missed + timeout_ms`` (defaults
-    ≈ 100 s). A consumer needing tighter latency configures keepalive,
-    not polls.
+    The §A3 floor's consumer latency contract: an idle-dead connection reaches
+    ``suspect`` within :func:`detection_bound_ms` — **150 s at the defaults** —
+    and ``disconnected`` one grace period (10 s) later. A consumer needing
+    tighter latency configures keepalive, not polls.
+
+    ⚠ **This docstring said `interval_ms × max_missed + timeout_ms` ≈ 100 s,
+    and that is not what the §5.4 pseudocode computes.** `EXTENSION-NETWORK`
+    1.15 ③ restates the bound *"as the pseudocode computes it"* — 1.11 through
+    1.14 all carried the ≈ 100 s figure, so this was the spec's arithmetic
+    error faithfully transcribed, not a local one. The formula is now a
+    function rather than prose precisely because a number in a docstring
+    cannot be wrong in a way a test notices.
     """
 
     interval_ms: int = 30_000
     timeout_ms: int = 10_000
     max_missed: int = 3
+
+
+def detection_bound_ms(cfg: KeepaliveConfig) -> int:
+    """`EXTENSION-NETWORK` §5.4.1 (1.15 ③) — milliseconds to ``suspect``.
+
+    ``(max_missed + 1) × interval_ms + max_missed × timeout_ms``
+
+    150 000 ms at the defaults (4 × 30 000 + 3 × 10 000), not the ≈ 100 000
+    that 1.11–1.14 stated. The two terms are the two things a miss costs:
+
+    * **`(max_missed + 1)` intervals** — not `max_missed`. The loop sleeps
+      *before* its first ping, so reaching the Nth miss takes N+1 sleeps. This
+      off-by-one is the whole of the correction, and it is the kind that
+      survives review because both forms look like a plausible transcription.
+    * **`max_missed` timeouts** — each missed ping is waited out in full.
+
+    Exposed as a function, and as the only home for the arithmetic, so a
+    consumer reasoning about liveness latency reads the formula rather than a
+    remembered number.
+    """
+    return (cfg.max_missed + 1) * cfg.interval_ms + cfg.max_missed * cfg.timeout_ms
 
 
 def peer_status_path(remote_identity_hash: bytes) -> str:

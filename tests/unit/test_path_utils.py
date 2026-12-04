@@ -8,6 +8,7 @@ from entity_core.utils.path import (
     validate_absolute_path,
     validate_path_chars,
 )
+from tests.peer_ids import fixture_peer_id
 
 
 class TestValidatePathChars:
@@ -112,11 +113,17 @@ class TestExtractHandlerPath:
         assert extract_handler_path("") == ""
 
 
+
 class TestValidateAbsolutePath:
     """Tests for validate_absolute_path() — R12 defense-in-depth."""
 
-    # Valid peer ID: 46 Base58 chars
-    VALID_PEER = "2KcvGosJAZ8ssTzM1FqnnbvVYgdtJtLun9GmZ2Y3oGkZNY"
+    # A valid peer-id is no longer "46 Base58 chars" (§1.5, 0.8.3.21) — the
+    # shape check is §5.4's floor and `validate_absolute_path` now also asks
+    # whether the segment's `hash_type` is the canonical one for its
+    # `key_type`. The literal that used to sit here satisfied the shape and
+    # decoded to a non-canonical pair, so every "valid path" case below was
+    # asserting a path this peer must refuse.
+    VALID_PEER = fixture_peer_id("path-utils-valid-peer")
 
     def test_valid_absolute_path(self):
         assert validate_absolute_path(f"/{self.VALID_PEER}/system/tree") is None

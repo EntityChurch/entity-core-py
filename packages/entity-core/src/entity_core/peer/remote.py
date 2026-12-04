@@ -712,7 +712,34 @@ class RemoteConnectionPool:
                         ),
                         timeout=timeout_s,
                     )
-                    ok = response.status == 200
+                    # `EXTENSION-NETWORK` 1.14 — **ANY correlated response is
+                    # an answer**, whatever its status. A miss is a timeout or
+                    # a connection failure, which arrive as exceptions below.
+                    #
+                    # ⛔ This read `response.status == 200`. §5.4's loop
+                    # *"counted any error result as a miss, so it demoted every
+                    # core-only dialer after the detection bound and closed a
+                    # healthy connection."* Core does not define `ping`: a
+                    # core-only end answers `501 unsupported_operation`, and
+                    # that `501` *"arrives on the connection, correlated to the
+                    # ping, from an end whose dispatch is running — which is
+                    # everything a keepalive exists to learn."* A `429
+                    # rate_limited` (§5.0's permitted bound) is the same fact,
+                    # so rate-limiting must never demote a live counterpart.
+                    #
+                    # ⚠ The bug this fixes is INVISIBLE against a conformant
+                    # peer of the same implementation: every peer in this
+                    # cohort implements `ping` and answers `200`, so the
+                    # `== 200` form and the correct one agree on every
+                    # counterpart we test against. It bites exactly on the
+                    # core-only end the extension exists to tolerate.
+                    ok = True
+                    if response.status != 200:
+                        logger.debug(
+                            "keepalive ping %d to %s answered %d — a "
+                            "correlated response is an answer (1.14), not a "
+                            "miss", sequence, peer_id[:16], response.status,
+                        )
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:

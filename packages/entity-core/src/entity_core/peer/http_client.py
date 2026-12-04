@@ -219,7 +219,12 @@ def _body_to_envelope(body: bytes) -> Envelope:
     # cost of that: N ingresses, where "N−1 of N is wire-indistinguishable
     # from N of N". One derivation is what makes N assertable —
     # `tests/integration/test_included_ingress_census_dr5.py`.
-    return admit_decoded_frame(data)
+    #
+    # `raw=body` carries the §4.11 whole-frame canonical check (0.8.3.23) to
+    # the third ingress. The DR-5 arithmetic applies to this parameter too:
+    # a check wired at two of three boundaries is wire-indistinguishable from
+    # one wired at three, from the side that sends to the third.
+    return admit_decoded_frame(data, raw=body)
 
 
 class HttpConnection:

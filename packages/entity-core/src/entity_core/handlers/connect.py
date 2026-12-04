@@ -297,12 +297,55 @@ def handle_connect_hello(
     params_data = params.get("data", {})
     remote_peer_id = params_data.get("peer_id", "")
     their_nonce = params_data.get("nonce", b"")
-    timestamp = params_data.get("timestamp", 0)
 
     if not remote_peer_id:
         raise ConnectError("Missing peer_id in hello")
     if not their_nonce:
         raise ConnectError("Missing nonce in hello")
+
+    # Step 4 — `timestamp` absent or not an unsigned integer is STRUCTURE
+    # (§4.7 step 4, 0.8.3.22). `ConnectHello` has declared it a required
+    # `Uint` since the type was written, with the genuinely optional members
+    # carrying `= None` beside it — so §3.8's declaration was already right
+    # and only the check was missing. **That is the shape 0.8.3.22 widens the
+    # step for**: *"§3.8's declarations define membership and the members
+    # named here are illustrative; the connect handler owes this step at every
+    # §2.11 level."*
+    #
+    # ⛔ The pre-state was `params_data.get("timestamp", 0)` — a **default**,
+    # on a required field. An absent `timestamp` became `0` and the hello was
+    # answered `200`, so a sender that omitted a MUST field learned nothing
+    # and the next peer it spoke to might refuse it. A default is the
+    # strictly worse half of the two ways to be wrong about a required field:
+    # refusing it loudly is visible, substituting a value is not.
+    if "timestamp" not in params_data:
+        raise ConnectError(
+            "Missing timestamp in hello — §3.8 declares it required and "
+            "§4.7 step 4 refuses its absence as structure (0.8.3.22)",
+            code="invalid_request",
+        )
+    timestamp = params_data["timestamp"]
+    # `bool` is an `int` subclass in Python, and `True` is not a `primitive/uint`
+    # on any other peer's reading of the wire. Excluding it here rather than
+    # trusting `isinstance(x, int)` is the same class of hazard as the two
+    # `CBORTag` spellings: the obvious predicate is wrong on exactly one input.
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+        raise ConnectError(
+            f"hello `timestamp` must be an unsigned integer, got "
+            f"{type(timestamp).__name__} {timestamp!r} (§4.7 step 4, 0.8.3.22)",
+            code="invalid_request",
+        )
+
+    # ⚠ **And that is the END of what this responder may do with the value.**
+    # §4.6 (0.8.3.22): *"its value is informational: a responder MUST NOT
+    # refuse a `hello` for its value, including for clock skew, and it is not
+    # an anti-replay input."* So there is deliberately no bound, no skew
+    # window and no monotonicity check here, and `timestamp` is read for the
+    # type gate above and then never consulted in a refusal decision. The
+    # anti-replay mechanism is §4.6's single-use nonce, which is a different
+    # field with a different lifetime. A skew check here would make two
+    # correctly-configured peers unable to connect across a clock difference
+    # neither of them can observe, which is why the MUST runs this direction.
 
     # Step 4 — "a `peer_id` that does not decode as a peer-id" is STRUCTURE
     # (0.8.3.14), and 0.8.3.16 draws the line the other side of it: an

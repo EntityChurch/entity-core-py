@@ -11,6 +11,196 @@ commit that adopted it.
 
 ---
 
+## SA-PY-69 — §5.4's `.21` path arm, read literally, makes §1.4's universal address space unaddressable
+
+**Status:** 🟡 **Open — found by the cohort gate, 2026-10-02. py implements the narrow reading;
+8 of the 15 validator failures came from the wide one.**
+
+**Sections:** `ENTITY-CORE-PROTOCOL` §5.4 `validate_absolute_path` (0.8.3.21 arm) vs §1.4
+(universal address space) and §1.5 (one form per `key_type`)
+
+**The ask, in one sentence:** §5.4's new arm reads *"a segment that decodes as a peer-id in a
+form §1.5 does not admit names no peer"* and its pseudocode guard is `decode_peer_id(...)
+decodes and not is_canonical_peer_id(...)` — but `decode_peer_id` is **deliberately
+form-agnostic** and accepts any ≥2-byte Base58 string, so the literal guard refuses **every**
+first path segment that is not a canonical peer-id of an **allocated** algorithm, which
+includes every peer-id this peer has never met.
+
+### The two inputs `is_canonical_peer_id` is false for, and only one is §5.4's
+
+§5.2's `is_canonical_peer_id` returns false when:
+
+1. the `key_type` is **allocated** and the `hash_type` is not that key_type's canonical one —
+   §1.5's own stated example, *"the SHA-256 form of an Ed25519 key"*. This really is *"a peer-id
+   in a form §1.5 does not admit"*: a known algorithm, spelled wrong.
+2. the `key_type` is **unallocated** — in which case the value is not a peer-id in any form,
+   admitted or otherwise, and there is no *"form §1.5 does not admit"* for it to be in.
+
+§5.4's sentence is about (1). Its pseudocode cannot distinguish them, because
+`is_canonical_peer_id` folds both into one bool and §7.4 says in terms that `decode_peer_id`
+*"does NOT check the form"*.
+
+### ⛔ Why this is not a reading nit — it cost 8 conformance failures and a code regression
+
+§1.4's universal address space requires that `/{otherPeerID}/foo` be an **addressable slot**:
+a peer can publish into another peer's namespace and list it. The whole point is that the
+local peer **has no local fact** with which to decide whether a stranger's identifier is a real
+key — and under the wide reading it refuses the slot on exactly that absence.
+
+Measured on `validate-complete.sh python` @ `entity-core-go` `a8191ae`:
+
+- `universal_address_space.foreign_namespace_publish_lands_at_absolute_path` → `400`,
+  *"universal address space not addressable"*; three dependent checks blocked behind it
+- `serving_mode.multi_peer_publish_via_tree_put` → `400`, *"peer cannot publish other peers'
+  namespaces; universal-tree semantic broken"*; `peers_list_surfaces_other_peer` blocked
+- ⚠ **a code regression** on `authz.dispatch_inbound_foreign_namespace_refused`, which requires
+  `400 invalid_request` **at canonicalization** and got `400 invalid_path` — the new arm firing
+  before the §1.4 routing gate and answering with the wrong remedy
+
+**The check set addresses foreign namespaces with SYNTHETIC peer-ids** — e.g.
+`1HtVqLgPqkScVxjVN8VFGFiH7T2P3aSDwJxQ8DGEoooo2z`, and `universal_address_space.
+grants_sufficient` describes it as *"a synthetic foreign namespace"* in its own text. So under
+the wide reading the corpus itself is non-conformant input, which is the signal that the reading
+is wrong rather than the corpus.
+
+### What we did
+
+`validate_absolute_path` fires **only** on case (1): the segment decodes, its `key_type` is
+allocated (`canonical_hash_type(key_type) is not None`), and its `hash_type` is not the
+canonical one. An unallocated `key_type` is left to §5.4's own shape check.
+
+Every security property `.21` is for survives: the SHA-256 form of an Ed25519 key is still
+refused in a path exactly as in a `peer_id` field, and so is the `0xFE` identity form. Both are
+pinned, because a narrowing that lost them would have traded a conformance failure for the
+defect `.21` was written to close.
+
+### What upstream could rule
+
+1. **Amend §5.4's guard to name the allocated-`key_type` condition** — smallest change, matches
+   §1.5's own example, and keeps §1.4 addressable. Our reading, and we would adopt the wording
+   same-day.
+2. **Keep the wide reading and re-mint the corpus's foreign-namespace fixtures** to real
+   canonical peer-ids. ⚠ We argue against: it makes *"can this peer address a namespace"*
+   depend on whether the identifier happens to decode to an allocated algorithm, which is a
+   property of the **stranger's key**, not of the path — and a peer-id from a `key_type` a
+   given peer has not implemented would then be unaddressable at that peer and addressable at
+   its neighbour. That is a cross-peer divergence on the address space itself.
+3. **Say explicitly that §5.4's arm does not reach a first segment naming a peer this peer has
+   never met.** Equivalent to (1) in effect; worse as text, because it invites the reading that
+   *"never met"* is a local-state question, which it must not be.
+
+### Cross-impl question worth asking with it
+
+**go's gate is green at `.23`, so go does not refuse the synthetic fixture.** Either go has not
+implemented §5.4's `.21` arm at all, or go reached the narrow reading independently, or go's
+`decode_peer_id` rejects an unallocated `key_type` (which would contradict §7.4's *"does NOT
+check the form"*). Worth asking which — if go simply has not built the arm, then **no seat has
+measured the wide reading** and this entry is the only evidence it is unimplementable. Worth
+asking rust before the ruling for the same reason.
+
+---
+
+## SA-PY-68 — `EXTENSION-NETWORK` §5.0 gates on a signal `ENTITY-CORE-PROTOCOL` §4.1 explicitly defers
+
+**Status:** 🟡 **Open — found while building `EXTENSION-NETWORK` 1.15 ① (2026-10-02). py
+implements the one qualifying signal that exists and refuses to pretend about the other.**
+
+**Sections:** `EXTENSION-NETWORK` §5.0 / §12.1 (1.15 ①, the accepting end's keepalive gate)
+vs `ENTITY-CORE-PROTOCOL` §4.1 (leg-3 reachability gating)
+
+**The ask, in one sentence:** §5.0 permits the accepting end to probe an initiator once it
+*"has shown it serves inbound requests on that connection — by core's inbound-dispatch
+signal, or by sending a `connect:ping` of its own"* — but core §4.1 says the inbound-dispatch
+signalling mechanism is **deferred and unspecified**, so a peer has nothing to read and the
+disjunction has one implementable arm.
+
+### The two sentences
+
+`EXTENSION-NETWORK` §5.0 (1.15 ①), normative, `[MUST]`:
+
+> The accepting end of a connection therefore runs its loop toward the initiator only once the
+> initiator has shown it serves inbound requests on that connection — **by core's
+> inbound-dispatch signal**, or by sending a `connect:ping` of its own.
+
+`ENTITY-CORE-PROTOCOL` §4.1:
+
+> The signalling mechanism by which a serving initiator opts into leg 3 (a `hello`
+> "accepts-inbound" capability, or initiator-requested reverse capability) is **deferred** — no
+> reference impl currently sends leg 3 (the diagram is aspirational on that leg). When a
+> serving-initiator use case surfaces, the mechanism is pinned then.
+
+So §5.0 cites, as one of two ways to satisfy a MUST, a signal core declines to define.
+
+### Why this is not a wording nit — it produces a VACUOUS gate, which reads as compliance
+
+An implementer who takes the first arm seriously goes looking for something in their tree that
+means *"this counterpart accepts inbound dispatch."* There is no such thing, so what they find
+is **the nearest local proxy**, and a proxy is not a signal. We did exactly this and measured
+the result:
+
+- py's first draft gated on its §6.11(b) **reentry binding**, reasoning that a client-style
+  initiator never establishes one. That is the reasoning `entity-core-go` gives for its own
+  gate (their `ROUTING-2026-10-02-d` §2; routed to arch for confirmation as their `-c` §3.1,
+  where arch's own note is that it *"captures the intent but isn't literally wait for the
+  initiator's first ping"*).
+- ⛔ **At this seat the reentry binding is registered for EVERY accepted established
+  connection** (`_register_inbound_reentry`, called unconditionally at establishment, because
+  §6.11(b) needs the origination seam findable by peer-id for *any* peer). So the predicate was
+  **always true**, the gate never closed, and the acceptor went on sending unsolicited pings to
+  idle client-style initiators — the precise input 1.15 ① forbids.
+- It was caught by an end-to-end test against a socket, **not** by review and not by a unit
+  test on the predicate: a vacuous gate passes every test written about the thing it gates.
+
+**The damage this MUST prevents is not a failed ping.** Core §4.1: *"An unsolicited inbound
+`authenticate` corrupts a client-style initiator's next read."* The same is true of a ping. So
+the cost of each seat quietly picking its own proxy is a corrupted read at the counterpart,
+attributed to whatever that counterpart was doing at the time.
+
+### What we did
+
+py gates on the **inbound `connect:ping` alone** (`Peer._initiator_serves_inbound`, flag set by
+the established-ping branch). Sound on §5.0's own reasoning — *"every end that implements this
+extension serves pings"*, so an end that has pinged has demonstrated it reads inbound requests
+— and it accepts the cost §5.0 itself states: *"A core-only client that never pings is never
+probed, and a silent one is detected only when the transport fails."*
+
+Between two peers nothing is lost: the dialer's loop runs from establishment, so its first ping
+arrives within one idle interval and unlocks the acceptor.
+
+Driven by `tests/integration/test_keepalive_network_1_14_and_1_15.py` —
+`test_an_idle_client_is_never_sent_an_unsolicited_ping` (a `Connection` with its demuxer reader
+stopped, which is the only faithful model of a client-style initiator at this seat) and
+`test_a_client_that_pings_IS_then_probed`, so the gate is proved to be a gate rather than an
+off switch.
+
+### What upstream could rule
+
+1. **Strike the first arm until core pins the mechanism** — smallest change, and it makes the
+   MUST implementable as written. §5.0 would read *"…only once the initiator has sent a
+   `connect:ping`"*, with a forward note that core's signal joins the disjunction when §4.1
+   lands it.
+2. **Pin the mechanism in core §4.1 now** — a `hello` `accepts_inbound` boolean is the obvious
+   shape and §4.1 already names it as a candidate. Then both arms are real. This is the better
+   end state and the larger change; note it also settles leg 3, which is why §4.1 deferred it.
+3. **Name an explicit local-proxy allowance** — e.g. *"or by any locally-observable fact that
+   the counterpart has served an inbound request on this connection."* ⚠ We would argue
+   against: it is what the cohort is doing already, unstated, and it is how two conformant
+   peers reach different answers about the same counterpart with no observable disagreement.
+
+We have a mild preference for (1) now and (2) when leg 3 is needed — (1) costs nothing and
+makes the current cohort behaviour describable.
+
+### Cross-impl question worth asking with it
+
+**go's gate and ours now differ, and neither is wrong under the text.** go probes over a
+reentry binding; py probes after a ping. A counterpart go will probe and py will not is
+conformant at both seats. Worth asking rust what they gate on before the ruling, because the
+third answer is the one that tells you whether this is a two-reading divergence or a
+three-reading one — and worth checking whether go's binding is as unconditional as ours, since
+if it is, go's gate is vacuous too and their green says nothing about it.
+
+---
+
 ## SA-PY-67 — §1.8 requires forwarding the original bytes; nothing says what a peer owes for the bytes it structurally cannot keep
 
 **Status:** 🟡 **Open — routed 2026-10-01 with the byte-fidelity fix. py preserves the bytes

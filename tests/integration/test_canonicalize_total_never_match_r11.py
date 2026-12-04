@@ -58,14 +58,20 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.utils.identity import is_peer_id
 from entity_core.utils.path import validate_absolute_path
+from tests.peer_ids import fixture_peer_id, longer_than_46_peer_id
 
-#: A syntactically valid peer id: 46 Base58 characters (the alphabet excludes
-#: ``0 O I l``).
-PEER = "2KTestCanonTotaRityPeerJdaaaaaaaaaaaaaaaaaaaaa"
+#: A real, canonical peer-id (§1.5 admits one form per `key_type`, 0.8.3.21).
+# §1.5 (0.8.3.21) — minted, not typed: a fabricated Base58 string decodes,
+# so `is_canonical_peer_id` judges its form and refuses it, and the path /
+# scope-readability / dispatch-target gates then deny. See tests/peer_ids.py.
+PEER = fixture_peer_id("canonicalize-total-never-match-r11")
 
 #: 47 characters — legal per §5.4, which sets 46 as a **minimum** and says in
-#: terms that a longer algorithm produces a longer id.
-LONGER_PEER = PEER + "a"
+#: terms that a longer algorithm produces a longer id. ⚠ This was `PEER + "a"`,
+#: which under §1.5 (0.8.3.21) is no longer a peer-id at all: appending a
+#: character changes the decoded `(key_type, hash_type)` pair. The witness now
+#: has to come from a different `key_type` — see `longer_than_46_peer_id`.
+LONGER_PEER = longer_than_46_peer_id()
 
 RESERVED = ["./escape", "../escape", "*/anything"]
 

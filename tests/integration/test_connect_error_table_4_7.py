@@ -96,6 +96,9 @@ def _hello_execute(peer_id: str, nonce: bytes) -> Execute:
             data={
                 "peer_id": peer_id,
                 "nonce": nonce,
+                # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+                # its VALUE, so a fixed past instant is the correct fixture.
+                "timestamp": 1760000000000,
                 "protocols": list(ADVERTISED_PROTOCOLS),
                 "hash_formats": default_advertised_hash_formats(),
                 "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),

@@ -57,9 +57,14 @@ from entity_core.capability.checking import (
     scope_type_for_dimension,
 )
 from entity_core.capability.delegation import grant_subset, is_attenuated
+from tests.peer_ids import fixture_peer_id
 
 LOCAL = "1LocalPeerRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
-FOREIGN = "1FZfarForeignPeerRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
+# §1.5 (0.8.3.21) — a minted foreign peer. The typed placeholder was
+# not a peer-id: it decodes to a non-canonical pair, so the dispatch
+# target predicate denied before the dimension under test was reached.
+
+FOREIGN = fixture_peer_id("id-scope-delegation-path")
 OTHER = "1OtherPeerRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
 
 

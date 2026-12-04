@@ -24,20 +24,15 @@ the same bytes IS the validation. The 0xFE fixture is the canonical
 
 from __future__ import annotations
 
-import base58
 import hashlib
 
+import base58
 import pytest
 
 from entity_core.capability.delegation import (
     DelegationResult,
     _check_chain_format_code_freeze,
     _link_content_hash,
-)
-from entity_core.protocol.entity import Entity
-from entity_core.capability.peer_canon import (
-    PolicyEntryCanonState,
-    canonicalize_cap_pattern_peer_refs,
 )
 from entity_core.crypto.identity import (
     CANONICAL_HASH_TYPE_FOR_KEY_TYPE,
@@ -49,14 +44,17 @@ from entity_core.crypto.identity import (
     Keypair,
     UnsupportedKeyTypeError,
     _peer_id_from_bytes,
+    canonical_hash_type,
     decode_peer_id,
     derive_peer_id,
     is_canonical_pair,
+    is_canonical_peer_id,
     key_type_byte_from_entity_data,
     peer_id_from_public_key_bytes,
     validate_supported_key_type,
 )
 from entity_core.protocol.auth import create_peer_entity
+from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     SUPPORTED_CONTENT_HASH_FORMATS,
@@ -66,7 +64,7 @@ from entity_core.utils.ecf import (
     validate_hash,
     validate_supported_content_hash_format,
 )
-
+from entity_core.utils.path import validate_absolute_path
 
 # ---------- §7 corpus fixture: experimental-test cryptosystem ----------
 
@@ -212,50 +210,52 @@ def test_agility_canonical_1_canonical_form_for_0xfe_is_sha256_form() -> None:
 
 
 # ============================================================================
-# AGILITY-PATTERN-1 — cap pattern with 0xFE peer ref canonicalizes
+# AGILITY-PATTERN-1 — the per-key_type form rule, now as a REFUSAL (0.8.3.21)
 # ============================================================================
 
-def test_agility_pattern_1_cap_pattern_canonicalizes_0xfe_peer_ref() -> None:
-    """V7 v7.66 §4.4 surface 5 — cap pattern with key_type=0xFE peer
-    reference canonicalizes per v7.65 §6 rules. Impls with an
-    Ed25519-specific canonical-form short-circuit (e.g., a hardcoded
-    ``key_type == 0x01 and hash_type == 0x00`` check) FAIL this vector
-    by either (a) treating canonical (0xFE, 0x01) as non-canonical and
-    looping into PENDING when it's already canonical, or (b) flagging
-    it canonical even when in non-canonical form. The fix: per-key_type
-    canonical-pair check (Python uses ``is_canonical_pair``)."""
-    # Canonical-form (0xFE, 0x01) 0xFE peer-ref pattern.
+def test_agility_pattern_1_the_0xfe_form_rule_is_per_key_type_and_refuses() -> None:
+    """§1.5 / §5.4 — the agility point survives `.21`; the disposition inverts.
+
+    This vector's subject was never canonicalization — it was the **per-key_type**
+    form question. An impl with an Ed25519-specific short-circuit (a hardcoded
+    ``key_type == 0x01 and hash_type == 0x00``) fails it in both directions:
+    it calls canonical ``(0xFE, 0x01)`` non-canonical, and it calls
+    non-canonical ``(0xFE, 0x00)`` fine. That hazard is unchanged, and
+    ``canonical_hash_type`` is the table that answers it.
+
+    ⛔ **What `0.8.3.21` withdrew is the remedy, not the question.** The vector
+    asserted that a non-canonical ``(0xFE, 0x00)`` reference was *rewritten*
+    to ``(0xFE, 0x01)`` — identity-form being self-resolving, the rewrite
+    needed no out-of-band pubkey. §1.5 now admits one form per `key_type`
+    full stop, so there is nothing to rewrite to: the canonical reference is
+    accepted and the non-canonical one **names no peer**.
+    """
     canonical_0xfe_pid = peer_id_from_public_key_bytes(
         EXPERIMENTAL_TEST_PUBKEY, key_type=KEY_TYPE_TEST_SYNTHETIC,
     )
-    pattern = f"/{canonical_0xfe_pid}/system/files"
-    out, state = canonicalize_cap_pattern_peer_refs(pattern)
-    assert out == pattern, "canonical 0xFE pattern should pass through unchanged"
-    assert state == PolicyEntryCanonState.CANONICAL, (
-        "canonical 0xFE pattern wrongly flagged non-canonical — Ed25519 "
-        "short-circuit likely still present"
+    assert canonical_hash_type(KEY_TYPE_TEST_SYNTHETIC) == HASH_TYPE_SHA256, (
+        "0xFE's canonical form is SHA-256-form, forced by the 64-byte key "
+        "size — an Ed25519 short-circuit would answer identity-form here"
     )
+    assert is_canonical_peer_id(canonical_0xfe_pid), (
+        "canonical 0xFE peer-id wrongly rejected — Ed25519 short-circuit "
+        "likely still present"
+    )
+    assert validate_absolute_path(f"/{canonical_0xfe_pid}/system/files") is None
 
-    # Non-canonical (0xFE, 0x00) 0xFE peer-ref pattern.
-    # Construct an identity-form bytestring for 0xFE (64-byte digest) —
-    # non-canonical per §4.2 sizing. Identity-form is self-resolving
-    # (digest IS pubkey, length-agnostic per PIM-5), so canonicalization
-    # succeeds without out-of-band pubkey lookup; the rewrite produces
-    # the canonical (0xFE, 0x01) form. The point this vector pins:
-    # the rewrite happens per-key_type, not via an Ed25519 hardcode.
+    # Non-canonical (0xFE, 0x00): identity-form, 64-byte digest. Still
+    # self-resolving, and that no longer buys it anything — self-resolving was
+    # the premise of the rewrite, and the rewrite is gone.
     noncanon_0xfe = _peer_id_from_bytes(
         EXPERIMENTAL_TEST_PUBKEY,
         key_type=KEY_TYPE_TEST_SYNTHETIC,
         hash_type=HASH_TYPE_IDENTITY,
     )
-    noncanon_pattern = f"/{noncanon_0xfe}/system/files"
-    out2, state2 = canonicalize_cap_pattern_peer_refs(noncanon_pattern)
-    assert state2 == PolicyEntryCanonState.CANONICAL, (
-        "non-canonical 0xFE identity-form should canonicalize to (0xFE, 0x01)"
+    assert not is_canonical_peer_id(noncanon_0xfe), (
+        "non-canonical 0xFE identity-form must not be read as a peer-id"
     )
-    assert out2 == f"/{canonical_0xfe_pid}/system/files", (
-        "rewrite target should be canonical (0xFE, 0x01) form"
-    )
+    err = validate_absolute_path(f"/{noncanon_0xfe}/system/files")
+    assert err is not None and "non-canonical peer_id segment" in err
 
 
 # ============================================================================
@@ -447,3 +447,84 @@ def test_cap_freeze_1_link_without_content_hash_recomputes_rather_than_abstainin
 
     # A genuinely malformed link still abstains rather than raising.
     assert _link_content_hash({"no": "type-or-data"}) is None
+
+
+# ============================================================================
+# The §6.2 policy `peer_pattern` surface — 0.8.3.21 reaches it (the gate said so)
+# ============================================================================
+
+class TestThePolicyPeerPatternSurface:
+    """⭐ `.21` reaches the §6.2 policy table, and the CHECK SET is what settled it.
+
+    §1.5 says a non-canonical peer-id is refused *"wherever a peer-id is
+    presented"* and then enumerates four surfaces — a `peer_id` field, a
+    `peers` value at mint, an absolute path's first segment, a received signed
+    capability. The §6.2 policy table is **not** among them, so we **held**
+    when `entity-core-go` routed their fail-closed reading to arch for
+    confirmation.
+
+    ⛔ Holding was wrong, and `validate-complete.sh python` said so:
+    `policy_dual_form.poldf_configure_sha256_form_peer_pattern_rejected`
+    **FAILED** — *"a SHA-256-form peer_pattern was accepted at configure; it
+    MUST be refused 400 invalid_peer_pattern"*. The reading is already in the
+    check set, which is the contract. **An unruled packet and an asserted
+    check are not the same weight of evidence**, and we had read only the
+    former.
+    """
+
+    def test_a_sha256_form_ed25519_peer_pattern_is_not_valid(self):
+        from entity_handlers.capability import _valid_peer_pattern
+
+        kp = Keypair.from_seed(SEED_X)
+        sha_form = _peer_id_from_bytes(
+            kp.public_key_bytes(),
+            key_type=KEY_TYPE_ED25519,
+            hash_type=HASH_TYPE_SHA256,
+        )
+        assert not _valid_peer_pattern(sha_form), (
+            "a SHA-256-form Ed25519 peer_pattern was accepted at configure; "
+            "§1.5/§3.6 (0.8.3.21) makes it not a peer-id and the cohort check "
+            "set asserts `400 invalid_peer_pattern`"
+        )
+
+    def test_the_canonical_form_is_still_valid(self):
+        """The positive control — otherwise the row above passes by refusing
+        every Base58 pattern, which would break the §2.4 affordance entirely."""
+        from entity_handlers.capability import _valid_peer_pattern
+
+        kp = Keypair.from_seed(SEED_X)
+        assert _valid_peer_pattern(kp.peer_id)
+
+    def test_the_0xfe_canonical_form_is_valid_and_its_identity_form_is_not(self):
+        """Per-key_type, not an Ed25519 hardcode — 0xFE's canonical is SHA-256-form."""
+        from entity_handlers.capability import _valid_peer_pattern
+
+        canonical_0xfe = peer_id_from_public_key_bytes(
+            EXPERIMENTAL_TEST_PUBKEY, key_type=KEY_TYPE_TEST_SYNTHETIC,
+        )
+        noncanon_0xfe = _peer_id_from_bytes(
+            EXPERIMENTAL_TEST_PUBKEY,
+            key_type=KEY_TYPE_TEST_SYNTHETIC,
+            hash_type=HASH_TYPE_IDENTITY,
+        )
+        assert _valid_peer_pattern(canonical_0xfe)
+        assert not _valid_peer_pattern(noncanon_0xfe)
+
+    def test_the_hex_and_default_forms_are_untouched(self):
+        """⚠ This is NOT py's hex-vs-Base58 dual-form axis.
+
+        §6.2 v7.64 §2.4 admits three forms: a canonical content-hash hex, a
+        Base58 peer-id, and the literal `default`. `.21` is about the
+        `hash_type` INSIDE the Base58 form and says nothing about the other
+        two — so a narrowing that caught them would break the policy table's
+        primary (hex) form.
+        """
+        from entity_handlers.capability import _valid_peer_pattern
+
+        assert _valid_peer_pattern("default")
+        kp = Keypair.from_seed(SEED_X)
+        hex_form = create_peer_entity(kp.public_key_bytes()).compute_hash().hex()
+        assert _valid_peer_pattern(hex_form), (
+            "the canonical identity-hash HEX form must stay valid — it is the "
+            "policy table's primary form (§3.5 / §3.6 grantee convention)"
+        )

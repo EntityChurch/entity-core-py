@@ -86,6 +86,11 @@ def _hello_execute(peer_id: str, protocols: Any) -> Execute:
     data: dict[str, Any] = {
         "peer_id": peer_id,
         "nonce": b"\x07" * 32,
+        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for its
+        # VALUE, so a fixed past instant is the correct fixture. It must be
+        # present here or the responder refuses at step 4 and this file's
+        # subject — step 5, `protocols` — is never reached.
+        "timestamp": 1760000000000,
         "hash_formats": default_advertised_hash_formats(),
         "key_types": list(DEFAULT_ADVERTISED_KEY_TYPES),
     }
@@ -479,6 +484,9 @@ class TestTheHelloSideKeyTypeGate:
                         # Conformant, so the refusal is attributable to the
                         # key_type and not to the version — which is exactly
                         # what go's probe does NOT do, and why it broke.
+                        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+                        # its VALUE, so a fixed past instant is the correct fixture.
+                        "timestamp": 1760000000000,
                         "protocols": list(ADVERTISED_PROTOCOLS),
                     },
                 ).to_dict(),
@@ -544,6 +552,9 @@ class TestTheHelloSideKeyTypeGate:
                     data={
                         "peer_id": bad_peer_id,
                         "nonce": b"\x00" * 32,
+                        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+                        # its VALUE, so a fixed past instant is the correct fixture.
+                        "timestamp": 1760000000000,
                         "protocols": ["entity-core/v7"],  # go's harness spelling
                     },
                 ).to_dict(),
@@ -580,6 +591,9 @@ class TestTheCheckRunsBeforeTheOtherNegotiations:
             data={
                 "peer_id": keypair.peer_id,
                 "nonce": b"\x07" * 32,
+                # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for
+                # its VALUE, so a fixed past instant is the correct fixture.
+                "timestamp": 1760000000000,
                 "protocols": ["entity-core/99.0"],
                 # Also disjoint: if the protocols check moved below this one,
                 # the row reports `incompatible_hash_format` instead.

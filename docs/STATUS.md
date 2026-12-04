@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-01 · public: v0.8.0 (master)_
+_Updated: 2026-10-02 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -48,6 +48,105 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
 ## Where we left off
+
+> **py is built to `0.8.3.23` + `EXTENSION-NETWORK` 1.15 + `ENTITY-CBOR-ENCODING` 1.10
+> (2026-10-02).** Six commits, `798c91b`..`8cf4f48`. Baseline was `6165e83` with **zero
+> `0.8.3.2x` marks anywhere in the tree**.
+>
+> **The citable number is `1675 · 1659 P · 15 W · 0 F · 1 S @ core-go `a8191ae`` —
+> `REAL_EXIT=0`, all eight `validate-complete.sh python` passes.** The one skip is the declared
+> §3.3 total-handler row (0.8.2.8), the same one the 2026-10-01 baseline carried, not an
+> unmeasured surface. Baseline: `1673 · 1657 P · 15 W · 0 F · 1 S @ `765b37a``; **+2 checks,
+> both passing.** Local suite **`4951 passed, 0 failed`** (`tests/interop` excluded — below).
+>
+> ⛔ **The FIRST gate run was 15 failures with the local suite 4942-green, and that is the
+> headline.** Both causes were invisible to a suite checking our constants against our
+> constants:
+>
+> * ⭐ **`SA-PY-69` — §5.4's `.21` path arm, read literally, makes §1.4's universal address
+>   space unaddressable.** `is_canonical_peer_id` is false for two inputs and §5.4 is about one
+>   (an *allocated* `key_type` in a non-canonical form); the pseudocode guard cannot tell them
+>   apart, because §7.4's `decode_peer_id` is deliberately form-agnostic. **The check set
+>   addresses foreign namespaces with synthetic peer-ids**, so the wide reading makes the corpus
+>   itself non-conformant input: 8 pass-1 failures (*"universal address space not
+>   addressable"*, *"universal-tree semantic broken"*) plus a **code regression** on
+>   `dispatch_inbound_foreign_namespace_refused`. ⚠ **The local test for that regression passed**
+>   — I had "fixed" it by minting its foreign fixture, and a canonical foreign peer-id does not
+>   trip the arm. **Minting a fixture to make a test pass can hide the defect the test was
+>   about.**
+> * **`.21` DOES reach the §6.2 policy `peer_pattern`.** We held on that surface because §1.5's
+>   enumeration omits it and go's reading was routed-but-unruled.
+>   `poldf_configure_sha256_form_peer_pattern_rejected` **failed**. **An unruled packet and an
+>   asserted check in the oracle are not the same weight of evidence**, and we had read only
+>   the former.
+>
+> ⚠ **Ports:** a concurrent `validate-complete.sh rust` by another session held the harness's
+> default `9451` all session. ⭐ The harness takes `POLL_PORT`/`PI_PORT` from the environment,
+> so `POLL_PORT=18451 PI_PORT=18401` measured cleanly beside it — **two seats can measure
+> concurrently on one host**, which is worth knowing cohort-wide. And the eighth instance of the
+> fixed-port class still bit: the exit-1 run left its own peer squatting `18451` and the next
+> run aborted on the harness's pre-flight check, which named the remedy correctly.
+>
+> **What landed, and the three things that were defects rather than features:**
+>
+> * **`0.8.3.21` — the second peer-id spelling is gone.** §1.5 admits one `hash_type` per
+>   `key_type`. Mostly a **deletion**: `canonicalize_peer_id`, the whole
+>   `capability/peer_canon.py` lazy-canonicalization module with its
+>   `pending-canonicalization` state, and the §5 wire-acceptance carve-out. ⚠ **That module had
+>   no production callers** — only tests reached it, so the rule it carried was already dead code
+>   asserting itself. What replaces it is two predicates and byte equality, and the `exclude`
+>   fail-open closes **structurally**: no tri-state.
+> * **`0.8.3.22` — `hello.timestamp`.** It was `params_data.get("timestamp", 0)`: a **default on
+>   a required field**, so an absent `timestamp` became `0` and the hello answered `200`. The
+>   type declaration had it right since it was written; only the check was missing.
+> * **`0.8.3.23` + ECF 1.10 — whole-frame canonical ECF at the receive boundary.** Two gaps: a
+>   tag **outside** every `data` field was admitted, and the five non-tag members (non-minimal
+>   int, indefinite length, key order, non-shortest float, `undefined`) were **never enforced**
+>   — required since `0.8.2.27`, and arch's `2026-09-16-h` had told this cohort they were
+>   optional. Both halves of that relay were wrong and arch retracted them.
+> * **NETWORK 1.14 / 1.15.** `501` from a core-only end is an **answer**, not a miss; the
+>   accepting end no longer pings a client-style initiator; the detection bound is **150 s**, not
+>   the ≈ 100 s four spec revisions stated.
+> * **Tranche A — 28 L2 `check_path_permission` cells, 56 arms, all matching §5.4 on the first
+>   run.** py's A input to `CP-16` is green. No two-reading divergence from the cell table.
+>
+> ⛔ **Three defects were introduced BY this work and caught before the commit. They are the part
+> worth reading:**
+>
+> 1. **A remote stack-overflow DoS, from the `.23` fix.** The byte validator was a recursive
+>    descent; moving it onto the receive path put caller-controlled nesting depth on the stack.
+>    20 000 deep is ~20 KB on the wire, raises `RecursionError`, propagates **past** the §4.11
+>    refusal path, and kills the connection with no coded frame — a remote DoS introduced by the
+>    fix for a different remote DoS. `utils/ecf.py` already carried this exact lesson in a
+>    comment and it did not transfer, because the hazard belongs to **the input's provenance**,
+>    not to the module.
+> 2. **The `.23` refusal was correct and unreceivable.** The caller got a `TimeoutError`, not a
+>    `400`, because every `FramingError` answered with an empty `request_id` — right for a
+>    truncated frame, wrong for one that decoded. A status-only check set cannot see this.
+> 3. ⭐ **The 1.15 ① gate was VACUOUS.** It read py's §6.11 reentry binding as *"core's
+>    inbound-dispatch signal"*, and that binding is registered for **every** accepted
+>    connection — so the predicate was always true and the peer went on doing the forbidden
+>    thing. Caught by a socket test, not by review and not by a unit test on the predicate.
+>    **A vacuous gate passes every test written about the thing it gates.** The reason there was
+>    no second signal to read is a spec gap: §5.0 cites a mechanism core **§4.1 explicitly
+>    defers**. Routed as `SA-PY-68`.
+>
+> **Routed:** `ROUTING-2026-10-02-a` to go (consolidator), arch (the `SA-PY-68` ask) and rust
+> (three findings, one a live remote-DoS shape at their seat). ⚠ **arch `-b` and go `-d`
+> disagree on the topology** — arch has go consolidating all three core-tier reports, go says
+> report direct — so the packet addresses both and says so.
+>
+> **`SA-PY-67` is closed** (go's corpus enumeration + `.23` strict admission: `RawDict` is an
+> optimisation, not a requirement). **Held pending arch:** the policy-table `peer_pattern`
+> surface, per go's advice.
+>
+> ⚠ **`tests/interop/test_type_parity.py` fails 2 rows and it is not ours** — verified
+> pre-existing by stashing the work and re-running. `127.0.0.1:9000` is held by
+> `entity-avalonia`, a real entity peer that answers the handshake and serves none of the core
+> types. Fifth instance of the fixed-port class, recorded as deliberately-not-fixed.
+
+<details>
+<summary>Previously (2026-10-01): the cohort gate is green again, and the reported crash was a bystander</summary>
 
 > **The cohort gate is green again, and the reported crash was a bystander (2026-10-01,
 > second session).** Three commits; canonical gate `4810 passed, 58 skipped in 118.74s`.
@@ -1180,6 +1279,8 @@ input. Next substantive work is the cross-impl convergence pass once a second im
 completes the floor, plus running the conformance + interop suites live against a current
 reference peer (below). *(This section predates the 2026-07-2x continuation
 STANDING-MODEL work now on `dev`; those handoffs are the current record for it.)*
+
+</details>
 
 ## Backlog
 

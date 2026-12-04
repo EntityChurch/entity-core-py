@@ -132,6 +132,72 @@ def validate_absolute_path(path: str) -> str | None:
     if not is_peer_id(segments[0]):
         return f"invalid peer_id segment: {segments[0][:20]}..."
 
+    # §5.4 / §1.5 (0.8.3.21) — *"a segment that decodes as a peer-id in a form
+    # §1.5 does not admit names no peer."* The refusal is `400 invalid_path`
+    # at the callers of this function, not `unsupported_key_type`: a path is
+    # not a `peer_id` field, and the caller's remedy is to write a different
+    # path.
+    #
+    # ⛔ **THE SCOPE HERE IS NARROWER THAN `is_canonical_peer_id`, AND READING
+    # IT WIDE BROKE THE UNIVERSAL ADDRESS SPACE.** Routed as `SA-PY-69`.
+    #
+    # `is_canonical_peer_id` is false for **two** different inputs, and §5.4
+    # is about only one of them:
+    #
+    # * an **allocated** `key_type` carrying a `hash_type` that is not that
+    #   key_type's canonical one — §1.5's own example, *"the SHA-256 form of
+    #   an Ed25519 key"*. This really is *"a peer-id in a form §1.5 does not
+    #   admit"*: a known algorithm, spelled wrong. **Refused here.**
+    # * an **unallocated** `key_type` — which is not a peer-id in any form,
+    #   admitted or otherwise. §5.4's own `is_peer_id` **shape** check above
+    #   (length ≥ 46, Base58 alphabet) is what governs those, and §1.4's
+    #   universal address space *depends* on it: a peer-id slot this peer has
+    #   never met is addressable by shape alone, because nothing local can
+    #   decide whether a stranger's identifier is real.
+    #
+    # ⚠ The first draft here fired on **both**, following §5.4's pseudocode
+    # guard literally (*"decodes and not `is_canonical_peer_id`"*). Since
+    # `decode_peer_id` is deliberately form-agnostic and accepts any ≥2-byte
+    # Base58 string, that reading refuses **every first segment that is not a
+    # canonical peer-id of an allocated algorithm** — and the cohort's own
+    # check set addresses foreign namespaces with **synthetic** peer-ids.
+    # Measured on `validate-complete.sh python`: 8 failures, including
+    # `universal_address_space.foreign_namespace_publish_lands_at_absolute_path`
+    # (*"universal address space not addressable"*) and
+    # `serving_mode.multi_peer_publish_via_tree_put`, plus a **code
+    # regression** on `authz.dispatch_inbound_foreign_namespace_refused`,
+    # which wants `invalid_request` at canonicalization and got `invalid_path`
+    # from this arm firing first.
+    #
+    # The narrow reading keeps every security property `.21` is for — the
+    # second spelling of a real key is still refused, in a path exactly as in
+    # a `peer_id` field — and leaves the address space addressable.
+    from entity_core.crypto.identity import (
+        canonical_hash_type,
+        decode_peer_id,
+    )
+
+    try:
+        key_type, hash_type, digest = decode_peer_id(segments[0])
+    except Exception:
+        return None
+    if not digest:
+        return None
+    canonical = canonical_hash_type(key_type)
+    if canonical is None:
+        # Unallocated `key_type`: not a peer-id of any algorithm this version
+        # knows, so there is no "admitted form" to have departed from. The
+        # shape check above is its gate.
+        return None
+    if hash_type != canonical:
+        return (
+            f"non-canonical peer_id segment: {segments[0][:20]}... — "
+            f"key_type {key_type:#x} admits only hash_type {canonical:#x} "
+            f"and this carries {hash_type:#x}; §1.5 admits one form per "
+            "key_type and a value decoding with any other is not a peer-id "
+            "(0.8.3.21)"
+        )
+
     return None
 
 

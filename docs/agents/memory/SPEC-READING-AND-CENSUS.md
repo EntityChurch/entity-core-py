@@ -10,6 +10,91 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⛔⭐ **A PSEUDOCODE GUARD CAN BE WIDER THAN THE SENTENCE ABOVE IT, AND THE COROLLARY IS THAT
+  THE CORPUS BECOMES NON-CONFORMANT INPUT.** *2026-10-02, `SA-PY-69`.*
+  §5.4's `0.8.3.21` arm reads *"a segment that decodes as a peer-id **in a form §1.5 does not
+  admit** names no peer"* — and its pseudocode guard is
+  `decode_peer_id(...) decodes and not is_canonical_peer_id(...)`. Those are not the same
+  predicate. `is_canonical_peer_id` is false for **two** inputs: an *allocated* `key_type` in a
+  non-canonical form (the sentence's case, §1.5's own example), **and** an *unallocated*
+  `key_type`, which is not a peer-id in any form and so has no *"form §1.5 does not admit"* to
+  be in. §7.4's `decode_peer_id` is deliberately form-agnostic — *"it does NOT check the
+  form"* — and accepts any ≥2-byte Base58 string.
+  So the literal guard refuses **every first path segment that is not a canonical peer-id of an
+  allocated algorithm**, which is every peer-id a peer has never met — and §1.4's universal
+  address space is precisely the case where no local fact can decide whether a stranger's
+  identifier is real. Cost: 8 conformance failures, including a code regression.
+  ⭐ **THE SIGNAL TO READ IT THE OTHER WAY WAS THE CORPUS ITSELF.** The check set addresses
+  foreign namespaces with **synthetic** peer-ids and says so in its own text (*"a synthetic
+  foreign namespace"*). **When a reading makes the cohort's own fixtures non-conformant, suspect
+  the reading, not the fixtures** — the corpus encodes rulings a sentence may have lost.
+  **The reading discipline:** implement the **sentence**, then check the pseudocode agrees; where
+  it is wider, the gap is a filing. A pseudocode block is a transcription aid and the prose is
+  the rule.
+  **Enforcement point:** `tests/unit/test_v7_65_peer_canonicalization.py::TestTheScopeOfTheSection54PathArm`,
+  which uses the oracle's own synthetic peer-id verbatim and also pins that §1.5's example is
+  **still** refused — a narrowing that lost that would trade a conformance failure for the
+  defect `.21` exists to close.
+
+- ⭐ **A DISJUNCTIVE MUST WITH ONE UNIMPLEMENTABLE ARM MAKES EVERY SEAT INVENT A PROXY.**
+  *2026-10-02, `SA-PY-68`.*
+  `EXTENSION-NETWORK` §5.0 gates a `[MUST]` on the initiator having shown it serves *"by core's
+  inbound-dispatch signal, **or** by sending a `connect:ping` of its own"* — and core **§4.1
+  explicitly defers** the first: *"the signalling mechanism … is deferred — no reference impl
+  currently sends leg 3."* There is no field to read.
+  **So an implementer who takes the first arm seriously reaches for the nearest local proxy, and
+  a proxy is not a signal.** go gates on a §6.11 reentry binding; we tried the same and ours is
+  registered for **every** accepted connection, so the gate was vacuous. Two conformant peers
+  now reach different answers about the same counterpart **with no observable disagreement**.
+  **The reading discipline:** when a normative sentence offers two ways to satisfy it, **check
+  that both exist** before picking one — and if one is deferred upstream, implement the other
+  and *route the gap* rather than substituting something local that looks like it. A disjunction
+  is a place where a spec can be silently unimplementable in half.
+  **Enforcement point:** `docs/SPEC-AMBIGUITIES.md` `SA-PY-68`, plus the behavioural test that
+  caught the vacuity.
+
+- ⛔ **A RELAY SAYING "NOTHING YOU ASSERT BECOMES FALSE" IS A CLAIM TO RE-DERIVE, NOT TO
+  ABSORB — this one was wrong twice and cost six weeks.** *2026-10-02, arch's own correction.*
+  arch's `ROUTING-2026-09-16-h` told this cohort that `0.8.2.27`'s widened
+  `non_canonical_ecf` was *"optional new work"* and that existing behaviour was *"conformant and
+  unchanged."* **Both halves were wrong** (arch `2026-10-02-a` §3.1): §1.11 and ECF §9.2 have
+  required refusing **every** non-canonical encoding since `0.8.2.27` — non-minimal integers,
+  indefinite lengths, keys out of order, non-shortest floats, `undefined`. A decoder running
+  only a tag check admits all five others, and ours did, for six weeks, green.
+  arch's own note on how it happened: *"That packet's §1.1 read one test file and missed the
+  check below."*
+  **The lesson is not "distrust arch"** — they filed the correction themselves, unprompted.
+  It is that a packet asserting a **negative about your tree** (*nothing of yours becomes
+  false*) is the one kind of claim you cannot verify by reading the packet. **Census your own
+  surface against the spec section, not against the relay's summary of it.** Same shape as
+  `TRACKER-entity-core-go.md`'s *"the relay was faithful and its scope was still not ours."*
+
+- **"IMPLEMENTED IN THE DECLARATION, UNCHECKED IN THE HANDLER" IS A WHOLE CLASS, and §3.8-style
+  type declarations are where to look for it.** *2026-10-02, `0.8.3.22`.*
+  `ConnectHello` declared `timestamp: Uint` **required** — with the genuinely optional members
+  carrying `= None` beside it — since the type was written. The handler read
+  `params_data.get("timestamp", 0)`. So the declaration was right, the check was absent, and an
+  absent required field was answered `200` with a substituted value.
+  `.22` widens §4.7 step 4 for exactly this: *"§3.8's declarations define membership and the
+  members named here are illustrative; the connect handler owes this step at every §2.11
+  level."*
+  ⚠ **A DEFAULT on a required field is the worse of the two ways to be wrong about a MUST:** a
+  refusal is visible to the sender, a substituted value is visible to nobody, and the sender
+  learns it is conformant from a peer that is not checking.
+  **Where to grep:** a `.get(name, <default>)` on any field a type declaration marks required.
+  **Enforcement point:** `tests/integration/test_hello_timestamp_0_8_3_22.py`.
+
+- **A RULE CAN BE REQUIRED IN ONE DIRECTION AND FORBIDDEN IN THE OTHER — read both halves
+  before implementing either.** *2026-10-02, `0.8.3.22` `hello.timestamp`.*
+  §4.7 step 4 requires refusing an absent or non-uint `timestamp`. §4.6 **forbids** refusing a
+  hello *for the timestamp's value*, including for clock skew, and says it is not an
+  anti-replay input. Implementing only the first invites a skew window; implementing only the
+  second leaves the field unchecked.
+  The second half is enforced by **absence**, which is untestable unless you say so: the tests
+  drive epoch, uint64 max, year 2100, and a **decreasing** value across two connections — the
+  last being what separates *"I validate the type"* from *"I validate the clock"*. A responder
+  treating the field as freshness passes everything else.
+
 - **A validator can be complete, tested, corpus-backed — and never called on the path the rule
   governs; and the thing that hides it is that the rule reads as UNIMPLEMENTED rather than
   UNREACHED.** *Candidate, 2026-09-16 — fourth instance of the validator-vs-consumer law (§2.4

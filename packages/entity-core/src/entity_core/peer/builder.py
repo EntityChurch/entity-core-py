@@ -734,8 +734,11 @@ class PeerBuilder:
         Keepalive itself is MUST (§12.1) and always runs on pooled
         outbound connections; this only tunes the parameters (defaults
         per §2.3, exact values impl-defined per §12.4). The §A3 floor's
-        consumer latency contract: an idle-dead connection demotes within
-        ``interval_ms × max_missed + timeout_ms``.
+        consumer latency contract: an idle-dead connection reaches ``suspect``
+        within :func:`entity_core.peer.liveness.detection_bound_ms` — 150 s at
+        the defaults, corrected from the ``interval_ms × max_missed +
+        timeout_ms`` ≈ 100 s this docstring stated (`EXTENSION-NETWORK` §5.4.1,
+        1.15 ③; 1.11–1.14 carried the wrong arithmetic).
 
         Returns:
             Self for method chaining.

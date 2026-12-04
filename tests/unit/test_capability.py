@@ -21,6 +21,14 @@ from entity_core.capability.delegation import (
     ChainCollectStatus,
 )
 from entity_core.utils.ecf import ALG_ECFV1_SHA256
+from tests.peer_ids import fixture_peer_id
+
+#: §5.2's `local_peer_id`, which is also the default dispatch TARGET when a
+#: caller passes none. It was the string ``"peer123"`` — which decodes, is
+#: not canonical, and under §1.5 (0.8.3.21) therefore satisfies no grant. The
+#: tests below are about handler and operation scopes; the peer-id was never
+#: their subject, which is exactly why a placeholder survived here.
+_LOCAL_PEER = fixture_peer_id("capability-local-peer")
 
 # Test hash values (bytes format for V4)
 HASH_CLIENT = bytes([ALG_ECFV1_SHA256]) + b"client" + b"\x00" * 26  # 33 bytes
@@ -606,8 +614,8 @@ class TestHandlerScopeChecking:
                 {"handlers": {"include": ["system/tree"]}, "resources": {"include": ["*"]}, "operations": {"include": ["get"]}}
             ]
         }
-        assert check_handler_scope(cap_data, "system/tree", "get", "peer123")
-        assert not check_handler_scope(cap_data, "system/types", "get", "peer123")
+        assert check_handler_scope(cap_data, "system/tree", "get", _LOCAL_PEER)
+        assert not check_handler_scope(cap_data, "system/types", "get", _LOCAL_PEER)
 
     def test_handler_scope_matches_wildcard_handler(self):
         """Handler scope matches wildcard handler pattern."""
@@ -616,9 +624,9 @@ class TestHandlerScopeChecking:
                 {"handlers": {"include": ["system/*"]}, "resources": {"include": ["*"]}, "operations": {"include": ["get"]}}
             ]
         }
-        assert check_handler_scope(cap_data, "system/tree", "get", "peer123")
-        assert check_handler_scope(cap_data, "system/types", "get", "peer123")
-        assert not check_handler_scope(cap_data, "data/files", "get", "peer123")
+        assert check_handler_scope(cap_data, "system/tree", "get", _LOCAL_PEER)
+        assert check_handler_scope(cap_data, "system/types", "get", _LOCAL_PEER)
+        assert not check_handler_scope(cap_data, "data/files", "get", _LOCAL_PEER)
 
     def test_handler_scope_universal_wildcard(self):
         """Universal wildcard matches all handlers."""
@@ -627,8 +635,8 @@ class TestHandlerScopeChecking:
                 {"handlers": {"include": ["*"]}, "resources": {"include": ["*"]}, "operations": {"include": ["get"]}}
             ]
         }
-        assert check_handler_scope(cap_data, "system/tree", "get", "peer123")
-        assert check_handler_scope(cap_data, "data/files", "get", "peer123")
+        assert check_handler_scope(cap_data, "system/tree", "get", _LOCAL_PEER)
+        assert check_handler_scope(cap_data, "data/files", "get", _LOCAL_PEER)
 
     def test_handler_scope_checks_operations(self):
         """Handler scope requires matching operation."""
@@ -637,8 +645,8 @@ class TestHandlerScopeChecking:
                 {"handlers": {"include": ["system/tree"]}, "resources": {"include": ["*"]}, "operations": {"include": ["get"]}}
             ]
         }
-        assert check_handler_scope(cap_data, "system/tree", "get", "peer123")
-        assert not check_handler_scope(cap_data, "system/tree", "put", "peer123")
+        assert check_handler_scope(cap_data, "system/tree", "get", _LOCAL_PEER)
+        assert not check_handler_scope(cap_data, "system/tree", "put", _LOCAL_PEER)
 
     def test_handler_scope_multiple_grants(self):
         """Multiple grants with different handlers."""
@@ -648,9 +656,9 @@ class TestHandlerScopeChecking:
                 {"handlers": {"include": ["system/capabilities"]}, "resources": {"include": ["*"]}, "operations": {"include": ["execute"]}},
             ]
         }
-        assert check_handler_scope(cap_data, "system/tree", "get", "peer123")
-        assert check_handler_scope(cap_data, "system/capabilities", "execute", "peer123")
-        assert not check_handler_scope(cap_data, "system/tree", "execute", "peer123")
+        assert check_handler_scope(cap_data, "system/tree", "get", _LOCAL_PEER)
+        assert check_handler_scope(cap_data, "system/capabilities", "execute", _LOCAL_PEER)
+        assert not check_handler_scope(cap_data, "system/tree", "execute", _LOCAL_PEER)
 
 
 class TestPathPermissionWithHandlerFilter:
@@ -686,7 +694,7 @@ class TestPathPermissionWithHandlerFilter:
         }
         for absent in (None, ""):
             assert not check_path_permission(
-                cap_data, "get", "system/types/foo", "peer123",
+                cap_data, "get", "system/types/foo", _LOCAL_PEER,
                 handler_pattern=absent,
             ), (
                 f"an absent frame ({absent!r}) authorized a path. That is the "
@@ -704,7 +712,7 @@ class TestPathPermissionWithHandlerFilter:
             ]
         }
         assert check_path_permission(
-            cap_data, "get", "system/types/foo", "peer123",
+            cap_data, "get", "system/types/foo", _LOCAL_PEER,
             handler_pattern="system/tree",
         )
 
@@ -718,13 +726,13 @@ class TestPathPermissionWithHandlerFilter:
         }
         # With handler filter, only grants matching the handler are considered
         assert check_path_permission(
-            cap_data, "get", "system/types/foo", "peer123", handler_pattern="system/tree"
+            cap_data, "get", "system/types/foo", _LOCAL_PEER, handler_pattern="system/tree"
         )
         assert not check_path_permission(
-            cap_data, "get", "data/file", "peer123", handler_pattern="system/tree"
+            cap_data, "get", "data/file", _LOCAL_PEER, handler_pattern="system/tree"
         )
         assert check_path_permission(
-            cap_data, "get", "data/file", "peer123", handler_pattern="system/content"
+            cap_data, "get", "data/file", _LOCAL_PEER, handler_pattern="system/content"
         )
 
 
@@ -741,7 +749,7 @@ class TestOpenAccessCapResources:
         cap_data = {"grants": [g.to_dict() for g in grants]}
         # Local-namespace path under the granter peer.
         assert check_path_permission(
-            cap_data, "put", "system/anything/here", "peer123",
+            cap_data, "put", "system/anything/here", _LOCAL_PEER,
             handler_pattern="system/tree",
         )
 
@@ -756,7 +764,7 @@ class TestOpenAccessCapResources:
         assert check_path_permission(
             cap_data, "put",
             "/ephemeral_peer/system/signature/abcdef0123456789",
-            "peer123", handler_pattern="system/tree",
+            _LOCAL_PEER, handler_pattern="system/tree",
         )
 
     def test_full_access_grant_includes_peers_wildcard(self):
@@ -1102,7 +1110,10 @@ class TestMalformedResourcePatternFailClosed:
     grant simply does not cover the target -> clean DENY. Python diverged by
     raising ValueError inside canonicalize mid-check; this pins the fix."""
 
-    PEER = "QmZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"  # >=46-char peer_id
+    # Minted: under §1.5 (0.8.3.21) a placeholder is not a peer-id, so the
+    # dispatch-target predicate denies before the pattern arm under test is
+    # ever reached — and the DENY looks like the pass this test wants.
+    PEER = fixture_peer_id("capability-malformed-resource-pattern")
 
     def _cap(self, resource_include):
         return {

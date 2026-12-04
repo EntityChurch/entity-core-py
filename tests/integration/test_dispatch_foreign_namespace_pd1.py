@@ -50,11 +50,16 @@ import pytest
 from entity_core.capability.token import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
+from tests.peer_ids import fixture_peer_id
 
 #: Syntactic but unowned — 46 Base58 chars, the shape every implementation's
 #: `is_peer_id` accepts. Shared with `test_authz_peers_dimension.py` so the two
 #: files' rows stay comparable.
-FOREIGN = "1FZfarForeignPeerRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
+# §1.5 (0.8.3.21) — a minted foreign peer. The typed placeholder was
+# not a peer-id: it decodes to a non-canonical pair, so the dispatch
+# target predicate denied before the dimension under test was reached.
+
+FOREIGN = fixture_peer_id("dispatch-foreign-namespace-pd1")
 
 PORT = 19084
 

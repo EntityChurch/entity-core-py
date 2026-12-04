@@ -10,6 +10,74 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐ **THE `peers` EXCLUDE FAIL-OPEN CLOSED STRUCTURALLY, AND THE TRI-STATE WAS THE BUG.**
+  *2026-10-02, `0.8.3.21`.*
+  Every `peers` defect ruled since `0.8.2.29` came from one permission: §1.5 used to admit a
+  **second spelling** of an Ed25519 identity (its SHA-256 form). A hash-form spelling cannot be
+  turned back into the key, so every comparison against it needed a key lookup — and a lookup
+  that can fail needs a disposition **per position**, which is where the asymmetry lived: an
+  unresolvable `include` was dropped, an unresolvable `exclude` refused the grant. ⚠ **That
+  asymmetry IS the fail-open:** a non-canonical `exclude:[Y]` that could not be resolved carved
+  out *nothing*, so Y was admitted by a grant written to deny it.
+  `.21` deletes the permission, and with it all four canonicalization rules. What replaces them
+  is **two predicates and byte equality**:
+  - `peers_scope_readable(scope)` — a value that is neither `*` nor a peer-id makes the grant
+    satisfy **no** dispatch, **either position**. One disposition, fails closed in both.
+  - `is_canonical_peer_id(target)` — a comparand that is not a peer-id satisfies **no** grant.
+  **Do not reintroduce a tri-state.** go's note is right and worth keeping: *"the exclude
+  fail-open closes STRUCTURALLY under `.21`, not via a tri-state — there is no 'unresolvable
+  exclude admits the peer' path left."*
+  ⚠ **The target predicate is not redundant with the handshake refusal**, and §5.2 says why: on
+  §1.4's internal-dispatch class the target comes from a URI **a handler built**, which nothing
+  received and nothing validated. The handshake gate cannot see that target.
+  ⚠ **py's entire v7.65 §6 apparatus had NO production callers** — `canonicalize_peer_id`, a
+  `peer_canon` module with a `pending-canonicalization` state, lazy rewrite on first contact.
+  Only tests reached it, so the rule it carried was already dead code asserting itself. Deleted,
+  with an explicit tombstone in `crypto/identity.py` and a test that the import no longer
+  resolves — because *"we didn't add it back"* is what a later convenience helper erases.
+  **Enforcement point:** `grant_allows_peer` runs both predicates **before** the matcher, and
+  `tests/unit/test_v7_65_peer_canonicalization.py` asserts the deleted surface absent.
+
+- **AN AUTHORING GATE AND AN EVALUATION GATE ARE BOTH REQUIRED, AND THEY ANSWER DIFFERENT
+  PEOPLE.** *2026-10-02, `0.8.3.21` mint-side `peers`.*
+  The evaluation half (`peers_scope_readable`) is **mandatory**: a received capability is
+  signed, so a verifier meets values no local gate ever saw, and it is the half that closes the
+  fail-open. But a mint is *"the only moment the granter can be told"* — refused there, the
+  operator learns the handle they pasted is not a peer-id; minted and refused later, they hold a
+  signed token that silently authorizes nothing, and from the granter's side that is
+  indistinguishable from a working one.
+  Same two-layer shape as `_reject_unmatchable_scope` (§5.4 NEVER_MATCH) directly beside it,
+  for the same reason. ⚠ **Different code, though:** `unsupported_key_type`, not `invalid_path`
+  — a non-canonical peer-id is a key-type fact (§1.5 pins the code, §4.7 step 7 the order) and
+  the caller's remedy is a different identity string, not a different path.
+
+- **`/*/interior` IS AN EXCLUDE THAT CANNOT FIRE ON `handlers`, AND WORKS ON `resources` — the
+  dimension's VALUE SHAPE decides it.** *2026-10-02, Tranche A `L2-HAN-GX-Sinterior`.*
+  `matches_pattern`'s `/*/` arm requires a leading `/` on the **value**. A real
+  `handler_pattern` is `system/tree`, not `/{peer}/system/tree`. So a granter writing
+  `exclude: ["/*/system/tree"]` for *not the tree handler, in any namespace* gets an exclusion
+  that **never fires** — and `canonicalize` passes an already-absolute pattern through, so it is
+  **not** the `NEVER_MATCH` sentinel either and `0.8.2.21`'s unmatchable-exclude rule does not
+  reach it. The same operand on `resources` fires correctly, because resource paths really are
+  absolute after §5.5.
+  **Tagged unsure and routed, not decided** — it may be exactly what §5.4 intends, since
+  `handlers` values are patterns rather than addresses. But it is `0.8.2.21`'s fail-open *shape*
+  one dimension over, and that is worth a ruling rather than a local call.
+  **Enforcement point:** driven as a cell either way —
+  `tests/integration/test_tranche_a_l2_scope_cells.py`.
+
+- **BARE `*` IS PEER-SCOPED ON A PATH DIMENSION AND UNIVERSAL ON AN ID DIMENSION.**
+  *2026-10-02, Tranche A.* `resources: {include: ["*"]}` canonicalizes to `/{local}/*` — it does
+  **not** reach a foreign namespace. `operations: {include: ["*"]}` matches any value.
+  A peer that used one matcher for all three dimensions passes most cells and fails exactly
+  here, in the escalating direction: reading `*` as universal on `resources` authorizes another
+  peer's namespace, which is the §1.4 address-gate violation.
+  Same split, other direction: `/*/get` on `operations` is a **literal string** — §5.2 says *"an
+  id dimension canonicalized is a conformance defect"* — so it matches only an operation
+  literally so named, while `/*/data/file` on `resources` is a real peer-wildcard.
+  **Enforcement point:** `TestTheTwoDimensionKindsDoNotConverge`, which asserts the CONTRAST
+  rather than each cell, because the cells pass individually under a single-matcher peer.
+
 - **A guard is scoped by its CALL GRAPH, not by where it sits — and a comment describing the
   call graph as a design decision is what stops anyone reading it.** *Candidate, 2026-09-14 —
   0.8.2.24 N2 at four sites.* `NEVER_MATCH` is a §5.4 **path**-canonicalization sentinel, and

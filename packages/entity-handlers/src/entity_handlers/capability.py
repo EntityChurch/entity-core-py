@@ -39,6 +39,7 @@ from typing import Any
 
 from entity_core.capability.checking import unmatchable_scope_pattern
 from entity_core.capability.delegation import is_attenuated
+from entity_core.crypto.identity import is_canonical_peer_id
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
@@ -192,6 +193,68 @@ def _reject_unmatchable_scope(grants: Any) -> dict[str, Any] | None:
         "`include` it grants nothing. Refused at authoring, which is the only "
         "moment the granter can be told.",
     )
+
+
+def _reject_noncanonical_peers_scope(grants: Any) -> dict[str, Any] | None:
+    """§1.5 / §3.6 (0.8.3.21) — refuse a MINT whose `peers` value is no peer-id.
+
+    *"Implementations MUST NOT construct one and MUST refuse one wherever a
+    peer-id is presented: … in a `peers` value at mint (§3.6) the refusal is
+    `400 unsupported_key_type`."*
+
+    §3.6 rule 2: a `peers` IdScope value is a **flat peer-id** — a bare Base58
+    identifier or the wildcard ``*``, never a path — *in the one form §1.5
+    admits for its `key_type`*. The last clause is `.21`'s addition and it is
+    the whole of this gate.
+
+    .. rubric:: Why the AUTHORING half is separate from the evaluation half
+
+    This is the same two-layer shape as :func:`_reject_unmatchable_scope`
+    directly above, for the same reason, and the pairing is deliberate. The
+    evaluation half is ``checking.peers_scope_readable``, which makes a grant
+    carrying such a value satisfy nothing. That half is **mandatory** — a
+    received capability is signed, so a verifier meets values this gate never
+    saw, and it is the half that closes the fail-open.
+
+    But a mint is *"the only moment the granter can be told"*: refused here,
+    the operator learns the handle they pasted is not a peer-id. Minted and
+    refused later, they hold a signed token that silently authorizes nothing,
+    and the two readings are indistinguishable from the granter's side.
+
+    ⚠ **`unsupported_key_type`, not `invalid_path`.** The neighbouring gate
+    answers `invalid_path` because a NEVER_MATCH pattern is a *path* fact. A
+    non-canonical peer-id is a **key-type** fact — §1.5 pins the code and §4.7
+    step 7 pins the order — and the caller's remedy is a different identity
+    string, not a different path.
+    """
+    if not isinstance(grants, list):
+        return None
+    for grant in grants:
+        if not isinstance(grant, dict):
+            continue
+        peers_scope = grant.get("peers")
+        if not isinstance(peers_scope, dict):
+            continue
+        for position in ("include", "exclude"):
+            entry = peers_scope.get(position)
+            if not isinstance(entry, list):
+                continue
+            for value in entry:
+                if value == "*":
+                    continue
+                if isinstance(value, str) and is_canonical_peer_id(value):
+                    continue
+                return _error(
+                    400, "unsupported_key_type",
+                    f"grant `peers.{position}` value {value!r} is not a "
+                    "peer-id: §3.6 rule 2 admits `*` or a flat peer-id, and "
+                    "§1.5 admits exactly one `hash_type` per `key_type`, so a "
+                    "value decoding with any other — the SHA-256 form of an "
+                    "Ed25519 key, for instance — is not a peer-id at all "
+                    "(0.8.3.21). Refused at the mint, which is the only "
+                    "moment the granter can be told.",
+                )
+    return None
 
 
 #: `expires_at` is a `primitive/uint` on the wire, and every other
@@ -481,6 +544,30 @@ def _valid_peer_pattern(pattern: str) -> bool:
     # (varint(key_type) || varint(hash_type) || digest) with a recognized
     # key_type, recognized hash_type, and matching digest length.
     # Rejects arbitrary Base58 garbage per §2.4 MUST-validate.
+    #
+    # ⭐ **0.8.3.21 reaches this surface, and the cohort's check set is what
+    # settled it.** §1.5 says a peer-id must be refused *"wherever a peer-id
+    # is presented"* and then enumerates four surfaces, none of which is the
+    # §6.2 policy table — so we **held** when `entity-core-go` routed their
+    # fail-closed reading to arch for confirmation (their `-c` §3.1; their
+    # `-d` §2 offered *"hold your own decision … or match go's fail-closed
+    # choice"*).
+    #
+    # ⛔ Holding was wrong, and `validate-complete.sh python` said so:
+    # `policy_dual_form.poldf_configure_sha256_form_peer_pattern_rejected`
+    # **FAILED** — *"a SHA-256-form peer_pattern was accepted at configure; it
+    # MUST be refused 400 invalid_peer_pattern — the second peer-id spelling
+    # is gone (§1.5/§3.6)"*. The reading is already **in the check set**, which
+    # is the contract; an unruled packet and an asserted check are not the same
+    # weight of evidence, and we had only read the former.
+    #
+    # ⚠ **This is not py's `peer_hex` vs Base58 dual-form axis**, which is a
+    # different question (a content-hash hex form vs a peer-id form) and is
+    # untouched. The rule here is about the `hash_type` *inside* the Base58
+    # form. Note the function's own docstring above still calls the Base58
+    # branch an affordance *"typical for SHA-256-form peers"* — a rationale
+    # whose first half `.21` deletes, which is how this surface stayed
+    # unexamined.
     try:
         import base58
         raw = base58.b58decode(pattern)
@@ -494,6 +581,12 @@ def _valid_peer_pattern(pattern: str) -> bool:
     # Recognized key types: Ed25519 (0x01) for production; 0xFE
     # test/synthetic for PIM-5 length-agnostic decoder vectors.
     if key_type not in (0x01, 0xFE):
+        return False
+    # §1.5 (0.8.3.21) — ONE `hash_type` per `key_type`. A `peer_pattern` in
+    # the other form is not a peer-id, so it is not a valid pattern.
+    from entity_core.crypto.identity import canonical_hash_type
+
+    if hash_type != canonical_hash_type(key_type):
         return False
     if hash_type == 0x00:
         # identity-multihash: digest length is key-type-dependent.
@@ -529,6 +622,9 @@ async def _handle_request(
     unmatchable = _reject_unmatchable_scope(grants)
     if unmatchable is not None:
         return unmatchable
+    noncanonical_peer = _reject_noncanonical_peers_scope(grants)
+    if noncanonical_peer is not None:
+        return noncanonical_peer
 
     caller_cap = _caller_cap_data(ctx)
     if caller_cap is None:
@@ -637,6 +733,9 @@ async def _handle_delegate(
     unmatchable = _reject_unmatchable_scope(grants)
     if unmatchable is not None:
         return unmatchable
+    noncanonical_peer = _reject_noncanonical_peers_scope(grants)
+    if noncanonical_peer is not None:
+        return noncanonical_peer
 
     data = _params_data(params)
     parent_hash = data.get("parent")

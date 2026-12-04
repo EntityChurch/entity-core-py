@@ -10,6 +10,30 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⛔ **`make check` IS NOT GREEN AND HAS NOT BEEN — `make lint` fails with ~800 errors, and
+  `AGENTS.md` calls it "the green gate".** *2026-10-02, measured.*
+  Measured at the pre-work baseline `6165e83`: **827** ruff errors (`ruff check .`, the exact
+  command `make lint` runs). At `92c7b60` after the `0.8.3.23` build: **816** — this work
+  *reduced* it by 11, and it was already failing by 827 before anything was touched.
+  `make lint` exits 1, so **`make check` = lint + test exits 1**, so nobody can have been
+  running the gate `AGENTS.md` names as the one that gates a change.
+  The errors are the ordinary ruff selection the repo configures itself (`E,F,I,N,W,B,UP`) —
+  mostly `I001` import ordering, `F401` unused imports, `UP037` quoted annotations, `B904`
+  bare re-raise. Nothing structural; just never swept.
+  ⚠ **This is the "stale build-state claim" class `AGENTS.md` itself names** as the thing
+  conformance does not catch: *"It does not catch process drift, stale build-state claims,
+  unaccounted accumulation."* A doc sentence asserting a gate is green is exactly as reliable
+  as the last time someone ran it, and the whole repo has been citing `make test` (which **is**
+  green: `4955 passed, 58 skipped`) as though it were `make check`.
+  **The discipline while it is red:** a change cannot be gated on `make lint` passing, so gate
+  on **delta instead** — `ruff check <files you touched>` before and after, and keep the count
+  from rising. That is what this build did (zero net new errors across six commits), and it is
+  the only honest reading available until the backlog is swept.
+  **Owed:** either sweep it (`ruff check --fix .` handles ~620 of the 816 mechanically, and the
+  remainder are small) and make the claim true, or amend `AGENTS.md` to stop calling it green.
+  **Not done here** — an 800-error sweep is its own change with its own review, and burying it
+  inside a protocol build is how a diff becomes unreviewable.
+
 - **The Bash tool's working directory persists between calls, and a relative `rm -rf` is where
   that becomes destructive.** *Candidate, 2026-08-22 — cost: the entire `docs/` tree, recovered
   from git in one command because it was committed.* A `cd docs/status` inside one call was still

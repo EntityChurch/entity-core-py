@@ -10,6 +10,37 @@ Seven instances of one class: a fixed port held by something that is not the pee
 
 ---
 
+- ⛔ **EIGHTH INSTANCE, AND IT WAS NOT A LEFTOVER — IT WAS A CONCURRENT RUN BY ANOTHER SESSION.**
+  *2026-10-02.* `validate-complete.sh python` could not be run for the `0.8.3.23` report at all:
+  `ps aux | grep validate-complete` showed a **live `validate-complete.sh rust`** (`pid
+  3195421`, started 17:03, container `entity-pm-vc-c3195421`) and `9451` was held by its peer
+  (`pid 3211282`). The harness binds **fixed** HTTP-poll ports, so two runs collide — ours would
+  have corrupted their measurement and produced a meaningless one of our own.
+  **The pre-flight check is already written down in this file** (*"before running the validator,
+  check `ps aux | grep validate-complete` — the fixed ports mean a concurrent run by another
+  session collides"*) and running it is what turned a mystifying mid-run failure into a
+  scheduling fact. ⭐ **This is the entry doing its job**, which is worth recording as a win:
+  the cost was a deferred number, not an afternoon.
+  **What to do when it happens:** do **not** wait silently and do **not** report the local suite
+  as though it were the gate. State the debt in the packet (`ROUTING-2026-10-02-a` §2 does), say
+  which claims are therefore source-read only, and run it when the host is free.
+  ⚠ **And route the structural half:** the harness's fixed ports make the validator
+  **un-runnable concurrently by two seats on one host**, and the collision presents as a peer
+  defect rather than as contention. That is a cohort-level property of the harness, not of
+  anyone's peer.
+
+- **THE FIFTH INSTANCE IS STILL LIVE AND NOW HAS A COST — budget for two interop failures on
+  every full run.** *2026-10-02, re-confirmed.*
+  `tests/interop/test_type_parity.py` fails 2 rows against `127.0.0.1:9000`, held by
+  `entity-avalonia` (`pid 1523617`) — a real entity peer from the `entity-browser-rust` family
+  that answers the handshake and serves none of the core types. Verified pre-existing by
+  stashing the work and re-running: **identical failures on the clean tree.**
+  Recorded here already as deliberately-not-fixed (the obvious repair converts the regression
+  the test exists to catch into a skip). ⭐ **What this pass adds: do the stash-and-rerun before
+  attributing ANY interop failure to your diff**, and quote the result. It is two commands and
+  it is the difference between *"2 pre-existing, verified"* and a paragraph of speculation in a
+  report that another seat will act on.
+
 - **SEVENTH instance of the fixed-port class, and the port was chosen BY the documented rule —
   because the documented set is the VALIDATOR's, and this repo binds its own.** *2026-09-16.*
   The standing rule says: pick a debugging port **below 32 768** (outside the ephemeral range)

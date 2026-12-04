@@ -1900,7 +1900,8 @@ def build_parser() -> argparse.ArgumentParser:
     # interval,timeout,max_missed` triple, which forwards to the peer binary
     # as -keepalive-interval-ms / -keepalive-timeout-ms / -keepalive-max-missed
     # (Python --double-dash dialect per the Chunk D/E precedent). Compresses
-    # the §5.4 liveness escalation from the ~100s spec-default envelope to
+    # the §5.4 liveness escalation from the 150 s spec-default envelope
+    # (EXTENSION-NETWORK §5.4.1, corrected from ~100 s at 1.15 ③) to
     # seconds so validate-peer's reconnect anchor is observable fast against a
     # Python peer. Keepalive itself is MUST (§12.1) and always runs; these only
     # tune parameters. Any omitted field keeps its §2.3 spec default.

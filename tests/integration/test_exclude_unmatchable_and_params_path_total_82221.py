@@ -74,6 +74,7 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.peer_ids import fixture_peer_id
 
 #: 46 Base58 characters. The alphabet excludes ``0 O I l``, and the first
 #: draft of this constant spelled *"Exclude"* — whose lowercase ``l`` is not a
@@ -82,7 +83,10 @@ from entity_core.storage.emit import EmitContext
 #: by :func:`test_the_fixture_peer_id_is_one_a_peer_could_actually_hold`,
 #: because a fixture peer id is a claim about the production write path and it
 #: is the one claim in a test nobody re-checks.
-PEER = "2KTestUnmatchabeExcPeerJdaaaaaaaaaaaaaaaaaaaaa"
+# §1.5 (0.8.3.21) — minted, not typed: a fabricated Base58 string decodes,
+# so `is_canonical_peer_id` judges its form and refuses it, and the path /
+# scope-readability / dispatch-target gates then deny. See tests/peer_ids.py.
+PEER = fixture_peer_id("exclude-unmatchable-params-path")
 
 #: The three forms ``canonicalize`` maps to the sentinel (§5.4). Reserved
 #: directory-relative prefixes and the ambiguous bare peer wildcard.

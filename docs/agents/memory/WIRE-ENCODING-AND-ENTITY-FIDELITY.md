@@ -10,6 +10,74 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⛔ **MOVING A VALIDATOR ONTO THE RECEIVE PATH MADE IT A REMOTE DoS — a recursive walk over
+  caller-controlled nesting.** *2026-10-02, `0.8.3.23` / ECF 1.10.*
+  `conformance/strict.py` is a complete six-arm canonical-ECF validator and had exactly one
+  caller for its whole life: the conformance **emitter**, reading fixtures off disk. `.23` makes
+  a non-canonical encoding **anywhere in a frame** a `400 non_canonical_ecf`, so the validator
+  moved to the raw frame bytes at the receive boundary — where **the sender picks the nesting
+  depth**.
+  Measured: a 20 000-deep nest is **~20 KB on the wire** and raises `RecursionError`, which is
+  not one of the walker's exception types — so it propagates out of `admit_decoded_frame`,
+  **past the §4.11 refusal path**, and kills the connection with no coded frame. A remote DoS
+  introduced *by the fix for a different remote DoS* (the `.19` byte-fidelity crash).
+  ⚠ **`utils/ecf.py::_attach_raw_entity_data` already carried the lesson in a comment** — *"a
+  frame's nesting depth is caller-controlled, so recursion here is a stack-overflow surface a
+  remote peer picks the depth of"* — and it did not transfer, because the hazard is a property
+  of **the input's provenance**, not of the module. **When a helper changes callers, re-ask every
+  question its old caller answered for it.** A fixture reader and a wire reader are different
+  threat models wearing the same signature.
+  **Enforcement point:** `tests/integration/test_whole_frame_canonical_ecf_0_8_3_23.py::TestTheWalkerIsNotItselfADoS`
+  — in-process depth plus a deep frame over the wire that must get a **coded** answer, and the
+  peer must still answer afterwards.
+
+- ⭐ **A RECEIVE-PATH VALIDATOR MUST NEVER REFUSE ITS OWN ENCODER'S OUTPUT, and at this seat the
+  two are one import apart.** *2026-10-02.*
+  py's ECF emit deliberately uses cbor2's **pure-Python** encoder because the **C extension
+  violates RFC 8949 Rule 4** at |x| ≥ 2**15. Measured for `32768.0`: ours emits `f9 7800`
+  (2-byte half), the C extension emits `fa 47000000` (4-byte single) — and the new
+  receive-boundary check **refuses the C extension's output**. So a future "performance fix"
+  swapping the encoder back would make this peer **refuse its own frames**, presenting as an
+  interop failure against whichever counterpart sent the shape first.
+  `entity-core-go` named this as the one guard to add (`ROUTING-2026-10-02-d` §2: *"it can never
+  reject a frame our own encoder produced"*).
+  ⭐ **This also closes out `AGENTS.md`'s "native anti-pattern candidate" line:** the cbor2
+  float16 Rule-4 gap is real, it is the C extension's, py does not use it for emit, and there is
+  now a fixture **on** the divergent value rather than near it.
+  **Enforcement point:** `TestOurOwnFramesAreAdmissible` — hand-picked shapes **and** every
+  declared type entity, because one float inside one type definition is enough.
+
+- **MALFORMED AND NON-CANONICAL ARE DIFFERENT ANSWERS, so a byte validator on the hot path
+  needs two exception types.** *2026-10-02.*
+  §4.11 partitions the input: bytes that do **not** decode are `400 invalid_request` (arm a1);
+  bytes that **do** decode and are not canonical are `400 non_canonical_ecf`. A single
+  all-or-nothing `is_canonical_ecf(data) -> bool` cannot serve the receive boundary, because its
+  `False` covers truncation as well as a tag — and answering *"re-encode without the tag"* about
+  bytes that are actually cut short sends an honest caller to the wrong layer.
+  `canonical_ecf_violation()` reports **canonical-form members only** and is deliberately silent
+  on well-formedness, keeping `cbor2` the single authority (it has already accepted the payload
+  by then). `is_canonical_ecf` keeps the old contract for the emitter, which asks a different
+  question.
+  ⚠ The ORDER also matters and is a ruling in both directions: the canonical check runs
+  **before** the non-map arm, so a non-canonical non-envelope names its encoding rather than its
+  shape. Reversed, every member reads `invalid_request` — DR-3's own defect from the far side.
+  **Enforcement point:** `TestTheA1PartitionStillHolds`.
+
+- **A CODED REFUSAL THE CALLER CANNOT CORRELATE IS A DROP WEARING A FRAME.** *2026-10-02.*
+  `_send_decode_refusal` set `request_id = ""` for every `FramingError` — correct while they all
+  meant *the bytes did not parse*, because a truncated frame has no readable id. `.23` adds a
+  member whose frame **decoded**, so §5.2a's *"correlated by `request_id` where the id is
+  available"* is satisfied and dropping it is not.
+  Measured: the caller got a **`TimeoutError`**, not a `400`, while the peer logged
+  `unmatched EXECUTE_RESPONSE request_id=''`. §4.11's *"a drop blocks the caller to its own
+  §6.11(c) deadline"* reached **through a coded frame that really was sent**.
+  The seam now reads `getattr(exc, "request_id", None)` so *"does this cause know its id"*
+  belongs to each exception class rather than to a list maintained at the seam; one
+  `_correlation_id` derivation serves both refusal paths.
+  ⚠ **A status-only check set cannot see this** — a vector asserting *"non-canonical frame →
+  400 non_canonical_ecf"* passes either way if the prober reads the socket rather than
+  correlating. Routed to conformance as a check-set row.
+
 - **§1.8's "store the original bytes" is a DECODER requirement here, and in a language where
   the decoder hands back a native value it is the only place it can live.** *Candidate,
   2026-10-01 — one defect, 842 cascaded FAILs on the cohort gate, found by `entity-core-go`'s

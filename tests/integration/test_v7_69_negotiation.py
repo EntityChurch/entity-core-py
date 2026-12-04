@@ -69,6 +69,8 @@ def _hello_params(
         "peer_id": keypair.peer_id,
         "nonce": b"\x01" * 32,
         "protocols": list(ADVERTISED_PROTOCOLS),
+        # §3.8 requires `timestamp`; §4.6 forbids refusing a hello for its
+        # VALUE — `Uint(0)` is the epoch and is accepted, which is the point.
         "timestamp": Uint(0),
     }
     if hash_formats is not None:
