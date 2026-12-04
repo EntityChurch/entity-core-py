@@ -603,6 +603,63 @@ async def test_terminal_hop_delivers_when_session_live(peer):
 
 
 @pytest.mark.asyncio
+async def test_a_declared_inbox_makes_the_terminal_hop_a_receive_and_never_the_raw_frame(peer):
+    """RELAY v1.6 §3.1.1 [MUST]: with a declared `inbox`, the terminal hop is a
+    `system/inbox:receive` the relay authors — `params` the inner
+    `system/envelope` as it arrived, the same entity in `included` under
+    `envelope_inner`, the declared inbox (absolute) as the resource. The raw
+    hook above is the undeclared interim (SA-PY-143) and is NOT called.
+
+    The dispatcher is a recorder because this row pins the handler's wire
+    shape; what the real dispatcher and a real destination do with it is
+    `test_relay_terminal_hop_is_a_carried_receive.py`."""
+    from entity_core.handlers.context import ExecuteResult
+
+    dest_kp = Keypair.generate()
+    dest = dest_kp.peer_id
+    decl = make_inbox_relay(
+        relays=[{"relay": peer.peer_id, "namespace": dest, "priority": 1}],
+        inbox="system/inbox/relayed", carried_horizon_ms=3_600_000,
+    )
+    peer.emit_pathway.emit(inbox_relay_storage_path(dest), decl, EmitContext.bootstrap())
+    identity = create_identity_entity(dest_kp)
+    peer.content_store.put(identity)
+    sig = create_signature_entity(
+        dest_kp, target_hash=decl.compute_hash(),
+        signer_identity_hash=identity.compute_hash(),
+    )
+    peer.emit_pathway.emit(
+        invariant_signature_path(dest, decl.compute_hash()), sig, EmitContext.bootstrap(),
+    )
+    inner, inner_hash, included = _inner_entity()
+
+    raw: list[str] = []
+    sent: list[tuple] = []
+
+    async def _raw(destination, inner_entity):
+        raw.append(destination)
+        return True
+
+    async def _dispatch(uri, operation, params, *args, included=None, **kw):
+        sent.append((uri, operation, params, args[3], included))
+        return ExecuteResult(status=202, result={"type": "x", "data": {"admitted": True}})
+
+    ctx = _ctx(peer, included=included, relay_send=_raw)
+    ctx._execute_dispatcher = _dispatch
+    fr = make_forward_request(destination=dest, envelope_inner=inner_hash, ttl_hops=4, next_hop=dest)
+    h = peer.handlers.find_handler("system/relay")
+    res = await h("system/relay", "forward", {"data": fr.data}, ctx)
+    assert res["status"] == 200 and res["result"]["data"]["status"] == "forwarded", res
+    assert raw == [], "the raw frame was written with an inbox declared (v1.7)"
+    assert len(sent) == 1, sent
+    uri, operation, params, targets, carried = sent[0]
+    assert (uri, operation) == (f"entity://{dest}/system/inbox", "receive")
+    assert targets == [f"/{dest}/system/inbox/relayed"]
+    assert params is included[inner_hash]
+    assert carried == {inner_hash: included[inner_hash]}
+
+
+@pytest.mark.asyncio
 async def test_relay_deliver_inner_writes_raw_frame_verbatim(peer):
     # mp2 raw-frame carriage (§3.1.1 / §10.4): the terminal hop must write the
     # inner system/envelope's .data (the ECF {root, included}) VERBATIM — not

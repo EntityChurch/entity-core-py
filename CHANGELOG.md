@@ -90,6 +90,14 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   the peer held. The peer's own writes still admit what it holds. A tree write that copies a synced file to another
   path now needs the blob supplied or readable.
 
+**A relay's last hop is an inbox delivery it authors (EXTENSION-RELAY §3.1.1):**
+
+- **When the destination declares an inbox for relayed requests, the relay delivers the request as a
+  `system/inbox:receive` it authors**, under the grant the destination gave it, with the request's bytes unopened in
+  `included`. The destination then runs it by carried admission. It used to write the originator's request onto its
+  own session. A refusal is returned as that hop's answer and is never stored for later. A destination with no
+  declared inbox still gets the request directly.
+
 **A carried request deposited in an inbox is executed (EXTENSION-INBOX §3.2a):**
 
 - **A `system/inbox/carried` deposit is admitted and run as its author's request**, once, before the deadline its

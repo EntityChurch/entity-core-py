@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured with a fresh image, 2026-11-22 (the `6bd9be7f` freeze): `6565 passed, 81 skipped in
-188.80s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6584 passed`**.
+**Measured with a fresh image, 2026-11-23 (py `9b374e4`): `6694 passed, 81 skipped in
+183.93s`, exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6713 passed`**.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING

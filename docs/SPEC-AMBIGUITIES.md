@@ -31,6 +31,34 @@ deleting the thing.**
 
 ---
 
+## SA-PY-143 — RELAY v1.6 §3.1.1: the terminal hop to a destination that declares no `inbox` has no stated delivery
+
+**Status:** open, not yet routed. Built 2026-11-23 as go and rust built it.
+
+**The text.** §3.1.1 [MUST, v1.6]: the terminal hop is a `system/inbox:receive` the relay authors *"to the inbox path
+in the destination's inbox-relay declaration"*; v1.7: it *"does not write the originator's request onto its session to
+the destination"*. §3.5: an absent/null `inbox` means *"this peer accepts no relayed requests"*; §3.1.1: *"One that
+implements none receives none by it, and is reachable directly."* **Nothing says what the relay does when the
+destination is live and declares no inbox** — refuse (with what code?), fall back to Mode S, or deliver raw.
+
+**What go and rust do.** Both author the receive only when a verified declaration names an `inbox`, and otherwise keep
+the raw delivery of the inner envelope onto the session (go `ext/relay/relay.go` `handleForward`, its A-81: *"RELAY Part
+II (draft) makes the raw forward the only path; until it folds both stay"*; rust `core/peer/src/relay_forwarder.rs`
+`forward`, `carried_inbox: None`).
+
+**What we do meanwhile (`entity_handlers/relay.py` `_handle_forward` → `_deliver_carried` / `_deliver_terminal`).** The
+same split. Declared inbox: the receive, `params` the inner `system/envelope` as it arrived, the same entity in
+`included` under `envelope_inner`, `resource.targets` the declared inbox absolute in the destination's namespace (rust's
+form; go sends the declared path as written), uri `entity://{destination}/system/inbox`, under the grant the destination
+delivered on connect; an answered or local refusal is returned and nothing is stored; only a bodyless `502
+bad_gateway` (no session, no route — the held-session reentry rung included) takes §6.2.1. Undeclared: the raw frame,
+unchanged. Rows: `tests/integration/test_relay_terminal_hop_is_a_carried_receive.py`,
+`tests/integration/test_relay.py::test_a_declared_inbox_makes_the_terminal_hop_a_receive_and_never_the_raw_frame`.
+
+**Proposed edit.** One sentence in §3.1.1 naming the undeclared case. If raw delivery is to remain (core §4.2a lets a
+session verify a carried request on its own), say so and narrow v1.7's sentence to the declared case; if not, name the
+refusal's code. Also state the receive's `resource.targets` form (absolute or as declared), on which go and rust differ.
+
 ## SA-PY-142 — `-C` Am. 1: is an extension's full-access dispatch on a principal's behalf the peer's own act?
 
 **Status:** open, routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.2 (P-23a-5).

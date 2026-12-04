@@ -92,7 +92,8 @@ def _g_at_any_peer(
 
     ⚠ **Read `_g`'s warning first: omitting `peers` is the default and is
     what bounds every other entry in this file to the local peer.** This
-    constructor is its deliberate opposite and there is exactly one caller.
+    constructor is its deliberate opposite and there is exactly one handler
+    that calls it (`system/relay`, once per hop it authors).
 
     §3.6 names `peers: ["*"]` as the spelling for *"full cross-peer
     coverage"*, and §5.2 Dimension 4's own note says what the absent-field
@@ -336,7 +337,16 @@ _declare(
 )
 _declare(
     "system/relay",
-    own=[_g_at_any_peer(["system/relay"], ["forward"], ["/*/*"])],
+    own=[
+        _g_at_any_peer(["system/relay"], ["forward"], ["/*/*"]),
+        # RELAY v1.6 §3.1.1 — the terminal hop authors `system/inbox:receive`
+        # at the destination's declared inbox. go declares the same entry
+        # (`ext/relay/relay.go` Manifest InternalScope); the destination's
+        # grant, delivered on connect, answers WHERE (§3.5).
+        _g_at_any_peer(
+            ["system/inbox"], ["receive"], ["/*/system/inbox", "/*/system/inbox/*"],
+        ),
+    ],
     reason="⛔ **RELAY HAS TWO HOPS AND THIS ENTRY USED TO DESCRIBE ONE OF "
            "THEM.** It read *\"the terminal hop re-enters the destination's "
            "own inbound EXECUTE entrypoint; it authors nothing\"* — true, and "

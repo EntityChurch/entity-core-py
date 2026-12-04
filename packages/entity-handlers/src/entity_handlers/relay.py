@@ -950,7 +950,24 @@ async def _handle_forward(
 
     # Terminal hop: the chosen next hop is the destination itself (§3.1.1).
     if next == destination:
-        delivered = await _deliver_terminal(ctx, destination, envelope_inner)
+        # ⛔ **v1.6 §3.1.1 [MUST]: the destination's declared `inbox` decides
+        # the delivery's SHAPE** — a `system/inbox:receive` THIS relay
+        # authors there, carrying the inner envelope; the originator's request
+        # is never written onto this relay's session to the destination (v1.7).
+        # Read from the destination's signature-verified declaration (§3.5).
+        # A destination that declares no inbox keeps the raw delivery — the
+        # interim go (`ext/relay/relay.go` A-81) and rust (`relay_forwarder.rs`)
+        # both hold, logged here as SA-PY-143.
+        decl = _inbox_relay_declaration(ctx, destination)
+        inbox = decl.get("inbox") if decl else None
+        if isinstance(inbox, str) and inbox:
+            carried = await _deliver_carried(ctx, destination, envelope_inner, inbox)
+            if isinstance(carried, dict):
+                # A refusal of this hop is answered, and nothing is stored.
+                return carried
+            delivered = carried
+        else:
+            delivered = await _deliver_terminal(ctx, destination, envelope_inner)
         if delivered:
             return _ok(
                 FORWARD_RESULT_TYPE,
@@ -1139,10 +1156,96 @@ async def _handle_forward(
     )
 
 
+#: EXTENSION-INBOX §3.1 — the handler a terminal relay's carried delivery names.
+_INBOX_PATTERN = "system/inbox"
+_OP_RECEIVE = "receive"
+_ENVELOPE_TYPE = "system/envelope"
+
+
+async def _deliver_carried(
+    ctx: HandlerContext, destination: str, envelope_inner: bytes, inbox: str,
+) -> bool | dict[str, Any]:
+    """The v1.6 terminal hop (§3.1.1 [MUST]): a ``system/inbox:receive`` this
+    relay authors at the destination's declared ``inbox``, under the grant the
+    destination delivered when this relay connected (§3.5, core §4.4).
+
+    > *"The inner envelope's bytes travel unaltered in that request's
+    > `included` map, keyed by `envelope_inner`; the relay never decodes them."*
+
+    The wire shape is go's and rust's: ``params`` is the inner
+    ``system/envelope`` entity exactly as it arrived, the same entity rides in
+    ``included`` under ``envelope_inner``, and ``resource.targets`` is the
+    declared inbox, absolute in the destination's namespace (rust's form; a
+    peer-relative path is the destination's own). The relay reads the inner's
+    outer ``type`` only — the entity it holds — and never its ``data`` (§9).
+
+    Returns ``True`` when the destination admitted the deposit, ``False`` when
+    it is unreachable (→ §6.2.1 fallback, the caller's), and an error response
+    for every refusal: a refused hop is not an unreachable one (§3.1.1), so
+    nothing is stored. Every refusal of the receive is about this deposit
+    (§3.2a steps 1–4, or `403 capability_denied` for a relay the destination
+    granted nothing) — the inner request's own answer goes to its
+    ``deliver_to``, never back here.
+    """
+    inner = ctx.included.get(envelope_inner) if ctx.included else None
+    if not isinstance(inner, dict):
+        stored = ctx.emit_pathway.content_store.get(envelope_inner)
+        inner = stored.to_dict() if stored is not None else None
+    if not isinstance(inner, dict):
+        return _error(
+            400, "invalid_request",
+            "forward-request.envelope_inner is not in the included set (§9)",
+        )
+    if inner.get("type") != _ENVELOPE_TYPE:
+        return _error(
+            400, "invalid_request",
+            f"relay terminal hop: the inner entity is {inner.get('type')!r}, "
+            f"not a {_ENVELOPE_TYPE} (§3.1)",
+        )
+    if "content_hash" not in inner:
+        inner = {**inner, "content_hash": envelope_inner}
+    target = inbox if inbox.startswith("/") else f"/{destination}/{inbox}"
+    result = await ctx.execute(
+        f"entity://{destination}/{_INBOX_PATTERN}",
+        _OP_RECEIVE,
+        inner,
+        resource_targets=[target],
+        included={envelope_inner: inner},
+    )
+    if result.ok:
+        return True
+    if result.status == 502 and result.code == "bad_gateway" and result.result is None:
+        # A transport fact, bodyless: the destination has no live session and
+        # no dialable route (§6.2.1 — the held session is `_remote_execute`'s
+        # reentry rung, so a NAT'd destination reaches here only when it holds
+        # none).
+        return False
+    observed = (
+        f"the destination {destination} answered {result.status}"
+        if result.result is not None
+        else f"the receive to {destination} did not leave this peer (§1.4 PD-2)"
+    )
+    return _error(
+        result.status,
+        result.code or ("capability_denied" if result.status == 403 else "internal_error"),
+        f"{observed}; nothing is stored (RELAY §3.1.1: a refused hop is not an "
+        f"unreachable one): {result.error}",
+    )
+
+
 async def _deliver_terminal(
     ctx: HandlerContext, destination: str, envelope_inner: bytes
 ) -> bool:
-    """Terminal-hop delivery (§3.1.1): unwrap and dispatch the *bare inner
+    """The raw terminal hop, for a destination that declares no ``inbox``.
+
+    ⚠ **Not v1.6's terminal hop** — that is :func:`_deliver_carried`. §3.5
+    reads an absent ``inbox`` as *"this peer accepts no relayed requests"*;
+    go and rust both keep this raw delivery for it as an interim (a session
+    verifies a carried request on its own since core 0.8.3.27), and py keeps
+    it with them so a cohort destination that declares nothing still receives.
+    SA-PY-143.
+
+    Unwrap and dispatch the *bare inner
     envelope* to ``destination`` as a normal inbound EXECUTE — byte-identical
     to a direct connection (§9). The destination needs no RELAY extension to
     receive (required by §5.1: it verifies the inner signature + cap chain
