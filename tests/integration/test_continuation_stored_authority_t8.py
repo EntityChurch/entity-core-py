@@ -1,0 +1,619 @@
+"""T8 — a continuation's stored authority is verified, and its result
+deliver_token is bounded (go ``ROUTING-2026-11-06-b`` §3, classes 3 and 4).
+
+**Class 3** — EXTENSION-CONTINUATION §3.6 step 5, §4.2, §4.3. The stored
+``dispatch_capability`` is authority wielded long after the install request
+ends, so it is verified the way ``verify_request`` verifies a presented
+capability — chain, every link's signature, a root this peer recognizes,
+validity of every link and revocation of every link — at install (when the
+target is fixed and ours) **and at every advance** (forward, join, a
+fire-partial round). Before this, install ran only the §3.1a in-chain check
+(*"the writer is a granter somewhere"*) and the advance handed the stored
+cap's ``data`` to the local dispatcher, which runs scope alone: an installer
+holding nothing but ``install`` + ``advance`` stored a self-signed ``/*/*``
+cap naming itself as granter and reached a handler it holds no grant for.
+
+**Class 4** — §3.6a (v1.27 [MUST]). The result deliver_token is minted
+because a caller asked, so ``deliver_to`` is bounded by the installer's
+presented capability at install (``403 scope_exceeds_authority``), read per
+the X-12 frame rule (core §5.5a surface 4): what this peer mints in its own
+frame, the presented capability in its granter's. The token carries
+``expires_at`` no later than the dispatch window and is not minted once the
+window has ended.
+
+Every row is driven through a REAL peer's in-process dispatcher — a stub
+dispatcher cannot be evidence about what the dispatcher checks — and the
+oracle is the side effect: whether the target handler's write landed.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from entity_core.capability.revocation import write_revocation_marker
+from entity_core.crypto.identity import Keypair
+from entity_core.handlers.context import HandlerContext
+from entity_core.peer import PeerBuilder
+from entity_core.protocol.auth import (
+    create_identity_entity,
+    create_signature_entity,
+)
+from entity_core.protocol.delivery import DeliverySpec
+from entity_core.protocol.entity import Entity
+from entity_core.storage.emit import EmitContext
+from entity_core.utils.path import invariant_signature_path
+from entity_handlers.continuation import (
+    CONTINUATION_JOIN_TYPE,
+    CONTINUATION_TYPE,
+)
+
+HOUR_MS = 3_600_000
+
+
+# ---------------------------------------------------------------------------
+# Fixture construction
+# ---------------------------------------------------------------------------
+
+
+def _now() -> int:
+    return int(time.time() * 1000)
+
+
+def _peer() -> tuple[object, Keypair]:
+    kp = Keypair.generate()
+    peer = PeerBuilder().with_keypair(kp).with_all_handlers().build()
+    peer.content_store.put(create_identity_entity(kp))
+    return peer, kp
+
+
+def _id_hash(kp: Keypair) -> bytes:
+    return create_identity_entity(kp).compute_hash()
+
+
+def _cap(
+    signer: Keypair,
+    *,
+    grantee: bytes,
+    grants: list[dict],
+    parent: bytes | None = None,
+    created_at: int | None = None,
+    expires_at: int | None = None,
+) -> tuple[Entity, Entity]:
+    """A capability signed by its granter, ``signer``."""
+    data: dict = {
+        "grants": grants,
+        "granter": _id_hash(signer),
+        "grantee": grantee,
+        "created_at": created_at if created_at is not None else _now() - 1000,
+    }
+    if parent is not None:
+        data["parent"] = parent
+    if expires_at is not None:
+        data["expires_at"] = expires_at
+    cap = Entity(type="system/capability/token", data=data)
+    sig = create_signature_entity(signer, cap.compute_hash(), _id_hash(signer))
+    return cap, sig
+
+
+def _included(*entities: Entity) -> dict[bytes, dict]:
+    return {e.compute_hash(): e.to_dict() for e in entities}
+
+
+def _store_and_bind(peer, signer: Keypair, cap: Entity, sig: Entity) -> bytes:
+    """Put a link durably the way install would have kept it: the link and
+    the signer's identity in the store, the signature at its invariant
+    pointer. Used for the "stored anyway" rows, which bypass install."""
+    store = peer.content_store
+    cap_hash = store.put(cap)
+    store.put(create_identity_entity(signer))
+    sig_hash = store.put(sig)
+    path = invariant_signature_path(signer.peer_id, cap_hash)
+    peer.entity_tree.set(peer.entity_tree.normalize_uri(path), sig_hash)
+    return cap_hash
+
+
+def _tree_put_grant(host_peer_id: str, prefix: str = "data/t8/*") -> dict:
+    return {
+        "handlers": {"include": ["system/tree"]},
+        "resources": {"include": [f"/{host_peer_id}/{prefix}"]},
+        "operations": {"include": ["put"]},
+    }
+
+
+def _installer_cap(host: Keypair, installer: Keypair, extra: list[dict] | None = None) -> dict:
+    """What the installer PRESENTS: ``install`` + ``advance`` on the
+    continuation namespace and nothing else (plus ``extra``)."""
+    grants = [{
+        "handlers": {"include": ["system/continuation"]},
+        "resources": {"include": ["system/continuation/t8/*"]},
+        "operations": {"include": ["install", "advance"]},
+    }] + list(extra or [])
+    return {"grants": grants, "granter": _id_hash(host), "grantee": _id_hash(installer)}
+
+
+def _legit_chain(host: Keypair, installer: Keypair, *, root_expires_at: int | None = None,
+                 leaf_expires_at: int | None = None, leaf_grantee: bytes | None = None):
+    """§4.2's local shape: rooted at the host, the installer in-chain as the
+    leaf granter, granted to the host that will dispatch it."""
+    grant = _tree_put_grant(host.peer_id)
+    root, root_sig = _cap(host, grantee=_id_hash(installer), grants=[grant],
+                          expires_at=root_expires_at)
+    leaf, leaf_sig = _cap(installer, grantee=leaf_grantee or _id_hash(host), grants=[grant],
+                          parent=root.compute_hash(), expires_at=leaf_expires_at)
+    return root, root_sig, leaf, leaf_sig
+
+
+def _put_entity() -> dict:
+    return Entity(type="app/t8", data={"v": 1}).to_dict(include_hash=True)
+
+
+def _forward(cap_hash: bytes, **extra) -> dict:
+    data = {
+        "target": "system/tree",
+        "operation": "put",
+        "resource": {"targets": ["data/t8/out"]},
+        "params": {"entity": _put_entity()},
+        "dispatch_capability": cap_hash,
+    }
+    data.update(extra)
+    return data
+
+
+async def _install(peer, installer: Keypair, presented: dict, path: str, cont: dict,
+                   included: dict, typ: str = CONTINUATION_TYPE):
+    return await peer._dispatch_local_execute(
+        "system/continuation", "install", {"type": typ, "data": cont},
+        presented, None, None, [path],
+        propagated_caller_capability=presented,
+        propagated_author_identity_hash=_id_hash(installer),
+        included=included,
+    )
+
+
+def _trigger_cap(peer) -> dict:
+    """What the delivery that triggers the advance carries.
+
+    ⚠ **It covers the onward write, deliberately.** This peer's onward
+    dispatch still reads the TRIGGER's capability at the target handler's
+    §6.3 path check (§3.6b's *"the dispatch_capability is the caller
+    capability of the advance"* is not built here yet), so a trigger that
+    did not cover it would refuse every row below at the tree and no row
+    could tell a verified stored capability from an unverified one. With
+    the trigger covering it, the dispatcher's level-1 check — the one that
+    reads the STORED capability — is the only thing left between the
+    continuation and the write, which is the hole these rows are about."""
+    return {
+        "grants": [_tree_put_grant(peer.peer_id)],
+        "granter": _id_hash(peer.keypair),
+        "grantee": _id_hash(peer.keypair),
+    }
+
+
+async def _advance(peer, presented: dict, path: str, params: dict | None = None):
+    """A reactive advance (a delivery reaching the continuation): no
+    ``advance`` capability is asked of the trigger, and the continuation
+    dispatches under its stored one."""
+    return await peer._dispatch_local_execute(
+        "system/continuation", "advance", {"data": params or {}},
+        presented, None, None, [path],
+        propagated_caller_capability=_trigger_cap(peer),
+        reactive_trigger=True,
+    )
+
+
+def _landed(peer, path: str = "data/t8/out") -> bool:
+    return peer.entity_tree.get(peer.entity_tree.normalize_uri(path)) is not None
+
+
+def _bound(peer, path: str) -> bool:
+    return peer.entity_tree.get(peer.entity_tree.normalize_uri(path)) is not None
+
+
+def _bind_continuation(peer, path: str, data: dict, typ: str = CONTINUATION_TYPE) -> None:
+    peer.emit_pathway.emit(path, Entity(type=typ, data=data), EmitContext.bootstrap())
+
+
+def _self_authored_attack(installer: Keypair, host: Keypair):
+    """A root the installer signed itself, ``/*/*`` on every handler."""
+    return _cap(installer, grantee=_id_hash(host), grants=[{
+        "handlers": {"include": ["*"]},
+        "resources": {"include": ["/*/*"]},
+        "operations": {"include": ["*"]},
+    }])
+
+
+# ---------------------------------------------------------------------------
+# Class 3 — the stored dispatch_capability is verified
+# ---------------------------------------------------------------------------
+
+
+class TestTheStoredDispatchCapabilityIsVerified:
+
+    @pytest.mark.asyncio
+    async def test_d_a_locally_rooted_signed_live_chain_installs_and_advances(self):
+        """The positive control. Without it every refusal below would also
+        hold for a fixture that never dispatched anything."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer)
+        path = "system/continuation/t8/legit"
+
+        res = await _install(
+            peer, installer, _installer_cap(host, installer), path,
+            _forward(leaf.compute_hash(), remaining_executions=3),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+
+        adv = await _advance(peer, _installer_cap(host, installer), path)
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+        assert adv.result["data"]["dispatch_status"] == 200, adv.result
+        assert _landed(peer), "the legitimate dispatch did not reach system/tree"
+
+    @pytest.mark.asyncio
+    async def test_a_a_self_authored_root_is_refused_at_install(self):
+        """(a) The installer holds only install + advance, and stores a root it
+        signed itself. The §3.1a in-chain check passes — it IS a granter — so
+        only verification refuses it: its root is not this peer."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        attack, attack_sig = _self_authored_attack(installer, host)
+        path = "system/continuation/t8/attack"
+
+        res = await _install(
+            peer, installer, _installer_cap(host, installer), path,
+            _forward(attack.compute_hash(), remaining_executions=3),
+            _included(attack, attack_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code == "capability_denied", res.code
+        assert not _bound(peer, path), "a refused install bound the continuation"
+
+    @pytest.mark.asyncio
+    async def test_a_a_self_authored_root_stored_anyway_is_refused_at_advance(self):
+        """(a) again, reached without install: the advance verifies too, so a
+        continuation that got into the tree some other way still cannot wield
+        a capability this peer never conferred."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        attack, attack_sig = _self_authored_attack(installer, host)
+        cap_hash = _store_and_bind(peer, installer, attack, attack_sig)
+        path = "system/continuation/t8/attack-stored"
+        _bind_continuation(peer, path, _forward(cap_hash, remaining_executions=3))
+
+        adv = await _advance(peer, _installer_cap(host, installer), path)
+        assert not _landed(peer), (
+            "a self-authored /*/* capability reached system/tree:put — the "
+            "advance wielded authority this peer never conferred"
+        )
+        assert adv.result["data"]["dispatch_status"] == 403, adv.result
+
+    @pytest.mark.asyncio
+    async def test_b_a_capability_revoked_after_install_refuses_the_advance(self):
+        """(b) Valid at install, revoked after: the marker on ANY link — here
+        the root, an ancestor of what is stored — ends it."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer)
+        path = "system/continuation/t8/revoked"
+        presented = _installer_cap(host, installer)
+
+        res = await _install(
+            peer, installer, presented, path, _forward(leaf.compute_hash()),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+        assert (await _advance(peer, presented, path)).status == 200
+        assert _landed(peer), "control: the live chain did not dispatch"
+        peer.emit_pathway.delete(
+            peer.entity_tree.normalize_uri("data/t8/out"), EmitContext.bootstrap(),
+        )
+
+        write_revocation_marker(
+            peer.emit_pathway, root.compute_hash(), emit_ctx=EmitContext.bootstrap(),
+            revoked_at=_now(), revoked_by=_id_hash(host),
+            content_store=peer.content_store,
+        )
+        adv = await _advance(peer, presented, path)
+        assert not _landed(peer), "a revoked dispatch_capability still dispatched"
+        assert adv.result["data"]["dispatch_status"] == 403, adv.result
+
+    @pytest.mark.asyncio
+    async def test_c_an_expired_ancestor_under_a_leaf_with_no_expiry_is_refused(self):
+        """(c) The leaf names no end; its root ended an hour ago. Refused at
+        install and, stored anyway, at advance. (This shape is also a
+        widening — nil under finite, §5.6 — so the walk refuses it at the
+        leaf's attenuation before it reaches the root's interval; either
+        refusal is the conformant answer and neither dispatches.)"""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        past = _now() - HOUR_MS
+        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer, root_expires_at=past)
+        # The root's interval must be non-empty or it is a different refusal.
+        root = Entity(type=root.type, data={**root.data, "created_at": past - HOUR_MS})
+        root_sig = create_signature_entity(host, root.compute_hash(), _id_hash(host))
+        leaf = Entity(type=leaf.type, data={**leaf.data, "parent": root.compute_hash()})
+        leaf_sig = create_signature_entity(installer, leaf.compute_hash(), _id_hash(installer))
+        path = "system/continuation/t8/expired-ancestor"
+
+        res = await _install(
+            peer, installer, _installer_cap(host, installer), path, _forward(leaf.compute_hash()),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code in ("capability_denied", "capability_expired"), res.code
+        assert not _bound(peer, path)
+
+        _store_and_bind(peer, host, root, root_sig)
+        cap_hash = _store_and_bind(peer, installer, leaf, leaf_sig)
+        stored_path = "system/continuation/t8/expired-ancestor-stored"
+        _bind_continuation(peer, stored_path, _forward(cap_hash))
+        adv = await _advance(peer, _installer_cap(host, installer), stored_path)
+        assert not _landed(peer), "a chain with an expired ancestor dispatched"
+        assert adv.result["data"]["dispatch_status"] == 403, adv.result
+
+    @pytest.mark.asyncio
+    async def test_c_an_expired_chain_is_capability_expired(self):
+        """The validity step proper: every link ended, so the walk reaches the
+        interval check and answers with its own code — a refusal the
+        attenuation step cannot supply."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        past = _now() - HOUR_MS
+        root, root_sig = _cap(host, grantee=_id_hash(installer),
+                              grants=[_tree_put_grant(host.peer_id)],
+                              created_at=past - HOUR_MS, expires_at=past)
+        leaf, leaf_sig = _cap(installer, grantee=_id_hash(host),
+                              grants=[_tree_put_grant(host.peer_id)],
+                              parent=root.compute_hash(),
+                              created_at=past - HOUR_MS, expires_at=past)
+        path = "system/continuation/t8/expired"
+
+        res = await _install(
+            peer, installer, _installer_cap(host, installer), path, _forward(leaf.compute_hash()),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code == "capability_expired", res.code
+
+        _store_and_bind(peer, host, root, root_sig)
+        cap_hash = _store_and_bind(peer, installer, leaf, leaf_sig)
+        stored_path = "system/continuation/t8/expired-stored"
+        _bind_continuation(peer, stored_path, _forward(cap_hash))
+        adv = await _advance(peer, _installer_cap(host, installer), stored_path)
+        assert not _landed(peer)
+        assert adv.result["data"]["dispatch_status"] == 403, adv.result
+
+    @pytest.mark.asyncio
+    async def test_a_leaf_granted_to_the_installer_is_refused(self):
+        """§4.2 (iii): the dispatch_capability's grantee is the host that
+        dispatches it. A leaf granted back to the installer names a wielder
+        that never authors the deferred EXECUTE."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        root, root_sig, leaf, leaf_sig = _legit_chain(
+            host, installer, leaf_grantee=_id_hash(installer),
+        )
+        path = "system/continuation/t8/self-wielded"
+        res = await _install(
+            peer, installer, _installer_cap(host, installer), path, _forward(leaf.compute_hash()),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code == "capability_denied", res.code
+
+    @pytest.mark.asyncio
+    async def test_a_join_wielding_a_self_authored_root_does_not_dispatch(self):
+        """The join's terminal dispatch is an advance too."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        attack, attack_sig = _self_authored_attack(installer, host)
+        cap_hash = _store_and_bind(peer, installer, attack, attack_sig)
+        path = "system/continuation/t8/join-a"
+        join = _forward(cap_hash)
+        join.pop("params")
+        # The one slot is `entity`, so the assembled params ARE a tree put.
+        join.update({"expected": ["entity"], "received": {}})
+        _bind_continuation(peer, path, join, CONTINUATION_JOIN_TYPE)
+
+        adv = await _advance(peer, _installer_cap(host, installer), path,
+                             {"slot": "entity", "result": _put_entity()})
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+        assert not _landed(peer), "a join dispatched under a self-authored root"
+        assert adv.result["data"]["dispatch_status"] == 403, adv.result
+
+    @pytest.mark.asyncio
+    async def test_a_fire_partial_round_wielding_a_self_authored_root_does_not_dispatch(self):
+        """A deadline-driven partial round dispatches under the same stored
+        authority, so it is verified the same way."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        attack, attack_sig = _self_authored_attack(installer, host)
+        cap_hash = _store_and_bind(peer, installer, attack, attack_sig)
+        path = "system/continuation/t8/join-partial"
+        join = _forward(cap_hash)
+        join.pop("params")
+        join.update({
+            "expected": ["entity", "b"], "received": {"entity": _put_entity()},
+            "completion_deadline_ms": 1, "on_incomplete": "fire-partial",
+            "round_id": 0, "round_started_at_ms": _now() - 60_000,
+        })
+        _bind_continuation(peer, path, join, CONTINUATION_JOIN_TYPE)
+
+        await _advance(peer, _installer_cap(host, installer), path,
+                       {"slot": "b", "result": {"v": 2}})
+        assert not _landed(peer), "a fire-partial round dispatched under a self-authored root"
+
+
+# ---------------------------------------------------------------------------
+# Class 4 — the result deliver_token is bounded
+# ---------------------------------------------------------------------------
+
+
+def _receive_grant(resource: str) -> dict:
+    return {
+        "handlers": {"include": ["system/inbox"]},
+        "resources": {"include": [resource]},
+        "operations": {"include": ["receive"]},
+    }
+
+
+class TestTheResultDeliverTokenIsBounded:
+
+    async def _install_with_deliver_to(self, deliver_uri: str, presented_extra: list[dict],
+                                       *, presented_granter: Keypair | None = None):
+        peer, host = _peer()
+        installer = Keypair.generate()
+        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer)
+        presented = _installer_cap(host, installer, presented_extra)
+        if presented_granter is not None:
+            # X's leaf: its bare patterns name X's namespace, so the install
+            # grant names ours absolutely or the install itself is refused.
+            peer.content_store.put(create_identity_entity(presented_granter))
+            presented["granter"] = _id_hash(presented_granter)
+            presented["grants"][0]["resources"] = {
+                "include": [f"/{host.peer_id}/system/continuation/t8/*"],
+            }
+        path = "system/continuation/t8/deliver"
+        res = await _install(
+            peer, installer, presented, path,
+            _forward(leaf.compute_hash(),
+                     deliver_to={"uri": deliver_uri, "operation": "receive"}),
+            _included(root, root_sig, leaf, leaf_sig, create_identity_entity(installer)),
+        )
+        return peer, host, installer, presented, path, res
+
+    @pytest.mark.asyncio
+    async def test_a_deliver_to_beyond_the_installer_is_scope_exceeds_authority(self):
+        """go's driven case: ``receive`` on its own inbox only, ``deliver_to``
+        another inbox → 403, nothing installed."""
+        peer, _, _, _, path, res = await self._install_with_deliver_to(
+            "system/inbox/t8-other", [_receive_grant("system/inbox/t8-mine")],
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code == "scope_exceeds_authority", res.code
+        assert not _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_a_deliver_to_within_the_installer_installs(self):
+        """The control for the row above."""
+        peer, _, _, _, path, res = await self._install_with_deliver_to(
+            "system/inbox/t8-mine", [_receive_grant("system/inbox/t8-mine")],
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+        assert _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_x12_arm_a_a_foreign_leaf_does_not_cover_our_inbox(self):
+        """X-12 arm A: the presented leaf is X's, and its bare
+        ``system/inbox/*`` names X's namespace. A ``deliver_to`` in OURS is
+        not within it."""
+        foreign = Keypair.generate()
+        peer, host, _, _, path, res = await self._install_with_deliver_to(
+            "system/inbox/t8-x", [_receive_grant("system/inbox/*")],
+            presented_granter=foreign,
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code == "scope_exceeds_authority", res.code
+        assert not _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_x12_arm_b_a_foreign_leaf_covers_its_own_namespace(self):
+        """X-12 arm B: the same leaf covers a ``deliver_to`` in X's namespace."""
+        foreign = Keypair.generate()
+        peer, host, _, _, path, res = await self._install_with_deliver_to(
+            f"entity://{foreign.peer_id}/system/inbox/t8-x",
+            [_receive_grant("system/inbox/*")],
+            presented_granter=foreign,
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+        assert _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_the_delivery_runs_under_a_one_path_token_with_an_expiry(self):
+        """At advance the delivery's authority is the minted token — one
+        handler, one path, one operation, ``expires_at`` set — not the
+        continuation handler's own grant."""
+        peer, host, installer, presented, path, res = await self._install_with_deliver_to(
+            "system/inbox/t8-mine", [_receive_grant("system/inbox/t8-mine")],
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+
+        seen: list[tuple[str, dict]] = []
+        orig = peer._dispatch_local_execute
+
+        async def _spy(uri, operation, params, capability, *a, **k):
+            seen.append((operation, capability))
+            return await orig(uri, operation, params, capability, *a, **k)
+
+        peer._dispatch_local_execute = _spy
+        try:
+            adv = await orig(
+                "system/continuation", "advance", {"data": {}},
+                presented, None, None, [path],
+                propagated_caller_capability=_trigger_cap(peer),
+                reactive_trigger=True,
+            )
+        finally:
+            peer._dispatch_local_execute = orig
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+        receives = [cap for (op, cap) in seen if op == "receive"]
+        assert receives, f"no delivery was dispatched: {seen}"
+        token = receives[0]
+        assert token.get("grants") == [{
+            "handlers": {"include": ["system/inbox"]},
+            "resources": {"include": [f"/{host.peer_id}/system/inbox/t8-mine"]},
+            "operations": {"include": ["receive"]},
+        }], token
+        assert isinstance(token.get("expires_at"), int), token
+        assert token["expires_at"] > _now(), token
+
+
+class TestTheMintStopsAtTheWindow:
+    """§3.6a ``expires_at <= the continuation's own dispatch window``, and
+    §4.3: the dispatch_capability's TTL is that window."""
+
+    def _ctx(self) -> tuple[HandlerContext, Keypair]:
+        peer, host = _peer()
+        return HandlerContext(
+            local_peer_id=peer.peer_id, remote_peer_id=peer.peer_id,
+            handler_grant={}, caller_capability={}, emit_pathway=peer.emit_pathway,
+            keypair=host, handler_pattern_for=lambda p: "system/inbox",
+        ), host
+
+    def test_the_token_ends_with_the_window(self):
+        ctx, host = self._ctx()
+        end = _now() + 30_000
+        window, _ = _cap(host, grantee=_id_hash(host), grants=[], expires_at=end)
+        from entity_handlers.continuation import _mint_result_deliver_token
+
+        token = _mint_result_deliver_token(
+            ctx, DeliverySpec(uri="system/inbox/w", operation="receive"), window,
+        )
+        assert token is not None
+        assert token.data["expires_at"] <= end
+        assert token.data["grantee"] == _id_hash(host)
+
+    def test_no_token_is_minted_after_the_window_ends(self):
+        ctx, host = self._ctx()
+        past = _now() - 5_000
+        window, _ = _cap(host, grantee=_id_hash(host), grants=[],
+                         created_at=past - 5_000, expires_at=past)
+        from entity_handlers.continuation import _mint_result_deliver_token
+
+        assert _mint_result_deliver_token(
+            ctx, DeliverySpec(uri="system/inbox/w", operation="receive"), window,
+        ) is None
+
+    def test_an_unbounded_window_still_mints_a_bounded_token(self):
+        ctx, host = self._ctx()
+        window, _ = _cap(host, grantee=_id_hash(host), grants=[])
+        from entity_handlers.continuation import _mint_result_deliver_token
+
+        token = _mint_result_deliver_token(
+            ctx, DeliverySpec(uri="system/inbox/w", operation="receive"), window,
+        )
+        assert token is not None
+        assert isinstance(token.data.get("expires_at"), int)

@@ -6,3 +6,7 @@ dist/
 
 # Per-machine podman resource-cap overrides (not committed)
 caps.local.mk
+
+# Agent worktrees (Claude Code `isolation: worktree`). Each is a full checkout; a
+# tree-wide `git add -A` otherwise stages it as an embedded gitlink.
+.claude/worktrees/

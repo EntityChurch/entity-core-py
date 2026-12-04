@@ -56,6 +56,7 @@ way a party other than the peer stores a signature is
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -386,51 +387,16 @@ class KeepOutcome:
         return self.code is None
 
 
-def keep_signature(
-    signature: dict[str, Any] | Entity,
-    identity: dict[str, Any],
-    entity_tree: EntityTree,
-    content_store: ContentStore,
-    *,
-    is_held: Any,
-) -> KeepOutcome:
-    """`system/signature:keep` — C item 3c. The one way a signature is stored.
+def keep_request_defect(
+    signature: dict[str, Any] | Entity, identity: Any,
+) -> KeepOutcome | None:
+    """Check (1) of `keep` alone: the request against `keep-request`, and
+    `identity` against `system/peer` → ``invalid_params``; ``None`` if sound.
 
-    > *"`keep` stores a signature at its invariant pointer, and stores nothing
-    > that does not verify `[MUST]`."*
-
-    **It checks in this order, and answers the first that fails**, which is
-    itself a rule and not an implementation detail:
-
-    1. the request against `keep-request`, `identity` against `system/peer`
-       → ``invalid_params``;
-    2. `identity` is the identity `signer` names, in the floor shape
-       → ``signature_unverified``;
-    3. its `key_type` is one the peer verifies → ``unsupported_key_type``;
-    4. the bytes verify → ``signature_unverified``;
-    5. the peer holds the entity `target` names → ``target_not_held``.
-
-    ⚠ **Every check that reads only the request comes before the one that reads
-    the peer's state**, so only a caller already holding a genuine signature
-    over T learns whether this peer holds T. Checking *held* first is cheaper
-    and hands a caller with a junk signature a probe of the peer's tree.
-
-    ⛔ **`identity` is judged AS CARRIED** — its members as received, and the
-    `content_hash` of the `system/peer` entity whose `data` is that map. A
-    handler that decodes it into a fixed shape, drops a member it does not
-    model, rebuilds the two-member identity and hashes *that* gets `signer`,
-    and so accepts what a handler reading the map refuses. The identity it
-    would then store is not the one that arrived.
-
-    ``is_held(hash) -> bool`` answers *is this target held* — bound at a path,
-    or retained by an effect a specification declares. It is injected because
-    *held* is the peer's state and this function is the rule; and it must never
-    consult the `keep` request's own `included`, nor content-store presence,
-    whose collection timing is implementation-defined (§6.3) and would make two
-    conformant peers answer one request `200` and `404`.
+    Split out because a **remote** caller's `keep` interleaves its own checks
+    between this one and the rest (``POST-0.8.3.31-A`` §2.4): the resource,
+    then `signer` = `author`, come after it and before `signature_unverified`.
     """
-    from entity_core.crypto.identity import peer_id_from_identity_entity
-
     sig_dict = signature.to_dict() if isinstance(signature, Entity) else signature
     if not isinstance(sig_dict, dict):
         return KeepOutcome(False, None, "invalid_params", "`signature` is not an entity")
@@ -469,6 +435,67 @@ def keep_signature(
             False, None, "invalid_params", "`identity.key_type` is not a string",
         )
 
+    return None
+
+
+def keep_signature(
+    signature: dict[str, Any] | Entity,
+    identity: dict[str, Any],
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+    *,
+    is_held: Any,
+    may_reach: Callable[[], bool] | None = None,
+) -> KeepOutcome:
+    """`system/signature:keep` — C item 3c. The one way a signature is stored.
+
+    > *"`keep` stores a signature at its invariant pointer, and stores nothing
+    > that does not verify `[MUST]`."*
+
+    **It checks in this order, and answers the first that fails**, which is
+    itself a rule and not an implementation detail:
+
+    1. the request against `keep-request`, `identity` against `system/peer`
+       → ``invalid_params``;
+    2. `identity` is the identity `signer` names, in the floor shape
+       → ``signature_unverified``;
+    3. its `key_type` is one the peer verifies → ``unsupported_key_type``;
+    4. the bytes verify → ``signature_unverified``;
+    5. the peer holds the entity `target` names → ``target_not_held``.
+
+    ⚠ **Every check that reads only the request comes before the one that reads
+    the peer's state.** The order is right; the security claim that used to
+    sit here — *only a caller holding a genuine signature over T learns whether
+    the peer holds T* — **protects nothing**, because any key makes a genuine
+    signature over any hash (``POST-0.8.3.31-A`` §2.1). So for a REMOTE caller
+    the handler passes ``may_reach`` (step 4a: may this caller `get` P?) and an
+    ``is_held`` that answers only *bound at P*, and a 404 then tells the caller
+    only what `get P` already would. The peer's own `keep` passes neither.
+
+    ⛔ **`identity` is judged AS CARRIED** — its members as received, and the
+    `content_hash` of the `system/peer` entity whose `data` is that map. A
+    handler that decodes it into a fixed shape, drops a member it does not
+    model, rebuilds the two-member identity and hashes *that* gets `signer`,
+    and so accepts what a handler reading the map refuses. The identity it
+    would then store is not the one that arrived.
+
+    ``is_held(hash) -> bool`` answers *is this target held* — bound at a path,
+    or retained by an effect a specification declares. It is injected because
+    *held* is the peer's state and this function is the rule; and it must never
+    consult the `keep` request's own `included`, nor content-store presence,
+    whose collection timing is implementation-defined (§6.3) and would make two
+    conformant peers answer one request `200` and `404`.
+    """
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+
+    sig_dict = signature.to_dict() if isinstance(signature, Entity) else signature
+    defect = keep_request_defect(signature, identity)
+    if defect is not None:
+        return defect
+    sig_data = sig_dict["data"]
+    target = sig_data["target"]
+    signer = sig_data["signer"]
+
     # (2) `identity` is the identity `signer` names, judged AS CARRIED: the
     # hash of the `system/peer` entity whose `data` is this map, and exactly
     # the two floor members. A third member fails both halves.
@@ -506,6 +533,16 @@ def keep_signature(
         return KeepOutcome(
             False, None, "signature_unverified",
             "the signature does not verify over `target` under `identity`'s key",
+        )
+
+    # (4a) A REMOTE caller only (``POST-0.8.3.31-A`` §2.4, X-2): would a
+    # `system/tree:get` of P by this caller pass? It reads the capability, the
+    # tree's serve bound and P — never the peer's state — so it still comes
+    # before (5), and a 404 then tells the caller only what `get P` would.
+    if may_reach is not None and not may_reach():
+        return KeepOutcome(
+            False, None, "capability_denied",
+            "this caller may not `system/tree:get` the path it named",
         )
 
     # (5) and only now, the peer's own state.

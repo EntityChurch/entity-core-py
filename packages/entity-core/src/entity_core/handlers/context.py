@@ -231,6 +231,22 @@ class HandlerContext:
     #: resolves it to the own grant — which is `serve_bound`'s own default,
     #: not a permissive fallback.
     serve_bound_grants: list[dict[str, Any]] | None = None
+    #: Another handler's §6.3 serve bound, as dispatch would compute it for
+    #: that handler (`max_scope`, else its validated own grant), or ``None``
+    #: when it cannot be read. Injected by the dispatcher. ``POST-0.8.3.31-A``
+    #: DRAFT 2 §2.4: a remote `keep`'s reach check is `get P`'s, so it needs
+    #: **`system/tree`'s** bound — not the executing handler's, which is the
+    #: frame rule (*"the bound of the handler that owns `get`"*).
+    serve_bound_for: Callable[[str], dict[str, Any] | None] | None = None
+    #: The pattern of the handler that serves a path here (§6.6's
+    #: longest-prefix resolution), or ``None`` when none does. Injected by the
+    #: dispatcher. CONTINUATION §3.6a mints a result deliver_token naming
+    #: ``handler_of(deliver_to.uri)``, and the handler dimension is checked
+    #: against the RESOLVED pattern — a grant naming the request path instead
+    #: (`system/inbox/x` where the check compares `system/inbox`) verifies
+    #: nothing. ``None`` here means the mint cannot name its handler, and a
+    #: reader of it refuses rather than guesses.
+    handler_pattern_for: Callable[[str], str | None] | None = None
     tree_registry: TreeRegistry | None = None
     # V7.8 Inbox Extension fields
     deliver_to: DeliverySpec | None = None
@@ -407,6 +423,8 @@ class HandlerContext:
         status: int,
         result: Any,
         deliver_to: DeliverySpec | None = None,
+        *,
+        delivery_capability: dict[str, Any] | None = None,
     ) -> ExecuteResult:
         """Deliver async result to an inbox (v7.8 inbox extension).
 
@@ -424,6 +442,12 @@ class HandlerContext:
             status: HTTP-style status code (200=success, etc.).
             result: The operation result.
             deliver_to: Optional override for delivery destination.
+            delivery_capability: The authority for THIS delivery, when the
+                caller minted one for it (CONTINUATION §3.6a's result
+                deliver_token). It wins over both arms below: a continuation's
+                result delivery runs under the token minted for it, never
+                under the token of the request that triggered the advance
+                (§3.6b) and never under the serving handler's own grant.
 
         Returns:
             ExecuteResult from the inbox delivery.
@@ -482,7 +506,9 @@ class HandlerContext:
         # which is the in-process case: `system/continuation` delivers its own
         # results and declares the authority to do it.
         delivery_authority = self.handler_grant
-        if self.deliver_token:
+        if delivery_capability is not None:
+            delivery_authority = delivery_capability
+        elif self.deliver_token:
             carried = (self.included or {}).get(bytes(self.deliver_token))
             if carried is None:
                 stored = self.emit_pathway.content_store.get(
@@ -569,6 +595,43 @@ class HandlerContext:
         if self.serve_bound_grants is None:
             return self.handler_grant
         return {"grants": self.serve_bound_grants}
+
+    def caller_may_get(self, path: str) -> bool:
+        """Would a `system/tree:get` of ``path`` by this caller pass §6.3?
+
+        ``POST-0.8.3.31-A`` DRAFT 2 §2.4 (X-2): *"a `system/tree:get` of P by
+        this caller would pass `check_caller_path` (§6.3) — the presented
+        capability, its resources read in its granter's frame … and
+        `system/tree`'s serve bound."* So this is
+        :meth:`check_caller_permission` with two differences, both the point:
+        the handler frame is the literal ``system/tree``, and the ceiling is
+        **`system/tree`'s** serve bound rather than the executing handler's.
+
+        ⛔ **A bound that cannot be read refuses.** No resolver, no tree
+        handler, or a tree grant that does not validate is never *"no
+        ceiling"* — go built it that way and its three red-first arms are this
+        method's three ``False`` returns.
+        """
+        from entity_core.capability.checking import check_path_permission
+
+        if not check_path_permission(
+            self.caller_capability,
+            "get",
+            path,
+            self.local_peer_id,
+            handler_pattern="system/tree",
+            granter_peer_id=self.caller_capability_granter_peer_id,
+        ):
+            return False
+        if self.serve_bound_for is None:
+            return False
+        bound = self.serve_bound_for("system/tree")
+        if not bound:
+            return False
+        return check_path_permission(
+            bound, "get", path, self.local_peer_id,
+            handler_pattern="system/tree",
+        )
 
     def keep_signature(self, signature: Any, identity: Any) -> Any:
         """`system/signature:keep`, reached through the execution context.

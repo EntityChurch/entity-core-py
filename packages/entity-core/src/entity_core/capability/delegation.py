@@ -1436,6 +1436,55 @@ def is_attenuated(
     return AttenuationResult(valid=True)
 
 
+def mint_within_presented(
+    minted_grants: list[dict[str, Any]],
+    presented_grants: list[dict[str, Any]],
+    local_peer_id: str,
+    presented_frame: str | None,
+) -> AttenuationResult:
+    """§5.5a surface 4 (``POST-0.8.3.31-A`` X-12): a mint at a caller's request.
+
+    ``canon(new, local_peer_id) ⊆ canon(presented, granter(presented))`` —
+    **each side in the frame of the party that signs it.** What this peer is
+    about to mint is read in this peer's frame; the presented capability's
+    resources are read in its granter's. Handlers and the ``peers`` default
+    stay local on both sides, which :func:`grant_subset` already does.
+
+    ⛔ **Both single-frame readings escalate, and this seat had both.**
+    ``request`` read both sides locally, so a foreign leaf ``data/*`` (X's
+    namespace) covered a mint of ``data/*`` (ours) and refused the legitimate
+    ``/{X}/data/sub/*``. ``configure`` and ``register`` read both sides in the
+    caller's frame, so the same leaf covered a ``data/*`` entry that every
+    later handshake re-mints in OUR frame. go measured the second one at this
+    seat (``ROUTING-2026-11-06-d`` §2). One helper for every surface-4 site
+    is the fix's point: the defect was six sites each choosing a frame.
+
+    Args:
+        minted_grants: The grants this peer will sign.
+        presented_grants: The caller's presented capability's grants.
+        local_peer_id: This peer — the frame of what is minted.
+        presented_frame: The presented capability's granter frame
+            (:func:`~entity_core.capability.checking.granter_frame_peer_id`;
+            local for a multi-sig root or a capability this peer granted).
+            ``None`` or ``NEVER_MATCH`` — the granter does not resolve — is a
+            refusal, never a fallback to the local frame (A-41).
+    """
+    from entity_core.capability.checking import NEVER_MATCH
+
+    if not presented_frame or presented_frame == NEVER_MATCH:
+        return AttenuationResult(
+            valid=False,
+            error="the presented capability's granter frame does not resolve",
+        )
+    return is_attenuated(
+        {"data": {"grants": minted_grants}},
+        {"data": {"grants": presented_grants}},
+        local_peer_id,
+        child_granter_peer_id=local_peer_id,
+        parent_granter_peer_id=presented_frame,
+    )
+
+
 def grant_covered_by(
     child_grant: dict[str, Any],
     parent_grants: list[dict[str, Any]],

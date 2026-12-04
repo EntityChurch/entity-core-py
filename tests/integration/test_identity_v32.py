@@ -3286,3 +3286,86 @@ def test_unsupported_op_returns_501():
         "system/identity", "weld", {}, ctx.handler,
     ))
     assert result["status"] == 501
+
+
+class TestConfigureIsBoundedByItsCaller:
+    """I-2 — `configure` at a caller's request mints within the presented capability.
+
+    EXTENSION-IDENTITY §6.0a issue_local_caps (v3.11): *"`controller_grants`
+    MUST be ⊆ what the caller's presented capability covers, else 403
+    scope_exceeds_authority and no cap is issued."* This peer compared them
+    with nothing (arch's core audit, go ``ROUTING-2026-11-06-b`` §2 I-2), and
+    the subset is §5.5a surface 4's (X-12): the grants in this peer's frame,
+    the presented capability in its granter's.
+    """
+
+    @staticmethod
+    def _grant(resources: list[str]) -> dict:
+        return {
+            "handlers": {"include": ["system/tree"]},
+            "operations": {"include": ["get"]},
+            "resources": {"include": resources},
+        }
+
+    def _setup(self, seed: int):
+        ctx = _make_ctx()
+        q_kp, q_h = _make_signer(seed)
+        _bind_identity(ctx.pathway, q_kp)
+        quorum_id = _bind_quorum(ctx.pathway, [q_h], 1)
+        ctrl_kp, ctrl_h = _make_signer(seed + 1)
+        _bind_identity(ctx.pathway, ctrl_kp)
+        cert = make_attestation(
+            attesting=quorum_id, attested=ctrl_h,
+            properties={"kind": KIND_IDENTITY_CERT,
+                        "function": FUNCTION_CONTROLLER, "mode": MODE_PUBLIC},
+        )
+        _bootstrap(ctx.pathway, cert_public_path(cert.compute_hash()), cert)
+        _bind_signature(ctx.pathway, q_kp, q_h, cert.compute_hash())
+        return ctx, quorum_id, ctrl_h
+
+    def _configure(self, ctx, quorum_id, asked, presented, frame):
+        ctx.handler.caller_capability = {"grants": presented}
+        ctx.handler.caller_capability_granter_peer_id = frame
+        return _run(identity_handler(
+            "system/identity", "configure",
+            {"data": {"trusts_quorum": quorum_id, "controller_grants": asked}},
+            ctx.handler,
+        ))
+
+    def _cap_bound(self, ctx, ctrl_h) -> bool:
+        return ctx.pathway.entity_tree.get(ctx.pathway.entity_tree.normalize_uri(
+            f"system/capability/grants/identity/peer-to-controller/{ctrl_h.hex()}",
+        )) is not None
+
+    def test_beyond_the_presented_capability_is_403_and_issues_nothing(self):
+        ctx, quorum_id, ctrl_h = self._setup(7301)
+        local = ctx.keypair.peer_id
+        result = self._configure(
+            ctx, quorum_id, [self._grant(["/*/*"])], [self._grant(["app/*"])], local,
+        )
+        assert result["status"] == 403, result
+        assert result["result"]["data"]["code"] == "scope_exceeds_authority"
+        assert not self._cap_bound(ctx, ctrl_h)
+
+    def test_within_the_presented_capability_is_issued(self):
+        ctx, quorum_id, ctrl_h = self._setup(7311)
+        local = ctx.keypair.peer_id
+        result = self._configure(
+            ctx, quorum_id, [self._grant(["app/x/*"])], [self._grant(["app/*"])], local,
+        )
+        assert result["status"] == 200, result
+        assert self._cap_bound(ctx, ctrl_h)
+
+    def test_arm_a_a_foreign_leafs_data_star_does_not_cover_ours(self):
+        """X-12 arm A at IDENTITY: X's `data/*` read in X's frame is `/X/data/*`."""
+        ctx, quorum_id, ctrl_h = self._setup(7321)
+        x = Keypair.generate().peer_id
+        refused = self._configure(
+            ctx, quorum_id, [self._grant(["data/*"])], [self._grant(["data/*"])], x,
+        )
+        assert refused["status"] == 403, refused
+        assert not self._cap_bound(ctx, ctrl_h)
+        admitted = self._configure(
+            ctx, quorum_id, [self._grant([f"/{x}/data/*"])], [self._grant(["data/*"])], x,
+        )
+        assert admitted["status"] == 200, admitted

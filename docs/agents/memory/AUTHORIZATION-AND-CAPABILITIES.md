@@ -10,6 +10,23 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A REACH CHECK THAT REUSES `check_caller_permission` READS THE EXECUTING HANDLER'S
+  SERVE BOUND — SO IT ANSWERS "MAY THIS HANDLER SERVE IT", NOT "WOULD `get` SERVE IT".**
+  *Candidate, 2026-11-07 (T8, X-2). Enforcement point:
+  `tests/unit/test_x2_keep_answers_only_what_the_caller_could_read.py`
+  `test_the_bound_is_system_trees_not_the_executing_handlers`.*
+  DRAFT 2 makes a remote `keep`'s reach check *exactly* `get P`'s `check_caller_path`, serve
+  bound included — and the bound is **`system/tree`'s**, the handler that owns `get`.
+  `HandlerContext.check_caller_permission(op, path, handler_pattern=…)` lets you name the
+  handler frame and still uses `self.serve_bound`, the **signature** handler's. At a peer
+  whose tree bound is narrower than the signature handler's grant, that answers `200` where
+  `get` says `403`. **Use `HandlerContext.caller_may_get(path)`**, which asks the dispatcher
+  for the owner's bound through `serve_bound_for` and refuses when it cannot be read. ⚠ The
+  general shape: *a ceiling travels with the handler that owns the operation being imitated,
+  not with the handler doing the imitating.* The next extension that answers "could the
+  caller have read this?" needs the same method, not a second one.
+
+
 - ⭐⭐ **A CHAIN'S ROOT IS NOT AN AUTHORITY, AND IT TOOK THREE SEPARATE FINDINGS IN ONE ROUND
   TO STOP BEING ONE HERE.**
   *2026-11-04, companion items 55, 56 and 57. Enforcement points:

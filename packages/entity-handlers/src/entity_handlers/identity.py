@@ -48,6 +48,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from entity_core.capability.delegation import mint_within_presented
 from entity_core.capability.revocation import write_revocation_marker
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.auth import (
@@ -3064,6 +3065,16 @@ def _apply_post_validation_side_effects(
 # ---------------------------------------------------------------------------
 
 
+def _presented_capability(ctx: HandlerContext) -> dict[str, Any] | None:
+    """The caller's presented capability's `data`, or ``None`` for the peer's
+    own act — the same test `system/capability:configure` uses."""
+    cap = ctx.caller_capability
+    if not isinstance(cap, dict):
+        return None
+    data = cap.get("data") if isinstance(cap.get("data"), dict) else cap
+    return data if isinstance(data.get("grants"), list) else None
+
+
 async def handle_configure(
     ctx: HandlerContext, params: dict[str, Any],
 ) -> dict[str, Any]:
@@ -3160,6 +3171,36 @@ async def handle_configure(
     # the 403 census.
 
     # ----- Phase 4: issue_local_caps (PI-9 path + PI-10 signature) ----
+    # ⛔ **I-2 — bounded by the caller** (§6.0a issue_local_caps, v3.11; core
+    # §6.2 *Mints at a caller's request*). This minted `controller_grants`
+    # with no comparison at all, so any holder of `identity:configure` named
+    # what the peer signed to a controller. Arch's audit found it
+    # (``ROUTING-2026-11-06-d`` §1, relayed as go 11-06-b I-2). The subset is
+    # §5.5a surface 4's: the grants in OUR frame, the presented capability in
+    # its granter's (X-12). A configure with no presented capability is the
+    # peer's own act (§6.0f) and is not at a caller's request.
+    #
+    # ⚠ **Rule 1 only, as go builds it.** §6.0a also says the cap records the
+    # presented capability's hash *"as `parent`"* — text written before C-10
+    # renamed rule 3's link to `minted_under`, which core then refuses on any
+    # PRESENTED chain. The controller presents this cap, so either spelling
+    # breaks it: `parent` fails linkage (its granter is not the parent's
+    # grantee) and `minted_under` is 403 at every use. Whether rules 2 and 3
+    # reach an extension's bearer mint is arch's open question, not ours to
+    # settle here (SA-PY-119).
+    presented = _presented_capability(ctx)
+    if presented is not None:
+        bounded = mint_within_presented(
+            list(grants_raw), presented["grants"], ctx.local_peer_id,
+            ctx.caller_capability_granter_peer_id or ctx.local_peer_id,
+        )
+        if not bounded.valid:
+            return _error(
+                403, "scope_exceeds_authority",
+                "`controller_grants` exceed the caller's presented capability "
+                f"(§6.0a): {bounded.error}",
+            )
+
     # Register identity-resolved resolver against quorum extension before
     # cap issuance so any in-flight resolver lookups during emit see the
     # mode registered.

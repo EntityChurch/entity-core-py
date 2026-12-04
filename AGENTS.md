@@ -47,10 +47,10 @@ document version and it is *not* our release version — this line read `entity-
 
 **This repo's release version is its own. The protocol version is a different number and
 they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
-**0.8.2**; `dev` has since absorbed **0.8.3** through `0.8.3.29` plus the post-`0.8.3.30` C
-line (C **DRAFT 11**, D **DRAFT 4**), companion **DRAFT 18** — 16 closed the companion's
-scope, so 17 and 18 rule readings only — and the identity repair set's **§7**, so the next
-release entry names 0.8.3 and the two numbers are three release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
+**0.8.2**; `dev` has since absorbed **0.8.3** through the folded **`0.8.3.31`** (B, C, D and
+the companion, in eighteen extensions), `POST-0.8.3.31-A` **DRAFT 2**, and the identity
+repair set's **§7**, so the next release entry names 0.8.3 and the two numbers are three
+release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
 at the top of `CHANGELOG.md` — that section is the canonical statement and this is the pointer
 to it.
 
@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**326 entries** (measured 2026-11-05; `INDEX.md` carries the per-file counts and the command that
+**329 entries** (measured 2026-11-07; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-11-05 (DRAFT 18's cut): `6015 passed, 81 skipped in 144.11s`,
-exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6034 passed`**.
+**Measured on a warm image, 2026-11-07 (T8's cut): `6138 passed, 81 skipped in 212.10s`,
+exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6157 passed`**.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING

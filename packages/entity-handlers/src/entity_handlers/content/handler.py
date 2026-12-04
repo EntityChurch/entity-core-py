@@ -35,9 +35,13 @@ from typing import Any
 
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
-from entity_core.protocol.framing import MAX_MESSAGE_SIZE
-from entity_core.utils.ecf import Hash, ecf_encode
-
+from entity_core.protocol.framing import (
+    MAX_MESSAGE_SIZE,
+    HashValidationError,
+    validate_carried_content_hash,
+    validate_entity_hash,
+)
+from entity_core.utils.ecf import Hash, ecf_encode, get_hash_algorithm
 from entity_handlers._common import (
     error_response,
     normalize_hash,
@@ -433,44 +437,54 @@ async def _handle_ingest(
                 400, "invalid_params", "`envelope.included` must be a hash → entity map"
             )
 
-        ingested = 0
-        root_hash: Hash | None = None
-
-        # Root first — its hash is the operation's anchor.
+        # Admit the whole envelope BEFORE storing any of it, so a refused
+        # entry leaves nothing behind — not even an honest root beside it.
+        root_entity: Entity | None = None
         if root_dict is not None:
-            root_entity = _entity_from_dict(root_dict)
-            if root_entity is None:
-                return error_response(
-                    400, "invalid_params", "`envelope.root` is not a valid entity"
-                )
-            root_hash = root_entity.compute_hash()
-            store.put(root_entity)
-            _bind_namespace_presence(root_hash)
-            ingested += 1
+            root_entity, err = _admit_ingest_entity(
+                root_dict, "`envelope.root` is not a valid entity",
+            )
+            if err is not None:
+                return err
 
         # Included entries — hash-validate each against its key (§6.3
         # "Each included entity's content hash is verified against its
-        # key").
+        # key"). The key is compared against the hash COMPUTED from the
+        # entry's {type, data}: comparing it against the entry's own carried
+        # claim checked the caller against the caller (T8 row 7).
+        admitted: list[Entity] = []
         for raw_key, raw_entity in included_map.items():
             key = normalize_hash(raw_key)
             if key is None:
                 return error_response(
                     400, "hash_mismatch", "included key is not a valid hash"
                 )
-            entity = _entity_from_dict(raw_entity)
-            if entity is None:
-                return error_response(
-                    400, "invalid_params", "included value is not a valid entity"
-                )
-            computed = entity.compute_hash()
-            if computed != key:
+            entity, err = _admit_ingest_entity(
+                raw_entity, "included value is not a valid entity",
+                absent_hash_algorithm=get_hash_algorithm(key),
+            )
+            if err is not None:
+                return err
+            assert entity is not None
+            if entity.compute_hash() != key:
                 return error_response(
                     400,
                     "hash_mismatch",
                     "included entity hash does not match key",
                 )
+            admitted.append(entity)
+
+        ingested = 0
+        root_hash: Hash | None = None
+        if root_entity is not None:
+            root_hash = root_entity.compute_hash()
+            store.put(root_entity)
+            _bind_namespace_presence(root_hash)
+            ingested += 1
+        for entity in admitted:
+            h = entity.compute_hash()
             store.put(entity)
-            _bind_namespace_presence(computed)
+            _bind_namespace_presence(h)
             ingested += 1
 
         # F-CIMP-1 generalization — when `envelope.root` is
@@ -507,11 +521,12 @@ async def _handle_ingest(
         return error_response(
             400, "invalid_params", "`entity` must be a {type, data, ...} value"
         )
-    entity = _entity_from_dict(entity_payload)
-    if entity is None:
-        return error_response(
-            400, "invalid_params", "`entity` is not a valid entity"
-        )
+    entity, err = _admit_ingest_entity(
+        entity_payload, "`entity` is not a valid entity",
+    )
+    if err is not None:
+        return err
+    assert entity is not None
     entity_hash = entity.compute_hash()
     store.put(entity)
     _bind_namespace_presence(entity_hash)
@@ -527,23 +542,53 @@ async def _handle_ingest(
     }
 
 
-def _entity_from_dict(d: Any) -> Entity | None:
-    """Best-effort coercion of a ``{type, data, ...}`` dict into an
-    :class:`Entity`. Returns None on shape failure — the caller maps
-    None to a 400 error.
+def _admit_ingest_entity(
+    d: Any,
+    shape_error: str,
+    *,
+    absent_hash_algorithm: int | None = None,
+) -> tuple[Entity | None, dict[str, Any] | None]:
+    """Admit one ingested ``{type, data, ...}`` value — §1.8 item 1,
+    *validate, then trust*. Returns ``(entity, None)`` or ``(None, error)``.
 
-    The function is forgiving on incoming ``content_hash`` (V7 §1.8: we
-    trust validated hashes) but does not require it; recompute happens
-    on the verification path.
+    ⛔ **T8 row 7 — this was a coercion that trusted the claim.** It built
+    ``Entity(type, data, content_hash=d.get("content_hash"))`` with no
+    recompute and no type check, and :meth:`Entity.compute_hash` returns a
+    carried hash verbatim, so ingest stored arbitrary ``{type, data}`` under
+    any hash the caller named — and bound §6.4.2 presence for it — in all
+    three modes.
+
+    * **Carried hash** — ``tree:put``'s admission ladder (core §6.3), reused:
+      a value that never was a ``system/hash`` is ``400 invalid_request``, a
+      format this peer does not run is ``400 unsupported_content_hash_format``,
+      and one that disagrees with ``content_hash({type, data})`` is
+      ``400 hash_mismatch`` (§5.2a). Once it binds it is trusted verbatim and
+      unknown top-level fields are kept (``from_wire_dict``, §1.8 #5).
+    * **No carried hash** — computed, as CONTENT §6.3's ``content_hash(entity)``
+      is. Unlike ``tree:put`` this is not a refusal: §6.3 types the value as
+      ``core/entity`` and its algorithm hashes it. In ``included`` the key
+      names the format (``absent_hash_algorithm``).
     """
     if not isinstance(d, dict):
-        return None
+        return None, error_response(400, "invalid_params", shape_error)
     t = d.get("type")
     data = d.get("data")
     if not isinstance(t, str) or not isinstance(data, dict):
-        return None
-    content_hash = d.get("content_hash")
-    return Entity(type=t, data=data, content_hash=content_hash)
+        return None, error_response(400, "invalid_params", shape_error)
+    if d.get("content_hash") is None:
+        return Entity(type=t, data=data, hash_algorithm=absent_hash_algorithm), None
+    hash_error = validate_carried_content_hash(d)
+    if hash_error is not None:
+        return None, error_response(400, hash_error[0], hash_error[1])
+    try:
+        validate_entity_hash(d)
+    except HashValidationError as exc:
+        return None, error_response(
+            400, "hash_mismatch",
+            f"entity content_hash does not match its {{type, data}}: {exc}",
+        )
+    entity, _ = Entity.from_wire_dict(d)
+    return entity, None
 
 
 __all__ = [

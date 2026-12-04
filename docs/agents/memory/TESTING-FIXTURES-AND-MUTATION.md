@@ -10,6 +10,22 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐ **A DEFENCE GATED TWICE CANNOT BE MUTATION-CHECKED BY REMOVING ONE GATE — AND THE
+  SPEC'S OWN ROW SHAPE MAY NOT REACH THE GATE AT ALL.**
+  *Candidate, 2026-11-07 (T8, T-1b / E9). Enforcement point:
+  `tests/integration/test_companion_draft12_quorum.py`
+  `TestT1bARetiredSetCannotSignAsTheQuorum`, whose last row's docstring records both.*
+  DRAFT 2 §5 shapes E9's row so that only the walk's kind filter excludes the junk statement
+  (*"it attests U₂ … so it is excluded by the kind filter and not earlier by `attested`"*).
+  **At this seat it IS excluded earlier**: the walk draws candidates from statements attesting
+  Q, so mutating the filter left the row green. The seat-specific shape (attests Q, supersedes
+  U₂) was green under the mutation too — because `_set_in_effect` is kind-keyed as well.
+  **Only both gates removed turned it red.** So: (1) a cohort row's shape is written against
+  one seat's candidate source; re-derive which check it reaches *here*. (2) When a
+  single-gate mutation is inert, look for a second gate before concluding the row is
+  toothless — then say which mutation it holds against.
+
+
 - ⭐⭐ **A GATE KEYED TO A CALL SITE GOES RED ON A REFACTOR IT SHOULD NOT CARE ABOUT — AND A
   GATE THAT CRIES WOLF IS A GATE SOMEBODY DELETES.**
   *2026-11-05, `test_companion_draft13_quorum.py::test_the_merge_keeper_runs_with_no_suspension_point_before_it`.

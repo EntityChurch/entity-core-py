@@ -1162,13 +1162,28 @@ def walk_attesting_chain(
     Returns `[start, …, terminating_attestation]`, or ``None`` when no chain
     terminates within ``max_depth``.
 
-    ⚠ **The visited set is per-branch, not global.** A hash already on the
-    *current* path is a cycle and cuts that branch; a hash reached on an
-    abandoned branch must stay available, because two candidates can
-    legitimately share an ancestor and a global set would make the second
-    branch look cyclic. That distinction is the one a breadth-first rewrite of
-    this loses.
+    .. rubric:: The bound is a MUST, and it is the folded §5.1's (X-10′)
+
+    ``POST-0.8.3.31-A`` §3 / ATTESTATION §9.1: *"accepts a chain of at most
+    `max_depth` attestations, the starting one included … a 32-attestation
+    chain is accepted, a 33-attestation chain is not. An implementation MAY
+    lower `max_depth`, and MUST NOT raise it above 32."* So the depth cut
+    comes **before** the terminate test, as the pseudocode orders it.
+
+    ⛔ **This walk checked terminate first and accepted 33** — one step past
+    go, which is the split arch named (*"one 33-attestation chain splits the
+    cohort"*). A caller-supplied ``max_depth`` above 32 is clamped to it.
+
+    ⛔ **And its visited set was path-local** — correct, and exponential in
+    depth over a graph any party can bind into. A *global* set is the other
+    wrong reading: it prunes an attestation first reached deep that a later
+    path reaches shallower, so the folded diamond (S→P1→P2→P3→X, S→Q→X,
+    X→T terminates, ``max_depth`` 5) fails. **The folded rule is a min-depth
+    map**: an attestation is explored again only when a path reaches it at a
+    smaller depth than any earlier one, so each is expanded at most
+    ``max_depth`` times, cycles included.
     """
+    max_depth = min(max_depth, DEFAULT_MAX_DEPTH)
     predicate = admissible if admissible is not None else default_admissible(ctx)
     if find_authorizing_fn is None:
         def find_authorizing_fn(  # noqa: E306 — the default, inline
@@ -1176,14 +1191,18 @@ def walk_attesting_chain(
         ) -> list[Entity]:
             return default_find_authorizing(peer_hash, c, admissible=predicate)
 
-    def _walk(
-        current: Entity, chain: list[Entity], on_path: frozenset[bytes],
-        depth: int,
-    ) -> list[Entity] | None:
-        if terminate_predicate(current, ctx):
-            return chain
+    visited: dict[bytes, int] = {}  # content_hash -> smallest depth explored
+
+    def _walk(chain: list[Entity], depth: int) -> list[Entity] | None:
+        current = chain[-1]
+        h = current.compute_hash()
+        if visited.get(h, max_depth + 1) <= depth:
+            return None
+        visited[h] = depth
         if depth >= max_depth:
             return None
+        if terminate_predicate(current, ctx):
+            return chain
         attesting = _normalize_hash(current.data.get("attesting"))
         if attesting is None:
             return None
@@ -1191,17 +1210,12 @@ def walk_attesting_chain(
         if isinstance(parents, Entity):  # a consumer hook returning one
             parents = [parents]
         for parent in parents or []:
-            h = parent.compute_hash()
-            if h in on_path:
-                continue  # a cycle on THIS branch
-            found = _walk(
-                parent, [*chain, parent], on_path | {h}, depth + 1,
-            )
+            found = _walk([*chain, parent], depth + 1)
             if found is not None:
                 return found
         return None
 
-    return _walk(start, [start], frozenset({start.compute_hash()}), 0)
+    return _walk([start], 0)
 
 
 # =============================================================================

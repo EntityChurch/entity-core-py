@@ -24,6 +24,7 @@ from entity_core.capability.checking import (
 )
 from entity_core.capability.delegation import (
     is_attenuated,
+    mint_within_presented,
     grant_covered_by,
     scope_includes_subset,
     scope_exclude_inherited,
@@ -61,6 +62,7 @@ __all__ = [
     "find_matching_grant",
     # Delegation
     "is_attenuated",
+    "mint_within_presented",
     "grant_covered_by",
     "scope_includes_subset",
     "scope_exclude_inherited",

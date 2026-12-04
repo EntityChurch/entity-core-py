@@ -37,6 +37,7 @@ from entity_handlers.continuation import (
     CONTINUATION_JOIN_TYPE,
     _note_join_path,
 )
+from tests.continuation_caps import host_dispatch_cap, identity_hash
 
 
 @pytest.fixture
@@ -53,13 +54,10 @@ def setup_context() -> tuple[EmitPathway, HandlerContext, Keypair]:
         dispatched_calls.append({"uri": uri, "operation": operation, "params": params})
         return ExecuteResult(status=200, result={"dispatched": True})
 
-    dispatch_cap = Entity(
-        type="system/capability/token",
-        data={"grants": [{"handlers": {"include": ["*"]},
-                          "resources": {"include": ["*"]},
-                          "operations": {"include": ["*"]}}]},
-    )
-    dispatch_cap_hash = content_store.put(dispatch_cap)
+    # T8: the advance verifies its stored authority, so the fixture holds
+    # what a legitimate local continuation holds — rooted at and granted to
+    # this host, signed — not an unsigned token with no granter.
+    dispatch_cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
     ctx = HandlerContext(
         local_peer_id=keypair.peer_id,
@@ -72,11 +70,6 @@ def setup_context() -> tuple[EmitPathway, HandlerContext, Keypair]:
     ctx._dispatched_calls = dispatched_calls
     ctx._dispatch_cap_hash = dispatch_cap_hash
     return emit_pathway, ctx, keypair
-
-
-def _put_install_cap(content_store, *, granter: bytes) -> bytes:
-    data = {"granter": granter, "grantee": granter, "grants": []}
-    return content_store.put(Entity(type="system/capability/token", data=data))
 
 
 def _put_join(emit_pathway, keypair, path, **data) -> str:
@@ -108,11 +101,12 @@ class TestInstallRoundIdAdditive:
 
     @pytest.mark.asyncio
     async def test_join_without_deadline_never_gets_round_id(self, setup_context):
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = _put_install_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability is its own (§3.2's
+        # system-created shape) rather than an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         install_path = "system/continuation/suspended/join-no-deadline"
         ctx.resource_targets = [install_path]
 
@@ -137,11 +131,12 @@ class TestInstallRoundIdAdditive:
 
     @pytest.mark.asyncio
     async def test_join_with_deadline_installs_round_zero(self, setup_context):
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = _put_install_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability is its own (§3.2's
+        # system-created shape) rather than an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         install_path = "system/continuation/suspended/join-deadline"
         ctx.resource_targets = [install_path]
 
@@ -171,11 +166,12 @@ class TestInstallRoundIdAdditive:
         silently defaulted to abandon at the deadline. Shares Go/rust's
         `invalid_continuation` code (cross-impl convergence, not a Python-
         invented spelling)."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = _put_install_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability is its own (§3.2's
+        # system-created shape) rather than an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         ctx.resource_targets = ["system/continuation/suspended/join-bad-on-incomplete"]
 
         params = {
@@ -198,11 +194,12 @@ class TestInstallRoundIdAdditive:
     @pytest.mark.asyncio
     async def test_install_rejects_on_incomplete_without_deadline(self, setup_context):
         """A policy with no deadline can never fire — the round never ends."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = _put_install_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability is its own (§3.2's
+        # system-created shape) rather than an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         ctx.resource_targets = ["system/continuation/suspended/join-inert-policy"]
 
         params = {
@@ -223,11 +220,12 @@ class TestInstallRoundIdAdditive:
 
     @pytest.mark.asyncio
     async def test_install_accepts_fire_partial_with_deadline(self, setup_context):
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = _put_install_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability is its own (§3.2's
+        # system-created shape) rather than an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         install_path = "system/continuation/suspended/join-fire-partial"
         ctx.resource_targets = [install_path]
 
@@ -254,11 +252,12 @@ class TestInstallRoundIdAdditive:
 
     @pytest.mark.asyncio
     async def test_install_rejects_non_positive_deadline(self, setup_context):
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = _put_install_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability is its own (§3.2's
+        # system-created shape) rather than an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         ctx.resource_targets = ["system/continuation/suspended/join-bad-deadline"]
 
         params = {

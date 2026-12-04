@@ -32,6 +32,7 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_handlers.continuation import continuation_handler
+from tests.continuation_caps import host_dispatch_cap
 
 CONT_PATH = "system/inbox/authz-cont"
 
@@ -54,8 +55,10 @@ def _ctx_with_continuation(caller_capability: dict, *, reactive: bool):
     kp = Keypair.generate()
     content_store = ContentStore()
     emit_pathway = EmitPathway(content_store, EntityTree(kp.peer_id))
-    dispatch_cap = Entity(type="system/capability/token", data=_permissive())
-    cap_hash = content_store.put(dispatch_cap)
+    # T8: what a legitimate local continuation holds — rooted at and granted
+    # to this host, signed. An unsigned token would be refused at the
+    # dispatch, and the positive rows here would pass without dispatching.
+    cap_hash = host_dispatch_cap(emit_pathway, kp)
     cont = Entity(type="system/continuation", data={
         "target": "system/tree", "operation": "get",
         "resource": {"targets": ["data/probe"]},
@@ -149,8 +152,9 @@ async def test_reactive_marker_is_per_dispatch_not_inherited() -> None:
     peer = PeerBuilder().with_keypair(kp).with_all_handlers().debug_mode(True).build()
     await peer.start("127.0.0.1", 19093)
     try:
-        cap = Entity(type="system/capability/token", data=_permissive())
-        cap_hash = peer.content_store.put(cap)
+        # T8: signed and host-rooted, or the onward dispatch this row
+        # inspects is refused before it is made.
+        cap_hash = host_dispatch_cap(peer.emit_pathway, kp)
         inbox_path = "system/inbox/per-dispatch"
         # A continuation whose advancement dispatches to system/tree — so the
         # advance itself makes an onward internal dispatch we can inspect.

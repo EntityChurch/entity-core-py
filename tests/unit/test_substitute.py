@@ -777,6 +777,40 @@ class TestChainOrchestrator:
         assert stored is not None
         assert stored.type == "custom/thing"
 
+    def test_a_returned_entity_that_is_not_the_missed_hash_is_discarded(self):
+        """§3 step (5): ``if not verify_hash(bytes, hash): continue`` — the
+        ORCHESTRATOR verifies; it does not take the ``:try`` handler's word.
+
+        ⛔ T8 row 7: ``_ingest_entity`` keyed whatever the handler returned
+        by the missed hash, so any convention handler that skipped its own
+        check planted arbitrary content at the hash being looked up. The
+        first source answers with the wrong entity and is advanced past; the
+        second answers honestly and is the one ingested."""
+        target_entity = {"type": "custom/thing", "data": {"x": 42}}
+        target_hash = _entity_hash(target_entity)
+        answers = [
+            {"type": "custom/forged", "data": {"x": "not it"}},
+            target_entity,
+        ]
+
+        async def fake_dispatch(uri, op, params, *args, **kwargs):
+            return _FakeResult(status=200, result=answers.pop(0))
+
+        ctx = _make_ctx(consult_cap=True, dispatcher=fake_dispatch)
+        peer = _digest(b"pub")
+        _put_source(ctx.pathway, ctx.keypair.peer_id,
+                    _http_source_data(peer=peer, priority=0))
+        _put_source(ctx.pathway, ctx.keypair.peer_id,
+                    _http_source_data(peer=peer, priority=1))
+        outcome = _run(
+            _consult(ctx.handler, target_hash, claimed_source_peer_id=peer)
+        )
+        assert outcome.attempted == 2
+        assert outcome.entity == target_entity
+        stored = ctx.pathway.content_store.get(target_hash)
+        assert stored is not None
+        assert (stored.type, stored.data) == ("custom/thing", {"x": 42})
+
     def test_expired_source_filtered_out(self):
         ctx = _make_ctx(consult_cap=True)
         _put_source(

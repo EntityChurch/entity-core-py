@@ -47,6 +47,7 @@ from entity_handlers.revision import (
     _head_path,
     _matches_any_glob,
     compute_versioned_bindings,
+    local_frame_prefix,
     sorted_parents,
     validate_revision_config,
 )
@@ -204,7 +205,7 @@ def _load_revision_config(emit: EmitPathway, prefix: str) -> _AutoVersionConfig 
     if config is None:
         return None
     if config.auto_version:
-        errors = validate_revision_config(entity.data)
+        errors = validate_revision_config(entity.data, emit.entity_tree.local_peer_id)
         if errors:
             logger.error("AutoVersion: config for prefix %r is invalid: %s", prefix, "; ".join(errors))
             return None
@@ -324,8 +325,16 @@ class AutoVersionExtension(Extension):
         if emit is None:
             return
 
-        # Canonical prefix (strip leading/trailing '/')
-        canonical = config.prefix.strip("/")
+        # The prefix in the local frame — the SAME function the config-write
+        # check judges it with (§6.1, T8 row 8). Stripping slashes off the
+        # string as written read `/{local}/system/` as `{local}/system`, which
+        # no local event path starts with, and read `/system/` — a namespace
+        # named `system`, which the validator rightly passes with no excludes —
+        # as this peer's own `system/`. A prefix outside the local tree does
+        # not fire on local writes.
+        canonical = local_frame_prefix(config.prefix, self._peer_id)
+        if canonical is None:
+            return
 
         # Does this event's path fall under the tracked prefix?
         if canonical:

@@ -32,7 +32,6 @@ import pytest
 from entity_core.capability.grant import create_full_access_grant
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import ExecuteResult, HandlerContext
-from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
@@ -42,6 +41,7 @@ from entity_handlers.continuation import (
     TRANSPORT_CODE_PROTOCOL_ERROR,
     _advance_forward,
 )
+from tests.continuation_caps import host_dispatch_cap
 
 
 def _make_ctx() -> tuple[EmitPathway, HandlerContext, bytes]:
@@ -50,21 +50,10 @@ def _make_ctx() -> tuple[EmitPathway, HandlerContext, bytes]:
     content_store = ContentStore()
     entity_tree = EntityTree(kp.peer_id)
     emit_pathway = EmitPathway(content_store, entity_tree)
-    # Permissive cap (the dispatch path checks resolvability only).
-    cap = Entity(
-        type="system/capability/token",
-        data={
-            "grants": [
-                {"handlers": {"include": ["*"]},
-                 "resources": {"include": ["*"]},
-                 "operations": {"include": ["*"]}},
-            ],
-            "granter": b"\x00" + b"\x00" * 32,
-            "grantee": b"\x00" + b"\x01" * 32,
-            "created_at": 0,
-        },
-    )
-    cap_hash = content_store.put(cap)
+    # Permissive cap. T8: rooted at and granted to this host and signed —
+    # the advance verifies its stored authority, and an unsigned token with a
+    # zero granter is refused before the dispatch this file observes.
+    cap_hash = host_dispatch_cap(emit_pathway, kp)
     permissive = create_full_access_grant()
 
     async def _noop_dispatch(*a, **k) -> ExecuteResult:

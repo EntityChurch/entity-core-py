@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-05 · public: v0.8.0 (master)_
+_Updated: 2026-11-07 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-05 at `6015 passed, 81 skipped in 144.11s`, exit 0.** The skips are
+measured 2026-11-07 at `6138 passed, 81 skipped in 212.10s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,43 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## T8 "cut A": a mint is judged in its grant's frame, `keep` answers only what the caller could read, and a continuation's stored authority is verified (2026-11-07, `0.8.3.31` + `POST-0.8.3.31-A` DRAFT 2)
+
+**The core is folded (`0.8.3.31` and eighteen extensions) and this seat has built its whole cut A**: arch's audit item
+I-2, the sweep to the folded text, go's six extension classes, the four items of `POST-0.8.3.31-A` DRAFT 2, and rows
+7–8 — routed by go as one release (`-06-b`, `-06-d`, `-07-a`). **Cut B (T10, the application tier) is deliberately not
+started**: it comes to this seat from go after cut A's three-seat gate.
+
+| what | verdict here | state |
+|---|---|---|
+| X-12 — a mint's two frames | **both wrong readings were here** (`request`/RL2 local-both; `configure`/`register` caller-both) | built, one kernel helper, and a gate |
+| I-2 — IDENTITY `configure` | **no comparison at all** | built (rule 1; rules 2/3 → `SA-PY-119`) |
+| X-2 — remote `keep` | oracle open; DRAFT 2's *whose bound* trap was this seat's shape | built to DRAFT 2 |
+| X-10′ — the attestation walk | **33 accepted, path-local** | built — 32/33, clamp, min-depth map |
+| T-1b — case 3, E9 | not present | pinned |
+| class 3 — continuation's stored cap | **never verified**; a self-authored `/*/*` root installed and reached every handler | built |
+| class 4 — result `deliver_to` | **not built** | built |
+| classes 2, 5 | not present | — |
+| row 7 — a carried `content_hash` | **trusted at `content:ingest`, and at `substitute`** | built, plus a store guard |
+| row 8 — REVISION required excludes | **wrong frame, both spellings** | built |
+| row 9 — manifest vs dispatch | separate lists | answered, nothing to build in this cut |
+
+**Not built, named:** CONTINUATION §3.6b; one v1.30 ending (a plain removal of a continuation's binding does not release
+its retained chain — a pre-bind retention and a while-bound one are two effects here, and the text names one);
+`SA-PY-120`.
+
+⭐ **The round's lesson is the gate it produced.** Six mint sites each called a correct primitive and omitted two
+arguments that defaulted to the local frame. `tests/unit/test_every_handler_subset_check_names_its_frames.py` now fails
+any handler-tier subset check that names no frame, with a two-entry ledger of the sites where local-both is the rule.
+
+⭐ **Four of the fixes (classes 3 and 4, rows 7 and 8) were built by parallel agents in isolated worktrees**, after a
+read-only audit agent located all of them; each drove its defect red before fixing it, and their commits were reviewed
+and taken onto `dev` unchanged. The class-3 agent's
+first act was to show the escalation live, which is why §4 of the packet can say *installed `200` and the `tree:put`
+landed* rather than *reachable by reading*.
+
+Packet: `ROUTING-2026-11-07-a-entity-core-go-entity-system-architecture-t8-is-built-at-py-both-mint-frame-readings-were-here-and-the-continuation-cap-was-never-verified`.
 
 ## A write is judged once at a fixed point, `put` is an arrival, and §9.2 confines only what is not the handle (2026-11-05, DRAFT 18 + the identity repair set's §7)
 

@@ -198,8 +198,14 @@ async def consult_substitute_chain(
                 # advance.
                 outcome.last_error = "handler_returned_no_entity"
                 continue
-            # The :try handler already verified the hash; the orchestrator
-            # ingests by writing into the local content store.
+            # §3 step (5): ``if not verify_hash(bytes, hash): continue`` —
+            # the orchestrator verifies, whatever the :try handler claims.
+            # ⛔ T8 row 7: this trusted the handler and keyed its answer by
+            # the missed hash, so a handler that skipped its own check
+            # planted arbitrary content at the address being looked up.
+            if not _binds_to(entity, missed_hash):
+                outcome.last_error = "hash_mismatch"
+                continue
             _ingest_entity(ctx, missed_hash, entity)
             outcome.entity = entity
             return outcome
@@ -585,14 +591,31 @@ def _extract_returned_entity(
     return None
 
 
+def _binds_to(entity_dict: dict[str, Any], expected_hash: Hash) -> bool:
+    """True when ``entity_dict``'s ``{type, data}`` hashes to ``expected_hash``,
+    under the format ``expected_hash`` names (§4.5a)."""
+    type_ = entity_dict.get("type")
+    data_ = entity_dict.get("data")
+    if not isinstance(type_, str) or not isinstance(data_, dict):
+        return False
+    expected = bytes(expected_hash)
+    if not expected:
+        return False
+    try:
+        computed = compute_ecf_hash({"type": type_, "data": data_}, expected[0])
+    except ValueError:  # a format this peer does not run cannot be verified
+        return False
+    return hash_equals(computed, expected)
+
+
 def _ingest_entity(
     ctx: HandlerContext, expected_hash: Hash, entity_dict: dict[str, Any]
 ) -> None:
     """Write the verified entity into the local content store.
 
-    The handler already hash-verified the body; here we simply key it by
-    the trusted hash (§1.8 fidelity — trust the validated hash, do not
-    recompute). `target_namespace` selection is deferred to the caller's
+    The caller has verified the body against ``expected_hash``
+    (:func:`_binds_to`); here we key it by that validated hash (§1.8
+    fidelity — trust the validated hash, do not recompute). `target_namespace` selection is deferred to the caller's
     cap scope; v1 stores in the local content store at the verified hash.
     """
     from entity_core.protocol.entity import Entity

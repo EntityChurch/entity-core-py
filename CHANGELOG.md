@@ -37,13 +37,65 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.29`, plus the post-`0.8.3.29`
-DRAFT 3 amendment — D-15, D-16, **D-17** as amended, F160 items 3 and 6, F163, F164, **F167,
-F170, F171** — the post-`0.8.3.30` **C DRAFT 11** and **D DRAFT 4** lines and the signature
-companion through **DRAFT 18** (items 1–60, scope closed at 16; 17 adds the two-peer
-satisfaction mode and 18 rules readings only), plus the **identity/attestation/quorum repair
-set's §7** (R-1 through R-6 and §9.2's scoping — reopened 2026-11-05, its other 27 findings
-still held), and `EXTENSION-RELAY` **1.8**; wire identifier `entity-core/1.0`, V7 §8.4)._
+_Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.31`** — the fold of the post-`0.8.3.30` B, C and
+D lines and the eighteen extension revisions that carry the signature companion's items 1–60, among them ATTESTATION
+1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30 — plus proposal **`POST-0.8.3.31-A` DRAFT 2** (X-12, X-2, X-10′,
+T-1b) and the **identity/attestation/quorum repair set's §7** (R-1 through R-6 and §9.2's scoping; its other 27
+findings still held); wire identifier `entity-core/1.0`, V7 §8.4). **Two named exceptions**, both CONTINUATION:
+§3.6b's onward-dispatch authority and one of v1.30's three authority endings are not built (below)._
+
+> ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
+> text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
+> repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A mint is judged in the frame its grant was written in, `keep` answers only what the caller could read, and a
+continuation's stored authority is verified — T8, "cut A" (go `-06-b`, `-06-d`, `-07-a`):**
+
+- ⛔⛔ **SECURITY (escalation). `capability:configure` and `handler:register` admitted a mint wider than the presented
+  capability**, because both read both sides in the caller's granter's frame: a foreign leaf `data/*` (X's namespace)
+  covered an entry of `data/*` that every later handshake re-mints in **this** peer's frame. `capability:request` and
+  ROLE's RL2 had the other wrong reading — both sides local — which admitted the same mint and refused the legitimate
+  `/{X}/data/sub/*`. Every mint at a caller's request now reads what it mints in this peer's frame and the presented
+  capability in its granter's (core §5.5a surface 4, `POST-0.8.3.31-A` E1–E7), through one kernel helper,
+  `entity_core.capability.delegation.mint_within_presented`, and a gate fails any handler-tier subset check that does
+  not name its frames.
+- ⛔⛔ **SECURITY (escalation). IDENTITY `configure` minted `controller_grants` with no comparison at all** (I-2): any
+  holder of `identity:configure` named what the peer signed to a controller. It is now bounded by the presented
+  capability — `403 scope_exceeds_authority`, no cap issued. §6.0a's `expires_at`/`parent` sentence is not built; see
+  `SA-PY-119`.
+- ⛔⛔ **SECURITY (escalation). A continuation's stored `dispatch_capability` was never verified** (CONTINUATION §3.6
+  step 5, §4.2, §4.3): an installer holding only `install` and `advance` stored a root it signed itself, granting `/*/*`,
+  and reached every handler. It is now verified at install and at every local advance — chain, signatures, local root,
+  every link's validity, revocation — and the leaf must be granted to the host. A revoked capability, or one under an
+  expired ancestor, no longer dispatches.
+- ⛔ **SECURITY. The result `deliver_to` was unbounded** (CONTINUATION §3.6a): results went out under the trigger's
+  `deliver_token`, or else the continuation handler's own grant, which reaches every inbox. Install now bounds
+  `deliver_to` by the installer's capability (`403 scope_exceeds_authority`), and each result goes under a one-path token
+  clamped to the dispatch window and never minted after it.
+- ⛔ **SECURITY (oracle). A remote `system/signature:keep` answered *held* for any hash, to any caller**, because any key
+  makes a genuine signature over any hash — and a kept signature was itself a held target, so one identity could keep
+  without bound. A remote caller now names the path P, signs as itself, may not name a signature pointer, and gets an
+  answer only if a `system/tree:get` of P would pass — the presented capability **and `system/tree`'s serve bound**,
+  which an unreadable bound refuses. `keep` answers `404` only where `get P` already would (`POST-0.8.3.31-A` §2,
+  DRAFT 2). The peer's own `keep` is unchanged.
+- ⛔ **SECURITY (integrity). `system/content:ingest` stored any `{type, data}` under any `content_hash` the caller
+  named**, in every mode, and `substitute`'s chain stored whatever a `:try` handler returned under the missed hash. Both
+  now validate — `400 hash_mismatch` before anything is stored — and `ContentStore.put` refuses a carried hash that is
+  not the entity's own.
+- ⛔ **REVISION §6.1's required excludes were judged in the wrong frame**: a `/{local}/system/` prefix took `auto_version`
+  with no excludes, and a `system/` prefix demanded root-framed excludes that the runtime never matched, so a validated
+  config versioned every `system/history` and `system/clock` write. Every spelling is now judged in the prefix's own
+  frame, and the runtime runs exactly the spelling the validator judged.
+- **The attestation chain walk accepts 32 attestations, not 33, may not be raised above 32, and re-explores an
+  attestation only at a smaller depth** (ATTESTATION §5.1/§9.1 as folded, `POST-0.8.3.31-A` X-10′). It was one step
+  past the cohort, and its path-local visited set was exponential in depth.
+- **Not built, named:** CONTINUATION §3.6b (the onward dispatch still presents the trigger's capability); v1.30's *"any
+  other removal or replacement"* ending for a continuation's retained chain (the two exhaustion endings release); and
+  `SA-PY-120` (a `/` revision prefix's excludes are read in two frames).
+
+> The line this replaces cited the post-`0.8.3.29` DRAFT 3 amendment, the C DRAFT 11 / D DRAFT 4 lines and
+> companion DRAFT 18 as drafts; all of them are now `0.8.3.31`'s folded text (arch `-06-a` §1).
+
 
 > ⚠ **The repair set is cited separately from the companion on purpose.** DRAFT 16 closed the
 > companion's scope, so these rulings are not companion items — they are a **held proposal's**

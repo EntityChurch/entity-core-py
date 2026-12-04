@@ -438,26 +438,12 @@ class TestContinuationLostErrorForwardNon2xxE2E:
 
         # Build a dispatch_capability that grants full access (so the
         # cap check doesn't short-circuit before reaching the handler).
-        from entity_core.protocol.auth import create_identity_entity
-        identity = create_identity_entity(peer.keypair)
-        identity_hash = identity.compute_hash()
-        cap_entity = Entity(
-            type="system/capability/token",
-            data={
-                "grants": [
-                    {
-                        "handlers": {"include": ["*"]},
-                        "resources": {"include": ["*"]},
-                        "operations": {"include": ["*"]},
-                    }
-                ],
-                "granter": identity_hash,
-                "grantee": identity_hash,
-                "created_at": 0,
-            },
-        )
-        cap_hash = peer.content_store.put(cap_entity)
-        peer.content_store.put(identity)
+        # T8: SIGNED, and its signature kept at the invariant pointer — the
+        # advance verifies its stored authority, so an unsigned token naming
+        # the host is refused before the handler this probe needs to reach.
+        from tests.continuation_caps import host_dispatch_cap
+
+        cap_hash = host_dispatch_cap(peer.emit_pathway, peer.keypair)
 
         # Install a forward continuation directly into the tree (avoids
         # going through the full install/auth chain for this probe).
@@ -585,14 +571,12 @@ class TestContinuationLostErrorForwardNon2xx:
         ctx.chain_id = "test-chain"  # type: ignore[attr-defined]
 
         # Capability entity is required by the dispatch path; put one
-        # into the content store so dispatch_capability resolves.
-        cap = Entity(type="system/capability/token", data={
-            "grants": [{"path": "*", "ops": ["*"]}],
-            "granter": b"\x00" + b"\x00" * 32,
-            "grantee": b"\x00" + b"\x01" * 32,
-            "created_at": 0,
-        })
-        cap_hash = ctx.emit_pathway.content_store.put(cap)
+        # into the content store so dispatch_capability resolves. T8: one
+        # that VERIFIES here — the advance refuses an unsigned stored
+        # capability before the stub dispatch whose code this row reads.
+        from tests.continuation_caps import host_dispatch_cap
+
+        cap_hash = host_dispatch_cap(ctx.emit_pathway, ctx.keypair)
 
         cont_data = {
             "target": "remote/handler",

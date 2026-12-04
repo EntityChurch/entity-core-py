@@ -16,6 +16,16 @@ paragraph at the end. Deltas implemented here:
 - N1 (§3.1a): install authorization is an *in-chain* check (writer is a
   granter anywhere in the dispatch_capability's authority chain) — not a
   chain-root check. Already satisfied via check_creator_authority.
+  ⚠ It is NOT the whole of install's authorization: see T8 below.
+- T8 (§3.6 step 5, §4.2, §4.3): the stored dispatch_capability is VERIFIED
+  — chain, signatures, local root, every link's validity and revocation,
+  granted to this host — at install when the target is fixed and ours, and
+  at every advance (forward, join, fire-partial round). See
+  `_verify_stored_dispatch_capability`.
+- T8 (§3.6a v1.27): the result deliver_token is minted per delivery (one
+  handler, one path, one operation, `expires_at` within the dispatch
+  window), and `deliver_to` is bounded by the installer's presented
+  capability at install. See `_mint_result_deliver_token`.
 - *_extract (§2.2/§3.6, v1.7/1.8 catch-up): target_extract /
   operation_extract / resource_extract resolved at dispatch.
 - G1 (§2.2): transform_ops bounded field-op set, applied at advance
@@ -101,7 +111,7 @@ from entity_core.capability.delegation import (
     check_creator_authority,
     collect_chain_bundle,
 )
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import ExecuteResult, HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.delivery import DeliverySpec
 from entity_core.storage.emit import EmitContext
@@ -445,6 +455,11 @@ async def _handle_install(
        (CT2/N1): the writer's identity MUST appear as a granter anywhere
        in the collected authority chain (NOT a chain-root check — a root
        check is correct only for the local case and breaks cross-peer).
+    4b. T8: verify the dispatch_capability as its advances will (§3.6
+        step 5, §4.2) when the target is fixed and local — 403 with the
+        verify_request code.
+    4c. T8: bound `deliver_to` by the installer's presented capability
+        (§3.6a v1.27) — 403 `scope_exceeds_authority`.
     5. Persist the continuation entity at the resource path under the
        handler grant; persist the embedded cap + full chain to the
        local content store.
@@ -620,6 +635,34 @@ async def _handle_install(
             "embedded_cap_unauthorized",
             "Writer identity not in dispatch_capability authority chain",
         )
+
+    # T8 class 3: §3.1a says only that the writer is a granter — NOT that
+    # anything this peer conferred stands behind the chain. A target fixed at
+    # install and ours is verified now, as its every advance will be (§3.6
+    # step 5, §4.2); refusing a statically-determinable bad chain here is what
+    # §4.2 asks. A remote target is B's to verify, and a `target_extract` is
+    # resolved — and verified — at the advance. Never INSTEAD of the advance
+    # check: a chain can expire or be revoked after this.
+    static_target = (
+        target
+        if params_type == CONTINUATION_JOIN_TYPE
+        or not (
+            isinstance(params.get("result_transform"), dict)
+            and params["result_transform"].get("target_extract")
+        )
+        else None
+    )
+    if static_target is not None and _remote_peer_of(ctx, static_target) is None:
+        refusal = _verify_stored_dispatch_capability(ctx, cap_entity, at_install=True)
+        if refusal is not None:
+            return _error_response(403, *refusal)
+
+    # T8 class 4 (§3.6a v1.27): `deliver_to` is bounded by the installer's
+    # presented capability, here, where that capability is presented.
+    if params.get("deliver_to") is not None:
+        unbounded = _bound_deliver_to_by_installer(ctx, params.get("deliver_to"))
+        if unbounded is not None:
+            return unbounded
 
     # Persist the cap + full chain so future advance() can resolve by
     # hash without the chain travelling again.
@@ -1262,6 +1305,14 @@ async def _advance_forward(
         # enforced, in the frame it was authored in, by the presented-arm
         # verification.
         gate_capability = ctx.handler_grant
+        refusal = None
+    else:
+        # T8 class 3: a local target's dispatch is verified HERE, at every
+        # advance, because the local dispatcher checks scope alone. See
+        # `_verify_stored_dispatch_capability`.
+        refusal = _verify_stored_dispatch_capability(
+            ctx, dispatch_cap_entity, at_install=False,
+        )
 
     # Dispatch to target using stored capability. Transport-layer failures
     # discriminate per V7 §6.12 into recv_timeout / connection_broken /
@@ -1269,12 +1320,15 @@ async def _advance_forward(
     # operationally-distinguishable failure shape (operators can match
     # specific paths without parsing bodies — §1.2b.3 granularity choice).
     try:
-        dispatch_result = await ctx.execute_with_capability(
-            eff_target, eff_operation, params,
-            capability_data=gate_capability,
-            resource_targets=dispatch_resource_targets,
-            **cross_peer_kwargs,
-        )
+        if refusal is not None:
+            dispatch_result = _refused_dispatch(refusal)
+        else:
+            dispatch_result = await ctx.execute_with_capability(
+                eff_target, eff_operation, params,
+                capability_data=gate_capability,
+                resource_targets=dispatch_resource_targets,
+                **cross_peer_kwargs,
+            )
     except (asyncio.TimeoutError, ConnectionError, Exception) as e:
         # V7 §6.12 code discrimination at the engine boundary (the engine
         # has the chain context; transport doesn't). The catch list is
@@ -1369,18 +1423,13 @@ async def _advance_forward(
             )
             ctx.emit_pathway.emit(full_uri, new_cont_entity, emit_ctx)
 
-    # Chain to next step - deliver result to deliver_to
+    # Chain to next step - deliver result to deliver_to, under the result
+    # deliver_token minted for it (§3.6a).
     if deliver_to_data and dispatch_result.ok:
-        deliver_to = DeliverySpec.from_dict(deliver_to_data)
-        try:
-            await ctx.deliver_async(
-                _synthesized_step_key("chain", continuation_path),
-                dispatch_result.status,
-                dispatch_result.result,
-                deliver_to,
-            )
-        except Exception as e:
-            logger.error(f"Error chaining to deliver_to: {e}")
+        await _deliver_result(
+            ctx, continuation_path, deliver_to_data, dispatch_result,
+            dispatch_cap_entity,
+        )
 
     # §3.4 forward-dispatch outcome classification (v1.10, normative).
     # The dispatch was DELIVERED — execute_with_capability returned; a
@@ -1687,6 +1736,7 @@ async def _fire_partial_round(
             ctx, resource_data,
         )
         cross_peer_kwargs: dict[str, Any] = {}
+        refusal = None
         if _remote_peer_of(ctx, target) is not None:
             cross_peer_kwargs = {
                 "dispatch_capability_entity": dispatch_cap_entity.to_dict(),
@@ -1694,17 +1744,29 @@ async def _fire_partial_round(
                     ctx, dispatch_cap_entity
                 ),
             }
-        try:
-            await ctx.execute_with_capability(
-                target, operation, payload,
-                capability_data=dispatch_cap_entity.data,
-                resource_targets=dispatch_resource_targets,
-                **cross_peer_kwargs,
+        else:
+            # T8 class 3 — a partial round dispatches under the same stored
+            # authority, so it is verified the same way.
+            refusal = _verify_stored_dispatch_capability(
+                ctx, dispatch_cap_entity, at_install=False,
             )
-        except Exception as e:
+        if refusal is not None:
             logger.warning(
-                "join %s: fire-partial dispatch failed: %s", continuation_path, e,
+                "join %s: fire-partial refused, the stored dispatch_capability "
+                "does not verify: %s (%s)", continuation_path, refusal[1], refusal[0],
             )
+        else:
+            try:
+                await ctx.execute_with_capability(
+                    target, operation, payload,
+                    capability_data=dispatch_cap_entity.data,
+                    resource_targets=dispatch_resource_targets,
+                    **cross_peer_kwargs,
+                )
+            except Exception as e:
+                logger.warning(
+                    "join %s: fire-partial dispatch failed: %s", continuation_path, e,
+                )
     else:
         logger.warning(
             "join %s: fire-partial missing target/operation/dispatch_capability "
@@ -1933,6 +1995,7 @@ async def _advance_join(
         # §4.2 case 3 cross-peer: scoped dispatch_capability + full chain on
         # the wire, authored by this host peer (see _advance_forward).
         cross_peer_kwargs: dict[str, Any] = {}
+        refusal = None
         if _remote_peer_of(ctx, target) is not None:
             cross_peer_kwargs = {
                 "dispatch_capability_entity": dispatch_cap_entity.to_dict(),
@@ -1940,18 +2003,26 @@ async def _advance_join(
                     ctx, dispatch_cap_entity
                 ),
             }
+        else:
+            # T8 class 3 — the join's terminal dispatch is an advance too.
+            refusal = _verify_stored_dispatch_capability(
+                ctx, dispatch_cap_entity, at_install=False,
+            )
 
         # Dispatch with all accumulated results as params. Transport-layer
         # failure discrimination per V7 §6.12 — mirror of _advance_forward
         # so the join terminal dispatch produces the same observability
         # shape as the forward dispatch.
         try:
-            dispatch_result = await ctx.execute_with_capability(
-                target, operation, received,
-                capability_data=dispatch_cap_entity.data,
-                resource_targets=dispatch_resource_targets,
-                **cross_peer_kwargs,
-            )
+            if refusal is not None:
+                dispatch_result = _refused_dispatch(refusal)
+            else:
+                dispatch_result = await ctx.execute_with_capability(
+                    target, operation, received,
+                    capability_data=dispatch_cap_entity.data,
+                    resource_targets=dispatch_resource_targets,
+                    **cross_peer_kwargs,
+                )
         except (asyncio.TimeoutError, ConnectionError, Exception) as e:
             if isinstance(e, asyncio.TimeoutError):
                 transport_code = TRANSPORT_CODE_RECV_TIMEOUT
@@ -2017,18 +2088,12 @@ async def _advance_join(
         # any trigger").
         _age_join_after_fire(ctx, full_uri, cont_data)
 
-        # Chain to deliver_to
+        # Chain to deliver_to, under the token minted for it (§3.6a).
         if deliver_to_data and dispatch_result.ok:
-            deliver_to = DeliverySpec.from_dict(deliver_to_data)
-            try:
-                await ctx.deliver_async(
-                    _synthesized_step_key("chain", continuation_path),
-                    dispatch_result.status,
-                    dispatch_result.result,
-                    deliver_to,
-                )
-            except Exception as e:
-                logger.error(f"Error chaining to deliver_to: {e}")
+            await _deliver_result(
+                ctx, continuation_path, deliver_to_data, dispatch_result,
+                dispatch_cap_entity,
+            )
 
         # §3.4 forward-dispatch outcome classification (v1.10, normative):
         # the join's terminal dispatch was DELIVERED (a delivery/processing
@@ -2512,6 +2577,343 @@ def _dispatch_chain_bundle(
         entity_lookup=_entity_lookup,
         bound_signature_lookup=_bound_sig_lookup,
     )
+
+
+# ⭐ **T8 class 3 — THE STORED dispatch_capability IS VERIFIED, at install and
+# at every advance** (§3.6 step 5, §4.2, §4.3; go `ROUTING-2026-11-06-b` §3).
+#
+# ⛔ **Install ran the §3.1a in-chain check and nothing else, and the advance
+# handed the stored capability's `data` to the local dispatcher, which runs
+# SCOPE alone.** §3.1a only asks *"is the writer a granter somewhere in the
+# chain"* — so an installer holding nothing but `install` + `advance` signed a
+# `/*/*` root naming ITSELF as granter, passed it trivially, and every advance
+# then reached `system/tree:put` (or any handler) under a capability this peer
+# never conferred. §3.6 step 5 says revocation *"is handled automatically by
+# dispatch-layer verify_request"*; for an in-process dispatch here nothing ran
+# verify_request, so a revoked or ancestor-expired capability kept working too.
+#
+# ⚠ **The checks are the kernel's, not a second verifier.** Chain, every
+# link's signature, a root this peer recognizes, attenuation, and every link's
+# validity are `verify_capability_chain`; every link's revocation is
+# `is_revoked`. The order is verify_request's: chain → validity → revocation.
+#
+# ⚠ **A remote target is B's to verify** (§4.2 (i)): its chain roots at B, so
+# verifying it here in our frame would refuse every correct cross-peer
+# continuation. The outbound gate checks the presented credential in B's frame
+# and B runs verify_request on arrival.
+def _verify_stored_dispatch_capability(
+    ctx: HandlerContext, cap_entity: Entity, *, at_install: bool,
+) -> tuple[str, str] | None:
+    """``(code, message)`` refusing ``cap_entity`` as a local continuation's
+    dispatch authority, or ``None`` when it verifies.
+
+    At install the request's view is read before the store — the chain arrives
+    in `included` and is kept only after this passes. At an advance the store
+    alone is read, and signatures only at their invariant pointers: the
+    authority was kept at install, and a link or signature the TRIGGER carries
+    is not authority this continuation was armed with.
+
+    ⚠ **Not-yet-valid refuses at an advance and not at install**, because it
+    heals as the clock advances; an ended interval never does.
+    """
+    from entity_core.capability.delegation import verify_capability_chain
+    from entity_core.capability.revocation import (
+        DefaultRevocationContext,
+        is_revoked,
+    )
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+    from entity_core.protocol.signature_binding import (
+        pointer_candidate,
+        signatures_over,
+    )
+    from entity_core.utils.ecf import normalize_hash
+
+    store = ctx.emit_pathway.content_store
+    tree = ctx.emit_pathway.entity_tree
+    view: dict[bytes, dict[str, Any]] = (ctx.included or {}) if at_install else {}
+
+    def _lookup(h: Any) -> dict[str, Any] | None:
+        key = normalize_hash(h)
+        if not key:
+            return None
+        carried = view.get(bytes(key))
+        if isinstance(carried, dict):
+            return carried
+        ent = store.get(bytes(key))
+        return ent.to_dict() if ent is not None else None
+
+    def _peer_of(identity: dict[str, Any] | None) -> str:
+        if not isinstance(identity, dict) or identity.get("type") != "system/peer":
+            return ""
+        try:
+            return peer_id_from_identity_entity(identity) or ""
+        except Exception:  # noqa: BLE001 — an identity that does not derive names no one
+            return ""
+
+    def _signatures(target: bytes, signer: bytes) -> list[dict[str, Any]]:
+        found = list(signatures_over(target, signer, view)) if view else []
+        signer_peer = _peer_of(_lookup(signer))
+        if signer_peer:
+            bound = pointer_candidate(target, signer_peer, tree, store)
+            if bound is not None:
+                found.append(bound)
+        return found
+
+    leaf = cap_entity.to_dict()
+    chain = verify_capability_chain(
+        leaf, _lookup, _signatures, ctx.local_peer_id, defer_validity=True,
+    )
+    if not chain.valid:
+        return (
+            "capability_denied",
+            f"dispatch_capability does not verify (§3.6 step 5, §4.2): {chain.error}",
+        )
+
+    # §4.2 (iii): the dispatch_capability is granted to the peer that performs
+    # the deferred dispatch — this host, the author of the dispatched EXECUTE.
+    # verify_request's `grantee == author` is that check on the wire; an
+    # in-process dispatch has no wire to run it, so it runs here. A leaf
+    # granted back to the installer names a wielder that never dispatches.
+    if _peer_of(_lookup(cap_entity.data.get("grantee"))) != ctx.local_peer_id:
+        return (
+            "capability_denied",
+            "dispatch_capability is not granted to this host peer, which "
+            "authors the deferred dispatch (§4.2 (iii))",
+        )
+
+    deferred = chain.deferred_error_code
+    if deferred is not None and (not at_install or deferred == "capability_expired"):
+        return deferred, f"dispatch_capability: {chain.deferred_error}"
+
+    if is_revoked(
+        leaf,
+        DefaultRevocationContext(
+            entity_tree=tree, content_store=store, included=view or None,
+        ),
+    ):
+        return "capability_revoked", "dispatch_capability is revoked (§5.1: any link)"
+    return None
+
+
+def _refused_dispatch(refusal: tuple[str, str]) -> ExecuteResult:
+    """The dispatch an unverified stored capability does not make, in the
+    shape the dispatcher's own refusal has — `403`, the §3.3 code in
+    `result.data` — so it flows through the advance's ordinary handling of a
+    refused dispatch (§3.6 step 5: *"refused under §5.2a, and the error flows
+    back through the continuation's error handling path"*)."""
+    code, message = refusal
+    return ExecuteResult(
+        status=403,
+        code=code,
+        error=message,
+        result={"type": "system/protocol/error", "data": {"code": code, "message": message}},
+    )
+
+
+# ⭐ **T8 class 4 — THE RESULT deliver_token IS BOUNDED** (§3.6a v1.27 [MUST]).
+#
+# ⛔ **It was not built.** The result delivery ran under whatever the advance's
+# context held: the TRIGGER's `deliver_token` when the triggering request
+# carried one (§3.6b's forbidden escalation), else the continuation handler's
+# own grant — which reaches every inbox on this peer. So an installer named any
+# inbox path as `deliver_to` and this peer's authority wrote it, and the inbox
+# advances whatever continuation it finds where it receives.
+#
+# The token §3.6a defines: minted by this host over its own inbox, ONE handler,
+# ONE path, ONE operation, `expires_at` no later than the dispatch window, not
+# minted after the window ends, and — at install, where the installer's
+# capability is presented — `deliver_to` bounded by it, 403
+# `scope_exceeds_authority`, in X-12's two frames.
+#
+# ⚠ **Its grantee is this host.** §3.6a names the *servicing* peer, the one
+# that authors the delivery EXECUTE. This peer dispatches the step, receives
+# its result and authors the delivery itself, so the servicing peer and the
+# host are one seat here.
+
+#: How long a result deliver_token lives when its dispatch window has no end.
+#: §3.6a bounds the token by the window and names no value for an unbounded
+#: one; a token naming a single delivery must not become a standing grant.
+#: The same value `entity-core-go` chose (`DeliverTokenLifetimeMs`).
+RESULT_DELIVER_TOKEN_LIFETIME_MS = 10 * 60_000
+
+
+def _result_deliver_token_grant(
+    ctx: HandlerContext, deliver_to: DeliverySpec,
+) -> dict[str, Any] | None:
+    """The one grant a result deliver_token carries for ``deliver_to``
+    (§3.6a scope [MUST]), or ``None`` when no handler here serves its path.
+
+    What install bounds against the installer and what the advance mints are
+    this one function, so the bound IS the mint. The resource is absolute in
+    THIS peer's frame — what this peer signs is read in its own (X-12) — and
+    the handler is the resolved pattern, never the request path.
+    """
+    from entity_core.capability.checking import NEVER_MATCH, canonicalize, normalize
+
+    uri = deliver_to.uri
+    if not isinstance(uri, str) or not uri or ctx.handler_pattern_for is None:
+        return None
+    pattern = ctx.handler_pattern_for(uri)
+    if not pattern:
+        return None
+    resource = canonicalize(normalize(uri), ctx.local_peer_id)
+    if resource == NEVER_MATCH:
+        return None
+    return {
+        "handlers": {"include": [pattern]},
+        "resources": {"include": [resource]},
+        "operations": {"include": [deliver_to.operation or "receive"]},
+    }
+
+
+def _dispatch_window_end(ctx: HandlerContext, window: Entity) -> int | None:
+    """§4.3 *"the token's TTL bounds the continuation's effective dispatch
+    window"*: the earliest `expires_at` on the dispatch capability's chain,
+    read from what install kept. ``None`` when no link has one."""
+    from entity_core.capability.delegation import collect_authority_chain
+    from entity_core.capability.revocation import earliest_expires_at
+
+    store = ctx.emit_pathway.content_store
+
+    def _lookup(h: Any) -> dict[str, Any] | None:
+        ent = store.get(bytes(h))
+        return ent.to_dict() if ent is not None else None
+
+    collected = collect_authority_chain(window.to_dict(), _lookup)
+    return earliest_expires_at(collected.chain or [window.to_dict()])
+
+
+def _mint_result_deliver_token(
+    ctx: HandlerContext,
+    deliver_to: DeliverySpec,
+    window: Entity,
+    now_ms: int | None = None,
+) -> Entity | None:
+    """§3.6a ``mint_result_deliver_token``, or ``None`` when it must not mint:
+    the delivery is not into this peer's namespace (a peer cannot root
+    authority over another's inbox), no handler here serves it, or the
+    dispatch window ``window`` opens has ended (core §6.2, *Mints at a
+    caller's request* rule 2)."""
+    from entity_core.capability.checking import extract_peer
+
+    if extract_peer(deliver_to.uri, ctx.local_peer_id) != ctx.local_peer_id:
+        return None
+    grant = _result_deliver_token_grant(ctx, deliver_to)
+    if grant is None:
+        return None
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    end = now + RESULT_DELIVER_TOKEN_LIFETIME_MS
+    window_end = _dispatch_window_end(ctx, window)
+    if window_end is not None and window_end < end:
+        end = window_end
+    if end <= now:
+        return None
+    data: dict[str, Any] = {"grants": [grant], "created_at": now, "expires_at": end}
+    if ctx.keypair is not None:
+        from entity_core.protocol.auth import create_identity_entity
+
+        host = create_identity_entity(ctx.keypair).compute_hash()
+        data["granter"] = host
+        data["grantee"] = host
+    return Entity(type="system/capability/token", data=data)
+
+
+def _bound_deliver_to_by_installer(
+    ctx: HandlerContext, deliver_to_data: Any,
+) -> dict[str, Any] | None:
+    """§3.6a *Bounded by the installer* [MUST] (v1.27) — the 403, or ``None``.
+
+    Judged at install because that is where the installer's capability is
+    presented; the mint itself runs at an advance, long after. Core §5.5a
+    surface 4 (X-12): the grant this peer will mint is read in this peer's
+    frame, the presented capability in its granter's — a foreign leaf's bare
+    `system/inbox/*` names ITS inbox, not ours.
+
+    ⚠ **An install with no presented capability is the peer's own act** —
+    a system-created continuation (§3.2) — and is bounded by what it declares,
+    the same exemption `system/handler:register` applies (S-15).
+    """
+    from entity_core.capability.delegation import mint_within_presented
+
+    caller_cap = ctx.caller_capability or {}
+    caller_cap = caller_cap.get("data") or caller_cap
+    caller_grants = caller_cap.get("grants") if isinstance(caller_cap, dict) else None
+    if not isinstance(caller_grants, list):
+        return None
+    if not isinstance(deliver_to_data, dict) or not isinstance(deliver_to_data.get("uri"), str):
+        return _error_response(
+            400, "invalid_continuation", "deliver_to must carry a uri (§2.1)",
+        )
+    grant = _result_deliver_token_grant(ctx, DeliverySpec.from_dict(deliver_to_data))
+    if grant is None:
+        return _error_response(
+            403, "scope_exceeds_authority",
+            f"deliver_to {deliver_to_data['uri']!r} names no handler this peer "
+            f"serves, so the deliver_token it would mint cannot be bounded "
+            f"(§3.6a)",
+        )
+    bound = mint_within_presented(
+        [grant], caller_grants, ctx.local_peer_id,
+        ctx.caller_capability_granter_peer_id or ctx.local_peer_id,
+    )
+    if not bound.valid:
+        return _error_response(
+            403, "scope_exceeds_authority",
+            f"deliver_to {deliver_to_data['uri']!r} is beyond the installer's "
+            f"capability (§3.6a v1.27): {bound.error}",
+        )
+    return None
+
+
+async def _deliver_result(
+    ctx: HandlerContext,
+    continuation_path: str,
+    deliver_to_data: dict[str, Any],
+    dispatch_result: ExecuteResult,
+    dispatch_cap_entity: Entity,
+) -> None:
+    """Chain the step's result to ``deliver_to`` under the token minted for
+    it (§3.6 step 4, §3.6a). Best-effort, as it always was."""
+    deliver_to = DeliverySpec.from_dict(deliver_to_data)
+    if _remote_peer_of(ctx, deliver_to.uri) is None:
+        token = _mint_result_deliver_token(ctx, deliver_to, dispatch_cap_entity)
+        if token is None:
+            window_end = _dispatch_window_end(ctx, dispatch_cap_entity)
+            code = (
+                "capability_expired"
+                if window_end is not None and window_end <= int(time.time() * 1000)
+                else "capability_denied"
+            )
+            logger.warning(
+                "continuation %s: no result deliver_token for %s (%s) — the "
+                "delivery is not made (§3.6a)", continuation_path, deliver_to.uri, code,
+            )
+            _bind_lost_marker(
+                ctx,
+                code=code,
+                status=403,
+                request_id=_synthesized_step_key("chain", continuation_path),
+                continuation_path=continuation_path,
+                target_uri=deliver_to.uri,
+            )
+            return
+        authority = token.data
+    else:
+        # A peer cannot root authority over another's inbox, so nothing is
+        # minted for one: that peer decides on arrival. ⚠ The handler's own
+        # grant is NAMED rather than left to the fallback, which would reach
+        # the trigger's `deliver_token` first — §3.6b's escalation.
+        authority = ctx.handler_grant
+    try:
+        await ctx.deliver_async(
+            _synthesized_step_key("chain", continuation_path),
+            dispatch_result.status,
+            dispatch_result.result,
+            deliver_to,
+            delivery_capability=authority,
+        )
+    except Exception as e:
+        logger.error(f"Error chaining to deliver_to: {e}")
 
 
 class _MarkerCollectState:

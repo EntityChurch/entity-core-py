@@ -50,8 +50,15 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_handlers._common import (
     error_response as _error,
+)
+from entity_handlers._common import (
     ok_response as _ok,
+)
+from entity_handlers._common import (
     params_data as _params_data,
+)
+from entity_handlers._common import (
+    require_single_resource_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,6 +86,7 @@ _OP_KEEP = "keep"
 #: refusals are **ordered** and it answers the first that fails, so a single
 #: map is enough and the order lives in `keep_signature` where the checks are.
 _STATUS_FOR_CODE = {
+    "capability_denied": 403,
     "invalid_params": 400,
     "signature_unverified": 400,
     "unsupported_key_type": 400,
@@ -110,6 +118,75 @@ def _as_signature_entity(value: Any) -> dict[str, Any] | None:
     if "data" in value and "type" in value:
         return value
     return {"type": "system/signature", "data": value}
+
+
+def _is_the_peers_own(ctx: HandlerContext) -> bool:
+    """The peer's own `keep` — the EXECUTE's `author` is this peer.
+
+    ``POST-0.8.3.31-A`` §2.3: *"The peer's own effect … This road is
+    unchanged"*; a remote caller is *"an EXECUTE whose `author` is not the
+    peer."* The peer's extensions normally keep through
+    `HandlerContext.keep_signature` and never reach this handler; an
+    in-process dispatch that does carries the local author.
+    """
+    if ctx.keypair is None or ctx.author_identity_hash is None:
+        return False
+    from entity_core.protocol.auth import create_identity_entity
+
+    return bytes(ctx.author_identity_hash) == (
+        create_identity_entity(ctx.keypair).compute_hash()
+    )
+
+
+def _bound_at(tree: Any, path: str) -> bytes | None:
+    bound = tree.get(path)
+    return bytes(bound) if isinstance(bound, (bytes, bytearray)) and bound else None
+
+
+def _remote_keep_refusal(
+    signature: dict[str, Any], identity: Any, ctx: HandlerContext,
+) -> dict[str, Any] | None:
+    """X-2's checks that come between the request's shape and verification.
+
+    ``POST-0.8.3.31-A`` DRAFT 2 §2.4, in its order: the request's shape →
+    ``400 invalid_params``; the **effective** targets are exactly one
+    concrete P → ``path_required`` / ``ambiguous_resource`` /
+    ``malformed_resource``; `signature.signer` is the `author`, and P is not
+    under `system/signature/` → ``400 invalid_params``. Verification, the
+    reach check (``403 capability_denied``) and *held at P* (``404``) follow
+    in :func:`keep_signature`.
+
+    ⛔ **The keep oracle this closes:** *"A caller with any key produces a
+    genuine signature over any hash"*, so the old order — verify, then held
+    anywhere — told any `keep` grantee whether this peer held any hash, and a
+    kept signature, being bound at a pointer, was itself a held target: one
+    identity kept its own signature over its own signature without bound.
+    """
+    from entity_core.protocol.signature_binding import keep_request_defect
+
+    defect = keep_request_defect(signature, identity)
+    if defect is not None:
+        return _error(400, defect.code or "invalid_params", defect.detail)
+    path, err = require_single_resource_target(ctx, "`keep` from a remote caller")
+    if err is not None:
+        return err
+    assert path is not None
+    signer = signature["data"]["signer"]
+    if ctx.author_identity_hash is None or bytes(signer) != bytes(
+        ctx.author_identity_hash,
+    ):
+        return _error(
+            400, "invalid_params",
+            "`signature.signer` must be the request's `author`",
+        )
+    if "/system/signature/" in f"/{path.lstrip('/')}/" or path.rstrip("/").endswith(
+        "system/signature",
+    ):
+        return _error(
+            400, "invalid_params",
+            "a signature pointer is never a held location for a remote caller",
+        )
+    return None
 
 
 async def signature_handler(
@@ -169,13 +246,28 @@ async def signature_handler(
     identity = _as_data_map(data.get("identity"))
 
     pathway = ctx.emit_pathway
-    outcome = keep_signature(
-        signature,
-        identity,
-        pathway.entity_tree,
-        pathway.content_store,
-        is_held=pathway.is_held,
-    )
+    if _is_the_peers_own(ctx):
+        outcome = keep_signature(
+            signature,
+            identity,
+            pathway.entity_tree,
+            pathway.content_store,
+            is_held=pathway.is_held,
+        )
+    else:
+        refusal = _remote_keep_refusal(signature, identity, ctx)
+        if refusal is not None:
+            return refusal
+        held_at = _bound_at(pathway.entity_tree, ctx.resource_targets[0])
+        target_path = ctx.resource_targets[0]
+        outcome = keep_signature(
+            signature,
+            identity,
+            pathway.entity_tree,
+            pathway.content_store,
+            is_held=lambda t: held_at is not None and held_at == t,
+            may_reach=lambda: ctx.caller_may_get(target_path),
+        )
     if not outcome.ok:
         return _error(
             _STATUS_FOR_CODE.get(outcome.code or "", 400),

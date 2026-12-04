@@ -100,6 +100,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from entity_core.capability.checking import NEVER_MATCH
 from entity_core.capability.revocation import write_revocation_marker
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
@@ -829,6 +830,7 @@ def _re_derive_role_internal(
     operation: str,
     parent_cap_expires_at: int | None = None,
     caller_expires_at: int | None = None,
+    caller_frame: str | None = None,
 ) -> dict[str, Any]:
     """Per-assignee ordered re-derive (issue-first).
 
@@ -951,8 +953,12 @@ def _re_derive_role_internal(
         hypothetical = {"data": {"grants": derived_grants}}
         if effective_expires is not None:
             hypothetical["data"]["expires_at"] = effective_expires
+        # §5.5a surface 4 (E7, by reference: define and re-derive): derived
+        # grants in the local frame, `caller_grants` in their granter's.
         rl2_result = is_attenuated(
             hypothetical, caller_cap_for_check, local_peer_id_for_attenuation,
+            child_granter_peer_id=local_peer_id_for_attenuation,
+            parent_granter_peer_id=caller_frame or local_peer_id_for_attenuation,
         )
         if not rl2_result.valid:
             try:
@@ -1204,6 +1210,12 @@ def _as_capability_dict(
     return {"data": data}
 
 
+def _caller_frame(ctx: HandlerContext) -> str:
+    """The presented capability's granter frame (§5.5a), as dispatch resolved it;
+    local for a context dispatch never framed (the peer's own capability)."""
+    return ctx.caller_capability_granter_peer_id or ctx.local_peer_id
+
+
 def _check_rl2(
     ctx: HandlerContext,
     derived_grants: list[dict[str, Any]],
@@ -1232,7 +1244,22 @@ def _check_rl2(
 
     caller_cap = _as_capability_dict(ctx.caller_capability)
 
-    result = is_attenuated(hypothetical, caller_cap, ctx.local_peer_id)
+    # Frames (ENTITY-CORE-PROTOCOL.md §5.5a surface 4, POST-0.8.3.31-A E7):
+    # `is_attenuated` reads the synthetic capability in the local frame and
+    # caller_capability in its granter's. A check that reads both locally,
+    # or both in the caller's frame, is non-conformant: each admits a role
+    # wider than the assigner holds.
+    frame = _caller_frame(ctx)
+    if frame == NEVER_MATCH:
+        return _error(
+            403, "assigner_authority_insufficient",
+            "the caller capability's granter does not resolve (§5.5a)",
+        )
+    result = is_attenuated(
+        hypothetical, caller_cap, ctx.local_peer_id,
+        child_granter_peer_id=ctx.local_peer_id,
+        parent_granter_peer_id=frame,
+    )
     if not result.valid:
         return _error(
             403, "assigner_authority_insufficient",
@@ -1338,6 +1365,7 @@ async def _handle_define(
         caller_grants=_capability_grants(ctx.caller_capability),
         caller_expires_at=_caller_cap_expires(ctx),
         local_peer_id_for_attenuation=ctx.local_peer_id,
+        caller_frame=_caller_frame(ctx),
         operation=_OP_DEFINE,
     )
 
@@ -1851,6 +1879,7 @@ async def _handle_re_derive(
         caller_grants=_capability_grants(ctx.caller_capability),
         caller_expires_at=_caller_cap_expires(ctx),
         local_peer_id_for_attenuation=ctx.local_peer_id,
+        caller_frame=_caller_frame(ctx),
         operation=_OP_RE_DERIVE,
     )
     return _ok(

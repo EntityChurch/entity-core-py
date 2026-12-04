@@ -18,6 +18,12 @@ from entity_handlers.continuation import (
     CONTINUATION_SUSPENDED_TYPE,
     _synthesized_step_key,
 )
+from tests.continuation_caps import (
+    host_dispatch_cap,
+    host_grants,
+    identity_hash,
+    put_signed_cap,
+)
 
 
 class TestContinuationHandler:
@@ -57,16 +63,12 @@ class TestContinuationHandler:
             })
             return ExecuteResult(status=200, result={"dispatched": True})
 
-        # Create a full-access dispatch capability for test continuations (W9)
-        dispatch_cap = Entity(
-            type="system/capability/token",
-            data={
-                "grants": [{"handlers": {"include": ["*"]},
-                            "resources": {"include": ["*"]},
-                            "operations": {"include": ["*"]}}],
-            },
-        )
-        dispatch_cap_hash = content_store.put(dispatch_cap)
+        # Create a full-access dispatch capability for test continuations (W9).
+        # T8: rooted at and granted to this host, signed, kept as install
+        # keeps one — the advance verifies its stored authority, and the
+        # unsigned granter-less token this fixture used is refused (§3.6
+        # step 5, §4.2).
+        dispatch_cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
         ctx = HandlerContext(
             local_peer_id=keypair.peer_id,
@@ -933,11 +935,12 @@ class TestContinuationInstall:
     @pytest.mark.asyncio
     async def test_install_self_rooted_capability_succeeds(self, setup_context):
         """Author-rooted dispatch_capability: 200 + continuation persisted."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
-        emit_pathway, ctx, _ = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = self._put_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        emit_pathway, ctx, keypair = setup_context
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability its own (§3.2's
+        # system-created shape), not an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         ctx.resource_targets = ["system/continuation/suspended/install-test"]
 
         # Per P-CONTINUATION-1: caller passes a system/continuation entity
@@ -1171,11 +1174,12 @@ class TestContinuationInstall:
         """Install with params.type=system/continuation/join produces
         a join entity. Per P-CONTINUATION-1: caller passes the join
         entity directly with `expected` already populated."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
-        emit_pathway, ctx, _ = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = self._put_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        emit_pathway, ctx, keypair = setup_context
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability its own (§3.2's
+        # system-created shape), not an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         ctx.resource_targets = ["system/continuation/suspended/join-test"]
 
         params = {
@@ -1200,17 +1204,25 @@ class TestContinuationInstall:
 
     @pytest.mark.asyncio
     async def test_install_delegated_chain_terminating_at_author(self, setup_context):
-        """Delegated cap whose root chain terminates at author: 200."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
-        emit_pathway, ctx, _ = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        delegate = bytes([ALG_ECFV1_SHA256]) + b"delegt" + b"\x00" * 26
+        """Delegated cap whose root chain terminates at author: 200.
 
-        root_hash = self._put_cap(emit_pathway.content_store, granter=author)
-        leaf_hash = self._put_cap(
-            emit_pathway.content_store, granter=delegate, parent=root_hash,
+        T8: the author is this host — the root of a local chain is the
+        local peer (§4.2) — and the leaf, a delegate's, is granted back to
+        the host that dispatches it (§4.2 (iii)). The writer is in-chain at
+        the ROOT, which is what this row is about (§3.1a).
+        """
+        emit_pathway, ctx, keypair = setup_context
+        delegate = Keypair.generate()
+
+        root_hash = put_signed_cap(
+            emit_pathway, keypair, grantee=identity_hash(delegate),
+            grants=host_grants(keypair),
         )
-        ctx.remote_identity_hash = author
+        leaf_hash = put_signed_cap(
+            emit_pathway, delegate, grantee=identity_hash(keypair), parent=root_hash,
+            grants=host_grants(keypair),
+        )
+        ctx.remote_identity_hash = identity_hash(keypair)
         ctx.resource_targets = ["system/continuation/suspended/delegated"]
 
         params = {
@@ -1232,13 +1244,11 @@ class TestContinuationInstall:
     async def test_v19_dynamic_execute_field_extraction(self, setup_context):
         """*_extract overrides static target/operation/resource at dispatch;
         falls back to static when the path misses (§2.2 / §3.6)."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        cap_hash = self._put_cap(
-            emit_pathway.content_store,
-            granter=bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26,
-        )
+        # T8: the advance verifies its stored authority — a capability
+        # rooted at and granted to this host, signed (§3.6 step 5).
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
         continuation = Entity(type=CONTINUATION_TYPE, data={
             "target": "static/target",
@@ -1287,13 +1297,11 @@ class TestContinuationInstall:
     @pytest.mark.asyncio
     async def test_v19_transform_ops_notification_rewrite(self, setup_context):
         """G1: strip_prefix+prepend rewrite a field before dispatch."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        cap_hash = self._put_cap(
-            emit_pathway.content_store,
-            granter=bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26,
-        )
+        # T8: the advance verifies its stored authority — a capability
+        # rooted at and granted to this host, signed (§3.6 step 5).
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
         continuation = Entity(type=CONTINUATION_TYPE, data={
             "target": "system/tree",
@@ -1330,13 +1338,11 @@ class TestContinuationInstall:
         """v1.16 §3.6: Merge mode shallow-unions the transformed map into
         static params; dynamic keys win on collision. This is the
         fetch-diff assembly path: static {prefix} + dynamic {base}."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        cap_hash = self._put_cap(
-            emit_pathway.content_store,
-            granter=bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26,
-        )
+        # T8: the advance verifies its stored authority — a capability
+        # rooted at and granted to this host, signed (§3.6 step 5).
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
         continuation = Entity(type=CONTINUATION_TYPE, data={
             "target": "system/revision",
@@ -1372,13 +1378,11 @@ class TestContinuationInstall:
         """v1.16 §3.4: a non-map post-transform value under result_merge
         degrades to static-only params and binds a merge_value_not_map
         marker at the per-reason path. Dispatch still proceeds."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         emit_pathway, ctx, keypair = setup_context
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        cap_hash = self._put_cap(
-            emit_pathway.content_store,
-            granter=bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26,
-        )
+        # T8: the advance verifies its stored authority — a capability
+        # rooted at and granted to this host, signed (§3.6 step 5).
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
         continuation = Entity(type=CONTINUATION_TYPE, data={
             "target": "system/revision",
@@ -1513,11 +1517,12 @@ class TestContinuationInstall:
     @pytest.mark.asyncio
     async def test_v116_install_accepts_result_merge(self, setup_context):
         """v1.16 §2.1: result_merge alone (no result_field) installs."""
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
-        emit_pathway, ctx, _ = setup_context
-        author = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-        cap_hash = self._put_cap(emit_pathway.content_store, granter=author)
-        ctx.remote_identity_hash = author
+        emit_pathway, ctx, keypair = setup_context
+        # T8: install verifies a local target's dispatch_capability, so the
+        # writer is this host and the capability its own (§3.2's
+        # system-created shape), not an unsigned one naming `author`.
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
+        ctx.remote_identity_hash = identity_hash(keypair)
         ctx.resource_targets = ["system/continuation/suspended/merge-ok"]
 
         params = {"type": "system/continuation", "data": {
@@ -1543,11 +1548,9 @@ class TestContinuationInstall:
         emit_pathway, ctx, keypair = setup_context
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
 
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
-        cap_hash = self._put_cap(
-            emit_pathway.content_store,
-            granter=bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26,
-        )
+        # T8: the advance verifies its stored authority — a capability
+        # rooted at and granted to this host, signed (§3.6 step 5).
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
         async def _boom(*a, **k):
             raise RuntimeError("inbox unreachable")
@@ -1704,15 +1707,13 @@ class TestContinuationInstall:
         it exercises the REAL inbox handler so the dispatch side-effect (not
         just a status 200) is the oracle.
         """
-        from entity_core.utils.ecf import ALG_ECFV1_SHA256
         from entity_handlers.inbox import inbox_handler
 
         emit_pathway, ctx, keypair = setup_context
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        cap_hash = self._put_cap(
-            emit_pathway.content_store,
-            granter=bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26,
-        )
+        # T8: the advance verifies its stored authority — a capability
+        # rooted at and granted to this host, signed (§3.6 step 5).
+        cap_hash = host_dispatch_cap(emit_pathway, keypair)
 
         # Real dispatcher: bridge system/inbox -> the real inbox_handler,
         # sharing the same emit_pathway, honoring resource_targets.

@@ -31,9 +31,67 @@ deleting the thing.**
 
 ---
 
+## SA-PY-120 — REVISION §6.1 writes `/`'s required excludes root-relative, §2.4 makes a `/` prefix's paths peer-qualified, and this seat's two engines read them in different frames
+
+**Status:** **open, and it is a live inconsistency HERE, not only a text question.** Found
+by T8's row-8 build (2026-11-07), deliberately not changed in that commit because the fix
+moves version-root hashes and the text does not say which frame is right.
+
+**The text.** §6.1 tells a `/` prefix to exclude `system/revision/*` (and the other four),
+written relative to this peer's root. §2.4 resolves a peer-relative path to absolute, and
+under a `/` prefix the path relative to the prefix is `{peer_id}/system/…`, not `system/…`.
+
+**What this seat does.** The validator and the auto-version write gate treat `/` as the
+local root, so `system/history/*` excludes `system/history/…` from **firing**.
+`compute_versioned_bindings` normalizes `/` to the universal namespace, so the trie filter
+sees `{local}/system/history/…` and a `system/*`-style exclude filters **nothing** from the
+version root a `/` config emits. Same config, two frames: the write does not fire a version,
+and the next version that does fire still carries the excluded subtree.
+
+**The question:** under a `/` prefix, are §6.1's required excludes root-relative (and
+`compute_versioned_bindings` is wrong), or peer-qualified (and §6.1's own list is wrong for
+`/`)? Whichever it is, both engines here move together, and the version-root hash for a `/`
+config changes.
+
+---
+
+## SA-PY-119 — IDENTITY §6.0a gives `configure`'s controller cap a `parent`, and core rule 3's `minted_under` makes any such mint unpresentable
+
+**Status:** **open — we believe it is arch's already-open §3 item; filed so this seat's
+interim is traceable.** go reads it the same way and builds the same interim (go
+`ext/identity/configure.go` `handleConfigure`: *"whether rules 2 and 3 reach the extension
+mints is arch's open §3 item, so go builds rule 1 here"*).
+
+**The text.** EXTENSION-IDENTITY §6.0a issue_local_caps (v3.11): a caller-requested
+`configure` mints within the presented capability, and *"each cap carries `expires_at` no
+later than the presented capability's and records its content hash as `parent`."* Core §6.2
+*Mints at a caller's request* rule 3, after C-10, records that hash as **`minted_under`**, and
+§6.5's chain step refuses **any presented chain a link of which carries `minted_under`**
+(`403 capability_denied`): *"A grant minted at a caller's request is the minting peer's stored
+authority, never a bearer credential."*
+
+**Why neither spelling can be built.** The local-peer→controller cap **is** a bearer
+credential: the controller presents it. Stamped `parent`, it fails chain linkage (its granter
+is this peer, the parent's grantee is the configurer). Stamped `minted_under`, it is refused at
+every use. Rule 2 (`expires_at`) alone is buildable, but builds a cap that dies with the
+configurer's token, which §6.0a's later re-mints at arrival (`_apply_acceptance`, from the
+persisted `controller_grants`) would not share — so it is not a rule to build half of.
+
+**What we built in the meantime:** rule 1 only (I-2) — `controller_grants` ⊆ the presented
+capability, §5.5a surface 4's frames, `403 scope_exceeds_authority` and no cap issued.
+`identity.handle_configure`; rows `TestConfigureIsBoundedByItsCaller`.
+
+**The question:** does §6.0a's rule 2/3 sentence predate C-10 and fall away for a bearer
+mint, or does the controller cap need a different revocation link?
+
+---
+
 ## SA-PY-118 — R-5 makes a `tree:put` an arrival, and the cohort now splits on whether an arrival's keeper runs there
 
-**Status:** **open, and we are the seat on the other side of it.** `entity-core-rust` filed
+**Status:** ✅ **RULED our way, 2026-11-06** (arch `ROUTING-2026-11-06-a-entity-core-go-entity-core-keystone-the-core-fold-is-in-0-8-3-31-and-eighteen-extensions-every-reading-is-ruled-and-identity-s-revision-has-its-index`
+§3: *"a `put` arrival keeps its carried entitled signatures: RULED keep … rust changes"*; text
+owed to the repair set §7.3). Nothing to change here. Was: **open, and we are the seat on
+the other side of it.** `entity-core-rust` filed
 the same question as `A-R38-3` (rust `ROUTING-2026-11-05-d` §4) and took the **opposite**
 interim. Both readings are built and both are measurable from outside, so this is a real
 divergence and not two phrasings. Routed in py `ROUTING-2026-11-05-b`.
@@ -121,7 +179,7 @@ for the case it is about.
 
 ## SA-PY-116 — §9.2 and the repair set's §7.4 both govern an arriving revocation, and whether confinement applies to one is unruled
 
-**Status:** **open, following go.** go built the exemption and asked arch to confirm it
+**Status:** ✅ **RULED, 2026-11-06 — a revocation is exempt from §9.2** (arch `ROUTING-2026-11-06-a-…` §3: *"Refusing a removal fails open … All three seats already build it"*). Nothing to change. Was: **open, following go.** go built the exemption and asked arch to confirm it
 (go `ROUTING-2026-11-05-i` §4a, relayed in `-h` §5); we build it the same way so the cohort
 does not split while the question is open, and this entry is what stops that choice from
 reading as settled.

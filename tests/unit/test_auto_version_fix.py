@@ -322,12 +322,19 @@ class TestCommitDedup:
         assert second != first
 
 
+def _validate(config_data: dict) -> list[str]:
+    # T8 row 8: a prefix is judged in the local peer's frame, so the validator
+    # takes the local peer id. These rows use the root and unqualified
+    # spellings, whose verdict does not depend on which peer is local.
+    return validate_revision_config(config_data, "test-peer")
+
+
 class TestValidateRevisionConfig:
     def test_auto_version_off_skips_validation(self):
-        assert validate_revision_config({"prefix": "/", "auto_version": False}) == []
+        assert _validate({"prefix": "/", "auto_version": False}) == []
 
     def test_universal_tree_requires_excludes(self):
-        errors = validate_revision_config({
+        errors = _validate({
             "prefix": "/", "auto_version": True,
         })
         assert errors
@@ -338,7 +345,7 @@ class TestValidateRevisionConfig:
 
     def test_universal_tree_with_system_shorthand(self):
         # `system/**` covers all required paths.
-        errors = validate_revision_config({
+        errors = _validate({
             "prefix": "/",
             "auto_version": True,
             "exclude": ["system/*"],
@@ -346,7 +353,7 @@ class TestValidateRevisionConfig:
         assert errors == []
 
     def test_universal_tree_with_explicit_excludes(self):
-        errors = validate_revision_config({
+        errors = _validate({
             "prefix": "/",
             "auto_version": True,
             "exclude": [
@@ -360,7 +367,7 @@ class TestValidateRevisionConfig:
         assert errors == []
 
     def test_universal_tree_missing_one_exclude(self):
-        errors = validate_revision_config({
+        errors = _validate({
             "prefix": "/",
             "auto_version": True,
             "exclude": [
@@ -376,14 +383,14 @@ class TestValidateRevisionConfig:
 
     def test_application_prefix_doesnt_need_system_excludes(self):
         # A tracked prefix distinct from system/** is self-excluding.
-        errors = validate_revision_config({
+        errors = _validate({
             "prefix": "project/",
             "auto_version": True,
         })
         assert errors == []
 
     def test_invalid_prefix_reported(self):
-        errors = validate_revision_config({
+        errors = _validate({
             "prefix": "project",  # missing trailing slash
             "auto_version": True,
         })

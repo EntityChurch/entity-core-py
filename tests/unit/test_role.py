@@ -2350,3 +2350,37 @@ class TestDispatcher:
         ))
         assert result["status"] == 501
         assert result["result"]["data"]["code"] == "unsupported_operation"
+
+
+class TestX12RoleMintFrame:
+    """X-12 at ROLE (POST-0.8.3.31-A E7): the role-derived grants are read in the
+    local frame — this peer signs them — and the caller's capability in its
+    granter's. RL2 read both locally, so a foreign `data/*` covered ours."""
+
+    @staticmethod
+    def _g(resources: list[str]) -> list[dict[str, Any]]:
+        return [{
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": resources},
+            "operations": {"include": ["get"]},
+        }]
+
+    def _define(self, ask: list[str]) -> dict[str, Any]:
+        ctx = _make_ctx(caller_grants=self._g(["data/*"]))
+        x = Keypair.generate().peer_id
+        ctx.handler.caller_capability_granter_peer_id = x
+        path = role_definition_path("admin", "operator")
+        _set_resource(ctx, path)
+        resolved = [r.replace("{X}", x) for r in ask]
+        return _run(role_handler(
+            path, "define", {"data": {"grants": self._g(resolved)}}, ctx.handler,
+        ))
+
+    def test_arm_a_a_foreign_data_star_does_not_cover_ours(self):
+        result = self._define(["data/*"])
+        assert result["status"] == 403, result
+        assert result["result"]["data"]["code"] == "assigner_authority_insufficient"
+
+    def test_arm_b_the_granters_own_namespace_is_covered(self):
+        result = self._define(["/{X}/data/sub/*"])
+        assert result["status"] == 200, result

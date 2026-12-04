@@ -41,7 +41,7 @@ import time
 from typing import Any
 
 from entity_core.capability.checking import grant_readable, unmatchable_scope_pattern
-from entity_core.capability.delegation import is_attenuated
+from entity_core.capability.delegation import is_attenuated, mint_within_presented
 from entity_core.capability.record_lifetime import (
     PolicyMatch,
     match_policy_entry,
@@ -110,6 +110,28 @@ def _grants_subset(child_grants: list[dict[str, Any]],
     hypothetical_child = {"data": {"grants": child_grants}}
     hypothetical_parent = {"data": {"grants": parent_grants}}
     result = is_attenuated(hypothetical_child, hypothetical_parent, local_peer_id)
+    return result.valid, result.error
+
+
+def presented_frame(ctx: HandlerContext) -> str | None:
+    """The presented capability's granter frame (§5.5a), as dispatch resolved it.
+
+    ``None`` from the dispatcher means no capability was presented; an
+    in-process context that never ran dispatch has no frame either, and its
+    capability is one this peer holds, so the local frame is the
+    by-construction one. An unresolvable granter arrives as ``NEVER_MATCH``
+    and :func:`mint_within_presented` refuses it.
+    """
+    return ctx.caller_capability_granter_peer_id or ctx.local_peer_id
+
+
+def _mint_subset(minted: list[dict[str, Any]],
+                 presented: list[dict[str, Any]],
+                 ctx: HandlerContext) -> tuple[bool, str | None]:
+    """§5.5a surface 4 for this handler's mints; see :func:`mint_within_presented`."""
+    result = mint_within_presented(
+        minted, presented, ctx.local_peer_id, presented_frame(ctx),
+    )
     return result.valid, result.error
 
 
@@ -772,8 +794,11 @@ async def _handle_request(
         return _error(403, "scope_exceeds_authority",
                       "caller capability has no grants")
 
-    # Ceiling 1: caller's authenticated cap (attenuation floor).
-    ok, sub_err = _grants_subset(grants, caller_grants, ctx.local_peer_id)
+    # Ceiling 1: caller's presented cap (attenuation floor), each side in its
+    # own frame — §5.5a surface 4 (X-12, E5). This read both sides locally,
+    # so a foreign leaf `data/*` (X's namespace) covered a mint of OUR
+    # `data/*`, and the in-scope `/{X}/data/sub/*` was refused.
+    ok, sub_err = _mint_subset(grants, caller_grants, ctx)
     if not ok:
         return _error(403, "scope_exceeds_authority",
                       f"request exceeds caller authority: {sub_err}")
@@ -1262,8 +1287,11 @@ async def _handle_configure(
     caller_grants = caller_cap.get("grants")
     at_a_callers_request = isinstance(caller_grants, list)
     if at_a_callers_request:
-        frame = ctx.caller_capability_granter_peer_id or ctx.local_peer_id
-        ok, sub_err = _grants_subset(grants, caller_grants, frame)
+        # §5.5a surface 4 (X-12, E6): the entry in OUR frame — every later
+        # handshake re-mints from it here — and the presented capability in
+        # its granter's. Reading both in the granter's frame admitted a
+        # `data/*` entry under X's leaf `data/*`, a standing escalation.
+        ok, sub_err = _mint_subset(grants, caller_grants, ctx)
         if not ok:
             return _error(
                 403, "scope_exceeds_authority",

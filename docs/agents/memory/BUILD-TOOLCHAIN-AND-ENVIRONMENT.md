@@ -10,6 +10,15 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⛔ **`git add -A` IN THE MAIN TREE STAGES A RUNNING AGENT'S WORKTREE AS AN EMBEDDED
+  GITLINK.** *2026-11-07. Enforcement point: `.gitignore` → `.claude/worktrees/`.*
+  An `isolation: worktree` sub-agent checks out under `.claude/worktrees/agent-*`, inside this
+  repo. A tree-wide `git add -A` then commits each as a gitlink (git prints *"adding embedded
+  git repository"* and commits anyway). Caught before push and amended out. The container
+  build was never at risk — `.dockerignore` already excludes `.claude` — so only the commit
+  carried it. **Stage paths, or keep the ignore.**
+
+
 - ⭐⭐ **`df` SAYS 73 GiB FREE AND EVERY WRITE FAILS `ENOSPC`: ON BTRFS THE NUMBER TO READ IS
   METADATA, AND THE SECOND ONE IS *DEVICE UNALLOCATED*.**
   *2026-11-05. Enforcement point: `btrfs filesystem usage /` before blaming a build, a podman

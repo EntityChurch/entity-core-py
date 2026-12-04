@@ -41,6 +41,7 @@ from entity_core.types.deletion_marker import (
     is_deletion_marker,
 )
 from entity_core.utils.ecf import compute_ecf_hash, hash_to_display, is_zero_hash
+from entity_core.utils.identity import is_peer_id
 from entity_handlers.manifest import error_response as _error_response
 
 if TYPE_CHECKING:
@@ -135,25 +136,58 @@ REQUIRED_EXCLUDE_PATHS: tuple[str, ...] = (
 )
 
 
-def _canonical_prefix(prefix: str) -> str:
-    """Strip leading and trailing '/' to get canonical form P."""
-    return prefix.strip("/")
+def local_frame_prefix(prefix: str, local_peer_id: str) -> str | None:
+    """The prefix as THIS peer's tree sees it — the one frame §6.1 is judged in.
 
+    Returns the local-relative prefix with no surrounding ``/`` (``""`` is the
+    whole local tree), or ``None`` when the prefix does not reach the local
+    tree at all.
 
-def _prefix_encompasses(prefix: str, required_path: str) -> bool:
-    """True if the tracked prefix covers (or IS) the required-exclude path.
+    §2.4: ``prefix`` is an absolute path and *"peer-relative input is resolved
+    to absolute"* (V7 §5.4), so ``system/``, ``{local}/system/`` and
+    ``/{local}/system/`` are ONE prefix and are judged identically. ``/`` and
+    ``/{local}/`` both reach the whole local tree. Any other absolute prefix
+    names another namespace — a foreign peer (§8.7.2's ``/{peerD}/`` scope) or
+    no peer at all — and holds none of the paths auto-version writes, which
+    are this peer's.
 
-    The tracked prefix `"/"` (universal) encompasses everything. A non-universal
-    prefix encompasses a required path only when the required path lies at or
-    below the canonical prefix.
+    ⛔ **T8 row 8 (a).** The check used to strip slashes off the string as
+    written, so ``/{local}/system/`` became ``{local}/system`` — which
+    encompasses no ``system/…`` path — and took ``auto_version`` with no
+    excludes at all. The runtime reads this same function, so a spelling the
+    validator judges is the spelling the engine runs.
     """
-    canonical = _canonical_prefix(prefix)
-    if canonical == "":
-        return True
-    # required_path is like "system/revision/"; treat the canonical prefix as
-    # a literal path segment boundary.
-    canonical_slash = canonical + "/"
-    return required_path.startswith(canonical_slash) or canonical_slash.startswith(required_path)
+    if not prefix.startswith("/"):
+        slash = prefix.find("/")
+        first = prefix if slash < 0 else prefix[:slash]
+        if first == local_peer_id or is_peer_id(first):
+            prefix = "/" + prefix
+        else:
+            return prefix.strip("/")
+    rest = prefix[1:]
+    if rest.strip("/") == "":
+        return ""
+    namespace, _, tail = rest.partition("/")
+    if namespace != local_peer_id:
+        return None
+    return tail.strip("/")
+
+
+def _required_subtree_in_frame(frame: str, required_path: str) -> str | None:
+    """Where ``required_path`` (local-root-relative, e.g. ``system/history/``)
+    sits in the frame of a prefix at ``frame`` — the frame §2.4 writes
+    ``exclude`` in, and the one ``glob_match`` is run in at runtime.
+
+    ``None`` when the prefix does not encompass it. ``""`` when the prefix lies
+    INSIDE it, so that everything under the prefix is engine state.
+    """
+    if frame == "":
+        return required_path
+    if required_path.startswith(frame + "/"):
+        return required_path[len(frame) + 1:]
+    if (frame + "/").startswith(required_path):
+        return ""
+    return None
 
 
 def _exclude_covers(exclude_patterns: list[str], required_path: str) -> bool:
@@ -172,11 +206,16 @@ def _exclude_covers(exclude_patterns: list[str], required_path: str) -> bool:
     leniency would let V2 pass a config whose reentrancy exclusion does not
     exclude — the self-feeding loop §6.1 exists to prevent, admitted by the
     check written to forbid it.
+
+    ``required_path`` is in the PREFIX's frame (:func:`_required_subtree_in_frame`);
+    ``""`` is the whole prefix, which only form 1 covers.
     """
+    if "*" in exclude_patterns:
+        return True
+    if not required_path:
+        return False
     req = required_path.rstrip("/") + "/"
     for pat in exclude_patterns:
-        if pat == "*":
-            return True
         if pat.endswith("/*") and req.startswith(pat[:-1]):
             return True
     return False
@@ -278,12 +317,46 @@ def _effective_deletion_resolution(strategy: str | None) -> str:
     return DELETION_RESOLUTION_DEFAULT
 
 
-def validate_revision_config(config_data: dict[str, Any]) -> list[str]:
+def missing_required_excludes(
+    prefix: str, excludes: list[str], local_peer_id: str,
+    required: tuple[str, ...] = REQUIRED_EXCLUDE_PATHS,
+) -> list[str]:
+    """§6.1's required excludes that ``excludes`` does not cover, each named as
+    the pattern that would cover it IN THE PREFIX'S FRAME.
+
+    ⛔ **T8 row 8 (b).** §2.4: ``exclude`` is *"relative to ``prefix``"*, and
+    ``glob_match``'s subject is the prefix-relative path — the frame
+    :func:`compute_versioned_bindings` and auto-version's emission gate both
+    match in. This check compared the patterns against the ROOT-relative
+    required path instead, so for ``system/`` it demanded ``system/history/*``
+    (which matches nothing there: the subject is ``history/…``) and refused
+    the correctly framed ``history/*``. The "validated" config then versioned
+    every ``system/history`` and ``system/clock`` write.
+    """
+    frame = local_frame_prefix(prefix, local_peer_id)
+    if frame is None:
+        return []
+    missing: list[str] = []
+    for req in required:
+        in_frame = _required_subtree_in_frame(frame, req)
+        if in_frame is None or _exclude_covers(excludes, in_frame):
+            continue
+        missing.append(in_frame + "*" if in_frame else "*")
+    return missing
+
+
+def validate_revision_config(
+    config_data: dict[str, Any], local_peer_id: str,
+) -> list[str]:
     """Return a list of validation errors; empty list means valid.
 
     Per PROPOSAL-REVISION-AUTO-VERSION-FIX §6D.4: configs with
     `auto_version: true` whose prefix encompasses a required-exclude path
     MUST have that path in the exclude list. This is fail-closed.
+
+    ``local_peer_id`` is not optional: a prefix is judged in this peer's frame
+    (:func:`local_frame_prefix`), and a peer-qualified spelling cannot be
+    judged without knowing which peer is local.
     """
     errors: list[str] = []
     if not config_data.get("auto_version"):
@@ -297,14 +370,11 @@ def validate_revision_config(config_data: dict[str, Any]) -> list[str]:
         return errors
 
     excludes = list(config_data.get("exclude") or [])
-    missing = [
-        req for req in REQUIRED_EXCLUDE_PATHS
-        if _prefix_encompasses(prefix, req) and not _exclude_covers(excludes, req)
-    ]
+    missing = missing_required_excludes(prefix, excludes, local_peer_id)
     if missing:
         errors.append(
-            "auto_version: true requires excludes covering: "
-            + ", ".join(sorted(missing))
+            f"auto_version: true with prefix {prefix!r} requires excludes, "
+            "relative to the prefix (§2.4): " + ", ".join(sorted(missing))
         )
     return errors
 
@@ -3693,19 +3763,22 @@ async def _handle_config_set(
 
     # V2: auto_version exclude enforcement
     if cfg.get("auto_version"):
-        errors = validate_revision_config(cfg)
+        errors = validate_revision_config(cfg, ctx.local_peer_id)
         if errors:
             return _error_response(400, "config/missing-required-exclude", "; ".join(errors))
 
     # V3: trie root exclude when prefix encompasses system/tree/root/
     if cfg.get("auto_version"):
-        if _prefix_encompasses(prefix, "system/tree/root/"):
-            excludes = list(cfg.get("exclude") or [])
-            if not _exclude_covers(excludes, "system/tree/root/"):
-                return _error_response(
-                    400, "config/missing-trie-root-exclude",
-                    f"auto_version with prefix {prefix!r} requires system/tree/root/* in exclude",
-                )
+        missing_root = missing_required_excludes(
+            prefix, list(cfg.get("exclude") or []), ctx.local_peer_id,
+            required=("system/tree/root/",),
+        )
+        if missing_root:
+            return _error_response(
+                400, "config/missing-trie-root-exclude",
+                f"auto_version with prefix {prefix!r} requires "
+                f"{missing_root[0]} in exclude (relative to the prefix, §2.4)",
+            )
 
     # merge_order validation
     merge_order = cfg.get("merge_order")

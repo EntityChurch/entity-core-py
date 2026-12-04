@@ -21,7 +21,38 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from entity_core.protocol.entity import Entity
-from entity_core.utils.ecf import Hash
+from entity_core.utils.ecf import Hash, compute_ecf_hash, get_hash_algorithm
+
+
+class ContentHashMismatchError(ValueError):
+    """An entity was put under a carried ``content_hash`` it does not hash to.
+
+    ⛔ **T8 row 7.** :meth:`Entity.compute_hash` returns a carried hash
+    verbatim (§1.8's *trust* half), so a store keyed by it files whatever
+    ``{type, data}`` a caller attached to whatever hash it named. Every receive
+    boundary validates first (§1.8 item 1); this is the guard beneath them, so
+    a boundary that forgets is refused rather than corrupting the store.
+    """
+
+
+def _require_carried_hash_binds(entity: Entity, h: Hash) -> None:
+    """Refuse ``entity`` if ``h`` is a carried hash that is not its own.
+
+    Validation, not re-derivation: the key stays the carried hash, recomputed
+    only to compare, under the format the hash itself names (§4.5a). Runs on the
+    new-hash path only — a hash already present stores nothing, so it cannot
+    plant anything, and the H-G3 short-circuit keeps its cost.
+    """
+    if entity.content_hash is None:
+        return
+    computed = compute_ecf_hash(
+        {"type": entity.type, "data": entity.data}, get_hash_algorithm(h),
+    )
+    if computed != h:
+        raise ContentHashMismatchError(
+            f"refusing to store a {entity.type!r} entity under a carried "
+            "content_hash that is not content_hash({type, data}) (§1.8 item 1)"
+        )
 
 
 class ContentStore:
@@ -50,10 +81,15 @@ class ContentStore:
 
         Returns:
             The content hash bytes.
+
+        Raises:
+            ContentHashMismatchError: ``entity`` carries a ``content_hash``
+                that is not the hash of its ``{type, data}`` (T8 row 7).
         """
         h = entity.compute_hash()
         if h in self._store:
             return h
+        _require_carried_hash_binds(entity, h)
         self._store[h] = entity
         return h
 
@@ -158,6 +194,7 @@ class NotifyingContentStore(ContentStore):
         h = entity.compute_hash()
         if h in self._store:
             return h
+        _require_carried_hash_binds(entity, h)
         self._store[h] = entity
         if self._content_hooks:
             event = ContentStoreEvent(hash=h, entity=entity)

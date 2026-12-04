@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from entity_core.capability.delegation import is_attenuated
+from entity_core.capability.delegation import mint_within_presented
 from entity_core.capability.grant_signing import (
     build_signed_handler_grant,
     grant_signature_path,
@@ -28,31 +28,6 @@ from entity_handlers._chain_proof import (
 )
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import relative_under, require_single_resource_target
-
-
-def _grants_subset(
-    child_grants: list[dict[str, Any]],
-    parent_grants: list[dict[str, Any]],
-    frame_peer_id: str,
-) -> tuple[bool, str | None]:
-    """True iff every child grant is covered by some parent grant.
-
-    S-15 rule 1's subset relation, which is §6.2's for `request` — so it
-    reuses :func:`is_attenuated` by wrapping both sides in cap-shaped dicts,
-    and the per-grant exclude-inheritance and scope-subset logic is shared
-    with chain validation rather than written twice. The twin of
-    `entity_handlers.capability._grants_subset`, which bounds `request` and
-    `configure`; this one bounds `register`.
-    """
-    result = is_attenuated(
-        {"data": {"grants": child_grants}},
-        {"data": {"grants": parent_grants}},
-        frame_peer_id,
-    )
-    return result.valid, result.error
-
-
-
 
 HANDLERS_HANDLER_PATTERN = "system/handler"
 
@@ -336,11 +311,14 @@ async def _handle_register(
     at_a_callers_request = isinstance(caller_grants, list)
 
     if grant_entries and at_a_callers_request:
-        frame = (
-            ctx.caller_capability_granter_peer_id
-            or ctx.local_peer_id
+        # §5.5a surface 4 (X-12): the registered handler's grant in OUR
+        # frame, the presented capability in its granter's. Both-in-the-
+        # granter's-frame admitted `data/*` under a foreign leaf `data/*`.
+        result = mint_within_presented(
+            grant_entries, caller_grants, ctx.local_peer_id,
+            ctx.caller_capability_granter_peer_id or ctx.local_peer_id,
         )
-        ok, sub_err = _grants_subset(grant_entries, caller_grants, frame)
+        ok, sub_err = result.valid, result.error
         if not ok:
             return _error(
                 403, "scope_exceeds_authority",

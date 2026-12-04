@@ -7626,6 +7626,34 @@ class Peer:
             extra_body={"message": message} if message else None,
         )
 
+    def _handler_pattern_for(self, path: str) -> str | None:
+        """The pattern of the handler that serves ``path`` here (§6.6), or
+        ``None``. ``HandlerContext.handler_pattern_for``: a mint that names a
+        handler (CONTINUATION §3.6a's deliver_token) names the RESOLVED one.
+        """
+        from entity_core.utils.path import extract_handler_path
+
+        registered = self._resolve_handler(extract_handler_path(path))
+        return registered.pattern if registered is not None else None
+
+    def _serve_bound_for(self, handler_pattern: str) -> dict[str, Any] | None:
+        """§6.3 `serve_bound` of the handler at ``handler_pattern``, computed
+        as dispatch computes it: the manifest's `max_scope`, else the
+        handler's own **validated** grant. ``None`` when there is no such
+        handler or its grant does not validate — a bound that cannot be read,
+        which every reader of this refuses on (``POST-0.8.3.31-A`` §2.4).
+        """
+        registered = self._resolve_handler(handler_pattern)
+        if registered is None:
+            return None
+        declared = _serve_bound_grants(registered)
+        if declared is not None:
+            return {"grants": declared}
+        authorized = self._authorize_handler_grant(registered.pattern)
+        if isinstance(authorized, _DispatchDenied):
+            return None
+        return authorized[0]
+
     def _authorize_handler_grant(
         self, handler_pattern: str,
     ) -> tuple[dict[str, Any], bytes | None] | _DispatchDenied:
@@ -9377,6 +9405,8 @@ class Peer:
             # separately from the grant because they are different objects
             # the moment a manifest declares `max_scope`.
             serve_bound_grants=_serve_bound_grants(resolved),
+            serve_bound_for=self._serve_bound_for,
+            handler_pattern_for=self._handler_pattern_for,
             caller_capability=capability_data,
             emit_pathway=self.emit_pathway,
             bounds=bounds,
@@ -10189,6 +10219,8 @@ class Peer:
             remote_peer_id=effective_author_peer_id,
             handler_grant=target_handler_grant,
             serve_bound_grants=_serve_bound_grants(resolved),
+            serve_bound_for=self._serve_bound_for,
+            handler_pattern_for=self._handler_pattern_for,
             caller_capability=effective_caller_capability,
             emit_pathway=self.emit_pathway,
             bounds=bounds,

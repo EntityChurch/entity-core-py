@@ -12,15 +12,15 @@ index, on demand.
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 25 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 32 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 44 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 87 |
-| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 69 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 88 |
+| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 70 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 22 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 13 |
 | [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 22 |
-| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 12 |
+| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 13 |
 
-⚠ **Measured, 2026-11-05 after the DRAFT 18 cut** (**326** total, +8 — two spec-reading, two
-testing, two routed-claims, two validator; none could go to `AGENTS.md`, which is at its 30 KiB cap), one
+⚠ **Measured, 2026-11-07 after T8's cut** (**329** total, +3 — authorization, testing,
+build; 2026-11-05: 326, +8 — two spec-reading, two testing, two routed-claims, two validator; none could go to `AGENTS.md`, which is at its 30 KiB cap), one
 count per top-level entry and reproducible in one command — **and the command has to exclude
 this file**:
 
@@ -35,6 +35,13 @@ covered. *A reproducible number still needs its domain written down*, and a tota
 disagrees with its own breakdown is the cheapest possible tell. **Re-run it when you add an
 entry** — these counts were once stale by roughly a factor of two, written at the 2026-10-12
 move and never moved again while the files grew.
+
+⭐ **2026-11-07 (T8): X-12's lesson became a check, not an entry.** *Six mint sites each chose a
+frame by omitting two arguments that defaulted to local* is now
+[`tests/unit/test_every_handler_subset_check_names_its_frames.py`](../../../tests/unit/test_every_handler_subset_check_names_its_frames.py):
+every `is_attenuated`/`grant_covered_by`/`grant_subset` call in the handler tier names its
+parent frame or is ledgered with the rule that makes local-both correct (two entries:
+`delegate` + the policy ceiling, and ROLE `delegate`).
 
 ⭐⭐ **And this round one entry did NOT land here, because it became a check instead** — which
 is the only outcome this directory is supposed to want. *A requirement can read as built

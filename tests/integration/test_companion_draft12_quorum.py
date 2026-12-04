@@ -1223,3 +1223,137 @@ def test_a_forked_chain_raises_rather_than_answering():
     with pytest.raises(QuorumChainForked) as exc:
         current_signer_set(q, ctx.handler)
     assert exc.value.quorum_id == q
+
+
+# ---------------------------------------------------------------------------
+# T-1b (POST-0.8.3.31-A §4, E8/E9) — case 3 judges only an own event's
+# successor or revocation, and the walk reads only `quorum-update`
+# ---------------------------------------------------------------------------
+
+
+class TestT1bARetiredSetCannotSignAsTheQuorum:
+    """Q{a} → U₁{b} → U₂{c}. ⭐ **Green on arrival** — go's 11-06-b class 1 and
+    DRAFT 2's T-1b, checked here rather than built: `is_quorum_own_event`
+    already admits only `quorum-update`/`quorum-publish` naming Q, and a
+    revocation is judged by `attested`'s set. These rows hold it, including the
+    E9 shape go's wire row does not drive yet.
+    """
+
+    def _chain(self, salt: int):
+        ctx = _make_ctx()
+        (a_kp, a), (b_kp, b), (c_kp, c) = (_signer(salt + i) for i in range(3))
+        for kp in (a_kp, b_kp, c_kp):
+            _bind_peer(ctx.pathway, kp)
+        q = _quorum(ctx.pathway, [a], 1, salt=salt)
+        u1 = _update(ctx.pathway, q, [b], 1)
+        _sign(ctx.pathway, a_kp, a, u1.compute_hash())
+        u2 = _update(ctx.pathway, q, [c], 1, supersedes=u1.compute_hash())
+        _sign(ctx.pathway, b_kp, b, u2.compute_hash())
+        ctx.quorum_ext.invalidate(q)
+        assert current_signer_set(q, ctx.handler)[0] == [c]
+        return ctx, q, (b_kp, b), (c_kp, c), u1, u2
+
+    def test_an_app_kind_statement_naming_u1_is_not_the_quorums(self):
+        """E8: *"Any other statement is the quorum's current statement and is
+        judged by its current set (case 5), whatever its `supersedes` names."*"""
+        from entity_handlers.attestation import verified_as_party
+
+        ctx, q, (b_kp, b), _c, u1, _u2 = self._chain(19001)
+        stmt = make_attestation(
+            attesting=q, attested=q,
+            properties={"kind": "app/claim"}, supersedes=u1.compute_hash(),
+        )
+        ctx.pathway.content_store.put(stmt)
+        _sign(ctx.pathway, b_kp, b, stmt.compute_hash())
+        assert verified_as_party(stmt, q, ctx.handler) is False
+
+    def test_a_retired_sets_revocation_of_u2_naming_u1_is_refused(self):
+        """A revocation is judged by `attested` (U₂'s set, [c]), never by its
+        `supersedes` — else b rolls the quorum back, permanently (item 33)."""
+        ctx, q, (b_kp, b), (_c_kp, c), u1, u2 = self._chain(19011)
+        rev = make_attestation(
+            attesting=q, attested=u2.compute_hash(),
+            properties={"kind": KIND_REVOCATION}, supersedes=u1.compute_hash(),
+        )
+        _bootstrap(ctx.pathway, quorum_event_path(q, rev.compute_hash()), rev)
+        _sign(ctx.pathway, b_kp, b, rev.compute_hash())
+        ctx.quorum_ext.invalidate(q)
+        assert current_signer_set(q, ctx.handler)[0] == [c]
+
+    def test_the_control_cs_revocation_of_u2_hands_back_to_b(self):
+        ctx, q, (_b_kp, b), (c_kp, c), u1, u2 = self._chain(19021)
+        rev = make_attestation(
+            attesting=q, attested=u2.compute_hash(),
+            properties={"kind": KIND_REVOCATION}, supersedes=u1.compute_hash(),
+        )
+        _bootstrap(ctx.pathway, quorum_event_path(q, rev.compute_hash()), rev)
+        _sign(ctx.pathway, c_kp, c, rev.compute_hash())
+        ctx.quorum_ext.invalidate(q)
+        assert current_signer_set(q, ctx.handler)[0] == [b]
+
+    def test_e9_a_junk_kind_statement_attesting_u2_is_never_verified_by_the_walk(
+        self, monkeypatch,
+    ):
+        """E9, in the shape DRAFT 2 §5 asks for: the junk statement **attests
+        U₂** (the update the walk is at) and names U₁ in `supersedes`, so only
+        the kind filter can exclude it. No verifier may run for it."""
+        ctx, q, (b_kp, b), (_c_kp, c), u1, u2 = self._chain(19031)
+        junk = make_attestation(
+            attesting=q, attested=u2.compute_hash(),
+            properties={"kind": "app/junk", "new_signers": [b], "new_threshold": 1},
+            supersedes=u1.compute_hash(),
+        )
+        junk_hash = junk.compute_hash()
+        _bootstrap(ctx.pathway, quorum_event_path(q, junk_hash), junk)
+        _sign(ctx.pathway, b_kp, b, junk_hash)
+
+        seen: list[bytes] = []
+        real = quorum_module._verifies_over
+
+        def spy(att, *args, **kwargs):
+            seen.append(att.compute_hash())
+            return real(att, *args, **kwargs)
+
+        monkeypatch.setattr(quorum_module, "_verifies_over", spy)
+        ctx.quorum_ext.invalidate(q)
+        assert current_signer_set(q, ctx.handler)[0] == [c]
+        assert seen, "teeth: the spy must see the walk's own verifications"
+        assert junk_hash not in seen
+
+    def test_e9_at_this_seat_a_junk_kind_statement_attesting_q_is_never_verified(
+        self, monkeypatch,
+    ):
+        """⚠ **The row above cannot isolate the kind filter HERE**, and this
+        one is why it is kept beside it. This seat's walk draws candidates from
+        statements that attest Q (`find_attestations_targeting(q)`) and links
+        them by `supersedes`, so a junk statement attesting U₂ is excluded by
+        `attested` before the filter runs — mutating the filter leaves that row
+        green. Attesting Q and superseding U₂ leaves kind as the only
+        exclusion.
+
+        ⚠ **Kind is gated TWICE here** — the walk's candidate filter and
+        `_set_in_effect`, which returns no set for any kind but update and
+        publish — so removing either one alone leaves this row green. Removing
+        both turns it red (checked 2026-11-07). E9's MUST is met by the first."""
+        ctx, q, (b_kp, b), (_c_kp, c), _u1, u2 = self._chain(19041)
+        junk = make_attestation(
+            attesting=q, attested=q,
+            properties={"kind": "app/junk", "new_signers": [b], "new_threshold": 1},
+            supersedes=u2.compute_hash(),
+        )
+        junk_hash = junk.compute_hash()
+        _bootstrap(ctx.pathway, quorum_event_path(q, junk_hash), junk)
+        _sign(ctx.pathway, _c_kp, c, junk_hash)  # signed by the CURRENT set
+
+        seen: list[bytes] = []
+        real = quorum_module._verifies_over
+
+        def spy(att, *args, **kwargs):
+            seen.append(att.compute_hash())
+            return real(att, *args, **kwargs)
+
+        monkeypatch.setattr(quorum_module, "_verifies_over", spy)
+        ctx.quorum_ext.invalidate(q)
+        assert current_signer_set(q, ctx.handler)[0] == [c]
+        assert seen
+        assert junk_hash not in seen

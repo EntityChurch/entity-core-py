@@ -271,15 +271,31 @@ def _keep_params(signature: Entity, identity: Entity) -> dict:
     }
 
 
-async def _keep(conn, peer, signature, identity):
+async def _keep(conn, peer, signature, identity, path: str | None):
+    """A REMOTE caller's `keep` — DRAFT 2 §2.3: it names the path P at which
+    the target is held, in `resource`, and `keep` answers *held* only there."""
     return await asyncio.wait_for(
         conn.execute(
             uri=f"entity://{peer.keypair.peer_id}/system/signature",
             operation="keep",
             params=_keep_params(signature, identity),
+            resource={"targets": [path]} if path is not None else None,
         ),
         timeout=5.0,
     )
+
+
+async def _connect_as() -> tuple[Connection, Keypair]:
+    """The caller's own key, because a remote `keep`'s signer is its author."""
+    kp = Keypair.generate()
+    return await Connection.connect("127.0.0.1", _PORT, kp), kp
+
+
+def _signed_by(kp: Keypair, target: Entity) -> tuple[Entity, Entity]:
+    identity = create_identity_entity(kp)
+    return create_signature_entity(
+        kp, target.compute_hash(), identity.compute_hash(),
+    ), identity
 
 
 @pytest.mark.asyncio
@@ -313,30 +329,26 @@ async def test_the_keep_types_are_registered(peer) -> None:
 
 
 @pytest.mark.asyncio
-async def test_keep_stores_a_verifying_signature_over_a_held_target(peer) -> None:
-    conn = await _connect()
+async def test_keep_stores_the_authors_signature_over_a_target_bound_at_p(
+    peer,
+) -> None:
+    conn, me = await _connect_as()
     try:
         thing = Entity(type="primitive/any", data={"keep": 1})
         path = "app/keep/held"
         assert (await _tree_put(conn, peer, path, thing)).status == 200
+        signature, identity = _signed_by(me, thing)
 
-        signer = Keypair.generate()
-        identity = create_identity_entity(signer)
-        target_hash = thing.compute_hash()
-        signature = create_signature_entity(
-            signer, target_hash, identity.compute_hash(),
-        )
-
-        answer = await _keep(conn, peer, signature, identity)
+        answer = await _keep(conn, peer, signature, identity, path)
         assert answer.status == 200, answer.result
         assert answer.result["type"] == "system/signature/keep-result"
         assert answer.result["data"]["stored"] is True
+        # The pointer is the AUTHOR's (§2.3 rule 4).
         assert peer.entity_tree.get(
-            invariant_signature_path(signer.peer_id, target_hash),
+            invariant_signature_path(me.peer_id, thing.compute_hash()),
         ) == signature.compute_hash()
 
-        # A second `keep` of the same signature succeeds and changes nothing.
-        again = await _keep(conn, peer, signature, identity)
+        again = await _keep(conn, peer, signature, identity, path)
         assert again.status == 200, again.result
         assert again.result["data"]["stored"] is False
     finally:
@@ -353,29 +365,14 @@ async def test_keep_takes_its_two_members_as_bare_data_maps(peer) -> None:
     referenced type's **`data` map**, not a `{type, data}` wrapper. The first
     build read them as entities, so **every one of the nine
     `signature_keep_*` rows failed on the gate's first run** — against a
-    local suite that was 5,823 green.
-
-    ⚠ **Why nothing local could see it.** Every in-process row calls
-    `keep_signature` directly, which takes the entity because that is the
-    rule's own shape. The handler's *decode* was the one layer no in-process
-    row crosses — the same seam that has produced this class before: *a
-    fixture that hands a handler a better-formed value than the wire does is
-    not a test of the wire path.*
-
-    So this row drives the bare map explicitly, and the entity-shaped row
-    above keeps covering the in-process caller.
+    local suite that was 5,823 green. The handler's *decode* is the one layer
+    no in-process row crosses, so this row drives the bare map explicitly.
     """
-    conn = await _connect()
+    conn, me = await _connect_as()
     try:
         thing = Entity(type="primitive/any", data={"keep": "bare"})
         assert (await _tree_put(conn, peer, "app/keep/bare", thing)).status == 200
-
-        signer = Keypair.generate()
-        identity = create_identity_entity(signer)
-        target_hash = thing.compute_hash()
-        signature = create_signature_entity(
-            signer, target_hash, identity.compute_hash(),
-        )
+        signature, identity = _signed_by(me, thing)
 
         answer = await asyncio.wait_for(
             conn.execute(
@@ -384,68 +381,51 @@ async def test_keep_takes_its_two_members_as_bare_data_maps(peer) -> None:
                 params={
                     "type": "system/signature/keep-request",
                     "data": {
-                        # Bare `data` maps, exactly as the reference
-                        # implementation encodes them.
                         "signature": dict(signature.data),
                         "identity": dict(identity.data),
                     },
                 },
+                resource={"targets": ["app/keep/bare"]},
             ),
             timeout=5.0,
         )
         assert answer.status == 200, answer.result
         assert answer.result["data"]["stored"] is True
-        assert peer.entity_tree.get(
-            invariant_signature_path(signer.peer_id, target_hash),
-        ) == signature.compute_hash()
     finally:
         conn.close()
         await conn.wait_closed()
 
 
 @pytest.mark.asyncio
-async def test_keep_answers_404_target_not_held_for_a_target_it_only_carries(
-    peer,
-) -> None:
-    """⛔ **And this is the row the ORDER protects.**
-
-    The signature is genuine and the peer does not hold its target, so the
-    answer is `404 target_not_held` — reached only *after* the bytes verified.
-    A peer that checked *held* first would hand a caller with a junk signature
-    a probe of its tree.
-    """
-    conn = await _connect()
+async def test_held_means_bound_at_p_and_nowhere_else(peer) -> None:
+    """DRAFT 2 §2.3 rule 3: `404 target_not_held` when P binds nothing, AND
+    when P binds something else while T is bound elsewhere — the second arm is
+    the oracle: *held anywhere* answered it `200`."""
+    conn, me = await _connect_as()
     try:
-        signer = Keypair.generate()
-        identity = create_identity_entity(signer)
-        unheld = Entity(type="primitive/any", data={"keep": "never bound"})
-        signature = create_signature_entity(
-            signer, unheld.compute_hash(), identity.compute_hash(),
-        )
-        answer = await _keep(conn, peer, signature, identity)
-        assert answer.status == 404, answer.result
-        assert answer.result["data"]["code"] == "target_not_held"
+        thing = Entity(type="primitive/any", data={"keep": "elsewhere"})
+        assert (await _tree_put(conn, peer, "app/keep/t", thing)).status == 200
+        other = Entity(type="primitive/any", data={"keep": "other"})
+        assert (await _tree_put(conn, peer, "app/keep/o", other)).status == 200
+        signature, identity = _signed_by(me, thing)
+
+        for p in ("app/keep/empty", "app/keep/o"):
+            answer = await _keep(conn, peer, signature, identity, p)
+            assert answer.status == 404, (p, answer.result)
+            assert answer.result["data"]["code"] == "target_not_held"
     finally:
         conn.close()
         await conn.wait_closed()
 
 
 @pytest.mark.asyncio
-async def test_a_junk_signature_over_an_unheld_target_is_not_a_tree_probe(
-    peer,
-) -> None:
-    """The order, stated as the leak it closes.
-
-    A caller with a signature that does not verify gets
-    `400 signature_unverified` **whether or not** the peer holds the target —
-    so the answer carries nothing about the peer's state. Driven as a pair,
-    because one answer alone proves nothing about a probe.
-    """
-    conn = await _connect()
+async def test_a_junk_signature_answers_the_same_whatever_is_at_p(peer) -> None:
+    """Verification still precedes *held*: a junk signature gets `400
+    signature_unverified` whether or not T is bound at P. Driven as a pair,
+    because one answer alone proves nothing about a probe."""
+    conn, me = await _connect_as()
     try:
-        signer = Keypair.generate()
-        identity = create_identity_entity(signer)
-
+        identity = create_identity_entity(me)
         held = Entity(type="primitive/any", data={"keep": "held"})
         assert (await _tree_put(conn, peer, "app/keep/probe", held)).status == 200
         unheld = Entity(type="primitive/any", data={"keep": "unheld"})
@@ -457,7 +437,7 @@ async def test_a_junk_signature_over_an_unheld_target_is_not_a_tree_probe(
                 "signer": identity.compute_hash(),
                 "signature": b"\x00" * 64,
             })
-            answer = await _keep(conn, peer, junk, identity)
+            answer = await _keep(conn, peer, junk, identity, "app/keep/probe")
             answers.append((answer.status, answer.result["data"]["code"]))
 
         assert answers[0] == answers[1] == (400, "signature_unverified"), answers
@@ -467,25 +447,92 @@ async def test_a_junk_signature_over_an_unheld_target_is_not_a_tree_probe(
 
 
 @pytest.mark.asyncio
+async def test_a_remote_keep_names_one_path(peer) -> None:
+    """No `resource` → `400 path_required`; two → `400 ambiguous_resource`."""
+    conn, me = await _connect_as()
+    try:
+        thing = Entity(type="primitive/any", data={"keep": "one path"})
+        assert (await _tree_put(conn, peer, "app/keep/one", thing)).status == 200
+        signature, identity = _signed_by(me, thing)
+
+        none = await _keep(conn, peer, signature, identity, None)
+        assert (none.status, none.result["data"]["code"]) == (400, "path_required")
+
+        two = await asyncio.wait_for(
+            conn.execute(
+                uri=f"entity://{peer.keypair.peer_id}/system/signature",
+                operation="keep",
+                params=_keep_params(signature, identity),
+                resource={"targets": ["app/keep/one", "app/keep/two"]},
+            ),
+            timeout=5.0,
+        )
+        assert (two.status, two.result["data"]["code"]) == (
+            400, "ambiguous_resource",
+        )
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_the_signer_is_the_author(peer) -> None:
+    """DRAFT 2 §2.3 rule 4: a genuine signature by anyone else → `400
+    invalid_params`, so one grantee cannot keep for a population of free keys."""
+    conn, _me = await _connect_as()
+    try:
+        thing = Entity(type="primitive/any", data={"keep": "someone else"})
+        assert (await _tree_put(conn, peer, "app/keep/se", thing)).status == 200
+        signature, identity = _signed_by(Keypair.generate(), thing)
+
+        answer = await _keep(conn, peer, signature, identity, "app/keep/se")
+        assert answer.status == 400, answer.result
+        assert answer.result["data"]["code"] == "invalid_params"
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_kept_signature_is_never_itself_kept(peer) -> None:
+    """DRAFT 2 §2.3 rule 5 and §5's *fifty self-chained keeps*: P under
+    `system/signature/` → `400 invalid_params`, so the recursion ends at the
+    first link and storage from one identity is bounded."""
+    conn, me = await _connect_as()
+    try:
+        thing = Entity(type="primitive/any", data={"keep": "chain"})
+        assert (await _tree_put(conn, peer, "app/keep/c", thing)).status == 200
+        first, identity = _signed_by(me, thing)
+        assert (await _keep(conn, peer, first, identity, "app/keep/c")).status == 200
+
+        pointer = invariant_signature_path(me.peer_id, thing.compute_hash())
+        current = first
+        for _ in range(50):
+            nxt, _ = _signed_by(me, current)
+            answer = await _keep(conn, peer, nxt, identity, pointer)
+            assert answer.status == 400, answer.result
+            assert answer.result["data"]["code"] == "invalid_params"
+            current = nxt
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_keep_requires_its_identity_and_judges_it_as_carried(peer) -> None:
-    """`identity` absent → `400 invalid_params`; a third member → `400
-    signature_unverified`.
+    """`identity` absent → `400 invalid_params`, which precedes even the
+    resource check; a third member → `400 signature_unverified`.
 
     ⚠ **The third-member case is the one a decoding handler gets wrong**: drop
     the member it does not model, rebuild the two-member identity, hash it, and
     it equals `signer` — so such a handler accepts what one reading the map
     refuses, and stores an identity that is not the one that arrived.
     """
-    conn = await _connect()
+    conn, me = await _connect_as()
     try:
         thing = Entity(type="primitive/any", data={"keep": 2})
         assert (await _tree_put(conn, peer, "app/keep/as-carried", thing)).status == 200
-
-        signer = Keypair.generate()
-        identity = create_identity_entity(signer)
-        signature = create_signature_entity(
-            signer, thing.compute_hash(), identity.compute_hash(),
-        )
+        signature, identity = _signed_by(me, thing)
 
         missing = await asyncio.wait_for(
             conn.execute(
@@ -504,7 +551,7 @@ async def test_keep_requires_its_identity_and_judges_it_as_carried(peer) -> None
         with_extra = Entity(
             type="system/peer", data={**(identity.data or {}), "nickname": "x"},
         )
-        answer = await _keep(conn, peer, signature, with_extra)
+        answer = await _keep(conn, peer, signature, with_extra, "app/keep/as-carried")
         assert answer.status == 400, answer.result
         assert answer.result["data"]["code"] == "signature_unverified"
     finally:
