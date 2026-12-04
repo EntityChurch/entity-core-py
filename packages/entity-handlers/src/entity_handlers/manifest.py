@@ -204,11 +204,8 @@ CONTINUATION_HANDLER_MANIFEST = build_handler_manifest(
 )
 
 # V7.8 Inbox handler (replaces callback)
-# Per EXTENSION-INBOX v5.9 (v5.6 surface; §10 extracted to
-# EXTENSION-DURABILITY v0.1). The inbox handler exposes
-# only `receive` (notify goes through receive). Durability concerns
-# — lookup, advertisement — are handled by EXTENSION-DURABILITY at
-# dispatch / bootstrap, not by inbox-handler operations.
+# Per EXTENSION-INBOX v5.9. The inbox handler exposes only `receive`
+# (notify goes through receive).
 INBOX_HANDLER_MANIFEST = build_handler_manifest(
     name="inbox",
     pattern="system/inbox",

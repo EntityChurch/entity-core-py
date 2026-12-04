@@ -1,4 +1,4 @@
-"""Validation tests for the impl-team changelog (durability extraction).
+"""Validation tests for the impl-team changelog.
 
 One test (or a few) per cross-impl action item the changelog landed
 behaviorally for Python:

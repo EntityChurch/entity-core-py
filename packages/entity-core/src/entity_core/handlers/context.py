@@ -22,7 +22,6 @@ from entity_core.storage.emit import EmitPathway
 if TYPE_CHECKING:
     from entity_core.crypto.identity import Keypair
     from entity_core.protocol.delivery import DeliverySpec
-    from entity_core.protocol.durability import DurabilityPolicy
     from entity_core.storage.tree_registry import TreeRegistry
 
 logger = logging.getLogger(__name__)
@@ -251,12 +250,6 @@ class HandlerContext:
     # V7.8 Inbox Extension fields
     deliver_to: DeliverySpec | None = None
     deliver_token: bytes | None = None
-    # EXTENSION-DURABILITY: the receiving peer's own durability policy,
-    # threaded so handlers that need to reason about durability can read
-    # it. The extension is exploratory and optional; this field is None
-    # on peers that don't install it. Advertisement (§3) is seeded at
-    # bootstrap, not surfaced via the inbox handler.
-    durability_policy: DurabilityPolicy | None = None
     # EXTENSION-NETWORK §6.7.1 — the accept-side transport source of the
     # connection THIS request arrived on. Deliberately the bare fact and not a
     # connection handle: §6.7.1 declines to widen the general handler context

@@ -409,17 +409,6 @@ async def _handle_notification(
     }
 
 
-# NOTE: Durability lookup and advertise operations are NOT handled here.
-# Per EXTENSION-DURABILITY v0.1 (extracted from EXTENSION-INBOX):
-# - The sender's lookup address is returned in the response as
-#   ``durability.handle`` (§5 / §6); the sender follows the handle with
-#   an ordinary ``system/tree:get``. No inbox-specific lookup op needed.
-# - The advertisement (§3, MAY) is seeded at peer bootstrap as an entity
-#   at the well-known path ``system/durability``; senders read it with
-#   ``system/tree:get``. No inbox-specific advertise op needed.
-# Keeping inbox isolated from durability concerns is the v5.9 surface.
-
-
 def create_inbox_token(
     granter_keypair: Keypair,
     grantee_identity: Entity,

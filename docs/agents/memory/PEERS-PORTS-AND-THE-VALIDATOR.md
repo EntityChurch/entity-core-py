@@ -252,7 +252,8 @@ Nine instances of one class: a fixed port held by something that is not the peer
   and **outside the harness's fixed set (`9000`, `9401`, `9451`, `9452`)**. Followed exactly:
   `19501`. Ten errors on the next full run, every one `[Errno 98] address already in use` at
   `127.0.0.1:19501` — because **`tests/integration/test_durability_contract.py` and
-  `test_subscription_burst_real_wire.py` bind `19501` as a fixed port**.
+  `test_subscription_burst_real_wire.py` bind `19501` as a fixed port** (the first was deleted
+  with EXTENSION-DURABILITY on 2026-11-19; the second still binds it).
   **The enumerated set was never the whole set.** It was assembled from the *cohort validator's*
   ports, by sessions tripping over *the validator's* leftovers — so it names the ports another
   repo's harness owns and is silent about the ones ours does. A rule stated as a list is only as

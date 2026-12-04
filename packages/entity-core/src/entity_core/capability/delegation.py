@@ -655,6 +655,7 @@ def verify_capability_chain(
     defer_validity: bool = False,
     *,
     holds_issuance_record: Callable[[bytes], bool] | None,
+    link_is_marked: Callable[[bytes], bool] | None = None,
 ) -> DelegationResult:
     """Verify a capability's full chain per V7 §5.5.
 
@@ -718,6 +719,15 @@ def verify_capability_chain(
             presented-authority arm, under -I): the record is the issuer's.
             Every other caller states its frame — a default would let the
             next caller skip the check by not knowing it exists.
+        link_is_marked: Whether this peer holds a revocation marker for a
+            link's content hash. Read **only** when the issuance record is
+            missing (-K DRAFT 2 §3.3 / §5.5): a root with no record answers
+            ``capability_revoked`` (``error_code="revoked"``) when any link of
+            its chain is marked, because a peer that holds the marker knows.
+            ``None`` leaves that refusal at ``capability_denied`` — the code
+            go's DRAFT 2 build found hard-coded at two of its three roads.
+            Every production caller passes it;
+            ``tests/unit/test_k_draft2_revoked_pin.py`` gates that.
 
     Returns:
         DelegationResult indicating chain validity.
@@ -1282,6 +1292,25 @@ def verify_capability_chain(
             if holds_issuance_record is not None and (
                 not current_hash or not holds_issuance_record(bytes(current_hash))
             ):
+                # -K DRAFT 2 §3.3, the pin: **the record check yields to a held
+                # marker.** A marked root whose record was dropped (by a sweep,
+                # an eviction, a loss) is still a revoked root, and §3.3's code
+                # discipline surfaces revocation as `capability_revoked`. The
+                # chain is fully collected here, so every link is in hand.
+                if link_is_marked is not None and any(
+                    h and link_is_marked(bytes(h))
+                    for h in (_normalize_hash(c.get("content_hash")) for c in chain)
+                ):
+                    return DelegationResult(
+                        valid=False,
+                        error=(
+                            "Capability revoked: a link of the chain carries a "
+                            "revocation marker, and the root's issuance record "
+                            "is not held (-K §5.5)"
+                        ),
+                        chain_depth=depth,
+                        error_code="revoked",
+                    )
                 return DelegationResult(
                     valid=False,
                     error=(

@@ -328,7 +328,6 @@ class Connection:
         deliver_token_chain: list[dict[str, Any]] | None = None,
         capability_override: dict[str, Any] | None = None,
         capability_chain_override: list[dict[str, Any]] | None = None,
-        durability_request: dict[str, Any] | None = None,
         bounds: Bounds | None = None,
         included: list[dict[str, Any]] | None = None,
     ) -> ExecuteResponse:
@@ -343,10 +342,6 @@ class Connection:
             deliver_to: Delivery spec dict ({"uri": ..., "operation": ...}).
             deliver_token_entity: Capability token entity for inbox delivery.
             deliver_token_chain: Chain entities for the deliver token.
-            durability_request: Optional EXTENSION-DURABILITY §2 marker
-                dict ({"level": ..., "must_have": bool}). Additive; unset
-                = prior behavior unchanged. The extension is exploratory
-                and optional; peers that don't install it are unaffected.
             capability_override: When set, the EXECUTE is authorized by THIS
                 capability entity instead of the connection (session) cap —
                 signed with our keypair so the EXECUTE author is this peer.
@@ -407,11 +402,6 @@ class Connection:
             if deliver_token_entity:
                 deliver_token_hash = deliver_token_entity.get("content_hash")
 
-        durability_request_obj = None
-        if durability_request:
-            from entity_core.protocol.durability import DurabilityRequest
-            durability_request_obj = DurabilityRequest.from_dict(durability_request)
-
         # ⭐ **§4.2a ON THE SEND SIDE — an unprotected request bounds itself.**
         #
         # > *"An unprotected request MUST carry `expires_at`, and is refused
@@ -447,7 +437,6 @@ class Connection:
             resource=resource_target,
             deliver_to=deliver_to_spec,
             deliver_token=deliver_token_hash,
-            durability_request=durability_request_obj,
             # PROPOSAL-CONTINUATION-BOUNDS-PROPAGATION Delta 1: a continuation
             # advancement's cross-peer EXECUTE carries system/bounds so
             # chain_depth (and chain_id/ttl/budget) ride the wire and are

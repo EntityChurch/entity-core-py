@@ -48,7 +48,7 @@ single chain walk with §9.2 as step 4a, §7.8's `create_quorum` and §7.9's con
 **§7.10–§7.15**, ruled and built ahead of their fold (cuts F, G and H; §7.10 and §7.11 as amended after cut F, §7.12
 as amended after cut G), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
 DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's E-14 ruling, and three post-`0.8.3.33`
-proposals built ahead of their fold: **`-K`** DRAFT 1 (issuance records), **`-I`** DRAFT 1 (the sender checks only that
+proposals built ahead of their fold: **`-K`** DRAFT 2 with §11.1 (issuance records), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential) and the live-`http` fence; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
@@ -88,6 +88,29 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   binding change kept, as a halted write does.
 - **A connection refusal with any status but 401 or 409 was sent as `400`**, including the handshake's `403
   capability_revoked`. The status the refusal names is now the status sent.
+
+**`-K` DRAFT 2:**
+
+- **A revoked root whose record was dropped answered `capability_denied`.** The record check runs in the chain step,
+  which comes before revocation. A root with no record whose chain carries a held revocation marker on any link now
+  answers `403 capability_revoked`, on the wire and for authority a handler holds. A root with no record and no
+  marker is still `403 capability_denied`.
+- **Records end.** A record whose root expired more than the clock skew allowance ago is dropped when the peer is
+  built and every ten minutes while it listens. A root with no `expires_at` keeps its record, and so does a record
+  whose token this peer cannot read.
+- **A store read that fails is `500 storage_error`**, never a shorter listing (DRAFT 2 §11.1). The in-memory tree
+  cannot fail a read partway, so nothing raises it today. A backend that can raises `StoreReadError`, and the
+  dispatcher answers it, and any other `StorageError`, with its own status and code instead of `500 internal_error`.
+- **In-process API.** `verify_capability_chain` takes `link_is_marked`, read only when a root's record is missing.
+  `IssuanceRecordError` is now a subclass of `entity_core.storage.errors.StorageError`.
+
+**EXTENSION-DURABILITY is retired** (deprecated and archived upstream; no conformance check drives it):
+
+- **BREAKING.** `Execute.durability_request`, `ExecuteResponse.durability`, `ExecuteResponse.precondition_failed()`,
+  `PeerBuilder.with_durability_policy`, `HandlerContext.durability_policy`, the `system/durability` advertisement and
+  the three `system/durability-*` types are removed, with `entity_core.protocol.durability`. A received
+  `durability_request` is an unknown member and is ignored. The published `system/execute` and
+  `system/execute-response` type definitions each lose a field, so their content hashes change.
 
 **Stabilizing on 0.8.3.33 — five landed-text defects:**
 

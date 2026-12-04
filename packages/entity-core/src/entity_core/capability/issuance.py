@@ -28,13 +28,14 @@ from __future__ import annotations
 from typing import Any
 
 from entity_core.storage.emit import EmitContext
+from entity_core.storage.errors import StorageError
 from entity_core.utils.ecf import hash_equals, normalize_hash
 
 #: §5.1 (-K): the one path under ``system/capability/`` that is not an index.
 ISSUED_ROOT = "system/capability/issued"
 
 
-class IssuanceRecordError(Exception):
+class IssuanceRecordError(StorageError):
     """The record write failed, so the mint fails and **nothing is delivered**.
 
     -K §3.2: *"If the write fails, the mint fails (``500 storage_error`` / ``507
@@ -42,11 +43,6 @@ class IssuanceRecordError(Exception):
     instead of returning the token. A Phase 1 consumer's halt is **not** this:
     the record landed, and the halt is a ``207`` about later steps.
     """
-
-    def __init__(self, message: str, *, status: int = 500, code: str = "storage_error") -> None:
-        super().__init__(message)
-        self.status = status
-        self.code = code
 
 
 def issuance_record_path(content_hash: bytes) -> str:
@@ -97,3 +93,45 @@ def record_issuance(
             f"issuance record not written (emit status {result.status})",
         )
     return h
+
+
+#: How often a listening peer sweeps records whose root has ended (go's cadence).
+RECORD_SWEEP_INTERVAL_S = 600
+
+
+def sweep_expired_issuance_records(
+    emit_pathway: Any,
+    *,
+    now_ms: int,
+    skew_ms: int,
+) -> int:
+    """Drop every record whose root expired more than ``skew_ms`` ago. Returns the count.
+
+    -K DRAFT 2 §3.2: *"After ``expires_at + S`` a record decides nothing, and a peer
+    **SHOULD** drop it. A root with no ``expires_at`` keeps its record for as long as
+    the peer means to honor it."* So a root with no ``expires_at`` is kept, and so is a
+    record whose token this peer cannot read: its expiry is unknown, and dropping a
+    record ends every holder of those bytes.
+
+    A drop is not revocation and writes no marker. It is safe because past
+    ``expires_at + S`` the chain step refuses the root as expired anyway.
+    """
+    from entity_core.capability.temporal import is_representable_timestamp
+    from entity_core.utils.ecf import normalize_hash
+
+    tree = emit_pathway.entity_tree
+    store = emit_pathway.content_store
+    ended: list[str] = []
+    for uri in tree.list_prefix(tree.normalize_uri(ISSUED_ROOT)):
+        h = normalize_hash(tree.get(uri))
+        token = store.get(bytes(h)) if h else None
+        data = getattr(token, "data", None)
+        if not isinstance(data, dict):
+            continue
+        expires_at = data.get("expires_at")
+        if is_representable_timestamp(expires_at) and expires_at + skew_ms < now_ms:
+            ended.append(uri)
+    ctx = EmitContext.bootstrap()
+    for uri in ended:
+        emit_pathway.delete(uri, ctx)
+    return len(ended)

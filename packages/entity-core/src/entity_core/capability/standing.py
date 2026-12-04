@@ -60,6 +60,7 @@ def verify_standing_capability(
     from entity_core.capability.revocation import (
         DefaultRevocationContext,
         is_revoked,
+        marker_exists,
     )
     from entity_core.crypto.identity import peer_id_from_identity_entity
     from entity_core.protocol.signature_binding import (
@@ -111,8 +112,13 @@ def verify_standing_capability(
         # -K §5.5: a held capability is checked in this peer's frame, so its
         # root needs this peer's issuance record.
         holds_issuance_record=lambda h: holds_issuance_record(entity_tree, h),
+        link_is_marked=lambda h: marker_exists(entity_tree, h),
     )
     if not chain.valid:
+        # -K DRAFT 2 §3.3: the chain step's one revoked arm (a marked root
+        # whose record is not held). Everything else in it is a denial.
+        if chain.error_code == "revoked":
+            return "capability_revoked", f"the capability is revoked: {chain.error}"
         return "capability_denied", f"the capability does not verify: {chain.error}"
 
     deferred = chain.deferred_error_code

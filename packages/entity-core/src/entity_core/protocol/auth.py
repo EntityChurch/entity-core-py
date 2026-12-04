@@ -749,6 +749,8 @@ def verify_request_integrity(
             candidates.append(bound)
         return candidates
 
+    from entity_core.capability.revocation import marker_exists
+
     chain_result = verify_capability_chain(
         capability_dict,
         lookup,
@@ -761,6 +763,12 @@ def verify_request_integrity(
         # `verify_capability_chain`'s parameter. The wire path passes the
         # local tree's reader; `None` is relaxed root trust.
         holds_issuance_record=holds_issuance_record,
+        # -K DRAFT 2 §3.3: a recordless root that is marked answers
+        # `capability_revoked`. The markers are the revocation context's tree.
+        link_is_marked=(
+            (lambda h: marker_exists(revocation_ctx.entity_tree, h))
+            if revocation_ctx is not None else None
+        ),
     )
     if not chain_result.valid:
         return VerificationResult(

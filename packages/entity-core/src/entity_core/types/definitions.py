@@ -825,83 +825,11 @@ def type_system_protocol_resource_target() -> Entity:
     )
 
 
-def type_system_durability_request() -> Entity:
-    """Type for the optional request-side durability marker.
-
-    Per EXTENSION-DURABILITY v0.1 §2 (extracted from
-    EXTENSION-INBOX §10.2). Extends system/protocol/execute; independent
-    of deliver_to/deliver_token. ``level`` vocabulary is illustrative,
-    not a frozen enum (§7). ``must_have`` defaults false: false =
-    best-effort (take less, observably), true = required (refuse with
-    412 if unmet, §5). The extension is EXPLORATORY · OPTIONAL · NOT
-    ACTIVELY DEVELOPED; peers that don't install it are unaffected.
-    """
-    return Entity(
-        type="system/type",
-        data={
-            "name": "system/durability-request",
-            "fields": {
-                "level": {"type_ref": "primitive/string"},
-                "must_have": {"type_ref": "primitive/bool", "optional": True},
-            },
-        },
-    )
-
-
-def type_system_durability_result() -> Entity:
-    """Type for the pinned response durability field.
-
-    Per EXTENSION-DURABILITY v0.1 §5. Carried on EXECUTE_RESPONSE as the
-    ``durability`` field. ``applied`` is durability physically in place
-    at response time (never a promise); ``committed`` appears ONLY with
-    status 202; ``max_available`` ONLY with status 412; ``handle`` is
-    present when ``applied != none`` (200 with achieved strength) and
-    on 202 (naming where the committed entry will land), absent
-    otherwise (§5 / §8 MUSTs).
-    """
-    return Entity(
-        type="system/type",
-        data={
-            "name": "system/durability-result",
-            "fields": {
-                "requested": {"type_ref": "primitive/string"},
-                "applied": {"type_ref": "primitive/string"},
-                "committed": {"type_ref": "primitive/string", "optional": True},
-                "max_available": {"type_ref": "primitive/string", "optional": True},
-                "handle": {"type_ref": "system/tree/path", "optional": True},
-                "reason": {"type_ref": "primitive/string", "optional": True},
-            },
-        },
-    )
-
-
-def type_system_durability_advertisement() -> Entity:
-    """Type for the §3 discovery advertisement.
-
-    Per EXTENSION-DURABILITY v0.1 §3 (MAY — loosened from SHOULD on
-    extraction). Published at the well-known tree path
-    ``system/durability`` so a sender can discover what the receiver
-    supports via an ordinary tree:get. Absence does NOT change the
-    response contract (§5); probe-via-request is the canonical fallback.
-    """
-    return Entity(
-        type="system/type",
-        data={
-            "name": "system/durability-advertisement",
-            "fields": {
-                "levels": {"array_of": {"type_ref": "primitive/string"}},
-                "max_self_determinable": {"type_ref": "primitive/string"},
-            },
-        },
-    )
-
-
 def type_system_protocol_execute() -> Entity:
     """Type for execute operation request.
 
     Per TYPE-SYSTEM spec §9.4 + EXTENSION-INBOX v5.6 (deliver_to,
-    deliver_token) + EXTENSION-DURABILITY v0.1 §2 (durability_request —
-    optional, additive; durability-unaware callers are unaffected).
+    deliver_token).
     V7.8: callback/callback_token replaced by deliver_to/deliver_token.
     """
     return Entity(
@@ -919,7 +847,6 @@ def type_system_protocol_execute() -> Entity:
                 "resource": {"type_ref": "system/protocol/resource-target", "optional": True},
                 "deliver_to": {"type_ref": "system/delivery-spec", "optional": True},
                 "deliver_token": {"type_ref": "system/hash", "optional": True},
-                "durability_request": {"type_ref": "system/durability-request", "optional": True},
                 # ⭐ **C-7, ruled editorial: §9.4 LACKED `audience`.** The
                 # field has been required with `author` since `0.8.3.26` §3.2
                 # and this type never declared it — a census compares the
@@ -958,9 +885,8 @@ def type_system_protocol_execute() -> Entity:
 def type_system_protocol_execute_response() -> Entity:
     """Type for execute response.
 
-    Per TYPE-SYSTEM spec §9.5 + EXTENSION-DURABILITY v0.1 §5 (durability
-    — optional, additive; durability-unaware consumers are unaffected) +
-    the carried-request proposal §3a (``request``).
+    Per TYPE-SYSTEM spec §9.5 + the carried-request proposal §3a
+    (``request``).
     """
     return Entity(
         type="system/type",
@@ -970,7 +896,6 @@ def type_system_protocol_execute_response() -> Entity:
                 "request_id": {"type_ref": "primitive/string"},
                 "status": {"type_ref": "primitive/uint"},
                 "result": {"type_ref": "core/entity"},
-                "durability": {"type_ref": "system/durability-result", "optional": True},
                 # ⭐ **§3a: the content hash of the EXECUTE this answers.**
                 #
                 # **A RETURN, not a new field** — `request` was removed at S-5
@@ -7811,11 +7736,6 @@ ALL_TYPE_DEFINITIONS = [
     # Inbox extension types (EXTENSION-INBOX v5.0 - V7.8)
     type_system_delivery_spec,
     type_system_inbox_delivery,
-    # Durability contract types (EXTENSION-DURABILITY v0.1 — exploratory,
-    # optional, extracted from EXTENSION-INBOX §10; depends V7 v7.46+)
-    type_system_durability_request,
-    type_system_durability_result,
-    type_system_durability_advertisement,
     # Continuation extension types (EXTENSION-CONTINUATION v1.9)
     type_system_continuation,
     type_system_continuation_join,

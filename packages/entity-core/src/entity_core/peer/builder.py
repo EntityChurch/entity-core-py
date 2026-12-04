@@ -62,7 +62,6 @@ if TYPE_CHECKING:
     from entity_core.peer.extensions import Extension
     from entity_core.peer.liveness import KeepaliveConfig
     from entity_core.peer.peer import Peer
-    from entity_core.protocol.durability import DurabilityPolicy
     from entity_core.protocol.entity import Entity
 
 
@@ -160,12 +159,6 @@ class _BuilderState:
     extensions: list[_ExtensionConfig] = field(default_factory=list)
     remotes: list[_RemoteConfig] = field(default_factory=list)
     register_types: bool = True
-    # EXTENSION-DURABILITY §4 / §8: the receiver's own durability policy.
-    # None = auto-derive at build (no durable store unless an inbox
-    # handler is installed, which provides the `stored` strength —
-    # though §6 makes clear the inbox is one example of a durable store,
-    # not the canonical store).
-    durability_policy: "DurabilityPolicy | None" = None
     # EXTENSION-NETWORK §2.3 / §5: keepalive parameters for the outbound
     # pool's per-connection loop. None = spec defaults (30000/10000/3;
     # impl-defined per §12.4). Keepalive itself is MUST (§12.1).
@@ -779,25 +772,6 @@ class PeerBuilder:
                     name="inbox",
                 )
             )
-        return self
-
-    def with_durability_policy(
-        self, policy: "DurabilityPolicy"
-    ) -> PeerBuilder:
-        """Set this peer's durability policy (EXTENSION-DURABILITY §4 / §8).
-
-        The receiver's policy is implementation-defined and decided at
-        acceptance from its own configuration — NOT a prediction of
-        another peer's future state. When unset, the policy is
-        auto-derived at build: no durable store unless an inbox handler
-        is installed (which provides the ``stored`` self-determinable
-        strength). Set this explicitly to advertise stronger strengths
-        or to declare configured replication topologies.
-
-        Returns:
-            Self for method chaining.
-        """
-        self._state.durability_policy = policy
         return self
 
     def with_keepalive_config(

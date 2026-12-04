@@ -206,7 +206,7 @@ class TestErrorResultWireType:
         assert result["type"] == "primitive/any"
 
     def test_already_typed_error_left_untouched(self):
-        # A handler's own typed error (or precondition_failed) is not
+        # A handler's own typed error is not
         # double-wrapped — its type is preserved.
         resp = ExecuteResponse(
             request_id="r",

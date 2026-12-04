@@ -18,6 +18,16 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
   build was never at risk — `.dockerignore` already excludes `.claude` — so only the commit
   carried it. **Stage paths, or keep the ignore.**
 
+- ⚠ **AN `isolation: worktree` SUB-AGENT STARTS FROM `origin/HEAD`, WHICH IS `master`, NOT
+  FROM `dev`.** *Candidate, 2026-11-19. Enforcement point: the brief. Tell the agent to check
+  `git merge-base --is-ancestor dev HEAD` first, and land its work by cherry-pick onto `dev`.*
+  The durability-retirement agent's worktree opened at `0680cb2` (`master`), 215 commits
+  behind `dev` @ `c253287`. The agent noticed and fast-forwarded before editing, so its
+  `a1a3579` sat on `dev` and cherry-picked cleanly as `7588e18`. **Had it not noticed, it
+  would have edited a tree without -K and our last two rounds,** and its *"N references
+  removed"* and test counts would have described a different codebase. Nothing in the
+  agent's report would show that except its base sha.
+
 
 - ⭐⭐ **`df` SAYS 73 GiB FREE AND EVERY WRITE FAILS `ENOSPC`: ON BTRFS THE NUMBER TO READ IS
   METADATA, AND THE SECOND ONE IS *DEVICE UNALLOCATED*.**

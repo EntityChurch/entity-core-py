@@ -1297,61 +1297,12 @@ class Peer:
                 (handler_config.pattern, declared_own)
             )
 
-        # EXTENSION-DURABILITY §4 / §8: the receiver's own durability
-        # policy. Explicit config wins; otherwise auto-derive from this
-        # peer's own configuration at acceptance time. A peer with an
-        # inbox handler has a durable mailbox findable by
-        # (author, request_id) (§6 — the inbox is *one example* of a
-        # durable store, not the canonical store); that is the `stored`
-        # self-determinable strength. A peer with no durable store
-        # STILL answers a durability request observably (§8 — never
-        # silently dropped); it just reports `applied: none`. The
-        # extension is exploratory and optional; peers that don't ship
-        # it are unaffected.
-        from entity_core.protocol.durability import (
-            DEFAULT_DURABILITY_POLICY,
-            LEVEL_STORED,
-            DurabilityPolicy,
-        )
-
-        if state.durability_policy is not None:
-            peer.durability_policy = state.durability_policy
-        else:
-            handler_patterns = {hc.pattern for hc in state.handlers}
-            if "system/inbox" in handler_patterns:
-                peer.durability_policy = DurabilityPolicy(
-                    self_levels=frozenset({LEVEL_STORED})
-                )
-            else:
-                peer.durability_policy = DEFAULT_DURABILITY_POLICY
-
         # Register built-in types via emit pathway (unless disabled)
         if state.register_types:
             register_types(peer.emit_pathway)
             # Register handler manifests (decomposed into interface + handler entities)
             from entity_handlers import ALL_HANDLER_MANIFESTS
             register_handlers(peer.emit_pathway, ALL_HANDLER_MANIFESTS)
-
-            # EXTENSION-DURABILITY §3 (MAY — loosened from SHOULD on
-            # extraction): seed the durability advertisement at the
-            # well-known path `system/durability` so a sender can
-            # discover supported levels via an ordinary tree:get.
-            # Absence does NOT change the response contract (§5);
-            # probe-via-request is the canonical fallback.
-            from entity_core.protocol.durability import (
-                ADVERTISEMENT_PATH,
-                ADVERTISEMENT_TYPE,
-                advertise,
-            )
-            from entity_core.protocol.entity import Entity as _Entity
-            from entity_core.storage.emit import EmitContext as _EmitContext
-            advert = _Entity(
-                type=ADVERTISEMENT_TYPE,
-                data=advertise(peer.durability_policy),
-            )
-            peer.emit_pathway.emit(
-                ADVERTISEMENT_PATH, advert, _EmitContext.bootstrap(),
-            )
 
         # Process TypeProvider protocols - register custom types
         from entity_core.types.registry import TypeRegistry
@@ -1384,6 +1335,10 @@ class Peer:
         # ⭐ **C-2: `system/connection` is NEVER PERSISTED — a peer holds no
         # entry at boot.** See :meth:`_sweep_stale_connection_entries`.
         peer._sweep_stale_connection_entries()
+        # -K DRAFT 2 §3.2: a record SHOULD drop after its root's
+        # `expires_at + S`. At boot for a store that kept records, and on a
+        # timer while listening (`_record_sweep_loop`).
+        peer._sweep_expired_issuance_records()
 
         # PROPOSAL-PEER-ISSUED-REGISTRY-BACKEND §2: pin each declared registry
         # — the trust root AND the §4 chain entry that makes it consulted.
@@ -1725,6 +1680,28 @@ class Peer:
             "is persisted, and a crash runs no close", len(stale),
         )
         return len(stale)
+
+    def _sweep_expired_issuance_records(self) -> int:
+        """Drop the records of roots past ``expires_at + S`` (-K DRAFT 2 §3.2)."""
+        from entity_core.capability.issuance import sweep_expired_issuance_records
+        from entity_core.capability.temporal import DEFAULT_SKEW_MS
+
+        dropped = sweep_expired_issuance_records(
+            self.emit_pathway, now_ms=int(time.time() * 1000), skew_ms=DEFAULT_SKEW_MS,
+        )
+        if dropped:
+            logger.info("[issuance] dropped %d records of expired roots", dropped)
+        return dropped
+
+    async def _record_sweep_loop(self) -> None:
+        from entity_core.capability.issuance import RECORD_SWEEP_INTERVAL_S
+
+        while True:
+            await asyncio.sleep(RECORD_SWEEP_INTERVAL_S)
+            try:
+                self._sweep_expired_issuance_records()
+            except Exception as e:  # noqa: BLE001 — a failed sweep keeps records; the next one retries
+                logger.warning("[issuance] record sweep failed: %s", e)
 
     def _ensure_local_identity_in_store(self) -> None:
         """Persist the local peer's identity entity so its content hash
@@ -3284,10 +3261,17 @@ class Peer:
                 public_key=self.keypair.public_key_bytes(),
                 profile_id="primary",
             )
+        if getattr(self, "_record_sweep_task", None) is None:
+            self._record_sweep_task = asyncio.create_task(self._record_sweep_loop())
         logger.info(f"Peer {self.peer_id[:8]}... listening on {host}:{port}")
 
     async def stop(self) -> None:
         """Stop the peer and close all connections."""
+        sweep = getattr(self, "_record_sweep_task", None)
+        if sweep is not None:
+            sweep.cancel()
+            await asyncio.gather(sweep, return_exceptions=True)
+            self._record_sweep_task = None
         # Shut down any live HTTP listeners first.
         if hasattr(self, "_http_servers"):
             for http_server in self._http_servers:
@@ -9423,7 +9407,6 @@ class Peer:
             handler_grant_hash=handler_grant_hash,
             deliver_to=deliver_to,  # V7.8: pass to handler
             deliver_token=deliver_token,  # V7.8: pass to handler
-            durability_policy=self.durability_policy,  # §10: advertise/reason
             # EXTENSION-NETWORK §6.7.1: the accept-side transport source. This
             # is the ONLY site that populates it — sub-dispatches built by
             # `_make_execute_dispatcher` and self-dispatch leave it None, so a
@@ -9435,191 +9418,24 @@ class Peer:
             relay_send=self._relay_deliver_inner,
         )
 
-        # EXTENSION-DURABILITY §5 / §8: reconcile the durability request
-        # (and any unsatisfiable deliver_to) BEFORE the handler runs. A
-        # durability/deliver_to request is never silently discarded — it
-        # is answered with a status + the pinned `durability` field.
-        # 412 (refuse-at-acceptance) and 409 (duplicate) both refuse
-        # before any handler runs — no run-then-fail, no double-execution.
-        from entity_core.protocol.durability import (
-            LEVEL_NONE,
-            REASON_DUPLICATE_REQUEST_ID,
-            REASON_NO_DURABLE_STORE,
-            STATUS_CONFLICT,
-            DurabilityRequest,
-            DurabilityResult,
-            reconcile_for_dispatch,
-        )
-
-        dr_data = data.get("durability_request")
-        durability_request = (
-            DurabilityRequest.from_dict(dr_data) if dr_data else None
-        )
         # Precise check: an inbox handler registered at exactly
         # `system/inbox` — NOT a `system/*`/`*` catchall, which cannot
-        # honor a delivered `receive`. Per EXTENSION-DURABILITY §6 the
-        # inbox is *one example* of a durable store, not the canonical
-        # store; this check is specifically for whether deliver_to can
-        # be honored, not whether durability is possible.
+        # honor a delivered `receive`.
         inbox_available = (
             deliver_to is None
             or self.handlers.find_exact("system/inbox") is not None
         )
-        verdict = reconcile_for_dispatch(
-            durability_request,
-            self.durability_policy,
-            async_completion=bool(deliver_to) and inbox_available,
-            deliverable=inbox_available,
-        )
-        durability_field = verdict.result if verdict is not None else None
-
-        # Sync durable case — the receiver-chosen preservation path. This
-        # implementation places sync-durable entries under `system/inbox/`,
-        # matching the Go reference; per §6 the receiver chooses the
-        # layout and returns it as `handle`.
-        durable_preserve_path: str | None = None
-        if (
-            verdict is not None
-            and not verdict.refuse
-            and deliver_to is None
-            and durability_field is not None
-            and durability_field.applied != LEVEL_NONE
-        ):
-            durable_preserve_path = f"system/inbox/{request_id}"
-
-            # §5 row 8 / §8 MUST: a (author, request_id) pair that
-            # matches a previously preserved entry → 409
-            # duplicate_request_id. Operation NOT performed; the prior
-            # entry stands. Uniqueness is enforced over the pair
-            # regardless of storage layout; this impl checks the
-            # preservation path it would have written to.
-            existing_uri = self.emit_pathway.entity_tree.normalize_uri(
-                durable_preserve_path
-            )
-            if self.emit_pathway.entity_tree.get(existing_uri) is not None:
-                logger.debug(
-                    "[dispatch] -> response status=409 duplicate_request_id"
-                )
-                conflict_durability = DurabilityResult(
-                    requested=durability_field.requested,
-                    applied=LEVEL_NONE,
-                    reason=REASON_DUPLICATE_REQUEST_ID,
-                )
-                response = ExecuteResponse(
-                    request_id=request_id,
-                    status=STATUS_CONFLICT,
-                    result={
-                        "type": "system/protocol/error",
-                        "data": {
-                            "code": REASON_DUPLICATE_REQUEST_ID,
-                            "message": (
-                                f"(author, request_id={request_id}) already preserved"
-                            ),
-                        },
-                    },
-                    durability=conflict_durability,
-                )
-                await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
-                )
-                return
-
-            # §6: write-ahead preserve the originating EXECUTE so the
-            # sender can find it via `handle`. If preservation fails,
-            # downgrade `applied` to none with reason
-            # ``no_durable_store`` rather than overclaim (§5 invariant:
-            # `applied` MUST report only what is physically in place
-            # at response time).
-            try:
-                preserve_entity = Entity(
-                    type=execute_entity["type"],
-                    data=execute_entity["data"],
-                )
-                self.emit_pathway.emit(
-                    durable_preserve_path,
-                    preserve_entity,
-                    EmitContext.bootstrap(),
-                )
-                # §5 / §8 MUST: `handle` present when `applied != none`,
-                # naming the sender's lookup address.
-                durability_field = DurabilityResult(
-                    requested=durability_field.requested,
-                    applied=durability_field.applied,
-                    committed=durability_field.committed,
-                    max_available=durability_field.max_available,
-                    handle=durable_preserve_path,
-                    reason=durability_field.reason,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[dispatch] durability preserve failed for %s: %s",
-                    request_id, exc,
-                )
-                durability_field = DurabilityResult(
-                    requested=durability_field.requested,
-                    applied=LEVEL_NONE,
-                    reason=REASON_NO_DURABLE_STORE,
-                )
-                durable_preserve_path = None
-        elif (
-            verdict is not None
-            and verdict.accepted_async
-            and deliver_to is not None
-        ):
-            # §5 row 5 / §8: on 202, `handle` names where the committed
-            # entry will land. The inbox handler stores delivered
-            # results at `{deliver_to.uri}/{original_request_id}` —
-            # see entity_handlers/inbox.py:_handle_receive.
-            committed_handle = f"{deliver_to.uri.rstrip('/')}/{request_id}"
-            durability_field = DurabilityResult(
-                requested=durability_field.requested,
-                applied=durability_field.applied,
-                committed=durability_field.committed,
-                max_available=durability_field.max_available,
-                handle=committed_handle,
-                reason=durability_field.reason,
-            )
-
-        def _honest(df: DurabilityResult | None, status: int):
-            """Never claim a durability not physically in place (§5 / §8
-            invariant). A handler error / non-2xx means the synchronous
-            store did not happen — downgrade an optimistic `applied` and
-            drop the `handle` (no payload there to find)."""
-            if df is None or df.applied == LEVEL_NONE or 200 <= status < 300:
-                return df
-            return DurabilityResult(
-                requested=df.requested,
-                applied=LEVEL_NONE,
-                reason=df.reason or "operation_failed",
-            )
-
-        # §5 / §8: a *required* durability precondition that cannot be
-        # met → the operation is NOT performed. Refused at acceptance,
-        # before the handler runs (no run-then-fail / double-execution).
-        if verdict is not None and verdict.refuse:
-            logger.debug(
-                "[dispatch] -> response status=412 (durability refused at acceptance)"
-            )
-            response = ExecuteResponse.precondition_failed(
-                request_id=request_id, durability=durability_field,
-            )
-            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
-            )
-            return
 
         # V7.8: Async delivery — return 202 immediately, process in
         # background. Only when an inbox handler can actually honor
         # deliver_to; otherwise fall through to a synchronous return so
-        # the result stays observable (never the 202-then-silent-loss
-        # class EXTENSION-DURABILITY §5 names).
+        # the result stays observable (never a 202 followed by silent loss).
         if deliver_to is not None and inbox_available:
             logger.debug("[dispatch] async delivery: returning 202, processing in background")
             response_202 = ExecuteResponse(
                 request_id=request_id,
                 status=202,
                 result=None,
-                durability=durability_field,
             )
             await self._send_locked(writer, conn_state, Envelope(root=response_202.to_entity()),
                 request_hash=request_hash,
@@ -9635,25 +9451,13 @@ class Peer:
 
         # Synchronous handler execution. Reached when: no deliver_to; OR
         # a deliver_to no inbox handler can honor (degrade to a sync
-        # return + observable durability, never silent loss); OR a
-        # replication-class "accepted" verdict (operation performed
-        # locally; replication completes asynchronously & observably,
-        # §5 / §6).
+        # return, never silent loss).
         try:
             # S-10 rev 9: every write this handler makes — and every write a
             # handler it sub-dispatches to makes — binds the signatures this
             # request carries over the entity it binds (K-34).
             result = await handler(path, operation, params, ctx)
             status = result.pop("status", 200)
-            # A replication-class accepted verdict reports 202 (accepted;
-            # completes asynchronously) over a 2xx handler status; it
-            # never masks a handler error.
-            if (
-                verdict is not None
-                and verdict.accepted_async
-                and 200 <= status < 300
-            ):
-                status = 202
             # Log response with error details if present
             if status >= 400:
                 error_info = result.get("error", result.get("result", {}).get("message", ""))
@@ -9664,17 +9468,18 @@ class Peer:
                 request_id=request_id,
                 status=status,
                 result=result.get("result"),
-                durability=_honest(durability_field, status),
             )
         except Exception as e:
-            from entity_core.capability.issuance import IssuanceRecordError
+            from entity_core.storage.errors import StorageError
 
             logger.exception("[dispatch] handler error: %s", e)
-            if isinstance(e, IssuanceRecordError):
+            if isinstance(e, StorageError):
                 # -K §3.2 / §3.3: a mint whose issuance record did not land
                 # fails as the store failure it is — `500 storage_error` or
                 # `507 storage_full` — and delivers nothing, at whichever
-                # handler raised it. Never `internal_error`.
+                # handler raised it. Never `internal_error`. So does a read
+                # that did not complete (DRAFT 2 §11.1): a listing walk does
+                # not catch it, so it never answers a shorter `200`.
                 response = ExecuteResponse(
                     request_id=request_id,
                     status=Uint(e.status),
@@ -9686,7 +9491,6 @@ class Peer:
                     request_id=request_id,
                     message=str(e),
                 )
-            response.durability = _honest(durability_field, 500)
             # On the exception path `result` was never assigned. Skip
             # the envelope-include drain (an error response has no
             # bundle); the wire envelope's `included` stays empty.

@@ -135,7 +135,7 @@ def atomic_write_file(fs_path: str, data: bytes) -> None:
             fp.flush()
             os.fsync(fp.fileno())
         os.replace(tmp_path, fs_path)
-        # POSIX rename durability: fsync the parent dir so the rename
+        # POSIX rename persistence: fsync the parent dir so the rename
         # itself survives a power loss (file data was already fsync'd
         # above). Mirrors PostgreSQL's `durable_rename`.
         try:

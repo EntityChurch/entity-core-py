@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-17 · public: v0.8.0 (master)_
+_Updated: 2026-11-19 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-17 at `6310 passed, 81 skipped in 222.34s`, exit 0.** The skips are
+measured 2026-11-19 at `6257 passed, 81 skipped in 171.98s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,20 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A revoked root stays revoked when its record is gone, records end, and the durability extension is retired (2026-11-19)
+
+The second draft of the issuance-record proposal (-K), built ahead of its fold. The cohort's conformance gate passes
+against this build with **0 failures in every scored pass**, including both of the gate's new -K checks.
+
+| item | what changed here |
+|---|---|
+| **a revoked root keeps its code** | a root with no issuance record answered `403 capability_denied` even when this peer held its revocation marker. It now answers `403 capability_revoked` when any link of its chain is marked, on the wire and for authority a handler holds |
+| **records end** | a record whose root expired more than the clock skew allowance ago is dropped when the peer starts and every ten minutes after. A root with no expiry keeps its record |
+| **a failed store read is `500 storage_error`** | never a shorter listing. The in-memory tree cannot fail a read partway, so this is the channel for a backend that can |
+| **EXTENSION-DURABILITY is retired** | it was deprecated upstream and no conformance check drives it. A request that still carries `durability_request` is answered as if the member were absent |
+
+Open: one multi-peer convergence check (`bisync_a_to_b`) still warns after 30 s, as it has since 2026-11-16. Not traced.
 
 ## A root is honored only while its issuer holds its record, the sender stops judging the target's credential, and live `http` is fenced (2026-11-17)
 
@@ -71,7 +85,8 @@ Defects found and fixed while building them:
   `403 capability_revoked`. It now carries the status the refusal named.
 - **A remote peer's error code was dropped** on the way back to the caller of a sub-dispatch.
 
-Open: a recorded root stays held by its record, and the proposal gives a record no end beyond a MAY. Raised upstream.
+Open: a recorded root stays held by its record, and the proposal gives a record no end beyond a MAY. Raised upstream,
+and ruled in -K DRAFT 2: a record SHOULD drop after its root expires, and holding is intended. Built 2026-11-19.
 
 ## Stabilized on 0.8.3.33: five landed-text defects fixed, and a capability a handler holds is verified before it is spent (2026-11-15)
 

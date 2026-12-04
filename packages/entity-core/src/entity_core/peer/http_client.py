@@ -392,10 +392,6 @@ class HttpConnection:
         ``capability_override`` (the per-delivery scoped cap) and
         ``deliver_token_*`` (EXTENSION-INBOX); both are wire-encoded the
         same way as on TCP (V7 §3.3 + EXTENSION-CONTINUATION §4.2).
-
-        Durability (EXTENSION-DURABILITY §2) is not on the HTTP path —
-        it is request/response and offers nothing for it; callers needing
-        durability use TCP.
         """
         if self._closed:
             raise ConnectionError("HttpConnection is closed")

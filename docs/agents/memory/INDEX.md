@@ -17,9 +17,9 @@ index, on demand.
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 22 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 14 |
 | [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 22 |
-| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 13 |
+| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 14 |
 
-⚠ **Measured, 2026-11-17 after -K** (**345** total, +2 — authorization, dispatch; after item 5: 343, +3 — authorization, testing, filing; after the `-H` review: 340, +1 — authorization; after cut H: 339, +1 — authorization; after cut G: 338, +1 — authorization; after cut F: 337, +1 — testing; after cut E: 336, +1 — testing; after cut D: 335, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,
+⚠ **Measured, 2026-11-19 after -K DRAFT 2** (**346** total, +1 — build; after -K: 345, +2 — authorization, dispatch; after item 5: 343, +3 — authorization, testing, filing; after the `-H` review: 340, +1 — authorization; after cut H: 339, +1 — authorization; after cut G: 338, +1 — authorization; after cut F: 337, +1 — testing; after cut E: 336, +1 — testing; after cut D: 335, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,
 one spec-reading; after T8's cut: 329, +3 — authorization, testing, build; 2026-11-05: 326, +8 — two spec-reading, two testing, two routed-claims, two validator; none could go to `AGENTS.md`, which is at its 30 KiB cap), one
 count per top-level entry and reproducible in one command — **and the command has to exclude
 this file**:

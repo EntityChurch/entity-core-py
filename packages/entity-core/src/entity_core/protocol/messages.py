@@ -30,7 +30,6 @@ from entity_core.utils.ecf import (
 
 if TYPE_CHECKING:
     from entity_core.protocol.delivery import DeliverySpec
-    from entity_core.protocol.durability import DurabilityRequest, DurabilityResult
 
 
 @dataclass
@@ -105,7 +104,7 @@ _EXECUTE_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
     "deliver_to": (dict,),
 }
 
-#: ⛔ **`deliver_token` and `durability_request` ARE NOT HERE, AND THAT IS
+#: ⛔ **`deliver_token` IS NOT HERE, AND THAT IS
 #: D-9** (§2.10, §5.2; 0.8.3.29). They were, and go's
 #: `session_amend_d9_extension_member_not_core_typed` measured the cost: a
 #: `deliver_token: 5` under a forged signature answered **`400
@@ -116,8 +115,8 @@ _EXECUTE_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
 #: > extensions a peer runs, ahead of the signature, deadline and chain
 #: > every peer emits."*
 #:
-#: `deliver_token` is `EXTENSION-INBOX`'s and `durability_request` is
-#: `EXTENSION-DURABILITY`'s; neither appears in §3.2. **The extension judges
+#: `deliver_token` is `EXTENSION-INBOX`'s and does not appear in §3.2. **The
+#: extension judges
 #: its own member, with its own code, after this order has admitted the
 #: request** — so a peer running INBOX and a peer not running it answer the
 #: same input the same way at the core, which is the property D-9 exists for.
@@ -127,7 +126,7 @@ _EXECUTE_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
 #: signature, where the code becomes a function of the peer's extension set.
 #: The table mirrors **§3.2's declaration**, not everything this peer can
 #: read off an EXECUTE.
-_EXTENSION_EXECUTE_MEMBERS = ("deliver_token", "durability_request")
+_EXTENSION_EXECUTE_MEMBERS = ("deliver_token",)
 
 
 #: §3.2's **required** members: *"Required fields: request_id, uri, operation,
@@ -578,12 +577,6 @@ class Execute:
     deliver_to: DeliverySpec | None = None  # Where to deliver async results
     deliver_token: Hash | None = None  # Capability authorizing inbox delivery
 
-    # EXTENSION-DURABILITY §2: optional request-side durability marker.
-    # Additive and independent of deliver_to — durability-unaware callers
-    # never set it and are unaffected. The extension is exploratory and
-    # optional; peers that don't install it are unaffected by this field.
-    durability_request: DurabilityRequest | None = None
-
     TYPE = "system/protocol/execute"
 
     @classmethod
@@ -596,7 +589,6 @@ class Execute:
         resource: ResourceTarget | None = None,
         deliver_to: DeliverySpec | None = None,
         deliver_token: Hash | None = None,
-        durability_request: DurabilityRequest | None = None,
         expires_at: int | None = None,
     ) -> Execute:
         """Create an EXECUTE with fresh request_id.
@@ -627,7 +619,6 @@ class Execute:
             resource=resource,
             deliver_to=deliver_to,
             deliver_token=deliver_token,
-            durability_request=durability_request,
             expires_at=expires_at,
         )
 
@@ -669,8 +660,6 @@ class Execute:
             data["deliver_to"] = self.deliver_to.to_dict()
         if self.deliver_token is not None:
             data["deliver_token"] = self.deliver_token
-        if self.durability_request is not None:
-            data["durability_request"] = self.durability_request.to_dict()
         h = compute_content_hash(self.TYPE, data, algorithm)
         return {
             "type": self.TYPE,
@@ -688,13 +677,11 @@ class Execute:
         that want just the payload use ``params.get("data", params)``.
         """
         from entity_core.protocol.delivery import DeliverySpec
-        from entity_core.protocol.durability import DurabilityRequest
 
         data = entity["data"]
         bounds_data = data.get("bounds")
         resource_data = data.get("resource")
         deliver_to_data = data.get("deliver_to")
-        durability_data = data.get("durability_request")
         return cls(
             request_id=data["request_id"],
             uri=data["uri"],
@@ -709,11 +696,6 @@ class Execute:
             resource=ResourceTarget.from_dict(resource_data) if resource_data else None,
             deliver_to=DeliverySpec.from_dict(deliver_to_data) if deliver_to_data else None,
             deliver_token=data.get("deliver_token"),
-            durability_request=(
-                DurabilityRequest.from_dict(durability_data)
-                if durability_data
-                else None
-            ),
         )
 
 
@@ -731,11 +713,6 @@ class ExecuteResponse:
     request_id: str
     status: Uint  # HTTP-style: 200, 403, 404, 500 (always positive)
     result: Any  # Entity (with type, data, content_hash) or error details
-
-    # EXTENSION-DURABILITY §5: the pinned durability field. Optional
-    # and additive — present only when a durability/deliver_to request
-    # was reconciled; durability-unaware consumers ignore it.
-    durability: DurabilityResult | None = None
 
     #: ⭐ **§3a — the content hash of the EXECUTE this answers.**
     #:
@@ -986,53 +963,14 @@ class ExecuteResponse:
         cls,
         request_id: str,
         result: Any = None,
-        durability: DurabilityResult | None = None,
     ) -> ExecuteResponse:
-        """Create a 202 Accepted response (EXTENSION-INBOX §7.1; reused
-        by EXTENSION-DURABILITY §5 for the async-completion verdict).
+        """Create a 202 Accepted response (EXTENSION-INBOX §7.1).
 
-        Accepted; completion is asynchronous and observed elsewhere. When
-        a durability request committed to an async pathway, ``durability``
-        carries the committed strength (its ``committed`` field) and the
-        ``handle`` naming where the committed entry will land."""
+        Accepted; completion is asynchronous and observed elsewhere."""
         return cls(
             request_id=request_id,
             status=Uint(202),
             result=result,
-            durability=durability,
-        )
-
-    @classmethod
-    def precondition_failed(
-        cls,
-        request_id: str,
-        durability: DurabilityResult | None = None,
-        message: str = "Required durability precondition unmet",
-    ) -> ExecuteResponse:
-        """Create a 412 Precondition Failed response (EXTENSION-DURABILITY §5).
-
-        A required durability precondition could not be met; the operation
-        was NOT performed (refused at acceptance) — safe to retry, no
-        double-execution. ``durability`` carries ``max_available``.
-        412 is reserved by EXTENSION-DURABILITY within its own surface;
-        V7 v7.46 does not reserve it at the core level.
-
-        Per V7 §3.3 ("Error responses use ``system/protocol/error`` as the
-        result entity type"), ``result`` is emitted as that typed entity
-        so a durability-unaware consumer branching on the result entity
-        type still sees a refusal — not an operation result.
-        """
-        return cls(
-            request_id=request_id,
-            status=Uint(412),
-            result={
-                "type": "system/protocol/error",
-                "data": {
-                    "code": "durability_required_unmet",
-                    "message": message,
-                },
-            },
-            durability=durability,
         )
 
     def to_entity(self) -> dict[str, Any]:
@@ -1053,7 +991,7 @@ class ExecuteResponse:
         unwrapped ``data`` payload is byte-identical either way, so receivers
         that ``unwrap_entity`` the result are unaffected — only the wire
         ``type`` string changes. Results already entity-shaped (e.g.
-        ``precondition_failed``'s explicit ``system/protocol/error``, or a
+        an explicit ``system/protocol/error``, or a
         handler's typed error like ``compute/error``) are left untouched.
         """
         result = self.result
@@ -1069,8 +1007,6 @@ class ExecuteResponse:
             "status": self.status,
             "result": _as_entity(result),
         }
-        if self.durability is not None:
-            data["durability"] = self.durability.to_dict()
         # §3a. Absent in exactly two cases (§4.11's uncorrelated refusal, and
         # F114's id-only refusal of a frame whose root did not decode) and
         # nowhere else — which is a rule, not a type constraint, so `None`
@@ -1102,18 +1038,10 @@ class ExecuteResponse:
         entity-shaped on the wire; we keep it that way so consumers
         that need ``type`` or ``content_hash`` have access. Use
         :attr:`result_data` for the unwrapped payload."""
-        from entity_core.protocol.durability import DurabilityResult
-
         data = entity["data"]
-        durability_data = data.get("durability")
         return cls(
             request_id=data["request_id"],
             status=Uint(data["status"]),
             result=data.get("result"),
-            durability=(
-                DurabilityResult.from_dict(durability_data)
-                if durability_data
-                else None
-            ),
             request=data.get("request"),
         )

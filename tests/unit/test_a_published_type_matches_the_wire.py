@@ -111,13 +111,13 @@ WRITERS: dict[str, tuple[str, frozenset[str]]] = {
         frozenset({
             "request_id", "uri", "operation", "params", "bounds",
             "author", "capability", "audience", "expires_at", "once",
-            "resource", "deliver_to", "deliver_token", "durability_request",
+            "resource", "deliver_to", "deliver_token",
         }),
     ),
     "system/protocol/execute/response": (
         "protocol/messages.py::ExecuteResponse.to_entity",
         frozenset({
-            "request_id", "status", "result", "durability", "request",
+            "request_id", "status", "result", "request",
         }),
     ),
 }
