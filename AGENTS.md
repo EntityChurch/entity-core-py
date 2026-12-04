@@ -406,10 +406,10 @@ claim cannot be re-derived is an opinion**:
 
 **Receiving is a watermark, not a grep.** Each `docs/status/TRACKER-<counterpart>.md` carries
 one line: *last read their outbox through `<date>`, at `<branch>` @ `<sha>`*. To check
-inbound: **fetch their repo first**, list `docs/outbox/` for a filename dated on or after your
-watermark, read the header, act or ignore, then move the line and record the tip you scanned
-at. Going by file mtime instead of the filename date advances your watermark past packets you
-never saw, and that miss is permanent.
+inbound: **fetch their repo first**, run **`scripts/inbound-scan.sh`** (every tracker, both
+outbox homes, by filename date), read each header, act or ignore, then move the line and record
+the tip. Going by file mtime advances your watermark past packets you never saw, and that miss
+is permanent.
 
 **If you could not reach a counterpart's tree, write that in the tracker** — *could not look*
 is not *nothing to see*, and an omitted row reads as clean. **Every packet addressed to us
