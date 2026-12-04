@@ -10,6 +10,80 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A GATE KEYED TO A CALL SITE GOES RED ON A REFACTOR IT SHOULD NOT CARE ABOUT — AND A
+  GATE THAT CRIES WOLF IS A GATE SOMEBODY DELETES.**
+  *2026-11-05, `test_companion_draft13_quorum.py::test_the_merge_keeper_runs_with_no_suspension_point_before_it`.
+  Enforcement point: that row, rewritten to follow the indirection.*
+  The gate asserted, by AST, that `keep_arriving_signatures(` appears after the bind loop in
+  `_handle_merge` with no `await` between them — the real property being *no reader can
+  interleave between a write's last binding and its keep*. Repair set §7.3 (R-5) made `put` an
+  arrival too, so the keeper and the convergence moved into a shared `_keep_and_converge`.
+  **The property was untouched and the gate went red**, naming a violation that did not exist.
+  ⭐ **The rewrite is the lesson: assert the PROPERTY through the indirection.** Caller's
+  statement order to the shared call, then *"the callee is a plain `def` with no `await`
+  anywhere in it"* — which is strictly stronger, covers both callers for free, and survives the
+  next move.
+  ⚠ **The tempting fix is to re-point the grep at the new call site**, and that keeps the
+  fragility and silently stops covering the second caller. If a gate's subject is *"nothing can
+  suspend here"*, say that; if it is *"this call is in this function"*, you have written down
+  the implementation, not the rule.
+
+- ⭐⭐ **A PASSING CONTROL EXONERATES EXACTLY WHAT IT SHARES WITH THE FAILING ARM — AND A
+  SUGGESTIVE LOG LINE NEXT TO THE FAILURE WILL SPEND YOUR FIRST HOUR.**
+  *2026-11-05, go's `P-G-05f-2` (`SA-PY-117`). Enforcement point: A1, and the trace order
+  below.*
+  go's row: `create_attestation` of Q's recovery answered `400 attestation_not_verified`;
+  its **control**, a controller cert created the same way with the same carried signature,
+  answered `200`. The control's passing proved the request shape, the keeper and the carried
+  `included` were all fine — and that is *all* it proved. go's report also carried the log
+  line that sat beside the `400`: *"quorum: member slot … voided by its own resolution"*,
+  twice. **Neither we nor go diagnosed it, and it was not the defect**: the refusal was
+  `lifecycle_applies` reading an optional field as required, two modules away from the quorum
+  resolver.
+  ⭐ **The rule: enumerate what the control actually shares with the failing arm, and look
+  OUTSIDE that set first.** Here the two arms differed in exactly one thing — the statement's
+  `kind` — so the kind-specific branch was the whole search space, and the resolver was never
+  in it.
+  ⚠ **A relayed log line is a symptom someone else did not diagnose**, which is a weaker
+  signal than a symptom you reproduced. Reproduce first (A1: trace a value), then read logs.
+  Our repro gave a different message — `old_handle_is_not_the_targets_attested` — and that
+  message was the answer.
+
+- ⭐⭐ **A FIXTURE THAT BINDS AN ENTITY IN-PROCESS AND CALLS IT AN ARRIVAL IS HOW A MISSING
+  ARRIVAL PATH STAYS MISSING — AND OURS SAID SO IN A COMMENT FOR MONTHS.**
+  *2026-11-05, `SA-PY-114`. Enforcement point:
+  `tests/integration/test_companion_draft17_identity.py`, whose rows reach the convergence
+  **through a real `system/tree:merge`** and nothing else.*
+  `test_identity_v32.py`'s phase-2a row bound an unsigned cert with a bootstrap write under the
+  comment *"simulating cross-peer arrival of an unsigned attestation"*, then invoked
+  `:process_attestation` over it. It passed for years. **It was not an arrival at all** — it
+  was a local bind plus an invoked operation, which is the one source §6.3 phase 2a does not
+  apply to. When arch ruled that an invoked operation unbinds nothing, the row inverted and the
+  real arrival path turned out never to have existed.
+  ⭐ **The rule: a row that claims a SOURCE must produce that source.** If the row's name or
+  its comment says *arriving*, *synced*, *remote* or *cross-peer*, the fixture has to go through
+  the transport or the handler that produces it. A fixture may simulate *state*; it may not
+  simulate *provenance*, because provenance is usually the thing under test.
+  ⚠ The same word in a fixture comment is a load-bearing claim nobody checks. Grep your own
+  fixtures for *simulating*, *as if*, and *equivalent to* — each is a place where a row's
+  subject and its mechanism were allowed to diverge.
+
+- ⭐ **A FIXTURE THAT WRITES SIGNATURES STRAIGHT INTO THE STORE NEVER EXERCISES THE KEEPER, SO
+  EVERY KEEPER DEFECT IS INVISIBLE AND SILENT.**
+  *2026-11-05, go's `ROUTING-2026-11-05-d` §2, reproduced at this seat as two live defects.
+  Enforcement point:
+  `tests/integration/test_companion_draft17_identity.py::TestARotationsEntitledSignersAreEveryKeyItsTypeNames`
+  asserts the entitled SET, which is the keeper's own answer rather than its effect.*
+  go named it after its contact rows found three keeper defects at go: *"no in-process row
+  could see them, because those rows wrote signatures straight into the store and so never
+  exercised the keeper."* Two of the three were live here. A keeper that drops an entitled
+  signature produces a statement that **verifies nowhere**, and the reader that needs it cannot
+  tell *not kept* from *not signed*.
+  ⭐ **The rule: for anything whose correctness depends on what a keeper kept, assert the
+  entitled set directly, and have at least one row deliver the signature the way the wire
+  delivers it** — carried in the request, kept by the operation, read back from the pointer.
+  A row that pre-places the signature is testing the verifier and nothing else.
+
 - ⭐⭐ **A FIXTURE THAT CONSTRUCTS ITS EXPECTATION THE WAY THE IMPLEMENTATION CONSTRUCTS ITS
   ANSWER CANNOT DISAGREE WITH IT — AND THAT IS HOW ONE NON-CONFORMANT FIELD SURVIVED SEVERAL
   ROUNDS AND THEN REDDENED EIGHT COHORT ROWS AT ONCE.**

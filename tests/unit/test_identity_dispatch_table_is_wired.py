@@ -81,6 +81,50 @@ NOT_WIRED = {
 }
 
 
+#: Module-private functions in `identity.py` that nothing calls, each with
+#: why. ⚠ **Expected to be EMPTY**, and an entry is a deliberate act.
+NOT_CALLED: dict[str, str] = {}
+
+
+def _private_functions_and_uses() -> tuple[set[str], set[str]]:
+    """Module-level `_name()` functions defined in `identity.py`, and which
+    of those names are referenced anywhere else in the repo's source or
+    tests."""
+    tree = ast.parse(IDENTITY.read_text())
+    defined: dict[str, int] = {}
+    for node in tree.body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name.startswith("_")
+            and not node.name.startswith("__")
+        ):
+            defined[node.name] = node.lineno
+
+    roots = [
+        Path(__file__).resolve().parents[2] / "packages",
+        Path(__file__).resolve().parents[2] / "tests",
+    ]
+    used: set[str] = set()
+    for root in roots:
+        for py in root.rglob("*.py"):
+            text = py.read_text()
+            own = py.resolve() == IDENTITY.resolve()
+            for name in defined:
+                if name in used:
+                    continue
+                # A `def name(` line is the definition, not a use.
+                for line in text.splitlines():
+                    if name not in line:
+                        continue
+                    if own and line.lstrip().startswith(
+                        ("def " + name, "async def " + name),
+                    ):
+                        continue
+                    used.add(name)
+                    break
+    return set(defined), used
+
+
 def _constants_and_uses() -> tuple[set[str], set[str]]:
     """Handler-id constants defined in `identity.py`, and the names used
     anywhere in it other than at their own assignment."""
@@ -152,4 +196,81 @@ class TestEveryDispatchHandlerIdIsWiredOrLedgered:
         )
         assert "HANDLER_ID_UPDATE_HANDLE_CACHE_TO" in used, (
             "the instance this gate was written for must stay wired"
+        )
+
+
+class TestNoPrivateHelperOutlivesItsLastCaller:
+    """The same class, one level down: **a function named for a rule, with no
+    caller, reads as the rule being implemented.**
+
+    ⭐⭐ **Written the session `_fail_closed_unbind` lost its last caller.**
+    Companion item 59 ruled that an invoked `process_attestation` must not
+    unbind, and that handler was `_fail_closed_unbind`'s *only* call site — so
+    the correct fix left a function named for `EXTENSION-IDENTITY` §6.3 phase
+    2a's fail-closed unbind behind, with nothing calling it, in the one module
+    where a reader looks to find out whether phase 2a is built.
+
+    ⛔⛔ **And that orphan was the whole finding.** The reason phase 2a had
+    only one caller is that this seat had **no sync-path convergence point**
+    (`SA-PY-114`): §6.3's *"regardless of source"* covered the local create
+    and the invoked operation, and an arriving statement was never judged. go's
+    gate reddened five two-peer rows on it in the same session, one of them a
+    fail-open. The unbind is back, with the caller it belongs to
+    (`converge_arriving_attestations`), and the last row below pins that it is
+    **the arrival** which calls it.
+
+    ⭐ **Its first run found a SECOND orphan nobody was looking for:**
+    `_extract_attestation`, left behind by the PREVIOUS round's item-59 build
+    (`f368d42`) — which had survived a full suite, a `make test` and a cohort
+    gate run.
+
+    ⚠ **The ledger above catches a NAME that was never wired. This catches a
+    name that STOPS being wired**, which is the harder direction: nothing in a
+    diff says *"this function now has no callers"*, and the orphan carries a
+    docstring quoting a MUST.
+
+    The sweep is deliberately coarse — a bare name match across `packages/`
+    and `tests/` — so it can only ever under-report. An orphan it finds is
+    real.
+    """
+
+    def test_no_private_identity_helper_is_uncalled(self) -> None:
+        defined, used = _private_functions_and_uses()
+        orphans = sorted(defined - used - set(NOT_CALLED))
+        assert not orphans, (
+            "module-private function(s) in identity.py with no caller "
+            f"anywhere in packages/ or tests/: {orphans}. A helper named "
+            "after a spec rule, with nothing calling it, is how a reader "
+            "concludes the rule is implemented — delete it and file the gap, "
+            "or add a NOT_CALLED entry saying what is true of it."
+        )
+
+    def test_the_ledger_does_not_overstate_reality(self) -> None:
+        defined, used = _private_functions_and_uses()
+        stale = sorted(set(NOT_CALLED) & used)
+        assert not stale, (
+            f"ledgered as uncalled but now called: {stale}"
+        )
+
+    def test_the_ledger_names_only_functions_that_exist(self) -> None:
+        defined, _used = _private_functions_and_uses()
+        phantom = sorted(set(NOT_CALLED) - defined)
+        assert not phantom, (
+            f"ledger entries for functions that no longer exist: {phantom}"
+        )
+
+    def test_the_sweep_sees_the_module_so_a_green_is_not_an_empty_scan(
+        self,
+    ) -> None:
+        """Teeth. An empty `defined` set passes every assertion above."""
+        defined, used = _private_functions_and_uses()
+        assert len(defined) >= 40, (
+            f"identity.py's private helpers should be in the dozens; the "
+            f"sweep found {len(defined)}, so it is not reading the module"
+        )
+        assert "_fail_closed_unbind" in used, (
+            "phase 2a's unbind must have a caller — it is the instance this "
+            "class was written for, and the caller is the ARRIVAL "
+            "convergence (`converge_arriving_attestations`), never the "
+            "invoked operation (item 59)"
         )

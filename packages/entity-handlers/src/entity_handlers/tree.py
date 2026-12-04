@@ -493,6 +493,60 @@ def _admit_put_entity(
     return entity, None
 
 
+def _keep_and_converge(
+    ctx: HandlerContext,
+    did_bind_at: list[tuple[str, bytes]],
+    carried_included: Any,
+) -> None:
+    """The keeper and then §6.3's arrival convergence, for one tree write.
+
+    ⭐ **THE KEEPER ON THE SYNC PATH** — companion items 22, 34 and 42
+    `[MUST]`: *"no reader sees a synced statement before its entitled signers'
+    signatures are kept."*
+
+    ⛔ **Without it a correctly signed statement arriving over the wire counts
+    for nothing, silently.** A signature's home is another peer's namespace
+    (`/{signer}/system/signature/{target}`), which item 22 refuses to widen a
+    sync surface into, so a carried signature stays content-store-only — and
+    `signed_by_signer` reads this request's `included` and then the
+    **pointer**. The next reader carries nothing and finds nothing, so an
+    arriving `quorum-update` binds, verifies for nobody, and the quorum never
+    rotates. A silence, not a refusal, which is why no row saw it.
+
+    ⭐⭐ **THEN THE CONVERGENCE POINT** — IDENTITY §6.3's *"regardless of
+    source"*, which at this seat covered the local create and the invoked
+    operation and **not the arrival phase 2a is written for** (`SA-PY-114`).
+    An arriving cert, publish or lifecycle event bound and nothing judged it:
+    no verification, no unbind, no seeding, no handle move.
+
+    ⚠ **The convergence runs AFTER the keeper, and that is not a style
+    choice.** The keeper is what puts a carried signature at the §3.5 pointer
+    the verifier reads; converging first refuses every correctly signed
+    arrival and then unbinds it.
+
+    ⚠ **Called once per write, over its WHOLE bind set** — item 42's *"the
+    order in which one write binds its bindings MUST NOT change what is
+    kept"*, which repair set §7.2 extends to what is judged. Never from inside
+    a bind loop. **There must be no `await` between a write's last binding and
+    this call**, or a reader can interleave and the property is gone;
+    `test_the_merge_keeper_runs_with_no_suspension_point_before_it` holds that.
+
+    ⭐ **Two callers, because `put` is an arrival too** — repair set §7.3
+    (R-5). §6.3's *"regardless of source"* names sync, local create, L0 and
+    `envelope.included`; `merge` was built and `put` was not, so a cert
+    written remotely at a cert path stayed bound however it was signed. The
+    reason it is a MUST and not a nicety: **an operation that is not judged is
+    a bypass of the one that is**, and §6.3's own reason for phase 2a is that
+    `enumerate_live_*` reads the index, not a verdict.
+    """
+    from entity_handlers.identity import converge_arriving_attestations
+
+    keep_arriving_signatures(
+        ctx, [h for _uri, h in did_bind_at], included=carried_included,
+    )
+    converge_arriving_attestations(ctx, did_bind_at)
+
+
 async def _handle_put(
     params: dict[str, Any],
     ctx: HandlerContext,
@@ -752,6 +806,35 @@ async def _handle_put(
             },
         }
 
+    # ⭐ **R-5: a remote `put` IS an arrival** — repair set §7.3, ruled from
+    # §6.3's *"regardless of source"*. This seat built the merge half and left
+    # this one, and filed it as `SA-PY-114`'s residue (*"the same shape"*)
+    # rather than as a split over the text; arch read it at source and said so:
+    # *"this was never a split over the text; two seats had not built it yet."*
+    #
+    # ⛔ **Unbuilt, it is a bypass of the operation that is judged.** An
+    # unverifiable cert written at a cert path by `put` stayed bound here while
+    # the same cert arriving by `merge` was unbound — and `enumerate_live_*`
+    # reads the index, not a verdict, so that binding is what every later
+    # reader counts.
+    #
+    # ⚠ **A local write never reaches here.** IDENTITY's own operations emit
+    # through the pathway under their own grant, a bootstrap uses
+    # `EmitContext.bootstrap()`, and an L0 write is this peer's operator —
+    # none of them is a `system/tree:put`. So *"the writer's handler_pattern"*
+    # stays this seat's local-write marker and item 52's *keep the binding* is
+    # untouched.
+    #
+    # ⚠ **No tree condition here, unlike `merge`'s.** `put` writes through the
+    # emit pathway and so only ever writes the default tree — the registry
+    # trees `merge` can target are reached by `target_tree`, which `put` has
+    # no parameter for. The keeper's *"default tree only"* guard is therefore
+    # already satisfied rather than omitted.
+    _keep_and_converge(
+        ctx, [(full_uri, bytes(emit_result.hash))],
+        _put_carried_included(params, ctx),
+    )
+
     return {
         "status": 200,
         "result": {
@@ -759,6 +842,20 @@ async def _handle_put(
             "data": {"path": request_path, "hash": emit_result.hash, "uri": full_uri},
         },
     }
+
+
+def _put_carried_included(params: dict[str, Any], ctx: HandlerContext) -> Any:
+    """What a `put` carries: the envelope's `included`, or a params copy.
+
+    The wire shape puts `included` on the envelope and the dispatcher exposes
+    it as `ctx.included`; a direct handler call has no envelope, so both are
+    consulted — the same two sources `entity_handlers.identity`'s
+    `_carried_included` reads, for the same reason.
+    """
+    carried = params.get("included")
+    if carried is None:
+        carried = getattr(ctx, "included", None)
+    return carried
 
 
 # =============================================================================
@@ -1185,6 +1282,9 @@ async def _handle_merge(
     #: carries*. Collected as the bindings are applied and handed to the sync
     #: keeper below; what the merge merely carried is not in it.
     did_bind: list[bytes] = []
+    #: The same set with its paths, for §6.3's arrival convergence — which
+    #: needs to know **where** a statement bound, not only that it did.
+    did_bind_at: list[tuple[str, bytes]] = []
 
     def _apply_binding(uri: str, h: Hash) -> None:
         if is_default_tree:
@@ -1192,6 +1292,7 @@ async def _handle_merge(
         else:
             tree.set(uri, h)
         did_bind.append(bytes(h))
+        did_bind_at.append((uri, bytes(h)))
 
     for relative, h in bindings.items():
         target_path = _apply_prefix(relative, source_prefix, target_prefix)
@@ -1261,7 +1362,7 @@ async def _handle_merge(
     # the tree the keeper's own reads (`_resolve_quorum_entity`, the signature
     # pointer) consult, so selecting there would select from nothing.
     if did_bind and is_default_tree and not dry_run:
-        keep_arriving_signatures(ctx, did_bind, included=carried_included)
+        _keep_and_converge(ctx, did_bind_at, carried_included)
 
     result_entity = Entity(
         type="system/tree/merge-result",

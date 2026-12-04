@@ -722,9 +722,29 @@ class TestCompromiseRecovery:
 
 
 class TestOperationalKeyConfinement:
-    def test_public_cert_with_controller_signature_rejected(self):
-        """A new public/ attestation MUST NOT carry a signature from any
-        currently-live top-level controller of the trusted quorum."""
+    """⚠ **This class's assertion is INVERTED from what it shipped as**, and
+    the inversion is companion DRAFT 18's repair set §7.1 (arch
+    `ROUTING-2026-11-05-b` §2).
+
+    §9.2 read literally confines *any* live top-level controller, which in the
+    **three-key default** is the identity's own public handle — so it refuses
+    every public agent cert and every handoff of the handle. That is a hole in
+    the landed text: `GUIDE-IDENTITY` §8.3 already said confinement is a
+    four-key property, and the repair set filed the contradiction as its §1.3
+    on 2026-09-09. go found it while building the rule and arch confirmed the
+    reading. **The set is now keys attested by a controller cert that is NOT
+    handle-bearing (item 60) and verifies to the reader's own anchor (item
+    55)**, measured against the statement's *entitled signers*.
+
+    The four-key arms, the retired-controller arm and the three-key control
+    live in `tests/integration/test_companion_draft18_identity.py`; what stays
+    here is this row, now asserting the three-key shape is **kept**.
+    """
+
+    def test_the_three_key_controllers_public_cert_is_kept(self):
+        """A public/ agent cert signed by the three-key default's controller
+        is **kept**: there the controller IS the public handle (item 60), and
+        §9.2 confines only what is not."""
         ctx = _make_ctx()
 
         # Standard 3-key setup: quorum + live controller.
@@ -752,8 +772,10 @@ class TestOperationalKeyConfinement:
             ctx.handler,
         ))
 
-        # Now attempt to bind a public/ agent cert SIGNED BY THE CONTROLLER
-        # (op-confinement violation per §9.2).
+        # A public/ agent cert signed by that controller. The controller cert
+        # above is `mode=public` and bound under `public/cert/`, so item 60
+        # makes it handle-bearing — this is the identity's own voice, not an
+        # operational key leaking into it.
         agent_kp, agent_h = _make_signer(403)
         _bind_identity(ctx.pathway, agent_kp)
         agent_cert = make_attestation(
@@ -765,7 +787,6 @@ class TestOperationalKeyConfinement:
             },
         )
         ctx.pathway.content_store.put(agent_cert)
-        # Controller signs it (this is the violation).
         _bind_signature(ctx.pathway, ctrl_kp, ctrl_h, agent_cert.compute_hash())
 
         ctx.handler.resource_targets = [cert_public_path(agent_cert.compute_hash())]
@@ -774,10 +795,10 @@ class TestOperationalKeyConfinement:
             {"data": dict(agent_cert.data)},
             ctx.handler,
         ))
-        assert result["status"] == 400
-        assert (
-            result["result"]["data"]["code"]
-            == "controller_signature_forbidden_under_public"
+        assert result["status"] == 200, (
+            "repair set §7.1: §9.2 confines the controllers that are NOT the "
+            "handle. In the three-key default the controller is the handle, "
+            f"so this create is 200. Got {result}"
         )
 
 
@@ -1500,17 +1521,34 @@ class TestControllerEventsStream:
 
 
 class TestProcessAttestationFailClosed:
-    def test_validation_failure_unbinds_path(self):
-        """SI-10: process_attestation validation failure MUST unbind
-        the path so invalid entities don't sit in the tree."""
+    def test_validation_failure_answers_400_and_unbinds_nothing(self):
+        """Companion item 59, ruled as `SA-PY-112` option 1: an invoked
+        `process_attestation` whose statement does not verify answers
+        **`400 attestation_not_verified`** and **leaves the binding**.
+
+        ⛔ **This row asserted the unbind, under the name
+        `test_validation_failure_unbinds_path`, and the rule it was quoting
+        (SI-10 / §6.3 phase 2a) is about an ARRIVAL.** §6.3 scopes the unbind
+        to *"a binding that a sync or other non-local path produces"*; a path
+        the caller names is already bound, so an invoked operation has no
+        binding of its own to remove — and removing one let any caller holding
+        `process_attestation` delete an attestation item 52 keeps bound for its
+        signatures. Live at all three seats; arch ruled it in DRAFT 17.
+
+        ⚠ **The fixture's comment said *"simulating cross-peer arrival"*, and
+        that is exactly the conflation the ruling separates.** Binding an
+        entity in-process and then invoking the operation is not an arrival at
+        all. The arrival half needs the sync-path convergence point this seat
+        does not have (`SA-PY-114`), and no row here can stand in for it.
+        """
         ctx = _make_ctx()
         # Quorum + invalid identity-cert (signed by a peer we never set up)
         q_kp, q_h = _make_signer(1001)
         _bind_identity(ctx.pathway, q_kp)
         quorum_id = _bind_quorum(ctx.pathway, [q_h], 1)
 
-        # Build a controller cert WITHOUT a signature; bind it (simulating
-        # cross-peer arrival of an unsigned attestation).
+        # Build a controller cert WITHOUT a signature and bind it. This is a
+        # bound path the caller can name — NOT an arrival (see the docstring).
         cert = make_attestation(
             attesting=quorum_id, attested=b"\x00" + b"X" * 32,
             properties={
@@ -1534,11 +1572,9 @@ class TestProcessAttestationFailClosed:
         # `SA-PY-106`, which arch then ruled this way.
         assert result["status"] == 400
         assert result["result"]["data"]["code"] == "attestation_not_verified"
-        # The path is now unbound (fail-closed) — the ARRIVING case. A local
-        # create keeps its binding instead (item 52, §6.3 phase 2a), which
-        # `TestALocalCreateRunsPhase1AndKeepsItsBinding` pins.
+        # Item 59: the binding stays. Nothing this operation did created it.
         full = ctx.pathway.entity_tree.normalize_uri(path)
-        assert ctx.pathway.entity_tree.get(full) is None
+        assert ctx.pathway.entity_tree.get(full) == cert.compute_hash()
 
 
 # ---------------------------------------------------------------------------
@@ -2091,11 +2127,24 @@ class TestALocalCreateRunsPhase1AndKeepsItsBinding:
         full = ctx.pathway.entity_tree.normalize_uri(path)
         assert ctx.pathway.entity_tree.get(full) == probe.compute_hash()
 
-    def test_op_confinement_still_enforced_when_signature_present(self):
-        """§9.2 op-confinement is structural — when a controller's
-        signature DOES exist targeting a public/ cert, the handler MUST
-        still reject (this is not signature-graph validation, it's a
-        cross-cutting structural rule)."""
+    def test_op_confinement_refuses_a_local_create_and_keeps_its_binding(
+        self,
+    ):
+        """§9.2 is one clause of phase 1, so item 52's rule governs it too:
+        **the create answers `400` and the binding stays.**
+
+        ⚠ **The shape is FOUR-key now**, per companion DRAFT 18's repair set
+        §7.1. This row used to build the three-key default and assert the same
+        refusal, which the ruling withdraws: there the controller is the public
+        handle and confining it refuses the identity's own voice (see
+        `TestOperationalKeyConfinement`). The internal controller below is what
+        §9.2 actually confines.
+
+        ⚠ **And §9.2 used to be checked BEFORE the bind**, as a scan over
+        already-bound signatures — which was a no-op on a fresh create and
+        never ran for an arrival at all. It is now in `identity_verify_cert`,
+        which is why this row can assert the binding.
+        """
         ctx = _make_ctx()
         q_kp, q_id_hash = _make_signer(7201)
         _bind_identity(ctx.pathway, q_kp)
@@ -2108,22 +2157,25 @@ class TestALocalCreateRunsPhase1AndKeepsItsBinding:
             properties={
                 "kind": KIND_IDENTITY_CERT,
                 "function": FUNCTION_CONTROLLER,
-                "mode": MODE_PUBLIC,
+                "mode": MODE_INTERNAL,
             },
         )
         _bootstrap(
-            ctx.pathway, cert_public_path(ctrl_cert.compute_hash()), ctrl_cert,
+            ctx.pathway,
+            cert_internal_path(ctrl_cert.compute_hash()), ctrl_cert,
         )
         _bind_signature(ctx.pathway, q_kp, q_id_hash, ctrl_cert.compute_hash())
 
-        # Configure peer-config so live-controllers lookup works.
+        # Configure, so this reader is one of the identity's agents and holds
+        # an anchor to measure the controller cert against (item 55).
         _run(identity_handler(
             "system/identity", "configure",
             {"data": {"trusts_quorum": quorum_id, "controller_grants": []}},
             ctx.handler,
         ))
 
-        agent_h = b"\x00" + b"Q" * 32
+        agent_kp, agent_h = _make_signer(7203)
+        _bind_identity(ctx.pathway, agent_kp)
         agent_cert = make_attestation(
             attesting=ctrl_h, attested=agent_h,
             properties={
@@ -2133,22 +2185,33 @@ class TestALocalCreateRunsPhase1AndKeepsItsBinding:
             },
         )
         ctx.pathway.content_store.put(agent_cert)
-        # Controller signs the public/ agent-cert (the op-confinement
-        # violation per §9.2).
+        # The internal controller signs a `public/` cert — §9.2's subject.
         _bind_signature(
             ctx.pathway, ctrl_kp, ctrl_h, agent_cert.compute_hash(),
         )
 
-        ctx.handler.resource_targets = [cert_public_path(agent_cert.compute_hash())]
+        path = cert_public_path(agent_cert.compute_hash())
+        ctx.handler.resource_targets = [path]
         result = _run(identity_handler(
             "system/identity", "create_attestation",
             {"data": dict(agent_cert.data)},
             ctx.handler,
         ))
-        assert result["status"] == 400
+        assert result["status"] == 400, result
+        # ⚠ The CODE is phase 1's `attestation_not_verified` and the §9.2
+        # clause names itself in the message. It used to be a code of its own,
+        # which IDENTITY does not define — §13's table has no row for §9.2.
+        assert result["result"]["data"]["code"] == "attestation_not_verified", (
+            result
+        )
         assert (
-            result["result"]["data"]["code"]
+            result["result"]["data"]["message"]
             == "controller_signature_forbidden_under_public"
+        ), result
+        full = ctx.pathway.entity_tree.normalize_uri(path)
+        assert ctx.pathway.entity_tree.get(full) == agent_cert.compute_hash(), (
+            "item 52: a local create that fails phase 1 keeps its binding, "
+            "§9.2's clause included"
         )
 
 

@@ -12,6 +12,36 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐ **A FILING THAT ARGUES FROM WHAT THE CHECK PROTECTS MOVES THE TEXT. ONE THAT ARGUES FROM
+  THE WORDING GETS TOLD WHAT THE WORDING MEANS.**
+  *2026-11-05. Six filings ruled in one packet; compare `SA-PY-109` with `SA-PY-111`.*
+  `SA-PY-109` said item 57's *"no `enumerate_live_*` walk returns an ended cert"* read
+  literally would take a **recovered** controller out of §9.2's confinement set, which lets the
+  compromised key sign under `public/` — and we built the divergence deliberately and said so.
+  **Item 57 gained a bullet for it.** It is the only filing of the six where this seat had not
+  done what an item said, and the only one where the item changed.
+  `SA-PY-111` traced two items to *"no reader can remove this cert"*, which was sound reasoning
+  that ran one hop past where §7.2 puts the certs a contact actually holds. Ruled *the premise
+  does not hold.*
+  ⭐ **The rule: lead with the consequence, not the reading.** *"Read this way, X becomes
+  possible"* is a claim about the system; *"this sentence contradicts that one"* is a claim
+  about the prose, and the author resolves it by explaining the prose.
+  ⚠ And for a composition argument: **get the data shape from wherever the spec actually states
+  it**, not only from the two items being composed. §7.2 was one section away and decided it.
+
+- ⭐ **ASK *HOW DO YOU PASS THIS* RATHER THAN *YOUR ROW IS WRONG*, AND A WRONG TRACE COSTS A
+  PARAGRAPH INSTEAD OF A ROUND.**
+  *2026-11-05, `G-PY-04b-1`. The precedent this seat now follows by default.*
+  We could not see how go's own fixture passed its item 55 control, traced it to *"retirable by
+  nobody"*, and routed it **as a question with our trace and our own close attached** rather
+  than as a defect report. go answered in three lines (item 55's first bullet, read
+  unconditionally), arch confirmed our close is a conformant subset, and the cohort did not
+  split. **The trace was wrong and nothing was lost.**
+  ⚠ The mirror held the same round: go sent a **pointer** at our revoker branch, arch checked
+  it against item 56's *Unchanged* bullet, and go withdrew it. **A pointer arriving with a
+  packet is not a finding until someone checks it** — and the seat that checked this one was
+  neither sender nor receiver. Do not delete a branch because a counterpart pointed at it.
+
 - ⭐⭐ **WE WERE RIGHT ABOUT THE ANSWER AND WRONG ABOUT THE PROPERTY, AND A POSITION DEFENDED ON
   THE WRONG PROPERTY LASTS ONLY WHILE THE TWO COINCIDE.**
   *2026-11-03, core D DRAFT 3 / arch's `A-G-02f-1`, `PY-42`. Enforcement point:

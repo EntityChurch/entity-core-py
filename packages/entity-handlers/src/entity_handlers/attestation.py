@@ -397,6 +397,27 @@ def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
         return []
 
     props = data.get("properties") if isinstance(data.get("properties"), dict) else {}
+
+    # ⭐⭐ **An IDENTITY rotation names signers this function cannot see from
+    # `attesting` alone** — companion item 54 (a handoff is dual-signed) and
+    # item 49 (a recovery answers to the cached publish's set as well as the
+    # current one). Delegated to IDENTITY rather than re-derived here, because
+    # *which signers a type names* is the owning extension's answer: go took
+    # the same shape as an `AddEntitledSigners` hook identity fills in
+    # (`ROUTING-2026-11-05-d` §2), after the same two defects.
+    #
+    # ⚠ **Both were SILENCES here.** A keeper that drops an entitled
+    # signature leaves a statement that verifies nowhere, and the reader that
+    # needed it cannot tell the difference between *not kept* and *not signed*.
+    # Deferred import: IDENTITY builds on this module, so the dependency can
+    # only run in this direction at call time.
+    identity_extra: list[bytes] = []
+    if props.get("kind") in (
+        "identity-rotation-handoff", "identity-rotation-recovery",
+    ):
+        from entity_handlers.identity import identity_entitled_signers
+
+        identity_extra = identity_entitled_signers(att, ctx)
     if props.get("kind") in ("quorum-publish", "quorum-update"):
         # ⭐ **A statement about a quorum's own event is entitled to the set
         # THAT EVENT puts in effect** (companion item 29) — for a successor,
@@ -491,12 +512,12 @@ def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
             # The quorum itself stays in the set: a party may also sign
             # directly, and `keep` cannot admit a signature that does not
             # verify under the key it is given either way.
-            return [*members, attesting]
+            return [*members, attesting, *identity_extra]
     except Exception:  # noqa: BLE001 — not a quorum, or unresolvable. Either
         # way the party the statement names is the only entitled signer, and a
         # reader still verifies what it finds.
         pass
-    return [attesting]
+    return [attesting, *identity_extra]
 
 
 def keep_entitled_signatures(

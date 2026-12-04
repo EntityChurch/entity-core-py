@@ -10,6 +10,63 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐ **A MUST ON A FIELD'S *VALUE* IS NOT A MUST ON ITS *PRESENCE*, AND THE BINDING SENTENCE
+  READS LIKE A COMPLETE RULE — BECAUSE IT IS, FOR THE CASE IT IS ABOUT.**
+  *2026-11-05, `SA-PY-117`, go's `P-G-05f-2`. Enforcement point:
+  `tests/integration/test_companion_draft18_identity.py::TestARecoveryCreatedWithItsSignatureCarriedIs200`.*
+  Companion item 55 says *"`old_handle` MUST equal `target_cert.attested`"*. We implemented
+  that as *the field is present and it equals*. `EXTENSION-IDENTITY` §4.3's field table is
+  where presence is decided: *"REQUIRED for `identity-rotation-recovery` on handle-bearing
+  certs; **OPTIONAL for others**."* So a recovery of a non-handle-bearing cert — the four-key
+  shape's ordinary case — was refused `old_handle_is_not_the_targets_attested` against `None`,
+  while go and rust answered `200`.
+  ⭐ **The rule: when a companion item binds a field's value, go and read the field table
+  before you treat it as required.** The two sentences live in different documents and only
+  the second one is about presence. A value binding is naturally written as if the field were
+  there, because the author is thinking about the case where it is.
+  ⚠ The same composition cuts the other way too: §4.3 alone would let `old_handle` be
+  anything.
+
+- ⭐ **A CONVERGENCE LOOP'S TERMINATION CONDITION MUST BE VERDICT STABILITY, NOT "NOTHING IS
+  STILL REFUSED" — THE MOMENT ACCEPTING ONE STATEMENT CAN CHANGE WHAT ANOTHER'S VERDICT
+  READS.** *2026-11-05, repair set §7.2 with arch's §3.1 addition. Enforcement point:
+  `test_companion_draft18_identity.py::TestTwoStatementsReadingOneContactsEntry`, which is red
+  against a single pass and against a re-judge-the-refused loop.*
+  Our arrival convergence was one pass in bind order; the obvious fix is *re-judge what was
+  refused while anything changes*. **That is still wrong, and arch found it by reading go's
+  code rather than running it.** It reaches one answer only while accepting a statement never
+  changes what another statement's verdict reads — and item 54's contacts-entry move changes
+  exactly that. Two recoveries in one merge both read h's entry and one of them moves it, so
+  the accepted one's verdict goes stale and nothing asks again.
+  ⭐ **So: re-judge everything, accepted included, until a whole pass of verdicts repeats; run
+  each statement's side effects once, on the pass it is first accepted on; and unbind at the
+  fixed point, never during it.** Unbinding during the loop is its own bug — a statement
+  refused on pass 1 and vindicated on pass 2 is already gone.
+  ⚠ **Keep every side effect in ONE function** (`_apply_acceptance`), or *"runs once"* is a
+  property of several call sites and will stop being true.
+
+- ⭐⭐ **A REQUIREMENT THAT NAMES ITS SOURCES IN PROSE GETS BUILT SOURCE BY SOURCE, AND NOTHING
+  COUNTS THE LIST. §6.3 NAMED FOUR; TWO WERE BUILT; THE MISSING TWO WERE A TAKEOVER HOLE.**
+  *2026-11-05, `SA-PY-114`. Enforcement point:
+  `tests/integration/test_companion_draft17_identity.py` drives the arrival source directly,
+  and `tests/unit/test_identity_dispatch_table_is_wired.py::TestNoPrivateHelperOutlivesItsLastCaller`
+  is what made the absence visible.*
+  `EXTENSION-IDENTITY` §6.3 makes `process_attestation` the convergence point for an
+  identity-context attestation *"regardless of source — **sync, local create, L0,
+  `envelope.included`**"*. This seat implemented the local create and the invoked operation.
+  **`identity_verify_cert` had exactly two call sites and there was no third**, so a statement
+  arriving by `system/tree:merge` bound at its path and was never verified, never unbound, and
+  seeded nothing — and a recovery for a handle with no entry was *applied*.
+  ⛔ **Every local row named after the affected items passed**, because every one of them drove
+  the source that was built. `entity-core-go`'s two-peer rows reddened five at once.
+  ⭐ **The rule: when a normative sentence lists the SOURCES, ARRIVALS or CALLERS a rule
+  applies to, enumerate the list against your call sites and write the count down.** A census
+  of *rules* does not catch this — the rule was implemented. What is missing is a census of
+  *entry points into it*, and prose lists them in a sentence no grep is keyed to.
+  ⚠ Third instance of one class: go's *"two comments claimed it was validated via §9.4
+  fail-closed"* and nothing implemented it; this seat's §9.4 built in the half the row named;
+  and now §6.3's sources. **Each time, the instrument read green.**
+
 - ⭐⭐ **"WE DO NOT HAVE YOUR BUG" AND "WE HAVE THE FEATURE YOUR BUG WAS IN" ARE DIFFERENT
   FINDINGS, AND ANSWERING A RELAYED *CHECK YOURS* WITH THE FIRST ONE CLOSES IT WRONGLY.**
   *2026-11-04, `revoke_attestation`. Enforcement point: the habit below, and

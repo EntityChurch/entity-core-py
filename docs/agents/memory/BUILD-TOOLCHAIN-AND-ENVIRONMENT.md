@@ -10,6 +10,31 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⭐⭐ **`df` SAYS 73 GiB FREE AND EVERY WRITE FAILS `ENOSPC`: ON BTRFS THE NUMBER TO READ IS
+  METADATA, AND THE SECOND ONE IS *DEVICE UNALLOCATED*.**
+  *2026-11-05. Enforcement point: `btrfs filesystem usage /` before blaming a build, a podman
+  error or a test timeout on the repo.*
+  Mid-session every write to the repo began failing — `cat > file` ENOSPC, `git add` *"could
+  not write index"*, ruff *"failed to persist temporary file"*, podman *"loading primary layer
+  store data: … no space left on device"*, and a `make build` failure **inside** a cohort gate
+  run. `df -h` said **93% used, 73 GiB available**, which is why the first reading was *the
+  repo is fine, something else is wrong.*
+  The real state: `Metadata,DUP: Size:23.01GiB, Used:22.50GiB (97.81%)` with
+  `Device unallocated: 1.00MiB`. **Data space is free, metadata chunks are full, and btrfs
+  cannot allocate another chunk because the device is fully allocated** — so anything needing
+  metadata (a new file, a git index, a rename) fails while `df` reports plenty.
+  ⚠ **`df -i` is NO help and looks reassuring**: btrfs reports `Inodes 0 / IFree 0`, which
+  tools render as *no limit*.
+  ⭐ **What recovers it without root, in order of how much it buys:** `podman image prune -f`
+  — **metadata 97.8% → 46.3% and data 91.7% → 76.5% in one command**, because every seat's gate
+  run leaves dangling build layers and several were holding GiB each. Then the small-file
+  sweeps: `uv cache prune` (28 757 files), `.pytest_cache`, `__pycache__`. **What actually fixes
+  the allocation is `btrfs balance`, which needs root** — an operator ask, not a session task.
+  ⛔ **And it poisons measurements before it blocks them.** Pass 7 of a gate run showed rows
+  timing out at exactly 20 s with the peer at 14% CPU — reading like a slow peer or a new
+  regression. It was the filesystem. **Before attributing a timeout to your diff, check this
+  and check for a second gate on the box.**
+
 - ⚠ **THE `make test` NUMBER IN `AGENTS.md` GOES STALE SILENTLY, AND THE TWO MEASURED
   INSTANCES ARE THE REASON THE RULE EXISTS.**
   *Moved out of `AGENTS.md` 2026-11-03 to keep that file under its 30 KiB cap; the rule itself

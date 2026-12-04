@@ -40,8 +40,15 @@ for added surface or a breaking change, and the patch for fixes.
 _Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.29`, plus the post-`0.8.3.29`
 DRAFT 3 amendment — D-15, D-16, **D-17** as amended, F160 items 3 and 6, F163, F164, **F167,
 F170, F171** — the post-`0.8.3.30` **C DRAFT 11** and **D DRAFT 4** lines and the signature
-companion through **DRAFT 16** (items 1–60), and `EXTENSION-RELAY` **1.8**; wire identifier
-`entity-core/1.0`, V7 §8.4)._
+companion through **DRAFT 18** (items 1–60, scope closed at 16; 17 adds the two-peer
+satisfaction mode and 18 rules readings only), plus the **identity/attestation/quorum repair
+set's §7** (R-1 through R-6 and §9.2's scoping — reopened 2026-11-05, its other 27 findings
+still held), and `EXTENSION-RELAY` **1.8**; wire identifier `entity-core/1.0`, V7 §8.4)._
+
+> ⚠ **The repair set is cited separately from the companion on purpose.** DRAFT 16 closed the
+> companion's scope, so these rulings are not companion items — they are a **held proposal's**
+> §7, and §7 is new. The other 27 findings in it stay held. A `Protocol:` line that folded
+> them into "DRAFT 18" would claim this build targets 27 things it does not.
 
 > ⭐ **DRAFT 16 closes the companion's scope** (proposal §3): a finding that one of items 1–60
 > is wrong *as written* reopens it, and anything else — including another pre-existing
@@ -57,6 +64,156 @@ companion through **DRAFT 16** (items 1–60), and `EXTENSION-RELAY` **1.8**; wi
 > `0.8.3.29` across eleven rounds. Corrected rather than carried: per [ADR-0002] the targeted
 > spec level is the one thing this file has to state exactly, and a `Protocol:` line eleven
 > revisions behind the build is the failure mode the out-of-band convention exists to prevent.
+
+**A write is judged ONCE at a fixed point, `put` is an arrival too, and §9.2 confines only
+what is not the handle — the signature companion's DRAFT 18 and the identity repair set's §7:**
+
+- ⛔⛔ **SECURITY (silent refusal, and the order decided it). The arrival convergence judged
+  one pass in bind order, so a correct statement that bound before the state its verdict reads
+  was refused and unbound.** Repair set §7.2: *"phase 1 runs for them after the write's last
+  binding, and the order in which the write binds them MUST NOT change any verdict **or any
+  side effect**."* Item 42 had made what is *kept* order-independent; what is *judged* was not.
+  A merge carrying a `quorum-publish` and a correct `identity-rotation-recovery` of its handle
+  judged the recovery against an entry the same merge had not yet seeded — and reversing the
+  two paths gave the opposite verdict for the same two statements. Measured from outside as
+  `entity-core-go`'s `P-G-05f-1`.
+  **The convergence is now a fixed point**: every candidate is re-judged until a whole pass of
+  verdicts repeats, each statement's side effects run once on the pass it is first accepted on,
+  and the fail-closed unbind happens at the fixed point rather than during it.
+
+- ⛔ **And re-judging only what was refused would not have been enough** — arch's addition to
+  the ruling (`ROUTING-2026-11-05-b` §3.1), reached by reading go's implementation rather than
+  running it. Accepting a statement can change what another statement's verdict reads: item 54
+  moves a contacts entry. Two recoveries in one merge both read the entry for `k1` and one of
+  them moves it, so a loop that stops asking about an accepted statement keeps a verdict its
+  own state no longer supports. The row drives both bind orders and asserts the refusal, the
+  control, **and where the entry ends up**.
+
+- ⛔ **SECURITY. A remote `system/tree:put` was not an arrival, so it was a bypass of the
+  operation that is judged** (repair set §7.3 / R-5, this project's `SA-PY-114` residue).
+  §6.3's convergence point is *"regardless of source"*; `merge` was built and `put` was not, so
+  the same unverifiable cert was unbound when it arrived in a snapshot and **kept** when it
+  arrived as a single write — and `enumerate_live_*` reads the index, not a verdict. The keeper
+  and the convergence now share one call site (`_keep_and_converge`) and both operations reach
+  it. A local write never does: identity's own operations emit under their own grant, a
+  bootstrap emits as bootstrap, and an L0 write is this peer's operator, so item 52's *keep the
+  binding* is untouched.
+
+- ⛔ **A recovery of a cert that is not handle-bearing was refused, because a MUST on a field's
+  VALUE was read as a MUST on its presence** (`SA-PY-117`, go's `P-G-05f-2`). Item 55 binds
+  *`old_handle` MUST equal `target_cert.attested`*; §4.3's field table makes the field REQUIRED
+  only *"for `identity-rotation-recovery` on handle-bearing certs; OPTIONAL for others."* So
+  Q's recovery of its own **internal** controller cert answered `400
+  attestation_not_verified` here and `200` at go and rust. ⚠ Its control — a controller cert
+  created identically — passed, which exonerated the request shape and the keeper and sent the
+  first trace to the quorum resolver. `old_handle` is now checked when present, required only
+  for a handle-bearing target, and a recovery that names no handle answers to item 55's first
+  bullet alone: the reader's own `trusts_quorum`, read unconditionally.
+
+- ⛔ **§9.2 confines the controllers that are not the handle, and the old check ran in the one
+  place it could not fire** (repair set §7.1). Read literally, §9.2 refuses the three-key
+  default's own voice — there the controller **is** the public handle, so every public agent
+  cert and every handoff of the handle carries its signature. `GUIDE-IDENTITY` §8.3 already
+  said confinement is a four-key property and the repair set had filed the contradiction on
+  2026-09-09; go found it building the rule and arch confirmed the reading. **At this seat the
+  check was also in the wrong place and used the wrong evidence**: a pre-bind scan in
+  `create_attestation` over *already-bound* signatures, so it was a no-op on a fresh create and
+  never ran for an arrival at all — go's four-key arm measured an internal controller's public
+  agent cert being kept. It is now a clause of `identity_verify_cert`, over the statement's
+  **entitled signers**, with the set scoped to keys attested by a non-handle-bearing controller
+  cert that verifies to the reader's own anchor. An **ended** controller stays in the set, so
+  two readers either side of a retirement's arrival agree. Two rows in
+  `test_identity_v32.py` asserted the withdrawn literal reading and are inverted, with the
+  reason recorded in place.
+
+- ⛔ **SECURITY (self-denial). A capability effect ran on first acceptance, so a bind order
+  could make this peer revoke its own capability for a statement it then refused** — and this
+  one is **`entity-core-rust`'s finding, read in a packet we were only `cc:` on** (rust
+  `ROUTING-2026-11-05-d` §2, its `A-R38-1`). The fixed point above must run the effects a
+  verdict *reads* during the iteration, or it cannot converge; a local peer→controller cap is
+  read by **no** verdict, so issuing or revoking one on first acceptance lets the bind order
+  decide whether it exists. ⚠ **The revoke direction has no compensating action** — nothing
+  un-revokes a cap — which is item 52's own asymmetry one layer down. rust had not measured
+  whether anyone has it; the row here is red against the shape we had shipped an hour earlier,
+  losing a peer→controller cap in one bind order and keeping it in the other. Phase 2b now
+  dispatches on a closed effect class (`READS` / `CAPS` / `ALL`), so an unknown class raises
+  rather than silently skipping an effect.
+
+- **Open, and a real cohort split:** whether an arrival's keeper runs on a `put`
+  (`SA-PY-118`, rust's `A-R38-3`). R-5 makes a `put` an arrival; items 22/34 keep an arrival's
+  entitled signatures; core C §2 item 3 says *"carrying persists nothing, without exception"*.
+  **rust built *no*, we built *yes*, and both are measurable from outside.** Our argument is
+  that C item 3 struck the *dispatcher's* auto-binding and names a `put` as the legitimate
+  alternative to it, while the keeper's *who* is only the signers a statement's own type
+  entitles. Built our way; routed with the divergence stated.
+
+- **Confirmed, nothing to build:** a rotation's entitled signers are every key its own rules
+  name, and `identity_entitled_signers` already answers all three sets — go measured its new
+  by-sync row PASS here on all five arms, so arch's in-round keeper item (added from a read of
+  our code, not a run of it) was already met. And an arriving **revocation** that cannot verify
+  yet keeps its binding (repair set §7.4 / R-6), which this seat already did; go changes.
+
+- **Open, following go:** whether §9.2 applies to a revocation at all (`SA-PY-116`). The two
+  rules point opposite ways and refusing a revocation is fail-**open**. go built the exemption
+  and asked arch; we build it identically so the cohort does not split while the question is
+  open.
+
+- ⚠ **A gate went red on a refactor it should not have cared about**, and the fix is in the
+  gate. `test_the_merge_keeper_runs_with_no_suspension_point_before_it` was keyed to
+  `keep_arriving_signatures(`'s call site inside `_handle_merge`; the call moved one level down
+  into the body `put` now shares. The property was untouched. It now checks the caller's
+  statement order **and** that the callee is a plain `def` containing no `await` — which is the
+  property, covers both callers, and is stronger than the form it replaces.
+
+**An arriving statement is judged, phase 2a is an arrival's rule, and a rotation's entitled
+signers are every key its type names — the signature companion's DRAFT 17:**
+
+- ⛔⛔ **SECURITY. Nothing judged an identity-context attestation that arrived by sync, so a
+  quorum could take a handle it had never been given** (`SA-PY-114`). `EXTENSION-IDENTITY`
+  §6.3 makes `process_attestation` the convergence point *"regardless of source — sync, local
+  create, L0, `envelope.included`"*. **Two of those four sources were implemented.** An
+  arriving cert, `quorum-publish` or lifecycle event bound at its path and was never verified,
+  never unbound, and seeded nothing — so a contact's trust anchor was never set by a correct
+  publish, and a recovery for a handle with no entry was **applied**. Measured from outside by
+  `entity-core-go`'s five DRAFT 17 two-peer rows, four of them failing at the fixture step
+  that seeds the entry and one as a fail-open. Now `converge_arriving_attestations` runs
+  §6.3's phases over every statement a `system/tree:merge` binds — **after** the merge's
+  keeper, because the keeper is what stores the carried signature the verifier reads, and over
+  the whole bind set, so what is judged does not depend on the order one write bound in. It
+  shares one body with the invoked operation, under IDENTITY's own frame rather than the merge
+  caller's.
+
+- ⛔ **SECURITY (silent denial). A correctly signed rotation verified nowhere, because the
+  keeper did not keep the signatures its type names.** A `identity-rotation-handoff` is
+  dual-signed and its `attesting` is a key, so `entitled_signers_for` kept k0's signature and
+  dropped k1's, and a contacts entry never followed its handle (item 54). A
+  `identity-rotation-recovery` is judged against the **cached publish's** set as well as the
+  current one (§9.4, item 49), and only the current set was kept, so a recovery after a quorum
+  update was refused at every contact. `identity_entitled_signers` now answers both, with the
+  cached set read from the bound entry and only where that entry is the recovery's own
+  quorum's. ⚠ Both were **silences**: a dropped signature ends with the request, and the
+  reader that needs it cannot tell *not kept* from *not signed*.
+
+- **An invoked `process_attestation` unbinds nothing** (item 59, this project's `SA-PY-112`,
+  ruled option 1). §6.3 phase 2a's fail-closed unbind is scoped to *"a binding that a sync or
+  other non-local path produces"*; a path a caller **names** is already bound, by an arrival
+  that passed phase 1 or by a local create item 52 keeps. Unbinding on an invoked failure let
+  **any** caller holding `process_attestation` delete an attestation kept bound for its
+  signatures — a write the grant does not give, reached through an operation that reads. It
+  was live at all three implementations.
+
+- **A lifecycle event whose target is itself a rotation takes the tier of the cert its chain
+  terminates at** (`SA-PY-115`). §5.3 reads `properties.mode` from the target and a rotation
+  has none, so *a recovery of a handoff* resolved to no storage path and `create_attestation`
+  answered `400`. The chain is followed to the cert, bounded; a chain ending in anything else
+  resolves to nothing rather than to a default tier.
+
+- **Rulings received, nothing to build:** phase 1 runs in full on a local create, step 5
+  included, with no side effect until it passes (`SA-PY-108`); a recovery does **not** remove
+  its target from §9.2's confinement set, which is this project's reading and is now item 57's
+  text (`SA-PY-109`); item 54's seeding condition is evaluated when the publish arrives and
+  the keep-time retry here is conformant (`SA-PY-110`); and a top-level internal controller
+  cert is retirable at its own agents through `trusts_quorum` (`SA-PY-111`).
 
 **The reader's own anchor decides, a handle names its own quorum, and a local create verifies
 what it binds — the signature companion's DRAFT 15 and DRAFT 16 (items 49–60) in one round:**

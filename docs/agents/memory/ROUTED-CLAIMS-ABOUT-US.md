@@ -14,6 +14,47 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⭐⭐ **A PACKET WE WERE ONLY `cc:` ON, COMPARING TWO OTHER SEATS, CARRIED A LIVE DEFECT OF
+  OURS — AND IT IS THE INVERSE OF EVERY OTHER ENTRY IN THIS FILE.**
+  *2026-11-05, rust `ROUTING-2026-11-05-d` §2 (`A-R38-1`). Enforcement point:
+  `test_companion_draft18_identity.py::TestACapEffectWaitsForTheFixedPoint`, which is red
+  against the shape we had.*
+  Every other law here is *a routed claim about **us** is hearsay*. This one went the other
+  way. rust's packet was `To:` go and described **where rust departs from go**: cap side
+  effects run at the fixed point rather than on first acceptance, because *"in go's shape, a
+  cert accepted in pass 1 and refused in pass 2 has already minted its cap, in one bind order
+  and not the other."* rust said it had **not measured** whether go has it. We were `cc:`,
+  the packet made no claim about us at all — **and the shape rust rejected was the shape we
+  had just built.** We took the split, wrote the row rust had not, and it is red in one bind
+  order: the reader revokes its own peer→controller cap for a retirement it then refuses, and
+  nothing un-revokes a cap.
+  ⭐ **The rule: read a `cc:` packet's *differences-from-another-seat* section against your own
+  build.** `cc:` means *you are not on the hook*; it does not mean *not about you*. A seat
+  comparing itself to a third seat is doing a design review of a shape you may share, and it
+  costs two minutes to check.
+  ⚠ **The expensive direction here is the same as everywhere else in this file: the packet
+  that produces no task.** A `cc:` with no ask in it is the easiest thing in the channel to
+  file as *read* — and this one was worth more than either packet addressed to us.
+
+- ⭐⭐ **AN ASK ADDED TO OUR WORKLIST FROM A READ OF OUR CODE WAS ALREADY MET, AND THE SAME
+  PACKET CARRIED THE MEASUREMENT SAYING SO. BOTH CLAIMS WERE IN FRONT OF US; ONLY ONE WAS
+  TRUE.** *2026-11-05, arch `ROUTING-2026-11-05-b` §5 (the R-1 keeper) vs go
+  `ROUTING-2026-11-05-h` §2. Enforcement point:
+  `test_companion_draft18_identity.py::TestARotationsEntitledSignersAreEveryKeyItsRulesName`.*
+  Arch's §5 worklist gave this seat a third in-round item: *"`entitled_signers_for` has no
+  identity arm, per go's read. Rotations need all three sets."* It is labelled *"arch's read of
+  your keeper, not a measurement"*. Four sections earlier in the relaying packet, go had
+  **measured** it: the new by-sync row PASSes here on all five arms. The arm had been built the
+  previous round, as `identity_entitled_signers`.
+  ⭐ **The rule: a packet can carry a read and a measurement of the same thing, and the read
+  can be older than the fix.** Before you open an editor on a routed worklist item, find the
+  row that measures it in the same packet — and grep your own tree for the identifier the read
+  names. Two seconds, and here it was the difference between confirming an item and rebuilding
+  something that worked.
+  ⚠ **Say so back, explicitly.** go asked for exactly this (`P-G-05h-3`: *"confirm or correct
+  §2"*), because from its side *"already met"* and *"ignored"* are indistinguishable. A
+  confirmation with the symbol name in it is what retires the item.
+
 - ⭐⭐ **A COUNTERPART'S CLAIM FROM A *SOURCE READ* FOUND THREE LIVE DEFECTS HERE IN ONE
   PACKET, AND THE ONE IT CALLED "NOT A DEFECT, WORTH ONE LINE" WAS THE SECURITY ITEM.**
   *2026-10-21, go `ROUTING-2026-10-21-a` §2 (P-1, P-2, P-3) and `-20-a` §3. go states the

@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-04 · public: v0.8.0 (master)_
+_Updated: 2026-11-05 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-04 at `5978 passed, 81 skipped in 145.28s`, 0 failures.** The skips are
+measured 2026-11-05 at `6015 passed, 81 skipped in 144.11s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,255 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A write is judged once at a fixed point, `put` is an arrival, and §9.2 confines only what is not the handle (2026-11-05, DRAFT 18 + the identity repair set's §7)
+
+**Arch has ruled every open question of this arc** (companion DRAFT 18; the repair set's new
+§7, reopened after two months on hold). The fold now waits on builds, not on readings. go
+routed this seat three in-round items and three that do not gate the fold, and **all six are
+in**:
+
+| id | what | state |
+|---|---|---|
+| **P-G-05f-1** | one merge is judged after its last binding | **built**, both bind orders |
+| **P-G-05f-2** | a recovery created with its K-of-N signature carried → `200` | **built** (`SA-PY-117`) |
+| **P-G-05h-1** | two statements reading one contacts entry, in both orders | **built** — the fixed point |
+| **P-G-05h-2** | §9.2 as scoped, and R-5 (a remote `put` is an arrival) | **built**, two rows inverted |
+| **P-G-05h-3** | confirm R-1's keeper is met here | **confirmed**, `identity_entitled_signers` |
+| — | R-6, a revocation ahead of its chain stays bound | already conformant, now pinned |
+
+### The round's finding: the convergence was a single pass, and the order decided the verdict
+
+Last round built the arrival convergence this seat had never had. **It judged one pass in bind
+order**, which is item 42's rule for what is *kept* and not for what is *judged*. A merge
+carrying a `quorum-publish` and a correct recovery of its handle refused the recovery when the
+recovery bound first — and accepted it when the publish did. Same two statements, opposite
+verdicts, chosen by a dict order.
+
+⭐⭐ **And the obvious fix — re-judge what was refused — is still wrong, which arch found by
+reading go's code rather than running it.** Accepting a statement can change what another
+statement's verdict reads, because item 54 **moves a contacts entry**. So the convergence is
+now a **fixed point**: every candidate re-judged, accepted ones included, until a whole pass
+of verdicts repeats; side effects once, on first acceptance, all in one function; the unbind
+at the fixed point and never during it. The two-statements row is red against a single pass
+**and** against a re-judge-the-refused loop.
+
+### §9.2 was in the one place it could not fire, and its set included the handle
+
+Read literally, §9.2 refuses the three-key default's own voice — there the controller **is**
+the public handle. `GUIDE-IDENTITY` §8.3 said so, and the repair set filed the contradiction on
+2026-09-09; nobody re-read it for two months. **At this seat the check was also misplaced and
+used the wrong evidence**: a pre-bind scan in `create_attestation` over *already-bound*
+signatures, so it was a no-op on a fresh create and never ran for an arrival at all. It is now
+a clause of `identity_verify_cert` over the statement's **entitled signers**, with the set
+scoped to keys attested by a non-handle-bearing controller cert that verifies to the reader's
+own anchor — ended controllers included. Two rows in `test_identity_v32.py` asserted the
+withdrawn reading and are inverted in place.
+
+### A `cc:` packet about two other seats carried a live defect of ours
+
+⭐⭐ **`entity-core-rust` compared itself to go, we were only `cc:`, and the shape rust rejected
+was the shape we had just built.** rust's §2: cap side effects run at the fixed point, not on
+first acceptance, because *"in go's shape, a cert accepted in pass 1 and refused in pass 2 has
+already minted its cap, in one bind order and not the other."* rust said it had not measured
+whether anyone has it.
+
+**We did.** `TestACapEffectWaitsForTheFixedPoint` is red against first-acceptance: a reader
+revokes its own peer→controller cap for a retirement it then refuses, in one bind order and not
+the other — and **nothing un-revokes a cap**. Phase 2b now dispatches on a closed effect class
+(`READS` / `CAPS` / `ALL`): what a verdict reads runs during the iteration, local capability
+effects run once at the fixed point for statements still accepted.
+
+⚠ **Every other entry in `ROUTED-CLAIMS-ABOUT-US.md` is *a packet's claim about US is
+hearsay*. This is the inverse**, and it is now a law there: a `cc:` means *not on the hook*, not
+*not about you*. Read a `cc:` packet's differences-from-another-seat section against your own
+build.
+
+### Open, and not ours to close
+
+- **`SA-PY-116`** — whether §9.2 applies to a **revocation** at all. The two rules point
+  opposite ways and refusing a revocation is fail-**open**. go built the exemption and asked
+  arch; we build it identically so the cohort does not split, and the entry is what stops that
+  reading as settled. Its second half — ENCRYPTION letting a sub-controller sign a public
+  encryption cert, which §9.2 forbids — we have not built either way.
+- **`SA-PY-117`** — filed as our own defect, not a question: item 55 binds `old_handle`'s
+  **value** and §4.3 makes the field OPTIONAL for a non-handle-bearing target. A MUST on a
+  value is not a MUST on presence.
+- **`SA-PY-118`** — **a real cohort split, and we are the other side of it.** Does an arrival's
+  keeper run on a `put`? rust built *no* (core C §2 item 3), we built *yes* (R-5 + items
+  22/34). Both are measurable from outside, so one of us has a row that will invert. ⚠ go's own
+  R-5 row decides it **by accident** the moment it puts a K-of-N cert whose signatures are only
+  carried, which is why the packet asks go to write that arm deliberately.
+
+### Measured — and go's own gate is the measurement that counts
+
+⭐⭐ **`validate-complete.sh python`, from a frozen copy of go's clean tree at `6325476`: nine
+of eleven passes ran and every one exited 0, and ALL SIXTEEN `identity_d16_*`/`identity_d17_*`
+rows PASS** — including the four that were red at `39b8b46`
+(`one_merge_is_judged_after_its_last_binding`,
+`a_recovery_created_with_its_signature_carried_is_200`,
+`two_statements_reading_one_entry_in_both_orders`,
+`9_2_confines_the_controllers_that_are_not_the_handle`). **The fold's py dependency is zero.**
+
+Pass 1 `1843 · 1826 P · 16 W · 0 F · 1 S`; pass 7 `251 · 249 P · 1 W · 0 F · 1 S`; passes 2/3/4
+and 7b all P. Passes 5 and 8 **NOT RUN** (go-only flag; no tls13 binding), so this is quoted as
+*nine of eleven ran and exited 0*, never *all eleven*. No tree-moved warning; every pass's
+peer-manager line reads *"already built from `a83eacd776c4`"* — one build, one commit. Ports
+14471/14421. ⚠ **Launched only after another seat's `validate-complete.sh rust` had exited** —
+a concurrent gate reddens a category in one burst that reads exactly like a peer defect, and
+this seat has ten instances of that class.
+
+The warns are pre-existing and match go's own column for us. ⭐ **The one scored skip is the
+spec-mandated one and nothing is owed on it** — `connectivity.handler_not_found_on_unregistered_path`
+is `SA-PY-36`, **ruled in our shape 2026-09-04**: `0.8.2.8` added §3.3's total-handler
+exception, so at a peer registering a catch-all pattern *"no unregistered path exists, the
+row's input is unconstructible, such a peer is conformant, and the check MUST record a declared
+SKIP."* go's `classifyHandlerNotFound` tags it `totalHandlerSkipMarker` and `isTotalHandlerSkip`
+exempts it, which is why the pass exits 0. ⚠ **This was first written up here as *"a skip counts
+as a failure, and that row is owed work"*, which was wrong** — the rule's own exception is the
+one category of skip that is not a failure, and the filing that produced the exception was
+ours. *Re-read your own ruled filings before calling a skip a debt.*
+
+`make test` — **`6015 passed, 81 skipped in 144.11s`, exit 0**. Local
+`uv run pytest tests/ --ignore=tests/interop` — **`6034 passed`**. Ruff delta **0** (738
+before and after). Each fix mutation-checked: a single-pass loop reddens the two-statements
+row, removing `put`'s convergence reddens R-5, removing §9.2's clause reddens three rows, and
+running cap effects on first acceptance reddens the cap row.
+
+⚠ **One gate went red on a refactor it should not have cared about**, and the fix was in the
+gate: `test_the_merge_keeper_runs_with_no_suspension_point_before_it` was keyed to a call site
+that moved one level down into the body `put` now shares. It now asserts the property —
+caller's statement order, plus *the callee is a plain `def` with no `await` in it* — which
+covers both callers and is stronger than what it replaced.
+
+## Phase 2a had one caller, item 59 took it away, and the orphan was a takeover hole: this seat had no convergence point for an arriving statement at all (2026-11-05, DRAFT 17 · C 11 · D 4)
+
+**DRAFT 17 adds no item.** It rules five readings and adds one thing that is not a rule: a
+**satisfaction mode.** Items 49, 50, 54 and 58 are satisfied *"only where the publish reaches
+the reader by sync from the identity's peer, and the event arrives the same way … an in-process
+row is the implementation's own reading of the item, so it cannot show that reading is wrong."*
+
+**That rule found a hole here the day it was written, and it is the hole it was written for.**
+Six of this seat's own rows were named after those items and every one of them passed, because
+every one of them drove the operation a caller invokes — the one source of §6.3's four that
+was built.
+
+### The ask was two lines of deletion; the finding was underneath it
+
+`P-G-05a-1`: make an invoked `process_attestation` answer `400 attestation_not_verified` and
+**leave the binding** (item 59, our own `SA-PY-112`, ruled option 1), and invert the one row
+that asserted the unbind. Both done, mutation-checked, four rows red against the unbind
+restored.
+
+⛔ **Then `_fail_closed_unbind` had no caller.** §6.3 phase 2a's fail-closed unbind is written
+for *"a binding that a sync or other non-local path produces"*, and at this seat
+`identity_verify_cert` had **exactly two call sites** — the local create and the invoked
+operation. There was no third. **An identity-context attestation arriving by
+`system/tree:merge` bound and was never judged**: not verified, not unbound, no publish
+seeding, no handle move.
+
+**go's gate measured it from outside, within the hour.** go had already built the four contact
+rows (`G-C-38`), and all five were red at this seat on the first run:
+
+- **four** with *"the identity's publish, signed by its quorum and its handle, did not seed
+  the reader's entry for the handle (entry `0000…`): every other verdict in this row reads
+  that entry"* — the fixture step did nothing, silently, so every verdict after it was read
+  off an empty entry;
+- **one as a fail-OPEN**: *"Q′'s recovery of h, a handle Q′ certified without h's signature,
+  was applied at a contact with no entry for h."* A party taking a handle it does not own,
+  which is exactly what arch narrowed the two-peer rule to four items to prevent folding
+  unseen.
+
+### What is built
+
+**`converge_arriving_attestations`** (`identity.py`), called from `_handle_merge` **after** the
+merge's keeper, over the whole bind set: phase 1 on each arriving statement, phase 2a's unbind
+on failure, phase 2b's side effects on success. **One body with the invoked operation**
+(`_converge(..., arrival=…)`), so phase 2a's scope is an argument rather than two
+implementations that drift apart.
+
+Three details each cost a defect to get right:
+
+- **After the keeper.** The keeper is what puts a carried signature at the §3.5 pointer the
+  verifier reads. Converging inside the bind loop refuses every correctly signed arrival **and
+  then unbinds it** — a fix that would have been strictly worse than the hole.
+- **The quorum event subtree is in the filter.** A filter written from the handler's own name
+  covers `system/identity/**/cert/` and silently drops the publishes, which arrive at
+  `system/quorum/{hex(q)}/event/{hex(h)}`. That is four of the five red rows.
+- **The frame is IDENTITY's own, not the merge caller's.** A convergence running under
+  `system/tree`'s grant authors identity's side effects — a seeded anchor, a moved handle, a
+  minted cap — on the authority of whoever sent the merge.
+
+### The keeper shapes go asked us to check, and two were live
+
+go's `-11-05-d` §3 read our source and said *"py may have all three."* Measured: **two of three
+were live, and the third was live in a narrower shape than go described.**
+
+- **A handoff kept only k0's signature.** `entitled_signers_for` answers `[attesting]` when
+  `attesting` is not a quorum, and a handoff's `attesting` is a key — but
+  `identity_topology_for` requires **both** keys. So the entry never followed its handle
+  (item 54).
+- **A recovery kept only the current set.** §9.4 also judges it against the **cached
+  publish's** set (item 49), so a recovery after an update was refused at every contact.
+- **A recovery of a handoff had no path.** §5.3 gives a lifecycle event its target's tier and
+  reads `properties.mode`; a rotation has none. Filed as `SA-PY-115`, a concurrence with go's
+  own reading to arch.
+
+⚠ **All three are SILENCES, and that is the lesson rather than the fix.** A dropped entitled
+signature ends with the request; the reader that needs it looks at read time and finds
+nothing, which is indistinguishable from a statement nobody signed. go named why no local row
+could see them: *"those rows wrote signatures straight into the store and so never exercised
+the keeper."* **Every fixture of ours did exactly that.**
+
+### The gate that found the orphan found a second one
+
+`tests/unit/test_identity_dispatch_table_is_wired.py` gained
+`TestNoPrivateHelperOutlivesItsLastCaller`: every module-private function in `identity.py` has
+a caller somewhere in `packages/` or `tests/`, or a ledger entry. **Its first run found
+`_extract_attestation`** — left behind by the PREVIOUS round's item-59 build, which had
+survived a full suite, a `make test` and a cohort gate run.
+
+⭐ **The existing ledger catches a name that was never wired; this catches a name that STOPS
+being wired**, which is the harder direction: nothing in a diff says *"this function now has
+no callers"*, and the orphan carries a docstring quoting a MUST.
+
+### Filed, and the rulings received
+
+**All six of our DRAFT 16 filings came back ruled** (arch `-11-05-a` §2): `SA-PY-108`, `109`,
+`110` and `111`-case-3 **as built**; `SA-PY-112` **our way and this round's build**;
+`SA-PY-111` cases 1–2 **on a premise that does not hold** (§7.2 puts a contact's agent certs
+under the identifier, one hop from where our trace looked); `SA-PY-113` to IDENTITY's next
+revision. **`SA-PY-109` moved the text** — item 57 gained a bullet for it — and it is the one
+filing where we had deliberately not done what an item said, argued from what the check
+protects rather than from the wording. **go withdrew its revoker pointer**: our second
+inference branch is `EXTENSION-ATTESTATION` §4.3's self-revocation, which item 56 leaves
+alone.
+
+New: **`SA-PY-114`** (this round's build) and **`SA-PY-115`** (§5.3's silence, a concurrence).
+
+### Measured
+
+- **`make test`** (the canonical gate): **`5998 passed, 81 skipped in 145.93s`, exit 0**, run
+  twice at this tree for the same count, with all fourteen DRAFT 17 rows collected in-container.
+- A local `uv run pytest tests/ --ignore=tests/interop`: **`6016 passed`**. Both are expected to
+  differ; the container is the gate.
+- **ruff 738, delta 0.**
+- **The cohort gate**, third run, against a **frozen copy** of go's working tree at `d4767ab`:
+  **nine of eleven passes ran and every one exited 0**, pass 7 `244 · 242 P · 1 W · 0 F · 1 S`,
+  and **all five DRAFT 17 two-peer rows pass**. Per-pass numbers in the round's packet.
+
+⚠ **Two of the three cohort runs this session are not measurements, and the first one is where
+this round's work came from.** The script said so about run 1:
+*"The Go tree changed while this gate ran (tree `1a4daa43…` at start, `ccbca657…` at end) …
+this run is not a measurement of either tree."* go's seat was committing the contact fixture
+while the run was in flight. **The re-measurement runs against a frozen copy of go's working
+tree**, taken with `tar` rather than with git, because this repo does not run git in a sibling
+tree. That is the detection this seat's own *"a gate run across a moving tree produces numbers
+that read as one measurement"* finding asked for, arriving from the script rather than from us.
+**Run 2 died on the host**: btrfs metadata at 97.8% of 23 GiB with the device fully allocated,
+so every write failed `ENOSPC` with 73 GiB of data space free — it broke podman, failed
+`make build` inside the gate, and its pass-7 timeouts were host casualties. Recovered with
+`podman image prune` (metadata → 46.3%). **Run 3 is the number.**
 
 ## A lifecycle event answered to nobody, a chain's root was an authority three times over, and a rule we told the cohort was built sat one line under an early return (2026-11-04, DRAFT 15 + 16 · C 11 · D 4)
 

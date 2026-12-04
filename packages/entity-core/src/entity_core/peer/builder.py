@@ -1557,9 +1557,13 @@ class PeerBuilder:
           per-mode storage path resolution.
         - supersede_attestation / revoke_attestation: standard mutations.
         - publish_attestation: promote/demote agent certs across modes.
-        - process_attestation: convergence point — validate via
-          identity_verify_cert + apply state updates (cap issue/revoke;
-          cache quorum-publish for compromise-recovery validation).
+        - process_attestation: validate via identity_verify_cert + apply
+          state updates (cap issue/revoke; cache quorum-publish for
+          compromise-recovery validation). **It is the INVOKED half of
+          §6.3's convergence point, and the only half installed here**: no
+          sync hook judges an identity-context attestation that arrives by
+          `system/tree:merge` (`SA-PY-114`). Read this line as the operation
+          it installs, not as the MUST it names.
 
         Identity attestations are NEVER routed through V7's
         verify_capability_chain (three-parallel-mechanisms invariant).

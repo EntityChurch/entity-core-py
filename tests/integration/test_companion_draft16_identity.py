@@ -154,8 +154,14 @@ class TestProcessAttestationReadsItsPath:
 
         An **unsigned** cert is bound at the path, and a **verifying** cert of
         the same shape is carried in params. The answer is the refusal the
-        bound entity earns — if params were read, this row would be a `200`
-        and the fail-closed unbind would never fire.
+        bound entity earns — if params were read, this row would be a `200`.
+
+        ⚠ **The unbind assertion in this row is INVERTED as of DRAFT 17.**
+        It read *"the arriving statement that did not verify is unbound"*, and
+        arch ruled `SA-PY-112` option 1: phase 2a's unbind is for arrivals,
+        and an invoked `process_attestation` produces no binding, so it
+        removes none. The row now pins the opposite, which is also the half
+        that matters for authorization — see the class below.
 
         ⚠ **The carried cert has to actually verify, and the first draft of
         this row did not.** It carried an agent cert whose `attesting` was a
@@ -205,9 +211,103 @@ class TestProcessAttestationReadsItsPath:
         })
         assert result["status"] == 400, result
         assert body(result)["code"] == "attestation_not_verified"
-        # Phase 2a: the arriving statement that did not verify is unbound.
+        # Item 59 (`SA-PY-112`): an invoked operation unbinds nothing. The
+        # entity the request named is still exactly where the caller found it.
         tree = ctx.pathway.entity_tree
-        assert tree.get(tree.normalize_uri(path)) is None
+        assert tree.get(tree.normalize_uri(path)) == bad.compute_hash(), (
+            "an invoked process_attestation removed the binding it refused: "
+            "phase 2a's unbind is for an arrival, and this operation produced "
+            "no binding (item 59)"
+        )
+
+
+class TestAnInvokedProcessAttestationUnbindsNothing:
+    """Companion DRAFT 17 / item 59, arch §4 *"An invoked
+    `process_attestation` unbinds nothing"* — go's gate row
+    `identity_d16_an_invoked_process_attestation_unbinds_nothing`.
+
+    > *"A bound attestation whose carried signature is absent, and
+    > `process_attestation` invoked on its path → `400
+    > attestation_not_verified`, and it is still bound. **Control:** the same
+    > after the signature is kept → `200`."*
+
+    ⛔ **It was live at all three seats, and this is what it cost.** Item 52
+    keeps a failed local create's binding so the caller can re-submit its
+    signatures. With the unbind here, **any** caller holding
+    `process_attestation` deletes that attestation by asking about it during
+    item 52's window — a write the grant does not give, reached through an
+    operation that reads. Filed from this seat as `SA-PY-112` out of reading
+    items 52 and 59 together, and ruled option 1.
+
+    ⚠ **The row is worth nothing without its control.** A peer that refuses
+    every `process_attestation` passes the subject; only the `200` after the
+    signature lands shows the refusal was about the signature.
+    """
+
+    def _unsigned_top_level_cert(self, seed: int):
+        ctx = make_ctx()
+        k_kp, k = signer(seed)
+        bind_peer(ctx.pathway, k_kp)
+        q = quorum(ctx.pathway, [k], 1, salt=seed)
+        probe = make_attestation(
+            attesting=q, attested=b"\x00" + b"U" * 32,
+            properties={
+                "kind": KIND_IDENTITY_CERT,
+                "function": FUNCTION_CONTROLLER,
+                "mode": MODE_PUBLIC,
+            },
+        )
+        path = cert_public_path(probe.compute_hash())
+        hc = handler_ctx(ctx, resource_targets=[path])
+        result = asyncio.run(identity_handler(
+            "system/identity", "create_attestation",
+            {"data": {
+                "attesting": q,
+                "attested": b"\x00" + b"U" * 32,
+                "properties": {
+                    "kind": KIND_IDENTITY_CERT,
+                    "function": FUNCTION_CONTROLLER,
+                    "mode": MODE_PUBLIC,
+                },
+            }},
+            hc,
+        ))
+        # The control item 52 owns: the create refuses and keeps its binding.
+        # Without it this row cannot discriminate.
+        assert result["status"] == 400, result
+        assert body(result)["code"] == "attestation_not_verified"
+        tree = ctx.pathway.entity_tree
+        assert tree.get(tree.normalize_uri(path)) == probe.compute_hash(), (
+            "item 52: a local create that answered 400 must keep its binding, "
+            "or this row has nothing left for the subject to remove"
+        )
+        return ctx, k_kp, k, probe, path
+
+    def test_the_refused_attestation_is_still_bound(self):
+        ctx, _k_kp, _k, probe, path = self._unsigned_top_level_cert(17_001)
+
+        result = process_by_path(ctx, path)
+        assert result["status"] == 400, result
+        assert body(result)["code"] == "attestation_not_verified"
+
+        tree = ctx.pathway.entity_tree
+        assert tree.get(tree.normalize_uri(path)) == probe.compute_hash(), (
+            "an invoked process_attestation unbound the cert it refused — any "
+            "caller granted the operation could delete an attestation item 52 "
+            "keeps bound for its signatures (items 52, 59)"
+        )
+
+    def test_the_control_is_200_once_the_signature_is_kept(self):
+        ctx, k_kp, k, probe, path = self._unsigned_top_level_cert(17_002)
+
+        assert process_by_path(ctx, path)["status"] == 400
+        sign(ctx.pathway, k_kp, k, probe.compute_hash())
+
+        result = process_by_path(ctx, path)
+        assert result["status"] == 200, result
+        assert body(result)["attestation"] == probe.compute_hash()
+        tree = ctx.pathway.entity_tree
+        assert tree.get(tree.normalize_uri(path)) == probe.compute_hash()
 
 
 # ===========================================================================

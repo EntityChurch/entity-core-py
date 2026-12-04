@@ -10,6 +10,68 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⭐⭐ **"A SKIP COUNTS AS A FAILURE" HAS EXACTLY ONE EXCEPTION, THE EXCEPTION EXISTS BECAUSE
+  WE FILED FOR IT, AND WE STILL CALLED IT A DEBT.**
+  *2026-11-05, `connectivity.handler_not_found_on_unregistered_path`. Enforcement point: the
+  check below, and `SA-PY-36`'s own `✅ RULED IN OUR SHAPE` line.*
+  Pass 1, 6 and 7 of `validate-complete.sh python` each report one scored skip, and the round's
+  first write-up said *"not excused — a skip counts as a failure in this repo's rules, and that
+  row is owed work in a later round."* **It is `SA-PY-36`, our own filing, ruled in our shape
+  on 2026-09-04.** `0.8.2.8` added §3.3's total-handler exception because of it: at a peer
+  registering a catch-all pattern *"no unregistered path exists, so the row's input is
+  unconstructible … Such a peer is conformant; the check MUST record a **declared** SKIP."*
+  go's `classifyHandlerNotFound` tags it `totalHandlerSkipMarker` and `isTotalHandlerSkip`
+  exempts it — which is why the pass exits 0 with a skip in it, and why the exit code and the
+  skip count disagree on purpose.
+  ⭐ **The check, before calling any skip a debt: grep `docs/SPEC-AMBIGUITIES.md` for the row
+  name.** A *declared* skip and an unexamined one look identical in a summary line; the
+  difference is a ruling, and ours are in our own file.
+  ⚠ **The default is still right and should stay harsh** — a skip counts as a failure. This is
+  the one category it does not cover, and getting it wrong in the flattering direction (calling
+  a conformant posture a debt) is cheap, while getting it wrong the other way is how an
+  allowlist starts.
+
+- ⭐⭐ **WRITING DOWN *"COULD NOT MEASURE, AND WHY"* IS WHAT MAKES IT OBVIOUS TO COME BACK —
+  AND IT TOOK ONE SECTION, NOT A ROUND.**
+  *2026-11-05, DRAFT 18's cut. Enforcement point: the habit, plus the pre-flight below.*
+  Another seat's `validate-complete.sh rust` was live on this box while this round's work
+  landed. Running ours across it would have produced numbers that read as one measurement —
+  the tenth instance of that class in this file. So the packet was drafted with a section
+  titled *"What this packet does NOT claim"*, naming the concurrent run and carrying
+  `make test` instead. Then the rust run exited, the box went quiet, the gate ran clean, and
+  **that section became §9 Measured.**
+  ⭐ **The rule: when the box is busy, draft the packet with the absence NAMED rather than
+  waiting to send or sending a weak number.** All three options cost the same minute; only
+  this one leaves something a later hour can convert. A packet held for a measurement is a
+  packet nobody receives, and a weak number is worse than none because it reads as evidence.
+  ⚠ **Check for the other seat's process, not just the ports.** `ps aux | grep
+  validate-complete` and `podman ps` for an `entity-pm-*` container — the rust run held no
+  port of ours and a port probe would have called the box clean.
+
+- ⭐⭐ **THE VALIDATOR DETECTS A MOVING ORACLE TREE AND SAYS THE RUN IS NOT A MEASUREMENT — SO
+  RUN AGAINST A FROZEN COPY, AND TAKE IT WITH `tar` BECAUSE THIS REPO DOES NOT RUN GIT IN A
+  SIBLING TREE.**
+  *2026-11-05. Enforcement point: copy the oracle tree before the run; cite the copy's state
+  and the source tip in the packet.*
+  `validate-complete.sh` now ends with *"⛔ The Go tree changed while this gate ran (tree
+  `<a>` at start, `<b>` at end). A later pass may have built a different entity-peer. This run
+  is not a measurement of either tree: re-run it with the tree left alone."* It fired on a run
+  of ours because go's seat was committing its new fixture while the run was in flight —
+  **the hazard this file recorded one round earlier, now detected by the script rather than by
+  us.**
+  ⭐ **The remedy is a frozen copy**, and the method matters here: rust's seat uses
+  `git archive <sha> | tar -x` into `/tmp`, which their rules allow. **Ours forbid any git
+  operation in a sibling tree**, so take the working tree with
+  `tar -C <sibling> --exclude=.git -cf - . | tar -C /tmp/<dir> -xf -`, then `git init` + one
+  commit **in the copy**. The gate needs `ENTITY_PYTHON_DIR` set when it runs outside the
+  sibling layout.
+  ⚠ **Say which you measured.** *"At go `dev` @ `<sha>`"* and *"at a frozen copy of go's
+  working tree taken at `<sha>`"* are different claims, and only the second is reproducible
+  when the other seat is mid-round.
+  ⛔ **And a frozen copy does not protect you from the box.** The run that used one still died:
+  another seat's gate was building images in the same podman storage, and the host's btrfs
+  metadata was exhausted. See `BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`.
+
 - ⭐⭐ **A GATE RUN ACROSS A MOVING TREE PRODUCES NUMBERS THAT READ AS ONE MEASUREMENT, AND THE
   LOG SAYS SO IN A LINE NOBODY LOOKS AT.**
   *2026-11-04, DRAFT 15/16 round, and it is self-inflicted rather than the box's. Enforcement

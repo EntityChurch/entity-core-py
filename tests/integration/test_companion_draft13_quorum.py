@@ -419,6 +419,15 @@ class TestAKeeperDoesNotDependOnBindOrder:
 
         Statement order by AST, inside the function, which is the only form
         that can fail: *"both appear in this file"* is not the claim.
+
+        ⚠ **This gate was keyed to the CALL SITE and went red when the call
+        moved one level down**, into `_keep_and_converge` — which `put` now
+        shares for R-5. The property was untouched; the instrument could not
+        see it. So it follows the indirection instead: the caller's statement
+        order, and then *"the callee cannot suspend at all"*, which is the
+        property and is stronger than the old form. **A gate that fails on a
+        refactor it should not care about is a gate you will be tempted to
+        delete.**
         """
         import ast
         import inspect
@@ -434,7 +443,7 @@ class TestAKeeperDoesNotDependOnBindOrder:
             text = ast.unparse(stmt)
             if "_apply_binding(uri, h)" in text and isinstance(stmt, ast.For):
                 bind_loop_end = index
-            if "keep_arriving_signatures(" in text:
+            if "_keep_and_converge(" in text:
                 keeper_at = index
         assert bind_loop_end is not None, "the bind loop moved"
         assert keeper_at is not None and keeper_at > bind_loop_end, (
@@ -449,6 +458,50 @@ class TestAKeeperDoesNotDependOnBindOrder:
                     "items 22 and 42 forbid — and nothing else in the suite "
                     "would notice"
                 )
+
+        # The callee: a plain `def` with no `await` anywhere in it. A sync
+        # function cannot yield to the loop, so no reader can interleave
+        # between a write's last binding and its whole keep-then-converge —
+        # which is the property, for `merge` and for `put` alike.
+        keeper_src = textwrap.dedent(
+            inspect.getsource(tree_module._keep_and_converge),
+        )
+        keeper_fn = ast.parse(keeper_src).body[0]
+        assert isinstance(keeper_fn, ast.FunctionDef), (
+            "_keep_and_converge became a coroutine: awaiting it reintroduces "
+            "the suspension point this gate exists to forbid"
+        )
+        for node in ast.walk(keeper_fn):
+            assert not isinstance(node, (ast.Await, ast.Yield)), (
+                "an await inside the keeper/convergence body lets a reader "
+                "observe the tree part-way through the keep"
+            )
+
+        # And `keep_arriving_signatures` runs before the convergence inside
+        # it — the convergence verifies against the §3.5 pointer the keeper
+        # writes, so the other order refuses every correctly signed arrival.
+        order = [
+            ast.unparse(stmt) for stmt in keeper_fn.body
+            if isinstance(stmt, ast.Expr)
+        ]
+        kept = next(
+            (i for i, t in enumerate(order)
+             if "keep_arriving_signatures(" in t),
+            None,
+        )
+        converged = next(
+            (i for i, t in enumerate(order)
+             if "converge_arriving_attestations(" in t),
+            None,
+        )
+        assert kept is not None and converged is not None, (
+            "the keeper or the convergence left _keep_and_converge"
+        )
+        assert kept < converged, (
+            "the convergence ran before the keeper: a carried signature is "
+            "not yet at the pointer the verifier reads, so every correctly "
+            "signed arrival is refused and then unbound"
+        )
 
 
 # ---------------------------------------------------------------------------
