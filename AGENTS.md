@@ -151,7 +151,6 @@ standing pre-existing count (a local `ruff check .` says **738**, 2026-11-05 —
 excludes files). So **cite `make test`**; `check`'s first step fails on tree-wide style debt,
 not on your change. Judge a change by the ruff **delta**
 (`ruff check . --statistics`, ≤ 0) and by `make test`.
-*(This read "the green gate" for months. It was never true.)*
 
 ⚠ **A local `uv run pytest tests/ --ignore=tests/interop` reports a different number and
 neither is wrong**: some `tests/interop/` rows find a peer here, and the sibling-vector
@@ -190,7 +189,8 @@ siblings.
 ⚠ **Before starting any peer, check the port is actually free** — `ss -ltnp | grep <port>`
 *and* `grep -rn "<port>" tests/`. This has cost real sessions seven times. Read
 [`PEERS-PORTS-AND-THE-VALIDATOR.md`](docs/agents/memory/PEERS-PORTS-AND-THE-VALIDATOR.md)
-first; it is short and every line of it was paid for.
+first. **Never run `kill`; when a process must stop, hand the operator `kill <pid>`**, the PID
+found yourself (`ss -ltnp`, `ps`), plus what it is — never a port.
 
 ### Reading a green
 
