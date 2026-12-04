@@ -81,7 +81,16 @@ CONNECT_URI = "system/protocol/connect"
 #: 2026-09-02; go had the same defect wearing a different costume, ``403
 #: connection_required``, a code in no spec). The next operation added to the
 #: connect surface is classified by adding it here, once.
-IMPLEMENTED_CONNECT_OPERATIONS = frozenset({"hello", "authenticate", "ping"})
+#:
+#: ⭐ **`renew` (S-6) is the operation that proved the sentence above.** It is
+#: served post-connect, like `ping`, and adding it here is the whole of its
+#: state handling: the pre-connect boundary's fall-through on this set gives
+#: it *"on an established session only (before: **409
+#: `connection_sequence_error`**)"* with no new branch, and the established
+#: boundary stops answering `501` for it.
+IMPLEMENTED_CONNECT_OPERATIONS = frozenset(
+    {"hello", "authenticate", "ping", "renew"},
+)
 
 #: V7 §8.4 *Protocol Version* — the wire identifier advertised in a hello's
 #: ``protocols`` and echoed by the responder. §4.5 negotiates it as
@@ -698,10 +707,19 @@ def _grants_fingerprint(grants: list[Grant]) -> bytes:
 
 
 #: This peer's declared lifetime for a capability the handshake or
-#: `connect:renew` mints (S-7, rev 9). **Declared and finite is the MUST; the
-#: value is local policy** — S-0 is explicit that *"the values of bounds are
-#: the operator's"*. 24 hours matches go's default, which costs nothing and
-#: means a cross-impl run does not have to reason about two horizons.
+#: `connect:renew` mints **for a key no policy entry names** (S-7, rev 9;
+#: scoped rev 10). **Declared and finite is the MUST; the value is local
+#: policy** — S-0 is explicit that *"the values of bounds are the
+#: operator's"*. 24 hours matches go's default, which costs nothing and means
+#: a cross-impl run does not have to reason about two horizons.
+#:
+#: ⚠ **It is the stranger's lifetime, not every caller's.** A key an
+#: exact-match policy entry names takes that entry's ``ttl_ms``, and none
+#: when the entry sets none — see
+#: :func:`entity_core.capability.record_lifetime.handshake_lifetime_ms`,
+#: which is what the peer passes as ``expires_in_ms``. Revision 9 applied
+#: this value unconditionally and thereby expired the operator's own remote
+#: authority.
 DEFAULT_HANDSHAKE_TTL_MS = 24 * 60 * 60 * 1000
 
 
@@ -709,16 +727,46 @@ def _handshake_token_is_reusable(
     capability: _Entity,
     now_ms: int,
     hash_is_revoked: Callable[[bytes], bool] | None,
+    expires_in_ms: int | None,
 ) -> bool:
-    """R3a's reuse, with revision 9's three guards (go's R9-3).
+    """R3a's reuse, with revision 9's three guards (go's R9-3) and rev 10's.
 
     Reuse is an optimisation — it saves a mint and keeps one token per
     (grantee, grants) — so **every guard fails toward minting fresh**, which
     is always correct and never less authority than the caller asked for.
+
+    ⚠ **``expires_in_ms`` is not defaulted, on purpose.** A guard with a
+    default is a guard a new call site switches off by saying nothing, and
+    this one decides whether a token whose lifetime no longer matches policy
+    is handed back.
+
+    ``expires_in_ms`` is the lifetime **policy gives this key now**
+    (:func:`entity_core.capability.record_lifetime.handshake_lifetime_ms`),
+    and guard 0 is rev 10's: a token may only be reused while its lifetime
+    still agrees with it. Without that, changing a policy entry's ``ttl_ms``
+    — or adding the entry at all — would not take effect until the old token
+    aged out, and *"no `expires_at`"* and *"24 hours"* are not
+    interchangeable answers to a probe that reads the token. go reported the
+    same guard from its own build.
     """
     data = capability.data or {}
     created_at = data.get("created_at")
     expires_at = data.get("expires_at")
+    has_expiry = isinstance(expires_at, int) and not isinstance(expires_at, bool)
+
+    # Guard 0 (rev 10): the token's lifetime must be the one policy gives
+    # now. Both directions are real — a key the operator has just named
+    # holds a token that expires, and a key whose entry has just been
+    # shortened holds one that outlives the new ceiling.
+    if expires_in_ms is None:
+        if has_expiry:
+            return False
+    else:
+        if not has_expiry:
+            return False
+        remaining = expires_at - now_ms
+        if remaining <= 0 or remaining > expires_in_ms:
+            return False
 
     # Guard 3: minted under a clock since set back. Such a token is
     # not-yet-valid on the clock we judge it on, so handing it back delivers
@@ -737,7 +785,7 @@ def _handshake_token_is_reusable(
             if lifetime > 0 and (expires_at - now_ms) * 2 <= lifetime:
                 return False
 
-    # Guard 1: never hand back a token a marker or the bounded cache names.
+    # Guard 1: never hand back a token a revocation marker names.
     if hash_is_revoked is not None and hash_is_revoked(capability.compute_hash()):
         return False
     return True
@@ -825,9 +873,22 @@ def handle_connect_authenticate(
         local_keypair: Our keypair.
         grants: Permission grants for the connect capability.
         expires_in_ms: The connection capability's lifetime, in
-            milliseconds. **Every capability the handshake mints carries
-            `expires_at` (S-7, rev 9, MUST)**; the value is local policy and
-            this peer declares :data:`DEFAULT_HANDSHAKE_TTL_MS`.
+            milliseconds, or ``None`` for no ``expires_at`` at all.
+            **Authority a stranger can obtain expires (S-7, rev 9; scoped
+            rev 10, MUST)**: for a key no policy entry names the value is
+            local policy and this peer declares
+            :data:`DEFAULT_HANDSHAKE_TTL_MS`; for a key an exact-match entry
+            names it is that entry's ``ttl_ms``, and ``None`` when the entry
+            sets none. The caller computes it —
+            :func:`entity_core.capability.record_lifetime.handshake_lifetime_ms`
+            — because the decision is a **lookup by key** in this peer's
+            configuration and this module holds no tree.
+
+            ⚠ **``None`` is now a legitimate value again, for one reason
+            only**: the operator named the key. It is not the old default
+            coming back (below); it is the rule that keeps a continuation's
+            cross-peer dispatch chain, a compute installation grant and a
+            remotely derived role token alive past 24 hours.
 
             ⛔ **This defaulted to `None`, which minted a NON-EXPIRING
             connection capability**, and that was the half of go's own threat
@@ -1299,7 +1360,7 @@ def handle_connect_authenticate(
     now_for_mint = int(time.time() * 1000) if now_ms is None else now_ms
     minted_fresh = False
     if held_capability is not None and _handshake_token_is_reusable(
-        held_capability[0], now_for_mint, hash_is_revoked,
+        held_capability[0], now_for_mint, hash_is_revoked, expires_in_ms,
     ):
         capability_entity, granter_identity, cap_signature = held_capability
     else:
@@ -1359,6 +1420,80 @@ def handle_connect_authenticate(
         (capability_entity, granter_identity, cap_signature),
         minted_fresh,
     )
+
+
+def handle_connect_renew(
+    local_keypair: Keypair,
+    grantee_identity: _Entity,
+    grants: list[Grant],
+    *,
+    active_format: int | None,
+    expires_in_ms: int | None,
+    now_ms: int,
+    hash_is_revoked: Callable[[bytes], bool] | None = None,
+) -> tuple[ExecuteResponse, list[dict[str, Any]], _Entity]:
+    """S-6 — `connect:renew` on an established session `[MUST]`.
+
+    > *"New operation `system/protocol/connect:renew`. On an established
+    > session only (before: **409 `connection_sequence_error`**). It needs
+    > neither `author` nor `capability`: it is the session's own (S-12). It
+    > returns what the authenticate exchange would deliver now."*
+
+    Returns ``(response, included, capability_entity)``. The caller owns the
+    state questions it cannot see from here — whether the session is
+    established, whether the key is revoked — and the §4.4 assembly, which
+    is the peer's.
+
+    .. rubric:: Why this landed now, and why it was ours to ask for
+
+    S-6 has been in the proposal since revision 1 and the build order put it
+    last. Revision 9 then made every handshake mint expire, which turned
+    *"no refresh path"* from a convenience gap into the thing a long-lived
+    client has instead of authority: we filed it as `SA-PY-84`, and revision
+    10 ruled **S-6 builds with S-7** — *"S-7 makes a stranger's authority
+    expire, and renewal is how a live holder keeps it."* A seat with S-7 and
+    no S-6 is conformant in the interim and its clients' remedy is to
+    reconnect; that remedy is exactly what a harness stepping the declared
+    clock seam past its own token's lifetime cannot use, because
+    re-handshaking on a stepped clock mints a token that is not valid on the
+    corrected one.
+
+    .. rubric:: It mints fresh, every time
+
+    *"`revoke` alone withdraws the tokens it names and nothing else: the
+    next renewal mints a new token from unchanged policy, because policy is
+    the authority and a token is its instance."* So no reuse layer here —
+    reusing the held token would answer K-8's *"after `revoke` alone, renew
+    returns a **new** token"* with the revoked one. Withdrawal is a policy
+    change (the entry's `grants`, or a deny entry); the mint below reads the
+    assembly the caller just ran, so a scope the operator removed is simply
+    not in what it returns.
+    """
+    capability_entity, granter_identity, cap_signature = _mint_unrevoked(
+        local_keypair,
+        grantee_identity,
+        grants,
+        expires_in_ms=expires_in_ms,
+        algorithm=active_format,
+        now_ms=now_ms,
+        hash_is_revoked=hash_is_revoked,
+    )
+    grant_result = Entity(
+        type="system/capability/grant",
+        data={"token": capability_entity.compute_hash()},
+    )
+    response = ExecuteResponse(
+        request_id="",  # the caller sets it
+        status=Uint(200),
+        result=grant_result.to_dict(),
+    )
+    included = [
+        capability_entity.to_dict(),
+        granter_identity.to_dict(),
+        grantee_identity.to_dict(),
+        cap_signature.to_dict(),
+    ]
+    return response, included, capability_entity
 
 
 def create_connect_hello_execute(keypair: Keypair) -> tuple[Execute, bytes]:

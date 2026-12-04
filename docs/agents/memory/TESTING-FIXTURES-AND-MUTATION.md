@@ -10,6 +10,43 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐⭐ **WHEN A ROW DRIVES A SEQUENCE, THE ORDER *IS* THE FIXTURE — AND AN ATTACK THAT
+  REORDERS THE SAME THREE STEPS WILL PASS IT.**
+  *2026-10-09/10, core rev 9 S-7 → rev 10 A-32 (our `SA-PY-82`). Enforcement point: the
+  replacement row drives the refusal rather than the ordering
+  (`tests/integration/test_s7_durable_write_bound.py::test_an_unresolvable_revoke_records_
+  nothing_then_the_chain_binds`), because the mechanism the ordering protected is gone.*
+  We found a floodable cache, fixed it by promoting an entry when the chain it names resolves,
+  and wrote an end-to-end row: **revoke → use → flood → still revoked.** Green, mutation-
+  checked, and **half a fix**. The attack is **revoke → flood → use**: the flood lands before
+  the first use, so nothing has been promoted yet and the record is gone. Arch found it by
+  reading the remedy; our row could not, because it had the steps in the order the fix was
+  written for.
+  **A row over a sequence proves the sequence it drives and nothing adjacent.** If a fix's
+  safety depends on *when* something happens, enumerate the orderings of the steps and drive
+  the ones the fix does **not** obviously survive — and say in the docstring which orderings
+  are driven, so the next reader can see the gap instead of inferring coverage.
+
+- ⭐⭐ **PIN A PREDICATE WHERE IT IS DECIDABLE, NOT WHERE IT IS DRAMATIC — AND IF THE WIRE ROW
+  SURVIVES THE MUTATION, SAY SO IN THE ROW.**
+  *2026-10-10, core rev 10 S-10 (A-41), `SA-PY-88`. Enforcement points: the unit row
+  (`test_pr8_granter_aware_canonicalization.py`) goes red on the mutation; the wire row
+  (`test_rev9_carried_deliver_token.py::test_a_presented_capability_without_its_granter_is_
+  refused`) carries its own limitation in its docstring.*
+  A-41 says *"a granter that does not derive refuses the request"*, and its reasoning names a
+  wire scenario: a foreign granter that could not be found was framed at the local peer. We
+  wrote the wire row for exactly that scenario and then mutation-checked it: **it stays
+  green**. Verifying a presented chain checks each link's signature against its granter's
+  public key — the very entity withheld — so the chain walk refuses one layer **above** the
+  frame, and the fail-open is unreachable there. It was reachable on the **store-only**
+  in-process paths.
+  Two habits out of it. **(1)** A clause's own illustrative scenario is not evidence that the
+  scenario is drivable at the layer it mentions; check what refuses first. **(2)** When a row
+  cannot discriminate but is still worth keeping for its outcome, **write the limitation into
+  the docstring and name the row that does discriminate.** A row whose docstring claims the
+  mechanism, while the mutation leaves it green, is worse than no row: the next reader counts
+  it as coverage.
+
 - ⭐⭐ **A CONTEXT SHIM IS WHERE A WIDENED READ FAILS SILENTLY, AND A CATCH-ALL TURNS THE
   ATTRIBUTE ERROR INTO A WRONG VERDICT.**
   *2026-10-08, core post-0.8.3.25 rev 7 R-1. Enforcement points:

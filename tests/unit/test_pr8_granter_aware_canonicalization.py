@@ -71,12 +71,25 @@ class TestGranterFramePeerId:
         assert frame == A_PEER
         assert frame != B_PEER
 
-    def test_falls_back_to_local_when_granter_unresolvable(self):
-        # Granter present but identity not in the resolver -> self-issued frame.
+    def test_an_unresolvable_granter_is_none_and_the_caller_refuses(self):
+        """⛔ **A-41 (rev 10): no fallback here, and this row was inverted.**
+
+        It asserted the local frame and called it *"self-issued"*. It is
+        not: a **present** granter that does not resolve is a foreign grant
+        whose namespace we cannot name, and framing it here is the fail-open
+        the clause names — *"a resolution that fails there is a refusal,
+        never a fallback to the local peer"*, because *"a granter that could
+        not be found was framed at the local peer, so a foreign grant
+        covered the local namespace."*
+
+        Revision 9 is what made it reachable: carriage persists nothing, so
+        a foreign granter's identity exists only in the request's
+        `included`, and a consumer reading the store alone finds nothing.
+        """
         frame = granter_frame_peer_id(
             _bare_wildcard_cap(A_HASH), B_PEER, _resolver({})
         )
-        assert frame == B_PEER
+        assert frame is None
 
     def test_falls_back_to_local_when_granter_absent(self):
         frame = granter_frame_peer_id({"grants": []}, B_PEER, _resolver({}))

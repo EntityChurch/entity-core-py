@@ -642,6 +642,27 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         )
 
     @pytest.mark.asyncio
+    async def test_a_renew_before_establishment_is_409(self, server_peer: Peer):
+        """S-6's own state row, and it needed no new branch to get it.
+
+        *"New operation `system/protocol/connect:renew`. On an established
+        session only (before: **409 `connection_sequence_error`**)."* Adding
+        `renew` to `IMPLEMENTED_CONNECT_OPERATIONS` is the whole of its state
+        handling — the pre-connect boundary's fall-through on that set
+        already answers the out-of-order row — which is the payoff of the
+        finding this class carries. The positive control is in
+        `test_s6_connect_renew.py`.
+        """
+        response = await _drive(
+            None,
+            (_connect_execute(server_peer.peer_id, "renew", "renew-prehello"), []),
+        )
+        assert _pair(response) == (409, "connection_sequence_error"), (
+            f"a pre-handshake renew answered {_pair(response)}; S-6 pins "
+            f"(409, 'connection_sequence_error') before establishment"
+        )
+
+    @pytest.mark.asyncio
     async def test_the_peer_actually_serves_ping_once_established(
         self, server_peer: Peer
     ):
@@ -768,7 +789,9 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         from entity_core.handlers.connect import IMPLEMENTED_CONNECT_OPERATIONS
         from entity_core.peer import peer as peer_module
 
-        assert IMPLEMENTED_CONNECT_OPERATIONS == {"hello", "authenticate", "ping"}, (
+        assert IMPLEMENTED_CONNECT_OPERATIONS == {
+            "hello", "authenticate", "ping", "renew",
+        }, (
             "the connect surface changed; classify the new operation by adding "
             "it to IMPLEMENTED_CONNECT_OPERATIONS and give it a row here"
         )

@@ -1008,7 +1008,6 @@ class Peer:
         # that index, and the absence is invisible — the hook can be written,
         # pass review, and end nothing.
         from entity_core.capability.key_revocation import RevokedKeyCache
-        from entity_core.capability.revocation import MarkerCache
 
         peer.revoked_key_cache = RevokedKeyCache()
         # S-10 (rev 9) — *"an operation that binds an entity also binds the
@@ -1037,12 +1036,13 @@ class Peer:
             pattern=None,
             name="capability/key-revocation-promotion",
         )
-        # S-7 (rev 9) — the same shape, one store over: a revoke whose
-        # target this peer cannot resolve to a chain rooted here has an
-        # **unknown lifetime**, and a record of unknown lifetime would be a
-        # record that never expires. It is held here instead, consulted
-        # wherever the marker subtree is, and answered `200 cached: true`.
-        peer.marker_cache = MarkerCache()
+        # ⚠ **There is no marker cache here, and there was one.** Revision
+        # 9 held a revoke of unknown lifetime in a bounded LRU; revision 10
+        # refuses it `404 target_unresolved` instead (our `SA-PY-82`, upheld
+        # as a defect with the mechanism withdrawn rather than patched). The
+        # S-9 **key** cache above survives it: revision 10 leaves that one a
+        # MAY, and its third tier is the only one that has nowhere else to
+        # live.
         # S-5's three clocks (`F`, `R`, `D`) as one object. Every site that
         # judges a capability's interval reads `F` from here rather than
         # calling `time.time()` — which is what makes K-24's boundary arms
@@ -3037,76 +3037,6 @@ class Peer:
                     out.append(link)
         return out or None
 
-    def promote_cached_marker(
-        self, link_hash: bytes, presented: Any,
-    ) -> bool:
-        """Bind a cached revocation whose target's chain has just resolved.
-
-        ⭐ **This closes a fail-open revision 9 leaves open, and the finding
-        is ours.** See the long note at the call site in
-        :func:`entity_core.capability.revocation.is_revoked`: the cache tier
-        is keyed on *the revoker's* view of the target, the holder presents a
-        different one, and the LRU between them is floodable by any
-        authenticated identity because a revoke is never refused for a
-        budget.
-
-        The record's lifetime is computed **now**, from the chain the walk
-        just resolved — which is the same rule a bound marker gets (S-7: *"a
-        marker's `expires_at` is the earliest `expires_at` on the target's
-        chain"*), so a promoted record is indistinguishable from one that was
-        bound at revoke time. That matters: a promoted record with no expiry
-        would be permanent, which is the thing the cache tier exists to
-        prevent.
-        """
-        cache = self.marker_cache
-        if cache is None:
-            return False
-        record = cache.get(bytes(link_hash))
-        if record is None:
-            return False
-
-        from entity_core.capability.revocation import REVOCATIONS_ROOT
-
-        path = f"{REVOCATIONS_ROOT}/{bytes(link_hash).hex()}"
-        if self.entity_tree.get(self.entity_tree.normalize_uri(path)) is not None:
-            cache.discard(bytes(link_hash))
-            return False
-
-        data = dict(record)
-        if "expires_at" not in data:
-            from entity_core.capability.revocation import (
-                earliest_expires_at,
-                resolve_chain_links,
-            )
-
-            presented_dict = (
-                presented.to_dict() if isinstance(presented, Entity) else presented
-            )
-            if isinstance(presented_dict, dict):
-                links = resolve_chain_links(
-                    presented_dict, self.entity_tree, self.content_store,
-                )
-                if links is not None:
-                    expiry = earliest_expires_at(links)
-                    if expiry is not None:
-                        data["expires_at"] = expiry
-
-        try:
-            self.emit_pathway.emit(
-                path,
-                Entity(type="system/capability/revocation", data=data),
-                EmitContext.bootstrap(),
-            )
-        except Exception as e:  # noqa: BLE001 - never fail the request
-            logger.warning("S-7: cached marker is unbindable: %s", e)
-            return False
-        cache.discard(bytes(link_hash))
-        logger.info(
-            "S-7: promoted a cached revocation to a bound marker at %s — its "
-            "target's chain resolved here, so its lifetime is known", path,
-        )
-        return True
-
     def promote_cached_key_revocations(self, party_hash: bytes) -> bool:
         """Bind a cached revocation for a key that has **just** gained
         authority here (S-9, rev 9).
@@ -3748,16 +3678,14 @@ class Peer:
         about to hand back, or the bytes we have just computed for a fresh
         one.
 
-        ⚠ **The cache counts.** A revoke whose lifetime was not known here
-        is held rather than bound (rev 9), and it is *"consulted wherever the
-        marker subtree is"* — so a reuse check that read only the subtree
-        would hand back a token the very next request refuses.
+        ⚠ **One store to read, since revision 10.** This check read the
+        bounded marker cache beside the subtree while a revoke of unknown
+        lifetime was held rather than bound; that revoke is refused now, so
+        the subtree is the whole answer.
         """
         from entity_core.capability.revocation import marker_exists
 
-        return marker_exists(
-            self.entity_tree, bytes(link_hash), self.marker_cache,
-        )
+        return marker_exists(self.entity_tree, bytes(link_hash))
 
     def _inbound_sem(self) -> asyncio.Semaphore:
         """Lazy accessor for the per-peer inbound concurrency semaphore.
@@ -4171,6 +4099,17 @@ class Peer:
                     # defect, not a configuration.
                     now_ms=self.validity_clock.f(),
                     hash_is_revoked=self._capability_hash_is_revoked,
+                    # ⭐ **S-7 rev 10 — a stranger's authority expires, and a
+                    # named key's lifetime is its policy entry's.** A lookup
+                    # by key, never a reading of the grants assembled above:
+                    # `_get_grants_for_peer` short-circuits on `debug_mode`
+                    # and `admin_peer_ids` before it consults the policy
+                    # table, so a lifetime derived from those grants would
+                    # call a key the operator plainly named a stranger — on
+                    # exactly the peer a conformance run uses.
+                    expires_in_ms=self.handshake_lifetime_for(
+                        remote_identity_hash, remote_peer_id,
+                    ),
                 )
 
                 # R6 persistence: record the minted cap in the per-peer
@@ -4855,16 +4794,55 @@ class Peer:
         Returns:
             List of grants, or None if no grants should be given.
         """
+        from entity_core.capability.record_lifetime import without_seam_names
+
+        # ⭐ **§7 rev 10 — the open-access shortcuts never SHADOW the
+        # operator's own exact-match entry, and they never confer the seams.**
+        #
+        # Two halves of one rule, and each closed a hole the other left:
+        #
+        # * `without_seam_names` is the mint-side half of *"neither the floor
+        #   nor the `default` entry may cover `system/validate/*`"*. It
+        #   narrows include lists and adds no exclude, so no delegator is
+        #   affected (reading (a) is what broke go's chains). A `*` floor is
+        #   returned untouched — a wildcard is not a seam name, and under
+        #   `root_grant_names_the_seams` it does not reach the seams either.
+        # * the **union** below is what makes the dispatch half reachable at
+        #   all. `debug_mode` and `admin_peer_ids` answer *"give this peer
+        #   everything"* and returned `default_grants` **instead of** the
+        #   policy table — so an exact-match entry the operator wrote was
+        #   absent from the token, and a seam rule that reads the token would
+        #   refuse the very caller the operator named. That is exactly the
+        #   posture a conformance run uses (`--debug`), and go hit the mirror
+        #   of it from its own side: its harness's single `system/validate/*`
+        #   entry was dropped from its token by the advertisement filter and
+        #   *"nobody saw it"* while the old lookup stood in for the grants.
+        #   An open-access shortcut may widen what a peer receives; it must
+        #   not subtract what the operator wrote down.
+        named = self._read_exact_policy_grants_for(
+            remote_identity_hash, remote_peer_id,
+        )
+
+        def _with_named(base: list[Grant]) -> list[Grant]:
+            base = without_seam_names(base)
+            return base + named if named else base
+
         if remote_peer_id in self.admin_peer_ids:
-            return self.default_grants
+            return _with_named(self.default_grants)
         if self._grant_resolver is not None:
             resolved = self._grant_resolver(
                 remote_peer_id, remote_identity_hash,
             )
             if resolved is not None:
-                return resolved
+                # A resolver that answered has made a deliberate per-peer
+                # decision (`EXTENSION-ROLE` §4.7's initial-grant policy), so
+                # it is not an open-access shortcut and nothing is unioned
+                # onto it. Its grants are still stripped: a role that handed
+                # out the conformance surface would be a seam reachable with
+                # no operator act naming it.
+                return without_seam_names(resolved)
         if self.debug_mode:
-            return self.default_grants
+            return _with_named(self.default_grants)
         # V7 §4.4 v7.64: SHOULD floor ∪ matched policy-table entry
         # (dual-form resolution per PROPOSAL-V7-POLICY-DUAL-FORM §2.5).
         floor = create_connect_grants()
@@ -4872,8 +4850,13 @@ class Peer:
             remote_identity_hash, remote_peer_id,
         )
         if policy_grants:
-            return floor + policy_grants
-        return floor
+            # The floor and a `default` fall-through are stripped; an
+            # exact-match entry is not, because naming the seams in one is
+            # the operator's act and the point of the rule.
+            return without_seam_names(floor) + (
+                policy_grants if named else without_seam_names(policy_grants)
+            )
+        return without_seam_names(floor)
 
     async def _send_reciprocal_grant(self, conn: Any) -> None:
         """Mint the §6.5 (b) reciprocal capability and put it on the wire.
@@ -4919,6 +4902,11 @@ class Peer:
                 self.keypair, grantee_identity, grants, conn.active_hash_format,
                 # S-7 rev 9: a handshake mint, stamped on `F`.
                 now_ms=self.validity_clock.f(),
+                # S-7 rev 10: *"the reciprocal mint is a handshake mint"* —
+                # so it reads the same lifetime function, not one fixed
+                # value for everyone. go found exactly that in its own
+                # dialer-side grant while building this revision.
+                expires_in_ms=self.handshake_lifetime_for(grantee_hash, who),
             )
             # Keep what we authored. The ruled Wielding shape (§6.5 (b)
             # Carriage phase 2) has the acceptor cite the cap / granter /
@@ -5130,6 +5118,228 @@ class Peer:
             return fallback
         return []
 
+    def _read_exact_policy_grants_for(
+        self,
+        remote_identity_hash: bytes | None,
+        remote_peer_id: str | None = None,
+    ) -> list[Grant]:
+        """The **exact-match** entry's grants only — no `default` fall-back.
+
+        `default` names no one, so it cannot be *"the operator named this
+        key"*: both of the rules that read this distinction (S-9's retention
+        tier, S-7 rev 10's lifetime, §7's seams) are explicit that the
+        `default` entry is the other side of it. This is the same reading as
+        :func:`entity_core.capability.record_lifetime.policy_names_key`,
+        which is why an entry with empty `grants` yields `[]` here too: an
+        emptied entry is a withdrawal of authority, not a naming.
+        """
+        from entity_core.capability.grant import Grant as _Grant
+
+        patterns: list[str] = []
+        if isinstance(remote_identity_hash, bytes) and remote_identity_hash:
+            patterns.append(remote_identity_hash.hex())
+        if remote_peer_id:
+            patterns.append(remote_peer_id)
+
+        for pattern in patterns:
+            bound = self.entity_tree.get(f"system/capability/policy/{pattern}")
+            if bound is None:
+                continue
+            entry = self.content_store.get(bound)
+            if entry is None or not isinstance(entry.data, dict):
+                continue
+            grants_raw = entry.data.get("grants")
+            if not isinstance(grants_raw, list) or not grants_raw:
+                continue
+            return [
+                _Grant.from_dict(g) if isinstance(g, dict) else g
+                for g in grants_raw
+            ]
+        return []
+
+    async def _serve_connect_renew(
+        self,
+        conn_state: PeerConnectionState,
+        writer: asyncio.StreamWriter,
+        request_id: str,
+    ) -> None:
+        """S-6 — `connect:renew` on this established session `[MUST]`.
+
+        > *"It returns what the authenticate exchange would deliver now … It
+        > needs neither `author` nor `capability`: it is the session's own
+        > (S-12)."*
+
+        Served here, beside `ping` and **ahead of capability verification**,
+        for the reason S-12 gives: the session itself is the authority, and a
+        renewal that required a live capability would be unreachable by the
+        one holder that needs it — the one whose capability has expired.
+
+        Three refusals, in this order, and each is a different question:
+
+        1. **the key** — revoked or denied without `before` → `401
+           `peer_revoked``. §4.6 step 4's predicate, which S-9 names for this
+           surface in terms: *"a `connect:renew` from it is 401
+           `peer_revoked`."*
+        2. **the policy** — the §4.4 assembly is empty → `403`, the same
+           answer the handshake gives, because *"withdrawal is a policy
+           change"* and an empty assembly is what a withdrawal looks like
+           from here.
+        3. **the mint** — every candidate hash is already revoked → the
+           `ConnectError` from `_mint_unrevoked`, surfaced as its own status.
+
+        ⚠ **§4.10(h)'s handshake-rate bound is unbuilt at this seat**, so
+        *"`connect:renew` counts against it too … (for `renew`, **429
+        `rate_limited`**)"* has nothing to count against yet. That is S-1's
+        pre-authentication bounds half (K-26), not something renewal
+        introduces — but it is the line to come back to when S-1 lands here,
+        because renewal is the one connect operation an established caller
+        can repeat without limit.
+        """
+        from entity_core.handlers.connect import ConnectError, handle_connect_renew
+        from entity_core.protocol.auth import create_peer_entity
+
+        session = conn_state.session
+        if session is None:  # pragma: no cover - established path only
+            response = ExecuteResponse.conflict(
+                request_id=request_id,
+                message="connect:renew needs an established session",
+                code="connection_sequence_error",
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
+
+        remote_peer_id = session.remote_peer_id
+        identity_hash = bytes(session.remote_identity_hash or b"")
+
+        if identity_hash and self._key_refuses_authentication(identity_hash):
+            response = ExecuteResponse.unauthorized(
+                request_id=request_id,
+                message=(
+                    f"peer_revoked: the key behind peer_id {remote_peer_id} "
+                    "is revoked or denied at this peer (S-9)"
+                ),
+                code="peer_revoked",
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
+
+        grants = self.assemble_inbound_grants(remote_peer_id, identity_hash)
+        if not grants:
+            response = ExecuteResponse.forbidden(
+                request_id=request_id,
+                message=(
+                    "no capability grant for this peer under current policy "
+                    "(S-6: withdrawal is a policy change, and renewal mints "
+                    "from policy)"
+                ),
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
+
+        # The grantee is the identity this session authenticated. §4.5a item
+        # 1a pins a `system/peer`'s hash to the floor whatever the
+        # connection's active format, so the reconstruction here is the same
+        # entity the handshake named — and `Session` computes
+        # `remote_identity_hash` from exactly this constructor, so a mismatch
+        # would be a bug in one of two places rather than a wire variant.
+        from entity_core.crypto.identity import (
+            KEY_TYPE_BYTE_TO_ENTITY_DATA,
+            decode_peer_id,
+        )
+
+        key_type = "ed25519"
+        try:
+            kt_byte, _ht, _digest = decode_peer_id(remote_peer_id)
+            key_type = KEY_TYPE_BYTE_TO_ENTITY_DATA.get(kt_byte, "ed25519")
+        except Exception:  # noqa: BLE001 - a malformed peer-id is not fatal here
+            pass
+        grantee_identity = create_peer_entity(
+            session.remote_public_key, key_type,
+        )
+
+        try:
+            response, included, cap_entity = handle_connect_renew(
+                self.keypair,
+                grantee_identity,
+                grants,
+                active_format=conn_state.connect.active_hash_format,
+                # S-7 rev 10 — the same lookup the handshake runs. A renewal
+                # that re-read a fixed default would quietly undo the scoping
+                # for every long-lived client of a key the operator named.
+                expires_in_ms=self.handshake_lifetime_for(
+                    identity_hash, remote_peer_id,
+                ),
+                # S-8 / go's T-1: stamped by `F`, the clock validity is
+                # judged on — the whole point of renewal through a stepped
+                # seam is that the token it mints is valid on that clock.
+                now_ms=self.validity_clock.f(),
+                hash_is_revoked=self._capability_hash_is_revoked,
+            )
+        except ConnectError as exc:
+            response = ExecuteResponse(
+                request_id=request_id,
+                status=Uint(getattr(exc, "status", 403) or 403),
+                result={
+                    "code": getattr(exc, "code", "capability_revoked"),
+                    "message": str(exc),
+                },
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
+
+        response.request_id = request_id
+        # R6 / §9.1 R6-a — the granter side records what it minted, so the
+        # next handshake's R3a lookup finds the token the holder is actually
+        # using rather than the one renewal replaced.
+        write_session(
+            self.emit_pathway,
+            self.content_store,
+            self.entity_tree,
+            remote_peer_id=remote_peer_id,
+            remote_identity_hash=identity_hash,
+            remote_public_key=session.remote_public_key,
+            minted_capability=(cap_entity, []),
+        )
+        await self._send_locked(
+            writer, conn_state,
+            Envelope(root=response.to_entity(), included=included),
+        )
+        logger.debug(
+            "[connect] renew -> fresh grant for %s", remote_peer_id[:8],
+        )
+
+    def handshake_lifetime_for(
+        self,
+        remote_identity_hash: bytes | None,
+        remote_peer_id: str | None = None,
+    ) -> int | None:
+        """The lifetime of what the handshake mints for this key (S-7, rev 10).
+
+        ``None`` means no ``expires_at``. One method, three call sites — the
+        handshake, `connect:renew` (S-6) and the §6.5 (b) reciprocal mint —
+        because *"the reciprocal mint is a handshake mint"*: go found its own
+        dialer-side grant using one fixed lifetime for everyone, and a
+        second lifetime function is how the two answers drift.
+        """
+        from entity_core.capability.record_lifetime import handshake_lifetime_ms
+        from entity_core.handlers.connect import DEFAULT_HANDSHAKE_TTL_MS
+
+        return handshake_lifetime_ms(
+            self.entity_tree,
+            self.content_store,
+            remote_identity_hash,
+            peer_default_ms=DEFAULT_HANDSHAKE_TTL_MS,
+            peer_id=remote_peer_id,
+        )
+
     def set_grant_resolver(
         self,
         resolver: Callable[[str, bytes | None], list[Grant] | None] | None,
@@ -5339,6 +5549,7 @@ class Peer:
         permits too much is not.
         """
         from entity_core.capability.checking import (
+            NEVER_MATCH,
             check_handler_scope,
             check_resource_scope,
             extract_peer,
@@ -5419,7 +5630,10 @@ class Peer:
             None, self.peer_id,
             granter_peer_id=granter_frame_peer_id(
                 caller_capability, self.peer_id, self._resolve_identity_entity,
-            ),
+            # §PR-8: an unresolvable granter cannot be framed. `NEVER_MATCH`
+            # is the unmatchable frame, so the resource check refuses rather
+            # than falling back to ours (A-41, rev 10).
+            ) or NEVER_MATCH,
             target_peer=target_peer,
             relax_peers=relax_peers,
         ):
@@ -5641,8 +5855,6 @@ class Peer:
                     self.revoked_key_cache,
                 ),
                 revoked_key_cache=self.revoked_key_cache,
-                marker_cache=self.marker_cache,
-                promote_cached_marker=self.promote_cached_marker,
             ),
         ):
             logger.debug("[dispatch:outbound] presented capability is revoked")
@@ -6111,6 +6323,11 @@ class Peer:
                     writer, conn_state, Envelope(root=response.to_entity())
                 )
                 return
+            if operation == "renew":
+                await self._serve_connect_renew(
+                    conn_state, writer, request_id,
+                )
+                return
             if operation == "authenticate":
                 # V7 §4.6 Hardening / 0.8.1 RT-6 — the issued handshake nonce
                 # is single-use; a second `authenticate` on an established
@@ -6235,15 +6452,6 @@ class Peer:
             # link.py` asserts the peer's contexts carry it.
             any_key_revoked=default_key_revocation_check(self.revoked_key_cache),
             revoked_key_cache=self.revoked_key_cache,
-            # Rev 7 R-2: the cache is *"consulted wherever the marker subtree
-            # is"*, and this is the site that matters most — a revoke that
-            # answers `200` and is never read is the shape S-7 deletes
-            # `supports_revocation` for.
-            marker_cache=self.marker_cache,
-            # ⭐ Our rev-9 finding: a cached record whose chain resolves here
-            # stops being evictable. Set on the **dispatch** context only —
-            # a wire-shape verification has no pathway to bind with.
-            promote_cached_marker=self.promote_cached_marker,
         )
         verification = verify_request_integrity(
             envelope,
@@ -6480,6 +6688,35 @@ class Peer:
         granter_frame = granter_frame_peer_id(
             capability_data, self.peer_id, resolve_identity
         )
+        if granter_frame is None:
+            # ⛔ **A-41 (rev 10): a granter that does not derive REFUSES the
+            # request.** It used to fall back to this peer's frame, and that
+            # fallback is the fail-open the clause names — a foreign grant's
+            # bare `*` framed here covers OUR namespace. Carriage persists
+            # nothing since revision 9, so the only place a foreign granter's
+            # identity exists is this request's `included`; a request that
+            # presents a foreign capability and not its granter is a request
+            # whose authority cannot be framed, and the answer to that is a
+            # refusal, not a guess.
+            msg = (
+                "the presented capability's granter does not resolve from "
+                "this request's view or the store, so its resource patterns "
+                "cannot be framed (§PR-8, S-10 rev 10): present the "
+                "granter's `system/peer` with the capability"
+            )
+            logger.warning("[dispatch] granter frame unresolvable: %s", msg)
+            marker_hash = self._bind_chain_rejected_marker(
+                bounds=bounds, request_id=request_id, message=msg,
+                requesting_peer_id=conn_state.session.remote_peer_id,
+                attempted_uri=path,
+            )
+            response = _forbidden_with_rejected_marker(
+                request_id, msg, marker_hash,
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
 
         # §6.5 ingestion, rev 9 — **carriage persists nothing, for every
         # caller.** Everything this envelope's `included` carries stays
@@ -6494,11 +6731,28 @@ class Peer:
         # quota. Both are withdrawn (§15): *"carrying is not an effect."*
         self.ingest_inbound_execute(envelope)
 
-        # ⭐ **K-35's seam rule, and it is the only place a chain's root is
-        # still read.** Revision 9 keeps revision 7's rule — a seam operation
+        # ⭐ **K-35's seam rule, and revision 10 changed what it reads.**
+        #
+        # The rule is revision 7's and survives verbatim — a seam operation
         # is authorized by a capability covering `system/validate/*`, which
-        # neither the floor (§4.4) nor the `default` entry may cover — and
-        # computing it only for a seam path is the shape rev 9 allows: the
+        # neither the floor (§4.4) nor the `default` entry may cover — but
+        # revision 10 deletes the clause that said *"a caller the operator
+        # did not choose"* (A-33, rust's `ARCH-R9-1`), because revision 9 had
+        # already withdrawn the concept of *chosen*. **This seat built the
+        # rule as a lookup against the policy table**
+        # (`chain_root_named_by_configuration`), which is precisely the
+        # private copy of *chosen* the ruling orders deleted at every seat.
+        #
+        # What replaces it reads the **token** and nothing else: the chain's
+        # ROOT must hold a grant entry whose handler include sits under
+        # `system/validate/`. A wildcard does not count, and only the root
+        # counts — a holder of a `*` floor token can mint itself a child
+        # naming a seam, so a child's grants say nothing about what the
+        # operator issued. See `root_grant_names_the_seams` for the two
+        # readings go withdrew before this one, and for the ask still open
+        # with arch.
+        #
+        # Computing it only for a seam path is the shape rev 9 allows: the
         # chain walk used to run on **every** request because ingestion
         # needed it too, and ingestion no longer asks.
         seam_caller_is_configured = False
@@ -6507,7 +6761,7 @@ class Peer:
             and verification.capability_entity is not None
         ):
             from entity_core.capability.record_lifetime import (
-                chain_root_named_by_configuration,
+                root_grant_names_the_seams,
             )
 
             envelope_included = {
@@ -6523,13 +6777,8 @@ class Peer:
                 stored = self.content_store.get(bytes(h))
                 return stored.to_dict() if stored is not None else None
 
-            seam_caller_is_configured = chain_root_named_by_configuration(
-                verification.capability_entity,
-                _chain_lookup,
-                entity_tree=self.entity_tree,
-                content_store=self.content_store,
-                local_identity_hash=self._get_local_identity_hash(),
-                included=envelope_included,
+            seam_caller_is_configured = root_grant_names_the_seams(
+                verification.capability_entity, _chain_lookup,
             )
 
         # ⭐ **S-7 rev 9 — is this revoke's record lifetime known here?**
@@ -7014,7 +7263,6 @@ class Peer:
             # envelope and cannot resolve the target's chain itself.
             revoke_lifetime_known=revoke_lifetime_known,
             revoke_target_chain=revoke_target_chain,
-            marker_cache=self.marker_cache,
             caller_capability_hash=capability_hash,
             caller_capability_granter_peer_id=granter_frame,  # V7 §PR-8
             remote_identity_hash=conn_state.session.remote_identity_hash,
@@ -7498,6 +7746,7 @@ class Peer:
         # install a handler at any pattern its own grant did not name.
         if resource_targets:
             from entity_core.capability.checking import (
+                NEVER_MATCH,
                 check_resource_scope,
                 granter_frame_peer_id,
             )
@@ -7507,7 +7756,16 @@ class Peer:
                 None, self.peer_id,
                 granter_peer_id=granter_frame_peer_id(
                     caller_capability, self.peer_id, self._resolve_identity_entity,
-                ),
+                # ⚠ **The fallback is taken HERE and says so.** This is
+                # in-process sub-dispatch: the capability is one this peer
+                # minted for a handler, or one already framed at the wire
+                # boundary above, so an unresolvable granter means this peer
+                # cannot resolve its own identity. `NEVER_MATCH` keeps the
+                # refusal direction anyway — A-41's rule is that a failed
+                # resolution is never a fallback to the local frame, and a
+                # site that "knows" it is local is exactly where that gets
+                # assumed wrongly.
+                ) or NEVER_MATCH,
                 target_peer=target_peer,
             ):
                 msg = (
@@ -7596,10 +7854,18 @@ class Peer:
             caller_cap_hash = caller_cap_entity.compute_hash()
             # V7 §PR-8: resolve the caller cap's granter frame for the
             # handler-level path check (propagated unchanged across surfaces).
-            from entity_core.capability.checking import granter_frame_peer_id
+            from entity_core.capability.checking import (
+                NEVER_MATCH,
+                granter_frame_peer_id,
+            )
             caller_cap_granter_frame = granter_frame_peer_id(
                 effective_caller_capability, self.peer_id, self._resolve_identity_entity
             )
+            if caller_cap_granter_frame is None:
+                # §PR-8 / A-41: unresolvable means unframeable, and the
+                # handler-level path check must then match nothing rather
+                # than match our own namespace.
+                caller_cap_granter_frame = NEVER_MATCH
 
         # Nested dispatch propagates the effective author + caller cap unchanged.
         # V7 §3.3 v7.51: the request envelope's included reaches this handler

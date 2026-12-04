@@ -31,10 +31,225 @@ deleting the thing.**
 
 ---
 
+## SA-PY-88 — A-41's own example cannot be driven from the wire, because the chain walk needs the entity it withholds
+
+**Status:** 🟢 **Built here as ruled, and filed as a REACHABILITY note — not an objection.**
+Routed 2026-10-10.
+
+**Sections:** proposal `POST-0.8.3.25` rev 10, S-10 *Every consumer resolves a request's
+entities through the request's view* (A-41) · landed §5.2 · §PR-8.
+
+### The clause, and what we built
+
+Revision 10 adds the member that decides a **frame** rather than a lookup:
+
+> *"**Every entity means every one** (rev 10): a signer, a `system/peer`, a capability link,
+> and **a presented capability's granter where it decides the frame the capability is
+> evaluated in** (landed §5.2) — a granter that does not derive refuses the request."*
+
+Built: `granter_frame_peer_id` returns `None` for a **present** granter that does not resolve,
+and every call site refuses instead of falling back to the local frame. The absent and
+multi-valued fallbacks stay, because each is local *by construction* (nothing to frame;
+§5.5 M6 + S-11 (1)) rather than by failure.
+
+### The note: the parenthetical's own scenario is unconstructible over the wire
+
+The clause's reasoning ends *"at one seat a granter that could not be found was framed at the
+local peer, so a foreign grant covered the local namespace: fail-open."* We went to write the
+wire row for it and it **cannot fail**: verifying a presented chain checks each link's
+signature against its granter's public key, so a capability whose granter reaches neither the
+request's view nor the store is refused **as a chain**, one layer above the frame. Mutating
+the fallback back in leaves the row green.
+
+Where the fallback *was* reachable is the **store-only** resolution paths — in-process
+sub-dispatch, where a cross-peer `dispatch_capability` rooted at another peer is ordinary
+(`EXTENSION-CONTINUATION` §4.2) and the carried granter was never persisted (rev 9). So the
+rule is right and the refusal is worth building; what it is not is **check-settable**, and a
+seat that reads the clause and writes a conformance row for it will get a row that passes
+against a peer with the defect.
+
+### What we did
+
+Built the refusal at all four call sites. Pinned the predicate in a **unit** row that does go
+red on the mutation (`tests/unit/test_pr8_granter_aware_canonicalization.py`), and left the
+wire row asserting only the outcome, with its own limitation written into the docstring rather
+than left for a later reader to discover.
+
+### What upstream could rule
+
+Nothing normative is needed. If A-41 gains a check-set row, it should be driven on a
+**store-only consumer** — not on a presented chain, where the signature check gets there
+first.
+
+---
+
+## SA-PY-87 — the advertisement filter drops `operations: ["*"]` here and keeps it at go, and revision 10 made that decide who reaches the seams
+
+**Status:** 🔴 **Open — a live two-implementation divergence, newly observable. Filed
+2026-10-10, and we have moved to go's outcome by the narrower route.**
+
+**Sections:** landed §3 *advertisement discipline* · `EXTENSION-SIGNALING` §6.5 (b)
+*Contents* · proposal `POST-0.8.3.25` rev 10 §7.
+
+### The divergence
+
+The §4.4 assembly is advertisement-filtered: an entry is retained iff the peer's advertised
+served-scope **covers** it on four axes, and an uncovered entry is *"dropped, not narrowed"*.
+Both seats implement that. They differ in **what they advertise on the operations axis**:
+
+| seat | advertised operations, per handler | an entry claiming `operations: ["*"]` |
+|---|---|---|
+| `entity-core-py` | the handler's **declared** operations, from its `system/handler/interface` | **dropped** — no finite set covers `*` |
+| `entity-core-go` | `*` (`advertisedServedScope`, `core/peer/peer.go`) | **retained** |
+| `entity-core-rust` | `*` (`advertised_served_scope`, `core/peer/src/connection.rs`) | **retained** |
+
+**So this seat is the outlier, two to one**, and the cohort's de-facto answer is `*`. The spec
+says nothing. Until revision 10 the difference was invisible: it changes only which entries
+survive into a minted token, and nothing read a token's grants for anything but scope.
+
+⚠ **rust found the same class on the OTHER two axes in the same round** (its
+`ROUTING-2026-10-10-a` §4): it had spelled *unconstrained* as `resources: ["*"]`, which
+canonicalizes to *"any path in MY namespace"*, and `peers: None`, which in a parent position
+means *no cross-peer authority* — so its filter silently dropped **all four** entries the
+cohort's harness writes. Both halves are already correct here (`resources=["*", "/*/*"]`, and
+`covers_four_axes` skips the peers axis when either side names none, as go's does), checked
+against rust's grep rather than assumed. **Three seats, three different axes of the same
+mistake, and all three were invisible until a rule started reading the token.**
+
+### Why revision 10 made it matter
+
+§7 as revision 10 leaves it is read off the **token** (A-33: *"the capability rule is the
+whole rule"*). go's reading, which we matched, requires the chain's root to hold a grant entry
+naming a seam handler. **The cohort's own harness writes `operations: ["*"]`** into the policy
+entry it configures (`ensureOperatorChosen`, `namedClient`). So the same operator act reached
+the seams at go and was refused at py — not because either seat built §7 differently, but
+because one of them dropped the entry before the rule could see it.
+
+This is also the shape go hit from its own side and reported: a single `system/validate/*`
+entry *"was never in its token"*, dropped on the **handlers** axis, *"and nobody saw it"*
+because the withdrawn lookup stood in for the grants.
+
+### What we did
+
+Carved out a universal **operations** claim, exactly as this module already carves out a
+universal **handlers** claim and for the same argument: no finite declared set can express
+`*`, *"drop, not narrow"* then deletes the most natural spelling an operator can write, and
+retaining it closes no divergence — a `*` operations grant dispatched at an operation the
+handler does not serve answers **501 `unsupported_operation`**, §3.3's own row, which a caller
+can tell from the 404 this filter exists to prevent.
+
+⚠ **Deliberately narrower than go's route.** We still drop a claim that names *one* operation
+the handler does not serve; go retains it. So the cohort now agrees on the case it drives and
+still differs on the case it does not.
+`tests/unit/test_advertisement_filter.py` holds both halves.
+
+### What upstream could rule
+
+1. **Say what a peer advertises on the operations axis** — the handler's declared operations,
+   or `*`. One sentence in §3 or in `EXTENSION-SIGNALING` §6.5 (b)'s *Contents*, and the
+   cohort stops having two answers.
+2. **Or rule the carve-out directly**: a universal claim on an axis no finite advertisement
+   can cover is retained, and the mismatch surfaces at dispatch with its own status.
+   This is the same disposition `entity-core-go` filed for the handlers axis and we seconded;
+   making it a rule about *axes* rather than about *handlers* closes both at once.
+
+---
+
+## SA-PY-86 — §7's seam rule has three mechanisms and no text, and two of them cost something the text does not mention
+
+**Status:** 🟡 **Open — seconds go's ask A-R10-1 with our own measurement, and adds the two
+costs we paid building it. Filed 2026-10-10.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 10, §7 *The declared seams* · §16.2 A-33 ·
+landed §4.4 · `GUIDE-CONFORMANCE` §7a.
+
+### The gap go named, restated from this seat
+
+> *"A seam operation is authorized by a capability covering `system/validate/*`, which neither
+> the floor (§4.4) nor the `default` entry may cover … The capability rule is the whole rule."*
+
+A conformance peer runs open-access, so the floor is effectively `*`, and `*` covers every
+handler — the seams included. **So the rule needs a mechanism, and the text names none.** go
+enumerated three, withdrew two, and asked arch to rule (A-R10-1). We agree with its reading
+(c) — the chain's **root** must hold a grant entry whose handler include sits under
+`system/validate/`, a wildcard not counting — and we built it, because it is the only one of
+the three that asks nothing of any delegator, and because a cohort split on an unruled reading
+costs every seat a red row and buys nothing.
+
+We can also confirm go's reason for withdrawing (a), from our own notes rather than from its
+report: this repo had already recorded *"enforced at dispatch, never at the mint"* for the
+exclude-in-the-floor shape, after go broke its continuation chains on it (`-08-b` §4.4).
+
+### ⛔ And reading (c) as stated is OPEN, which rust found before we had shipped it
+
+`entity-core-rust`'s `ROUTING-2026-10-10-a` §3: **`system/capability:request` mints a root.**
+§6.2 mints `parent: null` from the caller's **own requested grants**, validated as an
+attenuation of the caller's capability — and on the posture the seams run in (conformance
+mode, open access, floor effectively `*`), a requested scope of `system/validate/clock` **is**
+an attenuation of `*`. So a stranger handshakes, asks the peer to mint it a root naming the
+seam, and the dispatch check admits it. What that buys is not a read: `elapse` then `discard`
+raise `R` past every deadline, *"after which the peer mints and signs nothing."*
+
+**It is live at go at `5bd856f`** (its `WithoutSeamNames` is at the handshake mint only) and it
+was live here the moment we built (c). We built rust's remedy verbatim — *"a root this peer
+mints names a seam only for a key an exact-match policy entry names"* — because a cohort split
+on an unruled reading costs every seat a red row, and because the lookup sits at the **mint**,
+where the handler already consults the policy table twice, so dispatch still reads the token
+alone. Driven and mutation-checked at
+`tests/integration/test_the_declared_seams.py::test_a_requested_root_cannot_name_a_seam_for_an_unnamed_key`.
+
+**So the ask is not merely "rule the reading" any more: it is rule (c) WITH the mint-side
+clause.** Three seats have now independently found that (c) needs a sentence the text does not
+have, and the three of us are building the same one.
+
+### The two costs the text does not mention, and both bit us
+
+**1. The reading is unreachable while an open-access shortcut shadows the policy table.**
+`_get_grants_for_peer` answered `debug_mode` and `admin_peer_ids` with the peer's default
+grants and **returned before consulting policy** — so an exact-match entry the operator wrote
+was absent from the minted token, and a rule that reads the token then refuses *the very
+caller the operator named*. That posture is the one the cohort gate uses (`--debug`). Fixed
+here by unioning the exact-match entry onto the shortcut: an open-access shortcut may widen
+what a peer receives, it must not subtract what the operator wrote down.
+
+**2. The entry has to survive the advertisement filter**, which at this seat it did not —
+`SA-PY-87`, filed beside this one.
+
+Both are *implementation* consequences of a rule stated in terms of a token, and both are
+silent: the symptom is a 403 at a caller the operator named, with nothing in the refusal
+saying that the grant it is looking for was dropped two layers earlier.
+
+### What we did
+
+Built reading (c) (`root_grant_names_the_seams`) and its mint-side half
+(`without_seam_names`), deleted `chain_root_named_by_configuration` — the private copy of
+*chosen* A-33 orders removed — and updated **every harness in this tree** to name each seam
+handler, which is the same edit go made to its own.
+
+### What upstream could rule
+
+1. **Rule the reading in one sentence in §7**, as go asks and as rust re-asks with the clause
+   it is missing, so three seats build the same thing. If it is (c): *"a seam operation is
+   admitted only when the chain's root carries a grant entry whose handler include sits under
+   `system/validate/`; a wildcard include does not name the seams; and **a root this peer
+   mints names a seam only for a key an exact-match policy entry names** — the floor, the
+   `default` entry, and a requested scope from any other key have seam names removed at the
+   mint."*
+2. **And say the quiet part**: that the rule is evaluated against the token, so a peer whose
+   grant assembly drops or shadows the operator's entry will refuse a caller the operator
+   named. That is the sentence that would have saved both seats a build.
+
+---
+
 ## SA-PY-85 — S-0's own test, applied literally, unseats rules revision 9 keeps as MUST
 
-**Status:** 🟡 **Open — filed 2026-10-09. Not an objection: the operator has already ruled
-on how the paragraph is meant, and this is the evidence for the rewording, with candidates.**
+**Status:** 🟢 **RULED 2026-10-09 (revision 10, A-31/A-38/A-39) — taken, including both
+candidates.** S-0's paragraph is restated as an **informative design principle**; *"observable"*
+is judged against the specification and never against what any implementation has built (the
+contingency clause this entry asked for); S-5's *shares its records* becomes the property
+(*at most once at the identity*) with the means as a note; §7's *disposable state* becomes a
+note. The whole-core classification produces *"candidates to restate, never a deletion list"*.
+Text only — nothing to build.
 
 **Sections:** proposal `POST-0.8.3.25` rev 9, §0.4 S-0 *What the core requires, and what it
 leaves to the peer* · §15.2 · S-5 *The bounds* · §7 *The declared seams*.
@@ -99,8 +314,11 @@ this seat — see `tests/unit/test_rev6_rev7_the_rest.py`'s *carried but not bui
 
 ## SA-PY-84 — revision 9 makes S-7 depend on S-6, and §5's build order puts S-6 last
 
-**Status:** 🟡 **Open — filed 2026-10-09. A build-order defect, not a design one: the
-dependency is new in revision 9 and §5 was written before it existed.**
+**Status:** 🟢 **RULED 2026-10-09 (revision 10, A-37) — taken, and built at `360e796`.**
+§5's build order now reads *"S-6 builds with S-7"*, with the interim stated: *"a seat that has
+built S-7 and not S-6 is conformant in the interim, and its clients' remedy is to reconnect."*
+We were that seat for one revision; `connect:renew` exists here now
+(`tests/integration/test_s6_connect_renew.py`).
 
 **Sections:** proposal `POST-0.8.3.25` rev 9, S-7 *Every capability the handshake or
 `connect:renew` mints carries `expires_at`* · S-6 · §5 *Build order*.
@@ -157,8 +375,11 @@ coverage.
 
 ## SA-PY-83 — `revocation_never_refused_for_budget` pins a count S-0 assigns to the operator
 
-**Status:** 🟡 **Open — filed 2026-10-09. Small, and it is a consistency defect between two
-things revision 9 landed in the same revision.**
+**Status:** 🟢 **RULED 2026-10-09 (revision 10, A-36) — taken.** K-23's arm now asserts that
+no revocation-specific limit sits below the peer's declared §4.10 write bounds, with those
+bounds declared above *N* (*N* = 1,100 by default), rather than pinning a count. Nothing to
+build here: the arm measures a peer that has no revocation-specific limit, which is what this
+seat has.
 
 **Sections:** proposal `POST-0.8.3.25` rev 9, §0.4 S-0 (*"**The values of bounds** are the
 operator's"*) · §7 K-23's revision-9 arm · S-5 *The bounds* (K-20).
@@ -207,10 +428,15 @@ a seat-specific red than after.
 
 ## SA-PY-82 — the cache tier for an unresolvable revoke is defeasible by a third party, and S-7 is missing the sentence S-9 has
 
-**Status:** 🔴 **Open — filed 2026-10-09 while building revision 9. A fail-open with a cheap
-path, found by driving arch's own §15.4 risk rather than reasoning about it. Closed locally
-(`entity_core.capability.revocation.is_revoked` → `Peer.promote_cached_marker`) and the local
-fix is what we propose.**
+**Status:** 🟢 **RULED 2026-10-09 (revision 10, A-32) — the defect is upheld and our remedy
+is NOT the one taken. Built at `360e796`.** Arch withdrew the cache rather than promoting it:
+*"a bounded store of records that may still matter cannot be made safe by promotion"* —
+promotion closes the window only **after** the first use, and a flood between the revoke and
+that use still evicts the record. ⚠ **And our own end-to-end row drove *revoke, use, flood*
+and never *revoke, flood, use***, which is why the fix looked complete. An unresolvable
+revoke is now `404 target_unresolved`; `MarkerCache`, the promotion and
+`revoke-result.cached` are deleted here. **The most useful filing we have made, and the
+remedy we proposed was wrong in a way our own test could not see.**
 
 **Sections:** proposal `POST-0.8.3.25` rev 9, S-7 *Every revocation record lives as long as
 what it cancels* (the cached arm) · S-7 *A revocation is never refused for want of a budget*

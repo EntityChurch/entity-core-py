@@ -73,23 +73,53 @@ def make_operator_chosen(peer, keypair: Keypair) -> None:
     say who the operator picked, which is what go's own harness does
     (`ensureOperatorChosen`) before its seam rows.
 
+    ⛔ **And since core rev 10 the entry must NAME the seams** (A-33): the
+    clause *"a caller the operator did not choose"* is deleted with the
+    concept of *chosen*, so the gate no longer asks whether configuration
+    names the caller — it reads the caller's chain **root** for a grant entry
+    whose handler include sits under `system/validate/`. A wildcard does not
+    count, which is why the entries below are one per seam handler, by name.
+    go's harness took the same edit, and so did its advertisement
+    assumptions: a single `system/validate/*` entry is dropped from the
+    minted token, because the advertised served-scope lists each registered
+    handler by its own pattern.
+
     Written through `emit_pathway` rather than over the wire because that is
     what an *operator* act is — no capability is presented, and the entry is
     the thing that confers one.
     """
     from entity_core.storage.emit import EmitContext
+    from entity_handlers import (
+        DISPATCH_OUTBOUND_HANDLER_PATTERN,
+        ECHO_HANDLER_PATTERN,
+        VALIDATE_CLOCK_HANDLER_PATTERN,
+        VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
+    )
 
     identity_hash = create_identity_entity(keypair).compute_hash()
+    grants = [
+        Grant.create(
+            handlers=["*"], resources=["*", "/*/*"], operations=["*"],
+            peers=["*"],
+        ).to_dict(),
+    ]
+    grants.extend(
+        Grant.create(
+            handlers=[pattern], resources=["*", "/*/*"], operations=["*"],
+            peers=["*"],
+        ).to_dict()
+        for pattern in (
+            ECHO_HANDLER_PATTERN,
+            DISPATCH_OUTBOUND_HANDLER_PATTERN,
+            VALIDATE_CLOCK_HANDLER_PATTERN,
+            VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
+        )
+    )
     entry = Entity(
         type="system/capability/policy-entry",
         data={
             "peer_pattern": identity_hash.hex(),
-            "grants": [
-                Grant.create(
-                    handlers=["*"], resources=["*", "/*/*"], operations=["*"],
-                    peers=["*"],
-                ).to_dict(),
-            ],
+            "grants": grants,
         },
     )
     peer.emit_pathway.emit(

@@ -131,7 +131,7 @@ def granter_frame_peer_id(
     capability_data: dict[str, Any],
     local_peer_id: str,
     resolve_identity: Callable[[bytes], dict[str, Any] | None],
-) -> str:
+) -> str | None:
     """V7 §PR-8: the canonicalization frame for a capability's *own* RESOURCE
     patterns is the **granter's** peer_id, not the verifier's local peer_id.
 
@@ -146,30 +146,53 @@ def granter_frame_peer_id(
     cap over a cross-peer surface — an authz under-enforcement (V2(a)).
 
     Resolves the granter identity via ``resolve_identity(granter_hash)`` and
-    derives its wire peer_id. Falls back to ``local_peer_id`` when the granter
-    is absent, multi-valued (multi-sig caps are root-only and root MUST be the
-    local peer, so the frame is local by construction), or unresolvable — each
-    of which collapses to the correct self-issued frame.
+    derives its wire peer_id.
+
+    ⛔ **A granter that is PRESENT and does not derive returns ``None``, and
+    the caller must refuse** (A-41, rev 10). This function used to fall back
+    to ``local_peer_id`` in that case, on the argument that every fallback
+    *"collapses to the correct self-issued frame"*. That argument holds for
+    an **absent** or **multi-valued** granter and is false for an
+    unresolvable one, which is the fail-open the clause names: *"a
+    resolution that fails there is a refusal, never a fallback to the local
+    peer, a default frame, or anything else … at one seat a granter that
+    could not be found was framed at the local peer, so a foreign grant
+    covered the local namespace."* Revision 9 made it reachable — carriage
+    persists nothing, so a foreign granter's identity exists only in the
+    request's `included`, and a consumer that reads the store alone finds
+    nothing and then frames a foreign `*` on **our** namespace.
+
+    The two fallbacks that remain are kept because each is a frame that is
+    local **by construction**, not by failure:
+
+    * **absent** — no granter field at all: nothing to frame but ourselves;
+    * **multi-valued** — §5.5 M6 makes a multi-granter root valid only where
+      this peer signed it, and S-11 (1) lets this peer sign only a group it
+      holds, so the frame is local.
 
     Args:
         capability_data: The ``data`` field of the capability whose grant
             resource patterns are being matched.
-        local_peer_id: The verifier's local peer ID (the fallback frame).
+        local_peer_id: The verifier's local peer ID — the frame for the two
+            by-construction cases above, and **not** a failure fallback.
         resolve_identity: Callable mapping a granter identity hash to that
             identity entity (a dict carrying ``data.public_key``), or None.
+            For a request, it MUST read the request's view before the store.
 
     Returns:
-        The granter's peer_id, or ``local_peer_id`` when unresolvable.
+        The granter's peer_id; ``local_peer_id`` when the granter is absent
+        or multi-valued; ``None`` when a present single granter does not
+        resolve or does not derive — **refuse the request**.
     """
     granter = capability_data.get("granter")
     if not isinstance(granter, (bytes, bytearray)):
         return local_peer_id
     id_ent = resolve_identity(bytes(granter))
     if not id_ent:
-        return local_peer_id
+        return None
     from entity_core.crypto.identity import peer_id_from_identity_entity
 
-    return peer_id_from_identity_entity(id_ent) or local_peer_id
+    return peer_id_from_identity_entity(id_ent) or None
 
 
 def normalize(uri: str) -> str:

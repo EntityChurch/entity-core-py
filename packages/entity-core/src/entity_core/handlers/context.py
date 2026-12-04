@@ -169,8 +169,9 @@ class HandlerContext:
     #: always presents it, case (a) presents it or the store holds it — or
     #: this peer authored the revoke. Otherwise the record's lifetime is
     #: unknown, and a record of unknown lifetime is a record that never
-    #: expires, so it is held in :attr:`marker_cache` and answered `200`
-    #: with ``cached: true``.
+    #: expires, so the revoke is **refused `404 target_unresolved`**
+    #: (rev 10; revision 9 held it in a bounded cache and answered `200`
+    #: with ``cached: true``, which we filed as fail-open — `SA-PY-82`).
     #:
     #: ⛔ **This replaced `case_b_chosen` and `case_b_charged_to`**, and the
     #: replacement is the whole of revision 9's move: the question stopped
@@ -194,10 +195,6 @@ class HandlerContext:
     #: earliest** (S-7) and resolving it a second time is how the two
     #: answers drift apart.
     revoke_target_chain: list[dict[str, Any]] | None = None
-    #: S-7's bounded marker cache — where a revoke of unknown lifetime is
-    #: held. The same object the dispatcher reads through `is_revoked`, so a
-    #: cached revoke still refuses the link it cancels.
-    marker_cache: Any = None
     # PROPOSAL-CONTINUATION-STANDING-MODEL §3 (arch ruling 2026-07-18, MUST) —
     # the explicit reactive-trigger marker. Set True by a *delivery mechanism*
     # (the inbox route, a subscription poke) on the ONE advance it initiates as

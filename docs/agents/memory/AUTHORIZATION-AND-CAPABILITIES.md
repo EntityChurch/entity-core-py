@@ -10,29 +10,81 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
-- ⭐⭐⭐ **A BOUNDED CACHE WHOSE ENTRY CONDITION IS ONE PARTY'S VIEW, AND WHOSE EVICTION ANY
-  OTHER PARTY CAN DRIVE, IS A FAIL-OPEN WHATEVER THE CACHE IS FOR.**
-  *2026-10-09, core post-`0.8.3.25` rev 9 S-7, filed as `SA-PY-82`. Enforcement point:
-  `Peer.promote_cached_marker`, called from `capability/revocation.py::is_revoked`, driven by
-  `tests/integration/test_s7_durable_write_bound.py::test_a_cached_record_is_promoted_when_
-  its_targets_chain_resolves` (mutation-checked).*
-  Revision 9 holds a revoke whose target **the revoker** cannot resolve to a chain rooted here
-  in a bounded LRU, answered `200 cached: true`. **The holder's view is not the revoker's**: a
-  holder presents the whole chain, because that is how it gets authorized. So a token is
-  unresolvable at revoke time and resolvable at use time, and the record that cancels it is
-  evictable while the authority is live. Add the rule the same revision upholds — *"a
-  revocation is **never refused** for want of a budget"* — and any floor-only identity sends
-  `declared_size` revokes of hashes that resolve to nothing, evicts the operator's genuine
-  record, and the revoked token **is honoured again**.
+- ⭐⭐⭐ **A BOUNDED STORE OF RECORDS THAT MAY STILL MATTER IS FAIL-OPEN BY CONSTRUCTION, AND
+  PROMOTING AN ENTRY ON FIRST USE NARROWS THE WINDOW WITHOUT CLOSING IT.**
+  *2026-10-09, core post-`0.8.3.25` rev 9 S-7, filed as `SA-PY-82`; **ruled 2026-10-09 as
+  A-32 and the mechanism was withdrawn, not patched** (rev 10). Enforcement point: there is no
+  cache — `MarkerCache`, `Peer.promote_cached_marker` and `revoke-result.cached` are deleted,
+  an unresolvable revoke is `404 target_unresolved`, and
+  `tests/integration/test_s7_durable_write_bound.py::test_an_unresolvable_revoke_records_
+  nothing_then_the_chain_binds` drives the replacement end to end.*
+  Revision 9 held a revoke whose target **the revoker** could not resolve to a chain rooted
+  here in a bounded LRU, answered `200 cached: true`. **The holder's view is not the
+  revoker's**: a holder presents the whole chain, because that is how it gets authorized. So a
+  token was unresolvable at revoke time and resolvable at use time, and the record that
+  cancels it was evictable while the authority was live. Add the rule the same revision
+  upholds — *"a revocation is **never refused** for want of a budget"* — and any identity able
+  to reach case (a) sends `declared_size` revokes of hashes that resolve to nothing, evicts
+  the operator's genuine record, and the revoked token **is honoured again**.
   ⭐ **The tell was an asymmetry between two sections, not a symptom.** S-9's cache has a
-  promotion rule (*"bound if the key gains authority while cached"*); S-7's does not. Two
+  promotion rule (*"bound if the key gains authority while cached"*); S-7's did not. Two
   caches, one sentence, and the missing one is the hole. **When a design has two instances of
   the same structure, diff them** — the rule that appears once is either redundant there or
   missing here.
-  ⚠ Arch had flagged this very tier as *"where revision 9 could be wrong"* and read the
-  exposure as *"honest"*. It is honest about what the **revoker** gets; it is silent about
-  what a **third party** can do to it. go reached the same tier from its own side (R9-6) and
-  judged it acceptable on an instance where no third party appears.
+  ⛔ **AND THE REMEDY WE PROPOSED — PROMOTION — WAS WRONG, IN A WAY OUR OWN ROW COULD NOT
+  SEE.** Binding the record the moment the walk resolves the link it names closes the window
+  **after** the first use; a flood *between* the revoke and that use still evicts it. Our
+  end-to-end row drove **revoke → use → flood** and never **revoke → flood → use**, so it was
+  green on a fix that was half a fix. Arch upheld the defect and deleted the tier: *"a bounded
+  store of records that may still matter cannot be made safe by promotion."*
+  **The generalization, and it is the one to carry:** when you are about to make an evictable
+  store safe, the question is not *when do I promote an entry* but *why is anything evictable
+  here at all*. A record whose lifetime cannot be known is written on this peer's own decision
+  or **refused** — and a refusal tells the counterparty more than a `200` it may later
+  discover was forgotten.
+
+- ⭐⭐ **A RULE STATED ABOUT A TOKEN IS UNENFORCEABLE IF YOUR GRANT ASSEMBLY NEVER PUT THE
+  OPERATOR'S ENTRY IN THE TOKEN — AND AN OPEN-ACCESS SHORTCUT THAT *RETURNS* INSTEAD OF
+  *UNIONING* IS EXACTLY THAT.**
+  *2026-10-10, core rev 10 §7 (A-33), filed as `SA-PY-86`. Enforcement point:
+  `Peer._get_grants_for_peer` unions `_read_exact_policy_grants_for` onto the `debug_mode` and
+  `admin_peer_ids` branches, driven by
+  `tests/integration/test_the_declared_seams.py::test_an_open_access_shortcut_does_not_shadow_
+  the_operators_entry`.*
+  `_get_grants_for_peer` answered `debug_mode` / `admin_peer_ids` with the peer's default
+  grants and **returned before consulting the policy table**. That reads as a widening —
+  *"give this peer everything"* — and it is also a **subtraction**: the operator's exact-match
+  entry never reaches the minted token. Harmless while every rule read the policy *tree*;
+  fatal the moment a rule reads the **token**, which is what revision 10's seam rule does. The
+  symptom is a `403` at a caller the operator explicitly named, on the one posture a
+  conformance run uses (`--debug`), with nothing in the refusal saying the grant it wanted was
+  dropped two layers earlier.
+  ⚠ **go hit the mirror of it**: its harness's single `system/validate/*` entry was dropped
+  from its token by the **advertisement filter**, and *"nobody saw it"* because the lookup the
+  ruling withdrew had been standing in for the grants. Two seats, two layers, one shape.
+  **An open-access shortcut may widen what a peer receives; it must never subtract what the
+  operator wrote down.** And when a ruling moves a predicate from *"look it up"* to *"read the
+  token"*, re-ask every step between the operator's act and the token.
+
+- ⭐⭐ **A FALLBACK IN A PREDICATE THAT DERIVES AN AUTHORIZATION *FRAME* IS A WIDENING, NOT A
+  DEFAULT — AND "IT COLLAPSES TO THE SELF-ISSUED CASE" IS TRUE OF SOME LIMBS AND FALSE OF THE
+  ONE THAT MATTERS.**
+  *2026-10-10, core rev 10 S-10 (A-41), filed as `SA-PY-88`. Enforcement point:
+  `capability/checking.py::granter_frame_peer_id` returns `None` for a present-but-
+  unresolvable granter and every call site refuses; pinned by
+  `tests/unit/test_pr8_granter_aware_canonicalization.py::TestGranterFramePeerId::test_an_
+  unresolvable_granter_is_none_and_the_caller_refuses`.*
+  §PR-8 frames a capability's bare `*` resource patterns on **its granter's** namespace. The
+  predicate had three fallbacks to `local_peer_id` under one comment saying each *"collapses
+  to the correct self-issued frame"*. Two of them do — an **absent** granter has nothing else
+  to frame, and a **multi-valued** one is local by construction (§5.5 M6 + S-11 (1)). The
+  third, *present and unresolvable*, is a **foreign** grant whose namespace we cannot name,
+  and framing it locally means a foreign `*` covers our whole tree. Revision 9 made it
+  reachable: carriage persists nothing, so a foreign granter's identity exists only in the
+  request's `included`, and a consumer reading the store alone finds nothing.
+  **Read a multi-limb fallback limb by limb.** One sentence covering three cases is where the
+  one that is wrong hides — and the comment asserting they are all the same is the
+  highest-value line in the file to test against.
 
 - ⭐⭐ **AN IDEMPOTENT MINT PLUS CONTENT ADDRESSING PLUS A MILLISECOND STAMP MEANS A FRESH
   TOKEN CAN BE BORN REVOKED — AND REUSE CAN HAND BACK ONE THAT ALREADY IS.**

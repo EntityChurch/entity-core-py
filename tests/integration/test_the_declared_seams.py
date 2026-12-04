@@ -54,24 +54,55 @@ _ALL_SEAM_PATTERNS = (
 )
 
 
-def _make_operator_chosen(peer, keypair: Keypair) -> None:
-    """An exact-match policy entry with non-empty grants — the operator's act.
+def _make_operator_chosen(peer, keypair: Keypair, *, name_seams: bool = True) -> None:
+    """An exact-match policy entry — the operator's act — **naming the seams**.
 
     Written straight onto the tree, because that is what *operator* means
     here: no capability is presented, and the entry is the thing that confers
     one.
+
+    ⛔ **`*` is no longer enough, and that is revision 10's doing.** Until
+    revision 9 the seam gate asked whether this peer's configuration named
+    the caller's chain root — the private copy of *chosen* that A-33 orders
+    deleted — so a wildcard entry sufficed because the *entry's existence*
+    was the predicate. Revision 10 reads the **token**: the root must hold a
+    grant entry whose handler include sits under `system/validate/`, and a
+    wildcard does not count. Every harness in the cohort needed this edit —
+    go's wrote a single `system/validate/*` entry that its own advertisement
+    filter then dropped from the token, and *"nobody saw it"* because the old
+    lookup stood in for the grants.
+
+    ``name_seams=False`` writes the old wildcard-only entry, which is how the
+    row below shows that the entry's existence is no longer the predicate.
     """
     identity_hash = create_identity_entity(keypair).compute_hash()
+    grants = [
+        Grant.create(
+            handlers=["*"], resources=["*", "/*/*"],
+            operations=["*"], peers=["*"],
+        ).to_dict(),
+    ]
+    if name_seams:
+        # One entry per seam handler, by name. A handshake mint keeps only
+        # the entries the peer's advertised served-scope covers, and it
+        # advertises each registered handler by its pattern — so a single
+        # `system/validate/*` entry is dropped from the token, which is the
+        # trap go reported from its own harness.
+        for pattern in (
+            VALIDATE_CLOCK_HANDLER_PATTERN,
+            VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
+        ):
+            grants.append(
+                Grant.create(
+                    handlers=[pattern], resources=["*", "/*/*"],
+                    operations=["*"], peers=["*"],
+                ).to_dict(),
+            )
     entry = Entity(
         type="system/capability/policy-entry",
         data={
             "peer_pattern": identity_hash.hex(),
-            "grants": [
-                Grant.create(
-                    handlers=["*"], resources=["*", "/*/*"],
-                    operations=["*"], peers=["*"],
-                ).to_dict(),
-            ],
+            "grants": grants,
         },
     )
     peer.emit_pathway.emit(
@@ -476,3 +507,142 @@ async def test_the_seams_are_absent_without_the_opt_in():
             f"{pattern} is present without the --validate opt-in"
         )
     assert not peer._conformance_seams_loaded()
+
+
+@pytest.mark.asyncio
+async def test_an_open_access_shortcut_does_not_shadow_the_operators_entry(
+    seams_on,
+):
+    """⛔ **The half that makes revision 10's seam rule reachable at all.**
+
+    `_get_grants_for_peer` answers `debug_mode` and `admin_peer_ids` with
+    `default_grants` and **returns before it consults the policy table**. So
+    an exact-match entry the operator wrote was absent from the minted
+    token — and a seam rule that reads the token then refuses the very caller
+    the operator named. That posture is not hypothetical: the cohort gate
+    starts this peer with `--debug`.
+
+    go hit the mirror of this from its own side — its harness's single
+    `system/validate/*` entry was dropped from its token by the advertisement
+    filter, and *"nobody saw it"* because the withdrawn lookup stood in for
+    the grants.
+
+    So: an open-access shortcut may **widen** what a peer receives; it must
+    not subtract what the operator wrote down. And a `*` entry is still not a
+    seam name — the wildcard half of the rule survives the union.
+    """
+    kp = Keypair.generate()
+    _make_operator_chosen(seams_on, kp)
+    identity_hash = create_identity_entity(kp).compute_hash()
+
+    assembled = seams_on.assemble_inbound_grants(kp.peer_id, identity_hash)
+    includes = [
+        tuple(g.to_dict()["handlers"]["include"]) for g in (assembled or [])
+    ]
+    assert (VALIDATE_CLOCK_HANDLER_PATTERN,) in includes, (
+        "the operator's seam-naming entry is not in the token this peer "
+        f"would mint, so the §7 rule cannot admit it: {includes}"
+    )
+
+    # The wildcard-only entry — what every harness in this tree wrote until
+    # revision 10 — reaches the token and still does not name the seams.
+    other = Keypair.generate()
+    _make_operator_chosen(seams_on, other, name_seams=False)
+    other_hash = create_identity_entity(other).compute_hash()
+    other_includes = [
+        tuple(g.to_dict()["handlers"]["include"])
+        for g in (seams_on.assemble_inbound_grants(other.peer_id, other_hash) or [])
+    ]
+    assert ("*",) in other_includes
+    assert not any(
+        inc[0].startswith("system/validate/") for inc in other_includes
+    ), other_includes
+
+
+@pytest.mark.asyncio
+async def test_a_requested_root_cannot_name_a_seam_for_an_unnamed_key(seams_on):
+    """⛔ **The hole in reading (c), found by `entity-core-rust` before we
+    shipped it** (its `ROUTING-2026-10-10-a` §3; live at go at `5bd856f`).
+
+    (c)'s argument is *"a child is a subset of its parent … only the root
+    says what the operator issued."* The step missing from it: **`request`
+    mints a root.** §6.2 mints `parent: null` from the caller's own requested
+    grants, validated as an attenuation of the caller's capability — and on
+    the posture the seams run in (conformance mode, open access, floor
+    effectively `*`), a requested scope of `system/validate/clock` **is** an
+    attenuation of `*`. So a stranger asks the peer to mint it a root naming
+    the seam, and the dispatch check admits it.
+
+    What that buys an attacker is not a read: `elapse` then `discard` raise
+    `R` past every deadline, *"after which the peer mints and signs
+    nothing"*.
+
+    The remedy is rust's, built verbatim for cohort convergence: **a root
+    this peer mints names a seam only for a key an exact-match policy entry
+    names.** The lookup is at the mint; dispatch still reads the token alone.
+
+    Three arms: the strip (a seam-only request is refused), the narrowing (a
+    mixed request mints without the seam), and the control (a named key's
+    request still mints the seam, or the rule has eaten the feature).
+    """
+    stranger = Keypair.generate()
+    conn = await Connection.connect("127.0.0.1", _PORT_ON, stranger)
+    try:
+        async def _request(handlers: list[str]):
+            return await asyncio.wait_for(
+                conn.execute(
+                    uri=f"entity://{seams_on.keypair.peer_id}/system/capability",
+                    operation="request",
+                    params={
+                        "type": "system/capability/request",
+                        "data": {"grants": [
+                            Grant.create(
+                                handlers=handlers, resources=["*", "/*/*"],
+                                operations=["*"], peers=["*"],
+                            ).to_dict(),
+                        ]},
+                    },
+                ),
+                timeout=5.0,
+            )
+
+        # Arm 1 — a seam-only request from a key no exact entry names.
+        seam_only = await _request([VALIDATE_CLOCK_HANDLER_PATTERN])
+        assert seam_only.status == 403, (
+            "the peer minted a ROOT naming the conformance seam for a key no "
+            "policy entry names: reading (c) then admits it at dispatch and "
+            f"the seams are reachable by any stranger ({seam_only.result})"
+        )
+        assert (seam_only.result["data"].get("code")
+                == "scope_exceeds_authority"), seam_only.result
+
+        # Arm 2 — a mixed request is narrowed, not refused: the caller asked
+        # for something it may have, and a 403 there would make the rule a
+        # denial of ordinary `request`.
+        mixed = await _request(["system/tree", VALIDATE_CLOCK_HANDLER_PATTERN])
+        assert mixed.status == 200, mixed.result
+        token_hash = mixed.result["data"].get("token")
+        minted = (mixed.envelope_included or {}).get(bytes(token_hash))
+        assert minted is not None, mixed.envelope_included
+        includes = [
+            inc
+            for entry in (minted["data"].get("grants") or [])
+            for inc in ((entry.get("handlers") or {}).get("include") or [])
+        ]
+        assert "system/tree" in includes, includes
+        assert not any(i.startswith("system/validate/") for i in includes), (
+            f"the minted root still names a seam: {includes}"
+        )
+
+        # Arm 3 — the control. A key the operator named by an exact-match
+        # entry may be minted a seam-naming root; without this arm the rule
+        # above passes on a peer that refuses the seams to everyone.
+        _make_operator_chosen(seams_on, stranger)
+        named = await _request([VALIDATE_CLOCK_HANDLER_PATTERN])
+        assert named.status == 200, (
+            "a key the operator named by an exact-match policy entry cannot "
+            f"be minted a root naming the seams: {named.result}"
+        )
+    finally:
+        conn.close()
+        await conn.wait_closed()

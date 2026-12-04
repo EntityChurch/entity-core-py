@@ -469,7 +469,10 @@ async def test_a_case_b_revoke_binds_with_the_chains_earliest_expiry(peer):
         assert revoke.status == 200, f"{revoke.status}: {revoke.result}"
         assert revoke.result["type"] == "system/capability/revoke-result"
         result = revoke.result["data"]
-        assert result.get("cached") is False, result
+        assert "cached" not in result, (
+            "`cached` is withdrawn with the bounded cache (rev 10): a `200` "
+            f"always means a record is bound: {result}"
+        )
         assert result.get("path"), result
         assert result.get("record"), result
 
@@ -526,20 +529,20 @@ async def test_a_case_b_revoke_binds_with_the_chains_earliest_expiry(peer):
 
 
 @pytest.mark.asyncio
-async def test_a_case_a_revoke_of_an_unresolvable_hash_is_cached_and_refuses(peer):
-    """Rev 9: a hash that resolves to no chain here → `cached: true`.
+async def test_a_case_a_revoke_of_an_unresolvable_hash_is_404(peer):
+    """Rev 10: a hash that resolves to no chain here → `404 target_unresolved`.
 
-    This is the arm that replaces the floor-rooted one, and it is the arm
-    arch asked a seat to come back about (§15.4): *"an operator tool
-    revoking a token by hash, without the chain, gets `cached: true` unless
-    the token is in the store. The remedy is to present the chain. If a real
-    tool cannot, revisit."*
+    This is the arm the bounded cache used to answer `200 cached: true` on,
+    and the arm arch asked a seat to come back about (rev 9 §15.4). We came
+    back with a flood (`SA-PY-82`); revision 10 withdrew the tier rather than
+    patching it, so the three properties are now: **refused**, **nothing
+    bound**, and the refusal says why.
 
-    The three properties are the same three, with the verdict inverted:
-    accepted, **not** bound and saying so, and **still refusing** — because
-    the cache is *"consulted wherever the marker subtree is"*, and a revoke
-    that answers `200` and cancels nothing is the shape S-7 deletes
-    `supports_revocation` for.
+    ⚠ **A `404` here is not a revocation refused for want of a budget.**
+    Nothing is recorded because nothing could be bounded, and the revoker is
+    told at once — which is strictly more than a `200` it may later discover
+    was forgotten. The remedy is to resend presenting the chain, and the row
+    below drives exactly that.
     """
     conn = await _connect()
     try:
@@ -554,28 +557,18 @@ async def test_a_case_a_revoke_of_an_unresolvable_hash_is_cached_and_refuses(pee
                 operation="revoke",
                 params={
                     "type": "system/capability/revoke-request",
-                    "data": {"token": unknown, "reason": "k23-cached"},
+                    "data": {"token": unknown, "reason": "k23-unresolvable"},
                 },
             ),
             timeout=5.0,
         )
-        assert revoke.status == 200, f"{revoke.status}: {revoke.result}"
-        result = revoke.result["data"]
-        assert result.get("cached") is True, result
-        assert "record" not in result and "path" not in result, (
-            "nothing was bound, and the result must not name a record or a "
-            f"path: {result}"
-        )
+        assert revoke.status == 404, f"{revoke.status}: {revoke.result}"
+        assert revoke.result["data"].get("code") == "target_unresolved", revoke.result
         assert peer.entity_tree.get(
             f"system/capability/revocations/{unknown.hex()}",
         ) is None, (
             "a record of unknown lifetime reached the grow-only subtree — it "
             "would be a record that never expires"
-        )
-        assert peer.marker_cache.get(unknown) is not None, (
-            "the revoke was accepted and dropped: the cache is what keeps "
-            "the link refused, and refusing to record a revocation is the "
-            "fail-open direction"
         )
     finally:
         conn.close()
@@ -583,41 +576,36 @@ async def test_a_case_a_revoke_of_an_unresolvable_hash_is_cached_and_refuses(pee
 
 
 # ---------------------------------------------------------------------------
-# OUR finding against revision 9 — the cache tier is floodable by a third party
+# OUR finding against revision 9, and what revision 10 did with it
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_a_cached_record_is_promoted_when_its_targets_chain_resolves(peer):
-    """⭐ **Revision 9 leaves a cheap fail-open, and this row is the fix.**
+async def test_an_unresolvable_revoke_records_nothing_then_the_chain_binds(peer):
+    """⭐ **Our `SA-PY-82`, as revision 10 settled it.**
 
-    S-7 sends a revoke whose target *the revoker* cannot resolve to a chain
-    rooted here into a **bounded LRU**. The holder's view is not the
-    revoker's: a holder presents the whole chain, which is how it gets
-    authorized at all. So a token can be unresolvable at revoke time and
-    fully resolvable at use time — and the record that cancels it sits in an
-    evictable cache while the authority it cancels is live.
+    Revision 9 held a revoke whose target *the revoker* could not resolve to
+    a chain rooted here in a **bounded LRU**. The holder's view is not the
+    revoker's — a holder presents the whole chain, which is how it gets
+    authorized at all — so a token was unresolvable at revoke time and fully
+    resolvable at use time, with the record that cancels it sitting in an
+    evictable cache while the authority it cancels was live. **A revoke is
+    "never refused for want of a budget"** (F-5, upheld), so any
+    authenticated identity could send `declared_size` junk revokes, evict the
+    operator's genuine record, and the revoked authority was **honoured
+    again**.
 
-    **A revoke is "never refused for want of a budget"** (F-5, upheld), so
-    any authenticated identity can send `declared_size` revokes of hashes
-    that resolve to nothing, each answered `200 cached: true`, and evict the
-    operator's genuine record. The holder then presents its chain, nothing
-    names it, and the revoked authority is **honoured again**.
+    Our remedy was promotion: bind the record the moment the walk resolves
+    the link it names. Arch upheld the defect and **withdrew the mechanism**
+    (rev 10 §16.1 (1)) — promotion closes the window only *after* the first
+    use, and a flood between the revoke and that use still evicts it. The
+    row we wrote for revision 9 drove *revoke, use, flood* and never
+    *revoke, flood, use*, which is why it looked closed.
 
-    Arch flagged the cache tier as *"where revision 9 could be wrong"*
-    (§15.4) and read it as merely *honest*. It is worse than honest: it is
-    defeasible by a third party who holds nothing.
-
-    The remedy is in revision 9's own vocabulary one section over — S-9 says
-    a cached **key** revocation is *"bound if the key gains authority while
-    cached"*, and the same sentence is simply missing for markers. Here the
-    trigger is better than "gains authority": **the chain walk that resolves
-    the link is the proof its lifetime is knowable**, and acting on it costs
-    nothing extra.
-
-    This row drives the whole thing: revoke by bare hash → cached; use the
-    token → refused **and promoted**; then flood the cache past its declared
-    size → the record is still there, because it is bound.
+    So this row drives the replacement end to end: a bare-hash revoke of a
+    link this peer has never seen → `404`, **nothing recorded**, and the link
+    **still admitted**; the same revoke presenting the chain → bound with the
+    chain's earliest `expires_at`, and the link refused.
     """
     conn = await _connect()
     try:
@@ -630,6 +618,22 @@ async def test_a_cached_record_is_promoted_when_its_targets_chain_resolves(peer)
         child_hash = child.compute_hash()
         chain = [child_sig, conn.capability, *(conn.capability_chain or [])]
         marker_path = f"system/capability/revocations/{child_hash.hex()}"
+
+        async def _use():
+            return await asyncio.wait_for(
+                conn.execute(
+                    uri=f"entity://{peer.keypair.peer_id}/system/tree",
+                    operation="get",
+                    params={
+                        "type": "primitive/any",
+                        "data": {"path": "system/type/system/peer"},
+                    },
+                    resource={"targets": ["system/type/system/peer"]},
+                    capability_override=child_dict,
+                    capability_chain_override=chain,
+                ),
+                timeout=5.0,
+            )
 
         # Revoke by **bare hash**, carrying no chain: the operator-tool case.
         # `capability` is the connection cap, so this is case (a).
@@ -644,91 +648,65 @@ async def test_a_cached_record_is_promoted_when_its_targets_chain_resolves(peer)
             ),
             timeout=5.0,
         )
-        assert revoke.status == 200, f"{revoke.status}: {revoke.result}"
-        assert revoke.result["data"].get("cached") is True, (
-            "the target resolves from the store here, so this row is not "
-            f"measuring the cache tier at all: {revoke.result['data']}"
+        assert revoke.status == 404, (
+            "a case-(a) revoke of a link never stored or presented here is "
+            f"refused, not recorded: {revoke.status} {revoke.result}"
         )
+        assert revoke.result["data"].get("code") == "target_unresolved", revoke.result
         assert peer.entity_tree.get(marker_path) is None
 
-        # Use the token. It must be refused — and the chain it presents is
-        # the proof the record's lifetime is knowable.
-        used = await asyncio.wait_for(
-            conn.execute(
-                uri=f"entity://{peer.keypair.peer_id}/system/tree",
-                operation="get",
-                params={
-                    "type": "primitive/any",
-                    "data": {"path": "system/type/system/peer"},
-                },
-                resource={"targets": ["system/type/system/peer"]},
-                capability_override=child_dict,
-                capability_chain_override=chain,
-            ),
-            timeout=5.0,
-        )
-        assert used.status == 403, (
-            f"the cached revoke did not refuse the link it cancels: "
+        # ⛔ **Nothing was recorded, so the link is still admitted** — and
+        # saying so is the point of the `404`. Under revision 9 this request
+        # was refused by a cache entry a third party could evict.
+        used = await _use()
+        assert used.status == 200, (
+            "the `404` said nothing was recorded, so the link must still be "
+            f"admitted; a refusal here means a record was written anyway: "
             f"{used.status} {used.result}"
         )
 
-        marker_hash = peer.entity_tree.get(marker_path)
-        assert marker_hash is not None, (
-            "the record is still only cached after its target's chain "
-            "resolved here — so a flood of unrelated revokes evicts it and "
-            "the revoked authority revives"
-        )
-        marker = peer.content_store.get(bytes(marker_hash))
-        assert marker is not None
-        assert marker.data.get("expires_at") is not None, (
-            "a promoted record with no expiry is PERMANENT, which is the "
-            "thing the cache tier exists to prevent: the lifetime comes from "
-            "the chain the walk just resolved"
-        )
-
-        # The flood that would have evicted it. Past the declared size by a
-        # margin, every one accepted, and the bound record is untouched.
-        for i in range(1, peer.marker_cache.declared_size + 9):
-            # From 1: the zero hash is refused `400` by its own guard, which
-            # is not a budget refusal and not what this loop is measuring.
-            junk = bytes([0x00]) + (i).to_bytes(32, "big")
-            flood = await asyncio.wait_for(
-                conn.execute(
-                    uri=f"entity://{peer.keypair.peer_id}/system/capability",
-                    operation="revoke",
-                    params={
-                        "type": "system/capability/revoke-request",
-                        "data": {"token": junk},
-                    },
-                ),
-                timeout=5.0,
-            )
-            assert flood.status == 200, (
-                "a revocation was refused for want of a budget (F-5): "
-                f"{flood.status} {flood.result}"
-            )
-
-        assert peer.entity_tree.get(marker_path) == marker_hash, (
-            "the flood displaced the record — which is the attack this row "
-            "exists for"
-        )
-        after = await asyncio.wait_for(
+        # The remedy: the same revoke, presenting the target's chain.
+        presented = await asyncio.wait_for(
             conn.execute(
-                uri=f"entity://{peer.keypair.peer_id}/system/tree",
-                operation="get",
+                uri=f"entity://{peer.keypair.peer_id}/system/capability",
+                operation="revoke",
                 params={
-                    "type": "primitive/any",
-                    "data": {"path": "system/type/system/peer"},
+                    "type": "system/capability/revoke-request",
+                    "data": {"token": child_hash, "reason": "with-chain"},
                 },
-                resource={"targets": ["system/type/system/peer"]},
-                capability_override=child_dict,
-                capability_chain_override=chain,
+                included=[child_dict, child_sig, identity],
             ),
             timeout=5.0,
         )
+        assert presented.status == 200, (
+            f"{presented.status}: {presented.result}"
+        )
+        result = presented.result["data"]
+        assert "cached" not in result, result
+        assert result.get("path") and result.get("record"), result
+
+        marker_hash = peer.entity_tree.get(marker_path)
+        assert marker_hash is not None, (
+            "the chain was presented, so the record's lifetime is known and "
+            "the marker is bound (S-7)"
+        )
+        marker = peer.content_store.get(bytes(marker_hash))
+        assert marker is not None
+        expected = min(
+            v for v in (
+                child.data.get("expires_at"),
+                conn.capability["data"].get("expires_at"),
+            ) if isinstance(v, int)
+        )
+        assert marker.data.get("expires_at") == expected, (
+            "the marker's `expires_at` is the earliest on the chain just "
+            f"presented, never permanent: {marker.data}"
+        )
+
+        after = await _use()
         assert after.status == 403, (
-            "the revoked link is honoured again after a flood of unrelated "
-            f"revokes: {after.status} {after.result}"
+            f"the bound marker did not refuse the link it cancels: "
+            f"{after.status} {after.result}"
         )
     finally:
         conn.close()

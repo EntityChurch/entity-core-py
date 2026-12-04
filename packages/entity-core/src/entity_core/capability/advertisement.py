@@ -164,6 +164,43 @@ def is_universal_handler_claim(entry: Grant) -> bool:
     return "*" in _scope_include(entry.handlers)
 
 
+def is_universal_operations_claim(entry: Grant) -> bool:
+    """Does this entry claim every operation on the handler it names?
+
+    ⭐ **The same carve-out as the handlers axis, one axis over, and it took
+    revision 10 to make the gap observable.**
+
+    This peer advertises each handler's **declared** operations (its
+    `system/handler/interface`), so no advertised entry can ever cover a
+    literal `*` — and under *"drop, not narrow"* the whole grant entry is
+    deleted. The consequence is the shape this module's own docstring warns
+    about for resources: *"an operator who WIDENS a grant … silently makes
+    it narrower."* `operations: ["*"]` is the natural way to write *"every
+    operation on this handler"*, it is what the cohort's own validator writes
+    into a policy entry, and it produced **nothing** here.
+
+    Dropping it closes no divergence, which is the test the handler carve-out
+    is argued on: a `*` operations grant dispatched at an operation the
+    handler serves works, and at one it does not answers **501
+    `unsupported_operation`** — §3.3's own row for exactly that, and a code
+    the caller can tell apart. The 404 this filter exists to prevent is the
+    *handler* axis.
+
+    ⚠ **`entity-core-go` reaches the same answer by a different route**: it
+    advertises `operations: ["*"]` per handler, so a `*` claim is covered by
+    an ordinary subset test. That is a **wider advertisement** — it also
+    retains a claim naming one operation the handler does not serve, which
+    this carve-out still drops. Two routes, one outcome for the case the
+    cohort drives, and a divergence for the case it does not; routed to go
+    and arch rather than settled here.
+
+    It is **not** carved out when the advertisement declares no operations at
+    all: a handler that names nothing callable advertises nothing, and
+    retaining a `*` claim there would re-open the axis the ruling closed.
+    """
+    return "*" in _scope_include(entry.operations)
+
+
 def covers_four_axes(
     advertised: Grant,
     entry: Grant,
@@ -183,9 +220,12 @@ def covers_four_axes(
         _scope_exclude(advertised.handlers),
     ):
         return False
-    if not _scope_covered(
+    advertised_operations = _scope_include(advertised.operations)
+    if not (
+        is_universal_operations_claim(entry) and advertised_operations
+    ) and not _scope_covered(
         _scope_include(entry.operations),
-        _scope_include(advertised.operations),
+        advertised_operations,
         _scope_exclude(advertised.operations),
     ):
         return False

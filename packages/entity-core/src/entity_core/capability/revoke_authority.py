@@ -361,20 +361,25 @@ def _withdrawal_condition_met(
     # same signature on the same root. Applying the opposite rule here was an
     # inconsistency in our code, not a reading of the text.
     #
-    # ⛔ **It is also a live two-reading divergence, and the gate scored us
+    # ⭐ **RULED, and this way** (rev 10, A-28, in go's own C-1 wording):
+    # *has itself signed* means **a signature by this peer's key over the
+    # root, verified, whether bound here or carried with the request** —
+    # *"a signature that verifies against this peer's own key can only be
+    # this peer's act, wherever the bytes travelled"* — and *holds the group*
+    # is **durable only**. That is exactly the split below, and arch adopted
+    # it after go withdrew its own T-7 advice (which had asked for the
+    # durable reading of both limbs, the opposite of what go's code did).
+    #
+    # ⛔ **It had been a live two-reading divergence, and the gate scored us
     # red on it.** Under revision 7 the peer's signature was bound by
-    # *carrying* it on the root's first use; revision 9 binds nothing carried,
-    # so a durable-only read makes the clause **unsatisfiable by any flow
-    # that does not involve this peer's own signing act** — and
+    # *carrying* it on the root's first use; revision 9 binds nothing
+    # carried, so a durable-only read made the clause **unsatisfiable by any
+    # flow that does not involve this peer's own signing act** — and
     # `multisig.withdrawal_at_threshold_kills_root` /
     # `withdrawal_with_slack_survives` have no such act: go's harness signs
-    # with the peer's on-disk key. go passes both, so go reads the carried
-    # signature. go has asked arch to reword the clause to *"its own
-    # signature on the root is bound here"* (its R9-8, **unruled**) — which
-    # is the durable reading, i.e. the opposite of what go's own code does.
-    # We match go's **behaviour** and route the contradiction, because a
-    # cross-impl divergence on an unruled point costs every seat a red row
-    # and buys nothing.
+    # with the peer's on-disk key. We matched go's **behaviour** against its
+    # own stated advice and routed the contradiction rather than building the
+    # reading that reddened two rows. **The ruling is the behaviour.**
     if signed_by_local_peer(
         entity_tree, content_store, root, local_identity_hash,
     ):

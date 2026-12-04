@@ -48,11 +48,22 @@ the walk short-circuit at a cached ancestor — which skips every descendant's
 marker, i.e. re-creates defect (1) as an optimisation. A negative cache is
 permitted only when every marker write invalidates it **synchronously**; this
 implementation keeps none, so there is nothing to invalidate.
+
+.. rubric:: Revision 10 withdrew the bounded marker cache
+
+Revisions 7 to 9 held a revoke whose target this peer could not resolve in a
+bounded LRU (``MarkerCache``), answering ``200`` with ``cached: true``. **That
+tier is gone** — this seat filed it as `SA-PY-82` and arch upheld the defect
+and withdrew the mechanism rather than patching it (rev 10 §16.2): *"a bounded
+store of records that may still matter is fail-open by construction, and a
+`200` that may later be forgotten tells the revoker less than a refusal."*
+Such a revoke is now **`404 target_unresolved`** and nothing is stored, so
+there is no second place a marker can live and no promotion to get right. See
+:func:`entity_handlers.capability` for the refusal.
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -88,75 +99,6 @@ class RevocationContext(Protocol):
 
     @property
     def entity_tree(self) -> EntityTree: ...
-
-
-#: The declared size of :class:`MarkerCache`. Declared and finite is the MUST
-#: (S-7, rev 7 R-2); the number is ours.
-DEFAULT_MARKER_CACHE_SIZE = 4096
-
-
-class MarkerCache:
-    """Case-(b) revokes on a **floor-rooted** chain — bounded, LRU (rev 7 R-2).
-
-    > *"A chain whose root is floor-minted makes no durable write: a case-(b)
-    > revoke on it is held in a bounded cache of declared size, consulted
-    > wherever the marker subtree is, and answered `200` with a result that
-    > says it was not bound."*
-
-    Revision 5 bounded case-(b) growth by the root grantee's quota, on the
-    premise that *"every chain rooted at this peer starts with a link this
-    peer granted to a grantee it chose."* **For a floor-rooted chain that
-    premise is false**: the floor and the `default` entry name no one, so the
-    root grantee is whoever authenticated, and each fresh identity got its own
-    fresh quota. Keystone found it as R-2.
-
-    ⚠ Eviction is a real, stated loss, and the sentence that bounds it is the
-    same one S-9 uses for its third tier: *"nothing is lost by that — a
-    floor-rooted link confers only what any fresh identity gets by
-    authenticating."* It is true **only** of this case, which is why the
-    tiers above must not use this class.
-    """
-
-    def __init__(self, size: int = DEFAULT_MARKER_CACHE_SIZE) -> None:
-        self._size = size
-        self._entries: OrderedDict[bytes, dict[str, Any]] = OrderedDict()
-
-    @property
-    def declared_size(self) -> int:
-        return self._size
-
-    def add(self, link_hash: bytes, record: dict[str, Any]) -> None:
-        key = bytes(link_hash)
-        self._entries[key] = record
-        self._entries.move_to_end(key)
-        while len(self._entries) > self._size:
-            self._entries.popitem(last=False)
-
-    def get(self, link_hash: bytes) -> dict[str, Any] | None:
-        key = bytes(link_hash)
-        entry = self._entries.get(key)
-        if entry is not None:
-            self._entries.move_to_end(key)
-        return entry
-
-    def discard(self, link_hash: bytes) -> dict[str, Any] | None:
-        """Drop an entry, because it has been **bound** (our rev-9 finding).
-
-        The only caller is `Peer.promote_cached_marker`, and the ordering
-        there matters: bind first, discard second. A discard-then-bind that
-        failed between the two would drop the record entirely — which is the
-        fail-open this whole promotion exists to close.
-        """
-        return self._entries.pop(bytes(link_hash), None)
-
-    def __contains__(self, link_hash: object) -> bool:
-        return (
-            isinstance(link_hash, (bytes, bytearray))
-            and bytes(link_hash) in self._entries
-        )
-
-    def __len__(self) -> int:
-        return len(self._entries)
 
 
 def capability_path_for(
@@ -219,20 +161,12 @@ class DefaultRevocationContext:
     #: floor-only key's revocation**: that is the one tier that lives in the
     #: cache alone.
     revoked_key_cache: Any = None
-    #: S-7's bounded `MarkerCache` (rev 7 R-2) — a floor-rooted chain's
-    #: case-(b) revokes, which are held rather than bound. A context without
-    #: one cannot see them, so a peer's own contexts MUST carry it: the
-    #: alternative is a `revoke` that answers `200` and cancels nothing.
-    marker_cache: Any = None
-    #: ⭐ **Our finding against revision 9** — ``(link_hash, presented) ->
-    #: bool``, called when the walk hits a **cached** record for a link whose
-    #: chain it has just resolved. The chain resolving is the proof the
-    #: record's lifetime is knowable, so the record stops needing to be
-    #: evictable; without it, any authenticated identity floods the LRU and
-    #: the revoked authority revives. See the call site in
-    #: :func:`is_revoked`. ``None`` on a bare wire-shape verification, which
-    #: has no peer behind it to bind anything.
-    promote_cached_marker: Any = None
+    #: ⚠ **There is no ``marker_cache`` member, and there is no
+    #: ``promote_cached_marker`` hook.** Revisions 7 to 9 had both; revision
+    #: 10 withdrew the tier they served (`SA-PY-82`), and a dataclass field
+    #: is exactly where a withdrawn mechanism survives its deletion — a
+    #: context still carrying one satisfies the protocol and nothing reads
+    #: it. A marker lives in the grow-only subtree or nowhere.
 
     def capability_path_for(self, cap_hash: bytes) -> str | None:
         return capability_path_for(self.entity_tree, cap_hash)
@@ -285,24 +219,16 @@ def _hash_of(link: dict[str, Any]) -> bytes | None:
         return None
 
 
-def marker_exists(
-    entity_tree: EntityTree,
-    link_hash: bytes,
-    marker_cache: Any = None,
-) -> bool:
+def marker_exists(entity_tree: EntityTree, link_hash: bytes) -> bool:
     """S-7 ``marker_exists``: is there a revocation marker for this hash?
 
-    ⭐ **The bounded cache is consulted here, beside the subtree** (rev 7
-    R-2). A floor-rooted chain's case-(b) revoke is cached rather than bound,
-    and the sentence that authorizes the cache also obliges this: it is
-    *"consulted wherever the marker subtree is."* A cache the write path
-    fills and the read path ignores is a revoke that answers `200` and
-    cancels nothing — which is the shape S-7 deletes
-    ``supports_revocation`` for.
+    **One place to look, since revision 10.** Revisions 7 to 9 consulted a
+    bounded cache beside the subtree, because a revoke whose lifetime was
+    unknown here was held rather than bound. That revoke is now refused
+    (`404 target_unresolved`), so the grow-only subtree is the whole answer
+    and there is no second store a marker can hide in.
     """
-    if entity_tree.get(f"{REVOCATIONS_ROOT}/{link_hash.hex()}") is not None:
-        return True
-    return marker_cache is not None and link_hash in marker_cache
+    return entity_tree.get(f"{REVOCATIONS_ROOT}/{link_hash.hex()}") is not None
 
 
 def is_revoked(
@@ -348,41 +274,19 @@ def is_revoked(
             return True
         visited.add(current_hash)
 
-        cache = getattr(ctx, "marker_cache", None)
-        if marker_exists(entity_tree, current_hash, cache):
-            # ⭐ **A CACHED RECORD IS PROMOTED THE MOMENT ITS TARGET'S CHAIN
-            # RESOLVES HERE — and this is OUR finding against revision 9, not
-            # something the text asks for.**
-            #
-            # S-7 sends a revoke whose target *the revoker* cannot resolve to
-            # a chain rooted here into a bounded cache. The holder's view is
-            # not the revoker's: a holder presents the whole chain, which is
-            # how it gets authorized at all. So a token can be unresolvable
-            # at revoke time and fully resolvable at use time, and the record
-            # that cancels it sits in an **evictable LRU of declared size**
-            # while the authority it cancels is live.
-            #
-            # ⛔ **That is defeasible by a third party, cheaply.** A revoke is
-            # *"never refused for want of a budget"*, so any authenticated
-            # identity can send `declared_size` revokes of hashes that
-            # resolve to nothing, each answered `200 cached: true`, and evict
-            # the operator's genuine record. The holder then presents its
-            # chain, nothing names it, and **the revoked authority is
-            # honoured again**. Arch flagged the cache tier as *"where
-            # revision 9 could be wrong"* (§15.4) and described it as merely
-            # *honest*; the flood makes it worse than honest.
-            #
-            # The remedy is already in revision 9's own vocabulary, one
-            # section over: S-9 says a cached **key** revocation is *"bound
-            # if the key gains authority while cached."* The same sentence is
-            # missing for markers, and the asymmetry is the tell. Here the
-            # triggering event is better than "gains authority": the chain
-            # walk that just resolved this link **is** the proof its lifetime
-            # is knowable, and it costs nothing extra to act on.
-            if cache is not None and cache.get(current_hash) is not None:
-                promote = getattr(ctx, "promote_cached_marker", None)
-                if callable(promote):
-                    promote(current_hash, capability)
+        # ⭐ **ONE STORE, SINCE REVISION 10 — and this seat filed the reason.**
+        #
+        # Revisions 7 to 9 held a revoke whose target *the revoker* could not
+        # resolve to a chain rooted here in a bounded LRU, and this walk
+        # promoted such a record the moment it resolved the link it named.
+        # That promotion was ours (`SA-PY-82`) and arch upheld the defect it
+        # answered — then withdrew the tier instead of keeping the fix:
+        # promotion closes the window only **after** the first use, and a
+        # flood between the revoke and that use still evicts the record. The
+        # revoke is now refused outright (`404 target_unresolved`), so the
+        # subtree is the only place a marker lives and there is nothing left
+        # to promote.
+        if marker_exists(entity_tree, current_hash):
             return True
         if any_key_revoked(current, ctx):
             return True

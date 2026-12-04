@@ -1823,19 +1823,22 @@ def type_system_capability_revoke_result() -> Entity:
 
     Landed §3.6 types `revoke`'s **input** and nothing it returns, and the
     peer decides which record a revoke writes — case (a) or case (b), a
-    marker or a withdrawal — and whom it charges. **The caller cannot
-    otherwise learn either**: a case-(b) revoker typically holds no read on
-    `system/capability/`, which is the whole point of case (b) needing no
-    capability.
+    marker or a withdrawal. **The caller cannot otherwise learn which**: a
+    case-(b) revoker typically holds no read on `system/capability/`, which
+    is the whole point of case (b) needing no capability.
 
-    * ``path`` — where the record is bound; absent when nothing was bound.
+    * ``path`` — where the record is bound. **Required** (rev 10).
     * ``record`` — the bound marker or withdrawal, also carried in the
       response's ``included`` so the caller can read its ``expires_at`` and
-      know when the record may be discarded.
-    * ``cached`` — true when the revoke was held in the bounded cache rather
-      than bound, which is what a **floor-rooted** chain gets (rev 7 R-2): a
-      chain whose root is floor-minted makes no durable write, because its
-      root grantee is whoever authenticated and the floor names no one.
+      know when the record may be discarded. **Required** (rev 10).
+
+    ⭐ **A `200` always means a record is bound, and there is no ``cached``
+    field** (rev 10). Revisions 7 to 9 had one: a revoke whose lifetime was
+    unknown here was held in a bounded cache and answered `200` with
+    `cached: true`, with `path` and `record` absent. We filed that tier as
+    fail-open (`SA-PY-82`) and revision 10 withdrew it — such a revoke is
+    `404 target_unresolved` now. **Both fields are required precisely so the
+    withdrawn answer has no shape to come back in.**
 
     A revoke whose record is already bound answers with the **existing** one:
     the record is never overwritten, so a repeat is idempotent and says so.
@@ -1845,9 +1848,8 @@ def type_system_capability_revoke_result() -> Entity:
         data={
             "name": "system/capability/revoke-result",
             "fields": {
-                "path": {"type_ref": "primitive/string", "optional": True},
-                "record": {"type_ref": "system/hash", "optional": True},
-                "cached": {"type_ref": "primitive/bool"},
+                "path": {"type_ref": "primitive/string"},
+                "record": {"type_ref": "system/hash"},
             },
         },
     )

@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-09 · public: v0.8.0 (master)_
+_Updated: 2026-10-10 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -48,6 +48,117 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
 ## Where we left off
+
+> **py built ALL of revision 10, and the cohort gate is green on SHA-256 (2026-10-10).** The
+> proposal is `entity-core-protocol` `dev` @ `111a05e`; arch's ruling is
+> `ROUTING-2026-10-09-c`, relayed as go's `ROUTING-2026-10-09-f` with go's own baseline.
+> Commits `360e796` (the revision) and `4a4cff2` (the hole rust found in it), both pushed.
+>
+> **THE CITABLE NUMBER.** `../entity-core-go/scripts/validate-complete.sh python`, check set at
+> core-go `dev` @ `5bd856f`, ports `POLL_PORT=18451 PI_PORT=18401`:
+>
+> | | |
+> |---|---|
+> | pass 1, SHA-256 | **`1754 · 1736 P · 17 W · 0 F · 1 S`**, exit **0** |
+> | passes | 0, 0b, 1, 1b, 2, 3, 4 ran and exited 0 — **seven of nine**; 5 and 6 are go-only |
+> | SHA-384 | **2 F**, the same two `peer_issued` registry-resolve rows, bisected pre-existing last round and untouched by this one. Revision 10's three rows pass on **both** formats |
+> | the one skip | the declared §3.3 total-handler row (0.8.2.8) — this peer registers a catch-all, so the 404 row is unconstructible |
+> | the three rev-10 rows | `revocation_case_a_unresolvable_404`, `revocation_unresolvable_404_then_presented_bound`, `handshake_token_lifetime_stranger_expires_named_is_the_entry_s` — all **PASS** |
+> | the warning go flagged | `type_system_capability_revoke_result_match` is **closed** (17 W, down from 18) |
+>
+> ⚠ **Quote it as "seven of nine passes ran and exited 0", never as all nine.**
+>
+> **Canonical gate `make test`: `5465 passed, 58 skipped in 127.99s`, exit 0** (was 5442/58).
+> Ruff delta **0**. ⛔ **`make check` is not green and never was** — `make lint` carries ~719
+> pre-existing tree-wide findings; `AGENTS.md` called it *"the green gate"* for months and
+> nothing could tell that failure from a real one. Corrected there.
+>
+> **What landed, item by item.**
+>
+> * ⭐ **A-32 — our own `SA-PY-82`, upheld as a defect with the remedy REFUSED.** The bounded
+>   marker cache is gone: `MarkerCache`, `Peer.promote_cached_marker`, the cache read in
+>   `is_revoked`, the mint's cache consult and `HandlerContext.marker_cache` are deleted. An
+>   unresolvable case-(a) revoke is **`404 target_unresolved`** and stores nothing;
+>   `revoke-result` loses `cached` and **requires** `path` and `record`.
+>   ⛔ **Our promotion fix was half a fix and our own row could not see it**: it drove
+>   *revoke → use → flood* and the attack is *revoke → flood → use*. The lesson is in
+>   `docs/agents/memory/TESTING-FIXTURES-AND-MUTATION.md` and the deeper one — *ask the
+>   deletion question out loud* — in `FILING-AND-ARGUING-UPSTREAM.md`. **Twice now a mechanism
+>   we patched has been deleted instead** (the quota, then this).
+> * **S-7's expiry is SCOPED (arch's own finding against revision 9).** A key no policy entry
+>   names gets the peer's declared lifetime; a key an exact-match entry names gets that
+>   entry's existing `ttl_ms`, and **none when the entry sets none**; a `default`-only key gets
+>   the lesser of `default`'s and ours. One function, `handshake_lifetime_ms`, read at the
+>   handshake, at renewal and at the §6.5 (b) reciprocal mint — *"the reciprocal mint is a
+>   handshake mint."* ⚠ **It is a lookup by key and deliberately not a read of the assembled
+>   grants**, because `_get_grants_for_peer` short-circuits on `debug_mode` before it consults
+>   policy. Plus reuse guard 0: a held token is reusable only while its lifetime still agrees
+>   with policy.
+> * **S-6 `connect:renew` exists (A-37, our `SA-PY-84`).** Established sessions only, needing
+>   neither author nor capability, minting fresh from current policy every time; `401
+>   peer_revoked` from a revoked key. The `409` before establishment needed **no new branch** —
+>   adding `renew` to `IMPLEMENTED_CONNECT_OPERATIONS` is its whole state handling, which is
+>   the payoff of the two-inventories finding from 0.8.2.4.
+> * **A-33 — the private copy of *chosen* is deleted.** `chain_root_named_by_configuration` is
+>   gone; a seam call is admitted only when the chain's **root** holds a grant entry whose
+>   handler include sits under `system/validate/`. go's reading (c), built to match while arch
+>   rules its ask A-R10-1.
+> * **A-41 — a granter that does not derive now refuses** instead of falling back to this
+>   peer's frame. ⛔ **And this one is ours twice over**: py told rust to *"add **capability**
+>   to the noun list"* (`-08-b` GO-1), rust grepped its tree, found both its framing sites
+>   fail-open and fixed them (`-10-09-a` §3) — and **we never grepped ours**, so the same shape
+>   sat here until arch ruled it. The lesson is in
+>   `docs/agents/memory/FILING-AND-ARGUING-UPSTREAM.md`: *a finding you route outward is a
+>   finding about your own tree until you have grepped for it*, and the noun **you** added is
+>   the one nobody has checked anywhere.
+> * ⛔ **AND READING (c) AS STATED IS OPEN — rust found it before we had pushed it anywhere a
+>   probe could see** (its `ROUTING-2026-10-10-a` §3, live at go at `5bd856f`).
+>   `capability:request` mints a **root** from the caller's own requested grants, and on an
+>   open-access peer `system/validate/clock` is a valid attenuation of `*` — so a stranger
+>   asks the peer to mint it a seam-naming root and the dispatch check admits it. Closed at
+>   `4a4cff2` with rust's own remedy, verbatim: **a root this peer mints names a seam only for
+>   a key an exact-match policy entry names.** Mutation-checked, and the mutation shows the
+>   hole was real here. **Three seats have now independently found that (c) needs a sentence
+>   the text does not have, and all three built the same one.**
+> * **A-23, A-28, A-34, A-35 were already built or already held**; A-28 landed in go's C-1
+>   wording, which is the behaviour we built against go's own stated advice last round and
+>   routed as a contradiction. **The ruling is the behaviour.**
+>
+> ⛔ **TWO THINGS THE SEAM RULING NEEDS THAT ITS TEXT DOES NOT MENTION, AND BOTH BIT US.**
+> §7 as revision 10 leaves it is evaluated against the **token**, so:
+> 1. **an open-access shortcut must stop SHADOWING the operator's exact-match entry** —
+>    `debug_mode`/`admin_peer_ids` returned `default_grants` *instead of* the policy table, so
+>    the operator's seam-naming entry never reached the token and the rule refused the very
+>    caller the operator named, on the one posture the gate uses (`--debug`);
+> 2. **an `operations: ["*"]` claim must survive the advertisement filter** — ours advertises
+>    each handler's *declared* operations and dropped it, while go advertises `*` and keeps it.
+>    The cohort's own harness writes `*`. Filed as `SA-PY-87`: a **live two-implementation
+>    divergence that revision 10 made observable**, closed here by the same carve-out this
+>    module already has for the handlers axis.
+>
+> Both are silent failures: the symptom is a `403` at a caller the operator named, with
+> nothing saying the grant was dropped two layers earlier. `SA-PY-86` files them with the
+> reading ask.
+>
+> **Filed this round:** `SA-PY-86` (the seam rule's missing mechanism + its two hidden costs),
+> `SA-PY-87` (the advertisement divergence), `SA-PY-88` (A-41's own example is not drivable
+> from the wire — the chain walk needs the entity it withholds, so a check-set row for it
+> would pass against a peer with the defect).
+>
+> **Answered for the record:** go's §5.3 — **py's floor does not cover `revoke`** (it is
+> `system/tree:get` on `system/type/*` + `system/handler/*`, plus `system/capability:request`).
+> Pinned by a test. The caveat worth having: it is the **floor** that grants none, and a peer
+> started `--debug` hands every connected identity `*`.
+>
+> **Not done, and named:** §4.10(h)'s handshake-rate bound is unbuilt here (S-1's
+> pre-authentication half), so *"`connect:renew` counts against it too"* has nothing to count
+> against yet. py **keeps** its S-9 key-revocation cache, which revision 10 leaves a MAY — go
+> intends to remove its own next build and asked arch to delete S-9's note; we hold until that
+> lands, and flagged the interaction (go's `peer_revocation_carried_by_another_refuses_
+> authenticate` drives a floor-only key, so removing the cache puts the weight on the chain
+> tier catching it).
+
+## Where we left off before that (2026-10-09)
 
 > **py built revision 9 (and revision 8's three sound items) on top of revisions 6 and 7, and
 > the cohort gate is green (2026-10-09).** The proposal is `entity-core-protocol` `dev` @
@@ -1700,23 +1811,41 @@ STANDING-MODEL work now on `dev`; those handoffs are the current record for it.)
 
 ## Next
 
-1. ⛔ **Re-measure the SHA-384 gate.** `HASH_TYPE=sha384 validate-complete.sh python`. The
-   last number is 45 F at `a977b8f`, bisected pre-existing, 35 of them one root (a `403` on
-   every continuation install) — and **rust now exits 0 on both formats**, which makes this
-   seat the outlier. Nothing this round touched it and nothing this round measured it.
+1. ⛔ **The two SHA-384 `peer_issued` failures are the only reds we own.** `HASH_TYPE=sha384
+   validate-complete.sh python` → `1754 · 1734 P · 17 W · 2 F · 1 S`, and both are
+   `peer_issued` registry-resolve rows (`v1_resolve_happy_path`,
+   `v5_precede_offline_identical_verify`), bisected pre-existing. Arch declined to rule on
+   them — *"py bisected them; they are py's and predate revision 9"* — so nobody else is going
+   to close them.
 2. ⛔ **S-5's record store**, which unblocks four things at once: the `(author, request_id)`
    replay records, rev 6 #9's recommended bounds, every `stale_request` emission (the
    `now`/`bound` fields are already published and nothing writes them), and **K-21's discard,
    restart and crash-loop arms** — the clock seam is built and `discard` honestly answers
    `(0, R)` because there is nothing to give up.
-3. **ML-KEM-768, clean-room from FIPS 203.** Arch ruled it allowed and said a third
+3. **§4.10(h)'s handshake rate bound**, now that `connect:renew` exists: renewal is the one
+   connect operation an established caller can repeat without limit, and it has nothing to
+   count against. It is S-1's pre-authentication-bounds half (K-26).
+4. **ML-KEM-768, clean-room from FIPS 203.** Arch ruled it allowed and said a third
    independent implementation strengthens the vector set; no ML-KEM is reachable from this
    stack at all, so it is the gate on S-1 and therefore on passes 5 and 6 ever running
    against us.
-4. **§7.8's floor mechanism** (rev 6 #11). Neither seat has it.
-5. **Hold for the three filings.** `SA-PY-80` is a security hole in the text rather than in
-   anyone's code and we deliberately did not narrow it locally; `SA-PY-79` and `SA-PY-81`
-   each want one clause.
+5. **§7.8's floor mechanism** (rev 6 #11). Neither seat has it.
+6. **Hold for the three filings** — `SA-PY-86` (rule the seam reading; go has the same ask
+   open as A-R10-1), `SA-PY-87` (the advertisement-filter divergence, which decides whether
+   one operator act reaches the seams at both seats), `SA-PY-88` (informational).
+7. ⛔ **This file publishes and is written in internal SHAs — 118 of them a public reader
+   cannot resolve.** `python3 ../entity-system-arch-tools/spec-tool/cli.py pins --root .` says
+   `299 unreachable` across 26 declared docs, 118 of them here; it was 291 before this round
+   and **we added 8 without fixing the idiom.** [ADR-0012] Am. 1 is explicit: published commits
+   are authored fresh at the release boundary, so an internal SHA in a published document
+   resolves to nothing. The tool runs in reader mode and exits 0, which is why this has grown
+   quietly for months. Two ways out, and the choice is not obvious: cite by **content digest**
+   in this file and keep the SHAs in `docs/status/` (where nothing publishes), or stop
+   declaring `docs/STATUS.md` and publish a written-for-a-stranger summary instead. **Decide
+   before the next release cut**, because `--gate` would block it today.
+8. **Watch for arch deleting S-9's cache note.** go removes its own key cache next build
+   unless arch objects; we hold ours until the text lands, then follow — and the row to watch
+   is `peer_revocation_carried_by_another_refuses_authenticate`.
 
 ## Backlog
 

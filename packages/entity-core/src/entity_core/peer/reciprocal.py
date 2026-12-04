@@ -71,6 +71,17 @@ REENTRY_GRANT_OPERATION = "reentry-grant"
 REENTRY_GRANT_REQUEST_ID = "connect-reentry-grant"
 
 #: The connect handler's URI (the frame's carriage target).
+class _Unset:
+    """Sentinel: *"the caller said nothing"*, distinct from ``None``.
+
+    ``None`` is a real lifetime under S-7 rev 10 — *no* ``expires_at``, which
+    is what a key the operator named gets — so it cannot double as *"use the
+    default"*.
+    """
+
+
+UNSET = _Unset()
+
 CONNECT_URI = "system/protocol/connect"
 
 #: How long an acceptor waits for the grant before originating anyway —
@@ -104,7 +115,7 @@ def build_reentry_grant_envelope(
     active_hash_format: int,
     *,
     now_ms: int | None = None,
-    expires_in_ms: int | None = None,
+    expires_in_ms: int | None | _Unset = UNSET,
 ) -> Envelope:
     """Mint the reciprocal capability and wrap it in its carriage frame.
 
@@ -126,13 +137,23 @@ def build_reentry_grant_envelope(
     under it, and a cap chain that crosses a format boundary cannot be
     walked.
 
-    ⭐ **This is a handshake mint, so it expires** (S-7, rev 9). Arch's §2
-    item 4 and go's §1 both say so explicitly — *"the S-4 initiator grant is
-    a handshake mint too"* — and it is the one easy to miss, because it is
-    minted at the handshake's **tail** by the dialer rather than inside
-    `authenticate` by the acceptor. A non-expiring reciprocal capability
-    would leave exactly the authority revision 9 exists to bound, reachable
-    by anyone who completes a rendezvous establishment.
+    ⭐ **This is a handshake mint, so it takes the handshake's lifetime**
+    (S-7, rev 9; scoped rev 10). Arch's §2 item 4 and go's §1 both say so
+    explicitly — *"the S-4 initiator grant is a handshake mint too"* — and it
+    is the one easy to miss, because it is minted at the handshake's **tail**
+    by the dialer rather than inside `authenticate` by the acceptor. A
+    non-expiring reciprocal capability for a stranger would leave exactly
+    the authority revision 9 exists to bound, reachable by anyone who
+    completes a rendezvous establishment.
+
+    ``expires_in_ms`` is therefore the same lookup the handshake runs
+    (:meth:`Peer.handshake_lifetime_for`), and **``None`` means no
+    ``expires_at``** — which a key the operator named is entitled to. That
+    is why the parameter has a sentinel default rather than treating ``None``
+    as *"use the peer's declared value"*: go reported its own dialer-side
+    grant using one fixed lifetime for everyone, and *"None means default"*
+    is how a caller that means *"never expires"* silently gets 24 hours, or
+    the reverse.
 
     ``now_ms`` is the minting peer's `F` (S-8, go's T-1): what we stamp is
     judged on the clock we judge validity on, or a seam that moves `F`
@@ -158,7 +179,9 @@ def build_reentry_grant_envelope(
         grantee_identity,
         grants,
         expires_in_ms=(
-            DEFAULT_HANDSHAKE_TTL_MS if expires_in_ms is None else expires_in_ms
+            DEFAULT_HANDSHAKE_TTL_MS
+            if isinstance(expires_in_ms, _Unset)
+            else expires_in_ms
         ),
         algorithm=active_hash_format,
         now_ms=now_ms,

@@ -139,3 +139,92 @@ async def test_a_carried_deliver_token_resolves_through_the_requests_view(peer):
     finally:
         conn.close()
         await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_presented_capability_without_its_granter_is_refused(peer):
+    """A-41 (rev 10) at the wire boundary — and **what it can measure here**.
+
+    Revision 10 extends this module's rule (*"every consumer resolves a
+    request's entities through the request's view"*) to the member that
+    decides an authorization **frame**: *"a presented capability's granter
+    where it decides the frame the capability is evaluated in (landed §5.2) —
+    a granter that does not derive refuses the request."* §PR-8 frames a
+    capability's bare `*` resource patterns on **its granter's** namespace,
+    and the old code fell back to **this** peer's frame when the granter did
+    not resolve, so a foreign grant covered our whole namespace.
+
+    ⚠ **The refusal is built, and at this boundary another layer gets there
+    first — so this row is NOT the frame's discriminator, and says so.** A
+    presented chain is verified by checking each link's signature against its
+    granter's public key, which needs the very entity being withheld: a
+    foreign-granted capability whose granter reaches neither the request's
+    view nor the store cannot verify **as a chain**, and never reaches the
+    frame. Mutating the fallback back in leaves this row green.
+
+    So what this row holds is the outcome — withholding the granter is
+    refused, never admitted — and the predicate itself is pinned where it is
+    decidable, in
+    `tests/unit/test_pr8_granter_aware_canonicalization.py`, which **does**
+    go red on that mutation. The frame limb stays reachable on the
+    in-process sub-dispatch paths, where resolution is store-only and a
+    cross-peer `dispatch_capability` rooted at another peer is ordinary
+    (`EXTENSION-CONTINUATION` §4.2); that is where the refusal earns its
+    keep, and it is routed as a reachability note rather than claimed here.
+    """
+    from entity_core.capability.grant import Grant, create_capability_token
+
+    caller = Keypair.generate()
+    foreign_granter = Keypair.generate()
+    conn = await Connection.connect("127.0.0.1", _PORT, caller)
+    try:
+        # A capability granted by a peer this one has never met, over a bare
+        # peer-relative `*` — the pattern whose meaning IS the frame.
+        cap, granter_identity, cap_sig = create_capability_token(
+            foreign_granter,
+            create_identity_entity(caller),
+            [Grant.create(
+                handlers=["system/tree"], resources=["*"],
+                operations=["get"], peers=["*"],
+            )],
+            expires_in_ms=600_000,
+        )
+
+        async def _get(included: list[dict]):
+            return await asyncio.wait_for(
+                conn.execute(
+                    uri=f"entity://{peer.keypair.peer_id}/system/tree",
+                    operation="get",
+                    params={
+                        "type": "primitive/any",
+                        "data": {"path": "system/type/system/peer"},
+                    },
+                    resource={"targets": ["system/type/system/peer"]},
+                    capability_override=cap.to_dict(),
+                    capability_chain_override=included,
+                ),
+                timeout=5.0,
+            )
+
+        withheld = await _get([cap_sig.to_dict()])
+        assert withheld.status == 403, (
+            "a presented capability whose granter reaches neither the "
+            "request's view nor the store was ADMITTED — under §PR-8 its "
+            "bare `*` can only have been framed at this peer, which is the "
+            f"fail-open A-41 names ({withheld.status}: {withheld.result})"
+        )
+
+        # The control, and it is what makes the row above attributable: with
+        # the granter carried, the request is still refused — a foreign `*`
+        # means `/granter/*` and the target is ours — but by the **frame**,
+        # not for want of one. If this arm ever answered 200, the frame would
+        # have collapsed to local and the row above would be measuring
+        # nothing.
+        carried = await _get([cap_sig.to_dict(), granter_identity.to_dict()])
+        assert carried.status == 403, (
+            "a foreign granter's bare `*` authorized a target in THIS peer's "
+            f"namespace: the frame collapsed to local ({carried.result})"
+        )
+    finally:
+        conn.close()
+        await conn.wait_closed()

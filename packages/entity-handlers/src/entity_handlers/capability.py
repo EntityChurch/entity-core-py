@@ -468,6 +468,30 @@ def _read_policy_entry(
     return data if isinstance(data, dict) else None
 
 
+def _exact_policy_entry_names_caller(
+    ctx: HandlerContext, caller_id: bytes | None,
+) -> bool:
+    """Does an **exact-match** entry with non-empty grants name this caller?
+
+    Not :func:`_resolve_policy_for_caller`, which falls through to
+    `default` — and `default` names no one, which is the whole distinction
+    every rule that reads it turns on (S-9's retention tier, S-7 rev 10's
+    lifetime, §7's seams). One reading of *names*, three rules, so this
+    delegates to the predicate the other two use rather than spelling the
+    lookup a second time.
+    """
+    if not caller_id:
+        return False
+    from entity_core.capability.record_lifetime import policy_names_key
+
+    return policy_names_key(
+        ctx.emit_pathway.entity_tree,
+        ctx.emit_pathway.content_store,
+        bytes(caller_id),
+        ctx.included,
+    )
+
+
 def _resolve_policy_for_caller(
     ctx: HandlerContext,
     caller_id: bytes | None,
@@ -762,6 +786,48 @@ async def _handle_request(
             return _error(403, "scope_exceeds_authority",
                           f"request exceeds policy entry: {sub_err}")
 
+    # ⛔ **§7 rev 10 — `request` MINTS A ROOT, so the seam rule has to hold
+    # here, and this is the hole `entity-core-rust` found before we shipped
+    # it** (its `ROUTING-2026-10-10-a` §3; live at go at `5bd856f`).
+    #
+    # Reading (c)'s argument is *"a child is a subset of its parent … only
+    # the root says what the operator issued."* The step missing from it is
+    # that this operation mints `parent: null` **from the caller's own
+    # requested grants**, validated as an attenuation of the caller's
+    # capability. On the posture the seams run in — conformance mode, open
+    # access, floor effectively `*` — a requested scope of
+    # `system/validate/clock` **is** an attenuation of `*`. So a stranger
+    # handshakes, asks the peer to mint it a root naming the seam, and the
+    # dispatch check admits it: `elapse` then `discard` raise `R` past every
+    # deadline, after which the peer mints and signs nothing.
+    #
+    # The remedy is rust's and we build it verbatim, because a cohort split
+    # on an unruled reading costs every seat a red row: **a root this peer
+    # mints names a seam only for a key an exact-match policy entry names.**
+    # The lookup is at the **mint**, where this handler already consults the
+    # policy table twice — dispatch still reads the token alone and asks
+    # nothing of any delegator, which is the property that made (c) better
+    # than (b).
+    #
+    # ⚠ **`delegate-request` needs no such clause**: it mints with a
+    # `parent`, so the chain walk reaches a root that does not name the
+    # seams and the dispatch check refuses there.
+    if not _exact_policy_entry_names_caller(ctx, caller_id):
+        from entity_core.capability.record_lifetime import without_seam_names
+
+        narrowed = without_seam_names(grants)
+        if narrowed is not grants:
+            if not narrowed:
+                return _error(
+                    403, "scope_exceeds_authority",
+                    "a requested scope naming only the conformance seams "
+                    "(`system/validate/`) is refused for a key no exact-match "
+                    "policy entry names: neither the floor nor the `default` "
+                    "entry may confer them, and `request` mints a root "
+                    "(§7, rev 10)",
+                )
+            grants = narrowed
+
     granter_hash, identity_entity = _local_identity_hash(ctx)
     if granter_hash is None or identity_entity is None:
         return _error(500, "internal_error",
@@ -950,14 +1016,17 @@ async def _handle_revoke(
     now = _now_ms()
     reason = data.get("reason")
 
-    # ⭐ **S-7 rev 9: a record is bound only when its LIFETIME is known
-    # here. Otherwise it is cached — and it is never refused.**
+    # ⭐ **S-7 rev 9/10: a record is bound only when its LIFETIME is known
+    # here. Otherwise the revoke is REFUSED `404 target_unresolved`.**
     #
-    # > *"A revoke whose target this peer cannot resolve to a chain rooted
-    # > here is held in a bounded cache of declared size, consulted wherever
-    # > the marker subtree is, and answered `200` with `cached: true`: a
-    # > record of unknown lifetime would be a record that never expires, and
-    # > the revoker's remedy is to present the chain."*
+    # > *"Any other revoke whose target does not resolve here to a chain
+    # > rooted at this peer is refused `404 target_unresolved` (rev 10): the
+    # > revoker learns at once that nothing was recorded, and its remedy is
+    # > to present the chain."*
+    #
+    # Revision 9 cached it and answered `200 cached: true`; we filed that as
+    # fail-open (`SA-PY-82`) and revision 10 withdrew the cache rather than
+    # patching it — see :func:`_refuse_unresolvable_revoke`.
     #
     # ⛔ **Two things this replaced, and both were fail-opens in a direction
     # nobody expected.** Revisions 5 to 8 asked *who pays* instead of *when
@@ -973,7 +1042,7 @@ async def _handle_revoke(
     # under §4.10's ordinary bounds like any other write, and *"a peer that
     # must shed load SHOULD shed anything else first."*
     if not ctx.revoke_lifetime_known:
-        return _cache_revoke(ctx, token_hash, now=now, reason=reason)
+        return _refuse_unresolvable_revoke(token_hash)
 
     # **A constituent's withdrawal is its own type, at its own path.**
     #
@@ -1042,13 +1111,16 @@ async def _handle_revoke(
     return _revoke_result(path=marker_path, record=marker_entity)
 
 
-def _revoke_result(
-    *,
-    path: str | None = None,
-    record: Entity | None = None,
-    cached: bool = False,
-) -> dict[str, Any]:
+def _revoke_result(*, path: str, record: Entity) -> dict[str, Any]:
     """``200`` with a ``system/capability/revoke-result`` (rev 7 G-3).
+
+    ⭐ **Both fields are required, and a `200` always means a record is
+    bound** (rev 10). They were optional, beside a `cached` flag, for the one
+    case this handler no longer has: a revoke whose lifetime was unknown
+    here, held in a bounded cache and answered `200` with nothing bound.
+    That case is `404 target_unresolved` now, so there is no `200` left that
+    names no record — and keeping the fields optional would leave the shape
+    of the withdrawn answer reachable.
 
     Landed §3.6 types `revoke`'s **input** and nothing it returns, and the
     peer decides which record a revoke writes — case (a) or case (b), a
@@ -1061,18 +1133,12 @@ def _revoke_result(
     The record also goes in the response's ``included``, so the caller can
     read its ``expires_at`` and know when the record may be discarded.
     """
-    data: dict[str, Any] = {"cached": cached}
-    if path is not None:
-        data["path"] = path
+    data: dict[str, Any] = {"path": path, "record": record.compute_hash()}
     result: dict[str, Any] = {
         "type": "system/capability/revoke-result",
         "data": data,
     }
-    included: list[dict[str, Any]] = []
-    if record is not None:
-        record_hash = record.compute_hash()
-        data["record"] = record_hash
-        included.append(record.to_dict(include_hash=True))
+    included: list[dict[str, Any]] = [record.to_dict(include_hash=True)]
     out: dict[str, Any] = {"status": 200, "result": result}
     if included:
         # §3.3's cross-impl convention for a multi-entity result, and the
@@ -1097,48 +1163,46 @@ def _bound_record(ctx: HandlerContext, path: str) -> Entity | None:
     return ctx.emit_pathway.content_store.get(bytes(bound))
 
 
-def _cache_revoke(
-    ctx: HandlerContext,
-    token_hash: bytes,
-    *,
-    now: int,
-    reason: Any,
-) -> dict[str, Any]:
-    """A revoke whose lifetime is unknown here: held, not bound (rev 9).
+def _refuse_unresolvable_revoke(token_hash: bytes) -> dict[str, Any]:
+    """A revoke whose lifetime is unknown here: **refused** (rev 10).
 
-    *"A revoke whose target this peer cannot resolve to a chain rooted here
-    is held in a bounded cache of declared size, consulted wherever the
-    marker subtree is, and answered `200` with `cached: true`."*
+    > *"Any other revoke whose target does not resolve here to a chain rooted
+    > at this peer is refused `404 target_unresolved`: the revoker learns at
+    > once that nothing was recorded, and its remedy is to present the chain.
+    > A token whose chain is not rooted here confers nothing here until it is
+    > presented, and it cannot be presented without its chain."*
 
-    The record is built and cached rather than discarded, so the cache entry
-    carries the same `revoked_at`/`reason` a bound marker would — and **the
-    link is refused for as long as the entry survives**, which is the half of
-    this that matters for safety. What binding adds is survival past an
-    eviction.
+    .. rubric:: This seat filed the defect and lost the remedy, correctly
 
-    .. rubric:: What arch asked a seat to come back about
+    Revision 9 held such a revoke in a bounded cache and answered `200` with
+    `cached: true`. We filed `SA-PY-82` against it: a revoke is *"never
+    refused for want of a budget"*, so any identity able to reach case (a)
+    sends `declared_size` junk revokes and evicts the operator's genuine
+    record, after which **the revoked authority is honoured again**. Our
+    remedy was to bind the record the moment the walk resolved the link it
+    named. Arch upheld the defect and withdrew the mechanism instead
+    (rev 10 §16.1 (1)): promotion closes the window **after** the first use,
+    and a flood between the revoke and that use still evicts it — *"a
+    bounded store of records that may still matter cannot be made safe by
+    promotion."* Our own end-to-end row drove *revoke, use, flood* and never
+    *revoke, flood, use*, which is why we did not see it.
 
-    §15.4: *"an operator tool revoking a token by hash, without the chain,
-    gets `cached: true` unless the token is in the store. The remedy is to
-    present the chain. If a real tool cannot, revisit."* go reported one
-    instance in its own check set (R9-6) and judged it acceptable. This seat
-    agrees and says why in the packet: the SDK's `revoke` already has the
-    token entity in hand wherever it had the hash, because it reads the hash
-    *off* the entity.
+    ⚠ **A `404` here is not a refusal for budget.** Nothing was recorded
+    because nothing could be bounded, and the revoker is told so at once —
+    which is strictly more than a `200` it may later discover was forgotten.
+    The remedy is to resend presenting the chain, and the SDK's `revoke`
+    already holds the token entity wherever it held the hash, because it
+    reads the hash *off* the entity.
     """
-    marker_data: dict[str, Any] = {"token": bytes(token_hash), "revoked_at": now}
-    if isinstance(reason, str) and reason:
-        marker_data["reason"] = reason
-    marker_data["revoked_by"] = (
-        ctx.author_identity_hash
-        if ctx.author_identity_hash is not None
-        else _local_identity_hash(ctx)[0]
+    return _error(
+        404,
+        "target_unresolved",
+        f"revoke target {bytes(token_hash).hex()[:16]}… does not resolve "
+        "here, from the store or this request's `included`, to a chain "
+        "rooted at this peer, and this peer did not author the revoke: "
+        "nothing is recorded, and the remedy is to present the target's "
+        "chain (S-7, rev 10; §6.2 `target_unresolved`)",
     )
-    if ctx.marker_cache is not None:
-        ctx.marker_cache.add(bytes(token_hash), marker_data)
-    # No `path` and no `record`: nothing was bound, and saying otherwise
-    # would be the one thing this result exists to prevent.
-    return _revoke_result(cached=True)
 
 
 def _write_withdrawal(

@@ -150,10 +150,11 @@ def test_reuse_is_refused_for_a_token_a_marker_names():
     """
     token = _token(1_000, 1_000 + DEFAULT_HANDSHAKE_TTL_MS)
     now = 1_000
+    ttl = DEFAULT_HANDSHAKE_TTL_MS
 
-    assert _handshake_token_is_reusable(token, now, lambda _h: False)
-    assert not _handshake_token_is_reusable(token, now, lambda _h: True), (
-        "a token a marker or the bounded cache names was handed back by R3a"
+    assert _handshake_token_is_reusable(token, now, lambda _h: False, ttl)
+    assert not _handshake_token_is_reusable(token, now, lambda _h: True, ttl), (
+        "a token a revocation marker names was handed back by R3a"
     )
 
 
@@ -169,15 +170,17 @@ def test_reuse_is_refused_once_less_than_half_the_lifetime_remains():
     created, ttl = 1_000, 1_000_000
     token = _token(created, created + ttl)
 
-    assert _handshake_token_is_reusable(token, created + 1, lambda _h: False)
     assert _handshake_token_is_reusable(
-        token, created + ttl // 2 - 1, lambda _h: False,
+        token, created + 1, lambda _h: False, ttl,
+    )
+    assert _handshake_token_is_reusable(
+        token, created + ttl // 2 - 1, lambda _h: False, ttl,
     )
     assert not _handshake_token_is_reusable(
-        token, created + ttl // 2 + 1, lambda _h: False,
+        token, created + ttl // 2 + 1, lambda _h: False, ttl,
     )
     assert not _handshake_token_is_reusable(
-        token, created + ttl + 1, lambda _h: False,
+        token, created + ttl + 1, lambda _h: False, ttl,
     ), "an already-expired token was reused"
 
 
@@ -189,7 +192,9 @@ def test_reuse_is_refused_for_a_token_minted_ahead_of_now():
     arm is where this shows up.
     """
     token = _token(5_000, 5_000 + DEFAULT_HANDSHAKE_TTL_MS)
-    assert not _handshake_token_is_reusable(token, 1_000, lambda _h: False)
+    assert not _handshake_token_is_reusable(
+        token, 1_000, lambda _h: False, DEFAULT_HANDSHAKE_TTL_MS,
+    )
 
 
 def test_a_fresh_mint_whose_hash_is_revoked_is_stepped_until_it_is_not():
@@ -509,28 +514,43 @@ def test_a_cached_revocation_is_promoted_when_the_key_gains_authority():
 # ---------------------------------------------------------------------------
 
 
-def test_the_seam_predicate_reads_configuration_and_not_provenance():
-    """K-35 survives revision 9; the way it was computed does not.
+def test_the_seam_predicate_reads_the_token_and_looks_nothing_up():
+    """K-35 survives every revision; what computes it has now changed twice.
 
-    Revision 9 withdrew *chosen* and every rule conditioned on it, but it
-    **keeps** revision 7's seam rule explicitly (arch's §2 item 1). What it
-    withdrew were the provenance limbs — *"a root bound by an act of its
-    operator"* (rev 7, our `SA-PY-80`) and the root-grant subset test
-    (rev 8). What is left is a lookup by key under the current
-    configuration, which is the shape revision 9 endorses for S-9.
+    Revision 9 withdrew *chosen* and every rule conditioned on it while
+    **keeping** revision 7's seam rule (arch's §2 item 1), so this seat
+    rebuilt the rule as a lookup by key under the current configuration —
+    `chain_root_named_by_configuration`. **Revision 10 deletes that too**
+    (A-33, rust's `ARCH-R9-1`): the clause the lookup implemented, *"a caller
+    the operator did not choose"*, was restating a withdrawn concept, and
+    *"the capability rule is the whole rule."*
 
-    Counted as source, because the defect would be a *returning* limb and
-    there is no input that demonstrates the absence of one.
+    So the predicate now reads the presented chain's **root grants** and
+    nothing else — no tree, no store, no policy table. This row counts
+    source, because the defect would be a *returning* limb and there is no
+    input that demonstrates the absence of one.
     """
     import inspect
 
     from entity_core.capability import record_lifetime
 
-    body = inspect.getsource(record_lifetime.chain_root_named_by_configuration)
-    for forbidden in ("capability_path_for", "root_bound_by_operator", "grants_subset"):
+    assert not hasattr(record_lifetime, "chain_root_named_by_configuration"), (
+        "the configuration lookup is back: it is the private copy of "
+        "*chosen* revision 10 orders deleted at every seat"
+    )
+    body = inspect.getsource(record_lifetime.root_grant_names_the_seams)
+    for forbidden in (
+        "capability_path_for",
+        "root_bound_by_operator",
+        "grants_subset",
+        "policy_names_key",
+        "entity_tree",
+        "content_store",
+    ):
         assert forbidden not in body, (
-            f"`{forbidden}` is back in the seam predicate: inferring an "
-            "operator's intent from a write or from a comparison of grants "
-            "is what leaked four ways (rev 9, §15.1)"
+            f"`{forbidden}` is in the seam predicate: revision 10's reading "
+            "is the token alone — inferring an operator's intent from a "
+            "write, a comparison of grants, or a lookup is what leaked four "
+            "ways (rev 9 §15.1) and what A-33 deletes"
         )
-    assert "policy_names_key" in body
+    assert "SEAMS_PREFIX" in body

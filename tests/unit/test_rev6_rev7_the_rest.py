@@ -435,10 +435,14 @@ def test_the_revoke_result_type_is_published():
 
     definition = type_system_capability_revoke_result().data
     assert definition["name"] == "system/capability/revoke-result"
+    # Rev 10: `cached` is withdrawn with the bounded cache, and `path` and
+    # `record` are **required** — a `200` always means a record is bound. go
+    # compares its declared shape against ours
+    # (`type_system_capability_revoke_result_match`), so a seat that keeps
+    # revision 9's shape warns until it changes its declaration.
     assert definition["fields"] == {
-        "path": {"type_ref": "primitive/string", "optional": True},
-        "record": {"type_ref": "system/hash", "optional": True},
-        "cached": {"type_ref": "primitive/bool"},
+        "path": {"type_ref": "primitive/string"},
+        "record": {"type_ref": "system/hash"},
     }
 
 

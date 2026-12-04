@@ -17,6 +17,7 @@ from entity_core.capability.advertisement import (
     advertised_covers,
     filter_advertised_grants,
     is_universal_handler_claim,
+    is_universal_operations_claim,
 )
 from entity_core.capability.token import Grant
 from tests.peer_ids import fixture_peer_id
@@ -132,6 +133,61 @@ def test_a_universal_handler_claim_is_carved_out() -> None:
     assert advertised_covers([_adv(["system/tree"])], star, PEER)
     # ... and nothing at all is served → nothing is granted.
     assert not advertised_covers([], star, PEER)
+
+
+def test_a_universal_operations_claim_is_carved_out_too() -> None:
+    """`operations: ["*"]` on a named handler is retained — rev 10's doing.
+
+    This peer advertises each handler's **declared** operations, so no
+    advertised entry can cover a literal `*`, and *"drop, not narrow"* then
+    deletes the entry. `operations: ["*"]` is how an operator writes *"every
+    operation on this handler"* — it is what the cohort's own validator
+    writes into a policy entry — and it produced **nothing** here. The
+    symptom was invisible until revision 10 made the seam gate read the
+    token: the harness's seam-naming entry never reached the token at all.
+
+    The carve-out is argued on the same test as the handlers one: dropping
+    it closes no divergence, because a `*` operations grant dispatched at an
+    operation the handler does not serve answers **501**, §3.3's own row,
+    which a caller can tell from the 404 this filter prevents.
+
+    ⚠ **A concrete claim is still dropped**, which is what keeps this
+    narrower than go's route to the same place (go advertises `*`
+    operations per handler, so its subset test retains both).
+    """
+    advertised = [Grant.create(
+        handlers=["system/validate/clock"], resources=["*", "/*/*"],
+        operations=["read", "step"],
+    )]
+    star_ops = Grant.create(
+        handlers=["system/validate/clock"], resources=["*", "/*/*"],
+        operations=["*"],
+    )
+    assert is_universal_operations_claim(star_ops)
+    assert advertised_covers(advertised, star_ops, PEER)
+
+    concrete_but_unserved = Grant.create(
+        handlers=["system/validate/clock"], resources=["*", "/*/*"],
+        operations=["discard"],
+    )
+    assert not advertised_covers(advertised, concrete_but_unserved, PEER)
+
+
+def test_a_universal_operations_claim_is_not_carved_out_against_no_operations() -> None:
+    """A handler that declares **no** operations advertises none.
+
+    *"It names nothing callable, and keeping an `operations: *` entry there
+    would re-open the axis this ruling closed."* The carve-out is for the
+    case where a finite declared set cannot express `*`, not for the case
+    where there is nothing to express.
+    """
+    advertised = [Grant.create(
+        handlers=["system/opaque"], resources=["*", "/*/*"], operations=[],
+    )]
+    star_ops = Grant.create(
+        handlers=["system/opaque"], resources=["*", "/*/*"], operations=["*"],
+    )
+    assert not advertised_covers(advertised, star_ops, PEER)
 
 
 def test_an_empty_advertised_scope_drops_everything() -> None:

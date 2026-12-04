@@ -12,6 +12,48 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐⭐ **A FINDING YOU ROUTE OUTWARD IS A FINDING ABOUT YOUR OWN TREE UNTIL YOU HAVE GREPPED
+  FOR IT — AND EXTENDING SOMEONE ELSE'S FINDING WITH A NEW NOUN IS THE CASE THAT GETS MISSED.**
+  *2026-10-10. Evidence: our `-08-b` GO-1 → rust's `-10-09-a` §3 → revision 10's A-41.
+  Enforcement point: `capability/checking.py::granter_frame_peer_id` returns `None` instead of
+  the local frame, pinned in `tests/unit/test_pr8_granter_aware_canonicalization.py`.*
+  We answered go's GO-1 by **extending** it: *"add **capability** to the noun list"* — every
+  consumer resolves a request's entities through the request's view, and a presented
+  capability's **granter** is one of those entities because it decides the frame. rust grepped
+  its tree, found both §5.5a framing sites doing
+  `canonical_peer_id().unwrap_or_else(|| local_peer_id)` *"three lines under a comment
+  forbidding exactly that"*, fixed it, and told us. **We did not grep ours.** The same shape
+  sat in `granter_frame_peer_id` for two more revisions and left only when arch ruled it as
+  A-41 — and our own comment there said all three fallbacks *"collapse to the correct
+  self-issued frame"*, which is the same self-exculpating sentence rust's comment was three
+  lines above.
+  **The asymmetry is the lesson.** Reading a sibling's defect puts you in *their* frame: the
+  question feels answered by the act of routing it. **Grep your own tree for the identifier in
+  the same session you write the packet** — and especially when your contribution was to widen
+  the rule, because the noun you added is the one nobody has checked anywhere.
+
+
+- ⭐⭐⭐ **A FILING THAT PROPOSES A PATCH GETS THE PATCH EXAMINED — AND SOMETIMES THE ANSWER IS
+  THAT THE MECHANISM GOES. THAT IS THE BEST OUTCOME, AND IT WILL NOT FEEL LIKE WINNING.**
+  *2026-10-09/10, our `SA-PY-82` → revision 10's A-32. Nothing to enforce; this is how to
+  read a ruling.*
+  We filed a fail-open in revision 9's bounded revocation cache **and shipped a fix** —
+  promote a cached record when the chain it names resolves. Arch's ruling: *"Upheld as a
+  defect; the remedy differs."* The cache was **withdrawn**, our promotion deleted, and the
+  reasoning was that promotion closes the window only after the first use. Two revisions
+  earlier the same thing happened to the quota: four revisions of patches, then the mechanism
+  went.
+  ⚠ **The pattern across both: the seat that patched its half was us, and the question that
+  ended it was "why does this exist at all".** We had already written that lesson down after
+  the quota (*"three of our last five filings proposed the smallest edit; the one that
+  mattered proposed deleting the thing"*) and then proposed the smallest edit again.
+  **So: file the defect with its reproduction, and propose the edit — but ask the deletion
+  question out loud in the packet.** One sentence — *"or is the mechanism itself the
+  problem?"* — costs nothing and is the sentence that has twice turned out to be the answer.
+  Our fix still earned the ruling: it was the thing arch had to examine to see that the tier
+  was unsalvageable.
+
+
 - ⭐⭐ **EVERY DECLARED DOC IN THIS REPO CITES COMMITS A PUBLIC READER CANNOT RESOLVE, 282 OF
   THEM, AND THE TOOL THAT SAYS SO EXITS 0 — SO NOTHING HAS EVER FORCED THE CHOICE.**
   *2026-10-07, measured with `python3 <arch-tools>/spec-tool/cli.py pins --root .`.

@@ -110,7 +110,7 @@ else's bug.
 ## Setup / environment
 
 - **The canonical build and test need only `make` + `podman`** on the host. No Python, no
-  toolchain. If you install nothing else, `make check` still works.
+  toolchain. If you install nothing else, `make test` still runs.
 - **Local dev (optional, and much faster):** Python **3.12** and **`uv`**. The Dockerfile
   pins 3.12 too.
 - **uv workspace of 4 packages** (`entity-core`, `entity-handlers`, `entity-sdk`,
@@ -126,16 +126,22 @@ The canonical path. This is the one that gates a change:
 ```bash
 make build     # build the runtime image
 make test      # build the dev image, run the full suite in-container
-make check     # lint + test — the green gate
+make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-09: `5442 passed, 58 skipped in 133.95s`.**
-A cold run adds the image build. 5,500 tests are collected; **the 58 skips are `tests/interop/`
-with no sibling peer running** — that is the expected state for a plain `make test`, and it is
-the one place a skip here is not a failure.
+**Measured on a warm image, 2026-10-10: `5463 passed, 58 skipped in 127.11s`, exit 0.**
+A cold run adds the image build. **The 58 skips are `tests/interop/` with no sibling peer
+running** — that is the expected state for a plain `make test`, and it is the one place a skip
+here is not a failure.
 
-⚠ **A local `uv run pytest` reports a different pair** (`5449 passed, 51 skipped`), and neither
+⚠ **`make check` is NOT green and has not been: `make lint` reports ~719 ruff findings**, a
+standing pre-existing count (a local `ruff check .` says ~740 — the image excludes files). So
+**cite `make test`**; `check`'s first step fails on tree-wide style debt, not on your change.
+Judge a change by the ruff **delta** (`ruff check . --statistics`, ≤ 0) and by `make test`.
+*(This read "the green gate" for months. It was never true.)*
+
+⚠ **A local `uv run pytest` reports a different pair** (`5470 passed, 51 skipped`), and neither
 is wrong: seven `tests/interop/` rows find a peer on this host and run, which the container
 cannot reach. **Cite the container number — `make test` is the gate.**
 
