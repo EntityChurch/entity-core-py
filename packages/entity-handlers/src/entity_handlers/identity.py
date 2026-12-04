@@ -86,6 +86,7 @@ from entity_handlers.attestation import (
 )
 from entity_handlers.quorum import (
     KIND_QUORUM_PUBLISH,
+    QuorumChainForked,
     QuorumResolverUnavailable,
     current_signer_set,
     get_quorum_extension,
@@ -515,13 +516,34 @@ def walk_cert_chain_to_current_controller(
 
     Multi-controller deployments (multiple concurrent live top-level
     controllers) tie-break by lowest content_hash.
+
+    ⛔ **A candidate counts only if it VERIFIES as `quorum_id`'s statement**
+    (companion item 15, relayed as go `ROUTING-2026-11-02-b` §3, routed to arch
+    as A-G-02a-2 for the text). §3.6 kept candidates by `attesting` and
+    `is_attestation_live` alone — and *find the live X* is not *find X*:
+    liveness is a question about **what else exists** and never checks a
+    statement's own signature (ATTESTATION §4.3). Built that way, one unsigned
+    `{attesting: I, attested: X, function: controller}` made X the controller
+    of member I **in every identity-resolved group I belongs to**, with no key
+    involved anywhere.
+
+    ⚠ **The verifier is IDENTITY's own `admissible`, not the substrate
+    default.** `attesting` here is a quorum, which has no key and which no
+    signature names as `signer`, so the single-signature default refuses every
+    genuine controller cert. Identity's narrowing is steps 1 and 4 of
+    `identity_verify_cert` — structure, then the topology-appropriate
+    signature, which is K-of-N for a quorum (item 18).
     """
+    admissible = _identity_admissible(ctx)
     candidates = find_attestations_by(
         quorum_id,
         lambda a, c: identity_confers_function(a, FUNCTION_CONTROLLER, c),
         ctx,
     )
-    live = [c for c in candidates if is_attestation_live(c, ctx, as_of=as_of)]
+    live = [
+        c for c in candidates
+        if admissible(c) and is_attestation_live(c, ctx, as_of=as_of, admissible=admissible)
+    ]
     if not live:
         return None
     if len(live) == 1:
@@ -581,7 +603,10 @@ def identity_topology_for(
         if function == FUNCTION_CONTROLLER and attesting_is_quorum:
             try:
                 signers, threshold, _mode = current_signer_set(attesting, ctx)
-            except (QuorumResolverUnavailable, LookupError, ValueError) as e:
+            except (
+                QuorumChainForked, QuorumResolverUnavailable,
+                LookupError, ValueError,
+            ) as e:
                 return _Topology(TOPOLOGY_K_OF_N, reason=str(e))
             return _Topology(
                 TOPOLOGY_K_OF_N, signers=signers, threshold=threshold,
@@ -605,7 +630,10 @@ def identity_topology_for(
         # K-of-N from quorum (att.attesting is the quorum_id).
         try:
             signers, threshold, _mode = current_signer_set(attesting, ctx)
-        except (QuorumResolverUnavailable, LookupError, ValueError) as e:
+        except (
+            QuorumChainForked, QuorumResolverUnavailable,
+            LookupError, ValueError,
+        ) as e:
             return _Topology(TOPOLOGY_K_OF_N, reason=str(e))
         return _Topology(
             TOPOLOGY_K_OF_N, signers=signers, threshold=threshold,
@@ -670,13 +698,60 @@ def _identity_admissible(ctx: HandlerContext) -> Any:
     would make every candidate's admissibility depend on a walk that is itself
     looking for admissible candidates. The signature and the shape are the two
     questions that can be asked of a candidate alone.
+
+    ⛔⛔ **IT DISPATCHES ON KIND, AND IT MUST: A REVOCATION IS NOT AN IDENTITY
+    KIND, SO THE NARROWING ALONE REFUSES EVERY REVOCATION AND NOTHING IS EVER
+    REVOCABLE THROUGH A READER THAT PASSES IT.** *Measured 2026-11-02 by
+    `convergence.quorum_revocation_counts_role_recognition`: after a 2-of-3
+    quorum revoked controller cert R with two signatures, an agent under R was
+    still recognized.* `_identity_structure_ok` refuses any `kind` outside
+    `identity-cert` and the lifecycle set, and `identity_topology_for` has no
+    case for a revocation — so a predicate built from steps 1 and 4 alone says
+    *inadmissible* to the one statement whose whole job is to change liveness's
+    answer, and the certificate it kills reads as live.
+    **This is a FAIL-OPEN, and it is the exact shape item 18 read literally
+    produces** — which `identity_verify_cert`'s step 3 already documents as
+    DRAFT 4's correction to item 18, and which this function then reproduced
+    one layer down. Step 3 verifies a revocation with the **substrate's**
+    `verify_attestation_signature` for precisely this reason.
+
+    So: an identity kind is judged by identity's narrowing; **anything else is
+    judged by the substrate default** — *verified as its own `attesting`
+    party's*, which is K-of-N under QUORUM §4.1 when that party is a quorum.
+    Both arms verify, so this is still a narrowing of *"anything counts"* and
+    never a widening of *"unverified counts"*.
+
+    ⚠ **The cheap mistake to avoid is making the `else` arm `True`.** That
+    reintroduces item 15's hole for every non-identity statement — an unsigned
+    revocation naming the right party would kill any certificate whose hash is
+    public, which is a remote denial with no key involved.
     """
     def admissible(att: Entity) -> bool:
-        if not _identity_structure_ok(att):
+        if att.type != ATTESTATION_TYPE:
             return False
-        return _identity_topology_signature_ok(att, ctx)
+        props = att.data.get("properties") or {}
+        kind = props.get("kind")
+        if kind == KIND_IDENTITY_CERT or kind in IDENTITY_LIFECYCLE_KINDS:
+            if not _identity_structure_ok(att):
+                return False
+            return _identity_topology_signature_ok(att, ctx)
+        return verify_attestation_signature(att, ctx)
 
     return admissible
+
+
+def identity_admissible(ctx: HandlerContext) -> Any:
+    """IDENTITY's `admissible`, for a consumer outside this module.
+
+    ⭐ **Every reader of an identity cert needs this one, and the substrate
+    default is the wrong narrowing for all of them.** The default is *verified
+    as its own `attesting` party's*, which is single-signature — but an
+    identity cert's `attesting` is a quorum or a controller peer, and a quorum
+    has no key. ROLE's recognition path reached for plain liveness because
+    there was no exported verifier it could reach for instead, and that is how
+    `identity_required` came to be satisfied by an unsigned attestation.
+    """
+    return _identity_admissible(ctx)
 
 
 def _identity_find_authorizing(
@@ -919,18 +994,20 @@ def _identity_topology_signature(
                         return False, "recovery_against_cached_publish_failed"
                     return True, None
 
-        ext = get_quorum_extension(ctx)
         attesting = _normalize_hash(att.data.get("attesting"))
         if attesting is None:
             return False, "missing_attesting"
-        try:
-            _signers, _threshold, mode_str = current_signer_set(attesting, ctx)
-        except (QuorumResolverUnavailable, LookupError, ValueError) as e:
-            return False, f"signer_set_unavailable:{e}"
-        resolver = ext.lookup_resolver(mode_str) if ext is not None else None
+        # ⛔ **`topology.signers` is ALREADY RESOLVED — no resolver here.**
+        # `identity_topology_for` builds it from `current_signer_set`, so
+        # handing the resolver along resolved every member a **second** time.
+        # This is the same defect as `quorum:verify`'s, at a second site, and
+        # finding it is the whole argument for sweeping a class instead of
+        # patching the one call a red row happens to point at: under `concrete`
+        # the resolver is the identity function and nothing shows, and under
+        # `identity-resolved` it asked for the controller OF a controller's peer
+        # hash, found nothing, and emptied every slot.
         if not verify_k_of_n_signatures(
             att.compute_hash(), topology.signers, topology.threshold, ctx,
-            resolver=resolver,
         ):
             return False, "k_of_n_failed"
 
@@ -964,15 +1041,27 @@ def _live_top_level_controllers_for_quorum(
 ) -> set[bytes]:
     """Live top-level controller peers for `quorum_id` — the keys that
     MUST NOT appear as signers under public/. Uses identity_confers_function
-    per SI-13 so rotation kinds are walked correctly."""
+    per SI-13 so rotation kinds are walked correctly.
+
+    ⚠ **Verified, not merely live** (item 15). This one fails *closed* on an
+    unsigned cert — the §9.2 confinement check only ever **widens** the set of
+    forbidden signers — so it is not the hole `walk_cert_chain_to_current_controller`
+    was. It is corrected anyway, because the sweep's rule is that every reader
+    of a live statement verifies it or says where that happens, and a reader
+    that is safe today by the direction of its own polarity is one refactor
+    from not being.
+    """
     out: set[bytes] = set()
+    admissible = _identity_admissible(ctx)
     candidates = find_attestations_by(
         quorum_id,
         lambda a, c: identity_confers_function(a, FUNCTION_CONTROLLER, c),
         ctx,
     )
     for cert in candidates:
-        if not is_attestation_live(cert, ctx):
+        if not admissible(cert):
+            continue
+        if not is_attestation_live(cert, ctx, admissible=admissible):
             continue
         attested = _normalize_hash(cert.data.get("attested"))
         if attested is not None:
@@ -1135,16 +1224,28 @@ def _enumerate_live_controller_certs(
 
     Used by both `:configure` (cap issuance) and `:revoke_attestation`
     cascade (PI-13) for live-state queries.
+
+    ⛔ **This one issues capabilities, so *live* was not enough** (item 15).
+    `:configure` mints a local peer→controller cap for every entry here; an
+    unsigned `{attesting: trusts_quorum, function: controller}` therefore
+    minted a real capability for a key nobody vouched for. It is also the set
+    `_validate_bindings_against_live_controllers` tests a binding against,
+    which is go's binding-checker row
+    (`TestBindingCheckerCountsOnlyVerifiedCerts`): one unsigned cert re-bound a
+    grantee whose agent cert had been revoked.
     """
     certs: list[Entity] = []
     live_controllers: set[bytes] = set()
+    admissible = _identity_admissible(ctx)
     candidates = find_attestations_by(
         trusts_quorum,
         lambda a, c: identity_confers_function(a, FUNCTION_CONTROLLER, c),
         ctx,
     )
     for cert in candidates:
-        if not is_attestation_live(cert, ctx):
+        if not admissible(cert):
+            continue
+        if not is_attestation_live(cert, ctx, admissible=admissible):
             continue
         controller_hash = _normalize_hash(cert.data.get("attested"))
         if controller_hash is None:
@@ -1734,14 +1835,13 @@ async def handle_configure(
         IDENTITY §6 PR-8.4. Empty bindings is a valid shape (peer bound
         to a quorum with controller caps but no bindings yet).
     Phase 2: enumerate_live_controller_certs(trusts_quorum) AND validate
-        binding-chain. Walks attestations targeting trusts_quorum, filters
-        live + non-superseded. Then validates each binding's agent_cert
-        chains to a live controller (400 binding_controller_not_live).
-    Phase 3: verify_each_controller_cert — re-verifies each live cert's
-        signature graph as defense-in-depth via identity_verify_cert
-        (dispatches K-of-N for top-level, single-sig for sub-controller
-        chains). On failure → 403 controller_invalid; configure aborts
-        before phase 4 (no caps issued, no peer-config persisted).
+        binding-chain. Walks attestations targeting trusts_quorum, keeping
+        only certs that are **verified** (identity's `admissible`, items 35
+        and 36) and live. Then validates each binding's agent_cert chains to
+        a verified live controller (400 binding_controller_not_live).
+    Phase 3: **retired** (item 36). Its check is phase 2's, and `403
+        controller_invalid` with it — an unverified cert is ignored, never
+        fatal, so one unsigned attestation no longer vetoes the whole call.
     Phase 4: issue_local_caps — mint local-peer→controller caps + sign +
         bind at PI-9 path with PI-10 signature sibling. Reconciles stale
         peer→controller caps whose grantee is no longer live.
@@ -1785,24 +1885,38 @@ async def handle_configure(
         if err is not None:
             return err
 
-    # ----- Phase 3: verify_each_controller_cert ----
-    # Per Rev 3 PI-2 phase 3: re-verify each live controller cert's
-    # signature graph as defense-in-depth against tree-corruption races
-    # (the cert was already validated at arrival via :process_attestation,
-    # but :configure is the convergence point that issues local caps off
-    # these certs — verify before trusting). identity_verify_cert
-    # dispatches per topology: K-of-N for top-level controllers, single-sig
-    # for sub-controller chains. A controller cert that fails verification
-    # aborts :configure with 403 controller_invalid (no caps issued, no
-    # peer-config persisted).
-    for cert in live_certs:
-        ok, reason = identity_verify_cert(cert, ctx)
-        if not ok:
-            return _error(
-                403, "controller_invalid",
-                f"controller cert {cert.compute_hash().hex()} failed "
-                f"signature verification: {reason or 'unspecified'}",
-            )
+    # ----- Phase 3: RETIRED, with `403 controller_invalid` ----
+    #
+    # ⭐ **Companion item 36 `[MUST]`:** *"Phase 2 keeps a controller cert only
+    # if it is live and identity's `admissible` holds for it (item 35). A cert
+    # that does not verify is not a controller: it is ignored, and a binding
+    # that chains to it gets phase 2's `400 binding_controller_not_live`.
+    # Phase 3's check moves into phase 2, and **`403 controller_invalid` is
+    # retired**."*
+    #
+    # ⛔ **A presence-based veto over `configure` is what phase 3 actually
+    # was.** It iterated the enumeration and aborted the **whole call** on the
+    # first cert that failed. Under the landed order the enumeration was
+    # liveness-only, so one unsigned controller cert under the trusted quorum
+    # — which anyone able to write an attestation the index finds can bind —
+    # refused `configure` for every genuine controller too. No caps issued, no
+    # peer-config persisted, and the refusal named the attacker's own junk.
+    #
+    # ⚠ **Retiring the check is only safe because phase 2 now EXCLUDES**, and
+    # it does: `_enumerate_live_controller_certs` applies
+    # `_identity_admissible` (item 18 — structure, then the topology-
+    # appropriate signature, K-of-N over the quorum for a top-level
+    # controller) before liveness. So an unverified cert never reaches a cap,
+    # which is what phase 3 existed to guarantee; what changes is that **junk
+    # is ignored rather than fatal.** That is item 28's rule for *no live
+    # controller* applied to *no verified one*.
+    #
+    # ⛔ **Do not restore this as "defense in depth".** Two checks for one
+    # property, where the second one's failure mode is a denial the first
+    # one's is not, is not depth — it is a second, worse answer to a question
+    # already settled. The gate that holds the exclusion is in
+    # `test_companion_draft12_quorum.py`; the one that holds the retirement is
+    # the 403 census.
 
     # ----- Phase 4: issue_local_caps (PI-9 path + PI-10 signature) ----
     # Register identity-resolved resolver against quorum extension before

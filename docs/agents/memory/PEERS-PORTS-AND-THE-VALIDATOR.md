@@ -10,6 +10,42 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⭐⭐ **THE PRE-FLIGHT IS NOT A ONE-TIME CHECK: ANOTHER SEAT'S GATE CAN START *AFTER* YOURS,
+  AND A CONCURRENT GATE REDDENS A WHOLE CATEGORY IN ONE 40 ms BURST THAT READS EXACTLY LIKE A
+  PEER DEFECT.**
+  *2026-11-02, tenth instance of this class and a new shape. Enforcement point: re-run
+  `ps aux | grep "[v]alidate-complete"` **when a result surprises you**, not only before
+  starting — and record in any cited number whether the box was contended.*
+  A clean pre-flight at the start, then **67 of pass 1b's 79 `session_layer` rows failed** with
+  `session: handshake failed: no flight 2: EOF`, in a category that took **40 ms for 79 rows**
+  where pass 1 took 9 s for 80 — and **the same rows passed in pass 1, against the same peer
+  process.** That pattern has an obvious wrong reading (*the peer stops accepting part-way
+  through*) and this seat went a long way down it: fd ceiling (`ulimit -n` is 524288 — no),
+  §4.10 (e)'s unauthenticated-session bound, then §4.10 (h)'s per-source handshake rate, which
+  at 79 handshakes in 40 ms would be ~1975/s against a 128/s bound and **fits the symptom
+  perfectly.**
+  ⛔ **It was none of them. Two `validate-complete.sh rust` runs from another seat were
+  active on this box at the same timestamp**, found by one `ps` prompted by noticing
+  `/tmp/vc-rust.log` carrying the same minute as my own log. The discriminator was sitting in
+  a directory listing.
+  ⭐ **And this closes an open cross-impl observation rather than opening one.** go had
+  reported *"py pass 1b showed 69 session_layer failures with connection reset; re-run three
+  times in isolation it was 79/79 each time — reported as seen once and not reproduced."*
+  **In isolation is the whole answer.** A concurrent gate is not visible in either seat's log,
+  so from go's side the only honest report was *not reproduced*, and from ours the only honest
+  report is *reproduced under contention, cause external*.
+  ⚠ **The §4.10 (h) hypothesis was not confirmed and must not be carried as if it were** — no
+  `[rate]` line appears in any peer log for the run. It is written down here because it fits
+  the numbers and will fit them again: the next reader who sees this burst should check for a
+  concurrent gate *before* re-tuning a DoS bound. The bound's own comment already records
+  being raised an order of magnitude once for this exact misdiagnosis.
+  ⭐⭐ **The fleet's kill ban was load-bearing here, and this is the first time it has been.**
+  Six processes looked like leftovers of mine and `kill` was denied by policy
+  (*"a kill here is not local to this seat"*). One of the six — pid 3432593 — was **the other
+  seat's running rust gate.** Killing it would have destroyed another seat's measurement and
+  left this one still failing, with no way to connect the two. The policy's stated reason is
+  exactly the thing that happened.
+
 - ⭐⭐ **READ WHAT THE PRE-FLIGHT MATCHES *ARE*, NOT HOW MANY THERE ARE — A COUNT ALONE DEFERS
   FOR NOTHING.**
   *2026-10-12. Enforcement point: the pre-flight is `ps aux | grep "[v]alidate-complete"` and

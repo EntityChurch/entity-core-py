@@ -49,6 +49,7 @@ from entity_handlers.identity import (
     FUNCTION_CONTROLLER,
     KIND_IDENTITY_CERT,
     PEER_CONFIG_PATH,
+    identity_admissible,
 )
 from entity_handlers.role import (
     INITIAL_GRANT_MODE_ANONYMOUS_ALLOW,
@@ -225,8 +226,24 @@ def recognize_identity_cert(
     ctx = _stub_handler_context(pathway, local_peer_id)
     now = as_of_ms if as_of_ms is not None else _now_ms()
 
+    # ⛔ **`identity_required` was satisfied by binding ONE unsigned
+    # attestation**, and two of them got a connecting peer the `default_role`
+    # grant outright (go `ROUTING-2026-11-02-b` §3a, measured red on this
+    # wire). ROLE §4.7 already says *signed*, so this was simply our bug —
+    # nothing was owed from arch.
+    #
+    # ⚠ **The cause is a confusion the whole sweep turns on: *find the live X*
+    # is not *find X*.** `is_attestation_live` answers a question about **what
+    # else exists** — is anything superseding or revoking this — and it
+    # deliberately never checks the subject's own signature, because `:create`
+    # deliberately does not either (§6.1). So a predicate built out of liveness
+    # alone admits any attestation an attacker can bind.
+    admissible = identity_admissible(ctx)
+
     def _live(att: Any) -> bool:
-        return is_attestation_live(att, ctx, as_of=now)
+        return admissible(att) and is_attestation_live(
+            att, ctx, as_of=now, admissible=admissible,
+        )
 
     # Step 1: find live agent-certs targeting the connecting peer's hash.
     agent_certs = find_attestations_targeting(

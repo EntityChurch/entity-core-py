@@ -10,6 +10,116 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A ROW THAT PASSES UNDER THE MUTATION IT NAMES IS NOT EVIDENCE — AND TWO OF THE SIX
+  ROWS A SIBLING ASKED US TO RUN WERE THAT, FOR TWO DIFFERENT REASONS.**
+  *2026-11-02, building companion DRAFT 12 (go's S-42). Enforcement point: the **last column**
+  of `tests/integration/test_companion_draft12_quorum.py`'s module docstring — every row
+  carries *does it redden on the old code?*, measured by reverting each fix in turn, not
+  reasoned about.*
+  Both rows were green on arrival and both looked like coverage of a `[MUST]`:
+  - **`quorum_chain_of_three_walked_to_its_head`** (item 32). Installing §5.3's landed
+    live-only filter in the quorum walk changes **nothing** here. `is_attestation_live(U2)`
+    asks whether a live *admissible* successor supersedes it, and `default_admissible` asks
+    *"is U3 verified as Q's statement?"* — which re-enters `current_signer_set` for the walk
+    already in progress, hits the re-entrancy guard, falls back to the single-signature form
+    against a **keyless** quorum, and fails. So U3 is never admissible as a superseding
+    statement, U2 is therefore never *not* live, and **the filter the row discriminates
+    cannot fire inside a quorum walk at all.**
+  - **`identity_configure_ignores_an_unverified_controller`** (item 36). Restoring the
+    retired phase 3 leaves it green: phase 2's enumeration has applied identity's
+    `admissible` since the previous cut, so the unsigned cert never reached phase 3 to be
+    refused by it. The observable answer never changed at this seat.
+  ⛔ **The failure mode is specific and it is not "weak coverage".** It is *importing another
+  seat's history as your own premise*. go's rows were written against go's code, where both
+  mutations are live; relayed to us they arrive looking like our coverage of items 32 and 36,
+  and a cross-impl report saying *"all six rows green"* then claims evidence nobody has.
+  ⭐ **What to do instead, and it cost one command per fix:** revert the fix, re-run, record
+  the result in the row's own docstring. Where a row does not discriminate, **say so and name
+  the one that does** — item 32's discriminator here is
+  `quorum_retired_set_cannot_roll_the_chain_back` (the branch pass-through, measured red),
+  and item 36's are the source gate and the 403 census (both measured red). Then **route the
+  observation**, because *your row cannot see this at my seat* is a finding about the row.
+
+- ⭐⭐ **A FIXTURE WHOSE OWN PREMISE EXPIRES DURING THE SUITE REPORTS THE DEFECT IT WAS
+  WRITTEN TO CATCH — AND ITS WINDOW WAS SHORTER THAN `make test`.**
+  *2026-11-02. Enforcement point: the row stamps its clock **at call time** and uses an
+  hour-wide window —
+  `tests/unit/test_f98_a_dead_policy_entry_still_matches.py::test_a_live_entrys_expiry_caps_the_handshake_lifetime`.*
+  `_NOW = int(time.time() * 1000)` at **module import**, and the entry written
+  `expires_at=_NOW + 180_000`. The row passed on a 160 s run and failed on a 244 s one, with
+  `assert 3600000 == 180000`.
+  ⛔ **The mechanism is a half-injected clock.** The row passed `now_ms=_NOW` and its
+  docstring claimed that kept it *"off the wall clock"* — but `now_ms` reaches only the
+  **subtraction**. Whether the entry is *live* is `policy_entry_is_live`'s question and it
+  reads the verifier's real clock, by design (S-8). Past the 180 s mark the entry is dead, a
+  dead entry caps nothing (C-9), `expires_at_cap` is `None`, and the lifetime falls back to
+  `ttl_ms` — **`3_600_000`, which is exactly the value the defect under test produces.** So
+  the row did not merely flake; it flaked *into* a false accusation.
+  ⚠ **The canonical `make test` is ~197–215 s**, so this row was already past its own
+  validity window on a warm image. A time-windowed fixture must outlive the suite by a wide
+  margin, and **injecting a clock into one limb is not injecting a clock** — grep the
+  predicate for its own `time.time()` before believing a `now_ms` parameter.
+
+- ⭐⭐ **A SOURCE-KEYED GATE THAT ASSERTS AN *ABSENCE* GOES GREEN THE MOMENT THE CODE MOVES
+  FUNCTION, AND RELOCATING CODE IS A NORMAL THING TO DO.**
+  *2026-11-02, moving `tree:put`'s admission ladder into `_admit_put_entity` for F200.
+  Enforcement point:
+  `tests/integration/test_tree_put_error_rows_appendix_a.py::test_the_peer_has_no_authoring_arm`
+  now reads **both** functions' sources, concatenated.*
+  The gate did `inspect.getsource(tree_module._handle_put)` and then asserted
+  `"Entity.from_dict(entity_data)" not in source` — *"a peer MUST NOT author a submitted
+  entity's content_hash"*. Moving the ladder out left `_handle_put` with neither constructor
+  in it, so **the negative assertion passed over a string that no longer contained the
+  subject at all**, and would have kept passing forever.
+  ⭐ **It was caught only because the same test had a POSITIVE assertion beside it** —
+  `"Entity.from_wire_dict(entity_data)" in source` — which failed loudly. **A positive
+  assertion over the same source is the guard that makes a negative one survive a
+  refactor**: pair them, or the absence check becomes a check of the wrong file.
+  ⚠ Same class as the scanner-`MINIMUM_SITES` guard in `test_status_code_hygiene_x10.py` and
+  go's own sweep guard: *a matcher that matches nothing reports byte-identically to a clean
+  tree.*
+
+- ⭐⭐ **A FIXTURE FOR A MODE THAT RESOLVES MUST BUILD ITS *NEW* VALUES IN THAT MODE TOO, OR
+  THE ROW READS RED WHILE THE CODE IS RIGHT.**
+  *2026-11-02, the item-34 behavioural row. Enforcement point:
+  `_identity_resolved_member()` in `tests/integration/test_companion_draft12_quorum.py`,
+  used for both the starting set and the rotated-to set.*
+  The row rotates an `identity-resolved` group with a signed `quorum:update` and asserts the
+  new set took effect. The first draft named a **bare peer hash** as the new signer: the
+  update landed, the walk picked it up, and the group resolved to **`[]`** — because an
+  `identity-resolved` group resolves *whatever set is in effect*, and a peer hash with no
+  controller cert resolves to nothing and voids its slot (item 29). **The update had worked
+  and the row said it had not.**
+  ⚠ The tell is the assertion diff: `[] == [<hash>]` is *resolution produced nothing*, where
+  a genuine keeper failure leaves the **old** set in place. Two different reds, one of which
+  is the fixture.
+
+- ⭐⭐ **A FIXTURE'S DOCSTRING IS WHERE THE DEFECT GETS WRITTEN DOWN AS THE RULE. FOUR
+  FIXTURES HERE BOUND UNSIGNED CERTIFICATES AND *EXPLAINED WHY THAT WAS CORRECT* — AND THE
+  EXPLANATION WAS THE BUG, STATED, IN PROSE, IN A GREEN TEST.**
+  *2026-11-02, building go's `ROUTING-2026-11-02-b` §3/§3a. Enforcement point:
+  `tests/unit/test_liveness_is_not_validity.py` (the code-side gate), plus the mutation rows
+  added beside each corrected positive — `test_sub_controller_chain_with_one_unsigned_link_is_not_recognized`,
+  `test_recognize_on_attest_unsigned_agent_cert_e2e`.*
+  The helper said *"Bind an unsigned identity-cert attestation. Resolver doesn't verify
+  signatures (verification happens at `:create` time)."* The quorum row said *"We don't
+  validate K-of-N here; `current_signer_set` walks the live head by structural lookup. K-of-N
+  validation happens at accept time."* Both sentences are false and both were load-bearing:
+  `:create` binds without verifying, sync and `included` ingestion never pass through the
+  accept point at all, and *"presence in the tree validates nothing"* (core §3.5). The
+  fixtures were not sloppy — they were **faithful to a belief**, and that is what made them
+  invisible.
+  ⛔ **The tell available the whole time: every one of these positives had no mutation.** A
+  positive row with no adversarial twin cannot distinguish *"the predicate works"* from
+  *"the predicate answers yes"*, and three of these four answered yes to everything. Each
+  corrected positive now ships with the unsigned arm beside it.
+  ⚠ **Expect the correction to surface as a FIXTURE failure, not a rule failure**, and expect
+  it to look like a regression. Four rows went red here on their *signed* controls because
+  they had never needed a real signature: a trusted quorum that was an opaque 33-byte constant
+  rather than a bound `system/quorum`, certs with no `mode`, a successor signed by K−1 of the
+  set that judges it. **A control failing is a report about the fixture.** Reading those four
+  as "my change broke things" and reverting is the available wrong turn.
+
 - ⭐⭐⭐ **A ROW THAT ASSERTS A VERDICT CANNOT SEE A DEFECT IN *WHICH ENTITY* WAS CHOSEN.
   ASSERT THE KEEPER, NOT THE VERDICT.**
   *2026-10-21, F170 (go's P-1, `ROUTING-2026-10-21-a` §2). Enforcement point:

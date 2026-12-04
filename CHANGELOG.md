@@ -39,12 +39,142 @@ for added surface or a breaking change, and the patch for fixes.
 
 _Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.29`, plus the post-`0.8.3.29`
 DRAFT 3 amendment — D-15, D-16, **D-17** as amended, F160 items 3 and 6, F163, F164, **F167,
-F170, F171** — and `EXTENSION-RELAY` **1.8**; wire identifier `entity-core/1.0`, V7 §8.4)._
+F170, F171** — the post-`0.8.3.30` C line and its signature companion through **DRAFT 12**
+(items 1–40), arch's **F200** `tree:put` ordering, and `EXTENSION-RELAY` **1.8**; wire
+identifier `entity-core/1.0`, V7 §8.4)._
 
 > ⚠ This line read *"through revision `0.8.3.18`"* while `dev` had absorbed the line through
 > `0.8.3.29` across eleven rounds. Corrected rather than carried: per [ADR-0002] the targeted
 > spec level is the one thing this file has to state exactly, and a `Protocol:` line eleven
 > revisions behind the build is the failure mode the out-of-band convention exists to prevent.
+
+**A quorum's revocation of its own event is final, and a keeper that resolves nothing keeps
+nothing — the signature companion's DRAFT 12 (items 32–40) and `tree:put`'s admission order:**
+
+- ⛔ **A correctly signed `quorum:update` of an identity-resolved group silently never took
+  effect** (item 34). The read path resolves a quorum's members through their controller
+  certs and then looks for signatures **by the resolved controller keys**; the keeper that
+  decides whose signatures a creating operation may retain returned the **member
+  references** for exactly the two event kinds whose set is read from an event's own fields.
+  So the signature ended with the request, the walk found none at read time, and the group
+  did not rotate — **with a `200` on the wire and nothing refusing.** No conformance vector
+  at any of the three implementations can see this: every passing identity-resolved check
+  verifies an *ordinary* attestation, which resolves through the normal path, and under the
+  `concrete` mode the resolver is the identity function so the two sets coincide.
+- **A revocation by a quorum of its own event is final** (item 33). It counts by its own
+  `not_before`/`expires_at` alone: no revocation of it and no successor of it counts, and no
+  verifier runs for one. Reversing such a revocation would hand the quorum back to a set
+  whose own members withdrew it — and the usual reason to withdraw is that the set's keys are
+  no longer trusted. The set holding the quorum afterwards reaches any set it wants by
+  signing a **successor**, which it is already entitled to do. *This peer already answered
+  correctly, by accident: the reversing recursion opened on a guard that returns early for
+  anything that is not a quorum event. It is now final by construction, and the test asserts
+  that no set is resolved to judge such a statement rather than asserting the answer.*
+- **One unverified controller certificate no longer refuses `configure` outright** (item 36).
+  Phase 2 enumerates **verified** live controllers; a certificate that does not verify is
+  ignored rather than fatal, and `403 controller_invalid` is **retired** along with phase 3
+  — a check that re-asked phase 2's question and could only disagree by refusing something
+  phase 2 had admitted. Junk in the tree is not a veto over a genuine controller.
+- **A forked signer-set chain answers `409 quorum_chain_forked` on a write** (item 38),
+  carrying the quorum id and the fork point, while `quorum:verify` answers a **read** —
+  `200 {valid: false, signed_by: [], reason: "quorum_chain_forked"}`, with `reason` present
+  only when no set is determined. This closes `SA-PY-101`: the spelling was in no code table,
+  so emitting it as a status code was non-conformant under §3.3's default-code force, and
+  this peer refused under an existing spelling and routed the ask instead of inventing one.
+- **The chain is walked by branch** (item 32): a superseding event with a live descendant is
+  passed through even when it is itself revoked, so a retired set cannot roll a quorum back,
+  and any chain of three resolves to its head rather than to the quorum entity's original
+  set. *Already the shape here; now the text says so.*
+- **`tree:put` admits a submission before it tests any precondition** (arch's F200). A
+  tampered entity submitted with a stale `expected_hash` now answers `400 hash_mismatch` —
+  the submission was never admissible — rather than `409 hash_mismatch`, which told the
+  caller it had lost a retryable race. Both refusals share one token and are different rows
+  of the error table. The authorization check on the write path deliberately keeps its place
+  *above* admission, pending a cohort ruling on whether admission precedes authorization.
+- **A signer set is resolved once, and a cache is optional** (items 39 and 37) — both already
+  held here; item 37 relaxes a *"MUST cache"* this peer satisfied by caching the unresolved
+  pair.
+- **An ambiguously claimed party is undecidable** (item 40) — conformant by construction: a
+  party's statements are judged by its key, and this peer has no verifier-claims registry
+  that could take that over.
+
+**What counts as a statement, and what a quorum's chain says, under the post-`0.8.3.30`
+signature companion DRAFTs 9, 10 and 11 (items 26–31):**
+
+- **A `quorum-update` counts only if it verifies, and only if its predecessor is a link**
+  (item 30, and the half a per-update check misses). The signer-set walk trusted every
+  `quorum-update` bound under `system/quorum/{q}/event/`, on the strength of a *Trust model*
+  paragraph asserting each had been validated on arrival — and nothing made that true, since
+  `:create` and `:update` bind without verifying and sync never passes through an accept
+  point. **An unsigned `quorum:update` naming a new signer took the quorum at once.** The
+  walk now verifies forward from the quorum entity, so an update that does not verify is not
+  a link and carries nothing above it: an unsigned U1 naming X followed by a U2 that X signs
+  over U1's set no longer makes X the quorum in two writes.
+- **A statement about a quorum's own event is judged by the set that event puts in effect**
+  (item 29), read from the event's own fields — never from `current_signer_set`, whose answer
+  depends on whether the statement being judged counts. So the set an update **installed** may
+  revoke it, with predecessor revival restoring the set before it, and the set it **replaced**
+  may not. Entitlement is a field comparison tested before any verifier runs.
+- **A forked quorum chain determines no set** (item 31). Two verified live successors of one
+  event answer `quorum_chain_forked`, and nothing verifies as the quorum at that `as_of`.
+  `EXTENSION-ATTESTATION` §5.3's larger-`(not_before, content_hash)` default is not used for
+  a quorum: both fields are chosen by whoever signs, so a retired set whose keys leaked could
+  sign a later-dated successor and take the quorum back. Failing closed turns that into a
+  denial. `system/quorum:verify` answers `200 valid: false` with
+  `reason: quorum_chain_forked` — the wire form is not yet pinned upstream and is filed as
+  `SA-PY-101`.
+- **A member whose resolution fails voids its own slot** (item 29), and the rest of the set
+  resolves. An error at the set gave one member a veto over every quorum it belongs to —
+  including the `quorum-update` that would remove it, which is judged over a set containing
+  it. The resolution bound now travels in context across the verifier, resolver and liveness
+  hops, where a per-invocation counter reset on every hop.
+- **A retention ends when its authority is no longer bound** (DRAFT 9 item 6), not only at
+  its declaring operation — by a plain `tree:put` removal of the binding or by a replacement,
+  while a rebinding that changes only state keeps it (DRAFT 10 item 6). Read together those
+  are a present-tense condition, so a kind declares *does the authority bound here still rely
+  on this?* rather than hooking each write path — which matters because `:uninstall` removes
+  its binding without going through the change pathway at all.
+- **The signer-set cache holds the unresolved pair** (item 27) and answers what a fresh walk
+  would (item 30), so a member's controller rotation is visible with no write under
+  `system/quorum/`, and an update signed after it was bound takes effect at the next call.
+
+**Statements a check keeps only when they verify — *find the live X* is not *find X*:**
+
+- **A liveness check never examines its subject's own signature**, by design: it answers
+  whether anything supersedes or revokes the statement. Three readers here treated it as a
+  validity check, and each was reachable with no key at all. An unsigned controller
+  certificate made any key a member's controller in **every** identity-resolved group that
+  member belongs to; two unsigned certificates got a connecting peer past
+  `identity_required` onto a real connection capability; and an unsigned certificate in
+  `system/identity:configure`'s controller enumeration minted a live peer→controller
+  capability and re-bound a grantee whose access had been revoked. Every reader now verifies
+  the statement it keeps, and a gate fails any new call site that does not.
+- **A quorum's self-revocation counts.** A second, single-signature check ran after the
+  K-of-N one — and a quorum has no key and is named as `signer` by no signature — so **no**
+  quorum self-revocation ever counted, at any reader. `system/identity:configure` answered
+  `403 controller_invalid`, the controller walk returned a revoked certificate, and role
+  recognition admitted an agent under one.
+- **`system/identity:configure` with no live controller answers `200`** with `caps: []` and
+  the peer-config persisted (item 28), rather than `403 controller_invalid`.
+- **An already-resolved signer set is never re-resolved.** Passing both the resolved set and
+  the resolution mode's resolver resolved every member twice: invisible under `concrete`,
+  whose resolver is the identity function, and fatal under `identity-resolved`, where it
+  emptied every slot — so a **genuine** controller's statement was not valid as its group's.
+
+**Measured:** `make test` `5853 passed, 81 skipped`, exit 0. Cohort gate
+(`entity-core-go/scripts/validate-complete.sh python`, check set at its 2026-11-02 tip — the
+commit is on the internal tracker, which does not publish, because a `dev` sha resolves to
+nothing for a reader of `master` ([ADR-0012] Am. 1)): **nine of eleven passes ran and every one
+exited 0** — every surface `1838 · 1822 P · 15 W · 0 F · 1 S`, the core profile
+`936 · 811 P · 11 W · 0 F · 114 profile-keyed S`, the unprotected binding
+`1832 · 1815 P · 16 W · 0 F · 1 S`, multi-peer `215 · 213 P · 1 W · 0 F · 1 S`, role gating
+`5 · 5 P`. The two that did not run are a flag only the reference implementation carries and the
+protected binding this peer conformantly does not register.
+
+> ⚠ One container run of the suite reported a single failure in a row that is deterministic by
+> construction (its clock is injected) and that passes in isolation and on two further full
+> runs. Recorded as **seen once and not reproduced**, not as a defect — the same standard this
+> release applies to another implementation's report about this one.
 
 **Which candidate a check accepts, and which one it keeps, under post-`0.8.3.29` DRAFT 3:**
 

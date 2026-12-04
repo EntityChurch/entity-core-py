@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-21 · public: v0.8.0 (master)_
+_Updated: 2026-11-02 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-21 at `5735 passed, 78 skipped in 156.30s`, 0 failures.** The skips are
+measured 2026-11-02 at `5853 passed, 81 skipped in 197.09s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,202 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## The reader resolved and the keeper did not, so a signed rotation never happened — and two of the six rows we were asked to run could not see what they named (2026-11-02, DRAFT 12)
+
+**The signature companion's DRAFT 12 is built — items 32 through 40, plus arch's F200
+`tree:put` ordering.** One of the nine items was a live defect here, one was correct only by
+accident, one closed a filing of ours, and two were already conformant in a way the cohort's
+rows cannot measure at this seat.
+
+### The defect: two halves of one question disagreed about what a signer set is
+
+⛔ **A correctly signed `quorum:update` of an identity-resolved group silently never took
+effect.** At read time the walk resolves each member through its controller certificate and
+then looks for signatures **by the resolved controller keys**. At write time the function
+deciding whose signatures a creating operation may keep returned the **member references**,
+for exactly the two event kinds whose set item 29 reads from an event's own fields. So the
+keeper kept signatures no reader would ever look for: the signature ended with the request,
+the walk found none, and the update was not a link.
+
+⚠ **The symptom is a silence.** A `200` comes back, the attestation binds, and the quorum
+does not move. Nothing refuses, so there is no code to search for.
+
+⛔ **And a green cohort gate cannot rule it out — by construction, at every seat.** Two
+independent conditions have to coincide: the statement must be a quorum's **own event** (the
+only path that reads its set from fields rather than from the resolver), *and* the mode must
+not be `concrete` (whose resolver is the identity function, so the two sets are equal). Every
+identity-resolved check that passes here verifies an **ordinary** attestation and goes through
+the resolving path. **go found its own instance of this by reading our packet and checking the
+mirror; we found ours because go asked for one grep.** The rule both halves earn: *when a set
+is read from fields rather than from the resolver, resolve it at every consumer or at none.*
+
+### Correct by accident is not conformant — and no wire row can tell
+
+**A quorum's revocation of its own event is final** (item 33): it counts by its own temporal
+fields alone, nothing about it counts, and **no verifier runs for a statement about it.** This
+peer already gave the right answer, for a reason two call sites away — the recursion that
+would have reversed a revocation opened with a guard returning early for anything that is not
+a quorum event, so the recursion, its cycle bound, and the comment justifying it were all
+**dead code**. ⚠ **go hit the same ambiguity from the other side and said so**: its row also
+passed before its own rework, because a resolution bound stopped the reversing statement.
+*When two seats independently cannot distinguish conformance from luck with a wire row, the
+check belongs in-process* — so the test asserts the judging set is **never resolved**, not
+that the answer is right.
+
+### Two of the six rows we were asked to run do not discriminate here, and that is the report
+
+⭐ **Every row in the new module carries a measured *does it redden on the old code?* column**,
+produced by reverting each fix in turn rather than by reasoning. Two came back **no**:
+
+- **The chain-of-three walk** (item 32). Installing §5.3's landed live-only filter changes
+  nothing here, because the liveness question asks whether a live *admissible* successor
+  supersedes the link — and admissibility of a quorum update re-enters the very walk that is
+  resolving it, falls back to a single-signature check against a **keyless** quorum, and
+  fails. **The filter the row discriminates cannot fire inside a quorum walk at all.**
+- **`configure` ignoring an unverified controller** (item 36). Restoring the retired check
+  leaves the row green: the enumeration has excluded unverified certificates since the
+  previous cut, so nothing ever reached the check to be refused by it. What item 36 lands
+  here is the **removal of an unreachable check**, and the discriminators are a source gate
+  and the 403 census, both of which do redden.
+
+⛔ **The failure mode this guards against is importing another seat's history as your own
+premise.** Those rows were written against go's code, where both mutations are live. Relayed
+to us they arrive looking like our coverage of items 32 and 36 — and a report saying *"all six
+rows green"* would then claim evidence nobody has.
+
+### What else moved
+
+- **`409 quorum_chain_forked`** on a forked-chain write, closing **`SA-PY-101`** — which arch
+  ruled the same day it was filed, taking **both** edits we had offered as alternatives,
+  because a write that refuses and a read that reports are two operations answering one
+  condition rather than competing readings. The lesson for the next filing: *enumerate the
+  surfaces a gap spans, not the choices available.* Routing rather than minting an undefined
+  code has now paid off three times.
+- **`tree:put` admits before it tests a precondition** (F200): a tampered entity with a stale
+  `expected_hash` is `400`, not the `409` that told a caller it had lost a retryable race.
+  ⚠ The write-path authorization check deliberately **keeps its place above** admission —
+  go has routed whether *"admission, then the path"* reaches past dispatch and asked both
+  peers not to move for it yet, so moving it would answer an unruled question unilaterally.
+- **A fixture whose own premise expired during the suite** was found and fixed: a policy entry
+  stamped live-for-180-seconds at module **import**, in a suite that takes ~215 s. It had
+  started failing *into* the exact value the defect under test produces. Its clock was
+  half-injected — the parameter reached the arithmetic, while the liveness predicate read the
+  real clock by design.
+
+## *Find the live X* is not *find X* — three readers here were reachable with no key at all, and the blocker that hid four rulings was one redundant argument (2026-11-02)
+
+**The signature companion's DRAFTs 9, 10 and 11 are built — items 26 through 31 — together with
+a class of authorization defect that had three live instances in this peer.** The two are in one
+entry because they arrived together and one was hiding the other.
+
+### The class: liveness is not validity
+
+A liveness check answers *"does anything supersede or revoke this statement"*. It deliberately
+does **not** examine the statement's own signature — a creating operation deliberately does not
+validate one either. Three readers here treated *the live X* as *a valid X*, and every one of
+them was reachable by binding an attestation that nobody signed:
+
+- **An unsigned controller certificate made any key a member's controller** — in *every*
+  identity-resolved group that member belongs to.
+- **Two unsigned certificates got a connecting peer past `identity_required`**, onto a real
+  connection capability with the default role's grants.
+- **An unsigned certificate in the controller enumeration minted a live peer→controller
+  capability**, and re-bound a grantee whose access had been revoked.
+
+⛔ **Fixing those one at a time is what lets the fourth one ship**, so the remedy is a gate rather
+than three patches: every call to a liveness predicate outside the attestation substrate must
+pass a verifying predicate, or carry a ledger row naming what verifies instead. The ledger is a
+ratchet in both directions — a row for a site that no longer needs one fails too.
+
+⚠ **And the fix immediately over-corrected, in a way worth recording.** The verifier handed to
+liveness was identity's own narrowing — structure plus the topology-appropriate signature — and
+**a revocation is not an identity kind**, so the narrowing refused every revocation and nothing
+was revocable through those readers. A fail-open created by a fail-closed fix, caught by the
+cohort gate rather than by anything here. The predicate now dispatches on kind: identity kinds by
+identity's narrowing, everything else by the substrate default, which is K-of-N when the
+attesting party is a quorum. **Both arms verify**, which is the property that makes a narrowing
+safe and the one an `else: True` would have thrown away.
+
+### The blocker: a redundant argument that emptied every slot
+
+**Four of the round's rulings were unmeasurable here before anything was built.** Every
+identity-resolved row failed at its **signed control** — a genuine controller's statement was not
+valid as its group's — and a control failing is a report about the fixture or the substrate,
+never about the rule under test.
+
+The cause: the resolved signer set was handed to the K-of-N verifier **together with the
+resolution mode's resolver**, so every member resolved a second time. Under the `concrete` mode
+the resolver is the identity function and nothing shows; under `identity-resolved` the second
+pass asked for the controller *of a controller's peer hash*, found nothing, and emptied the slot.
+
+⭐ **Two of the four call sites were in different modules, and the second would have survived a
+fix aimed at the failing row.** It was found by grepping the call *shape* rather than the
+symptom. A defect whose visibility depends on which plugin is installed is a class, not a bug.
+
+### What the companion drafts changed
+
+- **The quorum chain is walked and verified, forward from the quorum entity.** An unsigned
+  `quorum:update` naming a new signer used to take the quorum at once — measured on three
+  independent wires, on the strength of a *Trust model* paragraph that nothing made true. An
+  update that does not verify is not a link and carries nothing above it, which closes a
+  two-write takeover: an unsigned update naming X, then one X signs over the set the first
+  installed.
+- **A statement about a quorum's own event is judged by the set that event puts in effect**,
+  read from its own fields. A judge cannot depend on its own verdict — which is what made the
+  previous reading recurse without terminating. So the set an update *installed* may revoke it;
+  the set it *replaced* may not.
+- **A forked chain determines no set.** The inherited tie-break picks the larger
+  `(not_before, content_hash)`, and both are chosen by whoever signs — so a retired set whose
+  keys leaked could sign a later-dated successor and take the quorum back. Failing closed turns
+  a takeover into a denial.
+- **A failing member voids its own slot** rather than erroring at the set, so no member holds a
+  veto over its quorum — including over the update that would remove it.
+- **A retention ends when its authority is no longer bound**, not only at its declaring
+  operation. Read with its companion clause — *a rebinding that changes only state releases
+  nothing* — that is a present-tense condition, so a kind declares *is my authority still bound
+  here?* and a replacement re-establishes its own set after the write. No write path needs
+  hooking, which matters because the uninstall path never reaches the change pathway at all.
+
+### The one question routed rather than settled
+
+The fork refusal names `quorum_chain_forked`, and upstream names it as the **function's** error
+without pinning what the wire answers. As a status `code` the spelling is in no specification's
+code set, and the protocol's default-code rule would fall it back to a generic conflict that says
+less. So `system/quorum:verify` answers *not valid* with the fork as its stated reason, and the
+question is filed. This peer has done that before and been ruled in its favour twice — a repo
+that keeps emitting an undefined spelling has nothing to route when the fold comes.
+
+### Numbers
+
+**`make test`: `5853 passed, 81 skipped`, exit 0.** The skips are the interoperability rows that
+need another implementation's live peer and the conformance rows whose vector files live in a
+sibling checkout the container cannot see; none is new. A local run reports a slightly different
+total for the same reason, in the other direction.
+
+**Under the reference implementation's gate, nine of eleven passes ran and every one exited 0** —
+every surface `1838 · 1822 P · 15 W · 0 F · 1 S`, the core profile
+`936 · 811 P · 11 W · 0 F · 114 profile-keyed S`, the unprotected binding
+`1832 · 1815 P · 16 W · 0 F · 1 S`, multi-peer `215 · 213 P · 1 W · 0 F · 1 S`, role gating
+`5 · 5 P`. The two that did not run are a flag only the reference implementation carries, and the
+protected binding this peer conformantly does not register.
+
+⚠ **One container run of the suite reported a single failure** in a row that is deterministic by
+construction — its clock is injected precisely so the row cannot depend on wall time — and that
+passes in isolation and on two further full runs. **Recorded as seen once and not reproduced,
+not as a defect**, which is the same standard this round applied to another implementation's
+report about this peer, and it would be dishonest to use a looser one here. The box was running
+two other seats' conformance gates at the time and the run took 40% longer than its neighbours.
+
+⚠ **Four of those rows went green only after four earlier gate runs**, and three of the four
+defects the gate found were made by *this round's own fixes* rather than by the rulings: a
+verifier that refused revocations, an entitlement check that ran after the verification instead of
+before it, and a creating operation that kept no signature so a correctly signed update never took
+effect. **A falling failure count is not progress toward one root cause** — a lesson this repo
+already had written down, and paid for again.
+
+*(This file publishes, so it cites no internal commit — [ADR-0012] Am. 1. The shas and the gate
+numbers are on the internal trackers.)*
 
 ## The cycle closes here: four items built, and two of them were made by last round's fixes (2026-10-21)
 

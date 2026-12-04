@@ -12,6 +12,50 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐⭐ **A FILING THAT OFFERS TWO EDITS AS *ALTERNATIVES* INVITES A CHOICE. `SA-PY-101`
+  NEEDED BOTH, GOT BOTH, AND ONLY BECAUSE ARCH SAW THAT THEY WERE NOT ALTERNATIVES.**
+  *2026-11-02. `SA-PY-101` filed and ruled the same day, as companion DRAFT 12 **item 38**.
+  Enforcement point: `SA-PY-101`'s closure entry, and the `quorum_chain_forked` row in
+  `tests/unit/test_status_code_hygiene_x10.py`'s `DEFINED` table.*
+  Our *What upstream could rule* listed three numbered options: **(1)** define
+  `quorum_chain_forked` as a `409` in QUORUM's status table, **(2)** pin `:verify` to `200
+  valid: false` with a reason, **(3)** leave it to the implementation. Item 38 took **(1) and
+  (2) together**, because they are not competing readings — they are **two operations
+  answering one condition**, a write that refuses and a read that reports. Offering them as a
+  menu was the one weak part of an otherwise well-aimed filing, and option **(3)** should not
+  have been written down at all: we argued against it in the same breath (*"workable only
+  because go's row already accepts either, which is itself the sign that the question is
+  open"*), which makes it an option we did not want anyone to pick.
+  ⭐ **The rule: enumerate the SURFACES the gap spans, not the choices available.** If a
+  condition is reachable from a write and a read, a ruling that names one leaves the other
+  split — and *split* is what three seats answering one write three ways looks like (go `500
+  signer_set_resolve` → `409 conflict`, here `400 current_signer_set_failed`, rust unstated).
+  ⚠ **This is the complement of the `SA-PY-79`…`-81` lesson, not a contradiction of it.**
+  That one was *name the concrete edit and it gets ruled*; this one is *name every surface the
+  edit has to cover.* Both are about reducing what the ruler has to infer.
+
+- ⭐⭐ **ROUTING INSTEAD OF MINTING AN UNDEFINED CODE HAS NOW PAID OFF THREE TIMES, AND THE
+  THIRD CAME BACK IN A SINGLE DAY.**
+  *2026-11-02, `quorum_chain_forked` — after `branch_exists` and `cascade_depth_exceeded`
+  (X-10 → V-1 and C-1). Enforcement point: `tests/unit/test_status_code_hygiene_x10.py`,
+  which reddens on any emitted spelling absent from `DEFINED` and caught this one on its
+  first run.*
+  Item 31 said `current_signer_set` *"returns `error: quorum_chain_forked`"* and said nothing
+  about the wire. Emitting that as a status `code` would have been **non-conformant** under
+  core §3.3's *Default-code force* — an undefined spelling falls back to the status default —
+  so this seat answered `quorum:publish` with the existing `400 current_signer_set_failed`,
+  carried the name in `:verify`'s `reason` where §3.3 does not govern it, and filed the ask.
+  Item 38 then created QUORUM §6.6 with exactly the row we asked for.
+  ⛔ **Item 38 states the cost of the other choice in the spec's own words:** *"under the
+  landed text `quorum_chain_forked` was in no code set, so a seat that emitted it as a `code`
+  was non-conformant without knowing it."* **Without knowing it** is the operative phrase —
+  nothing in item 31 points at §3.3, so a seat reading only item 31 mints the code and passes
+  its own tests.
+  ⚠ **The asymmetry that makes this strategy correct: a repo that kept emitting the undefined
+  spelling would have had nothing to route**, and one that deleted the ask along with the
+  emission would have had nothing to point at when the fold came. **Fall back to the default,
+  carry the name somewhere §3.3 does not govern, and file.**
+
 - ⭐⭐⭐ **WE ARGUED A POSTURE FROM A PRINCIPLE THAT WAS TRUE, AND LOST, BECAUSE THE PRINCIPLE
   WAS NOT ABOUT THE THING AT STAKE. NAME THE PROPERTY A POSTURE PROTECTS, THEN CHECK THAT THE
   PROPERTY IS WHAT THE INPUT TOUCHES.**

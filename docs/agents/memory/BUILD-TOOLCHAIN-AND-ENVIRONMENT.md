@@ -10,6 +10,34 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⭐⭐ **A CHECK DERIVED FROM ONE INSTANCE ENCODES THAT INSTANCE'S SHAPE, NOT THE MECHANISM —
+  AND THE TRUNCATED-uv-CACHE CHECK THEN REPORTED AN INTACT CACHE WHILE THE BUILD KEPT FAILING.**
+  *2026-11-02, third instance of the truncated-`archive-v0` failure. Enforcement point:
+  `scripts/check-uv-archive-cache.sh`, predicate widened from "no `.py` at all" to "fewer
+  `.py` than its own `RECORD` lists".*
+  The script written for instance two asked *"the package directory has files and none of them
+  is a `.py`"*. Instance three was `AttributeError: module 'pathspec' has no attribute
+  'GitIgnoreSpec'` — the same mechanism, **partially** truncated: `pathspec/` held **3** of
+  the 31 `.py` files its `RECORD` lists. `__init__.py` was present, `import pathspec` worked,
+  and the script printed *"uv archive cache looks intact"* while `uv sync --frozen` died on
+  the next line.
+  ⛔ **The reason the narrow predicate shipped is the instructive part: in both earlier
+  instances the truncation happened to be TOTAL, so *zero* and *short* were indistinguishable
+  in all the evidence that existed.** The entry above it even records the first draft being
+  wrong in the *other* direction and being corrected against the `RECORD` — and the correction
+  stopped at *"the `RECORD` lists at least one `.py`"* when it could have gone one word
+  further to *"lists N and we have fewer"*. **Counting cost nothing: the `RECORD` was already
+  open.**
+  ⭐ **And the widened check found the NEXT failure in the same pass** — `hatchling`, 16 of 67
+  — which the memory entry had predicted as a separate iteration (*"the build then surfaced
+  the next corrupt one, so expect to iterate"*). One run instead of three.
+  ⚠ **The transferable rule, which is not about caches:** when you turn a finding into a
+  check, write the predicate against the **mechanism you can name** (a half-written unpack),
+  not against the **symptom you observed** (an empty directory). If you cannot tell the two
+  apart from the instances you have, say so in the check — then the next instance widens it
+  instead of silently passing it. The three truncated sets were also three *different* sets of
+  packages, which is why neither this check nor the memory entry keys on package names.
+
 - ⛔⛔ **`git stash -q && <linter> && git stash pop -q` DOES NOT POP — AND THE GATE THEN RUNS
   AGAINST A TREE WITH NONE OF YOUR WORK IN IT.**
   *2026-10-20, measuring the ruff delta mid-round. Enforcement point: use `;` between a stash
@@ -167,6 +195,20 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
   missing `ruff` failing rather than skipping so the gate cannot read green by not running.
   **Corollary for the other 645:** before dismissing a lint class as cosmetic, ask which of
   its findings would be *invisible at runtime* — that subset is not cosmetic.
+
+- **`uv run` refuses outright when the host has no Python 3.12, and it is not a repo
+  problem.** *Moved out of `AGENTS.md` 2026-11-02, when that file crossed its 30 KiB cap —
+  this is a tier-3 fact by the stated rule: you need it when you hit it, not before your
+  first change.*
+  `.python-version` pins **3.12** and a 3.11 venv is a common state on this host. The message
+  is *"No interpreter found for Python 3.12"*. Either `uv python install 3.12`, or drive the
+  venv directly — **`.venv/bin/python -m pytest`**, which is what every local measurement in
+  this repo's recent status docs actually used. **`make test` is unaffected**: the container
+  pins 3.12 too, which is the whole point of the canonical path needing only `make` +
+  `podman`.
+  ⚠ Related but distinct from the stale-venv entry below: that one is a venv missing a
+  *package*, this one is `uv` declining to select an *interpreter*. Same command, two
+  failures, different fixes.
 
 - **A stale venv is a false green that only subprocess tests can see.** *2026-08-17.*
   All six package registrations for `entity-sdk` were correct in the files, but the local

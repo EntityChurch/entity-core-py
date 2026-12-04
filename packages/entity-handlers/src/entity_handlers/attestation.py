@@ -337,6 +337,25 @@ def verify_specific_signer(
     )
 
 
+def _resolved_by_quorum_mode(
+    ctx: HandlerContext, quorum_id: bytes, members: list[bytes],
+) -> list[bytes]:
+    """``members`` through ``quorum_id``'s resolution mode (item 34).
+
+    Deferred import and a swallowed failure for the same reason as the
+    `current_signer_set` call below: ATTESTATION is the lower extension and
+    QUORUM may not be installed. If it is not, nothing resolves member
+    references anyway, so the references *are* the set.
+    """
+    try:
+        from entity_handlers.quorum import resolve_member_set
+
+        resolved = resolve_member_set(quorum_id, members, ctx)
+    except Exception:  # noqa: BLE001 — not a quorum, or unresolvable.
+        return members
+    return resolved or members
+
+
 def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
     """The signers a statement's own type entitles — companion §0.
 
@@ -365,22 +384,64 @@ def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
         return []
 
     props = data.get("properties") if isinstance(data.get("properties"), dict) else {}
-    if props.get("kind") == "quorum-publish":
+    if props.get("kind") in ("quorum-publish", "quorum-update"):
+        # ⭐ **A statement about a quorum's own event is entitled to the set
+        # THAT EVENT puts in effect** (companion item 29) — for a successor,
+        # its predecessor's `new_signers`/`signers`, read from the predecessor's
+        # own fields; for a first event, the quorum entity's own set. Never the
+        # current set: a superseding event signed by the set it installs would
+        # be a quorum authorising its own replacement.
+        #
+        # ⛔ **`quorum-update` was missing from this test, and the consequence
+        # was that a correctly signed update never took effect.** QUORUM's
+        # `:update` carries its signature in the request, this function decides
+        # whose signatures the creating operation may keep, and an update whose
+        # signer was not *entitled* kept nothing — so the signature ended with
+        # the request and the walk, which verifies at read time, found none.
+        # Measured by `convergence.quorum_unsigned_update_changes_nothing` at
+        # its **control**: the adversarial arm passed and the control did not,
+        # so the refusal proved nothing.
+        # ⛔ **The set is RESOLVED by the quorum's own mode before it is
+        # returned** (companion item 34 `[MUST]`, go's S-39). Item 29 reads
+        # this set from an *event's fields*, which gives the member
+        # **references**; the reader resolves them and then looks for
+        # signatures by the resolved keys. Returning the references kept
+        # signatures nobody counts, so under `identity-resolved` a correctly
+        # signed `quorum:update` **never took effect** — the signature ended
+        # with the request and the walk found none. See
+        # :func:`~entity_handlers.quorum.resolve_member_set` for why no wire
+        # row at any seat can see this.
         supersedes = _normalize_hash(data.get("supersedes"))
         if supersedes is not None:
-            # ⭐ **The PREVIOUS publish's snapshot, not the current set**
-            # (QUORUM §3.3) — the set that validates *this* statement. A
-            # superseding publish signed by the set it installs would be a
-            # quorum authorising its own replacement.
             previous = ctx.emit_pathway.content_store.get(supersedes)
             if previous is not None:
                 prev_props = previous.data.get("properties") or {}
-                raw = prev_props.get("signers") or []
+                raw = (
+                    prev_props.get("signers")
+                    or prev_props.get("new_signers")
+                    or []
+                )
                 members = [
                     h for h in (_normalize_hash(x) for x in raw) if h is not None
                 ]
                 if members:
-                    return members
+                    return _resolved_by_quorum_mode(ctx, attesting, members)
+        else:
+            # A first event is judged over the quorum entity's own set, which
+            # is NOT reached by the `current_signer_set` fallback below: that
+            # answer already reflects whatever the chain says, and the point of
+            # item 29 is that it must not.
+            quorum = ctx.emit_pathway.content_store.get(attesting)
+            if quorum is not None and quorum.type == "system/quorum":
+                raw = quorum.data.get("signers") or []
+                members = [
+                    h for h in (_normalize_hash(x) for x in raw) if h is not None
+                ]
+                if members:
+                    return [
+                        *_resolved_by_quorum_mode(ctx, attesting, members),
+                        attesting,
+                    ]
 
     # ⚠ **Whether `attesting` is a quorum is a question about the PARTY, not
     # about the statement's kind.** Scoping this to `quorum-publish` kept
@@ -583,6 +644,15 @@ def _is_temporally_invalid(att: Entity, now: int) -> bool:
     return False
 
 
+def is_temporally_invalid(att: Entity, now: int) -> bool:
+    """§4.3's temporal limb on its own — `expires_at`/`not_before` against
+    ``now``. Public because a consumer that walks its own chain (QUORUM's
+    verified-link walk) needs *is this event in effect* without the
+    supersession and revocation limbs, which it decides for itself.
+    """
+    return _is_temporally_invalid(att, now)
+
+
 #: ``admissible(att) -> bool`` — does this statement count at all?
 Admissible = Callable[[Entity], bool]
 
@@ -628,19 +698,35 @@ def _is_self_revoked(
     self-revocation of a successor **revives the rotated-away predecessor, and
     its key.** Predecessor revival itself stays; only the party entitled to
     revoke the successor can now trigger it.
+
+    ⛔⛔ **AND A SECOND, SINGLE-SIGNER CHECK USED TO RUN AFTER THE K-of-N ONE,
+    SO NO QUORUM SELF-REVOCATION EVER COUNTED.** *go's S-33, open against this
+    seat since 2026-10-29 and measured at three separate readers — `configure`
+    answering `403 controller_invalid` (the code itself is since retired by
+    item 36), the controller walk returning a revoked cert, and role
+    recognition admitting an agent under it.* `admissible` is
+    already *"verified as `att.attesting`'s statement"*, which is **K-of-N
+    under QUORUM §4.1 when that party is a quorum** — and a quorum has no key
+    and is named as `signer` by no signature, so `verify_specific_signer`
+    against it can only ever fail. The line was belt-and-braces over a
+    predicate that already decided the question, and the brace refused every
+    case the belt was built for.
+    **The shape worth recognising: a redundant check added "for safety" after a
+    correct one is not free.** It is a second, weaker reading of the same rule,
+    and it wins every disagreement — because it runs last and it fails closed
+    on exactly the inputs the stronger reading exists to admit.
     """
     self_hash = att.compute_hash()
     self_attesting = _normalize_hash(att.data.get("attesting"))
     for rev in find_revocations_for(self_hash, ctx):
+        # Entitlement first: a field comparison, which can only exclude a
+        # statement and never admits one.
         if _normalize_hash(rev.data.get("attesting")) != self_attesting:
             continue
         if rev.compute_hash() in in_progress:
             continue
+        # And then the math, once — `admissible` is the whole of it.
         if not admissible(rev):
-            continue
-        if self_attesting is not None and not verify_specific_signer(
-            rev, self_attesting, ctx,
-        ):
             continue
         if _is_live(rev, ctx, now, in_progress | {rev.compute_hash()}, admissible):
             return True
@@ -677,9 +763,31 @@ def _entitled_to_supersede(
     certificate it claims to replace. Both checks are required and they are
     different; running only the first is how *foreign supersession* kills a
     statement (companion §4's row).
+
+    ⛔⛔ **THE FIELD COMPARISON COMES FIRST, AND IT IS NOT AN OPTIMISATION**
+    (companion item 29 `[MUST]`: *"a successor or a revocation whose
+    `attesting` is not the party entitled to make it is not a candidate, and
+    **no verifier runs for it**. A field comparison can exclude a statement and
+    never admits one."*)
+    *Measured 2026-11-02 by `convergence.quorum_foreign_successor_not_judged`.*
+    Verifying first re-enters the resolution that is asking the question. Take
+    an identity-resolved group G whose one member I resolves through controller
+    cert C, plus an unsigned `{attesting: G, supersedes: C}`. Asking *"is this
+    successor verified as **I**'s statement?"* reaches
+    `verified_as_party(s, G)` by way of the statement's own party, which
+    resolves G, which resolves I, which runs liveness on C — **the chain the
+    outer call is in the middle of walking.** The bound then fires, I's slot
+    voids, G resolves to nothing, and a statement signed by the **genuine**
+    controller stops being valid as its group's. One unsigned attestation, and
+    the group is denied.
+    `attesting` is a field anyone can write, so comparing it can only ever
+    *exclude* — which is why doing it first is free of the hole item 15
+    closed.
     """
     entitled = _normalize_hash(superseded.data.get("attesting"))
     if entitled is None:
+        return False
+    if _normalize_hash(successor.data.get("attesting")) != entitled:
         return False
     return verified_as_party(successor, entitled, ctx)
 
@@ -710,7 +818,12 @@ def _is_superseded(
         sh = s.compute_hash()
         if sh in in_progress:
             continue
-        if not admissible(s) or not _entitled_to_supersede(att, s, ctx):
+        # ⚠ **Entitlement BEFORE admissibility** (item 29): the field
+        # comparison inside `_entitled_to_supersede` is what keeps a verifier
+        # from running on a statement that was never a candidate — and a
+        # verifier run here can re-enter the very resolution that is asking.
+        # Reversing these two lines is the defect, not a style choice.
+        if not _entitled_to_supersede(att, s, ctx) or not admissible(s):
             continue
         new_in_progress = in_progress | {sh}
         if not _is_terminally_dead(s, ctx, now, new_in_progress, admissible):
@@ -1259,6 +1372,7 @@ __all__ = [
     "verify_attestation_signature",
     "verify_specific_signer",
     "is_attestation_live",
+    "is_temporally_invalid",
     # Graph walks
     "walk_attesting_chain",
     "walk_supersedes_chain",

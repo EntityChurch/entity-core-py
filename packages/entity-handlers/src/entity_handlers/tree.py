@@ -419,6 +419,79 @@ def _handle_tree_listing(
     return {"status": 200, "result": result}
 
 
+def _admit_put_entity(
+    entity_data: Any,
+) -> tuple[Entity | None, dict[str, Any] | None]:
+    """`tree:put`'s admission ladder — a check on the REQUEST ALONE.
+
+    Returns ``(entity, None)`` on admission, ``(None, error_response)``
+    otherwise. ⭐ **It reads no tree state, and that is the property that
+    places it**: arch's F200 puts admission ahead of every precondition, and
+    *ahead of* is only meaningful because there is nothing here for the
+    receiver's state to inform. Extracted so the order is visible at the one
+    call site rather than implied by where a block happens to sit.
+
+    §1.8 strict entity fidelity: `put` is a WIRE-RECEIPT path, so a carried
+    `content_hash` is validated and then trusted verbatim — never recomputed.
+    `Entity.from_dict` drops it and re-derives on demand under this peer's
+    HOME format, which is invisible while author and receiver share a format
+    (the recompute coincides) and silently rewrites the reference the moment
+    they do not: a SHA-384-authored entity read back as a SHA-256 hash, so no
+    holder of the authored reference can resolve it (ENC-ROUNDTRIP-FORMAT-1,
+    V7 §1.8 / v7.69 §4.5a). Validation is format-aware — it reads the claimed
+    hash's own leading format byte, not our default.
+
+    ENTITY-CORE-PROTOCOL 0.8.2.11 §6.3 — admission is TWO ORDERED STEPS, and
+    the order is a data dependency rather than a convention: step 2's inputs
+    are exactly what step 1 establishes, because you cannot compare a carried
+    `content_hash` against `content_hash({type, data})` until you know there
+    IS a content_hash, a type and a data. So a submission that is BOTH
+    malformed and mis-hashed is step 1's and answers `invalid_request` — the
+    caller reading *"your hash is wrong"* when the fix is *"your entity is not
+    an entity"* is the failure this ordering prevents, and no vector carrying
+    a single fault can discriminate it (each row's own input reaches its own
+    branch either way).
+    """
+    # STEP 1a — shape.
+    structural_error = validate_entity_structure(entity_data)
+    if structural_error is not None:
+        return None, _error_response(
+            400, "invalid_request", f"entity does not decode: {structural_error}"
+        )
+
+    # STEP 1b — the carried hash is a well-formed `system/hash` this peer can
+    # verify. Two codes: `invalid_request` for a value that never was a hash,
+    # `unsupported_content_hash_format` for one that is a hash in a format we
+    # do not implement (Appendix A v4.5's fourth row, restated from §4.7 row 5).
+    #
+    # There is NO authoring arm. `put` is a receipt path: an absent
+    # `content_hash` is a required field's absence and refuses at row 1. This
+    # peer used to fall through to `Entity.from_dict` and mint one, which is
+    # supplying an authorship the protocol assigns to the submitter — and it
+    # was invisible here because our own SDK stripped the hash, so the two
+    # defects compensated inside one tree and the round-trip looked perfect.
+    hash_error = validate_carried_content_hash(entity_data)
+    if hash_error is not None:
+        return None, _error_response(400, hash_error[0], hash_error[1])
+
+    # STEP 2 — the carried hash is the entity's hash.
+    #
+    # `HashFormatError` is NOT caught here, and that is deliberate rather than
+    # an omission: step 1b has already established the hash parses, so an arm
+    # for it would be unreachable — a second path to one wire answer that no
+    # mutation of step 1b could redden. A mutation that unarms step 1b now
+    # reddens the `invalid_request` rows instead of being absorbed.
+    try:
+        validate_entity_hash(entity_data)
+    except HashValidationError as exc:
+        return None, _error_response(
+            400, "hash_mismatch",
+            f"entity content_hash does not match its {{type, data}}: {exc}",
+        )
+    entity, _ = Entity.from_wire_dict(entity_data)
+    return entity, None
+
+
 async def _handle_put(
     params: dict[str, Any],
     ctx: HandlerContext,
@@ -480,6 +553,39 @@ async def _handle_put(
         }
 
     full_uri = ctx.emit_pathway.entity_tree.normalize_uri(request_path)
+
+    # ⭐ **ADMISSION RUNS BEFORE EVERY PRECONDITION** — arch's F200, carried as
+    # companion DRAFT 12's `tree:put` row: *"admission first (a check on the
+    # request alone: decode, `content_hash` present, hash matches), **then**
+    # the path check (403), **then** `expected_hash` (409), then for a removal
+    # whether a binding exists (404)."*
+    #
+    # ⛔ **A tampered entity used to answer `409 hash_mismatch`** when the
+    # caller also lost the CAS race, and the two share the token: the caller
+    # was told *retry, you lost a race* about a submission that was never
+    # admissible and will fail identically on every retry. Admission is a
+    # question about the **request alone** — it needs no tree state at all —
+    # so nothing about the receiver's state can legitimately answer first.
+    #
+    # ⚠ **The path check deliberately stays ABOVE this**, and that is a
+    # position rather than an oversight. Read literally, F200 puts admission
+    # before the `403` too — but at go the authorization that answers `403` is
+    # the **dispatcher's**, which runs before the handler ever sees the
+    # entity, so a tampered entity at a path the caller cannot write is `403`
+    # at go. go has routed *whether "admission, then the path" reaches past
+    # dispatch* to arch (A-G-02f-1) and told both peers **not** to move their
+    # dispatch for it yet. §6.7 makes this check *the* enforcement here, so
+    # moving admission above it would answer an unruled question unilaterally
+    # and split the cohort three ways on a leak-shaped ordering. The
+    # discriminating pair that IS ruled — `400` before `409` — is what moved.
+    #
+    # Guarded on a write: a removal carries no entity, and a removal's own
+    # 404 keeps its place after `expected_hash` for the reason stated below.
+    entity: Entity | None = None
+    if entity_data is not None:
+        entity, admission_error = _admit_put_entity(entity_data)
+        if admission_error is not None:
+            return admission_error
 
     # CAS check (V7 §3.9, three cases; the zero-hash case is v7.50 CAS-create).
     # Applies to both write and remove. ABSENT (None) → unconditional.
@@ -561,75 +667,10 @@ async def _handle_put(
             },
         }
 
-    # Store entity.
-    #
-    # §1.8 strict entity fidelity: `put` is a WIRE-RECEIPT path, so a carried
-    # content_hash is validated and then trusted verbatim — never recomputed.
-    # `Entity.from_dict` drops it and re-derives on demand under this peer's
-    # HOME format, which is invisible while author and receiver share a format
-    # (the recompute coincides) and silently rewrites the reference the moment
-    # they do not: a SHA-384-authored entity read back as a SHA-256 hash, so no
-    # holder of the authored reference can resolve it (ENC-ROUNDTRIP-FORMAT-1,
-    # V7 §1.8 / v7.69 §4.5a). Validation is format-aware — it reads the claimed
-    # hash's own leading format byte, not our default.
-    #
-    # ENTITY-CORE-PROTOCOL 0.8.2.11 §6.3 — admission is TWO ORDERED STEPS, and
-    # the order is a data dependency rather than a convention: step 2's inputs
-    # are exactly what step 1 establishes, because you cannot compare a carried
-    # `content_hash` against `content_hash({type, data})` until you know there
-    # IS a content_hash, a type and a data. So a submission that is BOTH
-    # malformed and mis-hashed is step 1's and answers `invalid_request` — the
-    # caller reading "your hash is wrong" when the fix is "your entity is not
-    # an entity" is the failure this ordering prevents, and no vector carrying
-    # a single fault can discriminate it (each row's own input reaches its own
-    # branch either way).
-    #
-    # STEP 1a — shape.
-    structural_error = validate_entity_structure(entity_data)
-    if structural_error is not None:
-        return _error_response(
-            400, "invalid_request", f"entity does not decode: {structural_error}"
-        )
-
-    # STEP 1b — the carried hash is a well-formed `system/hash` this peer can
-    # verify. Two codes: `invalid_request` for a value that never was a hash,
-    # `unsupported_content_hash_format` for one that is a hash in a format we
-    # do not implement (Appendix A v4.5's fourth row, restated from §4.7 row 5).
-    #
-    # There is NO authoring arm. `put` is a receipt path: an absent
-    # `content_hash` is a required field's absence and refuses at row 1. This
-    # peer used to fall through to `Entity.from_dict` and mint one, which is
-    # supplying an authorship the protocol assigns to the submitter — and it
-    # was invisible here because our own SDK stripped the hash, so the two
-    # defects compensated inside one tree and the round-trip looked perfect.
-    hash_error = validate_carried_content_hash(entity_data)
-    if hash_error is not None:
-        return _error_response(400, hash_error[0], hash_error[1])
-
-    # STEP 2 — the carried hash is the entity's hash.
-    #
-    # §1.8 strict entity fidelity: a validated content_hash is trusted verbatim
-    # and never recomputed. `Entity.from_dict` would drop it and re-derive on
-    # demand under this peer's HOME format, which is invisible while author and
-    # receiver share a format (the recompute coincides) and silently rewrites
-    # the reference the moment they do not: a SHA-384-authored entity read back
-    # as a SHA-256 hash, so no holder of the authored reference can resolve it
-    # (ENC-ROUNDTRIP-FORMAT-1, V7 §1.8 / v7.69 §4.5a). Validation is
-    # format-aware — it reads the claimed hash's own leading format byte.
-    #
-    # `HashFormatError` is NOT caught here, and that is deliberate rather than
-    # an omission: step 1b has already established the hash parses, so an arm
-    # for it would be unreachable — a second path to one wire answer that no
-    # mutation of step 1b could redden. A mutation that unarms step 1b now
-    # reddens the `invalid_request` rows instead of being absorbed.
-    try:
-        validate_entity_hash(entity_data)
-    except HashValidationError as exc:
-        return _error_response(
-            400, "hash_mismatch",
-            f"entity content_hash does not match its {{type, data}}: {exc}",
-        )
-    entity, _ = Entity.from_wire_dict(entity_data)
+    # Store the entity admitted above. `entity` is non-None on this branch —
+    # the removal arm returned, and admission either produced it or returned
+    # its own refusal.
+    assert entity is not None
     emit_ctx = EmitContext.from_handler_context(ctx, "put")
 
     # ⛔ **A `tree:put` under `system/signature/` is an ORDINARY write.**

@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from entity_core.crypto.identity import Keypair
+from entity_core.protocol.auth import create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
@@ -28,9 +29,12 @@ from entity_handlers.identity import (
     FUNCTION_AGENT,
     FUNCTION_CONTROLLER,
     KIND_IDENTITY_CERT,
+    MODE_INTERNAL,
+    MODE_PUBLIC,
     PEER_CONFIG_PATH,
     PEER_CONFIG_TYPE,
 )
+from entity_handlers.quorum import QUORUM_TYPE, quorum_entity_path
 from entity_handlers.role import (
     INITIAL_GRANT_MODE_ANONYMOUS_ALLOW,
     INITIAL_GRANT_MODE_ANONYMOUS_DENY,
@@ -143,22 +147,60 @@ def _att_path(h: bytes) -> str:
     return f"test/attestation/{h.hex()}"
 
 
+def _bind_signature(
+    pathway: EmitPathway, kp: Keypair, signer_hash: bytes, target_hash: bytes,
+) -> bytes:
+    """Bind ``kp``'s signature over ``target_hash`` at ``kp``'s own pointer."""
+    sig = create_signature_entity(kp, target_hash, signer_hash)
+    _emit(
+        pathway, f"{kp.peer_id}/system/signature/{target_hash.hex()}", sig,
+    )
+    return sig.compute_hash()
+
+
+def _bind_quorum(
+    pathway: EmitPathway, signers: list[bytes], threshold: int,
+) -> bytes:
+    quorum = Entity(
+        type=QUORUM_TYPE, data={"signers": signers, "threshold": threshold},
+    )
+    q_id = quorum.compute_hash()
+    _emit(pathway, quorum_entity_path(q_id), quorum)
+    return q_id
+
+
 def _bind_identity_cert(
     pathway: EmitPathway,
     *,
     function: str,
     attesting: bytes,
     attested: bytes,
+    mode: str = MODE_PUBLIC,
+    signers: list[tuple[Keypair, bytes]] | None = None,
 ) -> bytes:
-    """Bind an unsigned identity-cert attestation. Resolver doesn't
-    verify signatures (verification happens at `:create` time)."""
+    """Bind an identity-cert attestation, signed by ``signers``.
+
+    ⛔ **This helper used to bind UNSIGNED and said so in its docstring:**
+    *"Resolver doesn't verify signatures (verification happens at `:create`
+    time)."* That premise was measured false on this wire — `:create` binds
+    without verifying (ATTESTATION §6.1), sync never passes through it, and
+    **two unsigned certs got a connecting peer past `identity_required`** (go
+    `ROUTING-2026-11-02-b` §3a). ROLE §4.7 already said *signed*.
+
+    ⚠ `mode` is required by IDENTITY §3.6's structure check and was simply
+    missing before, which the old liveness-only predicate never asked about.
+    """
     att = make_attestation(
         attesting=attesting,
         attested=attested,
-        properties={"kind": KIND_IDENTITY_CERT, "function": function},
+        properties={
+            "kind": KIND_IDENTITY_CERT, "function": function, "mode": mode,
+        },
     )
     h = att.compute_hash()
     _emit(pathway, _att_path(h), att)
+    for kp, signer_hash in signers or ():
+        _bind_signature(pathway, kp, signer_hash, h)
     return h
 
 
@@ -289,13 +331,22 @@ class TestRecognizeOnAttestation:
         connecting peer's agent-cert chaining to the controller.
 
         Returns `(connecting_peer_hash, trusted_quorum_id)`.
+
+        ⚠ **The trusted quorum has to be a REAL bound `system/quorum`**, not an
+        opaque hash. It was `b"\\x00" + b"Q" * 32` — which `is_quorum_id`
+        answers False for, so a controller cert attested by it dispatches to
+        the *single-signature* topology against a peer entity that does not
+        exist, and nothing can ever verify as it. That worked only while the
+        recognition predicate asked nothing about signatures.
         """
-        # Trusted quorum hash — opaque, just needs to match peer-config.
-        trusted_quorum = b"\x00" + b"Q" * 32
+        member_kp = Keypair.from_seed(b"\xd0" * 32)
+        member_hash = _bind_peer(pathway, member_kp)
+        trusted_quorum = _bind_quorum(pathway, [member_hash], 1)
         _bind_peer_config(pathway, trusted_quorum)
 
         # Controller: bind its peer entity, then identity-cert(controller)
-        # whose `attesting` is the trusted quorum.
+        # whose `attesting` is the trusted quorum — signed K-of-N by the
+        # quorum's one member.
         controller_kp = Keypair.from_seed(b"\xc0" * 32)
         controller_peer_hash = _bind_peer(pathway, controller_kp)
         _bind_identity_cert(
@@ -303,16 +354,20 @@ class TestRecognizeOnAttestation:
             function=FUNCTION_CONTROLLER,
             attesting=trusted_quorum,
             attested=controller_peer_hash,
+            signers=[(member_kp, member_hash)],
         )
 
         # Connecting peer (the agent): bind its peer entity, then an
-        # agent-cert whose `attesting` is the controller's peer hash.
+        # agent-cert whose `attesting` is the controller's peer hash — signed
+        # by the controller, which is the single-signature topology.
         connecting_peer_hash = _bind_peer(pathway, connecting_kp)
         _bind_identity_cert(
             pathway,
             function=FUNCTION_AGENT,
             attesting=controller_peer_hash,
             attested=connecting_peer_hash,
+            mode=MODE_INTERNAL,
+            signers=[(controller_kp, controller_peer_hash)],
         )
 
         return connecting_peer_hash, trusted_quorum
@@ -436,12 +491,20 @@ class TestRecognizeOnAttestation:
 
     def test_sub_controller_chain_recognized(self):
         """Sub-controller (controller → controller → quorum): the walk
-        recurses via the controller cert's `attesting` field."""
+        recurses via the controller cert's `attesting` field.
+
+        ⚠ **Every link in the chain is signed now**, because the recognition
+        predicate verifies each cert it keeps (go `-11-02-b` §3a). A chain of
+        three unsigned certs used to be recognized, which is the same defect
+        one link deeper than the positive row above.
+        """
         pathway, _ = _make_pathway()
-        trusted_quorum = b"\x00" + b"Q" * 32
+        member_kp = Keypair.from_seed(b"\xd3" * 32)
+        member_hash = _bind_peer(pathway, member_kp)
+        trusted_quorum = _bind_quorum(pathway, [member_hash], 1)
         _bind_peer_config(pathway, trusted_quorum)
 
-        # Top controller chains directly to the trusted quorum.
+        # Top controller chains directly to the trusted quorum, K-of-N signed.
         top_kp = Keypair.from_seed(b"\xc3" * 32)
         top_hash = _bind_peer(pathway, top_kp)
         _bind_identity_cert(
@@ -449,8 +512,9 @@ class TestRecognizeOnAttestation:
             function=FUNCTION_CONTROLLER,
             attesting=trusted_quorum,
             attested=top_hash,
+            signers=[(member_kp, member_hash)],
         )
-        # Sub-controller chains to top controller's peer-hash.
+        # Sub-controller chains to top controller's peer-hash, signed by it.
         sub_kp = Keypair.from_seed(b"\xc4" * 32)
         sub_hash = _bind_peer(pathway, sub_kp)
         _bind_identity_cert(
@@ -458,8 +522,9 @@ class TestRecognizeOnAttestation:
             function=FUNCTION_CONTROLLER,
             attesting=top_hash,
             attested=sub_hash,
+            signers=[(top_kp, top_hash)],
         )
-        # Agent under sub-controller.
+        # Agent under sub-controller, signed by the sub-controller.
         agent_kp = Keypair.from_seed(b"\xa3" * 32)
         agent_hash = _bind_peer(pathway, agent_kp)
         _bind_identity_cert(
@@ -467,10 +532,57 @@ class TestRecognizeOnAttestation:
             function=FUNCTION_AGENT,
             attesting=sub_hash,
             attested=agent_hash,
+            mode=MODE_INTERNAL,
+            signers=[(sub_kp, sub_hash)],
         )
 
         recognized, _ = recognize_identity_cert(pathway, agent_hash)
         assert recognized is True
+
+    def test_sub_controller_chain_with_one_unsigned_link_is_not_recognized(self):
+        """⭐ **The mutation for the row above**, and the one that makes it
+        evidence: the same three-link chain with the **middle** cert unsigned
+        is not recognized.
+
+        Without this, the positive row passes on a predicate that verifies
+        nothing — which is exactly the state this file was in.
+        """
+        pathway, _ = _make_pathway()
+        member_kp = Keypair.from_seed(b"\xd4" * 32)
+        member_hash = _bind_peer(pathway, member_kp)
+        trusted_quorum = _bind_quorum(pathway, [member_hash], 1)
+        _bind_peer_config(pathway, trusted_quorum)
+
+        top_kp = Keypair.from_seed(b"\xc5" * 32)
+        top_hash = _bind_peer(pathway, top_kp)
+        _bind_identity_cert(
+            pathway,
+            function=FUNCTION_CONTROLLER,
+            attesting=trusted_quorum,
+            attested=top_hash,
+            signers=[(member_kp, member_hash)],
+        )
+        sub_kp = Keypair.from_seed(b"\xc6" * 32)
+        sub_hash = _bind_peer(pathway, sub_kp)
+        _bind_identity_cert(   # <- the middle link, UNSIGNED
+            pathway,
+            function=FUNCTION_CONTROLLER,
+            attesting=top_hash,
+            attested=sub_hash,
+        )
+        agent_kp = Keypair.from_seed(b"\xa4" * 32)
+        agent_hash = _bind_peer(pathway, agent_kp)
+        _bind_identity_cert(
+            pathway,
+            function=FUNCTION_AGENT,
+            attesting=sub_hash,
+            attested=agent_hash,
+            mode=MODE_INTERNAL,
+            signers=[(sub_kp, sub_hash)],
+        )
+
+        recognized, _ = recognize_identity_cert(pathway, agent_hash)
+        assert recognized is False
 
     def test_no_peer_config_blocks_recognition(self):
         """Recognition is impossible without a bound peer-config."""

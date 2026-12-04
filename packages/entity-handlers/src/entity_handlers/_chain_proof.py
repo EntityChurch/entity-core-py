@@ -58,8 +58,9 @@ Hash = bytes
 __all__ = [
     "Effect",
     "effect_at",
-    "keep_callers_chain",
     "find_request_signature",
+    "keep_callers_chain",
+    "make_bound_authority_reliance",
     "persist_chain_proof",
     "release_chain_proof",
     "request_entity",
@@ -197,6 +198,8 @@ def persist_chain_proof(
     pathway = ctx.emit_pathway
     store = pathway.content_store
     tree = pathway.entity_tree
+    #: Every link this chain holds, for the `reset` below.
+    held: list[bytes] = []
 
     for link_dict in chain:
         try:
@@ -210,6 +213,7 @@ def persist_chain_proof(
         if store.get(link_hash) is None:
             pathway.put_content_only(link)
         pathway.retentions.retain(link_hash, effect)
+        held.append(link_hash)
 
         signers: list[bytes] = []
         granter = link_data.get("granter")
@@ -253,6 +257,57 @@ def persist_chain_proof(
                     "%s did not keep a chain signature for link %s: %s (%s)",
                     effect, link_hash.hex()[:16], outcome.detail, outcome.code,
                 )
+
+    # ⭐ **THE REPLACEMENT CLAUSE, AND IT IS LAST ON PURPOSE** — DRAFT 9 item
+    # 6: *"a retention ends … by a replacement"*, with *"the release follows
+    # the write."* A re-install at the same path now retains exactly the chain
+    # it presented, so a link the new chain does **not** hold is released and
+    # *"a link the new chain also holds stays held."*
+    #
+    # ⛔ **Releasing first and retaining after would be the same two lines in
+    # the wrong order, and it loses everything on a failed write** — which is
+    # the case item 6 calls out by name: *"a failed replacing write leaves the
+    # bound authority holding what it held."* Every retain above has already
+    # happened, so this only ever drops.
+    #
+    # ⚠ Scoped to THIS effect. A link a second effect also retains — the
+    # two-keeper case, a COMPUTE install and a SUBSCRIPTION relying on one
+    # delegated link — is untouched.
+    if held:
+        pathway.retentions.reset(effect, held)
+
+
+def make_bound_authority_reliance(pathway):
+    """A DRAFT 9 item 6 reliance predicate for an effect whose authority is an
+    entity **bound at `effect.path`**: the retention lasts while that binding
+    does.
+
+    > *"A retention ends when its authority is no longer bound — by its own
+    > operation, by a plain `tree:put` removal of the binding, or by a
+    > replacement."* (DRAFT 9 item 6)
+
+    ⭐ **Two of those three are this predicate and the third is
+    :meth:`Retentions.reset`**, and splitting them that way is what makes the
+    pair implementable without chasing write paths:
+
+    - *its own operation* and *a plain `tree:put` removal* both end with **no
+      binding at the path**, which is what this answers — and it answers it at
+      read time, so it does not matter that `:uninstall` calls
+      `entity_tree.remove` directly and never reaches `emit`, nor that a plain
+      `tree:put` removal is not the declaring extension's operation at all.
+    - *a replacement* keeps the binding and changes what it relies on, so the
+      writing operation re-establishes its own set with `reset` **after** the
+      write, which is DRAFT 9's *"the release follows the write."*
+
+    ⚠ **And a rebinding that changes only state must NOT release** (DRAFT 10
+    item 6: a frozen subgraph, a decremented `remaining_executions`). It does
+    not, because such a rebinding is a plain `tree:put` — the binding is still
+    there, so this answers yes, and no handler ran to `reset` anything.
+    """
+    def relies(effect: Effect, _content_hash: bytes) -> bool:
+        return pathway.entity_tree.get(effect.path) is not None
+
+    return relies
 
 
 def release_chain_proof(ctx: HandlerContext, effect: Effect) -> None:

@@ -31,6 +31,102 @@ deleting the thing.**
 
 ---
 
+## SA-PY-101 — companion item 31 names `quorum_chain_forked` as an error but no code table defines it, so `quorum:verify` cannot refuse by name
+
+**Status:** ⭐ **RULED and ADOPTED, 2026-11-02** — companion **DRAFT 12 item 38**, in
+`PROPOSAL-A-READER-THAT-DOES-NOT-FIND-A-SIGNATURE-ASKS-FOR-IT-AND-THE-VERIFIER-IS-THE-SIGNER-S-KEY-TYPE`
+— which took **both** of the two edits we proposed, in one round.
+
+> *"`EXTENSION-QUORUM` §6: a forked chain's answer on the wire `[MUST]`. QUORUM gains §6.6,
+> an error-code table, with one row: **`409 quorum_chain_forked`** … `quorum:verify` (§6.4)
+> answers a read, not a refusal: **`200 {valid: false, signed_by: [], reason:
+> "quorum_chain_forked"}`.** … `reason` is present when no set is determined."*
+
+**What moved here:** `quorum:publish`'s fork arm, from `400 current_signer_set_failed` to
+`409 quorum_chain_forked`, carrying `quorum_id` and the fork point. `:verify` was already
+exactly what item 38 pins and did not move. The spelling is registered in
+`test_status_code_hygiene_x10.py`'s `DEFINED` table with its §6.6 citation, and
+`test_companion_draft12_quorum.py::test_quorum_fork_answer_on_the_wire` holds both halves
+with a control that asserts `reason` is **absent** on an unforked chain.
+
+⭐ **Both proposed edits were adopted, and the entry is worth keeping for why.** *What
+upstream could rule* listed defining the `409` **and** pinning `:verify` as separate options;
+item 38 did both, because they are not alternatives — they are two operations answering one
+condition, and only naming both stops a seat choosing. Arch's own framing says it: *"a fork
+is the one state a caller must tell apart from too few signatures, because only a fork needs
+the lifecycle action in §3."*
+
+⚠ **And the note about which way the ambiguity did not cut was the load-bearing part.** Item
+38 records that *"under the landed text `quorum_chain_forked` was in no code set, so a seat
+that emitted it as a `code` was non-conformant without knowing it, and the three
+implementations answered the write three ways"* — go `500 signer_set_resolve`, then `409
+conflict`; rust unstated; here `400 current_signer_set_failed`. **Three seats, three answers,
+and each one was a defensible reading of item 31.** That is what an un-pinned wire answer
+costs, and the filing is what converted it into a row.
+
+---
+
+<details>
+<summary>The filing as it stood (kept — the reasoning is what got it ruled)</summary>
+
+**Sources.** `PROPOSAL-A-READER-THAT-DOES-NOT-FIND-A-SIGNATURE-ASKS-FOR-IT-AND-THE-VERIFIER-IS-THE-SIGNER-S-KEY-TYPE`
+item 31 (companion DRAFT 11, arch `a8afe65`) · arch `ROUTING-2026-11-02-a` §1 last row and §2
+(A-G-02a-4, open) · `ENTITY-CORE-PROTOCOL` §3.3 Default-code force · proposal `POST-0.8.3.24`
+X-10.
+
+### The gap, in four lines
+
+1. **Item 31 is unambiguous about the function**: on a fork, `current_signer_set` *"returns
+   `error: quorum_chain_forked`, carrying `quorum_id` and the fork point, and nothing verifies
+   as the quorum at that `as_of`."* We built exactly that — `QuorumChainForked`, with both
+   fields.
+2. **It says nothing about the wire**, and arch records that as still open: go's A-G-02a-4
+   asks *"what should the verify call answer on a forked chain"* and arch has not pinned it.
+3. **So `quorum_chain_forked` is in no specification's code table.** §3.3's *Default-code
+   force* makes an undefined spelling non-conformant and falls it back to the status default
+   — and X-10 gives `409` the default `conflict`. A `409 quorum_chain_forked` would therefore
+   be **non-conformant**, and the conformant spelling of it, `409 conflict`, tells a caller
+   strictly less than the answer we can already give.
+4. **A fork is a different fact from a missing signature**, and that difference is the whole
+   point of failing closed: one is a takeover attempt in the graph, the other is someone who
+   has not signed yet. Whatever carries it has to survive §3.3.
+
+### What we did
+
+**`quorum:verify` answers `200 {valid: false, reason: "quorum_chain_forked", fork_point}`** —
+which is `attestation:verify`'s own established shape for *does not verify* (§6.4's
+`{valid, reason?}`), says literally what item 31 says, and puts the name in a `reason` rather
+than in a status `code`, where §3.3 does not govern it. `quorum:publish` — a write, so a
+refusal rather than an answer — refuses under the **existing** `current_signer_set_failed`
+spelling with `fork_point` as a diagnostic field.
+
+⭐ **This repo has a precedent for routing rather than minting, and it paid off.** `X-10`
+found `branch_exists` and `cascade_depth_exceeded` in no code set; this peer stopped emitting
+them, fell back to the defaults, and filed the ask — and revision 4/5 ruled both in our
+favour, with `cascade_depth_exceeded` moving status as well. *A repo that had kept emitting an
+undefined spelling would have had nothing to route.* The gate that holds that line is
+`tests/unit/test_status_code_hygiene_x10.py`, and it caught this one on the first run.
+
+### What upstream could rule
+
+1. **Define `quorum_chain_forked` as a `409` code in `EXTENSION-QUORUM`'s status table.**
+   Cheapest, and it makes the refusal available to every seat. A fork is a state conflict, and
+   `409` is where the other *"the graph says two things"* codes live.
+2. **Pin `:verify` to `200 valid: false` with a reason**, which is what we built, and say so —
+   it is already the shape `attestation:verify` uses, and `:verify` is a question, not a write.
+3. **Leave it to the implementation** and accept that two peers answer a fork differently.
+   Workable only because go's row already accepts either, which is itself the sign that the
+   question is open rather than decided.
+
+⚠ **Note which way the ambiguity does NOT cut.** `current_signer_set` raising is not in doubt
+and is not what this entry is about; a seat that reads item 31 as *"return an error code on
+the wire"* and mints one will be non-conformant under §3.3 without noticing, because nothing
+in item 31 points at §3.3.
+
+</details>
+
+---
+
 ## SA-PY-100 — `EXTENSION-REVISION`'s signature-pointer exclusion has lost every argument for it, and core C does not amend the rule
 
 **Status:** open — filed 2026-10-29, built conservatively (the exclusion stands).

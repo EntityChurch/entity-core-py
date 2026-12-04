@@ -47,6 +47,7 @@ from entity_core.utils.ecf import ecf_encode, is_hash_ref
 from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
+    make_bound_authority_reliance,
     release_chain_proof,
 )
 from entity_handlers._common import require_single_resource_target
@@ -4473,6 +4474,24 @@ class ComputeExtension(Extension):
         )
 
         _register_compute_types(ctx.emit_pathway)
+
+        # ⭐ **Companion DRAFT 9 item 6: the BINDING ends the retention, not
+        # only `:uninstall`.** An installation's retained chain is held while
+        # the subgraph bound at its path still names the capability those links
+        # belong to — so a plain `tree:put` removal, or a re-install whose
+        # chain does not contain a link, ends that link's retention, while a
+        # rebinding that changes only state (a frozen subgraph, a decremented
+        # `remaining_executions`) keeps it (DRAFT 10 item 6).
+        #
+        # ⚠ **Registered as a predicate rather than wired to a write hook**,
+        # because `:uninstall` calls `entity_tree.remove` directly and a plain
+        # `tree:put` removal is not this extension's operation at all — so
+        # there is no single write path to hook, and the two rows that measure
+        # this are precisely the ones an event-driven release misses.
+        ctx.emit_pathway.retentions.register_reliance(
+            "compute",
+            make_bound_authority_reliance(ctx.emit_pathway),
+        )
 
         logger.info("ComputeExtension initialized")
 

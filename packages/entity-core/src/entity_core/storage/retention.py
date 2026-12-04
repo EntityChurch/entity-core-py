@@ -40,13 +40,45 @@ leave the subscription's next delivery verifying. So a hash is held while
 
 ⚠ **A re-install adds to its path's effect rather than releasing first**, so a
 failed write never leaves a bound authority holding nothing.
+
+.. rubric:: And the retention ends with the BINDING, not only with the operation
+
+Companion DRAFT 9 item 6 `[MUST]`, which is the clause an end-event-only
+implementation misses: *"a retention ends when its authority is no longer
+bound — by its own operation, by a plain `tree:put` removal of the binding, or
+by a replacement."* Paired with DRAFT 10 item 6: *"a target stays held while an
+authority the extension still binds relies on it, so a rebinding that changes
+only state (a frozen subgraph, a decremented `remaining_executions`) releases
+nothing."*
+
+⛔ **Read together, those two are a PRESENT-TENSE CONDITION, not an event**, and
+that is what makes them implementable without chasing write paths. An
+event-driven release has to fire on `:uninstall`, on a `tree:put` removal, on a
+`tree:put` replacement and on every future path that unbinds an authority — and
+this peer's `:uninstall` calls `entity_tree.remove` directly, bypassing `emit`
+and therefore every hook. **Three of those four paths released nothing here, so
+a retention outlived the authority it served and `keep` answered `200`
+indefinitely.**
+
+So a kind MAY register a predicate — *does the authority bound at this effect's
+path still rely on this hash?* — and the retention is conditional on it at read
+time. A kind with no predicate keeps the pure end-event behaviour, which is
+correct for an effect whose declaring operation is the only thing that can end
+it (a relay advertisement spanning one publish).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
-__all__ = ["Effect", "Retentions"]
+__all__ = ["Effect", "Retentions", "ReliancePredicate"]
+
+#: ``(effect, content_hash) -> bool`` — does the authority **currently bound**
+#: at ``effect.path`` still rely on ``content_hash``? Registered per effect
+#: kind by the declaring extension, which is the only party that knows what its
+#: own authority relies on.
+ReliancePredicate = Callable[["Effect", bytes], bool]
 
 
 @dataclass(frozen=True)
@@ -79,6 +111,41 @@ class Retentions:
 
     def __init__(self) -> None:
         self._by_hash: dict[bytes, set[Effect]] = {}
+        self._reliance: dict[str, ReliancePredicate] = {}
+
+    # --- Reliance predicates (companion DRAFT 9 item 6) ---
+
+    def register_reliance(self, kind: str, predicate: ReliancePredicate) -> None:
+        """Declare how to tell whether *kind*'s authority still relies on a
+        hash. The declaring extension registers at install.
+
+        Re-registering the same callable is a no-op; a different one replaces
+        it, because an extension re-initialized on a fresh pathway legitimately
+        installs a new closure over that pathway.
+        """
+        if kind:
+            self._reliance[kind] = predicate
+
+    def _effect_still_relies(self, effect: Effect, content_hash: bytes) -> bool:
+        """Is *effect* still a reason to hold *content_hash*?
+
+        ⚠ **No predicate means yes**, and that is deliberate rather than
+        permissive: an effect whose kind registers nothing is one whose
+        declaring operation is the only event that can end it, and that event
+        calls :meth:`release`. Defaulting to *no* would make every such
+        retention vanish on its first read.
+        """
+        predicate = self._reliance.get(effect.kind)
+        if predicate is None:
+            return True
+        try:
+            return bool(predicate(effect, content_hash))
+        except Exception:  # noqa: BLE001
+            # ⛔ **Fail HELD, not unheld.** A predicate that raises is a broken
+            # reader, and answering *"not held"* would make `keep` refuse a
+            # genuine target and, worse, make a stored authority's signature
+            # collectable. The conservative direction here is to keep holding.
+            return True
 
     def retain(self, content_hash: bytes, effect: Effect) -> None:
         """Retain *content_hash* under *effect*. Idempotent."""
@@ -91,6 +158,44 @@ class Retentions:
         for content_hash in hashes:
             if isinstance(content_hash, (bytes, bytearray)) and content_hash:
                 self.retain(bytes(content_hash), effect)
+
+    def reset(self, effect: Effect, hashes) -> None:
+        """*effect* now retains exactly *hashes* — **a replacement, after the
+        write that establishes it has succeeded.**
+
+        Companion DRAFT 9 item 6: *"a retention ends … by a replacement"*, and
+        *"the release follows the write, so a failed replacing write leaves the
+        bound authority holding what it held."* So this is called **after** the
+        new authority is bound and its own links retained: a re-install whose
+        chain no longer contains a link drops that link, and *"a link the new
+        chain also holds stays held."*
+
+        ⚠ **Not the same call as :meth:`retain`, and the difference is the
+        failure mode each protects against.** `retain` adds, which is what
+        makes a failed write harmless — nothing is released speculatively.
+        `reset` is the deliberate second step that drops what the new chain
+        does not hold. An implementation with only `retain` grows forever; one
+        that released first and retained after loses everything on a failed
+        write.
+
+        A hash another **effect** also retains is untouched: the two-keeper
+        case is per effect, and this replaces only this effect's membership.
+        """
+        wanted = {
+            bytes(h) for h in hashes
+            if isinstance(h, (bytes, bytearray)) and h
+        }
+        empty: list[bytes] = []
+        for content_hash, effects in self._by_hash.items():
+            if content_hash in wanted:
+                continue
+            effects.discard(effect)
+            if not effects:
+                empty.append(content_hash)
+        for content_hash in empty:
+            del self._by_hash[content_hash]
+        for content_hash in wanted:
+            self.retain(content_hash, effect)
 
     def release(self, effect: Effect) -> None:
         """The end event: *effect* retains nothing any more.
@@ -107,11 +212,38 @@ class Retentions:
             del self._by_hash[content_hash]
 
     def is_retained(self, content_hash: bytes) -> bool:
-        return bool(self._by_hash.get(bytes(content_hash)))
+        """Is *content_hash* retained by at least one **live** effect?
+
+        Live in DRAFT 9 item 6's sense: the authority the effect's kind binds
+        at `effect.path` still relies on it. An effect recorded here whose
+        authority is gone or replaced holds nothing — *"the binding, not the
+        operation, ends the retention."*
+        """
+        target = bytes(content_hash)
+        return any(
+            self._effect_still_relies(effect, target)
+            for effect in self._by_hash.get(target, ())
+        )
 
     def effects_for(self, content_hash: bytes) -> frozenset[Effect]:
-        """Which effects retain this hash — for diagnostics and for tests
-        that need to assert *which* keeper is left, not merely that one is."""
+        """Which **live** effects retain this hash — for diagnostics and for
+        tests that need to assert *which* keeper is left, not merely that one
+        is.
+
+        ⚠ Filtered the same way :meth:`is_retained` filters, so the two cannot
+        disagree. A test asserting *"one keeper left"* against the unfiltered
+        set would pass while `keep` answered `404`.
+        """
+        target = bytes(content_hash)
+        return frozenset(
+            effect for effect in self._by_hash.get(target, ())
+            if self._effect_still_relies(effect, target)
+        )
+
+    def recorded_effects_for(self, content_hash: bytes) -> frozenset[Effect]:
+        """Every effect recorded against this hash, live or not — for a test
+        that needs to tell *"the record is gone"* from *"the record is there
+        and its authority is not."*"""
         return frozenset(self._by_hash.get(bytes(content_hash), ()))
 
     def __len__(self) -> int:

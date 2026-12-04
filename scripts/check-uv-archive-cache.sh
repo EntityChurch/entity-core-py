@@ -66,26 +66,48 @@ for archive in "${CACHES[@]}"; do
 	# broken is worse than no check, and it would have sent the next reader
 	# deleting cache entries for nothing.
 	#
-	# So: the entry's own `RECORD` lists at least one `.py`, the package
-	# directory **has files**, and none of them is a `.py`. That is the shape
-	# the real failure had — `trove_classifiers/` holding exactly `py.typed`
-	# beside a complete `dist-info` — and it is checked against what the entry
-	# itself claims rather than against a list of package names. The six
-	# truncated the first time and the one truncated the second were
-	# different sets, so a name list is a list that is short by one.
+	# So the discriminator is a **shortfall against the entry's own `RECORD`**:
+	# it lists N `.py` files for this package and the directory holds fewer.
+	#
+	# ⛔ **IT USED TO REQUIRE *ZERO* `.py`, AND THAT MISSED THE THIRD
+	# INSTANCE.** *2026-11-02.* `make test` died in `uv sync --frozen` with
+	# `AttributeError: module 'pathspec' has no attribute 'GitIgnoreSpec'` —
+	# the same mechanism, **partially** truncated rather than totally:
+	# `pathspec/` held **3** of the 31 `.py` files its own `RECORD` lists, so
+	# `import pathspec` worked, `__init__.py` was present, and the predicate
+	# *"has files, none a `.py`"* said clean. **This script reported an intact
+	# cache and the build failed anyway**, which is the one failure mode a check
+	# exists to remove.
+	#
+	# ⚠ **A check derived from ONE instance encodes that instance's shape, not
+	# the mechanism.** Both earlier instances happened to truncate a package to
+	# nothing, so *zero* and *short* were indistinguishable in the evidence —
+	# and the narrower reading shipped. Counting against the `RECORD` costs
+	# nothing extra (it was already being read to decide the package had `.py`
+	# files at all) and covers every degree of truncation, including the next.
+	#
+	# Checked against what the entry claims about itself rather than against a
+	# list of package names: the six truncated the first time, the one the
+	# second and the one the third were three different sets, so a name list is
+	# always a list that is short by one.
 	while IFS= read -r record; do
 		entry="$(dirname "$(dirname "$record")")"
 		grep -q '\.py,' "$record" 2>/dev/null || continue
 		while IFS= read -r pkgdir; do
 			[ -d "$pkgdir" ] || continue
-			case "$(basename "$pkgdir")" in
+			pkg="$(basename "$pkgdir")"
+			case "$pkg" in
 			*.dist-info | *.data | bin | __pycache__) continue ;;
 			esac
 			files="$(find "$pkgdir" -type f 2>/dev/null | wc -l)"
 			[ "$files" -gt 0 ] || continue
-			[ -z "$(find "$pkgdir" -name '*.py' -print -quit 2>/dev/null)" ] || continue
+			# What this entry's own RECORD says the package holds, and what it does.
+			want="$(grep -c "^$pkg/.*\.py," "$record" 2>/dev/null)"
+			[ "${want:-0}" -gt 0 ] || continue
+			have="$(find "$pkgdir" -name '*.py' -not -path '*/__pycache__/*' -type f 2>/dev/null | wc -l)"
+			[ "$have" -lt "$want" ] || continue
 			echo "TRUNCATED: $pkgdir"
-			echo "           ($files file(s), no .py, while $(basename "$record") lists some)"
+			echo "           ($have of the $want .py file(s) $(basename "$record") lists; $files file(s) total)"
 			found=1
 			if [ "$FIX" -eq 1 ]; then
 				rm -rf "$entry"

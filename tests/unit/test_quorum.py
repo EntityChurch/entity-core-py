@@ -45,6 +45,7 @@ from entity_handlers.quorum import (
     process_quorum_attestation,
     quorum_entity_path,
     quorum_event_path,
+    resolutions_in_progress,
     quorum_handler,
     verify_k_of_n_signatures,
 )
@@ -207,9 +208,13 @@ class TestResolverModes:
 
         signers, threshold, mode = current_signer_set(q_id, ctx.handler)
         assert mode == RESOLUTION_CONCRETE
+        # ⚠ **No `resolver=`.** `current_signer_set` already resolved these,
+        # and passing both resolves every member a second time — invisible
+        # under `concrete`, whose resolver is the identity function, and fatal
+        # under `identity-resolved`, where it emptied every slot. This row was
+        # the surviving model of that call shape.
         assert verify_k_of_n_signatures(
             target, signers, threshold, ctx.handler,
-            resolver=ctx.quorum_ext.lookup_resolver(mode),
         ) is True
 
     def test_tv_q2_identity_resolved_with_registered_resolver(self):
@@ -239,9 +244,10 @@ class TestResolverModes:
 
         signers, threshold, mode = current_signer_set(q_id, ctx.handler)
         assert mode == "identity-resolved"
+        # No `resolver=` — see TV-Q1. The set is already resolved, and under
+        # `identity-resolved` a second pass empties every slot.
         assert verify_k_of_n_signatures(
             target, signers, threshold, ctx.handler,
-            resolver=ctx.quorum_ext.lookup_resolver(mode),
         ) is True
 
     def test_tv_q3_identity_resolved_without_resolver_fails_closed(self):
@@ -381,17 +387,27 @@ class TestCurrentSignerSet:
         assert mode == RESOLUTION_CONCRETE
 
     def test_walks_to_live_quorum_update_head(self):
-        """A quorum-update attestation overrides the entity's signers."""
+        """A **verified** quorum-update overrides the entity's signers.
+
+        ⛔ **This row used to bind the update UNSIGNED and assert it took
+        effect**, on the strength of §4.2's deleted *Trust model*: *"we don't
+        validate K-of-N here … K-of-N validation happens at accept time via
+        `process_quorum_attestation`."* Companion item 30 deletes that premise
+        — **nothing made it true.** `:create` and `:update` bind without
+        verifying (§6.1, §6.2), sync and `included` ingestion never reach that
+        accept point, and *"presence in the tree or an index validates
+        nothing"* (core §3.5). Measured on three independent wires: an unsigned
+        `quorum:update` naming a new signer took the quorum at once.
+
+        ⚠ So the row now carries both arms. A green test asserting the
+        unsigned arm is worse than no test: it was the defect's own warrant.
+        """
         ctx = _make_ctx()
         kp1, h1 = _make_signer(211)
         _bind_identity(ctx.pathway, kp1)
         _, h2 = _make_signer(212)
         q_id = _bind_quorum(ctx.pathway, [h1], 1)
 
-        # Bind a quorum-update at the canonical event path. (We don't
-        # validate K-of-N here; current_signer_set walks the live head
-        # by structural lookup. K-of-N validation happens at accept
-        # time via process_quorum_attestation.)
         update = make_attestation(
             attesting=q_id, attested=q_id,
             properties={
@@ -406,7 +422,15 @@ class TestCurrentSignerSet:
             update,
         )
 
-        # current_signer_set may have cached; clear before re-querying.
+        # The unsigned arm: bound at its canonical path, and not a link.
+        ctx.quorum_ext.invalidate(q_id)
+        signers, threshold, _ = current_signer_set(q_id, ctx.handler)
+        assert set(signers) == {h1}
+        assert threshold == 1
+
+        # The control: K of the predecessor's set — here the quorum entity's
+        # own [h1], K = 1 — signs, and the update becomes the head.
+        _bind_signature(ctx.pathway, kp1, h1, update.compute_hash())
         ctx.quorum_ext.invalidate(q_id)
         signers, threshold, _ = current_signer_set(q_id, ctx.handler)
         assert set(signers) == {h1, h2}
@@ -465,15 +489,31 @@ def _expected_publish_path(
 
 
 class TestResolverDepthAndCycle:
-    """IDENTITY-2: resolvers that recurse into current_signer_set MUST
-    propagate _depth/_visited; the runtime enforces MAX_RESOLVER_DEPTH=8
-    and rejects cycles."""
+    """IDENTITY-2's bound, as **companion item 29** restates it.
 
-    def test_max_depth_exceeded_raises(self):
-        """A resolver that always recurses into a fresh quorum trips
-        the depth bound (8 levels deep). Each level binds a distinct
-        quorum entity (varied signers) so the visited set never matches
-        and only depth gates the recursion."""
+    ⛔ **The bound no longer errors at the set — it voids the slot.** §5.2's
+    error-at-the-set reading gave one member a veto over its whole quorum,
+    *"including the `quorum-update` that would remove it, because that update
+    is judged over a set that contains the member."* So a member whose
+    resolution meets a resolution in progress, exceeds `MAX_RESOLVER_DEPTH`, or
+    resolves to nothing **counts no signature, and the rest of the set
+    resolves.** `IdentityResolverCycle` and `IdentityResolverMaxDepthExceeded`
+    stay the slot's diagnostics.
+
+    ⚠ **And *visited* means *in progress*, carried in a ContextVar** — because
+    the hop through a registered verifier and through liveness starts a fresh
+    invocation every time, so a per-invocation `_depth` counter reset on every
+    hop and bounded nothing. go's peer died of a stack overflow on one unsigned
+    attestation for exactly that reason.
+    """
+
+    def test_max_depth_voids_the_slot_and_the_set_resolves(self):
+        """A resolver that always recurses into a fresh quorum trips the depth
+        bound — and the top-level call **answers** rather than raising.
+
+        Each level binds a distinct quorum entity (varied signers) so the
+        in-progress set never matches and only depth gates the recursion.
+        """
         ctx = _make_ctx()
         # Pre-build 10 distinct quorums (each with a unique signer set
         # so their hashes differ).
@@ -490,26 +530,47 @@ class TestResolverDepthAndCycle:
         depth_seen: list[int] = []
 
         def recursive_resolver(signer, c, *, as_of=None, _depth=0, _visited=None):
-            depth_seen.append(_depth)
-            # Use the depth as an index into the chain, so each call
-            # recurses into the NEXT distinct quorum.
-            next_idx = _depth + 1
-            if next_idx >= len(quorum_chain):
+            # ⚠ **The depth is read from the CONTEXT, not from `_depth`.**
+            # Item 29 carries the bound in `ctx` precisely because a kwarg
+            # resets on every hop through a verifier or a liveness check, so
+            # the resolver is no longer handed one and `_depth` stays 0.
+            depth = len(resolutions_in_progress())
+            depth_seen.append(depth)
+            # Recurse into the NEXT distinct quorum each level, so the
+            # in-progress set never repeats and only depth can gate it.
+            if depth >= len(quorum_chain):
                 return signer
-            current_signer_set(
-                quorum_chain[next_idx], c, as_of=as_of,
-                _depth=_depth, _visited=_visited,
-            )
+            current_signer_set(quorum_chain[depth], c, as_of=as_of)
             return signer
 
         ctx.quorum_ext.register_resolver("recursive_chain", recursive_resolver)
 
-        with pytest.raises(IdentityResolverMaxDepthExceeded):
-            current_signer_set(quorum_chain[0], ctx.handler)
+        # It terminates, and it answers.
+        signers, threshold, mode = current_signer_set(
+            quorum_chain[0], ctx.handler,
+        )
+        assert threshold == 1
+        assert mode == "recursive_chain"
+        # The bound really was reached — otherwise this row proves nothing
+        # about it and would pass on a resolver that never recursed.
+        assert max(depth_seen) >= 1
+        assert len(depth_seen) <= MAX_RESOLVER_DEPTH + 2, (
+            f"the recursion ran {len(depth_seen)} levels deep; the bound did "
+            "not span the hop"
+        )
+        # The bound fires inside a nested slot, so the outer slot still
+        # resolves to its own signer.
+        assert len(signers) == 1
 
-    def test_cycle_detection_raises(self):
-        """A resolver that recurses back into the same quorum_id triggers
-        IdentityResolverCycle."""
+    def test_cycle_voids_the_slot_so_nothing_verifies_as_that_quorum(self):
+        """A resolver that recurses back into its own quorum voids that slot.
+
+        Item 29, naming the vectors: *"**TV-Q-V-IDENTITY-2** and
+        **TV-Q-V-IDENTITY-2-cycle** become: nothing verifies as Q_a."* The
+        resolution is cyclic, the one member slot is void, and a one-member
+        quorum therefore has no signer at all — which is a denial of Q_a and
+        **not** an exception out of `current_signer_set`.
+        """
         ctx = _make_ctx()
         _, h_a = _make_signer(3011)
         q_a = _bind_quorum(
@@ -517,7 +578,7 @@ class TestResolverDepthAndCycle:
         )
 
         def cyclic_resolver(signer, c, *, as_of=None, _depth=0, _visited=None):
-            # Recurse back into q_a directly — visited set should fire.
+            # Recurse back into q_a directly — the in-progress set fires.
             current_signer_set(
                 q_a, c, as_of=as_of, _depth=_depth, _visited=_visited,
             )
@@ -525,8 +586,49 @@ class TestResolverDepthAndCycle:
 
         ctx.quorum_ext.register_resolver("cyclic", cyclic_resolver)
 
-        with pytest.raises(IdentityResolverCycle):
-            current_signer_set(q_a, ctx.handler)
+        signers, threshold, _mode = current_signer_set(q_a, ctx.handler)
+        assert signers == []
+        assert threshold == 1  # K is unchanged; there is simply no one to meet it
+
+    def test_a_cyclic_member_does_not_veto_its_quorum(self):
+        """Item 29's new control, in arch's own words: *"in `[A, B]`, K = 1,
+        with A's resolution cyclic, B's statement verifies."*
+
+        ⭐ **This is the whole reason a void slot beats an error at the set.**
+        Under the old reading, one member able to make its own resolution
+        cyclic held a veto over every quorum it belonged to — including any
+        `quorum-update` that would remove it. A void slot gives that member
+        nothing it could not already achieve by withholding its signature.
+        """
+        ctx = _make_ctx()
+        _, h_a = _make_signer(3021)
+        kp_b, h_b = _make_signer(3022)
+        _bind_identity(ctx.pathway, kp_b)
+        q_id = _bind_quorum(
+            ctx.pathway, [h_a, h_b], 1,
+            signer_resolution="cyclic_for_a", name="AB",
+        )
+
+        def resolver(signer, c, *, as_of=None, _depth=0, _visited=None):
+            if signer == h_a:
+                current_signer_set(
+                    q_id, c, as_of=as_of, _depth=_depth, _visited=_visited,
+                )
+            return signer
+
+        ctx.quorum_ext.register_resolver("cyclic_for_a", resolver)
+
+        signers, threshold, _mode = current_signer_set(q_id, ctx.handler)
+        assert signers == [h_b], "A's slot voids; B's survives"
+        assert threshold == 1
+
+        # And B's statement verifies as the quorum's.
+        subject = Entity(type="system/data", data={"tag": b"AB"})
+        ctx.pathway.content_store.put(subject)
+        _bind_signature(ctx.pathway, kp_b, h_b, subject.compute_hash())
+        assert verify_k_of_n_signatures(
+            subject.compute_hash(), signers, threshold, ctx.handler,
+        ) is True
 
     def test_max_depth_constant_is_eight(self):
         """Spec: MAX_RESOLVER_DEPTH = 8."""
@@ -584,11 +686,20 @@ class TestAsOfResolution:
 
     def test_tv_q_v16b_walks_to_state_after_as_of(self):
         """TV-Q-V16b: same setup; as_of past u2's not_before returns
-        u2's signer set."""
+        u2's signer set.
+
+        ⚠ **The fixture needed a second signature once item 29a landed**, and
+        that is a finding about the fixture, not about the rule. u2 is a
+        successor of u1, so it is judged over **u1's installed set** — `[h1,
+        h2]`, K = 2 — not over the quorum entity's `[h1]`, K = 1. With only h1
+        signing, u2 was never a link, and the row passed before only because
+        the walk verified nothing at all.
+        """
         ctx = _make_ctx()
         kp1, h1 = _make_signer(2011)
         _bind_identity(ctx.pathway, kp1)
-        _, h2 = _make_signer(2012)
+        kp2, h2 = _make_signer(2012)
+        _bind_identity(ctx.pathway, kp2)
         _, h3 = _make_signer(2013)
         q_id = _bind_quorum(ctx.pathway, [h1], 1)
         t1, t2 = 1_000_000, 2_000_000
@@ -614,7 +725,9 @@ class TestAsOfResolution:
             },
             not_before=t2, supersedes=u1.compute_hash(),
         )
+        # K-of-N over u1's installed set: BOTH h1 and h2, because u1 set K = 2.
         _bind_signature(ctx.pathway, kp1, h1, u2.compute_hash())
+        _bind_signature(ctx.pathway, kp2, h2, u2.compute_hash())
         _bootstrap_emit(ctx.pathway, quorum_event_path(q_id, u2.compute_hash()), u2)
 
         signers, threshold, _ = current_signer_set(q_id, ctx.handler, as_of=t2 + 1)
@@ -703,8 +816,18 @@ class TestCacheInvalidation:
         assert accepted is True
         assert ctx.quorum_ext.cache_lookup(q_id) is None
 
-    def test_tv_qf14_failed_validation_does_not_invalidate(self):
-        """TV-QF14: failed K-of-N validation MUST NOT invalidate cache."""
+    def test_tv_qf14_an_update_that_fails_k_of_n_leaves_the_set_unchanged(self):
+        """TV-QF14, **restated on answers** (companion item 30).
+
+        ⛔ **This row used to assert the cache was untouched, and that
+        assertion was the defect's hiding place.** §4.2.1's non-trigger 1 —
+        *"failed validation MUST NOT invalidate"* — is **deleted**, because a
+        cache is not observable and the contract belongs on what the next call
+        answers: *"a cached entry MUST be what a fresh walk returns at that
+        call."* Asserting a cache's contents pins a mechanism and says nothing
+        about correctness; worse, the old rule is what let an unverified update
+        keep a stale answer alive while the walk trusted the tree anyway.
+        """
         ctx = _make_ctx()
         kp1, h1 = _make_signer(321)
         _bind_identity(ctx.pathway, kp1)
@@ -712,13 +835,10 @@ class TestCacheInvalidation:
         _bind_identity(ctx.pathway, kp2)
         q_id = _bind_quorum(ctx.pathway, [h1, h2], 2)  # threshold 2
 
-        # Populate cache.
-        current_signer_set(q_id, ctx.handler)
-        cached_before = ctx.quorum_ext.cache_lookup(q_id)
-        assert cached_before is not None
+        before = current_signer_set(q_id, ctx.handler)
+        assert set(before[0]) == {h1, h2}
 
-        # Bind a quorum-update with INSUFFICIENT signatures (only h1
-        # signs; threshold is 2).
+        # A quorum-update with INSUFFICIENT signatures (only h1 signs; K = 2).
         update = make_attestation(
             attesting=q_id, attested=q_id,
             properties={
@@ -734,10 +854,51 @@ class TestCacheInvalidation:
         _bind_signature(ctx.pathway, kp1, h1, update_hash)
         # Note: kp2 does NOT sign.
 
-        accepted = process_quorum_attestation(update, ctx.handler)
-        assert accepted is False
-        # Cache untouched.
-        assert ctx.quorum_ext.cache_lookup(q_id) == cached_before
+        assert process_quorum_attestation(update, ctx.handler) is False
+        # The answer, not the cache: the set is unchanged.
+        assert current_signer_set(q_id, ctx.handler) == before
+
+    def test_tv_qf14a_a_late_signed_update_takes_effect(self):
+        """TV-QF14a, **new in companion item 30**: the same update, with its
+        K-th signature kept afterwards, takes effect at the next call — *with
+        no other write.*
+
+        ⭐ **This is the ordinary road, not an edge case.** §6.2 binds an
+        unsigned update and leaves gathering to the caller, so every update is
+        late-signed. The K-th signature lands at the signer's own invariant
+        pointer, **not** under `system/quorum/{q}/event/` — so a cache keyed
+        to event-path writes alone never hears about it and the update stays
+        invisible forever. That is the second half of why the hook stopped
+        classifying writes.
+        """
+        ctx = _make_ctx()
+        kp1, h1 = _make_signer(361)
+        _bind_identity(ctx.pathway, kp1)
+        kp2, h2 = _make_signer(362)
+        _bind_identity(ctx.pathway, kp2)
+        q_id = _bind_quorum(ctx.pathway, [h1, h2], 2)
+
+        update = make_attestation(
+            attesting=q_id, attested=q_id,
+            properties={
+                "kind": KIND_QUORUM_UPDATE,
+                "new_signers": [h1],
+                "new_threshold": 1,
+            },
+        )
+        update_hash = update.compute_hash()
+        _bootstrap_emit(
+            ctx.pathway, quorum_event_path(q_id, update_hash), update,
+        )
+        _bind_signature(ctx.pathway, kp1, h1, update_hash)
+
+        # One short of K, and read — which primes whatever cache exists.
+        assert set(current_signer_set(q_id, ctx.handler)[0]) == {h1, h2}
+
+        # The K-th signature becomes findable. Nothing else is written.
+        _bind_signature(ctx.pathway, kp2, h2, update_hash)
+
+        assert current_signer_set(q_id, ctx.handler)[0] == [h1]
 
     def test_sync_hook_invalidates_on_emit(self):
         """SI-6: cache MUST invalidate on validate-accept of cross-peer
@@ -776,9 +937,17 @@ class TestCacheInvalidation:
         # call).
         assert ctx.quorum_ext.cache_lookup(q_id) is None
 
-    def test_sync_hook_does_not_invalidate_on_failed_validation(self):
-        """SI-6 NON-trigger: validation failure (e.g., missing
-        signatures) must leave cache untouched."""
+    def test_sync_hook_invalidates_whether_or_not_the_write_verifies(self):
+        """SI-6's NON-trigger is **deleted** (companion item 30).
+
+        ⛔ **The hook must not classify the write.** It used to validate inline
+        and leave the cache alone on failure, which is backwards twice over: an
+        unverified update kept a stale answer *and* the walk trusted the tree
+        regardless, so the update took effect anyway. Item 30 makes the
+        contract *"a cached entry MUST be what a fresh walk returns"* and says
+        **over-invalidating is permitted** — so the hook drops the entry and
+        the walk decides what counts. One place verifies, and it is the walk.
+        """
         ctx = _make_ctx()
         kp1, h1 = _make_signer(351)
         _bind_identity(ctx.pathway, kp1)
@@ -786,12 +955,9 @@ class TestCacheInvalidation:
         _bind_identity(ctx.pathway, kp2)
         q_id = _bind_quorum(ctx.pathway, [h1, h2], 2)  # threshold 2
 
-        # Populate cache.
         current_signer_set(q_id, ctx.handler)
-        cached_before = ctx.quorum_ext.cache_lookup(q_id)
-        assert cached_before is not None
+        assert ctx.quorum_ext.cache_lookup(q_id) is not None
 
-        # Build an attestation but DON'T provide enough signatures.
         update = make_attestation(
             attesting=q_id, attested=q_id,
             properties={
@@ -800,14 +966,15 @@ class TestCacheInvalidation:
                 "new_threshold": 1,
             },
         )
-        # Only one sig (insufficient for threshold 2).
+        # Only one sig — insufficient for K = 2.
         _bind_signature(ctx.pathway, kp1, h1, update.compute_hash())
-        # Bind — hook fires, validation fails, cache untouched.
         _bootstrap_emit(
             ctx.pathway, quorum_event_path(q_id, update.compute_hash()), update,
         )
 
-        assert ctx.quorum_ext.cache_lookup(q_id) == cached_before
+        assert ctx.quorum_ext.cache_lookup(q_id) is None
+        # And the answer is still the honest one: the update is not a link.
+        assert set(current_signer_set(q_id, ctx.handler)[0]) == {h1, h2}
 
     def test_tv_qf15_invalidation_scoped_to_specific_quorum(self):
         """TV-QF15: invalidating quorum_A leaves quorum_B's cache intact."""

@@ -117,7 +117,13 @@ DEFINED = {
     "type_not_authorized": "EXTENSION-QUERY",
     "assignee_excluded": "EXTENSION-ROLE",
     "assigner_authority_insufficient": "EXTENSION-ROLE",
-    "controller_invalid": "EXTENSION-IDENTITY",
+    # `controller_invalid` was here, defined by `EXTENSION-IDENTITY` §6.0a
+    # phase 3. **Companion item 36 retires both the phase and the code**: an
+    # unverified controller cert is ignored by phase 2's enumeration, never
+    # fatal to the call. Deleted rather than kept, for this file's own stated
+    # reason — *"an absent entry is a hard zero, not an unwatched code"* — so
+    # re-emitting the spelling fails the first test above rather than passing
+    # quietly under a stale definition.
     "payload_unauthorized": "EXTENSION-SUBSCRIPTION",
     "deliver_token_insufficient": "EXTENSION-SUBSCRIPTION",
     "not_subscription_owner": "EXTENSION-SUBSCRIPTION",

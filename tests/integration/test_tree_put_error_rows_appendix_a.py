@@ -473,7 +473,7 @@ class TestTheOrderIsTheRow(_WirePeer):
         """
         from entity_handlers import tree as tree_module
 
-        source = inspect.getsource(tree_module._handle_put)
+        source = inspect.getsource(tree_module._admit_put_entity)
         structure_at = source.index("validate_entity_structure(entity_data)")
         carried_at = source.index("validate_carried_content_hash(entity_data)")
         hash_at = source.index("validate_entity_hash(entity_data)")
@@ -492,10 +492,22 @@ class TestTheOrderIsTheRow(_WirePeer):
         a convenience "author it if absent" branch would restore the compensating
         pair in one line. ``put`` reaches an ``Entity`` exactly one way — the
         wire form, carrying the validated hash (§1.8).
+
+        ⚠ **Read over BOTH functions, and that is the lesson of the move.**
+        The ladder now lives in ``_admit_put_entity`` so that F200 can place
+        it ahead of `expected_hash`, and a gate reading only ``_handle_put``
+        went green-by-absence the moment it moved: ``from_wire_dict`` was no
+        longer in the source it scanned, so the first assertion caught it, but
+        the *negative* — no authoring constructor — would have passed over an
+        empty string and kept passing forever. **A source-keyed gate that
+        asserts an absence must be told which source**, or relocating the code
+        silently retires the check.
         """
         from entity_handlers import tree as tree_module
 
-        source = inspect.getsource(tree_module._handle_put)
+        source = inspect.getsource(tree_module._admit_put_entity) + inspect.getsource(
+            tree_module._handle_put
+        )
         assert "Entity.from_wire_dict(entity_data)" in source
         assert "Entity.from_dict(entity_data)" not in source, (
             "`put` is a receipt path (0.8.2.11 §6.3): a peer MUST NOT author a "

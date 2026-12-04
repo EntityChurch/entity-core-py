@@ -781,13 +781,78 @@ class TestAuthorityRevocation:
         )
         _bind_signature(ctx.pathway, q_kp, q_h, revocation.compute_hash())
 
-        # Cert rejected. The substrate's self-revocation check fires
-        # first because the revocation shares `attesting=quorum_id` with
-        # the cert (substrate considers same-attesting revocations
-        # self-revocations). Either reason proves rejection works.
+        # ⛔ **ONE answer, not either.** This read
+        # `assert reason in ("authority_revoked", "not_live")` with a comment
+        # saying *"either reason proves rejection works"* — and that is the
+        # assertion that let go's **S-33** sit open here for five days. A
+        # disjunction over two reasons cannot see which limb fired, so when the
+        # substrate limb stopped firing (a redundant single-signer check ran
+        # after the K-of-N one, and a quorum has no key) the row stayed green
+        # on the other branch while `configure`, the controller walk and role
+        # recognition all admitted a revoked controller.
+        #
+        # The revocation shares `attesting=quorum_id` with the cert, so it IS a
+        # self-revocation at the substrate layer and step 2's liveness refuses
+        # before step 3's authority check is reached. `not_live` is the answer.
         valid, reason = identity_verify_cert(cert, ctx.handler)
         assert valid is False
-        assert reason in ("authority_revoked", "not_live")
+        assert reason == "not_live"
+
+    def test_a_k_minus_one_revocation_leaves_the_cert_live(self):
+        """⭐ **The mutation for the row above**, and what makes it evidence
+        about K-of-N rather than about *"some revocation exists"*.
+
+        A 2-of-3 quorum, one signature on the revocation. If anything other
+        than the threshold were deciding — a field comparison, a single
+        signature, mere presence — this would be red.
+        """
+        ctx = _make_ctx()
+        members = [_make_signer(511 + i) for i in range(3)]
+        for kp, _h in members:
+            _bind_identity(ctx.pathway, kp)
+        quorum_id = _bind_quorum(
+            ctx.pathway, [h for _kp, h in members], 2,
+        )
+
+        ctrl_kp, ctrl_h = _make_signer(520)
+        _bind_identity(ctx.pathway, ctrl_kp)
+        cert = make_attestation(
+            attesting=quorum_id, attested=ctrl_h,
+            properties={
+                "kind": KIND_IDENTITY_CERT,
+                "function": FUNCTION_CONTROLLER,
+                "mode": MODE_PUBLIC,
+            },
+        )
+        _bootstrap(ctx.pathway, cert_public_path(cert.compute_hash()), cert)
+        for kp, h in members[:2]:
+            _bind_signature(ctx.pathway, kp, h, cert.compute_hash())
+        assert identity_verify_cert(cert, ctx.handler)[0] is True
+
+        revocation = make_attestation(
+            attesting=quorum_id, attested=cert.compute_hash(),
+            properties={"kind": KIND_REVOCATION},
+        )
+        _bootstrap(
+            ctx.pathway,
+            f"{PUBLIC_ROOT}/cert/{revocation.compute_hash().hex()}",
+            revocation,
+        )
+        # ONE of the two required signatures.
+        _bind_signature(
+            ctx.pathway, members[0][0], members[0][1],
+            revocation.compute_hash(),
+        )
+        assert identity_verify_cert(cert, ctx.handler)[0] is True
+
+        # And the K-th signature ends it.
+        _bind_signature(
+            ctx.pathway, members[1][0], members[1][1],
+            revocation.compute_hash(),
+        )
+        valid, reason = identity_verify_cert(cert, ctx.handler)
+        assert valid is False
+        assert reason == "not_live"
 
 
 # ---------------------------------------------------------------------------
@@ -2772,20 +2837,35 @@ class TestBindingValidation:
         ))
         assert result["status"] == 200, result
 
-    def test_pi2_phase3_invalid_controller_signature_aborts(self):
-        """V7 PI-2 Phase 3 (Rev 3): :configure MUST re-verify each live
-        controller cert's signature graph as defense-in-depth. A
-        controller cert that fails verification aborts :configure with
-        403 controller_invalid (no caps issued, no peer-config persisted).
+    def test_pi2_unsigned_controller_cert_leaves_configure_with_no_controller(self):
+        """An unsigned controller cert is **not a candidate**, so `:configure`
+        has no live controller — and companion item 28 says that is `200`,
+        `caps: []`, with `peer_config` persisted.
+
+        ⛔ **This row used to assert `403 controller_invalid`, and its own
+        comment named the premise that changed:** *"`is_attestation_live`
+        returns True … so phase 2 enumerates it. Phase 3 MUST catch the missing
+        signature."* Under companion item 15 phase 2 no longer enumerates it at
+        all: an unverified statement is not a candidate, and liveness was never
+        the thing that could tell.
+
+        ⭐ **And phase 3 is now GONE, which is where that admission led.**
+        This docstring used to end *"phase 3 stays as defense-in-depth … but it
+        has no teeth on this input, and a check believed to have teeth that
+        does not is the kind of thing that gets reported rather than quietly
+        left."* It was reported, and companion **item 36** retired the phase and
+        `403 controller_invalid` with it: `_enumerate_live_controller_certs`
+        applies identity's `admissible` — structure plus the topology-
+        appropriate signature — which is the same question phase 3 re-asked, so
+        the second check could only ever disagree by refusing something the
+        first admitted. **A toothless check is not free**, because the shape it
+        had at go was a presence-based veto: one unsigned cert aborting the
+        whole call. See `test_companion_draft12_quorum.py`.
         """
         ctx = _make_ctx()
         q_kp, q_id_hash = _make_signer(2_001)
         _bind_identity(ctx.pathway, q_kp)
         quorum_id = _bind_quorum(ctx.pathway, [q_id_hash], 1)
-        # Bind a controller cert WITHOUT a valid signature (the quorum
-        # signer never signed it). is_attestation_live returns True (no
-        # self-revocation/expiry/supersession), so phase 2 enumerates it.
-        # Phase 3 MUST catch the missing signature.
         unsigned_ctrl = make_attestation(
             attesting=quorum_id, attested=b"\x00" + b"X" * 32,
             properties={
@@ -2799,7 +2879,7 @@ class TestBindingValidation:
             cert_public_path(unsigned_ctrl.compute_hash()),
             unsigned_ctrl,
         )
-        # No signature bound — verify will fail.
+        # No signature bound.
 
         result = _run(identity_handler(
             "system/identity", "configure",
@@ -2809,11 +2889,13 @@ class TestBindingValidation:
             }},
             ctx.handler,
         ))
-        assert result["status"] == 403, result
-        assert result["result"]["data"]["code"] == "controller_invalid"
-        # Phase 3 aborts BEFORE phase 4: no peer-to-controller cap was
-        # issued. (The peer-config is also not persisted since phase 5
-        # runs after phase 4.)
+        assert result["status"] == 200, result
+        data = result["result"]["data"]
+        assert data["caps"] == []
+        assert data["local_peer_to_controller_caps"] == []
+        # Item 28: the peer-config IS persisted.
+        assert data.get("peer_config") is not None
+        # And no capability was minted for a key nobody vouched for.
         cap_prefix = "system/capability/grants/identity/peer-to-controller/"
         bound = list(ctx.pathway.entity_tree.list_prefix(cap_prefix))
         assert bound == []

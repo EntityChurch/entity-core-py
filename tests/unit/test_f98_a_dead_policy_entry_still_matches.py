@@ -281,24 +281,43 @@ def test_a_live_entrys_expiry_caps_the_handshake_lifetime() -> None:
 
     ⚠ The lookup returns a *lifetime*, which is what all three call sites
     add to their own clock, so the cap arrives as *remaining* time rather
-    than as an absolute — and `now_ms` is passed to keep the row off the
-    wall clock.
+    than as an absolute — and `now_ms` is passed to keep the **arithmetic**
+    off the wall clock.
+
+    ⛔ **Only the arithmetic, and the row used to expire mid-suite because of
+    it.** `now_ms` reaches the subtraction and nothing else: whether the entry
+    is *live* is `policy_entry_is_live`'s question and it reads the
+    **verifier's** clock, by design (S-8). So an entry stamped
+    `_NOW + 180_000`, with `_NOW` taken at **import**, was live only for the
+    first three minutes of the run — after that a dead entry caps nothing
+    (C-9), `expires_at_cap` is `None`, and the row reads `3_600_000`: *the
+    exact value the defect under test produces.*
+
+    **The canonical `make test` takes ~197s**, so this row was already past
+    its own validity window on a warm image; it failed on a 244s local run
+    having passed on a 160s one. **A fixture whose premise expires during the
+    suite reports the defect it was written to catch.** The window is now an
+    hour and is stamped **at call time**, so the row cannot age out of being
+    true. What it measures is unchanged — the property is *a live entry's
+    expiry shortens a longer `ttl_ms`*, and an hour against `ttl_ms = 2 h`
+    says that exactly as well as three minutes against one hour did.
     """
     kp, store, tree, ep = _world()
     identity = create_identity_entity(kp)
     store.put(identity)
     key_hash = identity.compute_hash()
+    now = int(time.time() * 1000)
     _write_entry(
         ep, key_hash.hex(), [_NAMED_GRANT],
-        ttl_ms=_HOUR, expires_at=_NOW + 180_000,
+        ttl_ms=2 * _HOUR, expires_at=now + _HOUR,
     )
 
-    ttl = handshake_lifetime_ms(tree, store, key_hash, now_ms=_NOW)
+    ttl = handshake_lifetime_ms(tree, store, key_hash, now_ms=now)
 
-    assert ttl == 180_000, (
-        f"the handshake lifetime is {ttl!r}; a live entry expiring in three "
-        f"minutes caps it there, and `ttl_ms` of an hour cannot reach past "
-        f"the authority that wrote it (§6.2)"
+    assert ttl == _HOUR, (
+        f"the handshake lifetime is {ttl!r}; a live entry expiring in an hour "
+        f"caps it there, and `ttl_ms` of two hours cannot reach past the "
+        f"authority that wrote it (§6.2)"
     )
 
     # ⚠ **The cap only ever SHORTENS**, and this half needs its own key:

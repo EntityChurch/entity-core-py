@@ -10,6 +10,130 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **THE READER RESOLVED AND THE KEEPER DID NOT, SO A CORRECTLY SIGNED `quorum:update`
+  KEPT SIGNATURES NOBODY COUNTS AND THE GROUP SILENTLY NEVER ROTATED. NO WIRE ROW AT ANY
+  SEAT CAN SEE IT.**
+  *2026-11-02, companion item 34 / go's **S-39** — the mirror of the defect go found at
+  itself, held there by `TestQuorumSyncKeepsByTheResolvedSet`. Enforcement point:
+  `tests/integration/test_companion_draft12_quorum.py::TestTheKeeperKeepsForTheResolvedSet`,
+  two rows plus a `concrete`-mode control; the fix is
+  `entity_handlers.quorum.resolve_member_set` called from `entitled_signers_for`.*
+  **Two halves of one question disagreed about what a signer set is.** At read time
+  `_verifies_over` runs `_resolve_slots` and looks for signatures by the **resolved**
+  controller keys. At write time `entitled_signers_for` — which decides whose signatures a
+  creating operation may keep — returned the **member references** for exactly the two kinds
+  item 29 reads from an event's own fields (`quorum-publish`, `quorum-update`). So under
+  `identity-resolved` the keeper kept nothing a reader would ever look for: the signature
+  ended with the request, the walk found none, and *"the update is not a link"*.
+  ⛔ **The symptom is a SILENCE, which is why it needed a grep rather than a row.** A `200`
+  comes back, the attestation is bound, and the quorum simply does not move. Nothing refuses;
+  there is no error to search for.
+  ⚠ **And a green cohort gate does not rule it out, by construction.** Every passing
+  `identity-resolved` check verifies an **ordinary** attestation whose `attesting` is the
+  group — that path goes through `current_signer_set`, which resolves, so it is green either
+  way. Only a quorum's **own event** takes item 29's read-from-fields branch, and only a
+  non-`concrete` mode makes the two sets differ, because `concrete`'s resolver is the
+  identity function. **Two independent conditions have to coincide, and no vector set drove
+  both.** go found its own instance by reading our packet and checking the mirror; we found
+  ours because go asked for one grep. *Ask the mirror question when a sibling reports a
+  defect in a surface you both have.*
+  ⭐ **The rule the pair earns: when a set is read from fields rather than from the
+  resolver, resolve it at every consumer or at none.** A write path and a read path that
+  disagree about whether a value is resolved will agree perfectly under the identity-function
+  mode that most tests use.
+
+- ⭐⭐ **A RULE WAS SATISFIED *BY ACCIDENT* — THE RECURSION THAT WOULD HAVE BROKEN IT OPENED
+  WITH A GUARD THAT HAPPENED TO RETURN EARLY — AND NO WIRE ROW CAN TELL THAT FROM
+  CONFORMANCE.**
+  *2026-11-02, companion item 33 (*a quorum's revocation of its own event is final*).
+  Enforcement point:
+  `tests/integration/test_companion_draft12_quorum.py::test_quorum_own_revocation_resolves_no_set_to_judge_it`,
+  which spies on `_verifies_over` and asserts R′ is **never judged** while R is.*
+  Item 33 requires that *"no statement about R counts … and **no verifier runs for one**."*
+  This peer already answered correctly, and the reason was two call sites away: `_in_effect`
+  consulted `_revoked(rev, …)` under the comment *"a revocation that is itself revoked does
+  not kill"* — which item 33 says is **wrong** — and `_revoked` opened with
+  `_set_in_effect(event)`, which is `None` for anything whose `kind` is not a quorum event.
+  A revocation's kind is `revocation`, so **every such call returned `False` before looking
+  anything up.** The recursion, the `on_path` cycle guard threaded through it, and the stated
+  rule were all dead.
+  ⛔ **Why *correct by accident* is a defect even when the answer is right.** The guard
+  belongs to `_set_in_effect`, whose job is *"which set does this event put in effect"* — not
+  *"is this statement final"*. A later change teaching it one more kind would have silently
+  reopened item 31's takeover by another road, with the misleading comment still standing as
+  the justification. **Finality is now by construction: nothing about R is looked up at all.**
+  ⚠ **go hit the same ambiguity from the other side and said so** — its row passed before its
+  own rework too, because the resolution bound stopped R′. *"So the row cannot tell by
+  construction from by the bound."* **When two seats independently cannot distinguish
+  conformance from luck with a wire row, the check belongs in-process** — assert the lookup
+  does not happen, not that the answer is right.
+
+- ⭐⭐ **PASSING AN ALREADY-RESOLVED SIGNER SET *AND* THE RESOLVER RESOLVES EVERY MEMBER
+  TWICE. UNDER `concrete` THE RESOLVER IS THE IDENTITY FUNCTION AND NOTHING SHOWS; UNDER
+  `identity-resolved` IT EMPTIES EVERY SLOT, AND A GENUINE CONTROLLER'S STATEMENT IS NOT VALID
+  AS ITS GROUP'S.**
+  *2026-11-02. The root cause go asked this seat to find first — it had measured* five *fresh
+  identity-resolved fixtures red at their **signed** controls and could not tell why.
+  Enforcement point: `verify_k_of_n_signatures`'s docstring states the exclusion, and
+  `test_companion_draft11_quorum.py::test_identity_resolved_set_resolves_to_the_controller`
+  asserts the resolved set directly, separately from the end-to-end row.*
+  `current_signer_set` returns the **post-resolution** set. Four call sites handed that set
+  back to `verify_k_of_n_signatures` together with `resolver=`, which resolves per slot — so
+  `identity-resolved` was asked for the controller **of a controller's peer hash**, found
+  nothing, and dropped the slot. `concrete`'s resolver returns its input, so every
+  concrete-mode row stayed green and the whole class looked like an identity bug.
+  ⛔ **Two of the four sites were in different modules, and the second would have survived a
+  fix aimed at the red row.** `quorum:verify` is the one the gate pointed at;
+  `identity_verify_cert`'s K-of-N arm had it too, found only by grepping the call *shape*
+  (`resolver=` beside a `current_signer_set` result) rather than the failing row. **A defect
+  whose visibility depends on which plugin is installed is a class, not a bug** — sweep the
+  shape.
+  ⚠ **The tell was in the controls, and it is the general one.** go's report said *"every
+  identity-resolved row fails at its **signed** control"*, and a control failing is a report
+  about the fixture or the substrate, never about the rule under test. Four DRAFT-11 rulings
+  were unmeasurable here until this was fixed, and all four looked like they needed building.
+  ⭐ The one surviving test that still modelled the bad call shape (`test_tv_q1`) passed
+  happily, because it is a `concrete`-mode row. **A green test can be the last place a defect
+  is documented as correct usage.**
+
+- ⭐⭐ **"FIND THE LIVE X" IS NOT "FIND X". LIVENESS ANSWERS *WHAT ELSE EXISTS* AND NEVER
+  CHECKS THE SUBJECT'S OWN SIGNATURE — SO A PREDICATE BUILT OUT OF LIVENESS ALONE ADMITS ANY
+  STATEMENT AN ATTACKER CAN BIND, WITH NO KEY INVOLVED ANYWHERE.**
+  *2026-11-02, go's `ROUTING-2026-11-02-b` §3 and §3a; three live sites here, three at go.
+  Enforcement point: `tests/unit/test_liveness_is_not_validity.py` — an AST gate over every
+  call to `is_attestation_live` / `has_live_transitive_descendant` / `is_self_revoked` in
+  `entity-handlers`, which fails any site that passes no verifying `admissible=` and is not in
+  a ledger row naming what verifies instead.*
+  `is_attestation_live` is deliberately silent about its subject: §4.3 asks *is anything
+  superseding or revoking this*, and `:create` deliberately does not validate a signature
+  either (§6.1). Item 15 rules that the statements which **change** the answer — a successor, a
+  revocation — must verify; it says nothing about the subject, and the three readers here each
+  read that silence as permission. What it reached:
+  **(1) `walk_cert_chain_to_current_controller`** — one unsigned
+  `{attesting: I, attested: X, function: controller}` made X the controller of member I in
+  **every** identity-resolved group I belongs to. **(2) ROLE §4.7 recognition** — two unsigned
+  certs got a connecting peer past `identity_required` onto a real connection cap; ROLE §4.7
+  already said *signed*, so this one was nobody's ruling to make. **(3)
+  `_enumerate_live_controller_certs`** — `:configure` minted a live peer→controller
+  **capability** for a key nobody vouched for, and the same set is what a binding is tested
+  against, so one unsigned cert re-bound a revoked grantee.
+  ⛔ **Fixing them one at a time is what lets the fourth one ship**, which is why this is a
+  gate and not three patches. go reached the same conclusion independently and its sweep is
+  the one line of its packet worth copying verbatim: *"list every call to your liveness check
+  outside the attestation substrate, and require each to verify the statement too, or to say
+  where that happens."*
+  ⚠ **The verifier has to be IDENTITY's narrowing, not the substrate default** — the default
+  is *verified as its own `attesting` party's*, which is single-signature, and an identity
+  cert's `attesting` is a quorum, which has no key and which no signature names as `signer`.
+  The default refuses every genuine controller cert. ROLE reached for plain liveness partly
+  *because there was no exported verifier it could reach for instead*; `identity_admissible()`
+  is now public for that reason.
+  ⭐ **And one check believed to have teeth turned out not to have any.** `:configure`'s phase 3
+  (`403 controller_invalid`, *"re-verify each live controller cert as defense-in-depth"*) is
+  now unreachable for an unsigned cert, because phase 2 excludes it first — so its row became
+  item 28's `200, caps: []` instead. Said out loud rather than left, because a check you
+  believe in that cannot fire is worse than a missing one.
+
 - ⭐⭐ **VERIFYING IS NOT OCCUPYING: A SIGNATURE THAT VERIFIES IS A VERIFIED SIGNATURE AT *ITS
   OWN* SLOT, AND TREATING IT AS THE INCUMBENT ANYWHERE ELSE HANDS "NEVER DISPLACED" TO A
   BINDING THAT WAS NEVER VALID THERE.**

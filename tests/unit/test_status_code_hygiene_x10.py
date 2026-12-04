@@ -101,6 +101,16 @@ DEFINED = {
     # when the fold came.
     "branch_exists": "EXTENSION-REVISION (V-1, post-0.8.3.25 §4)",
     "cascade_depth_exceeded": "EXTENSION-TREE (C-1, post-0.8.3.25 §4)",
+    # ⭐ **A third one, and the same loop.** `quorum_chain_forked` was
+    # `current_signer_set`'s internal error with no row in any code set, so
+    # this seat answered `quorum:publish` on a fork `400
+    # current_signer_set_failed` and routed the ask as **SA-PY-101** rather
+    # than minting the spelling at a status. Companion **item 38** gives
+    # QUORUM a §6.6 error table whose one row is exactly this, at **409** —
+    # and it pins `quorum:verify`'s separate answer (`200 {valid: false,
+    # signed_by: [], reason}`) as a read rather than a refusal. Three seats
+    # had answered that one write three different ways until the row landed.
+    "quorum_chain_forked": "EXTENSION-QUORUM §6.6 (item 38, companion DRAFT 12)",
     "replay_detected": "EXTENSION-REGISTRY §6a.9 (R-1 — moved 403 → 409)",
     "stale_expected_hash": "EXTENSION-REVISION §4.4",
     "config/concurrent-modification": "EXTENSION-REVISION §4.4 CAS row",

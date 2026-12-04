@@ -311,6 +311,140 @@ def test_the_effect_algebra() -> None:
     assert len(retentions) == 0
 
 
+def test_the_binding_ends_the_retention_not_only_the_operation() -> None:
+    """Companion DRAFT 9 item 6 `[MUST]`: *"a retention ends when its authority
+    is no longer bound — by its own operation, by a plain `tree:put` removal of
+    the binding, or by a replacement."*
+
+    ⛔ **An end-event-only implementation satisfies one of those three**, and
+    that is what the cohort gate measured here: `keep` answered `200`
+    indefinitely after the installation's binding was removed by a plain
+    `tree:put`, and again after a re-install whose chain no longer contained
+    the link. The retention outlived the authority it served.
+
+    ⚠ **The three events split across two mechanisms, and the split is the
+    design.** *Its own operation* and *a plain `tree:put` removal* both leave
+    **no binding at the path**, so a read-time predicate covers both without
+    knowing which happened — which matters here specifically, because
+    `:uninstall` calls `entity_tree.remove` directly and never reaches `emit`,
+    and a plain `tree:put` removal is not the declaring extension's operation
+    at all. *A replacement* keeps the binding and changes what it relies on, so
+    the writing operation calls :meth:`Retentions.reset` **after** its write —
+    which is also what makes a failed replacing write harmless (DRAFT 10 item
+    6: a rebinding that changes only state releases nothing).
+    """
+    retentions = Retentions()
+    link = b"\x00" + b"L" * 32
+    other = b"\x00" + b"M" * 32
+    effect = Effect("compute", "/p/system/compute/processes/x")
+    retentions.retain(link, effect)
+    assert retentions.is_retained(link), "no predicate registered yet → held"
+
+    # `bound` stands in for the tree: does anything occupy the effect's path?
+    bound: set[str] = {effect.path}
+    retentions.register_reliance("compute", lambda eff, _h: eff.path in bound)
+    assert retentions.is_retained(link), "the authority is still bound"
+
+    # (a) A rebinding that changes only state keeps it (DRAFT 10 item 6): the
+    # path is still occupied and no handler ran to reset anything.
+    assert retentions.is_retained(link)
+
+    # (b) A **replacement** — the new chain holds `other` and not `link`. The
+    # release follows the write, so the retains happen first.
+    retentions.retain(other, effect)
+    retentions.reset(effect, [other])
+    assert not retentions.is_retained(link), "the replaced chain's link is released"
+    assert retentions.is_retained(other), "the new chain's link is held"
+
+    # (c) The binding removed entirely ends what is left.
+    bound.discard(effect.path)
+    assert not retentions.is_retained(other)
+
+    # ⚠ For (c) the record is still there — it is the *authority* that is gone,
+    # not the bookkeeping. A test that could not tell those apart would pass on
+    # an implementation that simply forgot to retain.
+    assert retentions.recorded_effects_for(other) == frozenset({effect})
+    assert retentions.effects_for(other) == frozenset()
+
+
+def test_reset_leaves_a_second_keepers_link_alone() -> None:
+    """`reset` replaces **this** effect's membership and nothing else.
+
+    The two-keeper case is per effect: a COMPUTE re-install that no longer
+    holds a link must not take it from a live SUBSCRIPTION that still does.
+    """
+    retentions = Retentions()
+    shared = b"\x00" + b"S" * 32
+    compute = Effect("compute", "/p/system/compute/processes/x")
+    subscription = Effect("subscription", "/p/system/subscription/y")
+    retentions.retain(shared, compute)
+    retentions.retain(shared, subscription)
+
+    retentions.reset(compute, [b"\x00" + b"Z" * 32])
+    assert retentions.is_retained(shared), "the subscription still keeps it"
+    assert retentions.effects_for(shared) == frozenset({subscription})
+
+
+def test_reset_is_a_replacement_and_release_still_ends_everything() -> None:
+    """`reset` narrows; `release` ends. Both are needed and they are not the
+    same call — an implementation with only `reset` never ends a retention at
+    its declaring operation."""
+    retentions = Retentions()
+    a = b"\x00" + b"\xa1" * 32
+    b = b"\x00" + b"\xb2" * 32
+    effect = Effect("continuation", "/p/system/continuation/z")
+
+    retentions.retain(a, effect)
+    retentions.retain(b, effect)
+    retentions.reset(effect, [b])
+    assert not retentions.is_retained(a)
+    assert retentions.is_retained(b)
+
+    retentions.release(effect)
+    assert not retentions.is_retained(b)
+    assert len(retentions) == 0
+
+
+def test_a_kind_with_no_reliance_predicate_stays_held() -> None:
+    """A kind that registers nothing keeps the pure end-event behaviour.
+
+    ⛔ **Defaulting the other way would be a silent mass release.** Most
+    retention kinds here — a relay advertisement spanning one publish, the
+    core's own `held-capability` — have no bound authority to interrogate, and
+    an absent predicate answering *"not relied upon"* would unhold every one of
+    them on first read.
+    """
+    retentions = Retentions()
+    link = b"\x00" + b"N" * 32
+    spanning = Effect("relay-advertise-publish", "/p/system/relay/advert/z")
+    retentions.retain(link, spanning)
+    retentions.register_reliance("compute", lambda _e, _h: False)
+
+    assert retentions.is_retained(link), "a different kind's predicate is not this one's"
+    retentions.release(spanning)
+    assert not retentions.is_retained(link)
+
+
+def test_a_raising_reliance_predicate_fails_held() -> None:
+    """A broken reader must not make a genuine target collectable.
+
+    *Not held* is the dangerous answer here: it makes `keep` refuse a real
+    target and a stored authority's signature collectable. So a predicate that
+    raises is treated as *still relied upon*, and the failure shows up as a
+    retention that lives too long rather than one that vanishes.
+    """
+    retentions = Retentions()
+    link = b"\x00" + b"R" * 32
+    effect = Effect("compute", "/p/system/compute/processes/x")
+    retentions.retain(link, effect)
+
+    def _boom(_effect: Effect, _h: bytes) -> bool:
+        raise RuntimeError("the tree read failed")
+
+    retentions.register_reliance("compute", _boom)
+    assert retentions.is_retained(link) is True
+
+
 def test_a_reinstall_adds_to_its_effect_rather_than_replacing() -> None:
     """*"A re-install adds to its path's effect rather than releasing first, so
     a failed write never leaves a bound authority holding nothing."*"""
