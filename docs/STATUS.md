@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-19 · public: v0.8.0 (master)_
+_Updated: 2026-10-21 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-20 at `5725 passed, 78 skipped in 139.28s`, 0 failures.** The skips are
+measured 2026-10-21 at `5735 passed, 78 skipped in 156.30s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,101 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## The cycle closes here: four items built, and two of them were made by last round's fixes (2026-10-21)
+
+**The cohort's post-`0.8.3.29` cycle closes on one criterion — every seat exits 0 under the
+reference implementation's gate at one cut. This peer does.** Nine of eleven passes ran and
+**every one exited 0**: all surfaces `1804 · 1787 P · 16 W · 0 F · 1 S`, the core profile
+`909 · 784 P · 11 W · 0 F · 114 profile-keyed S`, the unprotected binding
+`1798 · 1782 P · 15 W · 0 F · 1 S`, multi-peer `198 · 196 P · 1 W · 0 F · 1 S`. The two that did
+not run are a flag only the reference implementation carries, and `tls13`, which this peer
+conformantly does not register.
+
+*(This file publishes, so it cites no internal commit — [ADR-0012] Am. 1. The shas are on the
+internal trackers.)*
+
+### ⛔ The round's own finding: a fix that replaces a selection with a quantifier has to say what the quantifier is over
+
+Two days earlier this peer closed a class of defect where a check **selected** one candidate out
+of an envelope's carried entities and then judged it — which lets anyone able to add to that set
+choose what is judged. The remedy is to quantify: *every* candidate is a candidate, and the frame
+is sound if **any** of them satisfies the whole conjunction the specification names.
+
+**The quantifier was right and the conjunction was one clause short.** The handshake's identity
+check quantified over *"an entity of type `system/peer`"*, where the specification's subject is
+*the identity entity* — the one whose content hash is the hash of exactly its own public key and
+key type. So a decoy carrying the responder's **own** key plus one extra ignored member satisfied
+every clause, **on the honest signature**, and was kept as the connection's recorded identity.
+
+⛔ **No test here could see it, and the reason is general.** The check returns a verdict *and* a
+choice. Every row asserted the verdict, and the verdict is sound on both sides of the defect:
+what breaks is the **next** rule, which verifies each response against the recorded identity. An
+initiator holding the decoy completes the handshake and then discards every frame the honest peer
+signs. **A dial that completes and then delivers nothing is not a verdict any row asserts** — so
+the rows now assert the entity the check *keeps*, not the answer it gives.
+
+⭐ **And the fixtures had a blind spot that five independently-built peers shared.** The
+conformance anchor rebuilt all five of its peers' decoy tests for this rule and reported the
+cause: every decoy *signed nothing*, so an earlier clause refused it before the clause under test
+was reached — and all five passed while each kept the wrong entity. Ours planted an unrelated key
+or an incomplete entity, which fail early for the same reason. **An adversarial input carries
+every property but the one under test**, and the fixture now asserts those properties rather than
+intending them.
+
+### A ruling went against this peer, and the argument was right about the wrong property
+
+An ordering conflict this peer filed — *may an authorization gate refuse before it has connected
+to receive the credential that decides the question?* — was ruled against the reading we shipped.
+We argued that a gate answering a transport code whenever it cannot reach its input has stopped
+failing closed. **That is true, and it assumed there was a verdict to keep.** There is not: the
+credential is minted by the target, so a connect that failed means the check **never ran**, and
+reporting the denial reports a check that did not run.
+
+**What preserves fail-closed is the bound that was already there**, and the ruling does not touch
+it: only the *peer* dimension is relaxable by a credential, so a refusal on which handler, which
+operation or which resource still refuses with no dial at all. We had that bound, tested, and did
+not notice it was the whole of our interest. ⚠ *The property to defend was "no dial on an
+unauthorized dispatch", not "no transport code from this return".*
+
+⛔ **And the first build of it asked the wrong transport question — which the cohort's gate
+caught, in the shape worth carrying.** *Unreachable* means **no route**, and this peer resolves a
+route in two steps: the outbound pool, and then an inbound connection the counterpart opened, over
+which it originates in reverse. We asked only the pool, so a hop reachable only the second way was
+answered as unreachable.
+
+**The cohort's row for that input did not go red. It became a SKIP whose stated reason is a
+request-validation refusal — which is not what happened** — and a skip counts as a failure, so
+the pass exited non-zero with a message naming the wrong cause. **A ruling adopted at one seam can
+turn a counterpart's passing row into a skip that misreports its own cause**, and the fix for the
+misreport is the counterpart's; the defect was ours.
+
+### Also built, and one deliberate omission
+
+- **A capability a frame's root names is resolved, not searched for.** The reciprocal grant
+  acceptance took *the one* capability token in the carried set and refused a second — so one
+  appended entity, itself a well-formed grant by the same granter to someone else, ended an
+  honest grant. It now resolves by the hash the root names, confirmed by recomputation.
+- **A slot's verified occupant must be verified at that slot.** *A verified binding is never
+  displaced* was protecting signatures that verify under a key that does not derive the slot's
+  peer — which locks the genuine signer out of its own slot permanently.
+- **Two rows that asserted a negative or a status now assert what they are about.** One asserted
+  *"not this error code"*, which is satisfied by every other answer including success; one keyed
+  its evidence on a status pair whose two members stopped being distinguishable the moment the
+  ruling landed.
+- ⚠ **One gap is deliberately unpinned.** The conformance anchor has found a related defect one
+  level down — a signature's signer field is not covered by its signature bytes, so a third party
+  can relabel a valid signature and bind it first, and *never displaced* then keeps the real one
+  out for good. It is logged as a specification ambiguity and **no row asserts today's answer**,
+  because a row there would pin the defect as behaviour.
+
+### Numbers
+
+- **`make test`: `5735 passed, 78 skipped in 156.30s`**, exit 0 (+10 rows). Ruff delta **+1**
+  against a standing 725.
+- **The cohort oracle: nine of eleven passes ran, every one exit 0, `0 F` throughout.** All four
+  of the amendment's changed rows pass, on both bindings.
+- Every fix was mutation-verified; each reddens exactly its own row.
 
 ## Every pass that ran is 0 F, and the round's own finding was about last round's fix (2026-10-20)
 

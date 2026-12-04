@@ -601,13 +601,32 @@ async def test_pd2_denial_carries_capability_denied(peer):
     the §1.4 PD-2 denial §3.3's 403 code — *a coverage check that ran and
     denied*.
 
-    A grant with no `peers` scope defaults to the local peer (§5.2 Dimension
-    4) and is still checked, so this is refused. Carrying no `code` is what
-    made the refusal indistinguishable in process from a dead socket.
+    Carrying no `code` is what made the refusal indistinguishable in process
+    from a dead socket.
+
+    ⚠ **The INPUT moved at arch's C-4, and the row has to say which denial it
+    is pinning.** This drove a grant with no `peers` scope — Dimension 4,
+    defaulted to the local peer — at an unregistered peer id. Under C-4 that
+    is no longer a gate verdict at all: PD-2's credential is minted by the
+    target on connect, so *"a connect that fails ends before the gate:
+    unreachable, never `403`"*, and the answer is the `502` the row above
+    pins. The one producer, two inputs: `test_relay.py`'s
+    `..._falls_back_under_a_narrow_grant` drives the Dimension-4-unreachable
+    path, and this row keeps the **code** pin by denying on a dimension no
+    credential can relax — `operations`, which refuses with no dial at all
+    and therefore still answers at this site.
     """
+    narrow_operations = {
+        "grants": [{
+            "handlers": {"include": ["*"]},
+            "resources": {"include": ["*"]},
+            "operations": {"include": ["get"]},
+            "peers": {"include": ["*"]},
+        }]
+    }
     result = await peer._dispatch_local_execute(
         f"entity://{_peer_id()}/system/tree", "put", {"data": {"path": "x"}},
-        _BLANKET, None, None, ["system/tree"],
+        narrow_operations, None, None, ["system/tree"],
     )
     assert result.status == 403
     assert result.code == "capability_denied"

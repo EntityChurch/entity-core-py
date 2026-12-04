@@ -31,10 +31,105 @@ deleting the thing.**
 
 ---
 
+## SA-PY-99 — a slot binds a signature by key, the read recipe checks it by hash, and `signer` is not in the signed bytes
+
+**Status:** open — **not ours, and not filed by us.** `entity-core-keystone` found it and
+routed it as **F173** (`ROUTING-2026-10-21-a` §4, to arch); arch has not ruled, and the
+operator's direction is that the current cycle closes first. Logged here because it is live at
+this seat, it is reachable, and the next session must not re-derive it.
+
+**Sources.** `ENTITY-CORE-PROTOCOL` §3.5 (*Signature storage*, and the *"did B sign H?"* read
+recipe) and §6.5 (*Signature binding*); `system/signature`'s four members.
+
+### The mechanism, in four lines
+
+1. §3.5/§6.5 bind a signature at `/{p}/system/signature/{hex(t)}` when its `signer` resolves
+   to a `system/peer` whose `peer_id_of` is `p` — **any** `system/peer` carrying `p`'s key.
+2. §3.5's read recipe for *"did B sign `t`?"* compares `signer == bob_peer_hash`, i.e. the
+   **floor** identity hash.
+3. The signature bytes cover `target` **only**, so `signer` can be rewritten by anyone holding
+   the signature, with no key at all.
+4. So a third party builds `S2` from public material — same `target`, same bytes, `signer`
+   pointing at a `system/peer` of B's key **plus one extra member** — and gets it ingested
+   first. `S2` verifies, so it binds; *"a verified binding is never displaced"* then keeps B's
+   own `S1` out **permanently**, and the read recipe answers that B did not sign `t`.
+
+**That is a permanent third-party denial of a signature statement, which is the class S-10 and
+F160 exist to close.** It is not new in DRAFT 3: it is present wherever *"never displaced"* and
+derivation-by-key coexist, from `0.8.3.26` on. keystone drove it on go★'s store.
+
+### What we did
+
+**Nothing to the binding rule, deliberately.** We built go's **P-3** in the same round, which
+is the adjacent line and not this one: the conflict arm now requires the incumbent's own
+`signer` to derive **this slot's** peer_id, so a verified signature sitting at another peer's
+slot no longer protects it (`tests/unit/test_s10_verify_before_bind.py`, two rows,
+mutation-verified). The relabel in step 4 derives the *same* peer_id, so P-3 does not touch it.
+
+⚠ **And no row asserts the first-arrival order**, because today's answer there is the defect:
+a row pinning it would record it as behaviour. The F167 ingestion rows use the same relabelled
+input and assert only the held-slot half, with the gap named in the file.
+
+### What upstream could rule
+
+**keystone's direction, which we support: extend F170's definition to §3.5.** A slot binds a
+signature only when its `signer` **is the identity entity** — the hash of its own
+`{public_key, key_type}` under the floor format. Then the relabel does not verify *at the
+slot*, the binding rule and the read recipe agree, and under Ed25519 the held-slot conflict
+D-17's fourth cause describes becomes unconstructible. **It also settles go's *"verified as
+whose"*.** The cost named upstream is §5.5's pre-v7.65 chains, which need their own look.
+
+⭐ **We have built F170 at §4.7 already, so the definition is in this tree and the §3.5 edit is
+one call site**, which is worth knowing when it is ruled: `signature_binding.py`'s conflict arm
+and its bind-time path both resolve the signer through one function.
+
 ## SA-PY-98 — PD-2 says connect before you refuse; §6.2.1 says fall back when you cannot connect. A narrow-grant relay cannot do both.
 
-**Status:** open — filed 2026-10-20, routed with that date's packet. Behaviour held at the
-wide-grant posture, which makes the conflict unreachable here; see *What we did*.
+**Status:** ✅ **CLOSED 2026-10-21 — ruled as C-4, and it went against what we shipped.**
+arch `ROUTING-2026-10-20-b` §1, *"decided by the text"*:
+
+> *"PD-2 runs after the connect that delivers the credential, so a connect that fails ends
+> before the gate: **unreachable, never `403`**. An unreachable intermediate hop is RELAY
+> §3.1.1 routing, and §6.2.1 is the terminal hop's fallback under the forwarder's own
+> authority. **py: move by citation.**"*
+
+**Built 2026-10-21.** `_target_minted_credential` now has three outcomes instead of two — a
+credential, *"connected and granted nothing"*, and *"could not connect"* — and the third
+returns the transport fact (`502 bad_gateway`, bodyless) rather than the gate's unrelaxed
+denial. Both of our options (1) and (2) below were live readings; arch took **(1)**'s substance
+by the other route, deciding the *ordering* rather than widening §6.2.1's trigger.
+
+⭐ **The reason our fail-closed argument was wrong is worth keeping, because it was not wrong
+about fail-closed.** It said: an authorization gate that answers a transport code whenever it
+cannot reach its input has stopped failing closed. True — and it assumed there was a verdict to
+keep. There is not: PD-2's input is the target's own minted grant, so a connect that failed
+means the check **never ran**, and reporting the unrelaxed denial reports a check that did not
+run. What preserves fail-closed is the bound that was already there and that C-4 does not
+touch: a denial on handlers, operations or resources never reaches this branch at all, because
+only Dimension 4 is relaxable and `_dimension_4_would_cure` is the guard. **The property to
+defend was *"no dial on an unauthorized dispatch"*, not *"no transport code from this
+return"*.**
+
+⛔ **And one of our own rows was pinning the withdrawn reading in a way that would have scored
+the original defect green.** `SA-PY-29`'s inverted row asserted `403` at an unreachable foreign
+peer, where this file's whole discriminator is *"403 refused before dialing, 502 went looking
+for a route"*. Under C-4 that `403` becomes a `502` — **the same status the unenforced defect
+answered**. The row is re-armed on the credential fetch being *attempted* (only a
+Dimension-4-only denial causes one) instead of on a status. *A status pair is only a
+discriminator while both of its members are reachable, and a ruling can take that away without
+touching the code the row is about.*
+
+**The blindness is closed too**, which was the other half owed here:
+`tests/integration/test_relay.py::test_an_unreachable_intermediate_hop_falls_back_under_a_narrow_grant`
+drives an unreachable intermediate hop through the **real** `_dispatch_local_execute` under the
+narrow grant, and asserts §6.2.1's `queued-fallback`. Mutation-verified against the collapsed
+return. Both halves of the width's retirement condition are therefore discharged; the posture
+decision that remains is recorded at the grant site.
+
+*(Original filing follows, unchanged.)*
+
+**Status when filed:** open — filed 2026-10-20, routed with that date's packet. Behaviour held
+at the wide-grant posture, which makes the conflict unreachable here; see *What we did*.
 
 **Sources.** `ENTITY-CORE-PROTOCOL` §1.4 PD-2 and §6.9a.2, as read by
 `PROPOSAL-POST-0.8.3.29-A-…` **DRAFT 2 §5**; `EXTENSION-RELAY` **1.8** §3.1.1 and §6.2.1.

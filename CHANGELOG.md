@@ -38,13 +38,43 @@ for added surface or a breaking change, and the patch for fixes.
 ## [Unreleased]
 
 _Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.29`, plus the post-`0.8.3.29`
-DRAFT 2 amendment — D-15, D-16, **D-17**, F160 items 3 and 6, F163, F164 — and
-`EXTENSION-RELAY` **1.8**; wire identifier `entity-core/1.0`, V7 §8.4)._
+DRAFT 3 amendment — D-15, D-16, **D-17** as amended, F160 items 3 and 6, F163, F164, **F167,
+F170, F171** — and `EXTENSION-RELAY` **1.8**; wire identifier `entity-core/1.0`, V7 §8.4)._
 
 > ⚠ This line read *"through revision `0.8.3.18`"* while `dev` had absorbed the line through
 > `0.8.3.29` across eleven rounds. Corrected rather than carried: per [ADR-0002] the targeted
 > spec level is the one thing this file has to state exactly, and a `Protocol:` line eleven
 > revisions behind the build is the failure mode the out-of-band convention exists to prevent.
+
+**Which candidate a check accepts, and which one it keeps, under post-`0.8.3.29` DRAFT 3:**
+
+- **§4.7's candidate is the identity entity, not any `system/peer` that verifies** (F170). The
+  initiator's check of the responder's first frame accepted any included `system/peer` that
+  derived the claimed peer-id, carried a verifiable `key_type` and was the key the proof's
+  signature verified against — so a decoy carrying the responder's own key plus one extra data
+  member satisfied all of it, on the **honest** signature, and was recorded as the connection's
+  responder identity. The candidate's content hash must be the floor hash of exactly
+  `{public_key, key_type}` (§4.5a item 1a), and at most one candidate per key can satisfy that.
+  **The clause was missing because the previous round's fix put it there:** replacing a
+  first-match selection with *"any candidate that satisfies the conjunction"* (F160) carried the
+  old clauses forward, and the set quantified over was *the type* where the specification's set
+  is *the identity entity*.
+- **A capability a frame's root names is resolved, not searched for** (F160's third spelling).
+  The reciprocal reentry-grant acceptance took *the one* `system/capability/token` in `included`
+  and refused a second, so one appended entity — itself a well-formed grant by the same granter
+  to someone else — ended an honest grant. The cap now resolves by the hash the root's `params`
+  names, confirmed by recomputation, and a root that names none is refused rather than falling
+  back to a search.
+- **An unreachable hop is unreachable, never the authorization gate's `403`** (C-4). PD-2's
+  presented credential is minted by the target on connect, so a connect that fails ends before
+  the gate: there is no verdict to report, and reporting the unrelaxed denial reports a check
+  that never ran. *Unreachable* means **no route** — including §6.11 (b)'s inbound connection,
+  over which this peer originates by reentry — and a hop reachable that way answers the gate's
+  denial, not a transport code.
+- **A slot's verified occupant must be verified at THAT slot.** The never-displaced rule asked
+  only whether the incumbent verified, and a signature at another peer's slot verifies — so an
+  occupant that belongs to no slot here was protected, locking the genuine signer out of its own
+  slot permanently. The incumbent's own `signer` must derive the slot's peer.
 
 **The signature slot, the relay hop and the binding an address names, under post-`0.8.3.29`
 DRAFT 2 and `EXTENSION-RELAY` 1.8:**

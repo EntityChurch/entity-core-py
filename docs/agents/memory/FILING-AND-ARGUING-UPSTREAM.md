@@ -12,6 +12,46 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐⭐ **WE ARGUED A POSTURE FROM A PRINCIPLE THAT WAS TRUE, AND LOST, BECAUSE THE PRINCIPLE
+  WAS NOT ABOUT THE THING AT STAKE. NAME THE PROPERTY A POSTURE PROTECTS, THEN CHECK THAT THE
+  PROPERTY IS WHAT THE INPUT TOUCHES.**
+  *2026-10-21. `SA-PY-98` was ours; arch decided it as **C-4** against what we shipped
+  (`ROUTING-2026-10-20-b` §1). Enforcement point: the C-4 branch in
+  `Peer._dispatch_local_execute`, whose comment states the corrected reasoning beside the
+  withdrawn one, and `SA-PY-98`'s closure entry.*
+  Our filing offered three readings and shipped the fail-closed one, on this argument: *an
+  authorization gate that answers a transport code whenever it cannot reach its input has
+  stopped failing closed.* **That sentence is true.** What it assumed is that there was a
+  verdict to keep — and there was not: PD-2's input is the grant the **target** mints on
+  connect, so a connect that failed means the check **never ran**, and reporting the unrelaxed
+  denial reports a check that did not run. Two other seats reported the same structural fact
+  about their own trees and arch ruled with them.
+  **The property we were actually defending was *"no dial on an unauthorized dispatch"***, and
+  C-4 does not touch it: only Dimension 4 is relaxable, so a denial on handlers, operations or
+  resources never reaches a dial. We had that bound already, written and tested, and did not
+  notice it was the whole of our interest.
+  **The check, before arguing a posture upstream:** write the property in one sentence, then
+  find the test that holds it. If the test still passes under the reading you are arguing
+  against, you are defending a *code*, not a property — say so, and argue the diagnostic cost
+  on its own terms instead of borrowing fail-closed's authority.
+
+- ⭐⭐ **A COUNTERPART MEASURING ITS OWN TREE AND REPORTING "WE DO NOT HAVE YOUR BUG" IS WORTH
+  MORE TO A RULING THAN A COUNTERPART AGREEING WITH YOU — AND BOTH SEATS DECLINED TO VOTE.**
+  *2026-10-21, `SA-PY-98` → C-4. The artifacts: rust `ROUTING-2026-10-20-a` §6 and go
+  `ROUTING-2026-10-20-a` §4.*
+  Both seats accepted our argument **as stated**, then reported that the collision does not
+  arise in their trees because their relays dial **before** the gate — rust pinning it with
+  `an_unreachable_hop_is_unreachable_and_not_a_gate_refusal`, *mutation-verified by making the
+  connect error return `Refused`, "which reproduces py's observable exactly"*. Neither took a
+  position: rust said *"this is evidence, not a position … we cannot speak for a
+  kernel-dispatching relay"*, and go said *"go takes no position among py's three options"* and
+  then listed **its own two weak spots** so the evidence would not be overstated.
+  **What moved the ruling was two independent structural measurements and a reproduction of our
+  observable, from seats that refused to vote.** The lesson for our own packets is the shape to
+  copy when a filing of ours lands on a counterpart: *measure your own tree against their
+  claim, report what you find, name what your measurement cannot see, and do not supply a
+  verdict the operator asked arch for.*
+
 - ⭐⭐ **AN ARGUMENT THAT A COUNTERPART'S *CONTROL* IS WRONG LANDS, AND IT CLOSES A RED YOU
   CANNOT CLOSE FROM YOUR OWN TREE.**
   *2026-10-19. Evidence: go `cac8606` — *"F128's control at a total-handler peer"* — and

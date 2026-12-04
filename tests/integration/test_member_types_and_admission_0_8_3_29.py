@@ -431,11 +431,22 @@ class TestResourceAdmissionIsExactlyF157:
         So the refusal stays — what moves is **which step** makes it, and
         with it the code. A `400 invalid_path` here would be the peer-id
         test back inside admission under another name.
+
+        ⭐ **Tightened to the PAIR at DRAFT 3's F171** (keystone's G-K33-6,
+        arch `ROUTING-2026-10-20-b` §1): F164's *"answered by scope"* now
+        reads *"`check_resource_scope` validates every concrete target
+        (§5.2), so it is `403 capability_denied`"*. This row asserted only
+        *"not `invalid_path`"* — which is satisfied by **any** other answer,
+        a `500` and a `200` included, and go's report of this seat says so
+        in terms: *"F171 conforms by static trace; your only test asserts
+        `code != invalid_path`, so nothing pins the `403`."* A negative
+        assertion is not a pin, and the way to tell is to ask what else
+        passes it.
         """
-        status, code = await self._pair(
+        pair = await self._pair(
             server_peer, {"targets": ["/not-a-peer-id/data"]},
         )
-        assert code != "invalid_path", (status, code)
+        assert pair == (403, "capability_denied"), pair
 
     async def test_an_admitted_pattern_exclude_reaches_the_handler(self, server_peer):
         """The end-to-end half: admitted, and then actually served.

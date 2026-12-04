@@ -165,6 +165,94 @@ def test_an_unverified_incumbent_is_reclaimed_even_when_it_cannot_be_read():
     assert "reclaimed" in outcome.reason
 
 
+def test_a_verified_signature_at_another_peers_slot_does_not_protect_it():
+    """⭐ **go's P-3: verifying is not occupying.**
+
+    > *"Your occupant judgment uses the occupant's own signer (good), but
+    > never checks that signer derives the slot's peer_id. Worth one line."*
+
+    The incumbent here is a **stranger's valid** signature over the same
+    target, bound at the genuine signer's slot — which nothing can produce
+    through `bind_verified_signature` (it derives the slot) but which a
+    restored tree, a migration or a future handler can leave behind, and
+    which this seat's own `tree:put` answered `200` for until `odr3`.
+
+    Before the line: the conflict arm asked *"does the incumbent verify?"*,
+    the answer was yes, and *"a verified binding is never displaced"*
+    protected it — **locking the genuine signer out of its own slot
+    permanently**, which is the F173-shaped consequence keystone drove on
+    go★'s store. A signature that verifies is a verified signature at **its
+    own** slot, and this is not it.
+    """
+    genuine, identity, store, tree, identity_for = _setup()
+    stranger = Keypair.from_seed(b"s" * 32)
+    stranger_identity = create_identity_entity(stranger)
+    store.put(stranger_identity)
+    squatter = create_signature_entity(
+        stranger,
+        target_hash=TARGET,
+        signer_identity_hash=stranger_identity.compute_hash(),
+    )
+    store.put(squatter)
+    # It verifies — asserted, so the row cannot pass because the squatter was
+    # refused by the clause above the one under test.
+    assert signature_entity_verifies(squatter.to_dict(), identity_for) is True
+    tree.set_reclaiming_reserved(
+        invariant_signature_path(genuine.peer_id, TARGET),
+        squatter.compute_hash(),
+    )
+
+    real = _genuine_signature(genuine, identity)
+    store.put(real)
+    outcome = bind_verified_signature(
+        real, genuine.peer_id, TARGET, tree, store, identity_for,
+    )
+
+    assert outcome.bound, (
+        f"the genuine signer could not bind at its own slot ({outcome.reason}) "
+        f"— the slot was held by a signature that verifies under a key that "
+        f"does not derive this slot's peer, so S-10's never-displaced rule "
+        f"was protecting a binding that was never valid at this path"
+    )
+    assert tree.get(
+        invariant_signature_path(genuine.peer_id, TARGET),
+    ) == real.compute_hash()
+
+
+def test_and_the_slots_own_verified_occupant_still_stands():
+    """The teeth control for the row above (F165).
+
+    The one line must not degrade *"never displaced"* into *"displaced by
+    whoever asks next"*: an occupant whose own signer **does** derive this
+    slot's peer keeps it. `test_a_verified_binding_is_never_displaced` is the
+    same property via the by-key path; this row names the discriminator the
+    P-3 line added, so a mutation that drops the check entirely reddens one
+    of the two whichever direction it goes.
+    """
+    genuine, identity, store, tree, identity_for = _setup()
+    real = _genuine_signature(genuine, identity)
+    store.put(real)
+    bind_verified_signature(real, genuine.peer_id, TARGET, tree, store, identity_for)
+
+    other_stranger = Keypair.from_seed(b"o" * 32)
+    other_identity = create_identity_entity(other_stranger)
+    store.put(other_identity)
+    challenger = create_signature_entity(
+        other_stranger,
+        target_hash=TARGET,
+        signer_identity_hash=other_identity.compute_hash(),
+    )
+    store.put(challenger)
+
+    outcome = bind_verified_signature(
+        challenger, genuine.peer_id, TARGET, tree, store, identity_for,
+    )
+    assert not outcome.bound, outcome.reason
+    assert tree.get(
+        invariant_signature_path(genuine.peer_id, TARGET),
+    ) == real.compute_hash()
+
+
 def test_the_identical_signature_twice_is_idempotent():
     """A revocation can arrive in two envelopes' `included`. A second
     delivery must not be an error, and must not count as a displacement."""
@@ -479,3 +567,150 @@ async def test_a_signature_with_no_target_is_refused_at_a_slot():
     ), res
     tree = peer.emit_pathway.entity_tree
     assert tree.get(tree.normalize_uri(path)) is None
+
+
+# ---------------------------------------------------------------------------
+# F167 (DRAFT 3, post-`0.8.3.29`) — ingestion SKIPS a held slot and refuses
+# nothing; a write that NAMES it is `400` and is never relocated
+# ---------------------------------------------------------------------------
+#
+# ⭐ **D-17's ingestion sentence is deleted, and this is the pair that says
+# so.** go's C-1 to arch: a carried signature whose slot already holds a
+# different verifying one *"is not bound, and the operation is not refused for
+# it"* (§3.5; §6.5 *Signature binding* is scoped to ingestion and **never
+# relocates a write**). The two halves are one wire answer apart and only a
+# pair can tell them from each other: a peer that refuses the ingestion passes
+# a row that checks only the slot, and a peer that relocates the named write
+# passes a row that checks only the status.
+#
+# ⚠ **The input is only constructible as a RELABEL, and that is keystone's
+# F173.** Under Ed25519 and the four-field `system/signature`, two *different*
+# verifying signatures by one signer hash over one target cannot exist — the
+# bytes are deterministic. So *"a different verifying signature by the same
+# signer"* means one whose `signer` names a **second `system/peer` carrying
+# the same key**: the signature bytes cover `target` only, so `signer` can be
+# rewritten by anyone holding the original, with no key. go built its own row
+# exactly this way.
+#
+# ⛔ **Which is why the FIRST-arrival order of this input is NOT asserted
+# here.** S2 reaching an empty slot binds, and *"a verified binding is never
+# displaced"* then keeps the genuine S1 out for good — a permanent
+# third-party denial of a signature statement. That is F173, keystone drove it
+# on go★'s store, and arch has not ruled it: the remedy on the table is to
+# extend F170's *"the identity entity"* definition to §3.5's binding, which
+# this seat supports and has routed. **A row asserting today's answer there
+# would pin the defect as behaviour**, so the gap is carried in
+# `SPEC-AMBIGUITIES.md` and named in the packet instead.
+
+
+def _relabelled_signature(keypair, genuine_signature):
+    """``genuine_signature`` with its `signer` pointing at a same-key decoy.
+
+    Verifies (the key is the same), derives the same slot (the decoy carries
+    the same `public_key`), and has a different content hash. Needs no key:
+    the signature bytes cover `target` alone.
+    """
+    decoy_identity = Entity(
+        type="system/peer",
+        data={
+            "public_key": keypair.public_key_bytes(),
+            "key_type": keypair.key_type,
+            "note": "same key, one more member",
+        },
+    )
+    relabelled = Entity(
+        type="system/signature",
+        data={
+            **dict(genuine_signature.data),
+            "signer": decoy_identity.compute_hash(),
+        },
+    )
+    return decoy_identity, relabelled
+
+
+@pytest.mark.asyncio
+async def test_ingestion_skips_a_held_slot_and_does_not_refuse_the_operation():
+    """⭐ **F167 item 1 — the operation succeeds and the slot is unchanged.**"""
+    from entity_core.peer import PeerBuilder
+    from entity_core.protocol.envelope import Envelope
+
+    genuine = Keypair.from_seed(b"g" * 32)
+    identity = create_identity_entity(genuine)
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    slot = invariant_signature_path(genuine.peer_id, TARGET)
+    tree = peer.emit_pathway.entity_tree
+
+    real = _genuine_signature(genuine, identity)
+    peer._bind_envelope_signatures(
+        Envelope(root={}, included=[identity.to_dict(), real.to_dict()]),
+    )
+    assert tree.get(tree.normalize_uri(slot)) == real.compute_hash()
+
+    decoy_identity, relabelled = _relabelled_signature(genuine, real)
+    # The preconditions: it verifies, and it derives the same slot.
+    assert signature_entity_verifies(
+        relabelled.to_dict(), lambda h: decoy_identity.to_dict(),
+    )
+    assert relabelled.compute_hash() != real.compute_hash()
+
+    # Ingestion is not an operation of its own — it runs under whatever
+    # request carried the entities — so *"the operation is not refused"* is
+    # observable here as: this raises nothing, and the slot does not move.
+    peer._bind_envelope_signatures(
+        Envelope(
+            root={},
+            included=[decoy_identity.to_dict(), relabelled.to_dict()],
+        ),
+    )
+
+    assert tree.get(tree.normalize_uri(slot)) == real.compute_hash(), (
+        "ingesting a second verifying signature for a held slot displaced the "
+        "incumbent; §3.5: a verified binding is never displaced"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_names_a_held_slot_is_refused_and_not_relocated():
+    """⭐ **F167 item 2a / D-17's fourth cause — the half with a status.**
+
+    > *"A write that **names** the slot stays `400 signature_path_conflict`
+    > and is never relocated."*
+
+    `409` was argued for and rejected: that code is for a binding a change of
+    state could clear, and *"a verified signature in its slot is never
+    displaced, so no change of state lets the write succeed"* (C-2).
+
+    This is the fourth cause of D-17's four, and the one that had no row —
+    the three above it walk a wrong signer, a wrong target, a non-signature
+    and a missing target, all of which the whole-path comparison answers
+    before the slot is ever read.
+    """
+    from entity_core.peer import PeerBuilder
+    from entity_core.protocol.envelope import Envelope
+
+    genuine = Keypair.from_seed(b"g" * 32)
+    identity = create_identity_entity(genuine)
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    slot = invariant_signature_path(genuine.peer_id, TARGET)
+    tree = peer.emit_pathway.entity_tree
+
+    real = _genuine_signature(genuine, identity)
+    peer._bind_envelope_signatures(
+        Envelope(root={}, included=[identity.to_dict(), real.to_dict()]),
+    )
+    assert tree.get(tree.normalize_uri(slot)) == real.compute_hash()
+
+    decoy_identity, relabelled = _relabelled_signature(genuine, real)
+    res = await _tree_put_signature(peer, slot, relabelled, decoy_identity)
+
+    assert (res["status"], res["result"]["data"]["code"]) == (
+        400, "signature_path_conflict",
+    ), res
+    assert tree.get(tree.normalize_uri(slot)) == real.compute_hash()
+    # "never relocated" — and the slot the relabelled signature's own signer
+    # derives is this same slot, so the thing to check is that no OTHER path
+    # gained a binding. The decoy's identity hash is not a peer-id segment,
+    # and nothing indexes by it.
+    assert tree.get(tree.normalize_uri(
+        invariant_signature_path(peer.keypair.peer_id, TARGET),
+    )) is None

@@ -14,6 +14,26 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⭐⭐ **A COUNTERPART'S CLAIM FROM A *SOURCE READ* FOUND THREE LIVE DEFECTS HERE IN ONE
+  PACKET, AND THE ONE IT CALLED "NOT A DEFECT, WORTH ONE LINE" WAS THE SECURITY ITEM.**
+  *2026-10-21, go `ROUTING-2026-10-21-a` §2 (P-1, P-2, P-3) and `-20-a` §3. go states the
+  epistemic status itself: "Every item below was read from source, not run — confirm it with
+  the row named."*
+  All four landed. **P-1** (F170) was live and no row here could see it. **P-2** (C-4) was a
+  ruling to adopt. **P-3** — *"not a defect: your occupant judgment uses the occupant's own
+  signer (good), but never checks that signer derives the slot's peer_id. Worth one line."* —
+  was the one with a permanent-denial consequence behind it, and it is the one whose framing
+  invited skipping. And the fourth item was not about our code at all but about a **row**:
+  *"nothing pins the `403`."*
+  **How to read a packet like this.** Rank by what the item would cost if true, not by the
+  sender's confidence word: *"not a defect"* from a seat that has not run your tree is a
+  statement about their evidence, not about your code. Each of the four took under an hour with
+  the row named, and the one flagged weakest was the one that needed thinking about.
+  ⚠ **And the standing instruction holds in the other direction too:** go read our tree at a
+  sha and said so. When a packet names the sha it read, **check that sha against your tip
+  before deciding an item is stale** — two of this round's four were about code we had written
+  the same week.
+
 - ⭐⭐ **AN EXCULPATION CAN CREDIT A FIX THAT IS REAL AND PARTIAL — AND *"AND THAT IS FIXED"*
   PRODUCES NO TASK.**
   *2026-10-20, arch's `ROUTING-2026-10-19-a` §3, P-19-G. Seventeenth axis of the hearsay law,

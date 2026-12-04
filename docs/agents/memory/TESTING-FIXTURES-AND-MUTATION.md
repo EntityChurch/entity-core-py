@@ -10,6 +10,79 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐⭐ **A ROW THAT ASSERTS A VERDICT CANNOT SEE A DEFECT IN *WHICH ENTITY* WAS CHOSEN.
+  ASSERT THE KEEPER, NOT THE VERDICT.**
+  *2026-10-21, F170 (go's P-1, `ROUTING-2026-10-21-a` §2). Enforcement point:
+  `tests/unit/test_session_proof_and_first_frame.py::test_a_signing_decoy_is_not_kept_in_either_plant_order`,
+  which asserts the content hash of the identity the function **returns**.*
+  §4.7's checks return `(defect, verified_identity)`. Every decoy row in this tree asserted the
+  **defect** — `first_frame_defect(...) is None` — and F170 is a defect in the **identity**: a
+  same-key `system/peer` with one extra data member satisfied every clause and was returned as
+  the connection's `responder_identity`. The verdict is `None` either way, so **nine rows over
+  two rounds could not see it**, and the cost lands one frame later at §3a, where every
+  response the honest peer signs names its floor hash and the initiator discards all of them.
+  **A dial that completes and then delivers nothing is not a verdict any row asserts.**
+  ⭐ **arch's own wording for the row carried the distinction and we nearly read past it:** *"the
+  existing decoy row asserts that the session **keeps** the entity whose hash is derived from
+  the key."* **Keeps**, not *admits*. When a function returns a choice as well as a judgement,
+  the choice needs its own assertion — and the way to find these is to ask **what does the
+  caller do with the second return value**, which here was *"records it as the identity every
+  later signature is checked against."*
+
+- ⭐⭐⭐ **AN ADVERSARIAL FIXTURE CARRIES EVERY PROPERTY BUT THE ONE UNDER TEST — AND IT
+  ASSERTS ITS OWN PRECONDITIONS, BECAUSE AN INPUT REFUSED BY AN EARLIER CLAUSE SCORES THE
+  TEST GREEN FOR FREE.**
+  *2026-10-21, F170. **Five independent peers and this one had the identical blind spot**, which
+  is as close to a ratified shape as evidence gets. Enforcement point:
+  `tests/unit/test_session_proof_and_first_frame.py::_signing_decoy`, which asserts the decoy's
+  peer-id derivation, its off-floor hash and that its own signature **verifies**, before the row
+  uses it.*
+  `entity-core-keystone` rebuilt all five M1 peers' §4.7 decoy tests and reported the cause:
+  *"every M1 decoy test planted a decoy that signed nothing, so the signature clause refused it
+  before F170's question could come up"* — **all five passed under DRAFT 2 while each kept the
+  wrong entity.** Ours were the same: an unrelated key (fails the derivation comparison) or an
+  entity with no `public_key` (fails the shape guard). Each row was *about* the last clause and
+  every input died at the first.
+  **The mechanism is ordering, so it is general.** A conjunction of clauses refuses at the
+  earliest failure, so a fixture that fails any earlier clause tests the earlier clause and
+  reports on the later one. **The cheap enforcement is to assert the preconditions in the
+  fixture**, not in prose: a decoy *for the identity rule* must be one whose signature
+  verifies, and the three lines that say so are what make the row evidence about F170.
+
+- ⭐⭐ **A STATUS PAIR IS ONLY A DISCRIMINATOR WHILE BOTH OF ITS MEMBERS ARE REACHABLE — AND A
+  RULING CAN TAKE THAT AWAY WITHOUT TOUCHING THE CODE THE ROW IS ABOUT.**
+  *2026-10-21, arch's C-4 against `SA-PY-98`. Enforcement point:
+  `tests/integration/test_outbound_sub_dispatch_authorization_pd2.py::TestTheAmbientArm::test_ambient_authority_at_a_foreign_peer_does_not_dispatch`,
+  re-armed on whether a credential fetch was attempted, plus the file header that now says the
+  old discriminator is gone for one arm.*
+  That whole file's discriminator was *"`403` refused before dialing, `502` went looking for a
+  route"* — sound, and it was the evidence for `SA-PY-29`'s inversion. C-4 ruled that a PD-2
+  denial at an **unreachable** target answers the transport fact, so the refused case and the
+  **unenforced** case now wear the same status, and the row would have scored the original
+  defect green. Nothing in the code under test moved.
+  **What replaced it is a shape worth reaching for first: assert that the step ran, not what it
+  answered.** Only a Dimension-4-only denial can cause a credential fetch, so spying on the
+  fetch distinguishes *"the gate ran and this was its obstacle"* from *"no gate"* under any
+  ruling about the status. **When a row's evidence is a status, write down what else would
+  produce that status** — the answer is the row's blast radius, and a ruling is one of the
+  things that can enlarge it.
+
+- ⭐ **A NEGATIVE ASSERTION IS NOT A PIN: `code != "invalid_path"` IS SATISFIED BY A `500`, BY A
+  `200`, AND BY EVERY CODE THAT IS NOT THAT ONE.**
+  *2026-10-21, F171 / keystone's G-K33-6, reported by go: "F171 conforms by static trace; your
+  only test asserts `code != invalid_path`, so nothing pins the `403`." Enforcement point:
+  `tests/integration/test_member_types_and_admission_0_8_3_29.py::test_a_concrete_target_at_another_peer_is_not_an_admission_refusal`,
+  now `assert pair == (403, "capability_denied")`.*
+  The row was written while the question was *"does admission over-refuse?"*, and for that
+  question `!= invalid_path` is the whole claim — which is why it looked complete. Once the
+  rule gained a positive answer (*"`check_resource_scope` validates every concrete target, so
+  it is `403 capability_denied`"*) the row stopped covering it, **and nothing about the row
+  changed to say so.**
+  **The test: ask what else passes this assertion.** A negative is a pin only when the
+  complement is one value. Three rows in this tree were written as *"not the wrong code"* while
+  the spec was still deciding the right one, and each is a row that will not notice when the
+  right one stops being answered.
+
 - ⭐⭐⭐ **A REFUSAL ARM IS ONLY AS REACHABLE AS THE TEST ABOVE IT — AND A CORRECT ARM UNDER A
   WRONG PREDICATE IS INDISTINGUISHABLE FROM A FIXED DEFECT.**
   *2026-10-20, go's P-2 second half (`ROUTING-2026-10-19-e` §1), the **second consecutive

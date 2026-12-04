@@ -581,3 +581,155 @@ def test_the_verified_identity_is_returned_rather_than_re_selected() -> None:
         "the identity handed back to the dialer was not the one whose "
         "signature verified"
     )
+
+
+# ---------------------------------------------------------------------------
+# F170 — the candidate is THE IDENTITY ENTITY, not any `system/peer` that
+# verifies (DRAFT 3, post-`0.8.3.29`)
+# ---------------------------------------------------------------------------
+#
+# ⛔ **This is the clause the F160 quantifier fix was short, and the rows
+# above could not see it** — every one of them asserts a VERDICT, and F170's
+# defect leaves the verdict sound. What it changes is **which entity the
+# session keeps**, and the cost lands after the handshake: §3a verifies each
+# response against the recorded responder identity, so an initiator holding
+# the decoy discards the `authenticate` response and delivers nothing.
+#
+# ⚠ **And the fixture is the finding.** keystone rebuilt all five M1 peers'
+# §4.7 decoy tests for this and reported the cause: *"every M1 decoy test
+# planted a decoy that signed nothing, so the signature clause refused it
+# before F170's question could come up"* — all five passed under DRAFT 2
+# while each kept the wrong entity. The rule they drew, and it is general:
+# **an adversarial input carries every property but the one under test.** So
+# the decoy here signs the proof itself, under its own content hash as
+# `signer`, and the row asserts that precondition rather than assuming it.
+
+
+def _signing_decoy(keypair: Keypair, frame: Envelope) -> dict:
+    """A same-key `system/peer` with one extra member, and its own signature.
+
+    Not the identity entity (its hash is not the floor hash of its own
+    `{public_key, key_type}`), but holding every other property §4.7 names:
+    it derives to the claimed peer-id, its `key_type` is verifiable, and a
+    signature over the proof by **it** verifies against its key.
+    """
+    from entity_core.protocol.auth import create_peer_entity, create_signature_entity
+
+    decoy = Entity(
+        type="system/peer",
+        data={
+            "public_key": keypair.public_key_bytes(),
+            "key_type": keypair.key_type,
+            # §1.8 SHOULD preserve it, §7.4's derivation does not read it,
+            # and it moves the content hash off the floor hash.
+            "note": "decoy",
+        },
+        hash_algorithm=ALG_ECFV1_SHA256,
+    )
+    proof, _ = find_session_proof(frame.included)
+    assert proof is not None
+    proof_hash = Entity(
+        type=PROOF_TYPE, data=proof["data"], hash_algorithm=ALG_ECFV1_SHA256,
+    ).compute_hash()
+    decoy_signature = create_signature_entity(
+        keypair, proof_hash, decoy.compute_hash(), algorithm=ALG_ECFV1_SHA256,
+    )
+
+    # The preconditions, asserted rather than assumed — this is the half
+    # keystone's five peers were missing.
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+    from entity_core.protocol.signature_binding import signature_entity_verifies
+
+    assert peer_id_from_identity_entity({"data": decoy.data}) == keypair.peer_id
+    assert decoy.compute_hash() != create_peer_entity(
+        keypair.public_key_bytes(), keypair.key_type,
+    ).compute_hash()
+    assert signature_entity_verifies(
+        decoy_signature.to_dict(), lambda h: {"data": decoy.data},
+    ), "the decoy's own signature over the proof does not verify"
+
+    return {
+        "decoy": decoy.to_dict(include_hash=True),
+        "signature": decoy_signature.to_dict(include_hash=True),
+    }
+
+
+def test_a_signing_decoy_is_not_kept_in_either_plant_order() -> None:
+    """⭐ **F170's headline row, driven in both orders.**
+
+    > *"§4.7's candidate is the identity entity: the `system/peer` whose
+    > content hash is the floor hash of exactly `{public_key, key_type}`. A
+    > same-key `system/peer` with a further data member is not it, even when
+    > a signature by it over the proof verifies."* (DRAFT 3, F170)
+
+    Both orders, because `included` is a list in the received map's order
+    (ECF §1.3) and the attacker picks where the decoy sorts — a row that
+    plants in one position only measures the position.
+    """
+    from entity_core.protocol.auth import create_peer_entity
+    from entity_core.protocol.first_frame import verified_first_frame_identity
+
+    kp = Keypair.generate()
+    floor_hash = create_peer_entity(
+        kp.public_key_bytes(), kp.key_type,
+    ).compute_hash()
+
+    orders_seen = set()
+    for first in (True, False):
+        frame = _frame(kp)
+        parts = _signing_decoy(kp, frame)
+        planted = [parts["decoy"], parts["signature"]]
+        honest = list(frame.included or [])
+        included = [*planted, *honest] if first else [*honest, *planted]
+        orders_seen.add(first)
+
+        defect, identity = verified_first_frame_identity(
+            Envelope(root=frame.root, included=included),
+            dialed_peer_id=kp.peer_id, our_binding=_BINDING,
+        )
+        assert defect is None, (first, defect)
+        assert identity is not None
+        kept = Entity(
+            type="system/peer",
+            data=identity["data"],
+            hash_algorithm=ALG_ECFV1_SHA256,
+        ).compute_hash()
+        assert kept == floor_hash, (
+            f"with the signing decoy planted {'first' if first else 'last'} "
+            f"the session kept an entity that is not the identity entity "
+            f"(F170); every response §3a verifies names the floor hash, so "
+            f"this dial completes and then delivers nothing"
+        )
+    assert orders_seen == {True, False}
+
+
+def test_a_frame_carrying_only_a_signing_decoy_is_refused() -> None:
+    """⭐ **The refused half of the pair (`GUIDE-CONFORMANCE` §2.4a).**
+
+    F170 is a narrowing, so the row that matters most is the one that fails
+    if the narrowing is reverted *and* the one that fails if it over-refuses.
+    The row above is the admitted control; this is the refusal. keystone's
+    lean peer is the cautionary case — it preferred the floor identity *"if
+    present, otherwise the first"*, so a frame carrying only the decoy
+    passed.
+    """
+    kp = Keypair.generate()
+    frame = _frame(kp)
+    parts = _signing_decoy(kp, frame)
+    # Keep the proof and the honest signature, drop the honest identity.
+    kept = [
+        e for e in (frame.included or [])
+        if not (isinstance(e, dict) and e.get("type") == "system/peer")
+    ]
+    defect = first_frame_defect(
+        Envelope(
+            root=frame.root,
+            included=[parts["decoy"], parts["signature"], *kept],
+        ),
+        dialed_peer_id=kp.peer_id, our_binding=_BINDING,
+    )
+    assert defect is not None, (
+        "a frame whose only `system/peer` is a same-key decoy with an extra "
+        "member was accepted; F170 has no fallback and no tie-break"
+    )
+    assert "identity entity" in defect, defect

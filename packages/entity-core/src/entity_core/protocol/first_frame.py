@@ -190,6 +190,13 @@ def verified_first_frame_identity(
     So the verified candidate is **returned** rather than re-derived.
     :func:`first_frame_defect` is the defect-only wrapper for callers that
     only need the verdict.
+
+    ⚠ **And that coupling is why F170 is a denial rather than a cosmetic
+    rule.** What this function returns is what the connection records as the
+    responder's identity, so *"which candidate verified"* is a decision the
+    §3a response check inherits. A candidate that satisfies every clause of
+    §4.7 and is **not** the identity entity therefore passes the handshake
+    and breaks every frame after it — see the F170 note in the loop below.
     """
     root = envelope.root if isinstance(envelope.root, dict) else {}
     if root.get("type") != HELLO_TYPE:
@@ -293,6 +300,64 @@ def verified_first_frame_identity(
             _consider(1, "the identity entity carries no `public_key`")
             continue
 
+        # ⛔ **F170 — "ANY CANDIDATE THAT VERIFIES" IS NOT "ANY `system/peer`
+        # THAT VERIFIES", AND THE DIFFERENCE IS WHICH ENTITY THE SESSION
+        # KEEPS.**
+        #
+        # DRAFT 3 (post-`0.8.3.29`), F170: §4.7's candidate is **the identity
+        # entity** — the `system/peer` whose content hash is the floor hash of
+        # exactly `{public_key, key_type}` (§4.5a item 1a `[derive-to-meet]`;
+        # §3.5, *"two fields and not three"*). *"A `system/peer` with a
+        # further data member is not the identity entity, even when a
+        # signature by it over the proof verifies."*
+        #
+        # ⛔ **The quantifier fix of 2026-10-19 made this reachable.** F160
+        # replaced *"the first `system/peer`"* with *"any that satisfies the
+        # conjunction"* — correct, and the conjunction was one clause short.
+        # `verify_session_proof` rebuilds the floor identity from the
+        # candidate's `{public_key, key_type}` and looks for a signature by
+        # **that** hash, so a decoy carrying the responder's own key plus one
+        # extra member discharges the signature leg on the HONEST signature:
+        # it derives to the claimed peer-id, its `key_type` is verifiable, and
+        # the proof's real signature verifies against its key. Every clause
+        # passed, so the decoy was returned as `verified_identity` and
+        # recorded as the connection's `responder_identity`.
+        #
+        # ⚠ **The consequence is a denial, and it lands AFTER the handshake
+        # looked sound.** §3a verifies each response against the responder
+        # identity on the connection; every response the honest peer signs
+        # names its own floor hash, so an initiator holding the decoy
+        # discards the `authenticate` response and every frame after it. The
+        # dial completes §4.7 and then delivers nothing — which is why no
+        # §4.7 row could see it: `first_frame_defect` is `None` both ways.
+        # go's row drives the whole delivery (`liveness.session_hello_decoy_
+        # identity_initiator_completes`), and keystone found the same defect
+        # at all five M1 peers with the same cause: **every decoy fixture
+        # planted a decoy that signed nothing**, so the signature clause
+        # refused it before F170's question could come up.
+        #
+        # At most one candidate per key can satisfy this, which is what makes
+        # item 6's *"the reader takes the candidate the check returned"* a
+        # single entity rather than a choice. Computed from the candidate's
+        # own `data` and never read off its wire `content_hash` (§5.2,
+        # validate-before-trust), and under the floor format unconditionally,
+        # because that is the one format §4.5a pins the identity entity to.
+        from entity_core.protocol.auth import create_peer_entity
+
+        own_hash = Entity(
+            type="system/peer",
+            data=identity_data,
+            hash_algorithm=ALG_ECFV1_SHA256,
+        ).compute_hash()
+        if own_hash != create_peer_entity(bytes(public_key), key_type).compute_hash():
+            _consider(
+                2,
+                "the included `system/peer` is not the identity entity: its "
+                "content hash is not the floor hash of its own "
+                "`{public_key, key_type}` (§4.5a item 1a, F170)",
+            )
+            continue
+
         # `peer_id_of` the included identity must equal the claimed one,
         # which is §7.4's derivation rather than a field comparison: the
         # identity entity carries `{public_key, key_type}` and nothing else
@@ -300,7 +365,7 @@ def verified_first_frame_identity(
         derived = peer_id_from_identity_entity({"data": identity_data})
         if derived != claimed:
             _consider(
-                2,
+                3,
                 "the peer-id derived from the included identity is not the "
                 "one the proof claims (§7.4)",
             )
@@ -308,7 +373,7 @@ def verified_first_frame_identity(
 
         if key_type not in verifiable_key_types:
             _consider(
-                3,
+                4,
                 f"the responder's `key_type` is {key_type!r}, which this "
                 f"peer cannot verify",
             )
@@ -324,7 +389,7 @@ def verified_first_frame_identity(
         # is the whole point of the §4.7 order, which is why this is a hoist
         # of the shape guard rather than a vacuous compare.
         if not isinstance(hello_data, dict):
-            _consider(4, "the hello carries no `data`")
+            _consider(5, "the hello carries no `data`")
             continue
 
         # `role`, `binding`, `channel`, `declarations`, and the signature —
@@ -351,7 +416,7 @@ def verified_first_frame_identity(
             key_type=key_type,
         )
         if defect is not None:
-            _consider(5, defect)
+            _consider(6, defect)
             continue
 
         # This candidate discharges §4.7's identity and proof checks whole.

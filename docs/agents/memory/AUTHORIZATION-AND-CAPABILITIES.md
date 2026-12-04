@@ -10,6 +10,31 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **VERIFYING IS NOT OCCUPYING: A SIGNATURE THAT VERIFIES IS A VERIFIED SIGNATURE AT *ITS
+  OWN* SLOT, AND TREATING IT AS THE INCUMBENT ANYWHERE ELSE HANDS "NEVER DISPLACED" TO A
+  BINDING THAT WAS NEVER VALID THERE.**
+  *2026-10-21, go's P-3 (`ROUTING-2026-10-21-a` §2), offered as *"worth one line"* and it was.
+  Enforcement point: `signature_binding.py::bind_verified_signature`'s conflict arm, plus
+  `test_s10_verify_before_bind.py::test_a_verified_signature_at_another_peers_slot_does_not_protect_it`
+  and its teeth control beside it.*
+  S-10's pair is *"verified beats unverified, and a verified binding is never displaced"*, so
+  the conflict arm has to know whether the incumbent verifies. It asked exactly that and
+  nothing more — and a signature sitting at **another peer's** slot verifies. The bind path
+  cannot produce one (it derives the slot), which is precisely why the conflict arm was written
+  as if it could not exist; a restored tree, a migration or a future handler can leave one, and
+  this seat's own `tree:put` answered `200` for that shape until `odr3`. The consequence is the
+  worst kind: the genuine signer is locked out of its own slot **permanently**, with every
+  local row green.
+  ⭐ **Two seats had the mirror-image defect in the same week and neither is this one.** rust
+  and go judged the occupant by the **carried** signature's signer, so a same-key second
+  `system/peer` made a *verified* occupant read as unverified and it was reclaimed (go's R-1).
+  We resolved the incumbent's own signer already — so the same rule, read three ways, produced
+  three different defects, and **no seat's fix list predicted another's.**
+  ⚠ **And the line does not close keystone's F173**, which is the same seam one level down: the
+  relabel derives the *same* peer_id, because `signer` is not covered by the signature bytes.
+  Carried as `SA-PY-99`; the remedy on the table is to extend F170's *"the identity entity"* to
+  §3.5, and F170 is already built here at §4.7, so it is one call site when ruled.
+
 - ⭐⭐ **A DECLARATION WRITTEN FROM A HANDLER'S TYPICAL PATH DESCRIBES A HANDLER THAT DOES NOT
   EXIST. S-15 MADE EVERY BUILT-IN DECLARE, AND EACH DECLARATION WAS WRITTEN BY READING ONE
   CODE PATH.**

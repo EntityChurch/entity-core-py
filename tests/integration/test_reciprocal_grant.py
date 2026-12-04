@@ -318,10 +318,18 @@ def test_a_grant_from_another_granter_is_refused() -> None:
 
 
 def test_a_substituted_capability_is_refused() -> None:
-    """The cap's claimed content hash must recompute.
+    """The cap in `included` must recompute to the hash the root names.
 
     A substituted entity would otherwise be installed and indexed under the
     wrong hash.
+
+    ⚠ **The refusal moved from a hash check to a resolution miss (F160), and
+    the row says so rather than being retargeted at the new message.** The
+    acceptor no longer picks a cap and then validates its claimed hash; it
+    resolves the hash the root names and recomputes each candidate against
+    it. A substituted `data` recomputes to something else, so it is **not
+    found** — same refusal, one step earlier, and no arm in which a
+    substituted entity is the selected candidate at all.
     """
     granter, grantee = Keypair.generate(), Keypair.generate()
     envelope = _mint(granter, grantee)
@@ -329,7 +337,107 @@ def test_a_substituted_capability_is_refused() -> None:
         if entry.get("type") == "system/capability/token":
             entry["data"] = dict(entry["data"])
             entry["data"]["created_at"] = 1
-    with pytest.raises(ReentryGrantError, match="hash validation"):
+    with pytest.raises(ReentryGrantError, match="is not in `included`"):
+        accept_reentry_grant(
+            envelope, create_identity_entity(granter).compute_hash(),
+        )
+
+
+# ---------------------------------------------------------------------------
+# F160's third spelling — the cap was picked by TYPE, and a second one was a
+# refusal (go `ROUTING-2026-10-20-a` §2/§3)
+# ---------------------------------------------------------------------------
+
+
+def _planted_cap(granter_kp: Keypair) -> dict:
+    """A second, well-formed `system/capability/token` by the same granter.
+
+    ⭐ **Not junk, by design** — go's narrow statement is that the planted
+    token *"can itself be a well-formed grant by the same granter to someone
+    else"*, so it passes the granter check and the signature leg and is
+    refused by nothing downstream. An input that fails a later check cannot
+    tell a by-type pick from a by-name resolve. **An adversarial input
+    carries every property but the one under test** (keystone, M1's five
+    blind decoy fixtures).
+    """
+    from entity_core.capability.grant import create_connect_grants
+
+    stranger = Keypair.generate()
+    other = build_reentry_grant_envelope(
+        granter_kp, create_identity_entity(stranger), create_connect_grants(), 0x00,
+    )
+    for entry in other.included:
+        if entry.get("type") == "system/capability/token":
+            return entry
+    raise AssertionError("the planted frame carried no capability token")
+
+
+def test_a_planted_second_cap_token_does_not_drop_the_honest_grant() -> None:
+    """⭐ **F160, third spelling: a type is a selection key.**
+
+    The old code took *the one* token in `included` and raised *"more than
+    one capability token"* on a second — so one appended entity ended an
+    honest grant, and the acceptor stayed pre-adoption with no way to say
+    why. Both plant orders, because `included` is a list in the received
+    map's order (ECF §1.3) and the attacker chooses where it sorts.
+    """
+    granter, grantee = Keypair.generate(), Keypair.generate()
+    granter_hash = create_identity_entity(granter).compute_hash()
+
+    for first in (True, False):
+        envelope = _mint(granter, grantee)
+        honest_hash = next(
+            e["content_hash"] for e in envelope.included
+            if e.get("type") == "system/capability/token"
+        )
+        planted = _planted_cap(granter)
+        assert planted["content_hash"] != honest_hash
+        envelope.included = (
+            [planted, *envelope.included] if first
+            else [*envelope.included, planted]
+        )
+
+        cap, _supporting = accept_reentry_grant(envelope, granter_hash)
+        assert cap["content_hash"] == honest_hash, (
+            f"with a second well-formed token planted "
+            f"{'first' if first else 'last'}, the acceptor took the planted "
+            f"one; the frame's root names its cap (§7a.2a) and `included` is "
+            f"not a thing to search (F160)"
+        )
+
+
+def test_a_root_that_names_no_capability_is_refused() -> None:
+    """The refused half: nothing is picked out of `included` in its place.
+
+    go's own fix states it as a pair — *"the cap resolves by the hash the
+    caller names … a root that names none is refused"* — and the second half
+    is what stops the fix from degrading to the old behaviour on a frame
+    that happens to carry one token.
+    """
+    granter, grantee = Keypair.generate(), Keypair.generate()
+    envelope = _mint(granter, grantee)
+    envelope.root["data"] = dict(envelope.root["data"])
+    envelope.root["data"].pop("params")
+    with pytest.raises(ReentryGrantError, match="names no capability"):
+        accept_reentry_grant(
+            envelope, create_identity_entity(granter).compute_hash(),
+        )
+
+
+def test_a_named_cap_that_is_not_carried_is_refused() -> None:
+    """A root naming a cap the frame does not carry resolves to nothing.
+
+    The `included` copy is what is installed — the root's `params` is a
+    name, not a source — so a frame that names one and carries another is a
+    refusal rather than a quiet install of whichever is present.
+    """
+    granter, grantee = Keypair.generate(), Keypair.generate()
+    envelope = _mint(granter, grantee)
+    envelope.included = [
+        e for e in envelope.included
+        if e.get("type") != "system/capability/token"
+    ]
+    with pytest.raises(ReentryGrantError, match="is not in `included`"):
         accept_reentry_grant(
             envelope, create_identity_entity(granter).compute_hash(),
         )

@@ -311,28 +311,71 @@ def bind_verified_signature(
 
     # Conflict. S-10: verified beats unverified, and a verified binding is
     # never displaced.
+    #
+    # ⭐ **The occupant is judged by ITS OWN signer, and that is the half
+    # `entity-core-rust` had wrong (go's R-1, 2026-10-21).** rust asked
+    # whether `existing.signer == sig.signer` — the **carried** signature's
+    # signer hash — so the same key under a second `system/peer` named a
+    # different signer hash, derived the same slot, and the verified occupant
+    # read as *unverified* and was reclaimed. **go had the same shape, found
+    # by its own F167 row.** This seat resolves the incumbent's own signer,
+    # which is why neither packet reported it here.
+    #
+    # ⚠ **go's P-3, and it is the line this seat was missing: verifying is
+    # not occupying.** *"Your occupant judgment uses the occupant's own
+    # signer (good), but never checks that signer derives the slot's
+    # peer_id."* A signature that verifies under some key is a verified
+    # signature **somewhere** — at the slot its own signer derives. One
+    # sitting at another peer's slot verifies and belongs to no slot here, so
+    # treating it as the protected incumbent gives *"a verified binding is
+    # never displaced"* to a binding that was never valid at this path, and
+    # the honest signature is then locked out for good. The same question
+    # asked at bind time is `test_s10_verify_before_bind.py`'s stranger row;
+    # this is it asked at **conflict** time, where only the store answers.
     incumbent = content_store.get(bytes(existing))
-    incumbent_verifies = incumbent is not None and signature_entity_verifies(
-        incumbent.to_dict(),
-        lambda h: (
-            content_store.get(h).to_dict()
-            if content_store.get(h) is not None
-            else identity_for(h)
-        ),
-    )
+
+    def _resolve_identity(h: bytes) -> Any:
+        stored = content_store.get(h)
+        return stored.to_dict() if stored is not None else identity_for(h)
+
+    incumbent_occupies_this_slot = False
+    if incumbent is not None and signature_entity_verifies(
+        incumbent.to_dict(), _resolve_identity,
+    ):
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+
+        incumbent_signer = (incumbent.data or {}).get("signer")
+        incumbent_identity = (
+            _resolve_identity(bytes(incumbent_signer))
+            if isinstance(incumbent_signer, (bytes, bytearray))
+            and incumbent_signer
+            else None
+        )
+        if isinstance(incumbent_identity, dict):
+            identity_data = (
+                incumbent_identity.get("data")
+                if "data" in incumbent_identity
+                else incumbent_identity
+            )
+            if isinstance(identity_data, dict):
+                incumbent_occupies_this_slot = (
+                    peer_id_from_identity_entity({"data": identity_data})
+                    == signer_peer_id
+                )
+    incumbent_verifies = incumbent_occupies_this_slot
     if incumbent_verifies:
         return SignatureBindOutcome(
             bound=False,
             reason=(
-                "a verified signature is already bound here and is never "
-                "displaced (S-10)"
+                "a verified signature by this slot's own peer is already "
+                "bound here and is never displaced (S-10)"
             ),
             path=path,
         )
 
     logger.info(
-        "S-10 reclaim: %s held a signature that does not verify (%s), "
-        "replaced by %s",
+        "S-10 reclaim: %s held a signature that does not verify, or whose "
+        "own signer does not derive this slot's peer (%s), replaced by %s",
         path,
         bytes(existing).hex()[:16],
         sig_hash.hex()[:16],

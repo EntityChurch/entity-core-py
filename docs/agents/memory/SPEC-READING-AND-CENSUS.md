@@ -10,6 +10,27 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐⭐ **A FIX THAT REPLACES A SELECTION WITH A QUANTIFIER MUST STATE WHAT THE QUANTIFIER IS
+  OVER — AND THE SPEC'S SET IS NARROWER THAN THE TYPE.**
+  *2026-10-21, F170 arriving two days after our own F160 fix created it. Enforcement point:
+  `protocol/first_frame.py::verified_first_frame_identity`'s floor-hash clause, with the
+  candidate set stated in the comment.*
+  F160's rule is *"a check that selects one candidate and then judges it is non-conformant"*,
+  and the remedy is to quantify. We applied it: *"**every** `system/peer` in `included` is a
+  candidate, and the frame is sound if ANY of them satisfies the whole conjunction §4.7
+  names."* Correct — and we chose the candidate set by **type**, where §4.7's subject is *the
+  identity entity*: the `system/peer` whose content hash is the floor hash of exactly
+  `{public_key, key_type}` (§4.5a item 1a, §3.5's *"two fields and not three"*). A same-key
+  decoy with one extra member is in the type and not in the set, and it satisfied every clause
+  we had written.
+  **Two lessons, and the second is the reusable one.**
+  1. **Widening a candidate set is a change to a conjunction, so re-derive the conjunction from
+     the text** — we re-derived the quantifier and carried the old clauses forward.
+  2. ⚠ **`[derive-to-meet]` is the tell.** Where the spec says a value is *derived* rather than
+     *fetched*, the derivation **is** the membership test, and *"an entity of that type"* is
+     never the set. Three sections said so for this one (§4.5a item 1a, §3.5, §7.4) and all
+     three were cited in our own code at the time.
+
 - ⭐⭐ **TWO DECLARATIONS OF ONE FACT, AND THE SECOND ONE HAD DRIFTED — FOUND BY A RULE THAT
   EXISTS TO REPORT EXACTLY THAT.**
   *2026-10-18, §6.8 item 1 as 0.8.3.29 narrows it. Enforcement point:

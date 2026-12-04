@@ -108,8 +108,9 @@ async def _dispatch_from_a_to_b(peer_a, b_peer_id: str):
 
 
 class _Harness:
-    def __init__(self, a, b, b_peer_id):
+    def __init__(self, a, b, b_peer_id, a_peer_id=None):
         self.a, self.b, self.b_peer_id = a, b, b_peer_id
+        self.a_peer_id = a_peer_id
 
 
 async def _two_peers(b_grants):
@@ -137,7 +138,7 @@ async def _two_peers(b_grants):
         b_kp.peer_id, f"127.0.0.1:{B_PORT}",
         public_key=b_kp.public_key_bytes(),
     )
-    return _Harness(peer_a, peer_b, b_kp.peer_id)
+    return _Harness(peer_a, peer_b, b_kp.peer_id, a_kp.peer_id)
 
 
 class TestTheGateRunsOnTheGrantTheTargetDelivered:
@@ -277,5 +278,76 @@ class TestTheGateRunsOnTheGrantTheTargetDelivered:
             )
         finally:
             type(h.a)._target_minted_credential = original  # type: ignore[assignment]
+            await h.a.stop()
+            await h.b.stop()
+
+    @pytest.mark.asyncio
+    async def test_a_hop_reachable_only_by_reentry_is_not_unreachable(self):
+        """⛔ **C-4's *unreachable* means NO ROUTE, not *the pool could not
+        dial* — and the first build of it asked the pool.**
+
+        arch's C-4 moved the answer for a hop that cannot be connected to
+        from the gate's `403` to the transport fact. Whether *this* hop can
+        be connected to is a question `_remote_execute` answers in **two**
+        steps: the outbound pool, and then the inbound connection this peer
+        accepted from the target, over which it originates by reentry
+        (§6.11 (b)). `_target_minted_credential` asked only the first, so a
+        hop reachable **only** by reentry was reported unreachable — a claim
+        about the transport that is not true of it.
+
+        ⚠ **go's gate found this on the first run after C-4 landed, and the
+        way it surfaced is the part to remember.**
+        `origination.dispatch_outbound_ambient_refused` points the
+        sub-dispatch at the **validator's own** echo handler — a peer that is
+        a connected client with no dialable address, so the pool fails and
+        the inbound connection is right there. The row had passed at this
+        seat for rounds as the relayed `403`. It did not go red: it fell
+        through to a SKIP whose stated reason is a param-validation refusal,
+        which is not what happened — **and a skip counts as a failure.** A
+        ruling adopted at one seam can turn a counterpart's PASS into a skip
+        that misreports its own cause.
+
+        Here B is dispatched at A, and B has no route to A but holds A's
+        inbound connection. A mints B nothing, so the honest answer is the
+        gate's unrelaxed denial.
+        """
+        h = await _two_peers([
+            Grant.create(
+                handlers=[TARGET_HANDLER],
+                operations=[TARGET_OPERATION],
+                resources=[TARGET_RESOURCE],
+            ),
+        ])
+        try:
+            # One dispatch A→B first, so B holds a live inbound connection
+            # from A. Without it there is no reentry channel and the row
+            # would measure the plain unreachable arm.
+            await _dispatch_from_a_to_b(h.a, h.b_peer_id)
+            assert h.b._inbound_for_reentry(h.a_peer_id) is not None, (
+                "B does not hold an inbound connection from A; this row "
+                "would measure the no-route arm instead of the reentry one"
+            )
+
+            result = await h.b._dispatch_local_execute(
+                f"entity://{h.a_peer_id}/{TARGET_HANDLER}",
+                TARGET_OPERATION,
+                {"data": {"path": TARGET_RESOURCE}},
+                _narrow_handler_grant(),
+                None,
+                None,
+                resource_targets=[TARGET_RESOURCE],
+            )
+
+            assert result.status != 502, (
+                f"a hop reachable by reentry was answered as unreachable "
+                f"({result.status} {result.code}: {result.error!r}) — C-4's "
+                f"transport arm is for a hop with NO route, and this peer "
+                f"holds the inbound connection it would originate over"
+            )
+            assert (result.status, result.code) == (403, "capability_denied"), (
+                f"status={result.status} code={result.code} "
+                f"error={result.error!r}"
+            )
+        finally:
             await h.a.stop()
             await h.b.stop()

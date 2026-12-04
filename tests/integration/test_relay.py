@@ -16,6 +16,7 @@ import asyncio
 
 import pytest
 
+from entity_core.capability.grant import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.builder import PeerBuilder
@@ -53,11 +54,13 @@ def peer():
     return PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
 
 
-def _ctx(peer, *, caller=None, included=None, relay_send=None) -> HandlerContext:
+def _ctx(
+    peer, *, caller=None, included=None, relay_send=None, handler_grant=None,
+) -> HandlerContext:
     return HandlerContext(
         local_peer_id=peer.keypair.peer_id,
         remote_peer_id=caller or peer.keypair.peer_id,
-        handler_grant=_BLANKET,
+        handler_grant=handler_grant or _BLANKET,
         caller_capability=_BLANKET,
         emit_pathway=peer.emit_pathway,
         _execute_dispatcher=peer._dispatch_local_execute,
@@ -73,9 +76,15 @@ def _ctx(peer, *, caller=None, included=None, relay_send=None) -> HandlerContext
     )
 
 
-async def _call(peer, op, data, *, caller=None, included=None, relay_send=None):
+async def _call(
+    peer, op, data, *, caller=None, included=None, relay_send=None,
+    handler_grant=None,
+):
     h = peer.handlers.find_handler("system/relay")
-    ctx = _ctx(peer, caller=caller, included=included, relay_send=relay_send)
+    ctx = _ctx(
+        peer, caller=caller, included=included, relay_send=relay_send,
+        handler_grant=handler_grant,
+    )
     return await h("system/relay", op, {"data": data}, ctx)
 
 
@@ -343,6 +352,82 @@ async def test_terminal_hop_falls_back_to_mode_s_when_offline(peer):
     # The destination can later poll its own namespace and find the entry.
     poll = await _call(peer, "poll", {"namespace": dest})
     assert len(poll["result"]["data"]["entries"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_intermediate_hop_falls_back_under_a_narrow_grant(
+    peer,
+):
+    """⭐ **C-4, and the row this seat owed itself before it could narrow the
+    relay's own grant.**
+
+    > *"PD-2 runs after the connect that delivers the credential, so a connect
+    > that fails ends before the gate: **unreachable, never `403`**. An
+    > unreachable intermediate hop is RELAY §3.1.1 routing, and §6.2.1 is the
+    > terminal hop's fallback."* — arch `ROUTING-2026-10-20-b` §1, deciding
+    > `SA-PY-98`
+
+    ⛔ **The input every fallback row in this tree was blind to.** The hop is
+    **intermediate** (`next_hop != destination`), the next hop has no route,
+    and the handler's own grant is the **narrow** declaration — no `peers`,
+    so §5.2 Dimension 4 denies locally and only a credential the next hop
+    mints could relax it. Before C-4 the gate's `403` was the answer and the
+    §6.2.1 fallback never ran; the two readings were *"not distinguishable
+    from the text"*, which is what was filed.
+
+    ⚠ **Why no existing row could see it, and why that mattered twice.**
+    `system/relay` declares `peers: ["*"]` at this seat precisely because the
+    pre-C-4 ordering left no narrow declaration that could function — and
+    **every in-tree fallback row, `srcr5` included, stubs `ctx.execute` with
+    a recording dispatcher and never reaches the gate at all.** So the width
+    was unmeasurable *and* its retirement was unmeasurable: this file's
+    `_ctx` wires the **real** `peer._dispatch_local_execute`, which is the
+    one thing that makes this row evidence. *The same blindness let an empty
+    relay grant ship for eleven rounds.*
+
+    This row is half of the width's stated retirement condition (the other
+    half, *"SA-PY-98 is ruled"*, is now discharged by C-4). It passes under
+    the wide declaration too — it drives the narrow grant explicitly, so it
+    measures the ordering rather than the posture.
+    """
+    dest = "DestPeer123"
+    # A real peer-id-shaped next hop with no transport profile registered:
+    # the dial fails, which is the transport fact §6.2.1 keys on.
+    dead_next_hop = Keypair.generate().peer_id
+    assert dead_next_hop != dest
+
+    narrow = {
+        "grants": [
+            Grant.create(
+                handlers=["system/relay"],
+                operations=["forward"],
+                resources=["/*/*"],
+            ).to_dict(),
+        ],
+    }
+
+    _, inner_hash, included = _inner_entity()
+    fr = make_forward_request(
+        destination=dest, envelope_inner=inner_hash, ttl_hops=4,
+        next_hop=dead_next_hop,
+    )
+    res = await _call(
+        peer, "forward", fr.data, included=included, handler_grant=narrow,
+    )
+
+    assert (res["status"], res["result"]["data"].get("status")) == (
+        200, "queued-fallback",
+    ), (
+        f"an unreachable intermediate hop under a narrow grant answered "
+        f"{res['status']} {res['result']['data']!r} instead of §6.2.1's "
+        f"fallback — the PD-2 gate refused before the dial that establishes "
+        f"unreachability, which is the reading arch withdrew as C-4"
+    )
+    # The fallback is at the DESTINATION's namespace, never the dead hop's.
+    assert res["result"]["data"]["stored_at"] == dest
+    assert len(
+        (await _call(peer, "poll", {"namespace": dest}))["result"]["data"]["entries"]
+    ) == 1
 
 
 # --- §3.5 inbox-relay (MX-equivalent) fallback resolution ------------------

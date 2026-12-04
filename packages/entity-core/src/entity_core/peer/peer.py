@@ -290,6 +290,25 @@ class _DispatchDenied:
     code: str | None = None
 
 
+@dataclass(frozen=True)
+class _Unreachable:
+    """*"The connect that would deliver the credential did not happen."*
+
+    A third outcome beside *"here is a credential"* and *"it granted me
+    nothing"*, and it exists because arch's **C-4** turns on the difference:
+    a failed connect ends the dispatch **before** the authorization gate,
+    where a completed one that granted nothing leaves the gate's denial
+    standing. One return value cannot carry both without the caller
+    inventing the distinction, which is how the collapsed form shipped.
+
+    Carries the transport error so the answer can state what was measured —
+    `502 bad_gateway` is the §3.3 default for an upstream failure (Y-1) and
+    the status cannot say which peer or why.
+    """
+
+    error: BaseException
+
+
 def _pre_establishment_refusal(
     request_id: str, *, uri: str = "", local_peer_id: str = "",
 ) -> ExecuteResponse:
@@ -6920,7 +6939,7 @@ class Peer:
 
     async def _target_minted_credential(
         self, uri: str,
-    ) -> tuple[dict[str, Any], list[dict[str, Any]] | None] | None:
+    ) -> tuple[dict[str, Any], list[dict[str, Any]] | None] | None | _Unreachable:
         """Connect to the target and return the grant it minted for us.
 
         §6.9a.2 / DRAFT 2 §5 — the `authenticate` response's grant, which the
@@ -6928,10 +6947,23 @@ class Peer:
         credential, obtained by the ordinary route rather than handed in by a
         caller.
 
-        ``None`` means *no credential is obtainable* — the target is not
-        dialable, or it completed a handshake granting us nothing. Both are
-        the same fact for the caller: the gate must run unrelaxed, and it has
-        already done so.
+        Three outcomes, and the third one is C-4:
+
+        * **a credential** — re-run the gate with it;
+        * ``None`` — *reachable, and it granted us nothing*. The gate runs
+          unrelaxed and its denial is the answer. **Reachable includes a hop
+          this peer can only reach by reentry** (§6.11 (b)), which the
+          outbound pool does not know about — see the branch below;
+        * :class:`_Unreachable` — **there is no route at all**, so there is
+          no credential to evaluate and the dispatch never reached the gate.
+
+        ⛔ **Those last two were ONE return value, and collapsing them is the
+        defect arch ruled as C-4** (`ROUTING-2026-10-20-b` §1): *"PD-2 runs
+        after the connect that delivers the credential, so a connect that
+        fails ends before the gate: unreachable, never `403`."* This docstring
+        used to say the two were *"the same fact for the caller"*. They are
+        the same fact about **authority** and opposite facts about **what was
+        measured**, and RELAY §6.2.1's fallback keys on the second one.
 
         **Connecting spends no handler's grant.** DRAFT 2 §5: *"`authenticate`
         carries no capability — so it is outside PD-2's scope test."* That is
@@ -6945,11 +6977,43 @@ class Peer:
         try:
             endpoint = await self._remote_pool.get_connection(target_peer)
         except Exception as e:
+            # ⛔ **UNREACHABLE MEANS *NO ROUTE*, NOT *THE POOL COULD NOT
+            # DIAL*, AND ASKING THE POOL ALONE IS THE SAME ERROR C-4 CORRECTS
+            # ONE FLOOR DOWN.** `_remote_execute` resolves a route in two
+            # steps: the outbound pool, and then — §6.11 (b) — the **inbound
+            # connection this peer accepted from the target**, over which it
+            # originates by reentry. A hop this peer can reach that way is
+            # reachable, whatever the pool says, so answering the transport
+            # fact for it would claim a failure that is not a fact.
+            #
+            # ⚠ **Found by go's gate on the first run after C-4 landed, and
+            # it is the whole class in miniature.**
+            # `origination.dispatch_outbound_ambient_refused` points the
+            # sub-dispatch at the **validator's own** echo handler — a peer
+            # that is a connected client and has no dialable address — so the
+            # pool fails and the reentry channel is right there. The row
+            # neither passed nor failed: it fell through to a `SkipCheck`
+            # whose stated reason is a param-validation refusal, which is not
+            # what happened. **A ruling adopted at one seam can turn a
+            # counterpart's PASS into a skip that misreports its own cause**,
+            # and a skip counts as a failure.
+            #
+            # So the question is the one `_remote_execute` asks, and the
+            # answer here is *"reachable, and it gave us nothing"* — the gate
+            # runs unrelaxed and its denial stands, which is C-4's other arm
+            # rather than an exception to it.
+            if self._inbound_for_reentry(target_peer) is not None:
+                logger.debug(
+                    "[dispatch:outbound] no outbound route to %s, but an "
+                    "inbound connection is live (§6.11 (b)): reachable, and "
+                    "no credential", target_peer[:16],
+                )
+                return None
             logger.debug(
-                "[dispatch:outbound] no credential from %s: %s",
-                target_peer[:16], e,
+                "[dispatch:outbound] %s could not be reached to receive its "
+                "grant: %s", target_peer[:16], e,
             )
-            return None
+            return _Unreachable(e)
         capability = getattr(endpoint, "capability", None)
         if not isinstance(capability, dict):
             return None
@@ -9494,34 +9558,75 @@ class Peer:
                     # the same answer reached without the reach, which is not
                     # what the ruling forbids.
                     credential = await self._target_minted_credential(uri)
-                    if credential is None:
-                        # ⚠ **No credential obtainable → the UNRELAXED denial
-                        # stands, and it keeps PD-2's own code.** This is the
-                        # one branch the ruling does not decide, and it was
-                        # built the other way first: answering the transport
-                        # fact (`502 bad_gateway`) is more honest about what
-                        # was measured, and it is what RELAY §6.2.1's fallback
-                        # is conditioned on — but it makes an AUTHORIZATION
-                        # gate answer a transport code whenever it cannot
-                        # reach its input, which is the gate ceasing to fail
-                        # closed. It also reintroduces the exact observable
-                        # SA-PY-29 was written on: a `502` naming a missing
-                        # route at a site whose whole claim is that ambient
-                        # authority does not reach a foreign peer.
+                    if isinstance(credential, _Unreachable):
+                        # ⭐ **C-4: A CONNECT THAT FAILS ENDS BEFORE THE GATE
+                        # — UNREACHABLE, NEVER `403`.** arch
+                        # `ROUTING-2026-10-20-b` §1, deciding `SA-PY-98`:
+                        # *"PD-2 runs after the connect that delivers the
+                        # credential, so a connect that fails ends before the
+                        # gate: unreachable, never `403`. An unreachable
+                        # intermediate hop is RELAY §3.1.1 routing, and
+                        # §6.2.1 is the terminal hop's fallback."*
                         #
-                        # So the verdict is the denial. The **message** carries
-                        # the transport fact, because that is what a debugger
-                        # needs and the status cannot say it. Filed as
-                        # SA-PY-98: a narrow-grant relay whose next hop is
-                        # unreachable gets `403` here where RELAY §6.2.1 wants
-                        # a fallback, and the two readings are not
-                        # distinguishable from the text.
+                        # ⛔ **This seat shipped the opposite reading and
+                        # argued for it.** The argument was that answering a
+                        # transport code from an authorization gate is the
+                        # gate ceasing to fail closed — and it still is, for
+                        # a denial a credential could not cure. What the
+                        # argument missed is that **there is no gate verdict
+                        # to keep here**: PD-2's input is the target's own
+                        # minted grant, and an input that never arrived was
+                        # never evaluated. Reporting the unrelaxed denial
+                        # reports a check that did not run.
+                        #
+                        # ⚠ **The fail-closed property is preserved by what
+                        # is NOT in this branch.** A denial on handler,
+                        # operation or resource never reaches here —
+                        # `_dimension_4_would_cure` is the guard, and those
+                        # dimensions refuse with no dial at all. So the only
+                        # dispatch that can answer a transport code is one
+                        # whose single remaining obstacle was a credential
+                        # the target alone could issue. A handler with no
+                        # authority still cannot make this peer open a
+                        # connection of its choosing, and that bound is
+                        # asserted as a property rather than inferred.
+                        #
+                        # The answer is the transport fact, in the shape
+                        # `_remote_execute` would have produced had the gate
+                        # not been in front of it: `502 bad_gateway` (Y-1,
+                        # §3.3's default for an upstream failure), bodyless.
+                        # That is what RELAY §6.2.1's fallback keys on, which
+                        # is how `relay_hop_to_a_dead_address_is_unreachable_
+                        # and_falls_back` reaches `queued-fallback` under a
+                        # grant that does not name the hop.
+                        logger.debug(
+                            "[dispatch:outbound] %s unreachable; the PD-2 "
+                            "gate has no credential to evaluate (C-4)", uri,
+                        )
+                        return ExecuteResult(
+                            status=502, code="bad_gateway",
+                            error=(
+                                f"Remote execute failed: the peer named by "
+                                f"{uri} could not be reached to receive the "
+                                f"grant §1.4 PD-2 evaluates (§6.9a.2), so no "
+                                f"authorization decision was taken (C-4): "
+                                f"{credential.error}"
+                            ),
+                        )
+                    if credential is None:
+                        # **Connected, and it granted us nothing** — the gate
+                        # ran on the credential the target delivered, which is
+                        # the empty one, so the UNRELAXED denial stands and
+                        # keeps PD-2's own code. This is the arm C-4 does
+                        # *not* move: a completed handshake is a measured
+                        # answer to PD-2's question, and the answer is no.
                         outbound_denied = _DispatchDenied(
                             outbound_denied.status,
                             f"{outbound_denied.message} — and the peer named "
-                            f"by {uri} could not be reached to receive the "
-                            f"grant §1.4 PD-2 would evaluate (§6.9a.2), so "
-                            f"the grant was evaluated unrelaxed",
+                            f"by {uri} granted this peer nothing on the "
+                            f"connection that would carry the credential "
+                            f"§1.4 PD-2 evaluates (§6.9a.2), so the grant was "
+                            f"evaluated unrelaxed",
                         )
                     else:
                         entity, chain = credential

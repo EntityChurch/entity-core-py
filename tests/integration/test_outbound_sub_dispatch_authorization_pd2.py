@@ -55,6 +55,17 @@ dispatch is permitted.
 A row asserting merely `!= 403` would pass against a peer that refuses with
 some other status, so each positive row asserts the 502 and each negative row
 asserts the 403.
+
+⛔ **And that discriminator no longer holds for the DIMENSION 4 arm, since
+arch's C-4.** PD-2's credential is minted by the target on connect, so a
+dispatch whose only obstacle is Dimension 4 now answers the transport fact
+when the target cannot be reached — *"unreachable, never `403`"*. At an
+unreachable peer the refused and the unenforced cases therefore wear **the
+same status**, which is why `TestTheAmbientArm`'s first row asserts that the
+credential fetch was *attempted* (only a Dimension-4-only denial causes one)
+rather than asserting a status. **A status pair is only a discriminator while
+both members are reachable**, and one ruling can take that away without
+touching the code the row is about.
 """
 
 from __future__ import annotations
@@ -200,24 +211,74 @@ class TestTheAmbientArm:
     """The negative arm. NEW at 0.8.2.17 and the reason this file inverted."""
 
     @pytest.mark.asyncio
-    async def test_ambient_authority_at_a_foreign_peer_is_refused(
+    async def test_ambient_authority_at_a_foreign_peer_does_not_dispatch(
         self, peer, target_peer_id,
     ):
-        """SA-PY-29's row, inverted.
+        """SA-PY-29's row, inverted — and **re-armed after C-4 took its
+        status away.**
 
-        Measured before the fix: `502 "Remote execute failed: No live
+        Measured before 0.8.2.17: `502 "Remote execute failed: No live
         transport profile …"` — the peer got as far as looking for a route,
-        which is what proved the grant was never consulted.
-        """
-        result = await _dispatch(peer, target_peer_id, _default_scope_capability())
+        which is what proved the grant was never consulted. The row then
+        asserted `403`, and the `403` *was* the evidence: this file's whole
+        discriminator is *"403 refused before dialing, 502 went looking for a
+        route."*
 
-        assert result.status == 403, (
-            f"ambient authority reached a foreign peer (status={result.status}, "
-            f"error={result.error!r}) — §1.4 PD-2's negative arm is unarmed, "
-            "and 0.8.2.3's justification for the default grant shape is "
-            "inert again"
+        ⛔ **arch's C-4 ruling deletes that discriminator for THIS arm, and
+        the row has to be re-armed rather than retargeted.** PD-2's credential
+        is minted by the target on connect, so *"a connect that fails ends
+        before the gate: unreachable, never `403`"*
+        (`ROUTING-2026-10-20-b` §1). At a peer nothing is listening on, a
+        Dimension-4 denial therefore answers `502` — the same status the
+        unenforced defect answered, by a different route. **Asserting the
+        status alone would now score the defect green.**
+
+        So the row asserts the two facts the ruling leaves observable:
+
+        1. **the gate ran, and Dimension 4 was the obstacle** — witnessed by
+           the credential fetch being attempted, which only a gate that
+           denied on Dimension 4 and nothing else can cause
+           (:meth:`_dimension_4_would_cure` is the guard);
+        2. **nothing was dispatched on the handler's own authority** — the
+           answer names C-4's *"no authorization decision was taken"*, not a
+           route lookup.
+
+        The `403` half of the pin now lives where it is still constructible:
+        `test_pd2_connects_then_gates.py::
+        test_the_same_dispatch_is_refused_when_the_target_grants_nothing`,
+        against a **reachable** target that grants nothing. One arm moved
+        file; neither arm left the suite.
+        """
+        asked: list[str] = []
+        original = type(peer)._target_minted_credential
+
+        async def _spy(self, uri):
+            asked.append(uri)
+            return await original(self, uri)
+
+        type(peer)._target_minted_credential = _spy  # type: ignore[assignment]
+        try:
+            result = await _dispatch(
+                peer, target_peer_id, _default_scope_capability(),
+            )
+        finally:
+            type(peer)._target_minted_credential = original  # type: ignore[assignment]
+
+        assert asked == [f"entity://{target_peer_id}/system/tree"], (
+            f"the gate did not deny this dispatch on Dimension 4 ({asked}) — "
+            f"ambient authority reached a foreign peer without the peers "
+            f"dimension being the obstacle, so §1.4 PD-2's negative arm is "
+            f"unarmed and 0.8.2.3's justification for the default grant "
+            f"shape is inert again (status={result.status}, "
+            f"error={result.error!r})"
         )
-        assert "PD-2" in (result.error or "")
+        assert (result.status, result.code) == (502, "bad_gateway"), result
+        assert "no authorization decision was taken (C-4)" in (
+            result.error or ""
+        ), (
+            "the answer is a `502` that did not come from C-4's arm, i.e. "
+            "the dispatch went looking for a route on ambient authority"
+        )
 
     @pytest.mark.asyncio
     async def test_but_a_grant_that_names_the_peer_reaches_it(
