@@ -296,3 +296,77 @@ def test_each_end_draws_its_own_randomness() -> None:
         "binding value, so its own randomness is not entering the hash"
     )
     assert fixed_initiator.write_opening()[4:] == KAV_R_I
+
+
+def test_the_binding_is_recorded_in_exactly_one_field() -> None:
+    """⛔ **The `plain` red was a DUPLICATED field, and it failed open.**
+
+    `PeerConnectionState` carried a second `channel: str = "ecs"` that
+    nothing ever wrote. The handshake set `conn_state.connect.channel`;
+    §4.2a's `_request_is_unprotected` read `conn_state.channel`. So every
+    connection looked like `ecs` to the one predicate that decides whether
+    the channel protects a request against replay, and an own-session
+    request over `plain` with no `expires_at` answered `200` where §4.2a
+    requires `400 invalid_request` (go's
+    `session_own_request_without_expires_at`).
+
+    ⚠ **Nothing could fail while one binding was registered**: the dead
+    field and the live one agreed on every connection. The comment that
+    defended the duplicate argued it was safe *because* only `ecs` existed —
+    the condition that stopped holding the day `plain` landed.
+
+    This row is the enforcement point: the binding has **one** home, and a
+    second field with the same name on the connection state is refused here
+    rather than at a counterpart's gate.
+    """
+    import dataclasses
+
+    from entity_core.peer.peer import PeerConnectionState
+
+    own = {f.name for f in dataclasses.fields(PeerConnectionState)}
+    assert "channel" not in own, (
+        "`PeerConnectionState` has its own `channel` field again. The "
+        "binding lives on `conn_state.connect.channel`, which the "
+        "`_establish_*` methods write; a duplicate here defaults to `ecs` "
+        "and makes every §4.2a and §1.12 reader answer `secure` for a "
+        "`plain` connection"
+    )
+
+
+def test_an_own_session_request_over_plain_is_unprotected() -> None:
+    """§4.2a over the predicate itself, both bindings, one assertion each.
+
+    > *"A request whose `author` is the session's peer, **on a session whose
+    > binding is secure**, is protected by the channel … **any authored
+    > request on a session whose binding is not secure** is unprotected."*
+
+    The admitted/refused pair (F165) in predicate form: the SAME author on
+    the SAME session is protected over `ecs` and unprotected over `plain`,
+    so the row cannot pass by the predicate answering one way always.
+    """
+    from entity_core.channel import ECS_NAME
+    from entity_core.channel.plain import PLAIN_NAME
+    from entity_core.peer.peer import Peer, PeerConnectionState
+
+    author_hash = bytes(range(32))
+
+    def _state(channel: str) -> PeerConnectionState:
+        state = PeerConnectionState()
+        state.connect.channel = channel
+        # A minimal established session whose peer IS the author.
+        state.session = type(
+            "_S", (), {"remote_identity_hash": author_hash},
+        )()
+        return state
+
+    data = {"author": author_hash}
+    unprotected = Peer._request_is_unprotected
+
+    assert unprotected(None, data, _state(ECS_NAME)) is False, (
+        "an own-session request over `ecs` is channel-protected and needs "
+        "no `expires_at` (§4.2a)"
+    )
+    assert unprotected(None, data, _state(PLAIN_NAME)) is True, (
+        "an own-session request over `plain` is UNPROTECTED — `plain` is "
+        "not in SECURE_BINDINGS, so the request must carry its own deadline"
+    )

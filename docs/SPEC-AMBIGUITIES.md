@@ -33,8 +33,36 @@ deleting the thing.**
 
 ## SA-PY-97 — `ENTITY-CHANNEL-TLS13`'s two substrate MUSTs are unreachable from Python's standard library
 
-**Status:** 🔴 **Open, found building the binding, filed 2026-10-18.** Not a contradiction in
-the text — a **buildability** report with a measurement, in the shape S-12 took.
+**Status:** ✅ **CLOSED 2026-10-19 — answered from the existing text, option 1, and the
+absence is conformant.** go's relay §5 (`ROUTING-2026-10-19-b`), on arch's reading of §4.0a:
+*"`tls13` is Optional; `ecs` is the one mandatory binding. `ENTITY-CHANNEL-TLS13` §4 already
+forbids a second derivation. **A peer that cannot read the RFC 9266 exporter and the
+negotiated group does not register `tls13`, and is conformant.** A third-party TLS stack is
+py's decision. Pass 8 will read *not built* for py until then, and that is not a defect."*
+
+So the filing is discharged with **no code change and no backlog item**: `tls13` stays out of
+`REGISTERED_BINDINGS`, `tests/unit/test_the_tls13_binding_substrate.py` stays as the
+measurement that would fail the day the substrate gains either capability, and the gate's
+`PASS 8 NOT RUN` line is the honest reading rather than a gap.
+
+⚠ **Arch did NOT rule on option 2, and we should stop asking.** We argued arch should *not*
+name a second acceptable derivation; the answer cites §4's existing *"a different way to derive
+the binding value is a different binding, never a second method under this name"* — which is
+the same argument, already in the text. **A filing that proposes a ruling the text already
+makes gets answered by citation, not by an amendment**, and the useful half of this one was
+never the question: it was the measurement table.
+
+⭐ **The question we asked the cohort with it is still open and still worth an answer** — *does
+any other seat verify the negotiated group, or do they all configure a preference and trust
+it?* §2 is explicit that those differ. Nothing in the answer addresses it, and a seat that
+cannot build the rule at all is the one that noticed the rule has two halves. Carried forward
+in `TRACKER-entity-system-architecture.md` rather than kept open here, because it is a question
+about other seats' builds and not an ambiguity in the text.
+
+### The original filing, as sent
+
+Not a contradiction in the text — a **buildability** report with a measurement, in the shape
+S-12 took.
 
 ### The two requirements, and what this stack has
 

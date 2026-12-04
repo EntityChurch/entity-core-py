@@ -407,3 +407,77 @@ def test_the_carriage_frame_matches_the_shipped_cross_impl_shape() -> None:
     assert types == [
         "system/capability/token", "system/peer", "system/signature",
     ]
+
+
+def test_a_decoy_granter_signature_sorted_first_does_not_deny_the_grant() -> None:
+    """⭐ **F160's eighth site at this seat** — post-`0.8.3.29` §5.2.
+
+    > *"Every check that a named signer signed a target, where the candidate
+    > signatures are drawn from an envelope's `included`, IS this predicate:
+    > it holds when ANY candidate with that target and that signer
+    > verifies."*
+
+    `_verify_granter_signature` inlined the walk, found the first signature
+    matching `(target, signer)`, verified it and **raised inside the loop**.
+    `target` and `signer` are ordinary data members, so planting a decoy that
+    carries the honest pair with garbage signature bytes costs no key and
+    denied the reentry grant outright.
+
+    ⚠ **Deterministic, not a coin.** `included` is a list in the received
+    map's order (ECF §1.3), so an attacker who can add to it chooses what is
+    examined first.
+
+    The row fails when the `raise` moves back inside the loop.
+    """
+    granter, grantee = Keypair.generate(), Keypair.generate()
+    envelope = _mint(granter, grantee)
+    granter_hash = create_identity_entity(granter).compute_hash()
+
+    honest = next(
+        e for e in envelope.included if e.get("type") == "system/signature"
+    )
+    decoy = {
+        "type": "system/signature",
+        "data": {
+            **honest["data"],
+            # Same target, same signer — anyone can write both — and 64
+            # bytes that verify under no key.
+            "signature": b"\x00" * 64,
+        },
+    }
+    envelope.included = [decoy, *envelope.included]
+
+    cap, _supporting = accept_reentry_grant(envelope, granter_hash)
+    assert cap["type"] == "system/capability/token", (
+        "a planted signature ahead of the honest one denied a sound reentry "
+        "grant; the check is a rule over every candidate (F160)"
+    )
+
+
+def test_only_decoy_granter_signatures_are_still_refused() -> None:
+    """⭐ **The paired refusal (F165): the quantifier is not a relaxation.**
+
+    Every candidate is a forgery, so the grant must still be refused. A row
+    that drove only the admitted half above could not tell *"try them all"*
+    from *"accept if any is present."*
+    """
+    granter, grantee = Keypair.generate(), Keypair.generate()
+    envelope = _mint(granter, grantee)
+    granter_hash = create_identity_entity(granter).compute_hash()
+
+    honest = next(
+        e for e in envelope.included if e.get("type") == "system/signature"
+    )
+    decoys = [
+        {
+            "type": "system/signature",
+            "data": {**honest["data"], "signature": bytes([n]) * 64},
+        }
+        for n in range(1, 4)
+    ]
+    envelope.included = [
+        *decoys,
+        *[e for e in envelope.included if e.get("type") != "system/signature"],
+    ]
+    with pytest.raises(ReentryGrantError, match="does not verify"):
+        accept_reentry_grant(envelope, granter_hash)

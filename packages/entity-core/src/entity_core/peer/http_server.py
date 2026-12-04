@@ -115,7 +115,18 @@ class _HttpSession:
             # when no key exchange ran and C-1 to C-4 are provided by nothing
             # this protocol can see. Under the sibling's §4.2a a POSTed
             # request is a **carried request** and carries its own deadline.
-            self.conn_state = PeerConnectionState(channel=UNBOUND_POST)
+            #
+            # ⚠ **It is written on `connect`, which is the binding's ONE
+            # home.** This used to be a `PeerConnectionState(channel=…)`
+            # constructor argument, and that second field is why `plain`
+            # failed §4.2a: the `_establish_*` handshakes wrote
+            # `connect.channel` and this path wrote the sibling field, so the
+            # one predicate that reads *secure* saw `http-post` correctly and
+            # `ecs` for **every** TCP connection, `plain` included. Three
+            # writers across two fields with one default agreed for as long
+            # as `ecs` was the only binding.
+            self.conn_state = PeerConnectionState()
+            self.conn_state.connect.channel = UNBOUND_POST
 
 
 class _CollectingWriter:

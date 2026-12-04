@@ -100,7 +100,26 @@ async def test_a_whole_session_completes_over_plain(plain_peer) -> None:
             "get",
             {"path": ""},
         )
-        assert int(response.status) in (200, 403, 404), response.result
+        # ⭐ **This assertion IS the send-side §4.2a row.**
+        #
+        # A `400 invalid_request` here is what this test reported the moment
+        # the receive side started reading the binding honestly: the dialer
+        # authored no `expires_at` on any binding, and over `plain` §4.2a
+        # requires one. So *"the session completes"* is only true of a dialer
+        # that bounds its own unprotected requests, and the status check
+        # below fails if that regresses.
+        #
+        # ⚠ **The omission was free while the receive side was broken.** Two
+        # halves of one rule, each masking the other: nothing wrote the field
+        # §4.2a read, so every binding looked secure, so no request ever
+        # needed a deadline. Fixing either alone turns a green suite red,
+        # which is why they land together.
+        assert int(response.status) in (200, 403, 404), (
+            f"an own-session request over `plain` was refused "
+            f"{response.status}: {response.result}. §4.2a requires the "
+            f"AUTHOR to carry `expires_at` over a binding that is not "
+            f"secure, and `Connection.execute` is the path that owes it"
+        )
     finally:
         conn.close()
         await conn.wait_closed()

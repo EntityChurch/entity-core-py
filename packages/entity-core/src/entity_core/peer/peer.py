@@ -790,22 +790,33 @@ class PeerConnectionState:
     # "the endpoint I dial to reach this peer", and an ephemeral NAT source
     # port written there is a routable-LOOKING value that routes nowhere.
     observed_address: str | None = None
-    #: ⭐ **The channel binding this connection runs over** (§4.3), recorded
-    #: here because the **core reads whether a binding is secure in exactly
-    #: three places** (channel §3, DRAFT 3) and two of them are on this
-    #: serving path: §4.2a's *"a request on its author's own session needs no
-    #: `expires_at` only over a secure binding"*, and what a received `CLOSE`
-    #: proves.
-    #:
-    #: ⚠ **Not a default standing in for a fact.** One binding is registered
-    #: today, so `ecs` is the only value this ever holds — and it is a field
-    #: rather than a constant at the readers because a second binding makes it
-    #: a variable without making any reader wrong. That is the same argument
-    #: §4.3 gives for `system/connection.parameters.channel` being required
-    #: even for `ecs`: *"a record of what happened, where a default would make
-    #: 'ran on ecs' and 'the peer did not write the field' the same
-    #: observable."*
-    channel: str = DEFAULT_CHANNEL
+    # ⛔ **THERE WAS A SECOND `channel` FIELD HERE AND IT WAS THE `plain` RED.**
+    #
+    # The binding this connection runs over lives on `connect` — one field,
+    # `conn_state.connect.channel`, written by whichever `_establish_*` ran
+    # and read by the session proof (K-1), by
+    # `system/connection.parameters.channel`, and by §4.2a. This class
+    # carried a *second* `channel: str = DEFAULT_CHANNEL`, and it had **zero
+    # writers**: the handshake set `conn_state.connect.channel` and §4.2a's
+    # `_request_is_unprotected` read `conn_state.channel`, which therefore
+    # answered `ecs` for **every** connection.
+    #
+    # ⚠ **It failed OPEN, and it defaulted to the answer that fails open.**
+    # `ecs` is in `SECURE_BINDINGS`, so a request on its author's own session
+    # over `plain` was judged channel-protected and executed with no
+    # `expires_at` — go's `session_own_request_without_expires_at`, `200`
+    # where §4.2a says `400 invalid_request`. The §4.2a logic was correct in
+    # every line; it was reading a different fact with the same name.
+    #
+    # ⚠ **A duplicated field whose default is the common case is invisible to
+    # a suite.** Nothing failed while one binding was registered, because the
+    # dead field and the live one agreed on every connection. `plain` is what
+    # made them disagree, and the comment that used to sit here argued the
+    # field was safe *because* one binding was registered — the condition
+    # that had just stopped holding.
+    #
+    # The fix is the deletion, not a second assignment: two fields that must
+    # agree are a defect even while they do.
 
     def get_originating_ready(self) -> asyncio.Event:
         """Lazy in-loop accessor for the grant-received signal."""
@@ -1845,7 +1856,12 @@ class Peer:
         session = conn_state.session if conn_state is not None else None
         if session is None:
             return True
-        channel = getattr(conn_state, "channel", None) or DEFAULT_CHANNEL
+        # The ONE place the binding is recorded — written by whichever
+        # `_establish_*` ran. This read `conn_state.channel`, a duplicate
+        # field on `PeerConnectionState` that nothing ever wrote, so it
+        # answered `ecs` for every connection and this predicate reported
+        # *protected* over `plain`. See the note where that field was.
+        channel = conn_state.connect.channel or DEFAULT_CHANNEL
         if channel not in SECURE_BINDINGS:
             return True
         session_peer_hash = session.remote_identity_hash

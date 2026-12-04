@@ -141,9 +141,12 @@ class TestValidateAbsolutePath:
         assert "missing leading /" in result
 
     def test_reject_empty_segment(self):
+        # The refusal moved into §1.4's one predicate (`path_rules_hold`,
+        # post-`0.8.3.29` D-16/F163), so the sentence is that predicate's.
+        # Same input, same `400 invalid_path` at every caller.
         result = validate_absolute_path(f"/{self.VALID_PEER}/system//bad")
         assert result is not None
-        assert "empty segment" in result
+        assert "empty path segment" in result
 
     def test_reject_invalid_peer_id_too_short(self):
         result = validate_absolute_path("/short/system/tree")

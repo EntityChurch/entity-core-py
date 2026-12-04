@@ -40,7 +40,7 @@ from entity_core.capability.temporal import temporal_validity
 from entity_core.capability.token import CapabilityScope, get_scope
 from entity_core.crypto.identity import is_canonical_peer_id
 from entity_core.utils.identity import is_peer_id
-from entity_core.utils.path import validate_absolute_path
+from entity_core.utils.path import path_rules_defect, validate_absolute_path
 
 # Re-export for backward compatibility (some code may import from here)
 __all__ = [
@@ -422,7 +422,7 @@ def inadmissible_resource_path(entry: Any, local_peer_id: str) -> str | None:
     > *"Each entry of `execute.resource.targets` AND of
     > `execute.resource.exclude`, **as written**, breaking §1.4's path rules
     > (a null byte, an empty segment), or canonicalizing to `NEVER_MATCH` →
-    > `400 invalid_path`."* (§6.5, §5.4, 0.8.3.29)
+    > `400 invalid_path`."* (§6.5, §5.4, 0.8.3.29; amended by D-15 and D-16)
 
     ``None`` admits. A string admits or is refused on its own text; the
     caller loops both members.
@@ -457,19 +457,34 @@ def inadmissible_resource_path(entry: Any, local_peer_id: str) -> str | None:
     Every row in `test_member_types_and_admission_0_8_3_29.py` is paired
     with an admitted one for that reason.
 
-    .. rubric:: ⚠ The control-character question is OPEN, and this is the
-       site it splits
+    .. rubric:: ⭐ The control-character question is RULED, and this seat was
+       the half that admitted
 
-    §1.4 says *"paths MUST NOT contain null bytes"* and nothing about the
-    other C0 controls. :func:`entity_core.utils.path.validate_path_chars`
-    refuses **every** C0 control and DEL, and go applies the same wider rule
-    at admission — so at `targets: ["a\\x01b"]` go answers `400 invalid_path`
-    and this peer admits it, leaving scope to answer. go asked arch to rule
-    it (go `ROUTING-2026-10-18-d` §4) and its relay §7 tells rust and py to
-    **build §1.4 as written until it is**, which is what this does. The
-    wider rule stays where it was, at the storage and tree-write boundary;
-    only admission is narrowed. **One divergence, deliberate, and recorded
-    rather than quietly reconciled.**
+    §1.4 used to say *"paths MUST NOT contain null bytes"* and nothing about
+    the other C0 controls, so `targets: ["a\\x01b"]` was `400 invalid_path`
+    at go and admitted here, left for scope to answer. **D-16 rules for the
+    wider rule and puts it at admission**, which is this site: the refusal
+    is now one answer at every scope, ahead of scope, because an inadmissible
+    path is a fault in the caller's own bytes.
+
+    ⚠ **The divergence was recorded here rather than quietly reconciled, and
+    that is what got it ruled.** Both seats refused the range at *storage*
+    already, each citing a §1.4 sentence that did not exist; the only visible
+    disagreement was at admission, and it surfaced because this docstring said
+    *"one divergence, deliberate"* instead of matching go. **Arch ruled against
+    the reading this seat held** — the argument being that paths cross peers,
+    so the path set must be one set — and the cost of having held it was one
+    probe row, while the cost of having silently matched go would have been an
+    unwritten rule three builds shared.
+
+    ⚠ **go measured the ordering defect this closes, and it was invisible to a
+    refusal-only test.** `targets: ["…/a\\x01b"]` under a child whose
+    `operations` exclude `get` answered `403 capability_denied` — and so did
+    the control on `…/ab`. Two `403`s, one of which should have been a `400`:
+    the refusal existed (at storage, under a grant that reached it) and ran
+    **after** scope, so the only input that could tell the two apart is one
+    whose scope answer differs from its admission answer. **A row that drives
+    one grant cannot see where in the chain its answer came from.**
     """
     if not isinstance(entry, str):
         # Member types already refused a non-text entry (`invalid_request`),
@@ -478,32 +493,37 @@ def inadmissible_resource_path(entry: Any, local_peer_id: str) -> str | None:
         # fail-closed answer beats a TypeError.
         return f"a resource path is {type(entry).__name__}, and a path is text"
 
-    # §1.4 as written: a null byte.
-    if "\x00" in entry:
-        return (
-            f"a null byte at offset {entry.index(chr(0))} (§1.4: paths MUST "
-            f"NOT contain null bytes)"
-        )
-
-    # An empty segment — `a//b`. Judged on the entry AS WRITTEN, because
-    # canonicalization is where an empty segment would be silently absorbed.
+    # ⭐ **§1.4's path rules, on the NORMALIZED entry, in the one predicate
+    # that states them** (D-15 ruling 2, D-16 ruling 3, F163).
     #
-    # ⚠ **The `entity://` scheme's own `//` is NOT an empty segment**, and
-    # reading it as one is a defect this check shipped with for one test run:
-    # a target written `entity://<peer>/system/inbox/<id>` — which is what
-    # this peer's own subscription delivery writes — was refused `400
-    # invalid_path`, so every notification to an inbox failed. §1.4 admits
-    # the scheme form (`normalize` exists to strip it), so the empty-segment
-    # test runs on the path part. **Found by the suite, not by the probe**:
-    # every row in the admission probe spells its targets as paths, so none
-    # of them could see it. The three burst rows that caught it drive a
-    # delivery this peer originates.
-    body = normalize(entry)
-    body = body[1:] if body.startswith("/") else body
-    if body.endswith("/"):
-        body = body[:-1]
-    if body and any(segment == "" for segment in body.split("/")):
-        return f"an empty path segment in {entry!r} (§1.4)"
+    # > *"each entry of `targets` and `exclude`, normalized (§1.4) and
+    # > otherwise as written, breaking §1.4's path rules, or canonicalizing to
+    # > `NEVER_MATCH` → `400 invalid_path`"*
+    #
+    # This replaces a null-byte test and a hand-rolled empty-segment walk.
+    # Both were right about their own cause and neither was §1.4's rule: the
+    # null byte is one of **thirty-three** code points the rule names, and
+    # D-16 is what closed the distance.
+    #
+    # ⚠ **Normalizing FIRST is D-15, and the `entity://` scheme's own `//` is
+    # why it matters.** Reading the scheme's slashes as an empty segment is a
+    # defect this check shipped with for one test run: a target written
+    # `entity://<peer>/system/inbox/<id>` — which is what this peer's own
+    # subscription delivery writes — was refused `400 invalid_path`, so every
+    # notification to an inbox failed. **Found by the suite, not by the
+    # probe**: every row in the admission probe spells its targets as paths,
+    # so none of them could see it.
+    #
+    # D-15 now rules that shape in by name — *"the scheme is not a
+    # segment"* — and the admitted set grows only by the second spelling of
+    # addresses already admitted: `entity://{p}/x` normalizes to `/{p}/x` and
+    # is answered by scope, while `entity://{p}//x` → `/{p}//x` and
+    # `entity:///x` → `//x` are still refused. The leading-`/` and
+    # trailing-`/` trimming the old walk did is gone with it: `"//" in path`
+    # is the rule, and `/{p}/x/` was admitted before and is admitted now.
+    rules_defect = path_rules_defect(normalize(entry))
+    if rules_defect is not None:
+        return rules_defect
 
     # A `NEVER_MATCH` form — `./`, `../`, or a leading `*/`. Refused here so
     # no inbound request ever reaches `effective_targets`' sentinel arm,

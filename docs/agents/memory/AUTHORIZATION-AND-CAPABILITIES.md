@@ -10,6 +10,93 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **SWEEP FOR THE QUESTION, NOT FOR THE STRING — THE F159 SWEEP SAW SEVEN SITES AND THE
+  CLASS HAD EIGHT.**
+  *2026-10-19, post-`0.8.3.29` F160. Enforcement point:
+  `tests/integration/test_reciprocal_grant.py::test_a_decoy_granter_signature_sorted_first_does_not_deny_the_grant`
+  and its paired refusal; the fixed site is
+  `entity_core/peer/reciprocal.py::_verify_granter_signature`.*
+  §5.2's rule is that **every** check that a named signer signed a target, with candidates from
+  `included`, holds when ANY candidate verifies. We swept it in the previous round and reported
+  seven sites fixed. The eighth was `_verify_granter_signature`, which **inlines** the walk: it
+  found the first signature matching `(target, signer)`, verified it, and `raise`d **inside the
+  loop**. `target` and `signer` are ordinary data members, so a decoy carrying the honest pair
+  and 64 garbage bytes costs no key and denied a legitimate reentry grant.
+  ⛔ **The sweep missed it because the sweep was for a helper.** F159 was read as *"audit the
+  signature-lookup helpers and make them plural"*, and this site calls no helper. go reframed
+  F160 as **a question to ask of every verification** — *"is anything selected before the
+  verify runs?"* — and asking that of each of the sixteen `verify_*` call sites in the tree is
+  what found it. ⚠ **A class defined by its remedy enumerates the sites that already have the
+  remedy's shape.** Define it by the defect.
+  ⚠ Deterministic at this seat, as every F160 site is: `included` is a list in the received
+  map's order (ECF §1.3), so the attacker chooses what is examined first. go reports its own as
+  *"about half the time"* — a property of Go's map iteration, not of the rule.
+
+- ⭐⭐ **A SELECTION THAT BECOMES A QUANTIFIER BREAKS EVERY DOWNSTREAM READER THAT RE-DERIVED
+  THE SELECTION — AND THE COMMENT DEFENDING THE COUPLING WILL BE TRUE BY ACCIDENT.**
+  *2026-10-19, F160 at §4.7. Enforcement point:
+  `tests/unit/test_session_proof_and_first_frame.py::test_the_verified_identity_is_returned_rather_than_re_selected`;
+  the fix is `protocol/first_frame.py::verified_first_frame_identity`, which RETURNS the
+  candidate that verified.*
+  §4.7's identity check took the first `system/peer` in `included` and judged only that one, so
+  a planted identity sorted first ended the handshake — *"any failure ends the session with no
+  frame."* The fix is the quantifier. **But `peer/connection.py` then re-scanned `included` for
+  the first `system/peer` to record as the responder's identity**, under a comment reading *"the
+  same key by construction — not a second lookup that could resolve to a different one."*
+  ⛔ **That sentence was true only because both ends used the same first-match rule.** Making
+  §4.7 any-candidate while leaving the re-scan would have let the verified key and the
+  **recorded** key be two different entities — the original defect with the attacker's entity
+  moved to the *trusted* side of the check. So the verifier hands the candidate back and the
+  reader takes it.
+  ⚠ **The shape, not this pair: when a selection becomes a quantifier, grep for everyone who
+  re-derived the selection.** A coupling held together by *"we both happen to pick the same
+  one"* is invisible until one side moves, and the comment asserting it is safe is the thing
+  that stops you looking.
+
+- ⭐⭐ **TWO FIELDS FOR ONE FACT, WHERE THE DEFAULT IS THE COMMON CASE, IS INVISIBLE UNTIL A
+  SECOND VALUE EXISTS — AND IT DEFAULTED TO THE ANSWER THAT FAILS OPEN.**
+  *2026-10-19, go's `session_own_request_without_expires_at` over `plain`. Enforcement point:
+  `tests/unit/test_the_plain_binding.py::test_the_binding_is_recorded_in_exactly_one_field`,
+  which asserts `PeerConnectionState` has no `channel` field of its own.*
+  The binding a connection runs over had **two homes**: `conn_state.connect.channel`, written by
+  whichever `_establish_*` ran, and a second `PeerConnectionState.channel` defaulting to `ecs`.
+  Three writers across the two — `ecs`, `plain`, and the HTTP path's
+  `PeerConnectionState(channel=UNBOUND_POST)` — and §4.2a's `_request_is_unprotected` read the
+  *second*. So it saw `http-post` correctly and **`ecs` for every TCP connection**, `plain`
+  included: an own-session request over `plain` was judged channel-protected and executed with
+  no `expires_at`, where §4.2a requires `400 invalid_request`.
+  ⛔ **Every line of the §4.2a logic was correct. It was reading a different fact with the same
+  name.** `SECURE_BINDINGS` was right, the predicate was right, the plain handshake recorded its
+  name — and the field the predicate read was never written.
+  ⚠ **Nothing could fail while one binding was registered**: the dead field and the live one
+  agreed on every connection. The comment that used to sit on the duplicate argued it was safe
+  *because* only `ecs` existed — the condition that stopped holding the day `plain` landed. **A
+  duplicated field is a defect while it still agrees**; the fix is the deletion, not a second
+  assignment.
+  ⭐ **The grep that finds the next one:** for any fact with a *secure*/*permissive* axis, ask
+  *how many fields hold it, and which one does the security predicate read?* A constructor
+  keyword (`PeerConnectionState(channel=…)`) is a writer that a `grep '\.channel = '` does not
+  see, which is why the first census here found "zero writers" and was wrong.
+
+- ⭐⭐ **FIXING ONE HALF OF A TWO-SIDED RULE EXPOSES THE OTHER HALF, AND THE TWO WERE MASKING
+  EACH OTHER PERFECTLY.**
+  *2026-10-19, §4.2a. Enforcement point:
+  `tests/integration/test_the_plain_binding_on_the_wire.py::test_a_whole_session_completes_over_plain`,
+  whose status assertion is now the send-side row; the fix is the `expires_at` authored in
+  `peer/connection.py::Connection.execute`.*
+  §4.2a binds both ends: an unprotected request **must carry** `expires_at` (sender) and **is
+  refused without one** (receiver). The receive side read a field nothing wrote, so every
+  binding looked secure; the send side therefore never needed a deadline and authored none **on
+  any binding**. Fixing the receiver turned our own suite red: this peer's dialer emitted
+  requests its own responder refused `400`, and so would go's and rust's.
+  ⚠ **go's gate could not see the send-side half.** Pass 6 drives requests *go* authors at a py
+  peer; our dialer is exercised only by our own suite and by a py-as-A multi-peer pass. *"Our
+  own writer's behaviour under a counterparty's load"* is the seam the session round named, and
+  this is another member of it.
+  ⭐ **So: when a rule has a sender clause and a receiver clause, build and measure both in one
+  change.** Landing either alone turns a green suite red and reads as a regression in the fix.
+
+
 - ⭐⭐⭐ **THE SAME RULE, THE SAME DEFECT, AND TWO DIFFERENT EXPLOITABILITIES — BECAUSE ONE SEAT'S
   MAP ORDER IS RANDOM AND OURS IS THE SENDER'S.**
   *2026-10-18, F159 (§5.2 `signature_verifies`, 0.8.3.29). Enforcement point:

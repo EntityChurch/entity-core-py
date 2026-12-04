@@ -303,10 +303,29 @@ def _verify_granter_signature(
 ) -> None:
     """The single-sig signature leg of the §5.5 walk, run against the frame.
 
-    Find a signature targeting the cap whose signer is the granter, resolve
-    the granter identity out of the same frame, and verify. A single-sig
-    root cap without it is rejected `missing_signature` at the far side's
-    chain walk anyway (§5.5).
+    Resolve the granter identity out of the same frame, then ask §5.2's
+    `signature_verifies`: does **any** signature over the cap by the granter
+    verify under the granter's key? A single-sig root cap without one is
+    rejected `missing_signature` at the far side's chain walk anyway (§5.5).
+
+    .. rubric:: ⛔ F160's EIGHTH site at this seat, and the sweep that found it
+
+    This loop took the first signature matching `(target, signer)`, verified
+    it, and **raised on failure inside the loop** — so it never reached a
+    second candidate. `target` and `signer` are plain data members that
+    anyone able to add to `included` can write, so a decoy carrying the right
+    pair and garbage signature bytes, sorted ahead of the honest signature,
+    denied a legitimate reentry grant. Deterministic here, as every F160 site
+    at this seat is: `included` is a list in the received map's order
+    (ECF §1.3).
+
+    ⚠ **The previous round swept seven sites and missed this one, because the
+    sweep was for the wrong string.** F159 was read as *"the signature
+    lookup helpers"*, and this site has no helper — it inlines the walk. What
+    found it is go's reframing of F160 as a question to ask of each site
+    rather than a list to check off (*"is anything selected before the verify
+    runs?"*), applied to **every** verification in the tree rather than to
+    the ones already known to be in the class.
     """
     granter_identity = next(
         (
@@ -328,22 +347,30 @@ def _verify_granter_signature(
     if key_type_byte is None:
         raise ReentryGrantError(f"granter key_type {key_type!r} not supported")
 
-    for entry in included:
-        if entry.get("type") != SIGNATURE_TYPE:
-            continue
+    from entity_core.protocol.signature_binding import signatures_over
+
+    candidates = signatures_over(cap_hash, granter_hash, included)
+    if not candidates:
+        raise ReentryGrantError("no granter signature targeting the capability")
+    for entry in candidates:
         sig_data = entry.get("data")
         if not isinstance(sig_data, dict):
             continue
-        if normalize_hash(sig_data.get("target")) != cap_hash:
-            continue
-        if normalize_hash(sig_data.get("signer")) != granter_hash:
-            continue
         signature = sig_data.get("signature")
         if not isinstance(signature, (bytes, bytearray)):
+            continue
+        # ⚠ **`algorithm` is a condition on the CANDIDATE, not on the
+        # grant.** Judging it outside the quantifier is the same defect in a
+        # second coat: a decoy declaring another algorithm would refuse a
+        # grant the honest signature discharges.
+        algorithm = sig_data.get("algorithm")
+        if algorithm is not None and algorithm != key_type:
             continue
         if verify_for_key_type(
             key_type_byte, bytes(public_key), cap_hash, bytes(signature),
         ):
             return
-        raise ReentryGrantError("granter signature does not verify")
-    raise ReentryGrantError("no granter signature targeting the capability")
+    # **Absent and invalid are the same failure** (§4.6's wording, and the
+    # same reason applies here): reporting them apart would tell a caller
+    # which of its forgeries was closer.
+    raise ReentryGrantError("granter signature does not verify")

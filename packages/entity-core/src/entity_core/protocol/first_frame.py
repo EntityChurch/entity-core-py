@@ -58,6 +58,7 @@ __all__ = [
     "build_responder_first_frame",
     "first_frame_defect",
     "hello_membership_defect",
+    "verified_first_frame_identity",
 ]
 
 HELLO_TYPE = "system/protocol/connect/hello"
@@ -145,6 +146,243 @@ def build_responder_first_frame(
     return Envelope(root=hello.to_dict(), included=proof.included())
 
 
+def verified_first_frame_identity(
+    envelope: Envelope,
+    *,
+    dialed_peer_id: str | None,
+    our_binding: bytes,
+    channel: str = DEFAULT_CHANNEL,
+    verifiable_key_types: tuple[str, ...] = ("ed25519", "ed448"),
+) -> tuple[str | None, dict[str, Any] | None]:
+    """§4.7's initiator checks, **in order** — ``(defect, verified_identity)``.
+
+    > *"On the responder's first frame the initiator checks, in order: the
+    > root is a `hello`; the proof's `peer_id` is the peer it dialed;
+    > `peer_id_of` the included `system/peer` (§7.4) equals it; its
+    > `key_type` is one the initiator can verify; the proof's `role` is
+    > `"responder"` and `binding` is the initiator's own `h`; a signature in
+    > `included` over the proof, by that `system/peer`'s content hash,
+    > verifies against its key (`signature_verifies`, §5.2); the hello's
+    > `peer_id` equals the proof's and is canonical (`is_canonical_peer_id`,
+    > §5.2), and the hello carries every member §3.8 declares without
+    > `optional: true`. **Any failure ends the session with no frame.**"*
+
+    ``dialed_peer_id`` is ``None`` on a **discovery dial** — *"a dial by
+    address alone … authenticates *a* key, not one the caller chose"* — and
+    then the *"is the peer it dialed"* check is not one anybody can make. The
+    caller's acceptance decision replaces it, and §4.7 requires that decision
+    to be taken **after** these checks pass and before `authenticate` is
+    sent.
+
+    .. rubric:: ⭐ Why this RETURNS the identity, and why that is the fix's
+       second half
+
+    The caller needs the responder's `system/peer` afterwards (§3a's responder
+    identity, recorded on the connection). It used to re-scan `included` for
+    the first one and a comment asserted the two could not disagree — *"the
+    same key by construction, not a second lookup that could resolve to a
+    different one"*. **That was true only because both ends of the coupling
+    used the same first-match rule**, so making this function any-candidate
+    (F160, below) would have silently broken it: the verified key and the
+    recorded key could then be two different entities, which is the original
+    defect with the attacker's decoy on the *trusted* side.
+
+    So the verified candidate is **returned** rather than re-derived.
+    :func:`first_frame_defect` is the defect-only wrapper for callers that
+    only need the verdict.
+    """
+    root = envelope.root if isinstance(envelope.root, dict) else {}
+    if root.get("type") != HELLO_TYPE:
+        return (
+            f"the first frame's root is {root.get('type')!r}, not a "
+            f"{HELLO_TYPE} (§4.1)"
+        ), None
+
+    proof, proof_defect = find_session_proof(envelope.included)
+    if proof_defect is not None:
+        return proof_defect, None
+    assert proof is not None
+    proof_data = proof.get("data") if isinstance(proof.get("data"), dict) else {}
+    claimed = proof_data.get("peer_id")
+    if not isinstance(claimed, str) or not claimed:
+        return "the proof carries no `peer_id`", None
+
+    if dialed_peer_id is not None and claimed != dialed_peer_id:
+        return (
+            f"the proof names {claimed[:16]}… and this dial named "
+            f"{dialed_peer_id[:16]}…"
+        ), None
+
+    from entity_core.crypto.identity import (
+        is_canonical_peer_id,
+        peer_id_from_identity_entity,
+    )
+
+    # ⛔ **F160 REACHES THE IDENTITY, ONE STEP AHEAD OF THE SIGNATURE — AND
+    # THIS ARM SELECTED.**
+    #
+    # §5.2 (post-`0.8.3.29`): *"A check that selects one candidate — by
+    # target, by signer, by position, by any key — and then judges it is
+    # non-conformant, because `included` is outside the signed root and
+    # anyone who can add to it chooses what is selected."* The signature half
+    # was made any-candidate last round (`verify_session_proof`); **the
+    # identity it verifies against was still a first-match**, taken by a
+    # `break` on the first `system/peer` in `included`.
+    #
+    # So one planted `system/peer` sorted ahead of the honest one answered
+    # *"the peer-id derived from the included identity is not the one the
+    # proof claims"* and **ended the handshake** — §4.7: *"any failure ends
+    # the session with no frame."* `Envelope.included` is a list in the
+    # received map's order (ECF §1.3), which is a FIXED order, so the
+    # attacker picks it: a decoy whose content hash sorts first denies the
+    # dial **every time**, not half the time.
+    #
+    # ⚠ **go found this in its own tree at `fa80b4f` and told us where to
+    # look** (its relay §4: *"is anything selected before the verify
+    # runs?"*). go's shape is narrower than ours — a second `system/peer`
+    # with the **same key** and an extra ignored data member, deriving to the
+    # same peer_id under a different content hash — and the defect here
+    # admits any key at all, because the derivation comparison is what fails
+    # rather than the signature's `signer`. **A sweep for "verify, then
+    # return on failure" sees neither**, and go's AST gate did not either:
+    # the selection is in a different statement from the judgement.
+    #
+    # ⚠ **Over `ecs` nothing can reach it; over `plain` anyone on the path
+    # can** — and `plain` is registered at this seat since 2026-10-18.
+    #
+    # The fix is the quantifier: **every** `system/peer` in `included` is a
+    # candidate, and the frame is sound if ANY of them satisfies the whole
+    # conjunction §4.7 names — derives to the claimed peer-id, carries a
+    # verifiable `key_type`, and is the key the proof's signature verifies
+    # against. A decoy then costs an attacker nothing and buys nothing.
+    candidates = [
+        entity for entity in envelope.included or []
+        if isinstance(entity, dict) and entity.get("type") == "system/peer"
+    ]
+    if not candidates:
+        return "the first frame carries no `system/peer` identity", None
+
+    # ⚠ **The §4.7 ORDER is preserved per candidate, and the reported defect
+    # is the one that got FURTHEST.** Every refusal on this leg is a silent
+    # close and the log line is the whole observable, so the order *"in which
+    # the responder can know each fact"* is the entire diagnostic value of
+    # these checks. Reporting the first candidate's defect would let a decoy
+    # choose the log line too: plant an identity with no `public_key` and the
+    # operator reads *"carries no `public_key`"* about a frame whose real
+    # identity was sound-but-unsigned. Ranking by progress means the honest
+    # candidate's own defect is what surfaces whenever there is one, and a
+    # single-candidate frame reports exactly what it reported before.
+    best_rank = -1
+    best_defect: str | None = None
+
+    def _consider(rank: int, defect: str) -> None:
+        nonlocal best_rank, best_defect
+        if rank > best_rank:
+            best_rank, best_defect = rank, defect
+
+    hello_data = root.get("data")
+
+    for identity in candidates:
+        identity_data = identity.get("data")
+        if not isinstance(identity_data, dict):
+            _consider(0, "the identity entity carries no `data`")
+            continue
+        public_key = identity_data.get("public_key")
+        key_type = identity_data.get("key_type", "ed25519")
+        if not isinstance(public_key, (bytes, bytearray)) or not public_key:
+            _consider(1, "the identity entity carries no `public_key`")
+            continue
+
+        # `peer_id_of` the included identity must equal the claimed one,
+        # which is §7.4's derivation rather than a field comparison: the
+        # identity entity carries `{public_key, key_type}` and nothing else
+        # (§3.5).
+        derived = peer_id_from_identity_entity({"data": identity_data})
+        if derived != claimed:
+            _consider(
+                2,
+                "the peer-id derived from the included identity is not the "
+                "one the proof claims (§7.4)",
+            )
+            continue
+
+        if key_type not in verifiable_key_types:
+            _consider(
+                3,
+                f"the responder's `key_type` is {key_type!r}, which this "
+                f"peer cannot verify",
+            )
+            continue
+
+        # ⚠ **K-2 moves ONE check ahead of step 1, and only one.** The
+        # proof's `declarations` is compared against the hash of the `hello`
+        # this frame carries, so step 1 now has the hello's shape as an
+        # input: a root with no `data` object has no declaration hash to
+        # compute, and comparing against a hash of `{}` would report *"the
+        # declarations do not match"* for a frame whose defect is that it
+        # carries no declaration at all. Attributing the refusal correctly
+        # is the whole point of the §4.7 order, which is why this is a hoist
+        # of the shape guard rather than a vacuous compare.
+        if not isinstance(hello_data, dict):
+            _consider(4, "the hello carries no `data`")
+            continue
+
+        # `role`, `binding`, `channel`, `declarations`, and the signature —
+        # §4.6 steps 1-2's predicate, which is one function so the two legs
+        # cannot drift. Already any-candidate over the signatures (F159), so
+        # with the loop above the whole §4.7 check is now any-candidate in
+        # BOTH of its `included` reads.
+        defect = verify_session_proof(
+            envelope.included,
+            expected_role=ROLE_RESPONDER,
+            expected_peer_id=claimed,
+            expected_binding=our_binding,
+            expected_channel=channel,
+            # Recomputed from the received `data`, never read off the frame's
+            # `content_hash` (§5.2's validate-before-trust): a wire-supplied
+            # hash would let a sender nominate which declaration its proof
+            # covers, which is K-2 with its one job removed.
+            expected_declarations=Entity(
+                type=HELLO_TYPE,
+                data=hello_data,
+                hash_algorithm=ALG_ECFV1_SHA256,
+            ).compute_hash(),
+            public_key=bytes(public_key),
+            key_type=key_type,
+        )
+        if defect is not None:
+            _consider(5, defect)
+            continue
+
+        # This candidate discharges §4.7's identity and proof checks whole.
+        verified_identity = identity
+        break
+    else:
+        # Every candidate failed. `best_defect` is the furthest-progressing
+        # one's, which for a frame carrying only an honest identity is that
+        # identity's own defect — byte-identical to what the select-then-judge
+        # form reported.
+        assert best_defect is not None
+        return best_defect, None
+
+    # The remaining §4.7 checks are about the `hello`, which is the frame's
+    # signed ROOT — one object, chosen by nobody, so there is no candidate set
+    # here and no quantifier to get wrong. `hello_data` is already known to be
+    # a dict: the candidate that verified passed that guard.
+    assert isinstance(hello_data, dict)
+    if hello_data.get("peer_id") != claimed:
+        return "the hello's `peer_id` is not the proof's", None
+    if not is_canonical_peer_id(claimed):
+        return (
+            f"the responder's `peer_id` is not in §1.5's canonical form, so "
+            f"it is not a peer-id"
+        ), None
+    membership = hello_membership_defect(hello_data)
+    if membership is not None:
+        return f"the responder's hello is malformed: {membership}", None
+    return None, verified_identity
+
+
 def first_frame_defect(
     envelope: Envelope,
     *,
@@ -153,128 +391,16 @@ def first_frame_defect(
     channel: str = DEFAULT_CHANNEL,
     verifiable_key_types: tuple[str, ...] = ("ed25519", "ed448"),
 ) -> str | None:
-    """§4.7's initiator checks, **in order**. ``None`` when the frame is sound.
+    """§4.7's verdict alone. ``None`` when the frame is sound.
 
-    > *"On the responder's first frame the initiator checks, in order: the
-    > root is a `hello`; the proof's `peer_id` is the peer it dialed;
-    > `peer_id_of` the included `system/peer` (§7.4) equals it; its
-    > `key_type` is one the initiator can verify; the proof's `role` is
-    > `"responder"` and `binding` is the initiator's own `h`; the
-    > signature's `signer` is that `system/peer`'s content hash and the
-    > signature verifies against its key; the hello's `peer_id` equals the
-    > proof's and is canonical (`is_canonical_peer_id`, §5.2), and the hello
-    > carries every member §3.8 declares without `optional: true`. **Any
-    > failure ends the session with no frame.**"*
-
-    ``dialed_peer_id`` is ``None`` on a **discovery dial** — *"a dial by
-    address alone … authenticates *a* key, not one the caller chose"* — and
-    then the *"is the peer it dialed"* check is not one anybody can make. The
-    caller's acceptance decision replaces it, and §4.7 requires that decision
-    to be taken **after** these checks pass and before `authenticate` is
-    sent.
+    The defect-only face of :func:`verified_first_frame_identity`, for callers
+    that do not need the responder's identity back.
     """
-    root = envelope.root if isinstance(envelope.root, dict) else {}
-    if root.get("type") != HELLO_TYPE:
-        return (
-            f"the first frame's root is {root.get('type')!r}, not a "
-            f"{HELLO_TYPE} (§4.1)"
-        )
-
-    proof, proof_defect = find_session_proof(envelope.included)
-    if proof_defect is not None:
-        return proof_defect
-    assert proof is not None
-    proof_data = proof.get("data") if isinstance(proof.get("data"), dict) else {}
-    claimed = proof_data.get("peer_id")
-    if not isinstance(claimed, str) or not claimed:
-        return "the proof carries no `peer_id`"
-
-    if dialed_peer_id is not None and claimed != dialed_peer_id:
-        return (
-            f"the proof names {claimed[:16]}… and this dial named "
-            f"{dialed_peer_id[:16]}…"
-        )
-
-    # `peer_id_of` the included identity must equal the claimed one, which is
-    # §7.4's derivation rather than a field comparison: the identity entity
-    # carries `{public_key, key_type}` and nothing else (§3.5).
-    identity = None
-    for entity in envelope.included or []:
-        if isinstance(entity, dict) and entity.get("type") == "system/peer":
-            identity = entity
-            break
-    if identity is None:
-        return "the first frame carries no `system/peer` identity"
-    identity_data = identity.get("data")
-    if not isinstance(identity_data, dict):
-        return "the identity entity carries no `data`"
-    public_key = identity_data.get("public_key")
-    key_type = identity_data.get("key_type", "ed25519")
-    if not isinstance(public_key, (bytes, bytearray)) or not public_key:
-        return "the identity entity carries no `public_key`"
-
-    from entity_core.crypto.identity import (
-        is_canonical_peer_id,
-        peer_id_from_identity_entity,
+    defect, _identity = verified_first_frame_identity(
+        envelope,
+        dialed_peer_id=dialed_peer_id,
+        our_binding=our_binding,
+        channel=channel,
+        verifiable_key_types=verifiable_key_types,
     )
-
-    derived = peer_id_from_identity_entity({"data": identity_data})
-    if derived != claimed:
-        return (
-            "the peer-id derived from the included identity is not the one "
-            "the proof claims (§7.4)"
-        )
-
-    if key_type not in verifiable_key_types:
-        return (
-            f"the responder's `key_type` is {key_type!r}, which this peer "
-            f"cannot verify"
-        )
-
-    # ⚠ **K-2 moves ONE check ahead of step 1, and only one.** The proof's
-    # `declarations` is compared against the hash of the `hello` this frame
-    # carries, so step 1 now has the hello's shape as an input: a root with no
-    # `data` object has no declaration hash to compute, and comparing against
-    # a hash of `{}` would report *"the declarations do not match"* for a
-    # frame whose defect is that it carries no declaration at all. Every
-    # refusal on this leg is a silent close and the log line is the whole
-    # observable, so **attributing it correctly is the entire value of the
-    # §4.7 order** — which is why this is a hoist of the shape guard rather
-    # than a vacuous compare.
-    hello_data = root.get("data")
-    if not isinstance(hello_data, dict):
-        return "the hello carries no `data`"
-
-    # `role`, `binding`, `channel`, `declarations`, and the signature — §4.6
-    # steps 1-2's predicate, which is one function so the two legs cannot
-    # drift.
-    defect = verify_session_proof(
-        envelope.included,
-        expected_role=ROLE_RESPONDER,
-        expected_peer_id=claimed,
-        expected_binding=our_binding,
-        expected_channel=channel,
-        # Recomputed from the received `data`, never read off the frame's
-        # `content_hash` (§5.2's validate-before-trust): a wire-supplied hash
-        # would let a sender nominate which declaration its proof covers,
-        # which is K-2 with its one job removed.
-        expected_declarations=Entity(
-            type=HELLO_TYPE, data=hello_data, hash_algorithm=ALG_ECFV1_SHA256,
-        ).compute_hash(),
-        public_key=bytes(public_key),
-        key_type=key_type,
-    )
-    if defect is not None:
-        return defect
-
-    if hello_data.get("peer_id") != claimed:
-        return "the hello's `peer_id` is not the proof's"
-    if not is_canonical_peer_id(claimed):
-        return (
-            f"the responder's `peer_id` is not in §1.5's canonical form, so "
-            f"it is not a peer-id"
-        )
-    membership = hello_membership_defect(hello_data)
-    if membership is not None:
-        return f"the responder's hello is malformed: {membership}"
-    return None
+    return defect

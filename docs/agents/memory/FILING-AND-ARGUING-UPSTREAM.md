@@ -12,6 +12,62 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐ **AN ARGUMENT THAT A COUNTERPART'S *CONTROL* IS WRONG LANDS, AND IT CLOSES A RED YOU
+  CANNOT CLOSE FROM YOUR OWN TREE.**
+  *2026-10-19. Evidence: go `cac8606` — *"F128's control at a total-handler peer"* — and
+  pass 1 going `1 F` → `0 F` at `fa80b4f` with no change of ours.*
+  Last round pass 1's single red was `session_amend_f128_resource_admission_first`, whose
+  **control** wanted `404 handler_not_found` at a path with no handler. This peer registers `*`,
+  so every path has a handler and `handler_not_found` is **unconstructible** — and the validator
+  already knew it, because it exempts §3.3's own 404 row as a *"total-handler declared SKIP"*.
+  We routed that the control needed the same exemption rather than treating the red as ours. go
+  adopted it.
+  ⭐ **The move that worked: cite the counterpart's OWN existing exemption for the same
+  posture.** Not *"your check is wrong"* but *"your check set already exempts this posture one
+  row up, and for this reason."* A control is part of the check, so a control that cannot be
+  satisfied by a conformant posture is a defect in the check — and the counterpart is the only
+  seat that can fix it.
+  ⚠ **Do not quietly satisfy an unsatisfiable control.** The alternative here was to stop
+  registering `*`, which would have changed a deliberate posture to make someone else's row go
+  green.
+
+- ⭐ **A FILING THAT PROPOSES A RULING THE TEXT ALREADY MAKES GETS ANSWERED BY CITATION — SO
+  LEAD WITH THE MEASUREMENT, WHICH IS THE PART NOBODY ELSE HAS.**
+  *2026-10-19, `SA-PY-97` closed. Answer: go's relay §5 on arch's reading of §4.0a.*
+  We filed `tls13`'s two substrate MUSTs as unbuildable from Python's stdlib and offered arch
+  three options, arguing it should **not** name a second acceptable derivation. The answer cites
+  §4's existing *"a different way to derive the binding value is a different binding, never a
+  second method under this name"* — which is our own argument, already in the text — plus
+  §4.0a's *"Optional"*. **Closed with no amendment, no code change and no backlog item:** a peer
+  that cannot read the exporter does not register the binding and is conformant.
+  ⭐ **The half that was worth sending was the capability table** — exporter ✗, negotiated group
+  ✗, `set_groups` ✗, ALPN ✓, against an OpenSSL 3.5.4 that has all three — because it turns
+  *"py has not built `tls13`"* into *"py cannot, and here is the layer where it stops."* That is
+  what makes `PASS 8 NOT RUN` a reading rather than a gap.
+  ⚠ **The question we attached to it is still unanswered and is the better question:** *does any
+  other seat VERIFY the negotiated group, or do they all configure a preference and trust it?*
+  §2 says those differ in terms. A seat that cannot build a rule at all is sometimes the one
+  that notices the rule has two halves — and that observation does not belong in an ambiguities
+  file, because it is about other seats' builds. Carried on the arch tracker.
+
+- ⭐ **WHEN YOU HOLD A READING AGAINST A COUNTERPART, RECORD THE DIVERGENCE AT THE SITE — IT IS
+  WHAT GETS IT RULED, AND YOU MAY LOSE.**
+  *2026-10-19, D-16. The site:
+  `capability/checking.py::inadmissible_resource_path`, whose docstring carried the open split.*
+  Both seats refused the C0 range at *storage* already, each citing a §1.4 sentence that did not
+  exist. The only visible disagreement was at **admission**, where go refused and we admitted —
+  and it was visible because the docstring said *"one divergence, deliberate, and recorded
+  rather than quietly reconciled"* instead of matching go. Arch ruled **against our reading**.
+  ⭐ **That is the good outcome.** Cost of having held it: one probe row. Cost of having
+  silently matched go: an unwritten rule three builds shared, with the real §1.4 still saying
+  *"all other UTF-8 characters are valid"* — which is the state that had already persisted for
+  months precisely because nobody's disagreement was legible.
+  ⚠ **Losing a ruling you recorded is cheaper than winning one you never filed.** The deciding
+  argument was not ours and not go's: it was *paths cross peers, so the path set must be one
+  set* — a peer caches another's subtree under the other's id, so if one peer stores a path
+  another refuses, the subtree does not replicate and the break appears only at the seam.
+
+
 - ⭐⭐⭐ **DRIVE A SIBLING'S CODE TABLE IN FULL AT YOUR OWN SEAT. PORTING THEIR FIX LIST
   IMPORTS THEIR BLIND SPOT.**
   *2026-10-16, carried-request DRAFT 6 §3 / DRAFT 7 §3's hash-format rows. Enforcement point:

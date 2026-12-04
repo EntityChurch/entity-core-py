@@ -597,6 +597,7 @@ class Execute:
         deliver_to: DeliverySpec | None = None,
         deliver_token: Hash | None = None,
         durability_request: DurabilityRequest | None = None,
+        expires_at: int | None = None,
     ) -> Execute:
         """Create an EXECUTE with fresh request_id.
 
@@ -608,6 +609,11 @@ class Execute:
             resource: Resource targets for dispatch-level auth.
             deliver_to: Async delivery destination (v7.8 inbox).
             deliver_token: Capability authorizing inbox delivery.
+            expires_at: The author's deadline (§4.2a). **Required of an
+                *unprotected* request** — a carried one, one whose `author`
+                is not the session's peer, or any authored request on a
+                session whose binding is not secure. The caller decides,
+                because only the caller knows its binding.
 
         Returns:
             An Execute message ready to send.
@@ -622,6 +628,7 @@ class Execute:
             deliver_to=deliver_to,
             deliver_token=deliver_token,
             durability_request=durability_request,
+            expires_at=expires_at,
         )
 
     def to_entity(self, algorithm: int | None = None) -> dict[str, Any]:

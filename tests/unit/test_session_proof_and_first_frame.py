@@ -384,3 +384,200 @@ def test_a_hello_whose_peer_id_is_not_the_proofs_is_refused() -> None:
         frame, dialed_peer_id=kp.peer_id, our_binding=_BINDING,
     )
     assert defect is not None
+
+
+# ---------------------------------------------------------------------------
+# F160 — the identity is a CLASS, one step ahead of the signature
+# ---------------------------------------------------------------------------
+#
+# post-`0.8.3.29` §5.2: *"A check that selects one candidate — by target, by
+# signer, by position, by any key — and then judges it is non-conformant,
+# because `included` is outside the signed root and anyone who can add to it
+# chooses what is selected."*
+#
+# ⚠ **The signature half was fixed last round and the IDENTITY half was not.**
+# `verify_session_proof` became any-candidate at F159; §4.7's
+# *"`peer_id_of` the included `system/peer` equals it"* still took the first
+# `system/peer` in `included` and judged only that one. go found the same
+# shape in its own tree at `fa80b4f` — one step earlier than its verify loop —
+# and asked both other seats to *read* their hello verification rather than
+# sweep it, because *"a sweep that looks for 'verify, then return on failure'
+# does not see this"*.
+#
+# ⛔ **At this seat the denial is DETERMINISTIC, not go's coin.**
+# `Envelope.included` is a list in the received map's order (ECF §1.3), a
+# FIXED order, so a decoy ground to sort below the honest identity wins every
+# time. go reported its own as *"about half the time"*, which is a property of
+# Go's randomized map iteration and not of the rule.
+
+
+def _with_decoy_identity_first(frame: Envelope, decoy: dict) -> Envelope:
+    """The same sound frame with one planted `system/peer` ahead of the real one.
+
+    This is all an attacker on a non-secure binding (§4.0a `plain`) has to do:
+    `included` is outside the signed root, so adding to it forges nothing and
+    needs no key.
+    """
+    return Envelope(root=frame.root, included=[decoy, *(frame.included or [])])
+
+
+def test_a_decoy_identity_sorted_first_does_not_deny_an_honest_frame() -> None:
+    """⭐ **F160 at §4.7 — the row that fails when the fix is reverted.**
+
+    The decoy is a wholly unrelated key, so it derives to a different peer-id
+    than the proof claims. Under the select-then-judge form this answered
+    *"the peer-id derived from the included identity is not the one the proof
+    claims"* and **ended the handshake** — §4.7: *"any failure ends the
+    session with no frame."*
+    """
+    from entity_core.protocol.auth import create_peer_entity
+
+    kp = Keypair.generate()
+    frame = _frame(kp)
+    decoy = create_peer_entity(
+        Keypair.generate().public_key_bytes(), "ed25519",
+    ).to_dict(include_hash=True)
+
+    assert first_frame_defect(
+        _with_decoy_identity_first(frame, decoy),
+        dialed_peer_id=kp.peer_id, our_binding=_BINDING,
+    ) is None, (
+        "a planted `system/peer` ahead of the honest one denied a sound "
+        "first frame; §4.7's identity check is a rule over every candidate "
+        "in `included` (F160)"
+    )
+
+
+def test_a_decoy_deriving_to_the_same_peer_id_does_not_deny_either() -> None:
+    """⭐ **go's own narrower shape, driven here.**
+
+    > *"A second `system/peer` with the same key and an extra data member
+    > (decoded and ignored) derives to the same peer_id under a different
+    > content hash. The signature names only the honest hash, so a decoy
+    > sorted first ended the handshake."*
+
+    ⭐ **Measured: this shape was never live at THIS seat, and the reason is
+    worth keeping.** `verify_session_proof` rebuilds the identity entity from
+    the presented `{public_key, key_type}` and takes **its** content hash as
+    the `signer` to look for — it never reads the candidate's own
+    `content_hash`. So a decoy carrying an extra `note` member collapses to
+    the honest signer hash and the honest signature discharges it. go's seat
+    compared the candidate's carried hash, which is what made the extra
+    member load-bearing there.
+
+    ⚠ **The row stays even though it passed before the fix.** It is go's
+    shape, it is one line from being live if that rebuild is ever replaced by
+    a read of the wire hash, and *"recompute, never trust"* (§5.2) is the
+    property it pins. The row that WAS red here is the one above: an
+    unrelated key, which fails the derivation comparison rather than the
+    signature.
+    """
+    kp = Keypair.generate()
+    frame = _frame(kp)
+    decoy = Entity(
+        type="system/peer",
+        data={
+            "public_key": kp.public_key_bytes(),
+            "key_type": "ed25519",
+            # An unknown member: §1.8 SHOULD preserve it, §7.4's derivation
+            # does not read it, and it changes the content hash.
+            "note": "decoy",
+        },
+        hash_algorithm=ALG_ECFV1_SHA256,
+    ).to_dict(include_hash=True)
+
+    assert first_frame_defect(
+        _with_decoy_identity_first(frame, decoy),
+        dialed_peer_id=kp.peer_id, our_binding=_BINDING,
+    ) is None, (
+        "a decoy identity deriving to the same peer-id under a different "
+        "content hash denied a sound first frame (F160, go's shape)"
+    )
+
+
+def test_a_malformed_decoy_does_not_choose_the_log_line() -> None:
+    """⚠ **The reported defect is the furthest-progressing candidate's.**
+
+    Every refusal on this leg is a silent close, so the log line is the whole
+    observable and attributing it correctly is the entire value of §4.7's
+    order. A decoy with no `public_key` must not make the operator read
+    *"carries no `public_key`"* about a frame whose real identity is sound —
+    and here the frame IS sound, so the decoy must change nothing at all.
+    """
+    kp = Keypair.generate()
+    frame = _frame(kp)
+    decoy = {"type": "system/peer", "data": {"key_type": "ed25519"}}
+
+    assert first_frame_defect(
+        _with_decoy_identity_first(frame, decoy),
+        dialed_peer_id=kp.peer_id, our_binding=_BINDING,
+    ) is None
+
+
+def test_the_quantifier_admits_nothing_a_sound_frame_did_not() -> None:
+    """⭐ **The admitted/refused pair (F165): any-candidate is not fail-open.**
+
+    A frame carrying ONLY decoys — no identity that derives to the claimed
+    peer-id — is still refused. The fix is a quantifier over candidates, not
+    a relaxation of what a candidate must satisfy, and a row that only drove
+    the admitted half could not tell the two apart.
+    """
+    from entity_core.protocol.auth import create_peer_entity
+
+    kp = Keypair.generate()
+    frame = _frame(kp)
+    decoys = [
+        create_peer_entity(
+            Keypair.generate().public_key_bytes(), "ed25519",
+        ).to_dict(include_hash=True)
+        for _ in range(3)
+    ]
+    # Keep the proof and the signature, drop every honest `system/peer`.
+    kept = [
+        e for e in (frame.included or [])
+        if not (isinstance(e, dict) and e.get("type") == "system/peer")
+    ]
+    defect = first_frame_defect(
+        Envelope(root=frame.root, included=[*decoys, *kept]),
+        dialed_peer_id=kp.peer_id, our_binding=_BINDING,
+    )
+    assert defect is not None, (
+        "a frame with no identity deriving to the proof's peer-id was "
+        "accepted; the F160 fix quantifies over candidates and must not "
+        "weaken what one has to satisfy"
+    )
+
+
+def test_the_verified_identity_is_returned_rather_than_re_selected() -> None:
+    """⛔ **The coupling that the F160 fix would otherwise have broken.**
+
+    The dialer records the responder's `system/peer` on the connection. It
+    used to re-scan `included` for the first one, defended by a comment
+    saying the two *"cannot resolve to a different one"* — true only because
+    both ends used the same first-match rule. With §4.7 any-candidate, a
+    re-scan would record the **decoy** while verifying the honest key: the
+    same defect with the attacker's entity moved to the trusted side.
+
+    So the verified candidate is returned, and this row pins that it is the
+    honest one even when a decoy sorts first.
+    """
+    from entity_core.protocol.auth import create_peer_entity
+    from entity_core.protocol.first_frame import verified_first_frame_identity
+
+    kp = Keypair.generate()
+    frame = _frame(kp)
+    honest = create_peer_entity(kp.public_key_bytes(), "ed25519")
+    decoy = create_peer_entity(
+        Keypair.generate().public_key_bytes(), "ed25519",
+    ).to_dict(include_hash=True)
+
+    defect, identity = verified_first_frame_identity(
+        _with_decoy_identity_first(frame, decoy),
+        dialed_peer_id=kp.peer_id, our_binding=_BINDING,
+    )
+    assert defect is None, defect
+    assert identity is not None
+    assert identity["data"]["public_key"] == honest.data["public_key"], (
+        "the identity handed back to the dialer was not the one whose "
+        "signature verified"
+    )

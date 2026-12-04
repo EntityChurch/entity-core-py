@@ -10,6 +10,63 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A ROW THAT DRIVES ONE GRANT CANNOT SEE *WHERE IN THE CHAIN* ITS ANSWER CAME FROM. TO
+  PIN AN ORDERING, DRIVE TWO SCOPES WHOSE ANSWERS DIFFER.**
+  *2026-10-19, post-`0.8.3.29` D-16. Enforcement point:
+  `tests/integration/test_member_types_and_admission_0_8_3_29.py::TestControlCharactersAreRefusedAtAdmissionAheadOfScope::test_the_refusal_is_the_same_answer_at_a_scope_that_would_deny`.*
+  D-16 requires a control character in a `resource` entry to be refused at **admission**, ahead
+  of scope. The refusal existed here and ran in the wrong place — at storage, after scope. Under
+  a grant that reaches the handler the answer looked right (`400 invalid_path`); under a grant
+  that does not, scope answered first and the control character was never read.
+  ⛔ **So the two inputs that distinguish the two implementations are a refusable path at a
+  scope that would DENY, and its clean control at the same scope.** Before the fix both answered
+  `403 capability_denied` — indistinguishable. After, the first is `400` and the second stays
+  `403`. go measured exactly that pair and reported it; a row driving only the permissive grant
+  scores the defect green.
+  ⚠ **The cheap discriminator is a target in a foreign namespace**, not a delegated child grant:
+  anything whose scope answer differs from its admission answer establishes *"one answer at every
+  scope"*, and a `fixture_peer_id()` costs nothing to set up.
+  ⭐ **Generalized: to test that check A precedes check B, you need an input that A refuses and
+  B would refuse DIFFERENTLY.** Two checks that answer the same code are unorderable by
+  observation, which is also why §3.3's distinct codes are load-bearing rather than cosmetic.
+
+- ⭐ **PAIR EVERY REFUSED INPUT WITH AN ADMITTED ONE FROM JUST OUTSIDE THE REFUSED SET — IT IS
+  NOW A REQUIREMENT ON OUR OWN CHECK SETS, NOT ONLY THE COHORT'S.**
+  *2026-10-19, F165 → arch's `GUIDE-CONFORMANCE` §2.4a. Enforcement point: every row added in
+  this round carries its admitted twin — the D-16 rows pair `a\x01b`/`a\x7fb` against
+  `a\u0085b` and `a b`; the F160 rows pair the decoy-tolerated frame against a frame of decoys
+  only.*
+  §2.4a now **requires** it, and the reason is measured on both sides of the cohort: go's D-14
+  test *"drove 12 refused inputs and no admitted one"*, so its over-refusal of
+  `exclude: ["/*/secret"]` was invisible to the very test written to cover the rule; and our own
+  `validate_path_chars` refused the whole C0 range for months while citing a §1.4 sentence that
+  did not exist, with no row asserting that C1 and SPACE are **admitted**.
+  ⛔ **A refusal-only suite cannot distinguish the rule from a wider rule that contains it.**
+  The admitted half is what fixes the boundary, and it is the half that catches the class of
+  defect where a predicate quietly drifts toward *"unusual input"*.
+  ⚠ **An any-candidate fix needs the same pairing for the opposite reason:** a quantifier over
+  candidates must not weaken what one candidate has to satisfy, so the refused twin is *"every
+  candidate is a forgery → still refused."* Without it, `return True` passes.
+
+- ⭐ **BEFORE CLAIMING A ROW IS LOAD-BEARING, REVERT THE FIX AND WATCH IT FAIL — AND EXPECT ONE
+  OF THEM NOT TO.**
+  *2026-10-19. No enforcement point; this is the practice. Cost: two scripted edits and two
+  test runs.*
+  Each fix this round was reverted in place and the new rows re-run. The D-16 rows went red (the
+  ordering row reporting go's exact `(403, capability_denied)`), and three of the four F160 rows
+  went red. **The fourth passed under the reverted code**, and finding that out is the value:
+  go's narrower decoy shape — a second `system/peer` with the same key and an extra ignored data
+  member — was **never live at this seat**, because `verify_session_proof` rebuilds the identity
+  from the presented `{public_key, key_type}` and never reads the candidate's carried
+  `content_hash`. go's seat compared the carried hash, which is what made the extra member
+  load-bearing there.
+  ⚠ **The row stays, with its docstring corrected to say it passed before the fix.** It pins
+  *recompute, never trust* (§5.2) and is one line from being live. ⛔ **What is not acceptable is
+  the version of that docstring that implies it was red** — a row described as a regression test
+  for a defect the seat never had is a false claim about the build, and the only way to know
+  which you have is to revert.
+
+
 - ⭐⭐⭐ **A DROPPED FIELD DOES NOT ONLY LOSE A DIAGNOSTIC — IT TAKES UNRELATED CHECKS DOWN WITH
   IT, AND THEY FAIL AS *"the control failed, so the row is not driven."***
   *2026-10-18, closing `SA-PY-34` because go's F128 row could not run. Enforcement point: the

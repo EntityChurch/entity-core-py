@@ -89,6 +89,82 @@ def extract_handler_path(uri_or_path: str) -> str:
     return uri_or_path
 
 
+def path_rules_defect(path: str) -> str | None:
+    """§1.4's path rules — **the one site** (post-`0.8.3.29` D-16, F163).
+
+    > *"Paths MUST NOT contain a control character — U+0000 to U+001F, or
+    > U+007F — and MUST NOT contain empty segments (consecutive `/`
+    > separators). Every other UTF-8 character is valid in a path segment."*
+
+    ``None`` when the rules hold, else the reason. :func:`path_rules_hold` is
+    the boolean the spec names; this is the diagnostic form, because every
+    caller answers `400 invalid_path` with a message.
+
+    .. rubric:: ⭐ F163 — the rules had no site, so every caller invented one
+
+    §1.4 stated two MUSTs and the pseudocode called them **nowhere**:
+    `validate_absolute_path` (§5.4) tested *absolute* and *first segment is a
+    peer-id* and nothing else, so each implementation supplied its own site and
+    the sites disagreed. D-16 gives them one, and `validate_absolute_path`
+    calls it **first** — ahead of the absolute test, because a control
+    character is a fault in the bytes whatever shape the rest of the path has.
+
+    .. rubric:: ⭐ D-16 — the control range is REFUSED, and arch ruled it
+
+    §1.4 used to exclude the null byte alone, and *"all other UTF-8
+    characters are valid"* read as admitting U+0001. All three reference
+    builds refused the whole C0 range and DEL at storage anyway, each citing a
+    sentence that did not exist; the split was at **admission**, where go
+    refused and this peer admitted (our `inadmissible_resource_path`
+    recorded the divergence rather than reconciling it quietly). Arch ruled
+    for the wider rule on the argument that decides it: **the path set must be
+    one set, because paths cross peers.** A peer caches another's subtree
+    under the other's id (§1.4, *local view*), so if one peer stores a path
+    another refuses, the subtree does not replicate and the break appears only
+    at the seam.
+
+    ⚠ **The boundary is bytes a byte-oriented consumer acts on, not
+    "unusual characters".** NUL is excluded because a consumer that terminates
+    strings on it mis-reads the path; CR and LF frame lines, ESC drives
+    terminals, TAB separates fields, DEL likewise. So:
+
+    * **C1 (U+0080–U+009F) is NOT refused** — in UTF-8 it is two bytes, both
+      ``>= 0x80``, and is never a single byte anything acts on.
+    * **SPACE (U+0020) is NOT refused** — it is a naming character.
+
+    Those two admissions are load-bearing, not leftovers: `CORE-TREE-PATH-FLEX-1`
+    pairs them with the refusals (F165), and a rule that refused them would be
+    a different rule.
+    """
+    # The control-character half has ONE home, and it is
+    # :func:`validate_path_chars` — which predates this predicate and is still
+    # called directly on two inputs where the empty-segment half would be
+    # wrong to apply: a single path SEGMENT (`is_safe_path_segment`, where a
+    # `/` is refused outright rather than as a pair) and the RAW caller path
+    # at the handler boundary, ahead of the canonicalization that the
+    # empty-segment test has to run after. Composing rather than re-scanning
+    # is what keeps the two from drifting about which code points are control
+    # characters.
+    char_defect = validate_path_chars(path)
+    if char_defect is not None:
+        return char_defect
+    if "//" in path:
+        return (
+            f"an empty path segment in {path!r} (§1.4: paths MUST NOT "
+            f"contain consecutive `/` separators)"
+        )
+    return None
+
+
+def path_rules_hold(path: str) -> bool:
+    """§1.4's path rules as the predicate the spec names (D-16).
+
+    `true` when :func:`path_rules_defect` finds nothing. Both exist because
+    §5.4's pseudocode is a boolean and every caller needs the reason.
+    """
+    return path_rules_defect(path) is None
+
+
 def validate_absolute_path(path: str) -> str | None:
     """Validate that a path is a well-formed absolute path per R12.
 
@@ -100,8 +176,9 @@ def validate_absolute_path(path: str) -> str | None:
     /*/*) which are valid pattern syntax but not valid peer IDs.
 
     Checks:
+    - §1.4's path rules (``path_rules_hold``) — control characters, empty
+      segments. **First**, per D-16/F163.
     - Starts with /
-    - No empty segments (//)
     - First segment after / is a valid peer_id (>= 46 chars, Base58)
 
     Per D9 (v1.4 Amendment 2): the {X} slot is peer-ID-only. The §6.4
@@ -117,12 +194,18 @@ def validate_absolute_path(path: str) -> str | None:
     Returns:
         None if valid, or an error message string if invalid.
     """
+    # §1.4's path rules FIRST (D-16, F163) — control characters and empty
+    # segments, in the one predicate that states them. It runs ahead of the
+    # absolute test because a control character is a fault in the caller's
+    # bytes whatever shape the rest of the path has, and both answers are
+    # `400 invalid_path` at every caller of this function, so hoisting it
+    # changes which sentence a caller reads and no status or code.
+    rules_defect = path_rules_defect(path)
+    if rules_defect is not None:
+        return rules_defect
+
     if not path.startswith("/"):
         return "not absolute: missing leading /"
-
-    # Check for empty segments (// anywhere in the path)
-    if "//" in path:
-        return f"empty segment in path: {path}"
 
     # Extract and validate peer_id segment
     segments = path[1:].split("/")  # skip leading /
@@ -235,12 +318,22 @@ def _declared_form_of(key_type: int) -> tuple[int, int]:
 
 
 def validate_path_chars(path: str) -> str | None:
-    """Reject ASCII control characters in a path (V7 §1.4).
+    """Reject ASCII control characters in a path (§1.4, as ruled by D-16).
 
     Form-agnostic: scans the raw path string for NUL, the C0 control
-    range (0x00–0x1F), and DEL (0x7F). Per V7 §1.4 paths MUST NOT
-    contain control characters. Called at the tree-handler write
-    boundary before any binding (v7.72 §9.5a CORE-TREE-PATH-FLEX-1).
+    range (0x00–0x1F), and DEL (0x7F). Called at the tree-handler write
+    boundary before any binding (§9.5a `CORE-TREE-PATH-FLEX-1`), and composed
+    into :func:`path_rules_defect`, which is §1.4's one site.
+
+    ⚠ **This refusal pre-dated the sentence that licenses it.** Until
+    post-`0.8.3.29` D-16, §1.4 excluded the null byte alone and said *"all
+    other UTF-8 characters are valid in path segments"* — so this function,
+    and the matching one in every other reference build, cited a §1.4
+    sentence that **did not exist**. Arch ruled the wider rule in rather than
+    out (the path set must be one set, because paths cross peers), so the
+    behaviour is unchanged and is now text. The three builds agreeing is
+    *why* it was ruled that way, and is also why none of them noticed for
+    months that they were agreeing about something unwritten.
 
     Returns None if clean, else an error message naming the offending
     byte and its offset.

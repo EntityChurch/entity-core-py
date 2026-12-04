@@ -69,6 +69,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -92,7 +93,7 @@ from entity_core.peer.session import Session
 from entity_core.protocol.auth import create_authenticated_request
 from entity_core.protocol.bounds import Bounds
 from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.first_frame import first_frame_defect
+from entity_core.protocol.first_frame import verified_first_frame_identity
 from entity_core.protocol.framing import (
     recv_envelope,
     send_envelope,
@@ -119,6 +120,22 @@ logger = logging.getLogger(__name__)
 # legitimately-slow handler doesn't false-positive as a timeout while a
 # truly-stuck connection still surfaces within a bounded window.
 DEFAULT_REQUEST_TIMEOUT_SECONDS: float = 60.0
+
+#: §4.2a's author deadline for an **unprotected** request, in milliseconds.
+#:
+#: An authored request on a binding that is not secure MUST carry
+#: `expires_at` (§4.2a), and the spec leaves the window to the author: it is
+#: the replay horizon this peer is willing to accept for a request the
+#: channel cannot protect.
+#:
+#: ⚠ **Deliberately larger than `DEFAULT_REQUEST_TIMEOUT_SECONDS` above.**
+#: These bound different things — that one is how long this caller waits for
+#: an answer, this one is how long the request stays valid at the receiver —
+#: and setting the deadline *below* the wait would expire a request still
+#: legitimately in flight, turning a slow handler into `403
+#: request_expired`. The receiver adds its own skew allowance `S` on top, so
+#: this is a plain deadline and not a deadline minus a guess about the peer.
+_UNPROTECTED_TTL_MS: int = 120_000
 
 
 def _ingest_handshake_envelope(
@@ -197,7 +214,9 @@ class Connection:
     #: The channel binding this connection runs over (§4.3). Read by §3a's
     #: caller test to decide the one transitional case — an unsigned response
     #: is discarded from the first build over a binding that is not secure,
-    #: and from the fold over a secure one.
+    #: and from the fold over a secure one — **and by §4.2a on the send
+    #: side**, to decide whether a request this connection authors has to
+    #: carry its own `expires_at` (see :meth:`execute`).
     channel: str = DEFAULT_CHANNEL
     #: ⭐ **§3a: *"A caller SHOULD count the responses it discards. It is the
     #: only sign that someone on the path is writing them."***
@@ -393,6 +412,36 @@ class Connection:
             from entity_core.protocol.durability import DurabilityRequest
             durability_request_obj = DurabilityRequest.from_dict(durability_request)
 
+        # ⭐ **§4.2a ON THE SEND SIDE — an unprotected request bounds itself.**
+        #
+        # > *"An unprotected request MUST carry `expires_at`, and is refused
+        # > without one, `400 invalid_request`. The receiver knows its own
+        # > binding, so this needs no field: a request the channel cannot
+        # > protect protects itself."*
+        #
+        # ⛔ **This path authored NO `expires_at` on any binding, and fixing
+        # the receive side is what exposed it.** Over `plain` this peer's own
+        # dialer emitted requests its own responder then refused `400` — and
+        # so would go's and rust's. The receive-side defect masked it
+        # perfectly: while §4.2a read a field nothing wrote, every binding
+        # looked secure, so nothing ever needed a deadline and the omission
+        # was free.
+        #
+        # ⚠ **go's gate measures our RESPONDER, so it cannot see this.** Pass
+        # 6 drives requests go authors at a py peer; our dialer is exercised
+        # only by our own suite and by a py-A multi-peer pass. *"Our own
+        # writer's behaviour under a counterparty's load"* is the seam the
+        # session round named, and this is another member of it.
+        unprotected_deadline: int | None = None
+        if authenticated:
+            from entity_core.channel import SECURE_BINDINGS
+
+            if self.channel not in SECURE_BINDINGS:
+                # §4.2a leaves the window to the author. `S` is the receiver's
+                # skew allowance and is added on its side, so this is a plain
+                # deadline, not a deadline minus a guess about the peer.
+                unprotected_deadline = int(time.time() * 1000) + _UNPROTECTED_TTL_MS
+
         execute = Execute.create(
             uri, operation, params,
             resource=resource_target,
@@ -404,6 +453,7 @@ class Connection:
             # chain_depth (and chain_id/ttl/budget) ride the wire and are
             # inherited at ingress. None for ordinary dispatch (unchanged).
             bounds=bounds,
+            expires_at=unprotected_deadline,
         )
 
         if authenticated:
@@ -1071,7 +1121,7 @@ class Connection:
             # fire. A hard-coded `ecs` in the dialer's own check is exactly
             # the class a second binding exists to find, and nothing but a
             # second binding can find it.
-            defect = first_frame_defect(
+            defect, first_frame_identity = verified_first_frame_identity(
                 first, dialed_peer_id=dialed, our_binding=binding,
                 channel=channel,
             )
@@ -1088,18 +1138,26 @@ class Connection:
             their_hello_result_data = first.root.get("data", {})
             their_peer_id = their_hello_result_data.get("peer_id", "")
 
-            # §3a's responder identity, lifted from the frame whose proof just
-            # verified. The `system/peer` in that frame is the key
-            # `first_frame_defect` checked the proof's signature against, so
-            # using it here is the same key by construction — not a second
-            # lookup that could resolve to a different one.
-            first_frame_identity = next(
-                (
-                    e for e in (first.included or [])
-                    if isinstance(e, dict) and e.get("type") == "system/peer"
-                ),
-                None,
-            )
+            # §3a's responder identity — **returned by the check that verified
+            # it**, not looked up again here.
+            #
+            # ⛔ **This WAS a re-scan, and the comment defending it was true
+            # only by accident.** It read *"the `system/peer` in that frame is
+            # the key `first_frame_defect` checked the proof's signature
+            # against, so using it here is the same key by construction — not
+            # a second lookup that could resolve to a different one."* The two
+            # agreed because **both took the first `system/peer` in
+            # `included`**, and F160 is the finding that the first one is the
+            # attacker's choice. Making §4.7 any-candidate without changing
+            # this line would have left the verified key and the *recorded*
+            # key free to be two different entities — the same defect with the
+            # decoy moved to the trusted side of the check.
+            #
+            # ⚠ **Two readers of one candidate set is the shape, not this
+            # pair.** When a selection becomes a quantifier, every downstream
+            # reader that re-derived the selection has to take the verified
+            # value instead; a coupling held together by "we both happen to
+            # pick the same one" is invisible until one side moves.
             # ⭐ **The binding this connection runs over — and it is now a
             # VARIABLE, which is what the comment here predicted.** It read
             # *"one registered binding today, so this is a constant — named

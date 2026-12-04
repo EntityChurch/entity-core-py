@@ -93,10 +93,17 @@ def test_the_http_session_carries_that_name() -> None:
     ⛔ **The default is `ecs`**, so this row is the whole of the change: a
     `PeerConnectionState()` built with no argument on the HTTP path claims a
     key exchange that never happened.
+
+    ⚠ **The field moved, and the move is the `plain` fix.** It was
+    `PeerConnectionState.channel`, a second home for the binding beside
+    `connect.channel`, which the `_establish_*` handshakes write. §4.2a read
+    the former, so it saw `http-post` here correctly and `ecs` for every TCP
+    connection — including `plain`. One home now; this row asserts the
+    binding is recorded, not which field records it.
     """
     from entity_core.channel import DEFAULT_CHANNEL, UNBOUND_POST
     from entity_core.peer.http_server import _HttpSession
     from entity_core.peer.peer import PeerConnectionState
 
-    assert PeerConnectionState().channel == DEFAULT_CHANNEL
-    assert _HttpSession().conn_state.channel == UNBOUND_POST
+    assert PeerConnectionState().connect.channel == DEFAULT_CHANNEL
+    assert _HttpSession().conn_state.connect.channel == UNBOUND_POST

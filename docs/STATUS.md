@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-18 · public: v0.8.0 (master)_
+_Updated: 2026-10-19 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-18 at `5685 passed, 78 skipped in 134.12s`, 0 failures.** The skips are
+measured 2026-10-19 at `5705 passed, 78 skipped in 142.05s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,63 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## post-`0.8.3.29` DRAFT 1 is built, `plain` is green, and F160 had an eighth site (2026-10-19)
+
+**Round source:** go `ROUTING-2026-10-19-b` (relaying arch `ROUTING-2026-10-18-d`), against the
+proposal at `entity-core-protocol` `96105db`. go asked py for **one** build item and two reads;
+the round closed four things.
+
+### What was asked, and what it cost
+
+- **P-19-1 — D-16 at admission, ahead of scope.** The one item. §1.4's path rules now live in a
+  single predicate, `path_rules_hold` (`utils/path.py`), called first by
+  `validate_absolute_path` and at §6.5 admission on each **normalized** entry. Control
+  characters (U+0000–U+001F, U+007F) refused; **C1 and SPACE admitted**, asserted.
+  The refusal already existed at storage — what moved is which step makes it.
+- **D-15 and F164 confirmed holding**, and now pinned by rows rather than by go's measurement.
+  `canonicalize` already normalized first, which is what D-15 rules.
+- **F160 read rather than swept, and it found two sites.** §4.7's initiator check took the
+  **first** `system/peer` in `included` and judged only that one, so a planted identity sorted
+  first ended the handshake. And `peer/reciprocal.py::_verify_granter_signature` — the
+  **eighth** site of a class we reported closed at seven — inlined the walk and `raise`d inside
+  the loop on the first candidate.
+
+### ⛔ The round's own find: the `plain` red was a duplicated field, and fixing it exposed a second defect
+
+go's `session_own_request_without_expires_at` answered `200` over `plain`. The cause was not a
+missing check: the binding had **two homes** — `conn_state.connect.channel`, written by the
+handshakes, and a second `PeerConnectionState.channel` defaulting to `ecs` — and §4.2a read the
+one nothing wrote. Every TCP connection read as secure. Three writers across two fields agreed
+for exactly as long as `ecs` was the only binding.
+
+⚠ **And fixing the receiver turned our own suite red**: `Connection.execute` authored **no**
+`expires_at` on any binding, because while the receiver read a dead field nothing ever needed
+one. Both halves of §4.2a were masking each other perfectly. Both land together.
+
+### Measured
+
+- **`make test`: `5705 passed, 78 skipped in 142.05s`**, exit 0 (+19 rows this round).
+- **Cohort gate** at go `fa80b4f`, `POLL_PORT=18763 PI_PORT=18703`: pass 1
+  `1797 · 1781 P · 15 W · 0 F · 1 S`; pass 6 (`plain`) **`1791 · 1775 P · 15 W · 0 F · 1 S` —
+  exit 0, up from 1 F**. Passes 0, 0b, 1, 1b, 2, 3, 4 and 6 all exit 0; **eight of ten ran**.
+  All four new `session_post29_*` rows pass. Ruff delta **0** (725, per-rule identical).
+- **Pass 1's single red from last round is gone and it closed at go's end.** go `cac8606`
+  (*"F128's control at a total-handler peer"*) adopted the exemption we argued for: this peer
+  registers `*`, so `handler_not_found` is unconstructible. We changed nothing there.
+
+### Still open
+
+- **Pass 7 — the same six, pre-existing and attributed**: `srcr2_3hop_a_to_d`,
+  `route3_exact_forward`, `route4_metric_tiebreak`, `route6_default_route`,
+  `route7_exact_beats_default`, `odr3_forged_sig_on_registry_fails_closed`. A resolver that
+  does not select, not a surface that does not exist. **Ours, and the next protocol-facing work
+  here.**
+- **The intermittent `published_root.v7_trie_closure_content_get`** did not fire in either gate
+  run this session. Not fixed — unreproduced, and still unexplained.
+- **`SA-PY-97` is CLOSED**: `tls13` absent is conformant (§4.0a *"Optional"*). The question
+  attached to it — *does any other seat verify the negotiated group, or only configure a
+  preference?* — is unanswered and carried on the arch tracker.
 
 ## `0.8.3.29` is built whole, `plain` is the second binding, and F159 was seven sites here (2026-10-18)
 

@@ -37,8 +37,45 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.18`; wire identifier
-`entity-core/1.0`, V7 §8.4)._
+_Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.29`, plus the post-`0.8.3.29`
+DRAFT 1 amendment — D-15, D-16, F160, F163, F164; wire identifier `entity-core/1.0`,
+V7 §8.4)._
+
+> ⚠ This line read *"through revision `0.8.3.18`"* while `dev` had absorbed the line through
+> `0.8.3.29` across eleven rounds. Corrected rather than carried: per [ADR-0002] the targeted
+> spec level is the one thing this file has to state exactly, and a `Protocol:` line eleven
+> revisions behind the build is the failure mode the out-of-band convention exists to prevent.
+
+**Paths, admission and signature checks, under the post-`0.8.3.29` amendment:**
+
+- **§1.4's path rules have one site** (`path_rules_hold`, D-16/F163). Control characters —
+  U+0000–U+001F and U+007F — and empty segments are refused by a single predicate, called
+  first by `validate_absolute_path` and at §6.5 resource admission. **C1 (U+0080–U+009F) and
+  SPACE are admitted**, and that boundary is asserted rather than incidental. The control-
+  character refusal already existed at storage; what moves is that admission makes it, **ahead
+  of scope**, so one input gets one answer at every scope.
+- **A `resource` entry is admitted on its normalized form** (D-15): `entity://{peer}/x` is
+  admitted and answers exactly as `/{peer}/x` under the same grant, because the scheme's `//`
+  is not an empty segment. `entity://{peer}//x` and `entity:///x` stay `400 invalid_path`.
+- **Every check that a named signer signed a target accepts any verifying candidate** (F160).
+  Two sites still selected one candidate and judged it: §4.7's initiator check of the
+  responder's first frame took the first `system/peer` in `included`, and the reciprocal-grant
+  acceptance walk took the first matching signature and failed on it. Either let anyone able to
+  add to `included` deny an honest handshake or grant — deterministically, since `included` is
+  in the received map's order. The verified identity is now returned to its one caller rather
+  than re-selected downstream.
+- **§4.2a is enforced on both sides over a binding that is not secure.** The binding a
+  connection runs over had two homes and the security predicate read the one nothing wrote, so
+  every TCP connection read as `ecs`: an own-session request over `plain` executed with no
+  `expires_at`. The duplicate field is deleted, and `Connection.execute` now authors the
+  deadline §4.2a requires of an unprotected request — it authored none on any binding, which
+  the receive-side defect had made free.
+
+**Measured:** `make test` `5705 passed, 78 skipped`, exit 0. Cohort gate
+(`entity-core-go/scripts/validate-complete.sh python` at go `fa80b4f`): pass 1
+`1797 · 1781 P · 15 W · 0 F · 1 S`, pass 6 (`plain`) `1791 · 1775 P · 15 W · 0 F · 1 S`.
+**Eight of ten passes ran and exited 0**; pass 7 (multi-peer) carries six pre-existing
+route/relay failures, and passes 5 and 8 do not run against this peer.
 
 **The 0.8.3 line is absorbed.** Unreleased and already breaking on the wire: the connect
 refusal order changes which `(status, code)` a refused handshake answers, and two 403 codes

@@ -47,6 +47,7 @@ from entity_core.protocol.auth import (
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.peer_ids import fixture_peer_id
 from tests.session_helpers import SessionUnderTest, open_established
 
 PORT = 19533
@@ -460,3 +461,236 @@ class TestResourceAdmissionIsExactlyF157:
             )
         finally:
             session.close()
+
+
+# ---------------------------------------------------------------------------
+# D-16 — control characters, at admission, ahead of scope
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestControlCharactersAreRefusedAtAdmissionAheadOfScope:
+    """post-`0.8.3.29` **D-16**, and this seat was the half that admitted.
+
+    > *"§1.4 refuses U+0000–U+001F and U+007F with one predicate,
+    > `path_rules_hold`. It is called from `validate_absolute_path`
+    > (dispatch, storage, entity-data path fields) and from §6.5 admission,
+    > on each normalized entry. C1 (U+0080–U+009F) and SPACE are not
+    > refused."*
+
+    .. rubric:: ⛔ What go measured here, and why one grant could not see it
+
+    > **P-19-1:** *"`targets: ["…/a\\x01b"]` under a child whose operations
+    > exclude `get` answered `403 capability_denied`. The control on
+    > `…/ab` was also `403`. Under the session grant the same entry is `400
+    > invalid_path`, so `validate_path_chars` runs, but after scope."*
+
+    The refusal **existed** and ran in the wrong place. Under a grant that
+    reaches the handler the answer looked right; under a grant that does not,
+    scope answered first and the control character was never read. So the row
+    that finds it is one whose **scope answer differs from its admission
+    answer** — and the discriminator below is a target in ANOTHER peer's
+    namespace, which `check_resource_scope` refuses `403`. A `400` proves
+    admission answered; a `403` proves scope did.
+
+    ⚠ **That is cheaper than go's delegated child and asks the same
+    question.** What D-16 rule 3 requires is *one answer at every scope*, and
+    any two scopes whose answers differ establish it.
+    """
+
+    #: A peer this session holds no authority over, so scope refuses a target
+    #: under it. Canonical, because a hand-typed one is not a peer-id.
+    OTHER = fixture_peer_id("d16-foreign-namespace")
+
+    async def _pair(self, server_peer, resource: dict) -> tuple[int, str]:
+        kp = Keypair.generate()
+        session, cap, chain = await _established(kp)
+        try:
+            return await _send(session, _raw_request(
+                server_peer, kp, cap, chain, resource=resource,
+            ))
+        finally:
+            session.close()
+
+    # -- refused ------------------------------------------------------------
+
+    async def test_a_c0_control_in_a_target_is_invalid_path(self, server_peer):
+        pair = await self._pair(
+            server_peer, {"targets": [f"/{server_peer.peer_id}/a\x01b"]},
+        )
+        assert pair == (400, "invalid_path"), pair
+
+    async def test_del_in_a_target_is_invalid_path(self, server_peer):
+        """U+007F is in the set and is not a C0 control — D-16 names it apart."""
+        pair = await self._pair(
+            server_peer, {"targets": [f"/{server_peer.peer_id}/a\x7fb"]},
+        )
+        assert pair == (400, "invalid_path"), pair
+
+    async def test_a_c0_control_in_an_exclude_is_invalid_path(self, server_peer):
+        """Admission reads both members, so D-16 binds both."""
+        pair = await self._pair(server_peer, {
+            "targets": [f"/{server_peer.peer_id}/data"],
+            "exclude": [f"/{server_peer.peer_id}/a\x01b"],
+        })
+        assert pair == (400, "invalid_path"), pair
+
+    async def test_the_refusal_is_the_same_answer_at_a_scope_that_would_deny(
+        self, server_peer,
+    ):
+        """⭐ **The ordering row — D-16 rule 3, and the one go's probe found.**
+
+        A target in a namespace this session has no authority over. Before
+        the fix admission did not read control characters, so scope answered
+        **first** and this input was `403 capability_denied` — identical to
+        its own control (below), which is what made the defect invisible to a
+        row that drove one grant.
+
+        `400 invalid_path` is the whole claim: *an inadmissible path is a
+        fault in the caller's own bytes, so its answer depends on nothing the
+        caller is or holds.*
+        """
+        pair = await self._pair(
+            server_peer, {"targets": [f"/{self.OTHER}/a\x01b"]},
+        )
+        assert pair == (400, "invalid_path"), (
+            f"a control character under a foreign namespace answered {pair}; "
+            f"D-16 puts the refusal at admission, ahead of scope, so it is "
+            f"one answer at every scope"
+        )
+
+    async def test_its_control_without_the_control_character_is_refused_by_scope(
+        self, server_peer,
+    ):
+        """⭐ **The admitted half of the row above (F165), and it must DIFFER.**
+
+        The same foreign target with the control character removed. This one
+        *is* scope's to answer, so it must NOT be `invalid_path` — and the
+        pair of rows is what distinguishes *"admission refuses control
+        characters"* from *"this peer refuses foreign namespaces at
+        admission"*, which would be F164's over-refusal wearing D-16's name.
+        """
+        status, code = await self._pair(
+            server_peer, {"targets": [f"/{self.OTHER}/ab"]},
+        )
+        assert code != "invalid_path", (
+            f"a clean foreign target was refused `invalid_path` "
+            f"({status} {code}); admission tests §1.4's path rules and does "
+            f"not test the first segment (F164)"
+        )
+
+    # -- admitted: the boundary of the set, and it is load-bearing ----------
+
+    async def test_a_c1_control_is_admitted(self, server_peer):
+        """⚠ **U+0085 is NOT in the set**, and the reason is mechanical.
+
+        > *"C1 (U+0080–U+009F) is not in the set. In UTF-8 it is two bytes,
+        > both ≥ 0x80, and is never a single byte a byte-oriented consumer
+        > acts on."*
+
+        A rule that refused it would be a different rule — this row is what
+        stops the predicate drifting into *"unusual characters"*.
+        """
+        status, code = await self._pair(
+            server_peer, {"targets": [f"/{server_peer.peer_id}/ab"]},
+        )
+        assert code != "invalid_path", (status, code)
+
+    async def test_a_space_is_admitted(self, server_peer):
+        """⚠ **SPACE is a naming character**, and D-16 says so in terms."""
+        status, code = await self._pair(
+            server_peer, {"targets": [f"/{server_peer.peer_id}/a b"]},
+        )
+        assert code != "invalid_path", (status, code)
+
+
+# ---------------------------------------------------------------------------
+# D-15 — the scheme is not a segment
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestTheSchemeIsNotASegment:
+    """post-`0.8.3.29` **D-15**: `entity://{p}/x` is admitted, and answers as
+    `/{p}/x`.
+
+    > *"§5.4 `canonicalize` normalizes first. §6.5 admission tests §1.4's
+    > path rules on the **normalized** entry. `entity://{p}/x` is admitted
+    > and answers as `/{p}/x`. `entity://{p}//x` and `entity:///x` are `400
+    > invalid_path`."*
+
+    ⚠ **The admitted half is the one that matters at this seat**, because the
+    refusing reading breaks something only this peer sends: a target written
+    `entity://<peer>/system/inbox/<id>` is what our own subscription delivery
+    writes, and reading the scheme's `//` as an empty segment refused every
+    notification to an inbox. **No admission probe row could see it** — they
+    all spell their targets as paths.
+
+    go measured D-15 as holding here; these rows are what keep it holding,
+    and the refused pair is what stops the fix becoming *"strip `//`
+    anywhere"*.
+    """
+
+    async def _pair(self, server_peer, resource: dict) -> tuple[int, str]:
+        kp = Keypair.generate()
+        session, cap, chain = await _established(kp)
+        try:
+            return await _send(session, _raw_request(
+                server_peer, kp, cap, chain, resource=resource,
+            ))
+        finally:
+            session.close()
+
+    async def test_the_uri_form_of_a_target_is_admitted(self, server_peer):
+        status, code = await self._pair(server_peer, {
+            "targets": [f"entity://{server_peer.peer_id}/data/probe"],
+        })
+        assert code != "invalid_path", (
+            f"the fully-qualified URI spelling was refused ({status} {code}); "
+            f"§5.5a requires a cross-peer capability to be able to write its "
+            f"resources this way, so refusing it makes that address "
+            f"inexpressible in a `resource`"
+        )
+
+    async def test_both_spellings_give_the_same_answer_under_one_grant(
+        self, server_peer,
+    ):
+        """⭐ **D-15's own check-set input 3** — *"`/{p}/x` and
+        `entity://{p}/x` give the same answer under the same grant."*
+
+        The forms are one address, so the pair must be indistinguishable at
+        the boundary. Comparing the two answers rather than pinning either
+        one keeps the row about the equivalence, which is what D-15 rules.
+        """
+        path_pair = await self._pair(server_peer, {
+            "targets": [f"/{server_peer.peer_id}/data/probe"],
+        })
+        uri_pair = await self._pair(server_peer, {
+            "targets": [f"entity://{server_peer.peer_id}/data/probe"],
+        })
+        assert path_pair == uri_pair, (
+            f"the two spellings of one address answered differently: "
+            f"path {path_pair}, uri {uri_pair}"
+        )
+
+    async def test_a_doubled_separator_after_the_authority_is_invalid_path(
+        self, server_peer,
+    ):
+        """`entity://{p}//x` normalizes to `/{p}//x` and is **still** refused.
+
+        The refused half of D-15: normalizing first admits a second spelling
+        of addresses already admitted, and widens nothing.
+        """
+        pair = await self._pair(server_peer, {
+            "targets": [f"entity://{server_peer.peer_id}//x"],
+        })
+        assert pair == (400, "invalid_path"), pair
+
+    async def test_an_empty_authority_is_invalid_path(self, server_peer):
+        """`entity:///x` normalizes to `//x` — an empty segment, refused.
+
+        ⚠ **This is the input rust still answers `403` for** (go's R-19-1),
+        so the row is a cohort divergence as much as a local rule.
+        """
+        pair = await self._pair(server_peer, {"targets": ["entity:///x"]})
+        assert pair == (400, "invalid_path"), pair
