@@ -10,6 +10,20 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⛔ **A CREDENTIAL HANDED OVER AS BARE `data` IS JUDGED AS A GRANT OF OURS. A RECIPIENT'S TOKEN MUST BE *PRESENTED*,
+  AND "AN EMPTY CEILING CONFINES NOTHING" WAS TRUE ON ONE ARM ONLY.**
+  *2026-11-26, A-25q-2, `05203a5`. Enforcement point:
+  `tests/integration/test_result_delivery_spends_the_deliver_token.py` (three rows over sockets; the admitted one is
+  red with either half of the fix reverted).*
+  `deliver_async` presented the request's `deliver_token` into a **local** inbox and, for a remote one, passed its
+  `data` as the dispatch authority. PD-2 then read the token as this peer's own grant: a §3.6a token names no `peers`,
+  Dimension 4's absent default is the local peer, and py refused its own result delivery to the peer that minted the
+  token. Presenting it fixed Dimension 4 and failed Dimensions 1-2 instead, because `_dispatch_presenting`'s remote
+  arm re-entered the gate with `ceiling or {}`, and an empty grant authorizes nothing. The docstring said an empty
+  ceiling *"confines nothing"*. That held on the local arm, and the remote arm had never been driven.
+  ⚠ **When a function has a local and a remote arm, a property its docstring states is a claim about both. Drive both.**
+
+
 - ⛔ **A REFUSAL STRICTER THAN THE RULE CAN HIDE THE RULE'S HOLE: CHECK WHICH PATHS IT RUNS ON, NOT JUST WHAT IT REFUSES.**
   *2026-11-25, arch A-25o-2. Enforcement point:
   `tests/integration/test_continuation_stored_authority_t8.py::TestAThirdPartysTokenIsNeverArmed` (five arms, each red

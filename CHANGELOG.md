@@ -53,7 +53,7 @@ revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender check
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
-chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
+chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 2's caller half (D-4, D-5), the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
 **L-1 and L-2** (with `APP-CONVENTION-FILES` F-2 and F-3) and
 **`-L`** Amendment 3's first pass with
 **`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 (a hash the caller
@@ -64,6 +64,25 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A result is delivered to the peer that asked for it, a renewal cannot be replayed, and a fetch that stops at the frame budget is finished by asking again (2026-11-26)**
+
+- **A result requested with `deliver_to` another peer's inbox now reaches it.** The servicing peer judged the
+  recipient's delivery token as though it were a grant of its own: a token naming no `peers` was bound to the local
+  peer, and the delivery was refused before it left. A result delivery is now sent under the recipient's token, which
+  the recipient checks on arrival, and spends no handler grant. It is still refused at the sender when the token was
+  not minted for this peer by the peer whose inbox it names.
+- **A registry `renew-request` carries the same replay defence as `register-request`.** A renewal missing `nonce` or
+  `issued_at` is `400`, and one reusing a nonce already seen for the binding's peer is refused, so a captured renewal
+  cannot keep a binding alive past its registrant's intended lapse.
+- **A binding's `transports` must be byte strings.** `register-request`, `bind` and `update-transports` refuse an
+  element that is not a bare `system/hash` with `400`; an inline endpoint map was stored as given.
+- **A caller finishes a fetch whose answer was cut at the frame budget, and stops on an entity too large for the
+  connection.** `pull` and `ensure_closure` already asked again for whatever their store still lacked, so a `deferred`
+  hash is fetched on the next round. An entity listed `too_large` is no longer asked for again on the same connection:
+  `pull` answers `502 entity_too_large` and `ensure_closure` raises the same code, where both used to end as
+  *missing* or as a retryable `503`. The SDK's `fetch_entities` result now carries `deferred` and `too_large`.
+  py's own responders do not defer yet; that is the next step, and it waits for every implementation's callers.
 
 **A synced folder binds the person's file record, an unchanged file is not a write, and a continuation runs only on its armer's own authority (2026-11-25)**
 

@@ -31,6 +31,25 @@ deleting the thing.**
 
 ---
 
+## SA-PY-148 — the deferred proposal's D-5: a caller that meets `too_large` "says why", and nothing names how
+
+**Status:** open, routed with our reply to go `ROUTING-2026-11-26-b-…` (P-26b-2). Built with a code of ours.
+
+**The text.** `PROPOSAL-A-RESPONSE-THAT-STOPS-AT-THE-FRAME-BUDGET-DEFERS-THE-REST-AND-MISSING-STAYS-TERMINAL` DRAFT 2
+D-5: *"A caller does not ask for a `too_large` hash again on the same connection … A host that cannot get the file
+says why: too large to fetch over this connection, never missing."* No status or code is given for the caller's own
+report, and `pull` (REVISION §4.4.8) is a handler whose failure is a wire answer, so its caller sees whatever each seat
+chose.
+
+**What py does.** `pull` stops on the first round whose answer names a requested hash in `too_large` and answers
+**`502 entity_too_large`**; `ensure_closure` raises `ClosureError(502, "entity_too_large")`. `502` because `pull`'s
+other remote-caused failures (`remote_fetch_failed`, `incomplete_fetch`) are `502`; the code because it is the one
+fact the caller needs and no existing code says it. A sweep keyed on `incomplete_fetch` keeps retrying, which is the
+loop go named (*"the chain retries it forever"*).
+
+**Proposed edit.** Pin it in §4.4.8's error list: `502 entity_too_large` (or whatever the cohort settles), *"an
+entity the version needs is in the remote's `too_large`; the pull is not retried on this connection."*
+
 ## SA-PY-147 — CONTINUATION 1.33: a join's own terminal non-2xx reaches neither its `on_error` nor a marker
 
 **Status:** open, routed: `ROUTING-2026-11-25-c-entity-core-go-entity-system-architecture-py-builds-on-error-and-its-on-error-had-run-under-the-handler-s-own-grant` (P-25c-2). **Not for before the cut** (arch `-25-m` withdraws the join). Not built: py does what the text says.

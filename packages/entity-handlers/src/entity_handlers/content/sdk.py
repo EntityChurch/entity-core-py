@@ -335,11 +335,34 @@ async def _drain_batch(
     # interpret bare entries as terminal.
     response_body = result.result if isinstance(result.result, dict) else {}
     response_data = response_body.get("data", {}) if isinstance(response_body, dict) else {}
+    requested_set = {bytes(h) for h in hashes}
+
+    # The deferred-rollout proposal (DRAFT 2) D-5: a `too_large` hash is held
+    # and is larger by itself than the connection's frame budget. It is not
+    # asked for again on this connection, and the caller says why — *"too
+    # large to fetch over this connection, never missing"*. Left to the outer
+    # loop it would end as `503 blob_pending_sync`, which tells the caller to
+    # retry. `deferred` (D-1) needs no branch: the outer loop re-asks by what
+    # the store still lacks (D-4). The code is ours (SA-PY-148).
+    too_large_raw = response_data.get("too_large") if isinstance(response_data, dict) else None
+    if isinstance(too_large_raw, list):
+        too_large = [
+            h for h in (normalize_hash(e) for e in too_large_raw)
+            if h is not None and bytes(h) in requested_set
+        ]
+        if too_large:
+            raise ClosureError(
+                502,
+                "entity_too_large",
+                f"{len(too_large)} entit{'y' if len(too_large) == 1 else 'ies'} in "
+                f"{cap_scope_path!r} (first {bytes(too_large[0]).hex()[:16]}...) "
+                "larger than this connection's frame budget; not retried on it",
+            )
+
     missing_raw = response_data.get("missing") if isinstance(response_data, dict) else None
     if not isinstance(missing_raw, list):
         return
 
-    requested_set = {bytes(h) for h in hashes}
     for entry in missing_raw:
         miss_hash, annotation_present, pending = _split_missing_entry(entry)
         if miss_hash is None:

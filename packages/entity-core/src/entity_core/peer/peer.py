@@ -10298,6 +10298,50 @@ class Peer:
             bound_signature_lookup=_bound_sig_lookup,
         )
 
+        if self._is_remote_uri(uri) and capability_absent(ceiling):
+            # ⭐ **A RESULT DELIVERY: no handler grant is spent, so PD-2 does
+            # not run** (A-25q-2; arch `-25-q`, relayed by go `-25-za` §3).
+            # *"A result delivery under `deliver_to` is authorized at the
+            # recipient by the `deliver_token` the recipient minted. Do not
+            # consult the servicing handler's grant for it."* The empty
+            # ceiling is `deliver_async`'s statement that it delivers the
+            # request's own token and spends nothing of ours; every other
+            # presenter (a subscription notification) names its handler's
+            # grant as the ceiling and keeps the gate.
+            #
+            # ⛔ Routed through the gate on an empty ceiling, the empty grant
+            # refused every remote result delivery, with Dimension 4 relaxed
+            # and nothing left to pass Dimensions 1-2
+            # (`convergence.bisync_a_to_b` at py, go `-25-z` §2).
+            #
+            # ⚠ **What still binds, at the sender:** the token is one the
+            # recipient minted for this peer — the same predicate that relaxes
+            # Dimension 4 — so a requester cannot have this peer carry a
+            # stranger's credential to a third peer. What it covers is the
+            # recipient's to judge on arrival (core -I).
+            target_peer = extract_peer(uri, self.peer_id)
+            if not self._presented_credential_relaxes_peers(
+                presenting, bundle,
+                target_peer=target_peer, operation=operation,
+                handler_path="", resource_targets=resource_targets,
+                included=included,
+            ):
+                return _refused(
+                    403, "capability_denied",
+                    f"the deliver_token was not minted for this peer by "
+                    f"{target_peer}, the peer whose inbox it names, so this "
+                    f"peer has no authority to deliver there (CONTINUATION "
+                    f"§3.6a, INBOX §2.3)",
+                )
+            return await self._remote_execute(
+                uri, operation, params, resource_targets,
+                dispatch_capability_entity=presenting,
+                dispatch_capability_chain=bundle,
+                bounds=bounds,
+                included=included,
+                reentry=reentry,
+            )
+
         if self._is_remote_uri(uri):
             return await self._dispatch_local_execute(
                 uri, operation, params, ceiling or {}, bounds, chain_id,

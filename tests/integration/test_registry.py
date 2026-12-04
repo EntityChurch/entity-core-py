@@ -174,12 +174,33 @@ async def test_rebind_sets_supersedes(peer):
 async def test_update_transports(peer):
     target = Keypair.generate().peer_id
     await _call(peer, "bind", {"name": "dave", "target_peer_id": target}, uri="system/registry/local-name")
-    eps = [{"transport_type": "tcp", "url": "tcp://1.2.3.4:9000"}]
+    # §3 [MUST, v1.21]: each element is a bare `system/hash` of a transport
+    # profile, never an inline endpoint map.
+    profile = Entity(type="system/peer/transport/tcp", data={"url": "tcp://1.2.3.4:9000"})
+    eps = [profile.compute_hash()]
     r = await _call(peer, "update-transports", {"name": "dave", "transports": eps}, uri="system/registry/local-name")
     assert r["status"] == 200
     res = await _call(peer, "resolve", {"name": "dave"})
     assert res["result"]["data"]["transports"] == eps
     assert res["result"]["data"]["peer_id"] == target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["bind", "update-transports"])
+async def test_local_name_refuses_a_non_bytes_transport(peer, op):
+    """§3: an implementation *"MUST reject a non-byte-string element"* (A-25r-2).
+    Both local-name write paths stored the list as given."""
+    target = Keypair.generate().peer_id
+    if op == "update-transports":
+        await _call(peer, "bind", {"name": "fay", "target_peer_id": target}, uri="system/registry/local-name")
+    inline = [{"transport_type": "tcp", "url": "tcp://1.2.3.4:9000"}]
+    r = await _call(
+        peer, op, {"name": "fay", "target_peer_id": target, "transports": inline},
+        uri="system/registry/local-name",
+    )
+    assert r["status"] == 400
+    res = await _call(peer, "resolve", {"name": "fay"})
+    assert res["result"]["data"].get("transports") in (None, [])
 
 
 @pytest.mark.asyncio
@@ -1310,6 +1331,79 @@ async def test_reg_renew_request_supersedes(peer):
     new_binding = peer.content_store.get(bytes(new_hash))
     assert bytes(new_binding.data["supersedes"]) == bytes(binding_hash)
     assert (await _call(peer, "resolve", {"name": "renew.com"}))["result"]["data"]["status"] == "resolved"
+
+
+async def _registered(peer, name):
+    _emit_issuer_policy(peer, "open")
+    _peerissued_config(peer, peer.keypair)
+    reg_kp = Keypair.generate()
+    data = _register_data(reg_kp.peer_id, name)
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
+    assert r["status"] == 200
+    return reg_kp, r["result"]["data"]["binding_hash"]
+
+
+async def _signed_renew(peer, kp, renew_data):
+    _proof = _carry_proof(peer, kp, "system/registry/renew-request", renew_data)
+    return await _call(peer, "renew-request", renew_data, included=_proof)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop", ["nonce", "issued_at"])
+async def test_reg_renew_missing_replay_field_is_400(peer, drop):
+    """§6a.9: renew *"carries the same `nonce` + `issued_at` replay defense as
+    `register-request`"*. py's renew never called the replay check, so a renew
+    with neither answered 200 (go `-25-za` §1.4, G-25za-2). Absent is `400`,
+    and nothing is issued."""
+    kp, bh = await _registered(peer, f"renew-{drop}.com")
+    renew = {"binding_hash": bh, "ttl": 999999,
+             "nonce": b"\x31" * 16, "issued_at": int(_time.time() * 1000)}
+    del renew[drop]
+    before = sorted(peer.entity_tree.list_prefix("system/registry/binding/"))
+    r = await _signed_renew(peer, kp, renew)
+    assert r["status"] == 400, r
+    assert sorted(peer.entity_tree.list_prefix("system/registry/binding/")) == before
+
+
+@pytest.mark.asyncio
+async def test_reg_renew_replayed_nonce_is_refused(peer):
+    """A renew reusing a nonce already spent for the binding's
+    `target_peer_id` is refused and issues nothing; the same renew under a
+    fresh nonce is the control, and it renews. The replay renews the CURRENT
+    head, so no other refusal (a superseded binding) can pass this row."""
+    kp, bh = await _registered(peer, "replay-renew.com")
+    spent = b"\x32" * 16
+    r1 = await _signed_renew(peer, kp, {"binding_hash": bh, "ttl": 999999,
+                                        "nonce": spent, "issued_at": int(_time.time() * 1000)})
+    assert r1["status"] == 200
+    head = r1["result"]["data"]["binding_hash"]
+
+    before = sorted(peer.entity_tree.list_prefix("system/registry/binding/"))
+    replay = await _signed_renew(peer, kp, {"binding_hash": head, "ttl": 999999,
+                                            "nonce": spent, "issued_at": int(_time.time() * 1000)})
+    assert 400 <= replay["status"] < 500, replay
+    assert sorted(peer.entity_tree.list_prefix("system/registry/binding/")) == before
+
+    fresh = await _signed_renew(peer, kp, {"binding_hash": head, "ttl": 999999,
+                                           "nonce": b"\x33" * 16, "issued_at": int(_time.time() * 1000)})
+    assert fresh["status"] == 200, fresh
+
+
+@pytest.mark.asyncio
+async def test_reg_register_refuses_a_non_bytes_transport(peer):
+    """§3 `[MUST, v1.21]`: *"MUST reject a non-byte-string element"* — the
+    register path stored `transports` as given (A-25r-2). Refused, not bound."""
+    _emit_issuer_policy(peer, "open")
+    _peerissued_config(peer, peer.keypair)
+    reg_kp = Keypair.generate()
+    data = _register_data(reg_kp.peer_id, "inline.com",
+                          transports=[{"transport_type": "tcp", "url": "tcp://1.2.3.4:9000"}])
+    _proof = _carry_proof(peer, reg_kp, "system/registry/register-request", data)
+    r = await _call(peer, "register-request", data, included=_proof)
+    assert r["status"] == 400, r
+    resolved = await _call(peer, "resolve", {"name": "inline.com"})
+    assert resolved["result"]["data"]["status"] != "resolved"
 
 
 @pytest.mark.asyncio

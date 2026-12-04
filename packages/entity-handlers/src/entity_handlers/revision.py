@@ -4686,6 +4686,29 @@ async def _transfer(
                     f"revision/fetch-entities on {remote}: unexpected result "
                     f"type {fe_result.get('type')!r}",
                 )
+            # The deferred-rollout proposal (DRAFT 2) D-5: an entity that alone
+            # exceeds the connection's frame budget is in `missing` AND
+            # `too_large`, and *"a caller does not ask for a `too_large` hash
+            # again on the same connection"*. Asking again would get the same
+            # answer every round; reported as `incomplete_fetch`, the reason a
+            # file never arrives reads as *missing*, which D-5 forbids. So the
+            # pull stops here and says why. `deferred` (D-1) needs no branch:
+            # the next round re-asks by what the store still lacks, so a
+            # deferred hash is asked for again by construction (D-4).
+            # Code and status are ours (SA-PY-148).
+            fe_root = (fe_result.get("data") or {}).get("root") or {}
+            too_large = {
+                bytes(h) for h in ((fe_root.get("data") or {}).get("too_large") or [])
+                if isinstance(h, (bytes, bytearray))
+            } & {bytes(h) for h in missing}
+            if too_large:
+                return _error_response(
+                    502, "entity_too_large",
+                    f"revision/fetch-entities on {remote}: {len(too_large)} "
+                    f"entit{'y' if len(too_large) == 1 else 'ies'} the version "
+                    "needs are each larger than this connection's frame budget, "
+                    "so they cannot be fetched over it (not retried on it)",
+                )
             if ingest(fe_result.get("data", {}).get("included") or {}) == 0:
                 # 2xx and nothing new: the remote does not hold what its own
                 # version names, or refuses the hashes. Merging, or pointing a

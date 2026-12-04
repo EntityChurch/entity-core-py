@@ -491,3 +491,91 @@ class TestDispatcherProtocol:
         # validates duck-typing works for test stubs.
         d = _ServerDispatcher(server_store=ContentStore())
         assert isinstance(d, Dispatcher)
+
+
+# -----------------------------------------------------------------------------
+# The deferred rollout, step 1 (callers) — DRAFT 2 D-1, D-4, D-5
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class _DeferringDispatcher(_ServerDispatcher):
+    """The real handler's answer, rewritten the way a DRAFT 2 responder at its
+    frame budget answers: the first found entity is kept, every other found
+    hash moves to ``deferred`` (D-1), and any hash in ``oversize`` moves to
+    ``missing`` and ``too_large`` (D-5). py's own responder does not defer
+    yet — that is step 2 — so the caller is driven against this one."""
+
+    oversize: set[bytes] = field(default_factory=set)
+
+    async def execute(self, request: ExecuteRequest) -> ExecuteResult:
+        r = await super().execute(request)
+        if r.status != 200:
+            return r
+        data = dict((r.result or {}).get("data") or {})
+        found = [bytes(h) for h in data.get("found") or []]
+        included = dict(r.envelope_included or {})
+        too_large = [h for h in found if h in self.oversize]
+        kept = [h for h in found if h not in self.oversize][:1]
+        deferred = [h for h in found if h not in self.oversize and h not in kept]
+        # Only what was kept rides: §4.3's inline chunks are dropped too, as
+        # a responder at its budget would not have fitted them.
+        included = {h: e for h, e in included.items() if bytes(h) in kept}
+        data.update(
+            found=kept,
+            missing=[*(data.get("missing") or []), *too_large],
+            deferred=deferred,
+        )
+        if too_large:
+            data["too_large"] = too_large
+        return ExecuteResult(
+            status=200,
+            result={**(r.result or {}), "data": data},
+            envelope_included=included,
+        )
+
+
+def _distinct_chunks() -> bytes:
+    """8 KiB whose eight 1 KiB chunks all differ — a repeating payload is one
+    chunk eight times, and a closure of one entity cannot be deferred."""
+    import hashlib
+
+    return b"".join(hashlib.sha256(i.to_bytes(2, "big")).digest() for i in range(256))
+
+
+class TestEnsureClosureReadsDeferredAndTooLarge:
+    def test_a_responder_that_defers_completes_the_closure(self):
+        """D-4: a caller re-asks for `deferred`. ensure_closure re-asks by what
+        the store still lacks, so it is safe by construction — this row is
+        what keeps it so."""
+        server_store = ContentStore()
+        payload = _distinct_chunks()
+        result = _build_blob(payload, chunk_size=1024)
+        blob_hash = persist(result, server_store)
+        dispatcher = _DeferringDispatcher(server_store=server_store)
+        dispatcher.publish(result)
+
+        client_store = ContentStore()
+        _run(ensure_closure(dispatcher, blob_hash, client_store))
+
+        assert reassemble_content(blob_hash, client_store) == payload
+        assert len(dispatcher.call_log) > 2, "the responder never deferred"
+
+    def test_a_too_large_chunk_ends_the_closure_and_is_not_asked_for_again(self):
+        """D-5: *"a caller does not ask for a `too_large` hash again on the
+        same connection"*, and it says why — never *missing*, and never the
+        `503 blob_pending_sync` that tells a caller to retry."""
+        server_store = ContentStore()
+        payload = _distinct_chunks()
+        result = _build_blob(payload, chunk_size=1024)
+        blob_hash = persist(result, server_store)
+        big = result.chunks[3].compute_hash()
+        dispatcher = _DeferringDispatcher(server_store=server_store, oversize={bytes(big)})
+        dispatcher.publish(result)
+
+        with pytest.raises(ClosureError) as exc:
+            _run(ensure_closure(dispatcher, blob_hash, ContentStore()))
+
+        assert (exc.value.status, exc.value.code) == (502, "entity_too_large")
+        asked = [h for call in dispatcher.call_log for h in call["hashes"] if h == bytes(big)]
+        assert len(asked) == 1, f"the too_large chunk was asked for {len(asked)} times"

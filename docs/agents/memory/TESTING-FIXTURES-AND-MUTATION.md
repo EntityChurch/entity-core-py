@@ -10,6 +10,17 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⚠ **A REPEATING PAYLOAD IS ONE CHUNK. A BLOB OF `bytes(range(256)) * 32` AT 1 KiB CHUNKS HAS ONE DISTINCT CHUNK, AND A
+  ROW ABOUT HOW MANY ROUNDS A FETCH TAKES MEASURES NOTHING.**
+  *2026-11-26, the deferred rollout's step 1. Enforcement point: `_distinct_chunks()` in
+  `tests/unit/test_content_ensure_closure.py`, and the row's own guard (`len(call_log) > 2`, *"the responder never
+  deferred"*).*
+  Content addressing deduplicates: eight identical chunks are one hash, the closure is two entities, and a deferring
+  responder has nothing to defer. The row passed its reassembly assertion and failed only its *did this measure
+  anything* guard. **Build fixture payloads whose chunks differ** (a hash per chunk), and give every row about
+  progress or batching a guard that fails when the mechanism under test never ran.
+
+
 - ⛔ **SEED A ROW'S STARTING STATE THE WAY THE WIRE ROW DOES. A FIXTURE THAT WRITES THE DISK DIRECTLY SKIPS THE GUARD THE
   HANDLER'S OWN WRITE ARMS.**
   *2026-11-25, go's CS-3 at py. Enforcement point:

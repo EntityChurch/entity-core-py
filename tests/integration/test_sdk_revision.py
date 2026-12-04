@@ -798,6 +798,32 @@ class TestTransfer:
         assert result.entities[wanted]["data"]["c"] == "one"
 
     @pytest.mark.asyncio
+    async def test_deferred_and_too_large_are_surfaced_not_folded_into_missing(
+        self, client, rev, monkeypatch,
+    ):
+        """The deferred-rollout proposal (DRAFT 2) D-1/D-5: the two lists have
+        opposite remedies — ask again, and do not ask again here — so a caller
+        that sees only `missing` cannot obey either. py's responder does not
+        defer yet (step 2), so the answer is a DRAFT 2 responder's, verbatim."""
+        await _write(client, "a.txt", "one")
+        commit = await rev.commit()
+        held, later, big = (content_hash(FILE_TYPE, {"c": c}) for c in ("one", "two", "big"))
+
+        async def drafted(self, operation, params_type, data, *, peer=None):
+            return {"type": "system/envelope", "data": {
+                "root": {"type": "system/revision/fetch-entities-result", "data": {
+                    "found": [held], "missing": [big], "deferred": [later], "too_large": [big],
+                }},
+                "included": {},
+            }}
+
+        monkeypatch.setattr(RevisionClient, "_execute", drafted)
+        result = await rev.fetch_entities(commit.root, [held, later, big])
+        assert (result.found, result.missing) == ([held], [big])
+        assert result.deferred == [later]
+        assert result.too_large == [big]
+
+    @pytest.mark.asyncio
     async def test_a_hash_outside_the_snapshot_comes_back_missing(self, client, rev):
         await _write(client, "a.txt", "one")
         commit = await rev.commit()

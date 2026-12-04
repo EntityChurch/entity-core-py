@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-25 · public: v0.8.0 (master)_
+_Updated: 2026-11-26 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -50,7 +50,18 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A synced folder binds the person's file record, and a continuation runs only on its armer's authority (2026-11-25, latest)
+## A result reaches the peer that asked for it, a renewal cannot be replayed, and a cut-short fetch is finished by asking again (2026-11-26, latest)
+
+- A result requested with `deliver_to` another peer's inbox is delivered under that peer's delivery token and spends
+  no handler grant. It used to be refused before it left, which kept a two-way folder sync from delivering one way.
+- A registry renewal carries the same replay defence as a registration, and a binding's `transports` must be byte
+  strings on every path that writes them.
+- `pull` and the content closure finish a fetch that the responder cut at its frame budget, and stop with
+  `entity_too_large` on an entity too large for the connection rather than retrying it. The responders are next.
+
+The containerized suite is green: 6832 passed, 81 expected skips.
+
+## A synced folder binds the person's file record, and a continuation runs only on its armer's authority (2026-11-25)
 
 - File sync (LOCAL-FILES L-1/L-2) is built. A mapped path binds `app/files/file`: its bytes, its size, a media type
   only where the writer declared one, and the writer's time. Re-reading or re-saving unchanged bytes binds nothing.

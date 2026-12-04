@@ -1509,6 +1509,9 @@ async def _handle_bind(ctx: HandlerContext, params: dict[str, Any]) -> dict[str,
         return _error(409, "bind_already_exists", f"local-name {name!r} already bound")
 
     transports = data.get("transports")
+    bad = _check_transports(transports)
+    if bad is not None:
+        return bad
     notes = data.get("notes")
     binding_data: dict[str, Any] = {
         "name": normalized,
@@ -1536,6 +1539,9 @@ async def _handle_update_transports(ctx: HandlerContext, params: dict[str, Any])
         return _error(400, "invalid_params", "update-transports requires a name")
     if not isinstance(transports, list):
         return _error(400, "invalid_params", "transports must be an array")
+    bad = _check_transports(transports)
+    if bad is not None:
+        return bad
 
     local_name_cfg = _load_local_name_config(ctx)
     normalized = _normalize_local_name(name, local_name_cfg.get("case_normalization", "none"))
@@ -1921,11 +1927,36 @@ def _nonce_seen(ctx: HandlerContext, requester: str, nonce: bytes) -> bool:
     return ctx.emit_pathway.entity_tree.get(_nonce_path(requester, nonce)) is not None
 
 
-def _record_nonce(ctx: HandlerContext, requester: str, nonce: bytes, issued_at: int) -> None:
+def _record_nonce(
+    ctx: HandlerContext, requester: str, nonce: bytes, issued_at: int,
+    operation: str = "register",
+) -> None:
     rec = Entity(type=NONCE_RECORD_TYPE, data={"requester": requester, "issued_at": issued_at})
     ctx.emit_pathway.emit(
-        _nonce_path(requester, nonce), rec, EmitContext.from_handler_grant(ctx, "register"),
+        _nonce_path(requester, nonce), rec, EmitContext.from_handler_grant(ctx, operation),
     )
+
+
+def _check_transports(transports: Any) -> dict[str, Any] | None:
+    """§3 `[MUST, v1.21]`: each `transports` element is a bare `system/hash`,
+    and an implementation *"MUST reject a non-byte-string element."* Absent is
+    the caller's business (a local-name binding's is optional); a present
+    value that is not an array of byte strings is `400`.
+
+    Every path that writes the field calls this: `register-request`,
+    `update-transports` and `bind`. They stored the list as given, so an
+    inline endpoint map landed in a signed binding (go `-25-z` §3.3, A-25r-2)."""
+    if transports is None:
+        return None
+    if not isinstance(transports, list):
+        return _error(400, "invalid_params", "transports must be an array")
+    for i, t in enumerate(transports):
+        if not isinstance(t, (bytes, bytearray)):
+            return _error(
+                400, "invalid_params",
+                f"transports[{i}] is not a bare system/hash byte string (§3)",
+            )
+    return None
 
 
 def _registry_identity(ctx: HandlerContext) -> Entity:
@@ -2058,6 +2089,10 @@ async def _handle_register_request(ctx: HandlerContext, params: dict[str, Any]) 
             401, LAYER1_PROOF_ERROR_CODE,
             "register-request signature is not by target_peer_id (§6a.9 layer-1)",
         )
+
+    bad = _check_transports(data.get("transports"))
+    if bad is not None:
+        return bad
 
     # Anti-replay (§6a.9.1) — checked before any side effect.
     replay = _check_replay(ctx, target_peer_id, data.get("nonce"), data.get("issued_at"))
@@ -2262,6 +2297,20 @@ async def _handle_renew_request(ctx: HandlerContext, params: dict[str, Any]) -> 
             "renew-request is not signed by target_peer_id or the operator "
             "(§6a.9 layer-1)",
         )
+
+    # Anti-replay (§6a.9.1): renew *"carries the same `nonce` + `issued_at`
+    # replay defense as `register-request`"*, keyed by the binding's
+    # `target_peer_id` as register keys by the requester. It had no caller
+    # here, so a captured renew replayed kept a binding alive past its
+    # registrant's intended lapse (go `-25-za` §1.4; G-25za-2, arch `-25-t`
+    # §4). The codes are register's and stay until R-1 Amendment 1 moves them,
+    # after the cut. Checked before any side effect; recorded on the issue.
+    replay = _check_replay(ctx, target_peer_id, data.get("nonce"), data.get("issued_at"))
+    if replay is not None:
+        return replay
+    nonce = bytes(data.get("nonce"))
+    issued_at = data.get("issued_at")
+
     policy = _load_issuer_policy(ctx)
 
     # §6a.9.1's three-step cascade `[MUST, v1.9]`. `renew-request` is the
@@ -2307,6 +2356,7 @@ async def _handle_renew_request(ctx: HandlerContext, params: dict[str, Any]) -> 
         )
 
     ttl = _clamp_to_policy_ceiling(ttl, policy)
+    _record_nonce(ctx, target_peer_id, nonce, issued_at, operation="renew")
     new_bh = _issue_binding(
         ctx, binding.data.get("name"), target_peer_id,
         binding.data.get("transports") or [], ttl, supersedes=bh,

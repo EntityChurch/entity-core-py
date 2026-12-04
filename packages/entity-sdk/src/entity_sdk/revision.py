@@ -319,14 +319,21 @@ class FetchResult:
 class FetchEntitiesResult:
     """§4.5 `fetch-entities-result`.
 
-    ``missing`` is not an error — it is the peer saying a hash is not in its
-    content store (GC'd, or never held), which a trie walk has to handle rather
-    than retry.
+    ``missing`` is not an error — it is the peer saying it does not serve that
+    hash for this request, which a trie walk has to handle rather than retry.
+
+    The deferred-rollout proposal (DRAFT 2) splits what did not come back by
+    remedy, and both lists are surfaced rather than folded into ``missing``:
+    ``deferred`` (D-1) is held and did not fit the frame budget — **ask for it
+    again**; ``too_large`` (D-5, a subset of ``missing``) is held and larger by
+    itself than the budget — **do not ask again on this connection**.
     """
 
     found: list[bytes] = _dc_field(default_factory=list)
     missing: list[bytes] = _dc_field(default_factory=list)
     entities: dict[bytes, dict[str, Any]] = _dc_field(default_factory=dict)
+    deferred: list[bytes] = _dc_field(default_factory=list)
+    too_large: list[bytes] = _dc_field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -882,6 +889,8 @@ class RevisionClient:
             found=_hashes(body.get("found")),
             missing=_hashes(body.get("missing")),
             entities=included,
+            deferred=_hashes(body.get("deferred")),
+            too_large=_hashes(body.get("too_large")),
         )
 
     # -- §4.4.19 fetch-diff --------------------------------------------------

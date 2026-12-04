@@ -636,18 +636,24 @@ class HandlerContext:
                     stored.to_dict(include_hash=True) if stored is not None else None
                 )
             if isinstance(carried, dict):
-                delivery_authority = carried.get("data") or carried
-                # ⛔ **Into a LOCAL inbox, the token is checked as it would be
-                # on arrival** (deliver-token DRAFT 2 §2.4; INBOX §4.3 as it
-                # amends it: *"a delivery into a local inbox presents the
-                # deliver token and is checked by the local dispatch chain"*).
-                # As bare `data` it was judged on its own scopes alone, so a
-                # caller's token rooted at ITSELF, naming one of this peer's
-                # inboxes by an absolute path, wrote into it.
-                from entity_core.capability.standing import addresses_another_peer
-
-                if not addresses_another_peer(target.uri, self.local_peer_id):
-                    presenting = carried
+                # ⛔ **The token is PRESENTED, into a local inbox and a remote
+                # one alike** — never handed over as bare `data`.
+                #
+                # Local (deliver-token DRAFT 2 §2.4; INBOX §4.3 as it amends
+                # it): *"a delivery into a local inbox presents the deliver
+                # token and is checked by the local dispatch chain"*. As bare
+                # `data` a caller's token rooted at ITSELF, naming one of this
+                # peer's inboxes by an absolute path, wrote into it.
+                #
+                # Remote (A-25q-2; CONTINUATION §3.6a, INBOX §2.3): *"a result
+                # delivery under `deliver_to` is authorized at the recipient by
+                # the `deliver_token` the recipient minted"* and spends no
+                # handler grant. As bare `data` it was judged at PD-2 as though
+                # it were a grant of ours: a §3.6a token names no `peers`, so
+                # Dimension 4 bound it to this peer and py refused its own
+                # delivery to the peer that minted it
+                # (`convergence.bisync_a_to_b`, go `-25-z` §2).
+                presenting = carried
 
         # Deliver to inbox with fresh bounds (per spec).
         logger.debug(

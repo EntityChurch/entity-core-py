@@ -14,6 +14,17 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⚠ **A PACKET'S CENSUS OF OUR ERROR CODES IS A READING OF OUR BEHAVIOUR. CHECK IT AGAINST THE FUNCTION BEFORE IT
+  BECOMES THE COHORT'S RECORD.**
+  *2026-11-26, go `-25-za` §2 / `-25-z` §3.3. Enforcement point: none mechanical; `_check_replay`
+  (`entity_handlers/registry.py`) is one function with two codes.*
+  go recorded py's replay refusal as `401 stale_request`, which made the split *"go 409; rust and py 401"*. py answers
+  `401 stale_request` only for an `issued_at` outside the window, and `409 replay_detected` for a seen nonce, so py and
+  go agree on the replay code. A wrong row in a split is how a ruling gets argued from the wrong majority. We
+  corrected it in our `-26-a` §4. **When a packet tabulates what we answer, open the function and confirm each cell
+  before you build on the table.**
+
+
 - ⛔ **"FOR BUILD" IN A PACKET IS ARCH'S CLAIM ABOUT SCOPE, NOT THE OPERATOR'S. A REWORK THAT TOUCHES THE CORE WIRE
   AND SEVERAL EXTENSIONS GOES TO THE OPERATOR BEFORE THE FIRST EDIT.**
   *2026-11-25, `-H` DRAFT 7. Enforcement point: none mechanical. The check is one question asked before starting:
