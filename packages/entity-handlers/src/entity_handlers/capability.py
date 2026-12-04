@@ -52,7 +52,11 @@ from entity_core.protocol.auth import create_identity_entity, create_signature_e
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import validate_hash
-from entity_handlers._chain_proof import effect_at, keep_callers_chain
+from entity_handlers._chain_proof import (
+    effect_at,
+    keep_callers_chain,
+    retain_while_bound,
+)
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import params_data as _params_data
 
@@ -555,6 +559,18 @@ def _canonicalize_policy_entry(
             ctx.emit_pathway.emit(
                 _policy_path_for(hex_pattern), entry_entity, EmitContext.bootstrap(),
             )
+        # ⭐ **The retention moves with the entry** — core C DRAFT 10 item 3c,
+        # as go reads it. The configurer's chain is retained under
+        # `("capability-policy", <base58 path>)`, and item 3c's ending
+        # condition is *"the authority it serves is no longer bound"*: this
+        # function is about to unbind the Base58 path, so without the move the
+        # canonicalization silently drops the chain of an entry that is still
+        # there and still relies on it. **After the hex write, before the
+        # removal** — *"the release follows the write."*
+        ctx.emit_pathway.retentions.rename(
+            effect_at(ctx, "capability-policy", _policy_path_for(base58_pattern)),
+            effect_at(ctx, "capability-policy", _policy_path_for(hex_pattern)),
+        )
         tree.remove(_policy_path_for(base58_pattern))
         _ = cs  # storage retains content (deduplication); only tree binding removed
     except Exception:
@@ -1308,20 +1324,45 @@ async def _handle_configure(
                 f"is stored",
             )
 
-    if at_a_callers_request:
-        # S-15, as at `register`: the configuring token's chain is persisted
-        # so a later mint reading this entry's `minted_under` can answer. The
-        # retention is named by the policy entry it is for, and the entry's
-        # removal releases it (companion item 20).
-        keep_callers_chain(
-            ctx,
-            effect_at(ctx, "capability-policy", _policy_path_for(peer_pattern)),
-        )
-
     entry_entity = Entity(type="system/capability/policy-entry", data=entry_data)
     ep = ctx.emit_pathway
     emit_ctx = EmitContext.bootstrap()
     ep.emit(_policy_path_for(peer_pattern), entry_entity, emit_ctx)
+
+    if at_a_callers_request:
+        # S-15, as at `register`: the configuring token's chain is persisted
+        # so a later mint reading this entry's `minted_under` can answer. The
+        # retention is named by the policy entry it is for (companion item 20).
+        #
+        # ⭐ **THIS RETENTION HAD NO END, which is half of F199** — core C
+        # DRAFT 10 item 3c `[MUST]`. The comment here read *"the entry's
+        # removal releases it"* and **nothing released it**: there is no
+        # `release_chain_proof` for a policy entry anywhere in this tree, and
+        # the entry's ending operation is a plain `tree:put` removal (CAP-3),
+        # which is not this handler's operation at all and reaches no hook. So
+        # *"every re-configure grew both what the peer holds and the set of
+        # signatures `keep` accepts over it"*, indefinitely.
+        #
+        # ⭐ **`retain_while_bound` is the end, read at `keep` time**, so it
+        # covers all three of item 3c's no-binding endings at once — the
+        # entry's removal, a plain removal, and §6.9a.1's canonicalization
+        # moving the entry — without this handler having to chase a write path
+        # it does not own. A re-`configure` at the same key is the fourth,
+        # **replacement**, and `persist_chain_proof`'s closing `reset` is that
+        # one: a link the new chain also holds stays held.
+        #
+        # ⚠ **And it runs AFTER the entry is bound**, which item 3c requires in
+        # terms: *"the release follows the write that ends the binding, never
+        # precedes it."* Called before the emit — as it was — the keeper's own
+        # link reads *not held* under the new predicate, `keep` answers `404
+        # target_not_held`, and the chain is stored nowhere while the write
+        # reports `200`. The old order also dropped the previous chain's links
+        # before the replacing write had succeeded.
+        retain_while_bound(ctx, "capability-policy")
+        keep_callers_chain(
+            ctx,
+            effect_at(ctx, "capability-policy", _policy_path_for(peer_pattern)),
+        )
 
     return {
         "status": 200,

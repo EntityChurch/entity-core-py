@@ -48,7 +48,8 @@ document version and it is *not* our release version — this line read `entity-
 **This repo's release version is its own. The protocol version is a different number and
 they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
 **0.8.2**; `dev` has since absorbed **0.8.3** through `0.8.3.29` plus the post-`0.8.3.30` C
-line and companion **DRAFT 12**, so the next release entry names 0.8.3 and the two numbers are
+line (C **DRAFT 10**, D **DRAFT 3**) and companion **DRAFT 13**, so the next release entry
+names 0.8.3 and the two numbers are
 three release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
 at the top of `CHANGELOG.md` — that section is the canonical statement and this is the pointer
 to it.
@@ -106,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**284 entries** (measured 2026-11-02; `INDEX.md` carries the per-file counts and the one command
+**294 entries** (measured 2026-11-03; `INDEX.md` carries the per-file counts and the one command
 that reproduces them), most naming an enforcement point. What is still owed is the **promotion
 pass**: walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -134,7 +135,7 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-11-02 (DRAFT 12 cut): `5879 passed, 81 skipped in 214.94s`,
+**Measured on a warm image, 2026-11-03 (DRAFT 13 cut): `5907 passed, 81 skipped in 143.05s`,
 exit 0.**
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer
 running, the rows that only asserted live `http`** — which the cohort's C-16 ruling withdrew,
@@ -146,20 +147,20 @@ plain `make test`, and it is the one place a skip here is not a failure.
 [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](docs/agents/memory/BUILD-TOOLCHAIN-AND-ENVIRONMENT.md).
 
 ⚠ **`make check` is NOT green and has not been: `make lint` reports ~700 ruff findings**, a
-standing pre-existing count (a local `ruff check .` says **738**, 2026-11-02 — the image
-excludes files; the number drifts with the tree and the **delta** is what binds). So
+standing pre-existing count (a local `ruff check .` says **738**, 2026-11-03 — the image
+excludes files; the number drifts and the **delta** is what binds). So
 **cite `make test`**; `check`'s first step fails on tree-wide style debt, not on your change.
 Judge a change by the ruff **delta** (`ruff check . --statistics`, ≤ 0) and by `make test`.
 *(This read "the green gate" for months. It was never true.)*
 
 ⚠ **A local `uv run pytest tests/ --ignore=tests/interop` reports a different number**
-(`5898 passed`, 2026-11-02), and neither is wrong: some `tests/interop/` rows find a peer on
+(`5926 passed`, 2026-11-03), and neither is wrong: some `tests/interop/` rows find a peer on
 this host and run, and the `tests/conformance/` sibling-vector rows run here and skip there.
 **Cite the container number — `make test` is the gate**, and it is the gate for *collectability*
 as well as for results.
 
-⚠ **It goes stale silently** — it read `4758 @ 2026-09-17` while the suite grew by 664 tests, and `5725 @ 2026-10-20` through the whole C/D item pass.
-Re-measure in the same session as anything that adds tests.
+⚠ **It goes stale silently.** Re-measure in the same session as anything that adds tests —
+the instances are in [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](docs/agents/memory/BUILD-TOOLCHAIN-AND-ENVIRONMENT.md).
 
 Local dev, once `uv sync` has run:
 

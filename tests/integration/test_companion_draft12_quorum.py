@@ -22,6 +22,7 @@ reverted in turn and the suite re-run:
 | `identity_resolved_quorum_verifies_once_resolved` | 39 | green (fixed last round) | — |
 | `a_peer_is_judged_by_its_key` | 40 | green **by construction** | — |
 | `admission_precedes_the_expected_hash_precondition` | F200 | **red** | yes |
+| `the_path_check_comes_before_admission` | D 3 | a declared **hold**, now the rule | yes, on the control |
 
 ⛔ **Two rows do not discriminate at this seat, and saying so is the point.**
 A row that passes under the mutation it names is not evidence about the rule —
@@ -37,6 +38,19 @@ it is a row whose premise is another seat's history.
   U2 is therefore never *not* live.** The filter go's row discriminates cannot
   fire inside a quorum walk at all. Item 32 is still the right text and this
   seat still conforms to it; the row is just not what establishes that.
+
+  ⭐ **SUPERSEDED BY THE DRAFT 13 CUT, and the note above was the symptom of a
+  defect rather than a property of §5.3.** Arch's §2b: the re-entry is
+  `verified_as_party` judging a quorum's **own** event over
+  `current_signer_set`, which item 26 forbids — so it was never needed. With
+  `verified_as_party` reading item 26's branch (companion item 43), nothing
+  re-enters, `is_attestation_live(U2)` is **False** on this very chain, and
+  §5.3's filter fires. Arch predicted exactly that (*"after the fix, this row
+  should discriminate at py"*). The fact that moved is pinned by
+  `test_the_5_3_liveness_filter_now_fires_inside_a_quorum_chain` in
+  `test_companion_draft13_quorum.py`, because a row asserting only the walk's
+  **answer** still cannot tell *the filter is satisfied* from *the filter is
+  inert*.
 - **`identity_configure_ignores_an_unverified_controller`.** Restoring phase 3
   leaves this row green: phase 2's enumeration has applied identity's
   `admissible` since the DRAFT 11 cut, so an unsigned cert never reached phase
@@ -1118,20 +1132,37 @@ class TestAdmissionPrecedesThePreconditions:
         assert result["status"] == 400, result
         assert _body(result).get("code") == "invalid_request"
 
-    def test_the_path_check_deliberately_stays_above_admission(self):
-        """⚠ **This seat's position on an unruled question, pinned so it is a
-        decision rather than an accident.**
+    def test_the_path_check_comes_before_admission(self):
+        """⭐ **RULED, and this seat's hold row became the rule's row** — core
+        D DRAFT 3 item 2: *"the path check (§5.4), then, for a write, `put`
+        admission, then the `expected_hash` precondition, then, for a removal,
+        whether a binding is at the path."*
 
-        Read literally F200 puts admission before the `403` as well. At go the
-        authorization answering `403` is the **dispatcher's**, which runs
-        before the handler sees the entity, so a tampered entity at an
-        unwritable path is `403` at go — and go has routed *whether "admission,
-        then the path" reaches past dispatch* to arch (A-G-02f-1) while telling
-        both peers not to move their dispatch for it yet. §6.7 makes this
-        handler's check *the* enforcement here, so moving admission above it
-        would answer an unruled question unilaterally and split the cohort.
+        This row was `test_the_path_check_deliberately_stays_above_admission`,
+        a declared position on an unruled question, and arch's `A-G-02f-1` /
+        `PY-42` closed it **our way** — then withdrew the F200 ruling that had
+        read *"After admission"* as admission-first, which go had followed and
+        has since moved back.
 
-        **If arch rules the other way, this row is the one that changes.**
+        ⚠ **Arch's reason is not the one we argued, and the difference is worth
+        keeping.** We argued a leak (a caller that may not write `P` learns
+        whether `P` is bound). Arch: *"py's reachability argument is not the
+        reason: a caller refused at the path has already passed dispatch scope,
+        so a `400` tells it nothing it lacked. The reason is the order"* —
+        core §5.2 runs every authority step before the handler judges
+        `params.data`, the path check is the handler's authority step (§6.3,
+        *not a secondary check*), and it reads no part of `entity`. **We were
+        right about the answer and wrong about why**, which is the shape to
+        notice: a position defended on a property the rule does not turn on
+        survives only as long as the answers coincide.
+
+        ⚠ **Not on the wire, at any seat.** go's §4: the row needs a caller
+        whose dispatch grant covers `P` while the tree handler's serve bound
+        does not, and a stock peer exposes no way to narrow `system/tree`'s
+        serve bound — so a wire row would pass everywhere whichever order the
+        handler used. go drives it in-process and asked arch how a check set
+        should reach it. Here §6.7 makes the handler's own check *the*
+        enforcement, so this in-process row is the enforcement point itself.
         """
         ctx = _make_ctx(pattern="system/tree")
         tampered = Entity(type="app/probe", data={"v": "seed"}).to_dict()
@@ -1140,6 +1171,16 @@ class TestAdmissionPrecedesThePreconditions:
         result = self._put(ctx, "someone-else/app/f200d", tampered)
         assert result["status"] == 403, result
         assert _body(result).get("code") == "capability_denied"
+
+        # **Control** (D §4): the same submission from a caller that MAY write
+        # the path is `400 hash_mismatch`. Without it the row above passes on a
+        # peer that answers `403` to every tampered entity.
+        writable = self._writable_ctx()
+        control = self._put(
+            writable, f"{writable.keypair.peer_id}/app/f200e", tampered,
+        )
+        assert control["status"] == 400, control
+        assert _body(control).get("code") == "hash_mismatch"
 
 
 # ---------------------------------------------------------------------------

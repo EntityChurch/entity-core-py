@@ -28,7 +28,7 @@ Attestation validation MUST NOT call `verify_capability_chain`.
 from __future__ import annotations
 
 from contextvars import ContextVar
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
@@ -256,13 +256,33 @@ def verified_as_party(
     with the single-signature form refuses every quorum statement — because a
     quorum has no key and no signature names it as `signer`.
 
-    ⚠ **The re-entrancy guard is not defensive clutter.** Resolving a quorum's
-    current signer set walks that quorum's own live update attestations, whose
-    `attesting` is the quorum — so asking *"is this update verified as the
-    quorum's?"* can ask for the signer set that the walk is in the middle of
-    resolving. On re-entry this falls back to the single-signature form, which
-    is what the code did before quorums were recognised here, so the fallback
-    is a known-good answer rather than a guess.
+    ⛔ **A quorum's OWN event is judged over item 26's set, not the current
+    one** (companion item 43; arch's §2b, found by reading this seat's source
+    for DRAFT 13). This function judged every statement of a quorum party over
+    `current_signer_set(party)`, including the quorum's own updates and
+    publishes — so **`attestation:verify` of a quorum's own event and the walk
+    answered the same chain differently.** For a successor the current set is
+    the set that event *installs*, which makes a quorum authorise its own
+    replacement; for a successor of a *superseded* event it is a set with no
+    entitlement at all.
+
+    ⭐ **And it is why `_VERIFYING` was load-bearing, which is the tell.**
+    §5.3's `heads_a_branch` asks *"is this successor admissible"* with
+    ATTESTATION's default `admissible`, which is this function — so inside a
+    quorum walk it asked for the very set the walk was computing, re-entered,
+    and fell back to the single-signature form against a party that **holds no
+    key**. No successor was ever admissible as a superseding statement, so
+    §5.3's live-only filter could not fire inside a quorum walk at all, and the
+    DRAFT 12 module records `quorum_chain_of_three_walked_to_its_head` as a row
+    that cannot discriminate for exactly that reason. Item 43's point is that
+    **no recursion was ever needed**: item 26 reads the judging set from the
+    predecessor's *fields*, so the predicate answers the same inside the walk
+    and outside it.
+
+    ⚠ **The guard stays for the other branch.** A quorum that signs an
+    *ordinary* statement — an identity cert it attests — still goes through
+    `current_signer_set`, and that walk can reach a statement about the quorum
+    itself by another road.
     """
     key = (statement.compute_hash(), bytes(party))
     in_progress = _VERIFYING.get()
@@ -274,9 +294,21 @@ def verified_as_party(
     token = _VERIFYING.set(in_progress | {key})
     try:
         try:
-            from entity_handlers.quorum import current_signer_set, is_quorum_id
+            from entity_handlers.quorum import (
+                current_signer_set,
+                is_quorum_id,
+                is_quorum_own_event,
+                verifies_over_own_set,
+            )
 
             if is_quorum_id(party, ctx):
+                if is_quorum_own_event(statement, party):
+                    # Item 26's branch, read from the predecessor's fields.
+                    # Fail-closed: an own event whose entitled set cannot be
+                    # determined from bound state is not its quorum's statement.
+                    return verifies_over_own_set(
+                        statement, ctx, quorum_id=party,
+                    )
                 signers, threshold, _mode = current_signer_set(party, ctx)
                 from entity_handlers.quorum import verify_k_of_n_signatures
 
@@ -407,41 +439,41 @@ def entitled_signers_for(ctx: HandlerContext, att: Entity) -> list[bytes]:
         # **references**; the reader resolves them and then looks for
         # signatures by the resolved keys. Returning the references kept
         # signatures nobody counts, so under `identity-resolved` a correctly
-        # signed `quorum:update` **never took effect** — the signature ended
-        # with the request and the walk found none. See
+        # signed `quorum:update` **never took effect**. See
         # :func:`~entity_handlers.quorum.resolve_member_set` for why no wire
         # row at any seat can see this.
-        supersedes = _normalize_hash(data.get("supersedes"))
-        if supersedes is not None:
-            previous = ctx.emit_pathway.content_store.get(supersedes)
-            if previous is not None:
-                prev_props = previous.data.get("properties") or {}
-                raw = (
-                    prev_props.get("signers")
-                    or prev_props.get("new_signers")
-                    or []
-                )
-                members = [
-                    h for h in (_normalize_hash(x) for x in raw) if h is not None
-                ]
-                if members:
-                    return _resolved_by_quorum_mode(ctx, attesting, members)
-        else:
-            # A first event is judged over the quorum entity's own set, which
-            # is NOT reached by the `current_signer_set` fallback below: that
-            # answer already reflects whatever the chain says, and the point of
-            # item 29 is that it must not.
-            quorum = ctx.emit_pathway.content_store.get(attesting)
-            if quorum is not None and quorum.type == "system/quorum":
-                raw = quorum.data.get("signers") or []
-                members = [
-                    h for h in (_normalize_hash(x) for x in raw) if h is not None
-                ]
-                if members:
-                    return [
-                        *_resolved_by_quorum_mode(ctx, attesting, members),
-                        attesting,
-                    ]
+        #
+        # ⭐ **ONE ANSWER, TWO READERS** (items 29a, 41, 42). The keeper and the
+        # verifier ask the same question — *which set is entitled to judge this
+        # event* — and this function used to answer it a second time, in its own
+        # words. Every divergence between the two copies was a defect that no
+        # row could see, because a keeper that keeps for the wrong set is a
+        # **silence**: the signature ends with the request and the walk, which
+        # verifies at read, finds none.
+        #
+        # ⛔ **Three of them were live here at once**, and each is now
+        # structurally impossible rather than fixed in two places:
+        #   - the predecessor and the quorum entity were read from the
+        #     **content store**, which is what a write *carries* (item 42);
+        #   - a first `quorum-publish` got the quorum entity's set instead of
+        #     `current_signer_set` (item 41, arch's §2a);
+        #   - a predecessor publish's `signers` were resolved a second time,
+        #     which empties every slot under `identity-resolved` (item 41).
+        from entity_handlers.quorum import judging_set_for_own_event
+
+        judging = judging_set_for_own_event(att, ctx, quorum_id=attesting)
+        if judging is None:
+            # ⚠ **Fail closed: keep NOTHING but the party itself.** The
+            # `current_signer_set` fallback below is wrong for a quorum's own
+            # event — item 29 exists precisely because the current set must not
+            # judge a statement that changes it — so an event whose entitled
+            # set cannot be determined from bound state keeps for nobody.
+            return [attesting]
+        members, _threshold, as_written = judging
+        if as_written:
+            # Item 41: already keys. Resolving them would empty every slot.
+            return [*members, attesting]
+        return [*_resolved_by_quorum_mode(ctx, attesting, members), attesting]
 
     # ⚠ **Whether `attesting` is a quorum is a question about the PARTY, not
     # about the statement's kind.** Scoping this to `quorum-publish` kept
@@ -522,6 +554,68 @@ def keep_entitled_signatures(
             )
             if outcome.ok:
                 break
+
+
+def keep_arriving_signatures(
+    ctx: HandlerContext,
+    bound_hashes: Iterable[bytes],
+    *,
+    included: Any = None,
+) -> None:
+    """The keeper on the **sync path** — companion items 22, 34 and 42 `[MUST]`.
+
+    > *"A synced statement's signatures are kept by the side that receives it.
+    > … the receiving extension, for each synced statement it relies on,
+    > obtains its entitled signers' signatures and identities (carried with the
+    > sync, or a `get` at the signer's invariant pointer on the peer it synced
+    > from) and keeps them."* (item 22)
+
+    ⛔ **This seat had NO keeper on the sync path, and the symptom was a
+    silence.** A `tree:merge` ingests its `source_envelope.included` into the
+    content store and binds what its snapshot names. A signature's home is
+    `/{signer_peer_id}/system/signature/{hex(target)}` — another peer's
+    namespace, which item 22 explicitly refuses to widen a sync surface into —
+    so a carried signature stayed content-store-only, and
+    :func:`signed_by_signer` reads this request's `included` and then **the
+    pointer**. A later reader carries nothing and finds nothing. So a correctly
+    signed `quorum-update` arriving by merge bound fine, counted for nothing,
+    and **the quorum never rotated.** Measured by
+    `test_quorum_keeper_selects_from_what_the_merge_binds`.
+
+    ⭐ **Called AFTER every binding of the write is applied, which is how item
+    42 holds here by construction.** *"The order in which one write binds its
+    bindings MUST NOT change what is kept."* Selection runs once, over the
+    whole bind set, so there is no partial state for it to observe — this seat
+    needs neither go's carried view nor rust's `entitled_signers_arriving`,
+    because `_handle_merge` has no suspension point between its bindings and
+    this call. **That property is the mechanism**, so a future `await` placed
+    between them breaks item 42 silently; `test_the_merge_keeper_runs_with_no
+    _suspension_point_before_it` is what holds it.
+
+    ⚠ **And it is why item 22's *"bound before kept"* is satisfied rather than
+    violated here.** Item 22 forbids binding first *because binding first makes
+    a statement reachable before it verifies* — a property about **readers**,
+    not about statement order within one write. No reader can observe this
+    peer's tree between the merge's bindings and its keeping, so nothing is
+    reachable-before-verified. The alternative reading (retain, keep, then
+    bind) is routed as a question rather than assumed.
+
+    ``bound_hashes`` is what the write **binds**. An entity it merely carries is
+    under no authority at this peer and brings no keeper (item 42).
+    """
+    store = ctx.emit_pathway.content_store
+    seen: set[bytes] = set()
+    for raw in bound_hashes:
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            continue
+        h = bytes(raw)
+        if h in seen:
+            continue
+        seen.add(h)
+        att = store.get(h)
+        if att is None or att.type != ATTESTATION_TYPE:
+            continue
+        keep_entitled_signatures(ctx, att, included=included)
 
 
 # =============================================================================
@@ -1368,6 +1462,7 @@ __all__ = [
     "is_self_revoked",
     "entitled_signers_for",
     "keep_entitled_signatures",
+    "keep_arriving_signatures",
     # Validators
     "verify_attestation_signature",
     "verify_specific_signer",

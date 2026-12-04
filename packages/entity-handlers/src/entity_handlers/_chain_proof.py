@@ -64,7 +64,55 @@ __all__ = [
     "persist_chain_proof",
     "release_chain_proof",
     "request_entity",
+    "retain_while_bound",
 ]
+
+#: Effect kinds whose reliance predicate is already installed on a pathway.
+#: Held on the pathway, not here: two peers in one process have two pathways
+#: and a module-level set would make the second one's predicate the first's.
+_RELIANCE_INSTALLED = "_bound_authority_reliance_kinds"
+
+
+def retain_while_bound(ctx: HandlerContext, kind: str) -> None:
+    """Declare that *kind*'s retentions last exactly while their authority is
+    **bound at the effect's path** — core C DRAFT 10 item 3c `[MUST]`.
+
+    > *"A retention ends when the authority it serves is no longer bound,
+    > however that happens: the operation that ends it (`unregister`, a policy
+    > entry's removal), a plain removal of the binding, or a write that replaces
+    > it (a `register` at the same pattern, a `configure` at the same key,
+    > §6.9a.1's canonicalization). The release follows the write that ends the
+    > binding, never precedes it."*
+
+    ⛔ **The core's own two retentions had NO end, and F199 is the cost.**
+    `register` and `configure` store the caller's chain (§6.5) and item 3c
+    counted it as *held*; `unregister` released its effect, and a policy
+    entry's removal released nothing at all. So *"every re-configure grew both
+    what the peer holds and the set of signatures `keep` accepts over it"*, and
+    a plain `tree:put` removal of a grant left the retention outliving its
+    authority indefinitely.
+
+    ⭐ **Three of item 3c's four endings are this one predicate**, because they
+    all end with *no binding at the path* and it is read at `keep` time: the
+    extension's own operation, a plain removal, and a `configure`-at-the-same-
+    key that the §6.9a.1 canonicalization moves. The fourth — a **replacement**
+    that keeps the binding and changes what it relies on — is
+    :meth:`Retentions.reset`, which `persist_chain_proof` calls after its
+    write, so *"a target that an authority still bound relies on stays held."*
+
+    Idempotent per pathway.
+    """
+    pathway = ctx.emit_pathway
+    installed = getattr(pathway, _RELIANCE_INSTALLED, None)
+    if installed is None:
+        installed = set()
+        setattr(pathway, _RELIANCE_INSTALLED, installed)
+    if kind in installed:
+        return
+    pathway.retentions.register_reliance(
+        kind, make_bound_authority_reliance(pathway),
+    )
+    installed.add(kind)
 
 
 def effect_at(ctx: HandlerContext, kind: str, path: str) -> Effect:

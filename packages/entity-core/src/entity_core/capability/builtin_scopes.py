@@ -195,6 +195,23 @@ _declare(
     "system/local-files", serves=True, own=[],
     reason="serves caller-directed paths under its configured root.",
 )
+_declare(
+    "system/quorum", serves=True, own=[],
+    reason="⭐ **`:update` and `:publish` bind at an event path the handler "
+           "DERIVES** — `system/quorum/{hex(q)}/event/{hex(att)}` (§7) — so "
+           "that path is touched in service of the caller's request and §6.8 "
+           "row 1 applies to it. Its entry used to read *\"pure over the "
+           "votes it is handed: it reaches no path\"*, which was true only "
+           "while nothing authorized the derived path: the handler compared "
+           "the resource target against it instead, and a caller cannot name "
+           "a path containing the hash of an attestation that does not exist "
+           "yet (SA-PY-102). ⛔ **With no declaration the serve bound is the "
+           "empty own grant, which admits nothing**, so the first build of "
+           "that authorization refused every wire `update` and `publish` "
+           "`403 capability_denied` — six rows of go's gate. rust hit the "
+           "same trap at the same item and declared the same bound. Its own "
+           "grant stays empty: the authority is the caller's.",
+)
 
 # --- the handlers that sub-dispatch, and therefore need authority -----------
 #
@@ -385,7 +402,10 @@ for _pattern, _why in (
     # list was true of ONE of its two hops. See its entry.
     # `system/network` is declared below, not here — it is the one built-in
     # at this seat that reads its own grant in BOTH of go's senses at once.
-    ("system/quorum", "pure over the votes it is handed: it reaches no path and dispatches nothing."),
+    # `system/quorum` is declared above, not here — its entry read *"pure
+    # over the votes it is handed: it reaches no path and dispatches
+    # nothing"*, which stopped being true when `:update` and `:publish`
+    # started authorizing the event path they derive. See its entry.
     ("system/substitute", "pure: it answers a `try`, it does not dispatch."),
 ):
     _declare(_pattern, own=[], reason=_why)

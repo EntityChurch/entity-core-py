@@ -10,6 +10,48 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **TWO FIXTURE HELPERS DIFFERED IN ONE WALL-CLOCK FIELD, SO WHENEVER THEY LANDED IN THE
+  SAME MILLISECOND THEY BUILT THE SAME ENTITY — AND THE ROW REPORTED A REPLACEMENT THAT DID
+  NOT RELEASE.**
+  *2026-11-03, `tests/integration/test_companion_draft13_quorum.py`. Enforcement point: the
+  fixtures now stamp `_FIXED_CREATED_AT` and `_FIXED_CREATED_AT - 500`, explicit and
+  different, with the reason in `_plain_caller`'s docstring.*
+  **`_delegated_caller`'s root link `L` and `_plain_caller`'s token both stamped
+  `int(time.time() * 1000) - 1_000` and differed in no other field.** Content addressing did
+  the rest: same hash, so the *plain* chain **was** `[L]`, so `L` stayed held, so the row read
+  *"item 3c: a replacement did not release"* — a convincing, specific, false defect.
+  ⛔ **It passed alone and failed in the full suite, which is this class's signature.** The
+  isolated run put the two calls in different milliseconds; a loaded suite put them in one.
+  *A fixture that derives an identity from the clock is a fixture whose identity is a race* —
+  and under content addressing "identity" means the hash, so the collision is total rather
+  than partial.
+  ⚠ **The remedy is not "add a nonce" but "make the two differ in the field under test".** The
+  row's subject is *does the new chain contain `L`*, so `L` and the plain token must differ by
+  construction, in a value the row names — not by whatever the clock happened to say.
+
+- ⭐⭐ **A ROW THAT CANNOT DISCRIMINATE MAY BE REPORTING A DEFECT RATHER THAN A PROPERTY, AND WE
+  RECORDED THE DEFECT AS A PROPERTY FOR A WHOLE ROUND.**
+  *2026-11-03, companion item 43 / arch's §2b. Enforcement point:
+  `test_companion_draft13_quorum.py::TestTheWalksVerifierDoesNotWalk::test_the_5_3_liveness_filter_now_fires_inside_a_quorum_chain`,
+  plus the superseding note in the DRAFT 12 module's docstring.*
+  **The DRAFT 12 cut declared `quorum_chain_of_three_walked_to_its_head` non-discriminating
+  here, and gave a precise mechanism**: `is_attestation_live(U2)` asks whether a live
+  *admissible* successor supersedes it, `default_admissible` is `verified_as_party`, that
+  re-entered `current_signer_set` for the walk in progress, and the `_VERIFYING` guard fell
+  back to the single-signature form against a **keyless** quorum. So no successor was ever
+  admissible, `U2` was never *not* live, and §5.3's filter could not fire inside a quorum walk
+  at all. We wrote that up as a limit of §5.3 and moved on.
+  ⛔ **It was a py defect.** `verified_as_party` judged a quorum's **own** event over
+  `current_signer_set`, which item 26 forbids — so `attestation:verify` and the walk gave two
+  answers for one chain. With item 26's branch in place nothing re-enters,
+  `is_attestation_live(U2)` is `False` on that exact chain, and the row discriminates. Arch
+  predicted it in one line: *"after the fix, this row should discriminate at py."*
+  ⭐ **The transferable tell: a re-entrancy guard that FIRES on a normal input is a defect
+  report.** The guard existed for a recursion item 26 says never needed to happen. *If a
+  correct answer requires a guard, suspect the call the guard is catching.* An honest
+  non-discrimination note is still worth writing — but it is a hypothesis about your own code,
+  and the next round should try to falsify it rather than cite it.
+
 - ⭐⭐ **A ROW THAT PASSES UNDER THE MUTATION IT NAMES IS NOT EVIDENCE — AND TWO OF THE SIX
   ROWS A SIBLING ASKED US TO RUN WERE THAT, FOR TWO DIFFERENT REASONS.**
   *2026-11-02, building companion DRAFT 12 (go's S-42). Enforcement point: the **last column**

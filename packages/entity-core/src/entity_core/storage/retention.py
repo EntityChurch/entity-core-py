@@ -197,6 +197,36 @@ class Retentions:
         for content_hash in wanted:
             self.retain(content_hash, effect)
 
+    def rename(self, old: Effect, new: Effect) -> None:
+        """*new* now retains everything *old* did, and *old* retains nothing —
+        **a binding that MOVED, not one that ended.**
+
+        Core C DRAFT 10 item 3c: *"§6.9a.1's canonicalization counts too"* as
+        an event that ends a retention — but go's reading of the same clause is
+        the one to build, because it is the one that keeps the authority
+        working: *"§6.9a.1 canonicalization moves the retention with the
+        entry."*
+
+        ⛔ **Without this the canonicalization is a silent revocation.** A
+        policy entry configured under a Base58 peer-id is rewritten at the hex
+        path on first match and the Base58 binding removed. The retention was
+        recorded at the Base58 path, so an end condition read as *"is anything
+        bound at this effect's path"* answers **no** — and the entry, which is
+        still there and still relies on its configurer's chain, loses it. The
+        authority did not end; its address changed.
+
+        ⚠ **Not `release` then `retain`**: a rename must not have a window in
+        which the hash is retained by nobody, because `is_retained` is read at
+        `keep` time and a concurrent read in that window answers `404
+        target_not_held` for a target that is held.
+        """
+        if old == new:
+            return
+        for effects in self._by_hash.values():
+            if old in effects:
+                effects.discard(old)
+                effects.add(new)
+
     def release(self, effect: Effect) -> None:
         """The end event: *effect* retains nothing any more.
 

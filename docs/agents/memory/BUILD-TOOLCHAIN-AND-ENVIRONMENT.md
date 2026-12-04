@@ -10,6 +10,16 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⚠ **THE `make test` NUMBER IN `AGENTS.md` GOES STALE SILENTLY, AND THE TWO MEASURED
+  INSTANCES ARE THE REASON THE RULE EXISTS.**
+  *Moved out of `AGENTS.md` 2026-11-03 to keep that file under its 30 KiB cap; the rule itself
+  stays there, because a newcomer needs it before their first change. Enforcement point: none
+  yet — this is the candidate for a check that compares the cited number against a fresh run.*
+  It read **`4758 @ 2026-09-17`** while the suite had grown by **664** tests, and
+  **`5725 @ 2026-10-20`** through the whole C/D item pass. **Re-measure in the same session as
+  anything that adds tests**, and cite the container number: a count nobody re-ran reads
+  exactly like a count that is current.
+
 - ⭐⭐ **A CHECK DERIVED FROM ONE INSTANCE ENCODES THAT INSTANCE'S SHAPE, NOT THE MECHANISM —
   AND THE TRUNCATED-uv-CACHE CHECK THEN REPORTED AN INTACT CACHE WHILE THE BUILD KEPT FAILING.**
   *2026-11-02, third instance of the truncated-`archive-v0` failure. Enforcement point:

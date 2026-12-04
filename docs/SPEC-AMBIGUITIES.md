@@ -31,6 +31,84 @@ deleting the thing.**
 
 ---
 
+## SA-PY-102 — `EXTENSION-QUORUM` §6 says a `:publish` resource target names *"the tree binding location"*, which for `:update` and `:publish` is a path containing the hash of the entity the handler has not authored yet
+
+**Status:** **filed 2026-11-03**, routed in `ROUTING-2026-11-03-a`. Built the cohort's way
+(the quorum's path, with the derived path checked as §6.8 row 1) after finding **rust had
+reached the same answer independently** at `ae2b669`.
+
+§6's *Path-as-resource (MUST)*:
+
+> *"All four handler operations follow path-as-resource per `ENTITY-CORE-PROTOCOL.md` §3.2.
+> **The operation's resource targets the tree binding location**; the params carry the
+> operation fields. Calling `system/quorum:create` (or `:update` / `:publish`) without a
+> resource MUST return `400 path_required`."*
+
+### The gap
+
+For `:create` the binding location is `system/quorum/{hex(quorum_id)}` and the `quorum_id`
+**is** the entity's own hash, so a caller can name it. For `:update` and `:publish` the binding
+location is §7's `system/quorum/{hex(q)}/event/{hex(att)}` — and `att` is the hash of the
+attestation **the handler is about to author**, from `properties` the handler assembles
+(merging `published_handle` and consumer `properties`), with whatever `not_before` /
+`expires_at` defaults it applies. **A caller can name that path only by reproducing the
+handler's construction byte for byte**, which is not a contract any text states and which no
+two implementations could be expected to agree on.
+
+So the sentence, read literally, describes a target that cannot be constructed — and the
+params already carry `quorum_id`, which is the only thing the operation needs to locate itself.
+
+### What every seat actually does, measured
+
+- **go** (`cmd/internal/validate/convergence_quorum_d13.go`, `publishOp`, read at `5978737`):
+  sends `qPath`, the **quorum's** path, for both `:update` and `:publish`.
+- **rust** (`extensions/quorum/src/handler.rs`, `event_binding`, at `ae2b669`): requires a
+  resource, **does not compare it**, derives the event path, and checks the caller's authority
+  over the derived path as §6.8 row 1 — exempting the peer acting as itself. Rust's own SDK
+  also sends the quorum's path.
+- **py**, before this round: compared the target against the derived event path, so **three of
+  go's DRAFT 13 rows answered `400`** for the only target a caller can build. The row that had
+  passed, `quorum_fork_answer_on_the_wire`, passed only because a fork refuses earlier.
+
+⛔ **And rust's failure was worse than a refusal**: rust bound the event *at*
+`resource.targets[0]`, so a `:publish` **replaced the quorum entity**, `is_quorum_id` turned
+false, and nothing verified as that quorum again. Two seats, two different wrong answers, one
+sentence.
+
+### What we did
+
+Matched rust. The resource target stays **required** (§6's `path_required` is untouched) and is
+no longer compared for `:update` / `:publish`; the event path is derived and the caller's
+authority over it is checked. ⚠ **Dropping the comparison alone would be a fail-open** — the
+dispatcher authorized the quorum's path and the write lands one segment below it, which
+dispatch never saw — so the §6.8 row 1 check is not optional and is pinned by its own row.
+
+### What upstream could rule
+
+1. **Say so in §6**: for `:update` and `:publish` the resource target is the **quorum's** path,
+   the event path is derived from §7, and the derived path is authorized as §6.8 row 1. Three
+   sentences, matches what all three seats now do, and changes no wire bytes.
+2. **Define the attestation's construction well enough to be reproduced** by a caller, and keep
+   the literal reading. Much larger: it fixes the default `not_before`, the properties merge
+   order and the ECF of every optional field into normative surface.
+3. **Drop the resource requirement for these two operations** and let `quorum_id` locate them.
+   Cheapest to implement and the one we would not choose: it removes the dispatch-time
+   authorization anchor entirely, and §6.8 row 1 then has nothing to narrow.
+
+**We would adopt (1) same-day** and have built it. (2) would make the event path a published
+contract, which is the opposite of what §7 reads like.
+
+### What makes this findable rather than a matter of taste
+
+The sentence has exactly one reading under which a conformant caller exists, and no seat
+implemented the other one *on purpose*: go's harness never drove `:publish` through the
+operation until DRAFT 13's rows, rust bound the wrong path, and we refused the right one.
+**A rule nobody could satisfy went three rounds without being contradicted**, because nothing
+exercised it.
+
+
+---
+
 ## SA-PY-101 — companion item 31 names `quorum_chain_forked` as an error but no code table defines it, so `quorum:verify` cannot refuse by name
 
 **Status:** ⭐ **RULED and ADOPTED, 2026-11-02** — companion **DRAFT 12 item 38**, in

@@ -190,6 +190,42 @@ def require_single_resource_target(
     return first, None
 
 
+def relative_under(
+    ctx: HandlerContext, target: str, prefix: str,
+) -> str | None:
+    """The remainder of ``target`` beneath **this peer's** ``prefix``, or
+    ``None`` when it does not name a path there.
+
+    ⛔ **Both sides go through `normalize_uri`, and that is the whole point of
+    the helper.** A resource target is equally validly spelled peer-relative
+    (`system/handler/x`), peer-qualified (`/{peer_id}/system/handler/x`) or as
+    an `entity://` URI — §3.6 and §5.2's `extract_peer` are about exactly that.
+    A site that tests `target.startswith("system/handler/")` therefore refuses
+    **two of the three spellings** of the same path.
+
+    ⚠ **Measured, by another seat's gate**: go's new C DRAFT 10 row addresses
+    `register` with `/{peer_id}/system/handler/test/c10/{ns}` — the ordinary
+    fully-qualified form its own harness builds for every delegated call — and
+    `register` and `unregister` both answered **`400 malformed_resource`**,
+    which reads as *"your target is not a handler pattern"* about a target that
+    is one. Nothing in this tree could see it: every local row spells the
+    target peer-relative, which is the spelling the inline test happens to
+    accept. *A prefix test on a path with three valid spellings is a one-in-
+    three check.*
+
+    Returns ``None`` for a target under another peer's namespace too; the
+    caller decides what that is (for `register`/`unregister` it is the same
+    `malformed_resource` as any other unusable subject, because the pattern
+    cannot be derived either way).
+    """
+    tree = ctx.emit_pathway.entity_tree
+    normalized = tree.normalize_uri(target)
+    base = tree.normalize_uri(prefix)
+    if not normalized.startswith(base):
+        return None
+    return normalized[len(base):]
+
+
 def refuse_an_emptied_resource(
     ctx: HandlerContext, what: str, *, result_type: str | None = None,
 ) -> dict[str, Any] | None:

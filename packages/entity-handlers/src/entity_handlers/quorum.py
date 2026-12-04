@@ -99,6 +99,18 @@ _OP_VERIFY = "verify"
 # be deterministic, side-effect free, and honor `as_of` when provided.
 ResolverFn = Callable[..., "bytes | list[bytes] | None"]
 
+#: A set entitled to judge one statement: ``(members, threshold, as_written)``.
+#:
+#: ``as_written`` is companion item 41: **the members are already keys and no
+#: reader resolves them again.** It is true for a `quorum-publish`'s `signers`
+#: (§3.3's own field type) and false for a `quorum-update`'s `new_signers` and
+#: for the quorum entity's own `signers`, which are member references.
+#:
+#: ⚠ **It is a member of the value and not a flag a caller passes**, because
+#: the two kinds reach :func:`_verifies_over` through five call sites and the
+#: cost of forgetting at one of them is a genuine signature refused.
+JudgingSet = tuple[list[bytes], int, bool]
+
 
 # =============================================================================
 # Hash / path helpers
@@ -379,6 +391,42 @@ def _resolve_quorum_entity(
     return entity
 
 
+def _resolve_quorum_event(
+    quorum_id: bytes, event_hash: bytes, ctx: HandlerContext,
+) -> Entity | None:
+    """One of ``quorum_id``'s own events, **from bound state**.
+
+    ⛔ **Companion item 42 `[MUST]`: *binds, not carries.*** This read used to
+    be `content_store.get(supersedes)`, and the content store is what a write
+    **carries** — a `tree:merge`'s `source_envelope.included` and an EXECUTE's
+    `envelope.included` both land there before anything binds. So a caller
+    could name a predecessor it never bound, whose `new_signers` are keys of
+    its own choosing, and **choose whose signatures a keeper keeps**: the
+    every-namespace write core C §2 item 3c rules out, reached through a field.
+    An entity the write carries and does not bind is under no authority at this
+    peer.
+    *(Measured here: `test_a_keeper_keeps_nothing_for_a_carried_unbound_predecessor`
+    was red before this read moved.)*
+
+    ⭐ **And *together with what the same write binds* needs no view at this
+    seat**, because `tree:merge` applies every binding before the keeper runs
+    (`entity_handlers.tree._handle_merge`): selection cannot observe a partial
+    bind set, so one write's bind order changes nothing kept, by construction
+    rather than by a carried view. §4.2's canonical event path is what makes
+    *is it bound* a direct read rather than a reverse scan.
+    """
+    full = ctx.emit_pathway.entity_tree.normalize_uri(
+        quorum_event_path(quorum_id, event_hash),
+    )
+    bound = ctx.emit_pathway.entity_tree.get(full)
+    if bound is None or bound != event_hash:
+        return None
+    entity = ctx.emit_pathway.content_store.get(bound)
+    if entity is None or entity.type != ATTESTATION_TYPE:
+        return None
+    return entity
+
+
 # =============================================================================
 # current_signer_set (§4.2)
 # =============================================================================
@@ -498,7 +546,7 @@ def resolutions_in_progress() -> frozenset[bytes]:
     return _RESOLVING.get()
 
 
-def _set_in_effect(event: Entity) -> tuple[list[bytes], int] | None:
+def _set_in_effect(event: Entity) -> JudgingSet | None:
     """The set a quorum's own event **puts in effect, read from its fields**.
 
     Companion item 29a: a `quorum-update`'s `new_signers`/`new_threshold`, a
@@ -511,13 +559,26 @@ def _set_in_effect(event: Entity) -> tuple[list[bytes], int] | None:
     counts. *A judge cannot depend on its own verdict*: item 26 followed §3.2's
     and §6.2's *"current"* instead of §4.2's *"the predecessor's signer set"*,
     and the recursion did not terminate.
+
+    ⭐ **The third member is item 41, and it is the whole of *a publish names
+    keys*.** A `quorum-update`'s `new_signers` are member **references**, which
+    a reader resolves through the quorum's mode; a `quorum-publish`'s `signers`
+    are *"the set `current_signer_set` returns at publication, resolved by the
+    quorum's mode"* — already keys. **No reader resolves a publish's `signers`
+    again** (item 41, which is item 39's *resolved once* for the one input that
+    arrives pre-resolved). Carrying the distinction in the value is why no
+    caller has to remember it: an identity-resolved controller hash resolves to
+    nothing, so a second resolution does not merely waste work, it empties the
+    slot and refuses a genuine signature.
     """
     props = event.data.get("properties") or {}
     kind = props.get("kind")
     if kind == KIND_QUORUM_UPDATE:
         raw, threshold = props.get("new_signers"), props.get("new_threshold")
+        as_written = False
     elif kind == KIND_QUORUM_PUBLISH:
         raw, threshold = props.get("signers"), props.get("threshold")
+        as_written = True
     else:
         return None
     if not isinstance(raw, list) or not isinstance(threshold, int) or threshold <= 0:
@@ -525,7 +586,7 @@ def _set_in_effect(event: Entity) -> tuple[list[bytes], int] | None:
     members = [h for h in (_normalize_hash(x) for x in raw) if h is not None]
     if not members:
         return None
-    return members, threshold
+    return members, threshold, as_written
 
 
 def _resolve_slots(
@@ -631,6 +692,14 @@ def resolve_member_set(
     Falls back to ``members`` unresolved when the mode has no registered
     resolver — the keeper's bound is *who*, and a mode nobody can resolve is
     not a reason to keep nothing at all.
+
+    ⛔ **It resolves NO PUBLISH, and that is item 41 rather than this
+    function's doing.** A publish's `signers` are keys, so a second resolution
+    empties every slot. The discrimination lives in
+    :func:`judging_set_for_own_event`'s `as_written` member, and the one caller
+    — `entity_handlers.attestation.entitled_signers_for` — consults this only
+    when that member is false. **Do not call this with a set read off a
+    `quorum-publish`.**
     """
     quorum = _resolve_quorum_entity(quorum_id, ctx)
     mode = (
@@ -709,7 +778,7 @@ def _in_effect(
 def _verifies_over(
     event: Entity,
     ctx: HandlerContext,
-    judging_set: tuple[list[bytes], int],
+    judging_set: JudgingSet,
     *,
     quorum_id: bytes,
     as_of: int | None,
@@ -723,8 +792,24 @@ def _verifies_over(
     resolves to nothing. That is why every identity-resolved row at this seat
     failed at its **signed control**: a genuine controller's statement was not
     valid as its group's.
+
+    ⭐ **And a set that is ALREADY keys is not resolved at all** — item 41's
+    `as_written`. §9.4's recovery anchor is the reason the rule exists: *"the
+    anchor needs no resolution mode, because it holds keys."* A publish exists
+    for a reader that holds the publish and not the chain, and resolving a
+    member needs that member's controller state, which such a reader does not
+    have — so an anchor that has to be resolved fails closed at every contact
+    that lacks it. **Also note there is no fail-closed arm on a missing
+    resolver here**: keys need none, and refusing for the absence of something
+    the input does not use is the interim DRAFT 13 withdraws.
     """
-    members, threshold = judging_set
+    members, threshold, as_written = judging_set
+    if as_written:
+        # One slot per key, verbatim. The nesting is `verify_k_of_n_signatures`'
+        # slot shape, so a key counts once and no slot resolves.
+        return verify_k_of_n_signatures(
+            event.compute_hash(), [[m] for m in members], threshold, ctx,
+        )
     quorum = _resolve_quorum_entity(quorum_id, ctx)
     mode = (
         (quorum.data.get("signer_resolution") or RESOLUTION_CONCRETE)
@@ -755,7 +840,7 @@ def _verified_head(
     quorum_id: bytes,
     ctx: HandlerContext,
     *,
-    base: tuple[list[bytes], int],
+    base: JudgingSet,
     as_of: int | None,
 ) -> Entity | None:
     """The head of the quorum's **verified** update chain, walked forward from
@@ -804,8 +889,23 @@ def _verified_head(
     events = [
         att for att in find_attestations_targeting(
             quorum_id,
+            # ⛔ **UPDATES ONLY, which is §4.2's own filter** — its pseudocode
+            # reads `kind == "quorum-update"` and nothing else. A publish is a
+            # *snapshot* of the set this walk computes, on a chain §3.3 calls
+            # *"independent of intervening `quorum-update` events"*; it changes
+            # no set.
+            #
+            # ⭐ **And item 41 makes it load-bearing rather than tidy.** A first
+            # publish is judged by `current_signer_set` at the reader's `as_of`.
+            # With publishes in this walk that judge is inside its own walk:
+            # the `_RESOLVING` guard raises `IdentityResolverCycle`, the judging
+            # set comes back `None`, and **every correctly signed first publish
+            # is refused.** A publish in the walk also made its already-resolved
+            # `signers` the walk's answer, which `_current_signer_set` then
+            # resolved a second time — item 39's failure, pinned here by the
+            # kind that cannot survive it.
             lambda a, _c: (a.data.get("properties") or {}).get("kind")
-            in (KIND_QUORUM_UPDATE, KIND_QUORUM_PUBLISH),
+            == KIND_QUORUM_UPDATE,
             ctx,
         )
         # Entitlement first (item 29b): a quorum's own event is a
@@ -948,13 +1048,16 @@ def _current_signer_set(
         members, threshold, mode = list(cached[0]), cached[1], cached[2]
     else:
         head = _verified_head(
-            quorum_id, ctx, base=(base_signers, base_threshold), as_of=as_of,
+            quorum_id, ctx, base=(base_signers, base_threshold, False),
+            as_of=as_of,
         )
-        if head is not None:
-            installed = _set_in_effect(head)
-            members, threshold = installed if installed else (base_signers, base_threshold)
-        else:
-            members, threshold = base_signers, base_threshold
+        installed = _set_in_effect(head) if head is not None else None
+        # The walk is updates only, so `as_written` is false at every head and
+        # the resolver below runs on member references, as item 27 requires.
+        members, threshold = (
+            (installed[0], installed[1]) if installed is not None
+            else (base_signers, base_threshold)
+        )
         if ext is not None and as_of is None:
             ext.cache_store(quorum_id, members, threshold, mode)
 
@@ -1109,16 +1212,35 @@ def process_quorum_attestation(
     if ext is not None:
         ext.invalidate(quorum_id)
 
-    judging = _judging_set_for(att, ctx, quorum_id=quorum_id)
+    judging = judging_set_for_own_event(att, ctx, quorum_id=quorum_id)
     if judging is None:
         return False
     return _verifies_over(att, ctx, judging, quorum_id=quorum_id, as_of=None)
 
 
-def _judging_set_for(
+def is_quorum_own_event(att: Entity, quorum_id: bytes) -> bool:
+    """Is ``att`` one of ``quorum_id``'s own events — an update or a publish?
+
+    A quorum's own event is a **self-attestation** (§3.2, §3.3): `attesting`
+    and `attested` are both the quorum. The pair is the entitlement test, and
+    it runs before any verifier (item 29b).
+    """
+    if att.type != ATTESTATION_TYPE:
+        return False
+    props = att.data.get("properties") or {}
+    if props.get("kind") not in (KIND_QUORUM_UPDATE, KIND_QUORUM_PUBLISH):
+        return False
+    return (
+        _normalize_hash(att.data.get("attesting")) == quorum_id
+        and _normalize_hash(att.data.get("attested")) == quorum_id
+    )
+
+
+def judging_set_for_own_event(
     att: Entity, ctx: HandlerContext, *, quorum_id: bytes,
-) -> tuple[list[bytes], int] | None:
-    """The set entitled to judge ``att``, per companion item 29a.
+    as_of: int | None = None,
+) -> JudgingSet | None:
+    """The set entitled to judge ``att``, per companion items 29a and 41.
 
     > *"A successor of update U is judged over U's `new_signers`/`new_threshold`
     > … A first update is judged over the quorum entity."*
@@ -1128,15 +1250,63 @@ def _judging_set_for(
     are **replaced** by this, which is what §4.2's *"validated against the
     predecessor's signer set"* already said. Following the other two is what
     made item 26 recurse: the judge depended on its own verdict.
+
+    ⭐ **A first PUBLISH is the one exception, and item 41 is where it comes
+    from.** *"A first publish is not a statement about one of the quorum's own
+    events: it is judged by item 26's other branch, `current_signer_set` at the
+    reader's `as_of`, which §3.3 calls 'the current quorum constituents.'"*
+    Item 29's *"a first `quorum-update` is judged over the quorum entity's own
+    `signers`"* names **updates only** — and this function gave every
+    no-`supersedes` statement the entity's set, so **once a quorum had been
+    updated, `attestation:verify` refused every correctly signed first
+    publish** (arch's §2a, found by reading py's source for DRAFT 13). It fails
+    closed, which is why no row caught it.
+
+    ⚠ **The return is item 41's triple**, so a publish's `signers` reach
+    :func:`_verifies_over` marked *as written* and are not resolved a second
+    time. `current_signer_set`'s answer is already resolved, so a first
+    publish's judging set is `as_written` too.
+
+    ⚠ **This is one function and not two on purpose.** It is both *"who may
+    judge this"* (the verifier's question) and *"whose signatures may be kept"*
+    (the keeper's, companion item 34) — and the keeper that answered the second
+    separately is how a resolved/unresolved mismatch survived for rounds. One
+    answer, two readers: `entity_handlers.attestation.entitled_signers_for`
+    and :func:`process_quorum_attestation`.
     """
+    if not is_quorum_own_event(att, quorum_id):
+        return None
     supersedes = _normalize_hash(att.data.get("supersedes"))
     if supersedes is not None:
-        prev = ctx.emit_pathway.content_store.get(supersedes)
-        if prev is None or prev.type != ATTESTATION_TYPE:
+        # Item 42: from **bound state**, never from what the write carries.
+        prev = _resolve_quorum_event(quorum_id, supersedes, ctx)
+        if prev is None:
             return None
         if _normalize_hash(prev.data.get("attesting")) != quorum_id:
             return None  # entitlement: not this quorum's event
         return _set_in_effect(prev)
+
+    props = att.data.get("properties") or {}
+    if props.get("kind") == KIND_QUORUM_PUBLISH:
+        # Item 41: the current set, resolved — and the walk that computes it is
+        # updates only, so this does not re-enter itself.
+        try:
+            members, threshold, _mode = current_signer_set(
+                quorum_id, ctx, as_of=as_of,
+            )
+        except (
+            IdentityResolverCycle,
+            IdentityResolverMaxDepthExceeded,
+            QuorumChainForked,
+            QuorumResolverUnavailable,
+            LookupError,
+            ValueError,
+        ):
+            return None
+        if not members or threshold <= 0:
+            return None
+        return members, threshold, True
+
     quorum = _resolve_quorum_entity(quorum_id, ctx)
     if quorum is None:
         return None
@@ -1147,14 +1317,52 @@ def _judging_set_for(
     threshold = quorum.data.get("threshold")
     if not members or not isinstance(threshold, int) or threshold <= 0:
         return None
-    return members, threshold
+    return members, threshold, False
+
+
+def verifies_over_own_set(
+    att: Entity, ctx: HandlerContext, *, quorum_id: bytes,
+    as_of: int | None = None,
+) -> bool:
+    """Is ``att``, one of ``quorum_id``'s own events, verified over the set
+    item 26 entitles — **without walking**?
+
+    Companion item 43 (informative; the rule is item 26's): *"That verifier
+    judges a successor of one of the quorum's own events over the set that
+    event puts in effect, read from its fields (item 29), and never calls
+    `current_signer_set`. So the predicate answers the same inside the walk and
+    outside it. A verifier that judges such a successor over
+    `current_signer_set` does not conform to item 26."*
+
+    ⛔ **This exists because `attestation.verified_as_party` did exactly that**,
+    so `attestation:verify` of a quorum's own event and the walk gave **two
+    answers for one chain** (arch's §2b). It is also why
+    `quorum_chain_of_three_walked_to_its_head` could not discriminate here: the
+    re-entry the DRAFT 12 module records was this verifier going back into the
+    walk, and `_VERIFYING`'s fallback then judged a quorum — which holds no key
+    — by the single-signature form, so no successor was ever admissible.
+    """
+    judging = judging_set_for_own_event(
+        att, ctx, quorum_id=quorum_id, as_of=as_of,
+    )
+    if judging is None:
+        return False
+    return _verifies_over(att, ctx, judging, quorum_id=quorum_id, as_of=as_of)
 
 
 def _require_path_matches(
     ctx: HandlerContext, expected_path: str,
 ) -> dict[str, Any] | None:
-    """Per SI-7/SI-22: substrate ops MUST receive a resource target
-    matching the canonical path. Returns an error response or None."""
+    """Per SI-7/SI-22: a substrate quorum op MUST receive a resource target,
+    and for `:create` that target IS the binding location. Returns an error
+    response or None.
+
+    §6's *Path-as-resource*: *"The operation's resource targets the tree
+    binding location."* For `:create` the caller can compute that path — it is
+    `system/quorum/{hex(quorum_id)}` and the `quorum_id` is the entity's own
+    hash — so comparing is both possible and right. For `:update` and
+    `:publish` it is not: see :func:`_authorize_event_binding`.
+    """
     rt, _err = _require_single_resource_target(
         ctx, "substrate quorum op requires a resource target (V7 §3.2)",
     )
@@ -1164,8 +1372,85 @@ def _require_path_matches(
     ep_norm = ctx.emit_pathway.entity_tree.normalize_uri(expected_path)
     if rt_norm != ep_norm:
         return _error(
-            400, "resource_target_mismatch",
+            400, "invalid_request",
             f"resource target {rt!r} does not match canonical path {expected_path!r}",
+        )
+    return None
+
+
+def _authorize_event_binding(
+    ctx: HandlerContext, event_path: str, *, operation: str,
+) -> dict[str, Any] | None:
+    """`:update` and `:publish` bind at a path the HANDLER derives, so the
+    resource target is required and **not compared**, and the caller's
+    authority over the derived path is checked here instead.
+
+    ⛔ **Comparing it refused every wire `publish`, and the cohort's answer is
+    rust's.** §6.3's event binds at `system/quorum/{hex(q)}/event/{hex(att)}`
+    (§7) — a path that contains **the hash of the attestation the handler is
+    about to author**. A caller can only name it by reproducing
+    `make_attestation` byte for byte, defaults included; go's validator and
+    rust's own SDK both name the **quorum's** path, and that is the form the
+    operation's own `params` already carry a `quorum_id` for. So three of go's
+    DRAFT 13 rows answered `400` here for a target that is the only one a
+    caller can construct, and the row that had passed —
+    `quorum_fork_answer_on_the_wire` — passed only because a fork refuses
+    before this check.
+
+    ⚠ **Dropping the comparison without this check would be a fail-open**, and
+    that is the whole reason this function exists rather than a deleted line.
+    The dispatcher authorized `resource.targets`, which is the quorum's path;
+    the write lands at the event path, which **dispatch never saw**. §6.8 row 1
+    is the rule for a path a handler is about to touch in service of a
+    caller's request, and :meth:`HandlerContext.check_caller_permission` is its
+    site. Without it a caller authorized for `system/quorum/{q}` alone would
+    cause a write one segment below it.
+
+    ⭐ **rust reached the same answer independently, and theirs was worse than
+    a refusal**: rust bound the event *at* `resource.targets[0]`, so the event
+    **replaced the quorum entity**, `is_quorum_id` turned false, and nothing
+    verified as Q again. Same two rows found it. ⚠ **And rust then had to
+    declare a serve bound on the quorum handler**, because with none its §6.8
+    ceiling is the empty own grant and row 1 admits nothing — their first build
+    refused every wire `update` and `publish`. That trap is not reachable here
+    (§6.2's default self-grant is `/*/*`), which is a difference in the two
+    substrates and not in the rule.
+
+    ⚠ **The peer acting as ITSELF is exempt, which is rust's `peer_root` and
+    S-15's *"not at a caller's request"*.** §6.8 row 1 is about *"a path the
+    handler is about to touch in service of the CALLER's request"*; startup,
+    local configuration and an in-process sub-dispatch present no capability,
+    and there is no caller whose authority could be the bound. The test is the
+    same one `register` and `configure` use for S-15 — *is there a presented
+    `grants` list* — so the three sites cannot drift. ⛔ **Without it this
+    check refuses every in-process `update` and `publish`**, which is how
+    rust's first build read, and the refusal would be `403 capability_denied`
+    with no caller to deny.
+    """
+    caller = ctx.caller_capability
+    caller_data = (
+        caller.get("data") if isinstance(caller, dict) and isinstance(
+            caller.get("data"), dict,
+        ) else caller
+    )
+    at_a_callers_request = isinstance(caller_data, dict) and isinstance(
+        caller_data.get("grants"), list,
+    )
+    if not at_a_callers_request:
+        return None
+    # ⚠ **The OPERATION the caller invoked, not `"put"`.** §6.3's dimension-2
+    # check is against the operation the caller's grant names — `publish` or
+    # `update` — and a quorum grant has no reason to name `put`. Asking for
+    # `put` refused go's gate at `403 capability_denied` on three rows and on
+    # two other rows' fixtures, which is the same shape as the `400` it
+    # replaced: *a check on the right path with the wrong verb*. rust passes
+    # `ctx.operation` at the same site.
+    if not ctx.check_caller_permission(operation, event_path):
+        return _error(
+            403, "capability_denied",
+            f"the caller's capability does not cover the event binding at "
+            f"{event_path!r}, which this operation derives rather than taking "
+            f"from the resource target (§6.8 row 1)",
         )
     return None
 
@@ -1183,20 +1468,20 @@ async def _handle_create(
 
     raw_signers = data.get("signers")
     if not isinstance(raw_signers, list) or not raw_signers:
-        return _error(400, "invalid_params", "signers must be a non-empty list")
+        return _error(400, "invalid_request", "signers must be a non-empty list")
     signers: list[bytes] = []
     for s in raw_signers:
         norm = _normalize_hash(s)
         if norm is None:
-            return _error(400, "invalid_params", "signers must be hashes")
+            return _error(400, "invalid_request", "signers must be hashes")
         signers.append(norm)
 
     threshold = data.get("threshold")
     if not isinstance(threshold, int) or threshold <= 0:
-        return _error(400, "invalid_params", "threshold must be a positive integer")
+        return _error(400, "invalid_request", "threshold must be a positive integer")
     if threshold > len(signers):
         return _error(
-            400, "invalid_params",
+            400, "invalid_request",
             "threshold must not exceed number of signers",
         )
 
@@ -1234,26 +1519,26 @@ async def _handle_update(
     data = _params_data(params)
     quorum_id = _normalize_hash(data.get("quorum_id"))
     if quorum_id is None:
-        return _error(400, "invalid_params", "quorum_id is required")
+        return _error(400, "invalid_request", "quorum_id is required")
     if _resolve_quorum_entity(quorum_id, ctx) is None:
         return _error(404, "quorum_not_found", "quorum entity not bound at canonical path")
 
     raw_new = data.get("new_signers")
     if not isinstance(raw_new, list) or not raw_new:
-        return _error(400, "invalid_params", "new_signers must be a non-empty list")
+        return _error(400, "invalid_request", "new_signers must be a non-empty list")
     new_signers: list[bytes] = []
     for s in raw_new:
         norm = _normalize_hash(s)
         if norm is None:
-            return _error(400, "invalid_params", "new_signers must be hashes")
+            return _error(400, "invalid_request", "new_signers must be hashes")
         new_signers.append(norm)
 
     new_threshold = data.get("new_threshold")
     if not isinstance(new_threshold, int) or new_threshold <= 0:
-        return _error(400, "invalid_params", "new_threshold must be positive integer")
+        return _error(400, "invalid_request", "new_threshold must be positive integer")
     if new_threshold > len(new_signers):
         return _error(
-            400, "invalid_params",
+            400, "invalid_request",
             "new_threshold must not exceed number of new_signers",
         )
 
@@ -1270,7 +1555,15 @@ async def _handle_update(
     att_hash = att.compute_hash()
     path = quorum_event_path(quorum_id, att_hash)
 
-    err = _require_path_matches(ctx, path)
+    # The event path is DERIVED, so the resource target is required and not
+    # compared; the caller's authority over the derived path is what is
+    # checked. See :func:`_authorize_event_binding`.
+    _rt, rt_err = _require_single_resource_target(
+        ctx, "substrate quorum op requires a resource target (V7 §3.2)",
+    )
+    if rt_err is not None:
+        return rt_err
+    err = _authorize_event_binding(ctx, path, operation=_OP_UPDATE)
     if err is not None:
         return err
 
@@ -1316,28 +1609,51 @@ async def _handle_publish(
     data = _params_data(params)
     quorum_id = _normalize_hash(data.get("quorum_id"))
     if quorum_id is None:
-        return _error(400, "invalid_params", "quorum_id is required")
+        return _error(400, "invalid_request", "quorum_id is required")
     if _resolve_quorum_entity(quorum_id, ctx) is None:
         return _error(404, "quorum_not_found", "quorum entity not bound at canonical path")
 
     raw_signers = data.get("signers")
     if not isinstance(raw_signers, list) or not raw_signers:
-        return _error(400, "invalid_params", "signers must be a non-empty list")
+        return _error(400, "invalid_request", "signers must be a non-empty list")
     signers: list[bytes] = []
     for s in raw_signers:
         norm = _normalize_hash(s)
         if norm is None:
-            return _error(400, "invalid_params", "signers must be hashes")
+            return _error(400, "invalid_request", "signers must be hashes")
         signers.append(norm)
 
     threshold = data.get("threshold")
     if not isinstance(threshold, int) or threshold <= 0:
-        return _error(400, "invalid_params", "threshold must be positive integer")
+        return _error(400, "invalid_request", "threshold must be positive integer")
 
     supersedes = _normalize_hash(data.get("supersedes")) if data.get("supersedes") is not None else None
 
     if supersedes is None:
-        # Initial publish: signers/threshold MUST match current_signer_set.
+        # ⭐ **The initial publish compares with `current_signer_set`'s
+        # resolved answer, AS A SET, with an equal threshold** — companion
+        # item 41 `[MUST]`. *"Order and repetition carry nothing, because
+        # K-of-N counts each signer once (§4.1)."* This seat compared sets
+        # already, which arch's §4 column reads as *check*; go's
+        # `signerSetsEqual` was ordered and refused a permutation of the same
+        # set, which is the rework item 41 asks of go.
+        #
+        # ⛔ **And the MISMATCH's code moved, with every other 400 this
+        # handler emits** — item 38: *"Every other refusal QUORUM's operations
+        # answer carries its status's default code (core §3.3, default-code
+        # force), until a row is added here."* QUORUM's §6.6 table has exactly
+        # one row, `409 quorum_chain_forked`, and §5.3.1 names
+        # `quorum_resolver_unavailable`. Everything else at 400 — twelve
+        # `invalid_params`, `publish_mismatch`, `current_signer_set_failed`,
+        # `resource_target_mismatch`, `quorum_invalid` — was an **undefined
+        # spelling**, which §3.3 makes non-conformant.
+        #
+        # ⚠ **Moving `publish_mismatch` alone would NOT have satisfied it**,
+        # and that is the sentence to carry: *"the unit of conformance is the
+        # code slot — the set of `code` values an implementation emits at a
+        # given status — and never a single spelling, so retiring one synonym
+        # while a second remains in the same slot does not satisfy it."* Arch's
+        # §4 asked for the one spelling; the rule asks for the slot.
         try:
             current_signers, current_threshold, _ = current_signer_set(
                 quorum_id, ctx,
@@ -1371,13 +1687,13 @@ async def _handle_publish(
                 available_modes=e.available_modes,
             )
         except (LookupError, ValueError) as e:
-            return _error(400, "current_signer_set_failed", str(e))
+            return _error(400, "invalid_request", str(e))
         if (
             current_threshold != threshold
             or set(current_signers) != set(signers)
         ):
             return _error(
-                400, "publish_mismatch",
+                400, "invalid_request",
                 "initial publish signers/threshold must match current_signer_set",
             )
 
@@ -1404,7 +1720,15 @@ async def _handle_publish(
     att_hash = att.compute_hash()
     path = quorum_event_path(quorum_id, att_hash)
 
-    err = _require_path_matches(ctx, path)
+    # The event path is DERIVED, so the resource target is required and not
+    # compared; the caller's authority over the derived path is what is
+    # checked. See :func:`_authorize_event_binding`.
+    _rt, rt_err = _require_single_resource_target(
+        ctx, "substrate quorum op requires a resource target (V7 §3.2)",
+    )
+    if rt_err is not None:
+        return rt_err
+    err = _authorize_event_binding(ctx, path, operation=_OP_PUBLISH)
     if err is not None:
         return err
 
@@ -1451,7 +1775,7 @@ async def _handle_verify(
     entity_hash = _normalize_hash(data.get("entity_hash"))
     quorum_id = _normalize_hash(data.get("quorum_id"))
     if entity_hash is None or quorum_id is None:
-        return _error(400, "invalid_params", "entity_hash and quorum_id are required")
+        return _error(400, "invalid_request", "entity_hash and quorum_id are required")
 
     try:
         signers, threshold, _mode = current_signer_set(quorum_id, ctx)
@@ -1508,7 +1832,7 @@ async def _handle_verify(
     except LookupError as e:
         return _error(404, "quorum_not_found", str(e))
     except ValueError as e:
-        return _error(400, "quorum_invalid", str(e))
+        return _error(400, "invalid_request", str(e))
 
     # ⛔ **`signers` is already resolved — the resolver MUST NOT be passed
     # again.** Doing both resolved every member twice, and under
@@ -1566,6 +1890,7 @@ __all__ = [
     "KIND_QUORUM_PUBLISH",
     "RESOLUTION_CONCRETE",
     "ResolverFn",
+    "JudgingSet",
     # Path helpers
     "encode_hash_segment",
     "quorum_entity_path",
@@ -1585,6 +1910,11 @@ __all__ = [
     "resolutions_in_progress",
     "verify_k_of_n_signatures",
     "process_quorum_attestation",
+    # Items 29a, 41 and 43 — one answer to *"who may judge this event"*, read
+    # by the verifier and by the keeper alike.
+    "is_quorum_own_event",
+    "judging_set_for_own_event",
+    "verifies_over_own_set",
     # Handler
     "quorum_handler",
 ]

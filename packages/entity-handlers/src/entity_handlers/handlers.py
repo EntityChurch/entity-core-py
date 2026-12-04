@@ -24,9 +24,10 @@ from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
     release_chain_proof,
+    retain_while_bound,
 )
 from entity_handlers._common import error_response as _error
-from entity_handlers._common import require_single_resource_target
+from entity_handlers._common import relative_under, require_single_resource_target
 
 
 def _grants_subset(
@@ -170,10 +171,19 @@ async def _handle_register(
     if resource_error is not None:
         return resource_error
     assert handler_path is not None
-    if not handler_path.startswith("system/handler/"):
+    # ⛔ **Through `relative_under`, because a resource target has THREE valid
+    # spellings and the inline `startswith` accepted one of them.** go's C
+    # DRAFT 10 row addresses this verb with `/{peer_id}/system/handler/…`,
+    # which is what its harness builds for every delegated call, and both
+    # verbs answered `400 malformed_resource` — *"that is not a handler
+    # pattern"* about a target that is one. Every local row spells the target
+    # peer-relative, so nothing here could see it.
+    derived = relative_under(ctx, handler_path, "system/handler/")
+    if derived is None:
         return _error(400, "malformed_resource",
-                      "register resource must be system/handler/{pattern}")
-    derived_pattern = handler_path[len("system/handler/"):]
+                      "register resource must be system/handler/{pattern} at "
+                      "this peer, in any of §3.6's spellings")
+    derived_pattern = derived
     if not derived_pattern:
         return _error(400, "malformed_resource",
                       "register resource missing pattern after system/handler/")
@@ -433,15 +443,6 @@ async def _handle_register(
             )
         )
     grant_path = f"system/capability/grants/{storage_pattern}"
-    if at_a_callers_request:
-        # S-15: *"the token's chain is persisted so the reader can answer
-        # after the request."* Before the grant is bound, so a partial write
-        # cannot leave a grant whose parent is unreadable.
-        #
-        # The retention is named by the grant it is for (companion item 20),
-        # and `unregister` releases it: *"an extension that declares a
-        # retention names the event that ends it."*
-        keep_callers_chain(ctx, effect_at(ctx, "handler-grant", grant_path))
 
     emit_ctx = EmitContext.bootstrap()
     ep = ctx.emit_pathway
@@ -468,6 +469,31 @@ async def _handle_register(
             grant_signature_path(grant_entity.compute_hash()),
             signature_entity, emit_ctx,
         )
+
+    if at_a_callers_request:
+        # S-15: *"the token's chain is persisted so the reader can answer
+        # after the request."* The retention is named by the grant it is for
+        # (companion item 20).
+        #
+        # ⭐ **AFTER the grant is bound, and that move is core C DRAFT 10 item
+        # 3c.** *"A retention ends when the authority it serves is no longer
+        # bound … The release follows the write that ends the binding, never
+        # precedes it."* The ending condition is now read at `keep` time
+        # through `retain_while_bound`, so this call must run with the grant
+        # already at `grant_path` — a keep taken before the binding would find
+        # its own link *not held*, `keep_signature` would answer `404
+        # target_not_held`, and the chain's signatures would be stored nowhere
+        # while the write reported success.
+        #
+        # ⚠ **The ordering comment this replaces argued the other way** —
+        # *"before the grant is bound, so a partial write cannot leave a grant
+        # whose parent is unreadable"* — and the concern does not survive
+        # inspection: the emits above are synchronous and in-process, so the
+        # window it protects against does not exist, and `persist_chain_proof`
+        # adds before it drops (`reset` last) precisely so a failed write
+        # leaves the bound authority holding what it held.
+        retain_while_bound(ctx, "handler-grant")
+        keep_callers_chain(ctx, effect_at(ctx, "handler-grant", grant_path))
     # 4) Type definitions (optional)
     types_map = params_data.get("types") or {}
     if isinstance(types_map, dict):
@@ -540,10 +566,19 @@ async def _handle_unregister(
     if resource_error is not None:
         return resource_error
     assert handler_path is not None
-    if not handler_path.startswith("system/handler/"):
+    # ⛔ **Through `relative_under`, because a resource target has THREE valid
+    # spellings and the inline `startswith` accepted one of them.** go's C
+    # DRAFT 10 row addresses this verb with `/{peer_id}/system/handler/…`,
+    # which is what its harness builds for every delegated call, and both
+    # verbs answered `400 malformed_resource` — *"that is not a handler
+    # pattern"* about a target that is one. Every local row spells the target
+    # peer-relative, so nothing here could see it.
+    derived = relative_under(ctx, handler_path, "system/handler/")
+    if derived is None:
         return _error(400, "malformed_resource",
-                      "unregister resource must be system/handler/{pattern}")
-    pattern = handler_path[len("system/handler/"):]
+                      "unregister resource must be system/handler/{pattern} at "
+                      "this peer, in any of §3.6's spellings")
+    pattern = derived
     if not pattern:
         return _error(400, "malformed_resource",
                       "unregister resource missing pattern after system/handler/")

@@ -1112,7 +1112,11 @@ class TestPublishHandler:
             ctx.handler,
         ))
         assert result["status"] == 400
-        assert result["result"]["data"]["code"] == "publish_mismatch"
+        # Companion item 38: `publish_mismatch` is in no code set, so this is
+        # 400's default. QUORUM's §6.6 table has one row (`409
+        # quorum_chain_forked`) and §5.3.1 names `quorum_resolver_unavailable`;
+        # every other QUORUM 400 carries the default spelling.
+        assert result["result"]["data"]["code"] == "invalid_request"
 
     def test_publish_initial_ok_when_matches_current(self):
         ctx = _make_ctx()

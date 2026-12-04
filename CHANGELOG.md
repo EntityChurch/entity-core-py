@@ -39,14 +39,87 @@ for added surface or a breaking change, and the patch for fixes.
 
 _Protocol: Entity Core Protocol 0.8.3 (through revision `0.8.3.29`, plus the post-`0.8.3.29`
 DRAFT 3 amendment — D-15, D-16, **D-17** as amended, F160 items 3 and 6, F163, F164, **F167,
-F170, F171** — the post-`0.8.3.30` C line and its signature companion through **DRAFT 12**
-(items 1–40), arch's **F200** `tree:put` ordering, and `EXTENSION-RELAY` **1.8**; wire
-identifier `entity-core/1.0`, V7 §8.4)._
+F170, F171** — the post-`0.8.3.30` **C DRAFT 10** and **D DRAFT 3** lines and the signature
+companion through **DRAFT 13** (items 1–43), and `EXTENSION-RELAY` **1.8**; wire identifier
+`entity-core/1.0`, V7 §8.4)._
+
+> ⚠ **F200 is no longer named here, and that is a withdrawal rather than an omission.** Arch
+> ruled F200's *"After admission"* reading **wrong** on 2026-11-03 and replaced it with core
+> D DRAFT 3's full order — path check, admission, precondition, binding test. A changelog line
+> citing a withdrawn ruling as a level this build targets is a false claim about the build.
 
 > ⚠ This line read *"through revision `0.8.3.18`"* while `dev` had absorbed the line through
 > `0.8.3.29` across eleven rounds. Corrected rather than carried: per [ADR-0002] the targeted
 > spec level is the one thing this file has to state exactly, and a `Protocol:` line eleven
 > revisions behind the build is the failure mode the out-of-band convention exists to prevent.
+
+**A publish names keys, a keeper selects from what the write binds, and a core retention ends
+— the signature companion's DRAFT 13 (items 41–43), core C DRAFT 10 item 3c and D DRAFT 3:**
+
+- ⛔ **A correctly signed `quorum-update` arriving by `tree:merge` bound, counted for nothing,
+  and the quorum never rotated — there was no keeper on the sync path at all** (items 22, 34).
+  A signature's only home is `/{signer_peer_id}/system/signature/{hex(target)}`, another
+  peer's namespace, which the rule explicitly refuses to widen a sync surface into. A merge
+  ingests its `source_envelope.included` into the content store and binds what its snapshot
+  names, so a carried signature stayed content-store-only — and a reader consults this
+  request's `included` and then the pointer, never the store. The next read carried nothing
+  and found nothing. **`tree:merge` now keeps each synced statement's entitled signatures,
+  after applying every binding**, so one write's bind order cannot change what is kept.
+- ⛔ **A caller could choose whose signatures a keeper keeps, by carrying a predecessor it
+  never bound** (item 42). Both the keeper and the verifier read a quorum's predecessor and
+  its quorum entity from the **content store** — which is what a request *carries*, not what
+  it binds. An entity a write carries and does not bind is under no authority at the peer, so
+  selecting from it reached the every-namespace write the core rules out, through a field
+  rather than through a path. Both now read bound state at the canonical path, and the
+  keeper's and the verifier's answers are **one function** instead of two copies.
+- ⛔ **Once a quorum had been updated, every correctly signed first `quorum-publish` was
+  refused** (item 41). A statement with no `supersedes` was judged over the quorum **entity's**
+  original set; that rule names *updates* only. A first publish is about none of the quorum's
+  own events, so it is judged by the current signer set. It failed closed, which is why
+  nothing saw it.
+- **A `quorum-publish` names keys, and no reader resolves them again** (item 41). A publish's
+  `signers` are the set the resolver returned at publication, so resolving them a second time
+  empties every slot under a resolution mode and refuses a genuine signature. The judging set
+  now carries whether its members are keys or references. **The recovery anchor needs no
+  resolution mode, because it holds keys** — already true here, and now pinned by a row.
+  A publish also leaves the signer-set walk entirely, which that walk's own `kind` filter
+  already said: with publishes in it, *"a first publish is judged by the current set"* is
+  circular and refuses every first publish.
+- ⛔ **A quorum's own event verified differently through the generic verifier than through the
+  walk** (item 43). The verifier judged every statement of a quorum party over the *current*
+  signer set, including the quorum's own updates — which is the set such an event installs, so
+  a quorum authorised its own replacement. It also meant the liveness filter could never fire
+  inside a quorum chain, because the verifier re-entered the walk it was being asked about and
+  fell back to a single-signature form against a party that holds no key. One chain, one
+  answer, and no re-entrancy.
+- ⛔ **Both of the core's own stored-authority retentions outlived the authority they served**
+  (core C DRAFT 10 item 3c). `register` and `configure` retain the caller's capability chain
+  so a later read can resolve what bounded the mint; `unregister` released its own, a policy
+  entry's removal released nothing, and a plain removal of a grant's binding released nothing
+  either — so every re-registration grew both what the peer holds and the set of signatures
+  `keep` accepts over it. **A retention now ends when its authority is no longer bound**,
+  however that happens, and the chain is kept *after* the write that establishes it.
+- **A policy entry's canonicalization moves its retention instead of ending it.** Rewriting a
+  Base58-keyed entry at its canonical hex path unbinds the old one — which, under an end
+  condition read at request time, silently revoked the chain of an entry that is still there
+  and still relies on it.
+- **`put` checks the path, then admission, then the precondition, then the binding** (core
+  D DRAFT 3). Unchanged here: this peer already checked in that order, and the row that pinned
+  it as a declared position on an unruled question is now the rule's row.
+- **`quorum:update` and `:publish` take the quorum's path as their resource target, derive the
+  event path, and authorize the derived path against the caller's capability.** Comparing the
+  target against the derived path refused every wire publish: that path contains the hash of
+  the attestation the handler is about to author, so a caller can only name it by reproducing
+  the handler's construction byte for byte. The target stays required. The quorum handler now
+  declares a serve bound, because a handler whose bound is its empty own grant serves no
+  caller-directed path at all.
+- **`register` and `unregister` accept every spelling of their resource target.** Both tested a
+  literal `system/handler/` prefix, which refuses the peer-qualified and `entity://` forms of
+  the same path.
+- **Every refusal the quorum handler answers at `400` carries that status's default code.**
+  The handler's `400` slot held five spellings no specification defines; the one named
+  normatively stays. The unit of conformance is the **slot**, so retiring a single synonym
+  would not have satisfied it.
 
 **A quorum's revocation of its own event is final, and a keeper that resolves nothing keeps
 nothing — the signature companion's DRAFT 12 (items 32–40) and `tree:put`'s admission order:**

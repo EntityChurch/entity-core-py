@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-02 · public: v0.8.0 (master)_
+_Updated: 2026-11-03 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-02 at `5853 passed, 81 skipped in 197.09s`, 0 failures.** The skips are
+measured 2026-11-03 at `5907 passed, 81 skipped in 143.05s`, 0 failures.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,170 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A keeper that never ran, a publish nobody could verify, and a retention we had written down as having no end (2026-11-03, DRAFT 13 · C 10 · D 3)
+
+**The signature companion's DRAFT 13 is built — items 41 through 43 — with core C DRAFT 10's
+item 3c and core D DRAFT 3.** Arch's per-seat table read four of our six as *check*; **three of
+those four were live defects here and one was a requirement we had never built at all.**
+
+### The one nobody had a row for: there was no keeper on the sync path
+
+⛔ **A correctly signed `quorum-update` arriving by `tree:merge` bound, counted for nothing,
+and the quorum never rotated.** A signature's only home is
+`/{signer_peer_id}/system/signature/{hex(target)}` — another peer's namespace, which item 22
+explicitly refuses to widen a sync surface into. `tree:merge` ingests its
+`source_envelope.included` into the **content store** and binds what its snapshot names, so a
+carried signature stayed content-store-only; a reader consults *this request's* `included` and
+then the **pointer**, never the store. The next read carries nothing and finds nothing.
+
+⛔ **And the row we had reported as *item 34 built* drives a different road.**
+`quorum_sync_keeper_keeps_for_the_resolved_set` is named for the sync path and dispatches a
+**creating operation**. That is the finding worth more than the fix: *a row named for a path
+it does not drive is worse than no row, because it answers the question nobody then asks
+again.* Ask what operation a row dispatches, not what it is called.
+
+⭐ **The mechanism is a third shape item 34 does not name, and it is the cheap one: apply every
+binding, then select.** Item 34 offers *a keeper before the bind commits* or *deliver out of
+readers' reach, keep, then bind*. Neither is needed if selection runs once over the complete
+bind set — and then **item 42's *"one write's bind order MUST NOT change what is kept"* holds
+by construction**, with no carried view to thread through the resolvers. The property is *no
+suspension point between the loop and the keeper*, so a test reads the AST for one.
+
+### Item 42's reworded clause named a live hole: the keeper read what the write CARRIED
+
+⛔ **A caller could choose whose signatures get kept, by carrying a predecessor it never
+bound.** Arch changed item 34's wording from *carries* to **binds**; that word was the defect
+here. Both the keeper and the verifier resolved a quorum's predecessor and its quorum entity
+through `content_store.get(...)` — and an EXECUTE's `envelope.included` and a merge's
+`source_envelope.included` both land there before anything binds. An entity a write carries and
+does not bind is under **no authority at this peer**, so selecting from it reached the
+every-namespace write core C rules out, through a field rather than through a path.
+
+⭐ **The structural fix was collapsing two answers into one.** The keeper and the verifier ask
+the same question — *which set is entitled to judge this event* — and each answered it in its
+own words. **Three divergences were live at once** (the carried reads, item 41's first publish,
+item 41's double resolution), and each was a silence rather than a refusal. *Two
+implementations of one predicate is two chances to be wrong and one chance to notice.*
+
+### Item 41: a publish names keys, and a rule that was circular until the walk's filter moved
+
+⛔ **Once a quorum had been updated, every correctly signed first `quorum-publish` was
+refused** — we gave every no-`supersedes` statement the quorum **entity's** set, and item 29
+names *updates* only. It fails closed, which is why no row saw it.
+
+⛔ **And building item 41 was impossible until publishes left the signer-set walk — which that
+walk's own `kind` filter already said.** §4.2's pseudocode filters `kind == "quorum-update"`
+and nothing else; we walked both kinds. With publishes in the walk, *"a first publish is judged
+by `current_signer_set`"* puts the judge inside its own walk: the resolution guard raises, the
+judging set comes back `None`, and **every first publish refuses.** ⭐ *When a new rule turns
+out to be circular, suspect the SET the walk is over before you suspect the rule.*
+
+**A publish's `signers` are keys and are never resolved again**, which only an
+`identity-resolved` quorum can observe — a controller key resolves to nothing, so a second
+resolution empties the slot and refuses a genuine signature. The judging set now carries
+whether its members are keys or references, so no call site has to remember. **§9.4's recovery
+anchor was already right here** and never shipped rust's fail-closed interim; it now has a row.
+
+### Item 43: the re-entrancy guard firing WAS the defect, and it retires a note of ours
+
+⛔ **`attestation:verify` of a quorum's own event and the walk gave two answers for one
+chain.** The generic verifier judged every statement of a quorum party over the *current*
+signer set, the quorum's own updates included — which is the set such an event installs, so a
+quorum authorised its own replacement.
+
+⭐ **And the DRAFT 12 cut had recorded the consequence as a property of the spec.** We declared
+`quorum_chain_of_three_walked_to_its_head` non-discriminating here and gave a precise
+mechanism: the liveness filter asks whether a live *admissible* successor exists, `admissible`
+was this verifier, it re-entered the walk in progress, and the guard fell back to a
+single-signature form against a party that **holds no key** — so no successor was ever
+admissible. That was a py defect, not a limit of §5.3. Arch predicted the outcome in one line
+(*"after the fix, this row should discriminate at py"*) and it does. ⚠ *A re-entrancy guard
+that fires on a normal input is a defect report.*
+
+### C 3c: both of the core's own retentions outlived their authority, and we had said so
+
+⛔ **`register` and `configure` retain the caller's capability chain, and nothing ended it.**
+`unregister` released its own effect; a policy entry's removal released nothing, and a plain
+removal of a grant's binding released nothing either — so *"every re-configure grew both what
+the peer holds and the set of signatures `keep` accepts over it"*, indefinitely.
+
+⛔ **The `capability-policy` half was written down in our own gate file as an accepted state**:
+*"nothing in this tree removes a policy entry, so there is no end event to attach a release to
+— the retention lasts as long as the entry, which is the peer's lifetime. Recorded here rather
+than given a release that fires on nothing."* Sound about the **operation**, wrong about the
+**condition** — and the file whose job is *every retention names its end* carried a declared
+exemption that another seat's audit then found. *When a gate file needs an exemption, that is
+the moment to route the question, not to record the exemption.*
+
+⭐ **Three of item 3c's four endings are one read-time predicate** — *is anything bound at this
+effect's path* — and the fourth, a replacement that keeps the binding, is the existing
+post-write reset. ⚠ **Installing the predicate forces the keep BELOW the write**: taken first,
+the chain's own link reads *not held*, `keep` answers `404 target_not_held`, and the chain is
+stored nowhere while the operation reports `200`.
+
+⚠ **And a SHOULD-tier tidy-up became a silent revocation.** Canonicalizing a Base58-keyed
+policy entry to its hex path unbinds the old one, so under a read-time end condition the
+retention of an entry that is still there and still relies on its chain simply ended. It
+**moves** now.
+
+### D 3: our hold row became the rule's row, and our reason was the wrong one
+
+**`put` checks the path, then admission, then the precondition, then the binding — unchanged
+here.** Checked by reading D DRAFT 3, not from arch's table, because go's relay said arch's
+table had been wrong about go three times. Arch ruled our way and **rejected our reason**: we
+argued a leak; arch's reason is §5.2's order, since the path check is the handler's authority
+step and reads no part of `entity`. ⚠ *A position defended on a property the rule does not turn
+on lasts only while the two coincide.* Arch also **withdrew F200**, whose *"After admission"*
+reading go had followed and has since moved back.
+
+### What the cohort gate found, on its first run against this build
+
+⛔ **go's new C 3c row failed at its first step, and behind it was a second defect in the same
+class.** `register` and `unregister` tested `target.startswith("system/handler/")` and so
+accepted **one of §3.6's three spellings** of their resource target; go addresses the row with
+the fully-qualified form its harness builds for every delegated call. *A prefix test on a path
+with three valid spellings is a one-in-three check, and the one it covers is whichever one the
+fixtures use.*
+
+⛔ **And `quorum:update` / `:publish` compared the resource target against the derived event
+path** — `system/quorum/{hex(q)}/event/{hex(att)}`, a path containing the hash of the
+attestation the handler is about to author. **A caller can name it only by reproducing
+`make_attestation` byte for byte.** Three of go's DRAFT 13 rows answered `400` for the only
+target a caller can build, and the row that had passed last round passed only because a fork
+refuses earlier. Filed as `SA-PY-102`.
+
+⭐⭐ **rust had reached the same answer independently, and rust's bug was worse than a
+refusal**: rust bound the event *at* `resource.targets[0]`, so a `:publish` **replaced the
+quorum entity** and nothing verified as that quorum again. Same two rows found it. We matched
+rust — the target stays required and is not compared, the event path is derived, and the
+**caller's** authority over it is checked as §6.8 row 1.
+
+⚠ **That took three more runs, and each failed for a different reason**, which is the part
+worth recording: our first port asked for `put` on the derived path, and a quorum grant has no
+reason to name `put` (`403`); the second needed the quorum handler to **declare a serve bound**,
+because with none the §6.8 ceiling is the empty own grant and admits nothing — *"such a
+handler's serve bound admits nothing; a handler that must serve a caller-directed path declares
+`max_scope`"*, the sentence arch folded at rust's request, and rust hit the same trap at the
+same item. The `builtin_scopes` entry for `system/quorum` read *"pure over the votes it is
+handed: it reaches no path"*, which stopped being true the moment that check existed.
+
+### Measured
+
+**`make test` at `5907 passed, 81 skipped in 143.05s`, exit 0** (2026-11-03, the DRAFT 13 cut;
+was `5879 @ 2026-11-02`). A local `uv run pytest tests/ --ignore=tests/interop` reports
+`5926 passed`. Ruff delta **0** (738 before, 738 after).
+
+**`validate-complete.sh python` at go `64b5863` (`POLL_PORT=19751 PI_PORT=19851`): nine of
+eleven passes ran and every one exited 0** — pass 1 `1841 · 1825 P · 15 W · 0 F · 1 S`, 1b
+`939 · 814 P · 11 W · 0 F · 114 profile-keyed S`, 2 `55 · 55 P`, 3 `33 · 33 P`, 4 `8 · 8 P`,
+6 `1835 · 1818 P · 16 W · 0 F · 1 S`, 7 `226 · 224 P · 1 W · 0 F · 1 S`, 7b `5 · 5 P`. Passes 5
+(a Go-only flag) and 8 (`tls13`) did not run. **All five of go's new DRAFT 13 rows pass**, both
+C 3c rows, and `put_admission_before_the_precondition`.
+
+Every fix was reverted in place and the row that names it went red — seven mutations for items
+41–43, three for C 3c, three for the event binding, one for the target spellings. The reverts
+were executed, not described; the tables are in the test modules' docstrings.
 
 ## The reader resolved and the keeper did not, so a signed rotation never happened — and two of the six rows we were asked to run could not see what they named (2026-11-02, DRAFT 12)
 

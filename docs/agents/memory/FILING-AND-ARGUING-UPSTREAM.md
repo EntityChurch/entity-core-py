@@ -12,6 +12,44 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⭐⭐ **WE WERE RIGHT ABOUT THE ANSWER AND WRONG ABOUT THE PROPERTY, AND A POSITION DEFENDED ON
+  THE WRONG PROPERTY LASTS ONLY WHILE THE TWO COINCIDE.**
+  *2026-11-03, core D DRAFT 3 / arch's `A-G-02f-1`, `PY-42`. Enforcement point:
+  `test_companion_draft12_quorum.py::test_the_path_check_comes_before_admission` — renamed
+  from `test_the_path_check_deliberately_stays_above_admission`, because the hold became the
+  rule.*
+  **We held `put`'s path check above admission and argued a leak**: a caller that may not write
+  `P` could send the zero hash and tell a bound path from an unbound one by `409` versus `403`.
+  Arch ruled our way and **rejected our reason**: *"py's reachability argument is not the
+  reason — a caller refused at the path has already passed dispatch scope, so a `400` tells it
+  nothing it lacked. The reason is the order."* Core §5.2 runs every authority step before the
+  handler judges `params.data`; the path check is the handler's authority step and reads no
+  part of `entity`.
+  ⭐ **Holding the position was still right, and the hold is the reusable part.** The row was
+  pinned as *"this seat's position on an unruled question, so it is a decision rather than an
+  accident"*, with *"if arch rules the other way, this row is the one that changes"* written in
+  it. That is what made the ruling a one-line rename instead of an archaeology session.
+  ⚠ **But a defence resting on a property the rule does not turn on is fragile in a way nothing
+  measures**: had the leak argument ever conflicted with §5.2's order, we would have defended
+  the leak. *State the rule you think you are implementing, not only the harm you think you are
+  avoiding.*
+
+- ⭐ **ARCH'S DESCRIPTION OF ANOTHER SEAT WAS WRONG THREE TIMES IN ONE PACKET, AND GO TOLD US SO
+  — WHICH IS WHY WE CHECKED OUR OWN `put` ORDER BY READING THE DRAFT.**
+  *2026-11-03, go `ROUTING-2026-11-03-c` §2 (`G-03c-1`) and arch's own §4 table.*
+  **Arch's per-seat table read go's `put` order, its sync keeper and its `register`/`configure`
+  retention as *unchanged* or *nearly done*; all three were real defects at go.** go relayed
+  the table **with its own corrections attached** and asked both peers to *"check your own
+  write-check order against D DRAFT 3 by reading it, not from arch's table."* Doing so found
+  our order already right — and found that arch's *check* columns for py (item 41's first
+  publish, item 42's bind order) were **two live defects and one unbuilt requirement**.
+  ⭐ **The shape worth copying is go's, not arch's: relay a third party's reading of you WITH
+  the places you know it is wrong about someone else.** *"The same reading may be wrong about
+  you"* is a more useful sentence than a corrected table, because it tells the reader what to
+  do.
+  ⚠ **A *check* column is a request to measure, not a report that you are fine.** Three rounds
+  running, arch's *check* has meant *defect* at this seat.
+
 - ⭐⭐⭐ **A FILING THAT OFFERS TWO EDITS AS *ALTERNATIVES* INVITES A CHOICE. `SA-PY-101`
   NEEDED BOTH, GOT BOTH, AND ONLY BECAUSE ARCH SAW THAT THEY WERE NOT ALTERNATIVES.**
   *2026-11-02. `SA-PY-101` filed and ruled the same day, as companion DRAFT 12 **item 38**.

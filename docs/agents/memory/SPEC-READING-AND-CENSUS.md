@@ -10,6 +10,42 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐ **A RULE WAS UNBUILDABLE UNTIL WE MATCHED THE WALK TO THE PSEUDOCODE'S OWN `kind` FILTER,
+  AND BUILDING IT ANY OTHER WAY MADE EVERY CORRECTLY SIGNED FIRST PUBLISH REFUSE.**
+  *2026-11-03, companion item 41 / `EXTENSION-QUORUM` §4.2. Enforcement point:
+  `test_companion_draft13_quorum.py::TestAPublishNamesKeys::test_a_publish_does_not_change_the_current_signer_set`;
+  the fix is the predicate in `entity_handlers.quorum._verified_head`.*
+  **§4.2's pseudocode filters `properties.kind == "quorum-update"` and nothing else**, and
+  §3.3 calls the publish chain *"independent of intervening `quorum-update` events"*. We walked
+  **both** kinds. That was invisible until item 41 said *"a first publish is judged by
+  `current_signer_set` at the reader's `as_of`"* — at which point the judge is inside its own
+  walk: the `_RESOLVING` guard raises `IdentityResolverCycle`, the judging set comes back
+  `None`, and **every first publish fails closed.** A publish in the walk also made its
+  already-resolved `signers` the walk's answer, which `_current_signer_set` then resolved a
+  **second** time — item 39's failure, pinned by the one kind that cannot survive it.
+  ⭐ **The transferable rule: when a new rule turns out to be circular, suspect the SET the
+  walk is over before you suspect the rule.** A circularity is usually a membership error, not
+  a contradiction. ⚠ **And a `kind` list in a pseudocode filter is normative content**, not
+  illustration — widening one is the cheapest way to make two chains share a head.
+
+- ⭐ **A CODE SLOT IS THE UNIT OF CONFORMANCE, SO MOVING THE ONE SPELLING A PACKET NAMED DOES
+  NOT SATISFY THE RULE.**
+  *2026-11-03, companion item 38 / core §3.3 **Default-code force**. Enforcement point: the
+  `invalid_request` assertion in `tests/unit/test_quorum.py::TestPublishHandler` and the
+  comment block at `quorum._handle_publish`.*
+  **§3.3: *"the unit of conformance is the code slot — the set of `code` values an
+  implementation emits at a given status — and never a single spelling, so retiring one synonym
+  while a second remains in the same slot does not satisfy it."*** Arch's per-seat table asked
+  us for `publish_mismatch` → default. py's QUORUM **400** slot held five undefined spellings:
+  twelve `invalid_params`, `publish_mismatch`, `current_signer_set_failed`,
+  `resource_target_mismatch` and `quorum_invalid`. Moving one would have reported the row green
+  against an unchanged slot.
+  ⚠ **What survives a slot sweep is what a specification NAMES**, table or not:
+  `quorum_resolver_unavailable` is a §5.3/§5.3.1 `MUST` and stays. `404 quorum_not_found` is
+  named three times in §4.2's pseudocode and in **no** table, both go and py emit it, and that
+  is routed as a question rather than changed. *Read the whole slot at the status, then decide
+  each spelling against a named set — never answer a packet's one spelling.*
+
 - ⭐⭐⭐ **A FIX THAT REPLACES A SELECTION WITH A QUANTIFIER MUST STATE WHAT THE QUANTIFIER IS
   OVER — AND THE SPEC'S SET IS NARROWER THAN THE TYPE.**
   *2026-10-21, F170 arriving two days after our own F160 fix created it. Enforcement point:

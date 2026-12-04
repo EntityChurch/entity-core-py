@@ -10,6 +10,107 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **PY HAD NO KEEPER ON THE SYNC PATH AT ALL, AND THE ROW WE REPORTED AS *ITEM 34 BUILT*
+  DROVE THE CREATING-OPERATION KEEPER INSTEAD. A MERGED, CORRECTLY SIGNED `quorum-update`
+  BOUND FINE AND THE QUORUM NEVER ROTATED.**
+  *2026-11-03, companion items 22 / 34 / 42 (DRAFT 13 round). Enforcement point:
+  `tests/integration/test_companion_draft13_quorum.py::TestAKeeperDoesNotDependOnBindOrder`,
+  five rows; the keeper is `entity_handlers.attestation.keep_arriving_signatures`, called
+  from `entity_handlers.tree._handle_merge` after its whole bind loop.*
+  **A signature's only home is `/{signer_peer_id}/system/signature/{hex(target)}`** — another
+  peer's namespace, which item 22 explicitly refuses to widen a sync surface into. `tree:merge`
+  ingests `source_envelope.included` into the **content store** and binds what its snapshot
+  names, so a carried signature stayed content-store-only; `signed_by_signer` reads this
+  request's `included` and then **the pointer**, and the next reader carries nothing. So the
+  update bound, counted for nothing, and the set did not move.
+  ⛔ **The row that said otherwise is the finding.** `quorum_sync_keeper_keeps_for_the_resolved_set`
+  is named for the sync path and drives `entitled_signers_for` in a **creating operation's**
+  context. That is a different road. *A row named for a path it does not drive is worse than no
+  row, because it answers the question nobody then asks again.* Ask what **operation** a row
+  dispatches, not what it is called.
+  ⭐ **The mechanism we chose is a third shape item 34 does not name, and it is the cheap one:
+  bind every binding, then select.** Item 34 offers *a keeper before the bind commits* or
+  *deliver out of readers' reach, keep, then bind*; neither is needed if selection runs once
+  over the complete bind set. Then **item 42 (*"one write's bind order MUST NOT change what is
+  kept"*) holds by construction** rather than by go's carried view or rust's
+  `entitled_signers_arriving`. ⚠ **The property is "no suspension point between the loop and
+  the keeper"**, so a future `await` there breaks it in silence —
+  `test_the_merge_keeper_runs_with_no_suspension_point_before_it` reads the AST for exactly
+  that, because *"both are in this function"* is not the claim.
+
+- ⭐⭐ **THE KEEPER SELECTED FROM WHAT THE WRITE *CARRIED*, SO A CALLER COULD CHOOSE WHOSE
+  SIGNATURES GET KEPT BY CARRYING A PREDECESSOR IT NEVER BOUND.**
+  *2026-11-03, companion item 42 — arch changed item 34's wording from *carries* to **binds**
+  and the new word named a live hole here. Enforcement point:
+  `test_a_keeper_keeps_nothing_for_a_carried_unbound_predecessor` and
+  `..._for_a_carried_unbound_quorum`; the fix is `entity_handlers.quorum._resolve_quorum_event`
+  plus the single `judging_set_for_own_event`.*
+  **`content_store.get(supersedes)` is not a bound-state read.** Both an EXECUTE's
+  `envelope.included` and a `tree:merge`'s `source_envelope.included` land in the content
+  store before anything binds, so *"is this the quorum's predecessor"* answered yes for an
+  entity under **no authority at this peer** — the every-namespace write core C §2 item 3c
+  rules out, reached through a field rather than through a path. Three sites had it:
+  `entitled_signers_for`'s predecessor and quorum-entity reads, and `_judging_set_for`'s.
+  ⚠ **Canonical paths are what make *is it bound* cheap.** `quorum_entity_path` and
+  `quorum_event_path` turn the question into one tree read; without a canonical home it would
+  need a reverse scan, which is the reason a seat reaches for the content store in the first
+  place.
+  ⭐ **The structural fix was collapsing two answers into one function.** The keeper and the
+  verifier ask the same question — *which set is entitled to judge this event* — and answered
+  it separately, in their own words. Every divergence between the two copies was a defect no
+  row could see, because a keeper that keeps for the wrong set is a **silence**. Three were
+  live at once (the carried reads, item 41's first publish, item 41's double resolution).
+  *Two implementations of one predicate is two chances to be wrong and one chance to notice.*
+
+- ⭐⭐ **BOTH OF THE CORE'S OWN RETENTIONS OUTLIVED THEIR AUTHORITY, AND ONE OF THEM WAS
+  WRITTEN DOWN IN OUR OWN GATE FILE AS AN ACCEPTED STATE.**
+  *2026-11-03, core C DRAFT 10 item 3c / keystone's F199. Enforcement point:
+  `test_companion_draft13_quorum.py::TestACoreRetentionEndsAtItsEvent` (two behavioural rows)
+  and `test_every_retention_names_the_event_that_ends_it.py::test_a_core_retention_declares_its_reliance_predicate`
+  (structural, per kind). The fix is `_chain_proof.retain_while_bound` at
+  `handlers._handle_register` and `capability._handle_configure`.*
+  **`register` and `configure` store the caller's chain (§6.5) and item 3c counted it as
+  *held*.** `unregister` released its effect; a policy entry's removal released nothing, and a
+  plain `tree:put` removal of a grant released nothing either. So *"every re-configure grew
+  both what the peer holds and the set of signatures `keep` accepts over it"*, indefinitely.
+  ⛔ **The `capability-policy` entry in `test_every_retention_names_the_event_that_ends_it.py`
+  read: *"nothing in this tree removes a policy entry, so there is no end event to attach a
+  release to — the retention lasts as long as the entry, which is the peer's lifetime. Recorded
+  here rather than given a release that fires on nothing."*** That reasoning is sound about the
+  **operation** and wrong about the **condition**, and writing it down made it invisible: the
+  file whose job is *"every retention names its end"* carried a declared exemption that another
+  seat's audit then found. *A declared absence is still an absence, and declaring it does not
+  make it a design.* When a gate file needs an exemption, that is the moment to route the
+  question, not to record the exemption.
+  ⭐ **Three of item 3c's four endings are one read-time predicate** (*"is anything bound at
+  this effect's path"*): the extension's own operation, a plain removal, and a `configure` at a
+  key §6.9a.1 canonicalizes. The fourth, a **replacement** that keeps the binding, is
+  `Retentions.reset` after the write.
+  ⚠ **And installing the predicate FORCES the keep below the write.** With it, a
+  `keep_callers_chain` taken before its authority is bound finds its own link *not held*,
+  `keep_signature` answers `404 target_not_held`, and the chain is stored nowhere while the
+  operation reports `200`. `register`'s comment had argued the opposite order (*"so a partial
+  write cannot leave a grant whose parent is unreadable"*) for a window that does not exist —
+  the emits are synchronous — and `persist_chain_proof` already adds before it drops.
+
+- ⭐ **A SHOULD-TIER TIDY-UP BECAME A SILENT REVOCATION THE MOMENT A RETENTION'S END BECAME A
+  READ-TIME CONDITION.**
+  *2026-11-03, core C DRAFT 10 item 3c. Enforcement point:
+  `test_every_retention_names_the_event_that_ends_it.py::test_a_canonicalization_moves_a_retention_rather_than_ending_it`;
+  the fix is `Retentions.rename`, called from `capability._canonicalize_policy_entry`.*
+  **§6.9a.1 rewrites a Base58-keyed policy entry at the hex path and unbinds the Base58 one.**
+  The retention was recorded at the Base58 path, so *"is anything bound here"* answers **no** —
+  and an entry that is still there and still relies on its configurer's chain loses it. **The
+  authority did not end; its address changed.**
+  ⚠ **The text invites it.** Item 3c lists canonicalization among the events that *end* a
+  retention; go's reading — *"canonicalization moves the retention with the entry"* — is the
+  only one that keeps the authority working, and it is the one to build. Routed to arch as a
+  wording ask rather than silently diverged from.
+  ⛔ **`rename`, not `release` then `retain`.** `is_retained` is read at `keep` time, so a
+  window in which the hash is retained by nobody answers `404 target_not_held` for a target
+  that is held. *An end condition read at request time turns every bookkeeping gap into a
+  reachable wrong answer.*
+
 - ⭐⭐ **THE READER RESOLVED AND THE KEEPER DID NOT, SO A CORRECTLY SIGNED `quorum:update`
   KEPT SIGNATURES NOBODY COUNTS AND THE GROUP SILENTLY NEVER ROTATED. NO WIRE ROW AT ANY
   SEAT CAN SEE IT.**

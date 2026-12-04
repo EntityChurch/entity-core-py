@@ -74,17 +74,43 @@ KINDS_ENDING_WITH_THE_CONNECTION = {
     ),
 }
 
+#: Retentions whose end is **core C DRAFT 10 item 3c's condition** rather than
+#: an operation: *"a retention ends when the authority it serves is no longer
+#: bound, however that happens — the operation that ends it, a plain removal of
+#: the binding, or a write that replaces it."*
+#:
+#: These are the core's own two (§6.5's authority `register` and `configure`
+#: store), and their end is read at `keep` time through `retain_while_bound`.
+#: So the structural row here is *"the site declares the predicate"*, not
+#: *"the site calls `release_chain_proof`"* — `configure`'s ending operation is
+#: a plain `tree:put` removal, which is not `configure`'s operation at all and
+#: reaches no hook of it.
+#:
+#: ⛔ **This category exists because it was F199**, and the entry it replaces is
+#: the finding written down as an accepted state: *"nothing in this tree removes
+#: a policy entry, so there is no end event to attach a release to — the
+#: retention lasts as long as the entry, which is the peer's lifetime."* That
+#: reasoning is sound about the *operation* and wrong about the *condition*, and
+#: the cost item 3c names is specific: every re-configure grew both what the
+#: peer holds and the set of signatures `keep` accepts over it.
+KINDS_ENDING_WHEN_THEIR_AUTHORITY_IS_UNBOUND = {
+    "handler-grant": (
+        "the grant at `system/capability/grants/{pattern}` — `unregister` "
+        "unbinds it, a plain `tree:put` removal unbinds it, and a `register` "
+        "at the same pattern replaces what it relies on"
+    ),
+    "capability-policy": (
+        "the entry at `system/capability/policy/{peer_pattern}` — its removal "
+        "(CAP-3) unbinds it, a `configure` at the same key replaces what it "
+        "relies on, and §6.9a.1's canonicalization MOVES it rather than ending "
+        "it (`Retentions.rename`)"
+    ),
+}
+
 #: Declared and deliberately absent at this seat, with the reason. ⚠ **Stated
 #: rather than left out**, because an unlisted kind and a missed one are
 #: indistinguishable from this file.
 KINDS_WITH_NO_SITE_HERE = {
-    "capability-policy": (
-        "`configure` retains the configuring token's chain so a later mint "
-        "can read the entry's `minted_under`. Nothing in this tree removes a "
-        "policy entry, so there is no end event to attach a release to — the "
-        "retention lasts as long as the entry, which is the peer's lifetime. "
-        "Recorded here rather than given a release that fires on nothing."
-    ),
     "inbox": (
         "`EXTENSION-INBOX` §4.1's `construct_delivery` reads `deliver_token` "
         "from the original request's `included` AFTER that request has ended, "
@@ -168,6 +194,7 @@ def test_every_kind_in_use_is_accounted_for() -> None:
         set(KINDS_WITH_AN_END_HERE)
         | set(SPANNING_KINDS)
         | set(KINDS_ENDING_WITH_THE_CONNECTION)
+        | set(KINDS_ENDING_WHEN_THEIR_AUTHORITY_IS_UNBOUND)
         | set(KINDS_WITH_NO_SITE_HERE)
         | {"held-capability"}  # the core's own row; see below
     )
@@ -207,6 +234,89 @@ def test_a_kind_with_an_end_here_has_both_halves(kind: str) -> None:
         f"{kind}: created and never released — {KINDS_WITH_AN_END_HERE[kind]} "
         f"is the event, and a retention with no end holds its target forever"
     )
+
+
+@pytest.mark.parametrize(
+    "kind", sorted(KINDS_ENDING_WHEN_THEIR_AUTHORITY_IS_UNBOUND),
+)
+def test_a_core_retention_declares_its_reliance_predicate(kind: str) -> None:
+    """Core C DRAFT 10 item 3c `[MUST]` — the end is a **condition**, and the
+    site that creates the retention is the site that declares it.
+
+    ⛔ **An `effect_at` with no `retain_while_bound` beside it is F199.** The
+    retention is then recorded with the pure end-event behaviour — *"no
+    predicate means yes"* in :meth:`Retentions._effect_still_relies`, which is
+    correct for an effect whose declaring operation is the only thing that can
+    end it and **silently indefinite** for one whose authority a plain
+    `tree:put` can unbind.
+
+    ⚠ **And the keep must come AFTER the write.** With the predicate
+    installed, a `keep_callers_chain` taken before its authority is bound finds
+    its own link *not held*, so `keep_signature` answers `404 target_not_held`
+    and the chain is stored nowhere while the operation reports `200` — the
+    failure mode `persist_chain_proof`'s own docstring names, arriving from the
+    other direction. This row pins the order at the AST, because the two calls
+    sitting in the same function is not the same claim.
+    """
+    sites = {
+        path: source for path, source in _sources().items()
+        if kind in _effect_kinds(source, "effect_at")
+    }
+    assert sites, f"{kind}: no site creates this retention"
+    for path, source in sites.items():
+        assert "retain_while_bound(" in source, (
+            f"{kind}: created at {path} with no reliance predicate declared — "
+            f"its end is {KINDS_ENDING_WHEN_THEIR_AUTHORITY_IS_UNBOUND[kind]}, "
+            f"and with no predicate the retention never ends (F199)"
+        )
+        assert _keep_follows_the_write(source, kind), (
+            f"{kind}: at {path} the chain is kept before its authority is "
+            f"bound. Item 3c: *the release follows the write that ends the "
+            f"binding, never precedes it* — and with the predicate installed a "
+            f"keep taken first stores nothing and reports success"
+        )
+
+
+def _keep_follows_the_write(source: str, kind: str) -> bool:
+    """Is every `keep_callers_chain` for *kind* preceded, in its own function
+    body, by an `emit(`?
+
+    ⚠ **Statement order inside the enclosing function, by AST.** A substring
+    check cannot tell *"the emit is above the keep"* from *"both appear in this
+    file"*, and the whole content of item 3c's ordering clause is which one is
+    above.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover
+        return False
+
+    def _calls(node) -> list[str]:
+        out = []
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Call):
+                name = (
+                    getattr(inner.func, "id", None)
+                    or getattr(inner.func, "attr", None)
+                )
+                if name:
+                    out.append(name)
+        return out
+
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body_kinds = _effect_kinds(ast.unparse(func), "effect_at")
+        if kind not in body_kinds or "keep_callers_chain" not in _calls(func):
+            continue
+        emitted = False
+        for stmt in func.body:
+            names = _calls(stmt)
+            if "emit" in names:
+                emitted = True
+            if "keep_callers_chain" in names and not emitted:
+                return False
+    return True
 
 
 @pytest.mark.parametrize("kind", sorted(SPANNING_KINDS))
@@ -365,6 +475,52 @@ def test_the_binding_ends_the_retention_not_only_the_operation() -> None:
     # an implementation that simply forgot to retain.
     assert retentions.recorded_effects_for(other) == frozenset({effect})
     assert retentions.effects_for(other) == frozenset()
+
+
+def test_a_canonicalization_moves_a_retention_rather_than_ending_it() -> None:
+    """Core C DRAFT 10 item 3c, as go reads it: *"§6.9a.1 canonicalization
+    moves the retention with the entry."*
+
+    ⛔ **Under a read-time end condition, a MOVE looks exactly like an END.** A
+    policy entry configured under a Base58 peer-id is rewritten at the hex path
+    on first match and the Base58 binding removed. The retention was recorded
+    at the Base58 path, so *"is anything bound at this effect's path"* answers
+    **no** — and an entry that is still there and still relies on its
+    configurer's chain loses it. The authority did not end; its address
+    changed. That is a silent revocation performed by a SHOULD-tier tidy-up.
+
+    ⚠ **The second keeper's entry is untouched**, like `reset`'s: a rename
+    re-addresses one effect and says nothing about any other.
+    """
+    retentions = Retentions()
+    link = b"\x00" + b"L" * 32
+    base58 = Effect("capability-policy", "/p/system/capability/policy/zAb")
+    hexed = Effect("capability-policy", "/p/system/capability/policy/00ff")
+    other = Effect("subscription", "/p/system/subscription/y")
+
+    retentions.retain(link, base58)
+    retentions.retain(link, other)
+
+    bound: set[str] = {base58.path}
+    retentions.register_reliance(
+        "capability-policy", lambda eff, _h: eff.path in bound,
+    )
+    assert retentions.is_retained(link)
+
+    # The canonicalization: write hex, move the retention, unbind Base58.
+    bound.add(hexed.path)
+    retentions.rename(base58, hexed)
+    bound.discard(base58.path)
+
+    assert retentions.effects_for(link) == frozenset({hexed, other})
+    assert base58 not in retentions.recorded_effects_for(link), (
+        "the old address must not linger: it would hold nothing, but it would "
+        "also make a later release at the new address incomplete"
+    )
+
+    # And the end condition still ends it, at the new address.
+    bound.discard(hexed.path)
+    assert retentions.effects_for(link) == frozenset({other})
 
 
 def test_reset_leaves_a_second_keepers_link_alone() -> None:

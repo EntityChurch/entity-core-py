@@ -39,6 +39,7 @@ from entity_handlers._common import (
     refuse_an_emptied_resource as _refuse_an_emptied_resource,
 )
 from entity_handlers._common import unresolvable_tree_path as _unresolvable_tree_path
+from entity_handlers.attestation import keep_arriving_signatures
 from entity_handlers.manifest import error_response as _error_response
 
 logger = logging.getLogger(__name__)
@@ -554,30 +555,34 @@ async def _handle_put(
 
     full_uri = ctx.emit_pathway.entity_tree.normalize_uri(request_path)
 
-    # ⭐ **ADMISSION RUNS BEFORE EVERY PRECONDITION** — arch's F200, carried as
-    # companion DRAFT 12's `tree:put` row: *"admission first (a check on the
-    # request alone: decode, `content_hash` present, hash matches), **then**
-    # the path check (403), **then** `expected_hash` (409), then for a removal
-    # whether a binding exists (404)."*
+    # ⭐ **THE WHOLE ORDER IS NOW NAMED, AND THIS IS IT** — core D DRAFT 3
+    # item 2 `[MUST]` (0.8.3.31): *"Once §5.2's order has admitted the request,
+    # `put` checks in this order: the path check (§5.4), then, for a write,
+    # `put` admission (structure, then hash), then the `expected_hash`
+    # precondition (§3.9), then, for a removal, whether a binding is at the
+    # path."* Which is the order above and below, unchanged — the build of
+    # D DRAFT 3 at this seat is a read, not a move.
     #
     # ⛔ **A tampered entity used to answer `409 hash_mismatch`** when the
     # caller also lost the CAS race, and the two share the token: the caller
     # was told *retry, you lost a race* about a submission that was never
     # admissible and will fail identically on every retry. Admission is a
-    # question about the **request alone** — it needs no tree state at all —
-    # so nothing about the receiver's state can legitimately answer first.
+    # question about the **request alone** — it needs no tree state at all.
     #
-    # ⚠ **The path check deliberately stays ABOVE this**, and that is a
-    # position rather than an oversight. Read literally, F200 puts admission
-    # before the `403` too — but at go the authorization that answers `403` is
-    # the **dispatcher's**, which runs before the handler ever sees the
-    # entity, so a tampered entity at a path the caller cannot write is `403`
-    # at go. go has routed *whether "admission, then the path" reaches past
-    # dispatch* to arch (A-G-02f-1) and told both peers **not** to move their
-    # dispatch for it yet. §6.7 makes this check *the* enforcement here, so
-    # moving admission above it would answer an unruled question unilaterally
-    # and split the cohort three ways on a leak-shaped ordering. The
-    # discriminating pair that IS ruled — `400` before `409` — is what moved.
+    # ⚠ **The path check stays ABOVE this, and that is RULED now rather than
+    # held.** DRAFT 2's *"After admission"* was read as admission-first;
+    # arch's `A-G-02f-1` / `PY-42` settled it the other way and **withdrew the
+    # F200 ruling** that had said otherwise, which go had followed and has
+    # since moved back. ⚠ **The reason is not the leak we argued.** We said a
+    # caller refused at the path could learn whether `P` is bound; arch:
+    # *"py's reachability argument is not the reason — a caller refused at the
+    # path has already passed dispatch scope, so a `400` tells it nothing it
+    # lacked. The reason is the order"*: §5.2 runs every authority step before
+    # the handler judges `params.data`, the path check is the handler's
+    # authority step (§6.3, *not a secondary check*), and it reads no part of
+    # `entity`. **Right answer, wrong property** — worth keeping, because a
+    # position defended on something the rule does not turn on lasts only
+    # while the two coincide.
     #
     # Guarded on a write: a removal carries no entity, and a removal's own
     # 404 keeps its place after `expected_hash` for the reason stated below.
@@ -636,15 +641,15 @@ async def _handle_put(
         # outcome its own row describes (*"the requested entity, binding or
         # hash is absent"*), and it is what `get` answers for the same path.
         #
-        # ⭐ **The order is the part worth stating, and D's text has it the
-        # other way round.** D §2 item 2 puts the `expected_hash`
-        # precondition before the path check; this peer checks the path first
-        # (above), which the reference implementation also does and has asked
-        # arch to rule. The reason is a leak: under D's order a caller that
-        # may NOT write `P` can send the zero hash and learn whether `P` is
-        # bound, because it gets `409` for a bound path and `403` for an
-        # unbound one. Every D row passes under either order, so the leak is
-        # the only discriminator and this is the direction that closes it.
+        # ⭐ **The order is the part worth stating, and D DRAFT 3 now states
+        # it.** DRAFT 1's item 2 put the `expected_hash` precondition before
+        # the path check; this peer checked the path first, the reference
+        # implementation did too, and DRAFT 2 then ruled the path check first
+        # *"for a write as for a removal"* — DRAFT 3 keeps that and places
+        # admission between them. The leak argument we routed (a caller that
+        # may NOT write `P` sends the zero hash and tells a bound path from an
+        # unbound one by `409` versus `403`) is **not** the reason arch gave;
+        # see the note at the admission block above.
         #
         # So `expected_hash` has already run: a non-zero hash on an unbound
         # path answered `409 hash_mismatch` and the zero hash on a bound one
@@ -1057,6 +1062,11 @@ async def _handle_merge(
     target_prefix = params.get("target_prefix")
     dry_run = params.get("dry_run", False)
 
+    #: What the write **carries** — the `source_envelope`'s `included`, which
+    #: is where a synced statement's signatures ride (item 22). Kept apart from
+    #: `did_bind` below, because item 42 turns on exactly that distinction.
+    carried_included: Any = None
+
     # If source_envelope is provided, ingest its entities and use root as source.
     # Accepts either a raw envelope or an entity wrapping an envelope
     # (from continuation chains where extract result is wrapped as entity).
@@ -1068,6 +1078,7 @@ async def _handle_merge(
 
         root_entity = env_data.get("root")
         included = env_data.get("included", {})
+        carried_included = included
 
         if root_entity is None:
             return _error_response(400, "invalid_params", "source_envelope missing root")
@@ -1170,11 +1181,17 @@ async def _handle_merge(
     emit_ctx = EmitContext.from_handler_context(ctx, "put")
     is_default_tree = tree is ctx.emit_pathway.entity_tree
 
+    #: Every hash this write **binds** — companion item 42's *binds, not
+    #: carries*. Collected as the bindings are applied and handed to the sync
+    #: keeper below; what the merge merely carried is not in it.
+    did_bind: list[bytes] = []
+
     def _apply_binding(uri: str, h: Hash) -> None:
         if is_default_tree:
             ctx.emit_pathway.emit_hash(uri, h, emit_ctx)
         else:
             tree.set(uri, h)
+        did_bind.append(bytes(h))
 
     for relative, h in bindings.items():
         target_path = _apply_prefix(relative, source_prefix, target_prefix)
@@ -1217,6 +1234,34 @@ async def _handle_merge(
                     "incoming_hash": h,
                     "resolution": "unresolved",
                 }
+
+    # ⭐ **THE KEEPER ON THE SYNC PATH** — companion items 22, 34 and 42
+    # `[MUST]`: *"no reader sees a synced statement before its entitled
+    # signers' signatures are kept."*
+    #
+    # ⛔ **Without this a correctly signed statement arriving by merge counts
+    # for nothing, silently.** A signature's home is another peer's namespace
+    # (`/{signer}/system/signature/{target}`), which item 22 refuses to widen a
+    # sync surface into, so a carried signature stays content-store-only — and
+    # `signed_by_signer` reads this request's `included` and then the
+    # **pointer**. The next reader carries nothing and finds nothing, so a
+    # merged `quorum-update` binds, verifies for nobody, and the quorum never
+    # rotates. It is a silence, not a refusal, which is why no row saw it.
+    #
+    # ⚠ **Placed AFTER the whole bind loop, and that placement IS item 42.**
+    # *"The order in which one write binds its bindings MUST NOT change what is
+    # kept."* Selection runs once over the complete bind set, so it cannot
+    # observe a partial one — a statement that bound before its quorum is
+    # indistinguishable from one that bound after. **There must be no `await`
+    # between the loop above and this call**, or a reader can interleave and
+    # the property is gone; `test_the_merge_keeper_runs_with_no_suspension_
+    # point_before_it` holds that.
+    #
+    # ⚠ Default tree only: a non-default registry tree's bindings are not in
+    # the tree the keeper's own reads (`_resolve_quorum_entity`, the signature
+    # pointer) consult, so selecting there would select from nothing.
+    if did_bind and is_default_tree and not dry_run:
+        keep_arriving_signatures(ctx, did_bind, included=carried_included)
 
     result_entity = Entity(
         type="system/tree/merge-result",
