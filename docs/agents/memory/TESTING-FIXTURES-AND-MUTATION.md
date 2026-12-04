@@ -1960,3 +1960,9 @@ in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.
   all — so the SDK depended on the leak, and fixing the handler first broke our own client. **A row driven through our
   SDK proves the SDK's request shape works; it proves nothing about a request shape the SDK never sends.** Write the
   hostile shape (the param disagreeing with the resource) directly at the handler.
+
+- **A MUTATION REVERTS ONE FIX, NOT EVERY FILE THE FIX TOUCHED.** *2026-11-25.* Reverting `fastcdc.py` and
+  `reverse.py` together, to show the chunk-size rows red, left `chunking.py` calling a `check_target_size` that no
+  longer existed. Every row went red, controls included, which proves nothing. Revert the one behavioural change
+  (`reverse.py` alone: CS-3 and CS-6 red, controls green) and read the controls. A mutation run where a control fails
+  has broken the build, not exposed the defect.

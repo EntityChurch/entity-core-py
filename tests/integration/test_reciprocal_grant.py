@@ -111,8 +111,18 @@ async def test_a_dial_by_address_acceptor_gains_no_reach_back(pair):
     party requested service — so §6.6's one-directional mint stands alone
     and the acceptor gets nothing. A build whose mint is unconditional
     passes every positive test above and fails exactly here.
+
+    ⚠ **Narrowed by core §4.4 (0.8.3.26), "Both ends grant by one rule"**:
+    *"A serving peer that dials sends `grant` with at least its floor"* —
+    so a SERVING dialer now grants the acceptor its assembly on every dial,
+    in `authenticate` (test_a_serving_dialer_sends_authenticate_grant). What
+    survives of §7's narrowing is that the reciprocal *mint* is trigger (b)'s
+    alone, and that a dialer whose floor is empty grants nothing. This row
+    holds that half: a dialer that serves nothing. The tension with
+    SIGNALING's "Not generic back-direction dispatch" is SA-PY-146.
     """
     dialer, dialer_kp, acceptor, acceptor_kp = pair
+    dialer.default_grants = []  # serves nothing: an empty floor
 
     await dialer._remote_pool.get_connection(acceptor_kp.peer_id)
 
@@ -259,7 +269,10 @@ async def test_an_acceptor_without_a_grant_fails_closed_not_hangs(pair):
     """
     dialer, dialer_kp, acceptor, acceptor_kp = pair
     # Classified as rendezvous-met on the acceptor (so it DOES wait), but
-    # the dialer dials asymmetrically and mints nothing.
+    # the dialer dials asymmetrically and mints nothing. It serves nothing,
+    # too: a serving dialer grants in `authenticate` (core §4.4, 0.8.3.26),
+    # and then the acceptor holds a grant and this is not the case under test.
+    dialer.default_grants = []
     acceptor.mark_rendezvous_establishment(dialer_kp.peer_id)
     await dialer._remote_pool.get_connection(acceptor_kp.peer_id)
 

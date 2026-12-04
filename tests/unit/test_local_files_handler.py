@@ -926,7 +926,7 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
     on-disk file and the cached hash equals the incoming blob hash,
     the reverse-write circuit breaker MUST NOT rechunk.
 
-    We instrument ``build_fastcdc`` for the duration of the second
+    We instrument ``build_blob`` for the duration of the second
     emit; if the rechunk path is exercised the spy fires. The cache
     is warmed by an initial handler-side read.
     """
@@ -951,14 +951,16 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
 
         from entity_handlers.local_files import reverse as _reverse_mod
 
+        # The recompute chunks through `build_blob` at the blob's own
+        # `chunking` and `chunk_size` (chunk-size proposal C4).
         fastcdc_calls: list[int] = []
-        real_build = _reverse_mod.build_fastcdc
+        real_build = _reverse_mod.build_blob
 
-        def _spy_build(data, target_size):
+        def _spy_build(data, **kw):
             fastcdc_calls.append(len(data))
-            return real_build(data, target_size)
+            return real_build(data, **kw)
 
-        with _mock.patch.object(_reverse_mod, "build_fastcdc", side_effect=_spy_build):
+        with _mock.patch.object(_reverse_mod, "build_blob", side_effect=_spy_build):
             file_entity = Entity(
                 type=TYPE_FILE,
                 data={

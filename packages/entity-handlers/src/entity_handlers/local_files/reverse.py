@@ -36,8 +36,7 @@ from entity_core.storage.emit import (
 )
 
 from entity_handlers.content.chunking import (
-    DEFAULT_CHUNK_SIZE,
-    build_fastcdc,
+    build_blob,
     reassemble_content,
     stream_reassemble,
 )
@@ -292,14 +291,20 @@ def _reverse_write(
         # A chunk the writer could not have placed admits nothing, even
         # inside an admitted blob. Same silent F-3 return.
         return
-    incoming_chunk_size = int(
-        blob_entity.data.get("chunk_size", DEFAULT_CHUNK_SIZE)
-    )
-
     # Loop-prevention §5.3: if the on-disk content would hash to the
-    # same blob (using the SAME chunk_size as the incoming blob), the
-    # write is a no-op. Same bytes + same chunk_size ⇒ same FastCDC
-    # chunks ⇒ same blob hash (CONTENT v3.5 §3.6 + §1.1).
+    # same blob (chunked at the incoming blob's OWN `chunking` and
+    # `chunk_size`, §5.5 and chunk-size proposal C4), the write is a no-op.
+    # Equal chunk hashes are equal bytes, so *equal* certifies itself.
+    #
+    # ⛔ C3: both values are the sender's claim, and a recompute that cannot
+    # chunk at them answers *differs* — the write goes ahead. This caught
+    # OSError alone, so a `chunk_size: 0` blob raised ValueError out of
+    # `build_fastcdc`, the listener logged it, and the person's file never
+    # received the synced bytes (CS-3). And it chunked with FastCDC whatever
+    # `chunking` said, so a fixed-size blob of the file's own bytes was
+    # rewritten every time (CS-6).
+    incoming_chunk_size = blob_entity.data.get("chunk_size")
+    incoming_chunking = blob_entity.data.get("chunking")
     if os.path.lexists(fs_path):
         try:
             st = os.stat(fs_path, follow_symlinks=False)
@@ -321,21 +326,33 @@ def _reverse_write(
                 # have to write the new content. Fall through.
             else:
                 # Cache miss — pay the rechunk cost and warm the cache.
-                # §5.5 normative MUST: use incoming_chunk_size, not the
-                # local DEFAULT_CHUNK_SIZE. The ELOOP/symlink-rejection
-                # logic from F-4 still applies via _open_read_nofollow.
+                # §5.5 normative MUST: the incoming blob's parameters, not
+                # the local defaults. The ELOOP/symlink-rejection logic from
+                # F-4 still applies via _open_read_nofollow.
                 try:
                     current_bytes = _open_read_nofollow(fs_path)
-                    current = build_fastcdc(current_bytes, incoming_chunk_size)
-                    extension.stat_cache.store(fs_path, st, current.blob_hash)
-                    if current.blob_hash == blob_hash:
-                        return
                 except OSError:
                     # ELOOP (leaf symlink) or other read failure. Fall
                     # through — atomic-write's rename(2) replaces the
                     # entry safely. Don't cache: the read didn't
                     # produce a hash we trust for this path.
-                    pass
+                    current_bytes = None
+                if current_bytes is not None:
+                    try:
+                        current = build_blob(
+                            current_bytes,
+                            chunk_size=incoming_chunk_size,
+                            chunking=incoming_chunking,
+                        )
+                    except (ValueError, TypeError):
+                        # C3: cannot chunk at the claim → *differs*. Not
+                        # cached: the cache holds a hash at the local
+                        # default parameters only by coincidence.
+                        current = None
+                    if current is not None:
+                        extension.stat_cache.store(fs_path, st, current.blob_hash)
+                        if current.blob_hash == blob_hash:
+                            return
 
     try:
         os.makedirs(os.path.dirname(fs_path) or ".", exist_ok=True)

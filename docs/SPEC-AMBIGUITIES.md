@@ -31,6 +31,31 @@ deleting the thing.**
 
 ---
 
+## SA-PY-146 — Core §4.4's dialer grant vs SIGNALING §6.5 (b)'s "Not generic back-direction dispatch"
+
+**Status:** open, not yet routed. Built 2026-11-25 to core, as go builds it.
+
+**The text.** Core §4.4 (0.8.3.26), *Both ends grant by one rule*: *"A serving peer that dials sends `grant` with at
+least its floor."* `EXTENSION-SIGNALING` §6.5 (b), *Symmetric origination authority*: the reciprocal grant *"is **not**
+the authority for an acceptor to originate to a profile-less dialer on an *asymmetric* connection; that back-direction,
+where legitimate, is the per-delivery `deliver_token` … and absent such a trigger it fails closed (`EXTENSION-NETWORK.md`
+§6.6)."* Read together: after an ordinary dial by address, does the acceptor hold authority to originate to the dialer?
+Core says yes, for every serving dialer; SIGNALING's sentence reads as no.
+
+**Our reading.** The SIGNALING sentence predates 0.8.3.26 and scopes the *reciprocal mint* (trigger (b)'s frame), not
+every grant a dialer may make. Core is the later, core-tier text, and go's dialer grants on every dial
+(`(*Connection).sessionGrantFor`, installed at the responder by `AcceptGrant`). What survives of §7's narrowing: the
+reciprocal frame is trigger (b)'s alone, and a dialer whose floor is empty grants nothing.
+
+**What we do (`Peer._dial_grant_for` → `Connection.connect(grant_for=…)` → `create_connect_authenticate_execute(grant=…)`;
+responder `Peer._accept_authenticate_grant`).** The dialer mints its §4.4 assembly for the identity the first frame
+proved, through the one handshake-token slot per remote (-P), and the responder installs it as that connection's
+originating capability, connection-scoped. `test_reciprocal_grant.py`'s two §7-narrowing rows now drive a dialer that
+serves nothing. Rows: `tests/integration/test_a_serving_dialer_sends_authenticate_grant.py`.
+
+**Proposed edit.** SIGNALING §6.5 (b): scope the sentence to the reciprocal frame and point at core §4.4 for the
+dialer's grant — or, if the narrowing is meant to hold, core §4.4 says which dials it excludes.
+
 ## SA-PY-143 — RELAY v1.6 §3.1.1: the terminal hop to a destination that declares no `inbox` has no stated delivery
 
 **Status:** open, not yet routed. Built 2026-11-23 as go and rust built it.

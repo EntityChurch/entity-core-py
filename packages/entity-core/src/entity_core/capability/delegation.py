@@ -662,6 +662,7 @@ def verify_capability_chain(
     defer_validity: bool = False,
     *,
     holds_issuance_record: Callable[[bytes], bool] | None,
+    as_sender: bool = False,
 ) -> DelegationResult:
     """Verify a capability's full chain per V7 §5.5.
 
@@ -733,6 +734,15 @@ def verify_capability_chain(
             answered ``capability_denied`` once its record was dropped
             (keystone F277) and an out-of-scope revoked root's code depended
             on record state the caller cannot see (F278). The pin is gone.
+
+        as_sender: **The sender's frame** (core -A A1/A2): this peer checks a
+            credential another peer minted before presenting it there. Every
+            check the credential's bytes fix is kept; the ``now + S`` bound on
+            ``max_delegation_ttl``'s origin is not applied, because it reads
+            this peer's clock and the target applies it on arrival. Pair it
+            with ``defer_validity`` and drop the deferred verdict, as
+            :func:`entity_core.capability.provenance.minted_for` does — those
+            are the other clock checks A2 hands to the target.
 
     Returns:
         DelegationResult indicating chain validity.
@@ -1363,7 +1373,9 @@ def verify_capability_chain(
                 chain_depth=depth,
             )
 
-        caveat_result = check_caveats(parent, current, depth, now)
+        caveat_result = check_caveats(
+            parent, current, depth, now, clamp_origin=not as_sender,
+        )
         if not caveat_result.valid:
             return DelegationResult(
                 valid=False,
@@ -2041,6 +2053,8 @@ def check_caveats(
     child: dict[str, Any],
     depth: int,
     now: int,
+    *,
+    clamp_origin: bool = True,
 ) -> CaveatResult:
     """Check parent's delegation_caveats against the delegation.
 
@@ -2054,6 +2068,10 @@ def check_caveats(
         child: Child capability entity.
         depth: Current delegation depth.
         now: Current timestamp in milliseconds.
+        clamp_origin: Measure ``max_delegation_ttl`` from
+            ``min(created_at, now + S)`` (S-8). ``False`` only in the
+            sender's frame (core -A): the bound reads the clock and is the
+            target's, so the sender measures ``expires_at - created_at``.
 
     Returns:
         CaveatResult indicating if caveats are satisfied.
@@ -2118,7 +2136,14 @@ def check_caveats(
         # *slightly* future stamp correctly, and that one refuses it outright.
         from entity_core.capability.temporal import DEFAULT_SKEW_MS
 
-        origin = min(child_created, now + DEFAULT_SKEW_MS)
+        # ⚠ **Not at the sender (core -A, which corrects -I §7's table).** A
+        # sender whose clock runs behind the target's clamped a forward-dated
+        # link the target accepts. The target applies the clamp on arrival,
+        # so nothing it refuses gets through by the sender skipping it.
+        origin = (
+            min(child_created, now + DEFAULT_SKEW_MS) if clamp_origin
+            else child_created
+        )
         child_ttl = child_expires - origin
         if child_ttl > max_ttl:
             return CaveatResult(

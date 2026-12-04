@@ -164,6 +164,46 @@ class TestTheReachMe:
         assert doc in (h.deliveries[0].included or {})
 
 
+class TestTheReachMeReversed:
+    """M-e reversed, Trace 2's grant: include ``/*/*``, a **concrete** exclude
+    ``/{P}/secret/*``, and ``include_payload`` on ``/*/secret/*``. go `-25-o`
+    §2: *"M-e's reverse trace has no test"* here.
+
+    §5 says the row is read only at a seat whose subscription matcher reads
+    ``/*/`` — a matcher that cannot delivers nothing for an unrelated reason.
+    The control is that proof at this seat: the same grant on ``/*/public/*``
+    delivers."""
+
+    @pytest.fixture
+    def h(self):
+        harness = build_harness()
+        yield harness
+        harness.extension.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_refused_at_subscribe_and_nothing_is_delivered(self, h):
+        cap = mint_caller_cap(h, [grant(["/*/*"], exclude=[f"/{h.peer}/secret/*"])])
+        r = await subscribe(h, cap, "/*/secret/*", include_payload=True)
+        assert r["status"] == 403, (
+            f"M-e reversed: an include_payload subscription on /*/secret/* under "
+            f"a grant excluding /P/secret/* was admitted ({r})"
+        )
+        assert r["result"]["data"]["code"] == "payload_unauthorized"
+        bind(h, "secret/doc", {"body": "excluded bytes"})
+        await settle()
+        assert h.deliveries == []
+
+    @pytest.mark.asyncio
+    async def test_control_the_matcher_reads_the_peer_wildcard(self, h):
+        cap = mint_caller_cap(h, [grant(["/*/*"], exclude=[f"/{h.peer}/secret/*"])])
+        r = await subscribe(h, cap, "/*/public/*", include_payload=True)
+        assert r["status"] == 200, r
+        doc = bind(h, "public/doc", {"body": "visible bytes"})
+        await settle()
+        assert len(h.deliveries) == 1
+        assert doc in (h.deliveries[0].included or {})
+
+
 class TestTheRootWildcardAtDispatch:
     """-M Amendment 1 at the check `subscribe` relies on: the dispatcher's
     §5.2 resource check (go's ``subscriptions.peer_wildcard_exclude_subscribe``

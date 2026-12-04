@@ -203,6 +203,9 @@ class RemoteConnectionPool:
         # no back-reference to the peer, and a pool built without one (the
         # plain transport case) has nowhere to bind and leaves it unset.
         self.envelope_ingest: "Callable[[Any], None] | None" = None
+        # Core §4.4: what this peer grants the peer it dials, carried as
+        # `authenticate.grant` (G-25m-1). Set by the owning Peer.
+        self.grant_for: "Callable[[str, Any, int], Any] | None" = None
 
     async def get_connection(
         self,
@@ -265,6 +268,7 @@ class RemoteConnectionPool:
                             # into OUR store. The dialer is the side that has
                             # one; a bare Connection has nowhere to bind.
                             envelope_ingest=self.envelope_ingest,
+                            grant_for=self.grant_for,
                             # §4.0a (S-26): the binding the ADDRESS names.
                             # Passing it is the whole of the fix; the value
                             # was already resolved where the profile was read.

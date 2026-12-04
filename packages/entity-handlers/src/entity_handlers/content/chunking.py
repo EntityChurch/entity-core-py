@@ -126,8 +126,10 @@ def build_fixed_size(data: bytes, chunk_size: int = DEFAULT_CHUNK_SIZE) -> BlobB
     For ``chunk_size`` ``S``, all chunks except possibly the final one
     are exactly ``S`` bytes. The blob carries ``chunking: 0``.
     """
-    if chunk_size <= 0:
-        raise ValueError("chunk_size must be positive")
+    # C1: defined for `chunk_size >= 1` (CONTENT §3.2). Without the refusal, 0
+    # never advances the offset.
+    if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
+        raise ValueError(f"fixed-size chunk_size {chunk_size!r} is below 1 (CONTENT §3.2)")
 
     chunks: list[Entity] = []
     chunk_hashes: list[Hash] = []
@@ -155,8 +157,8 @@ def build_fastcdc(data: bytes, target_size: int = DEFAULT_CHUNK_SIZE) -> BlobBui
     Cross-impl-load-bearing: Python, Go, and Rust MUST produce byte-
     identical chunks for the same input + ``target_size``.
     """
-    if target_size <= 0:
-        raise ValueError("target_size must be positive")
+    # C1, before any input is read: empty input never reaches the derivation.
+    fastcdc.check_target_size(target_size)
 
     chunks: list[Entity] = []
     chunk_hashes: list[Hash] = []

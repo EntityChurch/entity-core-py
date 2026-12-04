@@ -289,9 +289,13 @@ async def test_client_pool_writes_held_capability(tcp_server_peer):
         )
         assert post_dial is not None
         assert "held_capability" in post_dial.data
-        assert "minted_capability" not in post_dial.data, (
-            "client is grantee only for this peer; minted_capability should "
-            "be absent (no bidirectional handshake to record)"
+        # Core §4.4 (0.8.3.26): a serving peer that dials grants the peer it
+        # dials, and -P §4.2 puts that token in the remote's slot — so the
+        # dialer is a granter here too. This asserted the opposite until the
+        # dialer sent `authenticate.grant` (G-25m-1).
+        assert "minted_capability" in post_dial.data, (
+            "a serving dialer delivered no handshake token, or kept it in no "
+            "slot (core §4.4, -P §4.2)"
         )
         held_hash = post_dial.data["held_capability"]["hash"]
         assert held_hash == endpoint.capability.get("content_hash")

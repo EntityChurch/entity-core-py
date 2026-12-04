@@ -986,6 +986,10 @@ class Connection:
         accept_identity: Callable[[str], Any] | None = None,
         channel: str = DEFAULT_CHANNEL,
         open_stream: Callable[[], Any] | None = None,
+        grant_for: Callable[
+            [str, dict[str, Any] | None, int],
+            tuple[bytes, list[dict[str, Any]]] | None,
+        ] | None = None,
     ) -> Connection:
         """Connect to a peer and complete EXECUTE-based connect handshake.
 
@@ -1222,9 +1226,18 @@ class Connection:
             # §4.6 — `authenticate`: the initiator's declaration, its
             # identity, and its proof over THIS channel's binding.
             # ------------------------------------------------------------
+            # Core §4.4, *"Both ends grant by one rule"*: a serving peer that
+            # dials sends `grant` with at least its floor (G-25m-1). The
+            # grantee is the identity the first frame just proved, and the
+            # grant rides the declaration, so the session proof covers it.
+            dial_grant = (
+                grant_for(their_peer_id, first_frame_identity, active_format)
+                if grant_for is not None else None
+            )
             authenticate_execute, proof_included = (
                 create_connect_authenticate_execute(
                     keypair, binding, algorithm=active_format,
+                    grant=dial_grant,
                     # K-1: the initiator's own proof names the binding it
                     # ran on. This defaulted to `ecs`, so the first `plain`
                     # dial sent a proof asserting a binding the session was

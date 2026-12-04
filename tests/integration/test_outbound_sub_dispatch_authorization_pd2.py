@@ -1126,3 +1126,150 @@ class TestTheSenderDoesNotJudgeTheTargetsCredential:
         grant["constraints"] = 7
         cap, chain = _raw_target_minted(peer, raw_grants=[grant])
         await self._sent(peer, target_peer_id, cap, chain)
+
+
+def _delegated_under_a_ttl_cap(peer, *, created_at, expires_at, max_ttl=60_000,
+                               root_expires_at=None):
+    """Core -A §4: a link the target rooted under a ``max_delegation_ttl``
+    caveat, delegated by an intermediate to this peer, with the child's own
+    ``created_at`` / ``expires_at`` as the row's variable. Returns
+    ``(leaf_dict, chain)``."""
+    from entity_core.protocol.entity import Entity
+
+    intermediate = Keypair.generate()
+    inter_identity = create_identity_entity(intermediate)
+    overrides = {
+        "grantee": inter_identity.compute_hash(),
+        "delegation_caveats": {"max_delegation_ttl": max_ttl},
+    }
+    if root_expires_at is not None:
+        overrides["expires_at"] = root_expires_at
+    root, root_chain = _raw_target_minted(peer, overrides)
+    leaf = Entity(
+        type="system/capability/token",
+        data={
+            "grants": [Grant.create(
+                handlers=["*"], operations=["*"], resources=["/*/*"],
+            ).to_dict()],
+            "granter": inter_identity.compute_hash(),
+            "grantee": create_identity_entity(peer.keypair).compute_hash(),
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "parent": bytes(Entity.from_dict(root).compute_hash()),
+        },
+    )
+    sig = create_signature_entity(
+        intermediate, leaf.compute_hash(), inter_identity.compute_hash(),
+    )
+    return leaf.to_dict(), [
+        inter_identity.to_dict(), sig.to_dict(), root, *root_chain,
+    ]
+
+
+class TestAtTheSenderAChainCheckThatReadsTheClockIsTheTargets:
+    """Core -A (`PROPOSAL-POST-0.8.3.37-A-AT-THE-SENDER-A-CHAIN-CHECK-THAT-READS-
+    THE-CLOCK-IS-THE-TARGET-S`, DRAFT 1; go `-25-o` G-25o-1). The sender keeps
+    every chain check the credential's bytes fix and drops the ones that read
+    its clock — including the ``now + S`` clamp on ``max_delegation_ttl``'s
+    origin, which -I §7 had on the wrong side of its own line.
+
+    Each row presents a target-minted credential under the §6.2 default
+    grant: ``502`` is *sent* (no target is listening), ``403`` is *refused
+    here*. A-b is red without the fix: the clamp measured the forward-dated
+    link's TTL from now + S and refused it at the sender."""
+
+    @pytest.mark.asyncio
+    async def test_a_b_a_forward_dated_link_within_its_own_ttl_is_sent(
+        self, peer, target_peer_id,
+    ):
+        created = int(time.time() * 1000) + 600_000  # far past now + S
+        leaf, chain = _delegated_under_a_ttl_cap(
+            peer, created_at=created, expires_at=created + 30_000,
+        )
+        result = await _dispatch(
+            peer, target_peer_id, _default_scope_capability(),
+            dispatch_capability_entity=leaf, dispatch_capability_chain=chain,
+        )
+        assert result.status == 502, (
+            f"status {result.status}: the sender clamped a forward-dated "
+            "link's TTL to its own clock; under -A A2 that is the target's"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_b_control_the_same_link_dated_now_is_sent(
+        self, peer, target_peer_id,
+    ):
+        created = int(time.time() * 1000) - 1_000
+        leaf, chain = _delegated_under_a_ttl_cap(
+            peer, created_at=created, expires_at=created + 30_000,
+        )
+        result = await _dispatch(
+            peer, target_peer_id, _default_scope_capability(),
+            dispatch_capability_entity=leaf, dispatch_capability_chain=chain,
+        )
+        assert result.status == 502
+
+    @pytest.mark.asyncio
+    async def test_a_d_a_link_whose_own_bytes_exceed_the_ttl_is_refused(
+        self, peer, target_peer_id,
+    ):
+        """The control A-b needs: the TTL check is kept, measured from bytes."""
+        created = int(time.time() * 1000) + 600_000
+        leaf, chain = _delegated_under_a_ttl_cap(
+            peer, created_at=created, expires_at=created + 120_000,
+        )
+        result = await _dispatch(
+            peer, target_peer_id, _default_scope_capability(),
+            dispatch_capability_entity=leaf, dispatch_capability_chain=chain,
+        )
+        assert result.status == 403, (
+            f"status {result.status}: a link whose expires_at - created_at "
+            "exceeds max_delegation_ttl must still be refused at the sender"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_c_a_link_outliving_its_parent_is_refused(
+        self, peer, target_peer_id,
+    ):
+        now = int(time.time() * 1000)
+        leaf, chain = _delegated_under_a_ttl_cap(
+            peer, created_at=now, expires_at=now + 50_000,
+            root_expires_at=now + 40_000,
+        )
+        result = await _dispatch(
+            peer, target_peer_id, _default_scope_capability(),
+            dispatch_capability_entity=leaf, dispatch_capability_chain=chain,
+        )
+        assert result.status == 403
+
+    def test_the_target_still_clamps_the_same_link(self, peer):
+        """A2 moves the clamp; it does not remove it. Verified in the minting
+        peer's own frame (not as sender), A-b's link is refused."""
+        from entity_core.capability import delegation
+        from entity_core.protocol.entity import Entity
+
+        created = int(time.time() * 1000) + 600_000
+        leaf, chain = _delegated_under_a_ttl_cap(
+            peer, created_at=created, expires_at=created + 30_000,
+        )
+        by_hash = {}
+        for d in [*chain, create_identity_entity(peer.keypair).to_dict()]:
+            by_hash[bytes(Entity.from_dict(d).compute_hash())] = d
+
+        def find(target, signer):
+            return [
+                d for d in by_hash.values()
+                if (d.get("data") or {}).get("target") == target
+                and (d.get("data") or {}).get("signer") == signer
+            ]
+
+        kwargs = dict(defer_validity=True, holds_issuance_record=None)
+        foreign = FOREIGN_KEYPAIR.peer_id
+        at_target = delegation.verify_capability_chain(
+            leaf, by_hash.get, find, foreign, **kwargs,
+        )
+        as_sender = delegation.verify_capability_chain(
+            leaf, by_hash.get, find, foreign, as_sender=True, **kwargs,
+        )
+        assert as_sender.valid, as_sender.error
+        assert not at_target.valid and "S-8" in (at_target.error or ""), at_target

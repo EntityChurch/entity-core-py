@@ -334,14 +334,29 @@ def accept_reentry_grant(
     Raises:
         ReentryGrantError: with the reason. The caller logs and drops.
     """
-    included = [e for e in (envelope.included or []) if isinstance(e, dict)]
-
     named_hash = _cap_hash_the_root_names(envelope)
     if not named_hash:
         raise ReentryGrantError(
             "the frame's root names no capability (§7a.2a: the `params` ARE "
             "the cap entity), so there is nothing to resolve"
         )
+    return accept_named_grant(envelope.included, named_hash, remote_identity_hash)
+
+
+def accept_named_grant(
+    included: list[Any] | None,
+    named_hash: bytes,
+    remote_identity_hash: bytes,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """:func:`accept_reentry_grant`'s checks, given the hash a signed root
+    names: the §6.5 (b) frame's ``params``, or ``authenticate.grant.token``
+    (core §4.4, *"Both ends grant by one rule"* — the dialer's grant to the
+    peer it dials). Selection is by that named hash only (F160).
+
+    Raises:
+        ReentryGrantError: with the reason. The caller logs and drops.
+    """
+    included = [e for e in (included or []) if isinstance(e, dict)]
 
     # Resolve by the named hash, and let **recomputation** be the test rather
     # than the claimed `content_hash` — §1.8 item 1, validate then trust. A

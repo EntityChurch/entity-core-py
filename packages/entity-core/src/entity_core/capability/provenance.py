@@ -87,6 +87,9 @@ def minted_for(
         # -K §5.5: *"where root trust is relaxed, the record check goes with
         # it."* The record is the minting peer's, and so is the check.
         holds_issuance_record=None,
+        # -A A2: no check that reads this peer's clock refuses here —
+        # including the `now + S` bound on `max_delegation_ttl`'s origin.
+        as_sender=True,
     )
     if not chain.valid:
         return False

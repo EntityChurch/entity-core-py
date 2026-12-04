@@ -1164,6 +1164,7 @@ class Peer:
         # §6.5 (0.8.2.19) — see `Peer.ingest_received_envelope`. Same hook
         # shape as `on_dialed` and for the same reason.
         peer._remote_pool.envelope_ingest = peer.ingest_received_envelope
+        peer._remote_pool.grant_for = peer._dial_grant_for
         # §6.5 (b) discriminator, acceptor side: peer-ids whose establishment
         # this peer classified as "met at a §3 rendezvous key". Local, never
         # wire-read — see `mark_rendezvous_establishment`.
@@ -5717,6 +5718,18 @@ class Peer:
                 # seam has to be findable by peer-id.
                 self._register_inbound_reentry(conn_state, writer)
 
+                # Core §4.4, the other end of *"Both ends grant by one
+                # rule"*: the dialer's `authenticate.grant` is its capability
+                # for us, the authority we originate under on this
+                # connection. Checked as go's `AcceptGrant` checks it — the
+                # token the signed declaration names (never one picked out
+                # of `included`), granted by the peer just authenticated, to
+                # us — and connection-scoped, never written to the tree. A
+                # grant that fails confers nothing and refuses nothing.
+                self._accept_authenticate_grant(
+                    conn_state, params, envelope, remote_identity_hash,
+                )
+
                 # `EXTENSION-NETWORK` 1.12 — the acceptor's own keepalive
                 # loop, started at the same point the seam is registered
                 # because both are properties of an *established* connection
@@ -6430,6 +6443,138 @@ class Peer:
             return floor + policy_grants
         return floor
 
+    def _handshake_grant_for(
+        self,
+        who: str,
+        grantee_identity: Entity,
+        active_hash_format: int,
+    ) -> Envelope:
+        """The handshake token this peer delivers to ``who``, as a §6.5 (b)
+        carriage frame: minted or reused, recorded, the token it replaces
+        revoked, and the slot written — or raised.
+
+        One function for both places a DIALING peer grants (core §4.4, *"Both
+        ends grant by one rule"*): ``authenticate.grant`` at the dial, and the
+        §6.5 (b) reciprocal frame after a rendezvous establishment. go's
+        ``handshakeGrantFor`` is the same split. They share one slot per
+        remote (-P), so the second of the two reuses the first's token.
+
+        Raises:
+            ReentryGrantError: the assembly is empty — a peer that serves
+                nothing grants nothing (§4.4).
+            Exception: a record or marker that did not land; nothing is
+                delivered.
+        """
+        from entity_core.peer.reciprocal import build_reentry_grant_envelope
+
+        grantee_hash = grantee_identity.compute_hash()
+        # The contents are the grant we would issue this peer as an
+        # INBOUND dialer — the same assembly, keyed on the counterpart,
+        # not the flat §4.4 floor (Q2). Running the assembly rather than
+        # copying our own §6.6 cap is the point: the mirror is symmetric
+        # construction, and this peer's policy table governs what it
+        # hands out in both directions.
+        grants = self.assemble_inbound_grants(who, grantee_hash) or []
+        lifetime = self.handshake_lifetime_for(grantee_hash, who)
+        # -P §4.2, at the DIALING end: *"a token the dialing peer delivers
+        # to the peer it dials is a handshake token that peer holds."* So
+        # it shares the remote's one slot with the authenticate mint and
+        # the same reuse rule. ⛔ This minted fresh on every dial and
+        # recorded the token in no slot, so a withdrawal could find none
+        # of them (go `7439b93b` found the same at its dialer). Reuse is
+        # load-bearing: without it each dial would revoke the token a
+        # reverse-direction session to the same remote is using.
+        held = (
+            self._reusable_handshake_token(
+                grantee_hash, grants, active_hash_format, lifetime,
+            ) if grants else None
+        )
+        envelope = build_reentry_grant_envelope(
+            self.keypair, grantee_identity, grants, active_hash_format,
+            # S-7 rev 9: a handshake mint, stamped on `F`.
+            now_ms=int(time.time() * 1000),
+            # S-7 rev 10: *"the reciprocal mint is a handshake mint"* —
+            # so it reads the same lifetime function, not one fixed
+            # value for everyone. go found exactly that in its own
+            # dialer-side grant while building this revision.
+            expires_in_ms=lifetime,
+            held=held,
+        )
+        # Keep what we authored. The ruled Wielding shape (§6.5 (b)
+        # Carriage phase 2) has the acceptor cite the cap / granter /
+        # signature by REFERENCE and the dialer resolve all three "from
+        # its own content store, because it authored them" — which is
+        # only true if we actually kept them. Costs three entities and
+        # makes a reference-only origination verifiable here whether or
+        # not the counterpart also inlines them.
+        minted: Entity | None = None
+        for entity_dict in envelope.included:
+            stored, _ = Entity.from_wire_dict(entity_dict)
+            self.content_store.put(stored)
+            # -K §5.1: the acceptor presents this root back to us, so it
+            # is recorded before it leaves. A failed write raises, the
+            # best-effort arm below logs it, and nothing is sent.
+            if stored.type == "system/capability/token" and held is None:
+                self._record_issuance(stored)
+                minted = stored
+        if minted is not None:
+            # -P: revoke what this mint replaces, then the slot names the
+            # new token. A marker that does not land raises, and the arm
+            # below sends nothing.
+            self._revoke_replaced_handshake_token(
+                grantee_hash, minted.compute_hash(),
+            )
+            write_session(
+                self.emit_pathway,
+                self.content_store,
+                self.entity_tree,
+                remote_peer_id=who,
+                remote_identity_hash=grantee_hash,
+                remote_public_key=bytes(
+                    (grantee_identity.data or {}).get("public_key") or b"",
+                ) or None,
+                minted_capability=(minted, []),
+            )
+        return envelope
+
+    def _dial_grant_for(
+        self,
+        who: str,
+        identity: dict[str, Any] | None,
+        active_hash_format: int,
+    ) -> tuple[bytes, list[dict[str, Any]]] | None:
+        """``authenticate.grant`` for the peer being dialed (G-25m-1).
+
+        Core §4.4: *"A serving peer that dials sends `grant` with at least its
+        floor."* The grantee is ``identity``, the `system/peer` the
+        responder's first frame proved. Returns ``(token hash, entities for
+        included)``, or ``None`` to send no grant. **A failure here never
+        fails the dial**: the grant is authority the dialed peer does not yet
+        hold, and without it it sits where a peer that serves nothing leaves
+        it.
+        """
+        from entity_core.peer.reciprocal import ReentryGrantError
+
+        if not isinstance(identity, dict):
+            return None
+        try:
+            grantee_identity, _ = Entity.from_wire_dict(identity)
+            envelope = self._handshake_grant_for(
+                who, grantee_identity, active_hash_format,
+            )
+        except ReentryGrantError as exc:
+            logger.debug("[§4.4] no dial grant for %s: %s", who[:16], exc)
+            return None
+        except Exception as exc:  # noqa: BLE001 — best-effort by design
+            logger.debug("[§4.4] dial grant not built for %s: %s", who[:16], exc)
+            return None
+        # `included[0]` is the token, authored under the active format; its
+        # own `content_hash` names it (the builder computed it).
+        token = envelope.included[0].get("content_hash")
+        if not isinstance(token, (bytes, bytearray)) or not token:
+            return None
+        return bytes(token), list(envelope.included)
+
     async def _send_reciprocal_grant(self, conn: Any) -> None:
         """Mint the §6.5 (b) reciprocal capability and put it on the wire.
 
@@ -6444,10 +6589,7 @@ class Peer:
         and fail-closed. Breaking a working connection over it would trade a
         degradation for an outage.
         """
-        from entity_core.peer.reciprocal import (
-            ReentryGrantError,
-            build_reentry_grant_envelope,
-        )
+        from entity_core.peer.reciprocal import ReentryGrantError
 
         who = conn.session.remote_peer_id
         try:
@@ -6462,74 +6604,9 @@ class Peer:
                 )
                 return
             grantee_identity, _ = Entity.from_wire_dict(conn.remote_identity)
-            grantee_hash = grantee_identity.compute_hash()
-            # The contents are the grant we would issue this peer as an
-            # INBOUND dialer — the same assembly, keyed on the counterpart,
-            # not the flat §4.4 floor (Q2). Running the assembly rather than
-            # copying our own §6.6 cap is the point: the mirror is symmetric
-            # construction, and this peer's policy table governs what it
-            # hands out in both directions.
-            grants = self.assemble_inbound_grants(who, grantee_hash) or []
-            lifetime = self.handshake_lifetime_for(grantee_hash, who)
-            # -P §4.2, at the DIALING end: *"a token the dialing peer delivers
-            # to the peer it dials is a handshake token that peer holds."* So
-            # it shares the remote's one slot with the authenticate mint and
-            # the same reuse rule. ⛔ This minted fresh on every dial and
-            # recorded the token in no slot, so a withdrawal could find none
-            # of them (go `7439b93b` found the same at its dialer). Reuse is
-            # load-bearing: without it each dial would revoke the token a
-            # reverse-direction session to the same remote is using.
-            held = (
-                self._reusable_handshake_token(
-                    grantee_hash, grants, conn.active_hash_format, lifetime,
-                ) if grants else None
+            envelope = self._handshake_grant_for(
+                who, grantee_identity, conn.active_hash_format,
             )
-            envelope = build_reentry_grant_envelope(
-                self.keypair, grantee_identity, grants, conn.active_hash_format,
-                # S-7 rev 9: a handshake mint, stamped on `F`.
-                now_ms=int(time.time() * 1000),
-                # S-7 rev 10: *"the reciprocal mint is a handshake mint"* —
-                # so it reads the same lifetime function, not one fixed
-                # value for everyone. go found exactly that in its own
-                # dialer-side grant while building this revision.
-                expires_in_ms=lifetime,
-                held=held,
-            )
-            # Keep what we authored. The ruled Wielding shape (§6.5 (b)
-            # Carriage phase 2) has the acceptor cite the cap / granter /
-            # signature by REFERENCE and the dialer resolve all three "from
-            # its own content store, because it authored them" — which is
-            # only true if we actually kept them. Costs three entities and
-            # makes a reference-only origination verifiable here whether or
-            # not the counterpart also inlines them.
-            minted: Entity | None = None
-            for entity_dict in envelope.included:
-                stored, _ = Entity.from_wire_dict(entity_dict)
-                self.content_store.put(stored)
-                # -K §5.1: the acceptor presents this root back to us, so it
-                # is recorded before it leaves. A failed write raises, the
-                # best-effort arm below logs it, and nothing is sent.
-                if stored.type == "system/capability/token" and held is None:
-                    self._record_issuance(stored)
-                    minted = stored
-            if minted is not None:
-                # -P: revoke what this mint replaces, then the slot names the
-                # new token. A marker that does not land raises, and the arm
-                # below sends nothing.
-                self._revoke_replaced_handshake_token(
-                    grantee_hash, minted.compute_hash(),
-                )
-                write_session(
-                    self.emit_pathway,
-                    self.content_store,
-                    self.entity_tree,
-                    remote_peer_id=who,
-                    remote_identity_hash=grantee_hash,
-                    remote_public_key=bytes(
-                        (grantee_identity.data or {}).get("public_key") or b"",
-                    ) or None,
-                    minted_capability=(minted, []),
-                )
             async with conn.get_write_lock():
                 await send_envelope(conn.writer, envelope)
             logger.debug(
@@ -6544,6 +6621,49 @@ class Peer:
             logger.debug(
                 "[§6.5] reciprocal grant not sent to %s: %s", who[:16], exc,
             )
+
+    def _accept_authenticate_grant(
+        self,
+        conn_state: PeerConnectionState,
+        params: dict[str, Any],
+        envelope: Envelope,
+        remote_identity_hash: bytes | None,
+    ) -> None:
+        """Install the dialer's ``authenticate.grant`` (G-25m-1). Responder side."""
+        from entity_core.peer.reciprocal import ReentryGrantError, accept_named_grant
+        from entity_core.utils.ecf import normalize_hash
+
+        grant = ((params or {}).get("data") or {}).get("grant")
+        if not isinstance(grant, dict) or not remote_identity_hash:
+            return
+        token = normalize_hash(grant.get("token"))
+        if not token:
+            return
+        try:
+            capability, supporting = accept_named_grant(
+                envelope.included, bytes(token), bytes(remote_identity_hash),
+            )
+        except ReentryGrantError as exc:
+            logger.debug("[§4.4] authenticate.grant dropped: %s", exc)
+            return
+        cap_data = capability.get("data") or {}
+        grantee = normalize_hash(cap_data.get("grantee"))
+        if grantee is None or bytes(grantee) != bytes(self._get_local_identity_hash()):
+            logger.debug("[§4.4] authenticate.grant names another grantee — dropped")
+            return
+        # The token's own bundle — its signatures and its granter's identity —
+        # not the rest of `authenticate`'s `included` (the session proof),
+        # which is not this capability's chain (go's `grantBundle`).
+        granter = normalize_hash(cap_data.get("granter"))
+        bundle = [
+            e for e in supporting
+            if normalize_hash(e.get("content_hash")) == granter
+            or (
+                e.get("type") == "system/signature"
+                and normalize_hash((e.get("data") or {}).get("target")) == bytes(token)
+            )
+        ]
+        conn_state.install_originating_capability(capability, bundle)
 
     def _accept_reciprocal_grant(
         self,
@@ -6592,12 +6712,14 @@ class Peer:
         peer's policy-table entry — then **advertisement-filtered** (V7 §3;
         `entity_core.capability.advertisement`).
 
-        It has exactly two callers, deliberately:
+        It has exactly two call paths, deliberately:
 
         * :meth:`_handle_connect` — the §6.6 handshake mint, acceptor →
           dialer;
-        * :meth:`_send_reciprocal_grant` — the EXTENSION-SIGNALING §6.5 (b)
-          mint, dialer → acceptor, on a symmetric rendezvous establishment.
+        * :meth:`_handshake_grant_for` — dialer → acceptor: core §4.4's
+          ``authenticate.grant`` on every dial of a serving peer
+          (:meth:`_dial_grant_for`), and the EXTENSION-SIGNALING §6.5 (b)
+          reciprocal frame on a rendezvous establishment.
 
         One assembly with two callers is the Q2 ruling itself. "The mirror
         of what an inbound dialer receives" names the grant an inbound
@@ -7751,6 +7873,10 @@ class Peer:
                 host, port, self.keypair,
                 accept_identity=_accept,
                 envelope_ingest=self.ingest_received_envelope,
+                # §4.4: every dial of a serving peer grants. The grant is
+                # what this peer would hand the other were it dialed by it,
+                # and the one slot per remote makes a repeat dial reuse it.
+                grant_for=self._dial_grant_for,
             )
         except DiscoveryDialRefusedError as refused:
             return refused.peer_id, False

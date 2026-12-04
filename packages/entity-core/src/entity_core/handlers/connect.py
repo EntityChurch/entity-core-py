@@ -426,12 +426,12 @@ def check_declarations(
     # wrong answers: a sender learns nothing, and the next peer it speaks to
     # refuses it.
     #
-    # ⚠ **Typed here, and read nowhere — deliberately.** §4.4's *"a serving
-    # peer that dials sends `grant` with at least its floor"* is **unbuilt at
-    # this seat** (we send none), and building the send side is a separate
-    # change with its own authority questions. What step 4 owes regardless is
-    # the type gate: a declared field is judged whether or not this peer acts
-    # on it, or the field's meaning differs by which peer reads it.
+    # ⚠ **Typed here; read after establishment.** The type gate is step 4's
+    # and judges the field whether or not anything acts on it. What it means
+    # is read by the peer once the session is up
+    # (`Peer._accept_authenticate_grant`), and this seat now sends one too
+    # (`Peer._dial_grant_for`, core §4.4; G-25m-1). Until 2026-11-25 it sent
+    # none and read none.
     grant = params_data.get("grant")
     if grant is not None:
         if not isinstance(grant, dict):
@@ -1619,8 +1619,14 @@ def create_connect_authenticate_execute(
     hash_formats: list[str] | None = None,
     key_types: list[str] | None = None,
     now_ms: int | None = None,
+    grant: tuple[bytes, list[dict[str, Any]]] | None = None,
 ) -> tuple[Execute, list[dict[str, Any]]]:
     """The initiator's `authenticate`, with its declaration and its proof.
+
+    ``grant`` is ``(token hash, the token's entities)``: §3.8's
+    ``authenticate.grant``, the bare record ``{token}``, with the token, its
+    signature and the granter's identity carried in ``included`` (core §4.4,
+    *"Both ends grant by one rule"*; G-25m-1).
 
     > *"Having authenticated the responder (§4.7), the initiator sends
     > `authenticate` — an EXECUTE on `system/protocol/connect` with no
@@ -1663,6 +1669,9 @@ def create_connect_authenticate_execute(
             else list(DEFAULT_ADVERTISED_KEY_TYPES)
         ),
     }
+    if grant is not None:
+        # In the declaration, before the proof is built over it (K-2).
+        data["grant"] = {"token": bytes(grant[0])}
     authenticate_entity = Entity(
         type="system/protocol/connect/authenticate",
         data=data,
@@ -1695,7 +1704,14 @@ def create_connect_authenticate_execute(
     # py's authenticate reached go `6bd9be7f` at 0x01 and was refused at step
     # 4. The floor is pinned on the Execute, so no caller can forget it.
     execute.hash_algorithm = ALG_ECFV1_SHA256
-    return execute, proof.included()
+    included = proof.included()
+    if grant is not None:
+        seen = {bytes(e["content_hash"]) for e in included if e.get("content_hash")}
+        for entity_dict in grant[1]:
+            h = entity_dict.get("content_hash")
+            if h is None or bytes(h) not in seen:
+                included.append(entity_dict)
+    return execute, included
 
 
 def verify_connect_authenticate_response(

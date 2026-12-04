@@ -324,3 +324,47 @@ class TestConstants:
 
     def test_get_batch_size_is_64(self):
         assert chunking.GET_BATCH_SIZE == 64
+
+
+class TestAChunkerRefusesWhatItCannotCompute:
+    """Chunk-size proposal C1/C2 (`PROPOSAL-A-CHUNK-SIZE-IS-THE-SENDER-S-CLAIM-…`,
+    DRAFT 1; go `-25-o` G-25o-2). Each chunker has a stated domain and
+    refuses outside it, promptly: CS-1 (FastCDC), CS-2 (fixed-size). CS-5:
+    a blob declaring a size outside the domain still reassembles."""
+
+    @pytest.mark.parametrize("target", [0, 1, 2, 3, 2**62, 2**64 - 1, -1])
+    @pytest.mark.parametrize("data", [b"", b"x" * 5000])
+    def test_cs_1_fastcdc_outside_4_to_2_62_is_an_error(self, target, data):
+        with pytest.raises(ValueError, match="CONTENT §3.6.2"):
+            build_fastcdc(data, target)
+
+    @pytest.mark.parametrize("target", [4, 5, 2**62 - 1])
+    def test_cs_1_control_the_domain_edges_chunk(self, target):
+        result = build_fastcdc(b"y" * 64, target)
+        assert b"".join(c.data["payload"] for c in result.chunks) == b"y" * 64
+
+    def test_cs_1_bits_is_exact_just_below_a_large_power_of_two(self):
+        """A float `log2(2**53 - 1)` rounds to 53.0; `floor` is 52."""
+        from entity_handlers.content.fastcdc import derive_params
+
+        _, _, mask_s, mask_l = derive_params(2**53 - 1)
+        assert (mask_s, mask_l) == ((1 << 54) - 1, (1 << 50) - 1)
+
+    @pytest.mark.parametrize("size", [0, -1, True])
+    def test_cs_2_fixed_size_below_1_is_an_error(self, size):
+        with pytest.raises(ValueError, match="CONTENT §3.2"):
+            build_fixed_size(b"x" * 10, size)
+
+    def test_cs_5_a_blob_declaring_chunk_size_0_reassembles(self):
+        store = ContentStore()
+        body = b"the chunk list is authoritative\n" * 10
+        built = build_fixed_size(body, 64)
+        for c in built.chunks:
+            store.put(c)
+        claimed = chunking._blob_entity(
+            total_size=len(body), chunk_size=0, chunking=CHUNKING_FASTCDC_NC2,
+            chunk_hashes=[c.compute_hash() for c in built.chunks],
+        )
+        store.put(claimed)
+        verify_content(claimed, store)
+        assert reassemble_content(claimed.compute_hash(), store) == body

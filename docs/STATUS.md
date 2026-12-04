@@ -50,6 +50,16 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
+## A synced file is written even when its chunk size cannot be computed, and a dialer grants the peer it dials (2026-11-25, later)
+
+- A local-files sync write whose incoming blob declared an unusable chunk size was silently dropped. It is now written,
+  and the re-check chunks with the blob's own method.
+- The chunkers refuse sizes outside their domain instead of looping or computing an undefined answer.
+- A peer about to present a credential no longer refuses it by its own clock; the receiving peer decides.
+- A serving peer now grants the peer it dials, in the handshake.
+
+The containerized suite is green: 6799 passed, 81 expected skips.
+
 ## A history serves only what its reader may read, and a version operation writes only what its caller may put (2026-11-25)
 
 The last fixes before the tag. Each was found by another implementation reading this one's source, and none was

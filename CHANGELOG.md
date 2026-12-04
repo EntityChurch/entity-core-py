@@ -52,7 +52,8 @@ proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (iss
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
-DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for) and
+DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
+chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4) and
 **`-L`** Amendment 3's first pass with
 **`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 (a hash the caller
 names is authority to nothing; Amendments 2 and 3 in part, see below), REVISION 3.17's H-9, H-11 and H-12, the kept-version
@@ -62,6 +63,21 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A synced file is written even when the incoming blob's chunk size cannot be computed, and a dialer grants the peer it dials (2026-11-25)**
+
+- **A local-files sync write is no longer dropped.** When the incoming blob declared a chunk size the file could not be
+  re-chunked at (for example `0`), the re-check raised and the file never received the synced bytes. A re-check that
+  cannot run now counts as *changed*, and the write goes ahead. The re-check also uses the blob's own `chunking`, so a
+  fixed-size blob of bytes already on disk is no longer rewritten on every event.
+- ⚠ **Breaking: the chunkers refuse sizes they cannot compute.** FastCDC refuses `target_size` outside
+  `4 ≤ target_size < 2^62`, and fixed-size refuses `chunk_size < 1`, with `ValueError`. FastCDC's `bits` is now exact
+  for every size.
+- **A peer presenting a credential another peer minted no longer judges it by its own clock.** `max_delegation_ttl` is
+  measured from the link's own `created_at` at the sender. The receiving peer still applies the clock bound.
+- **A serving peer that dials sends `authenticate.grant`**: its grant to the peer it dials, from the same assembly and
+  the same one-token-per-remote slot as every other handshake grant. The dialed peer installs it as that connection's
+  authority to call back. A dialer whose floor is empty sends none.
 
 **A history serves and admits only what its principal may read, and every binding a version operation writes is the caller's to `put` (`-L` Amendment 5, `PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ` Amendment 2 §14.1, EXTENSION-REVISION §9.5, `-M` Amendment 1, ROLE 2.10):**
 

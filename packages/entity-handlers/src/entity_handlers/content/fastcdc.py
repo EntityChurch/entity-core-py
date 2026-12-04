@@ -35,7 +35,6 @@ which returns the start offsets only; `chunks_of` slices the bytes.
 from __future__ import annotations
 
 import hashlib
-from math import log2
 from typing import Iterator
 
 # 64-bit truncation mask. Applied to the rolling fingerprint on every
@@ -63,6 +62,33 @@ def _derive_gear_table() -> tuple[int, ...]:
 GEAR_TABLE: tuple[int, ...] = _derive_gear_table()
 
 
+#: CONTENT §3.6.2's domain (chunk-size proposal C1): ``bits >= NC`` needs
+#: ``target_size >= 4``, and ``mask_s = (1 << (bits + NC)) - 1`` stays inside
+#: 64 bits for ``bits <= 61``, which is every ``target_size < 2**62``.
+TARGET_SIZE_MIN: int = 4
+TARGET_SIZE_LIMIT: int = 1 << 62
+
+
+def check_target_size(target_size: int) -> None:
+    """Refuse a ``target_size`` outside §3.6.2's domain (C1) with ``ValueError``.
+
+    A blob's ``chunk_size`` is another peer's claim, and a chunker handed one it
+    cannot compute at has no defined output. Below 4, ``bits - NC`` is negative;
+    at ``2**62`` and above, ``mask_s`` no longer fits the 64-bit fingerprint
+    the masks are tested against. Refusing is the one answer every
+    implementation gives alike.
+    """
+    if (
+        not isinstance(target_size, int)
+        or isinstance(target_size, bool)
+        or not TARGET_SIZE_MIN <= target_size < TARGET_SIZE_LIMIT
+    ):
+        raise ValueError(
+            f"FastCDC target_size {target_size!r} is outside "
+            f"{TARGET_SIZE_MIN} <= target_size < 2**62 (CONTENT §3.6.2)"
+        )
+
+
 def derive_params(target_size: int) -> tuple[int, int, int, int]:
     """Return ``(min_size, max_size, mask_s, mask_l)`` per §3.6.2.
 
@@ -75,13 +101,14 @@ def derive_params(target_size: int) -> tuple[int, int, int, int]:
     * ``mask_l`` (easier, fewer bits) covers the above-target phase —
       more matches, pulls oversized chunks back to target.
 
-    `bits = floor(log2(target_size))` per §3.6.2.
+    `bits = floor(log2(target_size))` per §3.6.2 — taken as
+    ``bit_length() - 1``, exact at every size, where a float ``log2`` rounds
+    up just below a large power of two.
     """
-    if target_size <= 0:
-        raise ValueError("target_size must be positive")
+    check_target_size(target_size)
     min_size = target_size // 4
     max_size = target_size * 2
-    bits = int(log2(target_size))
+    bits = target_size.bit_length() - 1
     mask_s = (1 << (bits + 2)) - 1
     mask_l = (1 << (bits - 2)) - 1
     return (min_size, max_size, mask_s, mask_l)
@@ -163,8 +190,6 @@ def stream_chunks(
     DOMAIN-LOCAL-FILES v1.3 §4.3 L4 promotion: streaming ingest is a
     conformant alternative SHOULD for blob sizes ≥ 64 MiB.
     """
-    if target_size <= 0:
-        raise ValueError("target_size must be positive")
     min_size, max_size, mask_s, mask_l = derive_params(target_size)
     buf = bytearray()
 

@@ -373,3 +373,9 @@ if the declaration is right the fault is in the cache or the unpack, not in your
   branch that conflicts with everything. **And never type a person's address into a command:** a hand-written
   `Signed-off-by:` on a merge tripped the operator's email guard; `git merge --signoff` and `git commit -s` take the
   identity from git config.
+
+- **NEVER MOVE THE WORKING TREE WHILE `make test` IS BUILDING ITS IMAGE.** *2026-11-25.* A `git stash` / `stash pop`
+  to compare ruff counts ran while a background `make test` was at `COPY packages/`. The image might have held either
+  tree, and the run had to be stopped and repeated. Once the log shows the dev stage's `COPY` steps done, the image is
+  fixed and edits are safe. Before that, read only. Compare a before/after with `git show HEAD:<path>` into `/tmp`,
+  never by stashing.
