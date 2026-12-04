@@ -67,12 +67,24 @@ def _register_cext_type_adapters(encoder: _PyCBOREncoder) -> None:
     encoder._encoders[_cext_types.CBORSimpleValue] = _PyCBOREncoder.encode_simple_value
     encoder._encoders[type(_cext_types.undefined)] = _PyCBOREncoder.encode_undefined
 
-# Algorithm identifiers per ENTITY-CBOR-ENCODING §8.2
-ALG_ECFV1_SHA256: int = 0x00
-ALG_ECFV1_SHA384: int = 0x01
-ALG_ECFV1_SHA512: int = 0x02
+# Algorithm identifiers per ENTITY-CBOR-ENCODING §8.2 / §1.2's registry.
+#
+# ⚠ **A name here is an earmark, not a licence.** §1.2's `Status` column has
+# normative force (`[MUST]`, 0.8.3.8) and `0x02` is **Reserved** — held, not
+# allocated, and the earmark may be withdrawn. A peer MUST NOT emit a
+# reserved code. The constant stays because the registry entry exists and
+# code that reasons about the registry should name it rather than spell
+# `0x02`; what enforces the rule is
+# :data:`SUPPORTED_CONTENT_HASH_FORMATS`, which every mint and every
+# dispatch consults.
+ALG_ECFV1_SHA256: int = 0x00  # Production — every peer MUST support it
+ALG_ECFV1_SHA384: int = 0x01  # Validated — cross-impl byte equality established
+ALG_ECFV1_SHA512: int = 0x02  # **Reserved** — never minted, never dispatched on
 
-# Expected digest sizes per algorithm
+# Expected digest sizes per format code. A transcription of §1.2's table,
+# **including reserved codes**, so a reader can size a value it is about to
+# refuse. Never use this as a support predicate — see :func:`is_hash_ref`,
+# which did, and so treated a reserved-code blob as a live reference.
 DIGEST_SIZES: dict[int, int] = {
     ALG_ECFV1_SHA256: 32,
     ALG_ECFV1_SHA384: 48,
@@ -434,16 +446,42 @@ def compute_ecf_hash(obj: Any, algorithm: int = ALG_ECFV1_SHA256) -> Hash:
     Raises:
         ValueError: If algorithm is not supported.
     """
+    # **A Reserved code is held, not allocated, and MUST NOT be emitted**
+    # (§1.2's Status column, `[MUST]` at 0.8.3.8; scope pinned 0.8.3.12).
+    # *"Emitting is minting or transmitting under the code, wherever the
+    # value sits."* This function is the mint, so this is the gate.
+    #
+    # ⚠ **The SHA-512 branch below used to exist**, and `0x02` is
+    # **Reserved** — *"an algorithm may be earmarked for the code, and the
+    # earmark may be withdrawn."* So this peer would mint a permanent
+    # content address under a code whose meaning is not final, on request,
+    # and every other peer would then have to read that name. The verify
+    # path already refused `0x02` (`SUPPORTED_CONTENT_HASH_FORMATS`), which
+    # is the asymmetry that let it survive: we could not read what we could
+    # write, so no round-trip test could see it.
+    #
+    # The gate is the supported set rather than a branch list, so promoting
+    # a reserved slot is one edit in one place and cannot half-land.
+    if algorithm not in SUPPORTED_CONTENT_HASH_FORMATS:
+        raise UnsupportedContentHashFormatError(
+            f"refusing to mint under content_hash_format {algorithm:#x}: not "
+            f"in this peer's supported set "
+            f"{sorted(SUPPORTED_CONTENT_HASH_FORMATS)}. A Reserved code "
+            f"(§1.2) is held, not allocated, and MUST NOT be emitted"
+        )
+
     ecf_bytes = ecf_encode(obj)
 
     if algorithm == ALG_ECFV1_SHA256:
         digest = hashlib.sha256(ecf_bytes).digest()
     elif algorithm == ALG_ECFV1_SHA384:
         digest = hashlib.sha384(ecf_bytes).digest()
-    elif algorithm == ALG_ECFV1_SHA512:
-        digest = hashlib.sha512(ecf_bytes).digest()
-    else:
-        raise ValueError(f"Unsupported algorithm: {algorithm}")
+    else:  # pragma: no cover — unreachable while the guard above holds
+        raise UnsupportedContentHashFormatError(
+            f"content_hash_format {algorithm:#x} is in the supported set but "
+            f"has no digest implementation here — the set and the branches "
+            f"below it have drifted"
+        )
 
     return bytes([algorithm]) + digest
 
@@ -584,14 +622,25 @@ def is_zero_hash(h: object) -> bool:
 def is_hash_ref(val: object) -> bool:
     """True if ``val`` is a flat hash reference (algorithm byte + digest).
 
-    A hash reference is bytes whose leading format byte names a known algorithm
-    and whose length matches that algorithm's digest size (e.g. 33 bytes for
-    ECFv1-SHA-256, 49 for SHA-384, 65 for SHA-512). This is the crypto-agile
-    way to recognize an embedded reference in entity data — prefer it over a
-    fixed ``len(val) == 33`` check, which silently fails to spot a reference
-    once a digest of a different length is in use.
+    A hash reference is bytes whose leading format byte names a format **this
+    peer supports** and whose length matches that format's digest size (33
+    bytes for ECFv1-SHA-256, 49 for SHA-384). This is the crypto-agile way to
+    recognize an embedded reference in entity data — prefer it over a fixed
+    ``len(val) == 33`` check, which silently fails to spot a reference once a
+    digest of a different length is in use.
+
+    **The predicate is `SUPPORTED_CONTENT_HASH_FORMATS`, not `DIGEST_SIZES`,
+    and the difference is a Reserved code** (0.8.3.12/0.8.3.16).
+    `DIGEST_SIZES` is a registry transcription and carries earmarks; this
+    function is a **dispatch** predicate — saying *yes* to a value is what
+    makes something go and resolve it. §1.2: *"refusing happens where the
+    receiver dispatches on the value."* Keying it off the registry made a
+    65-byte `0x02`-prefixed blob a live reference that nothing downstream
+    could then read, because every reader consults the supported set.
     """
     if not isinstance(val, (bytes, bytearray)) or len(val) < 1:
+        return False
+    if val[0] not in SUPPORTED_CONTENT_HASH_FORMATS:
         return False
     expected_size = DIGEST_SIZES.get(val[0])
     return expected_size is not None and len(val) == 1 + expected_size

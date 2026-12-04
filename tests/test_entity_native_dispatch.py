@@ -327,20 +327,75 @@ class TestFailClosedHandlerGrant:
         assert "missing" in result["result"]["data"]["message"].lower()
 
     @pytest.mark.asyncio
-    async def test_empty_grants_denied(self, setup):
+    async def test_an_empty_grant_is_valid_and_the_handler_runs(self, setup):
+        """§6.8: *"A grant with an empty `grants` array is a valid, signed
+        grant for a pure-functional handler."*
+
+        **This row asserted the opposite, and it was asserting the
+        pre-0.8.1 rule.** §6.2 item 1 read *"present and non-empty"* until
+        **0.8.1 CAP-1** corrected it, because that *"contradicted §6.8 …
+        and refused to dispatch the pure-functional entity-native handler
+        §6.8 exists to bless."* We carried the old reading through the
+        whole 0.8.2 line, so an entire legitimate handler class was
+        undispatchable on this peer while the suite called it fail-closed.
+
+        Non-emptiness added no safety and that is the part worth keeping:
+        the ceiling model is satisfied by **presence and validity**, and
+        every impure operation in the handler still fails its own per-op
+        check against an empty grant — which is what
+        `test_an_empty_grant_still_authorizes_nothing_impure` drives.
+        `entity-core-rust` already allowed it; the divergence was ours.
+        """
         ext, cs, et, ep, keypair = setup
         et.set("app/foo/expr", _store_lit(cs, 99))
 
         wrapper = ext.make_entity_native_handler("app/foo/expr")
         ctx = _handler_ctx(
             ep, keypair.peer_id,
-            handler_grant={"grants": []},  # present but empty
+            handler_grant={"grants": []},  # present, valid, and empty
         )
 
         result = await wrapper("app/foo", "compute", {}, ctx)
-        assert result["status"] == 403
-        assert result["result"]["data"]["code"] == "permission_denied"
-        assert "empty" in result["result"]["data"]["message"].lower()
+        assert result["status"] == 200, (
+            f"a pure-functional handler with an empty grant answered "
+            f"{result['status']}; §6.8 blesses exactly this handler class"
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_empty_grant_still_authorizes_nothing_impure(self, setup):
+        """The safety half, and the reason removing the non-emptiness check
+        costs nothing.
+
+        §6.8: *"any impure operation in the handler's expression or code
+        fails its per-op capability check because nothing in the grant
+        covers the target."* So an empty grant is a **ceiling of nothing**,
+        not an absence of a ceiling — which is what made the old
+        `non-empty` check redundant as well as wrong. Without this row, the
+        change above reads as a relaxation.
+
+        The refusal is an error **value** inside a `200` — compute's own
+        `permission_denied` from §9.1's value registry, not §3.3's wire
+        code. The two spellings are swapped between those registries and
+        this row is one of the places you can see it.
+        """
+        ext, cs, et, ep, keypair = setup
+        et.set("secret/value", cs.put(Entity(type="primitive/any", data={"v": 1})))
+        et.set(
+            "app/foo/expr",
+            cs.put(Entity(type="compute/lookup/tree", data={"path": "secret/value"})),
+        )
+
+        wrapper = ext.make_entity_native_handler("app/foo/expr")
+        ctx = _handler_ctx(ep, keypair.peer_id, handler_grant={"grants": []})
+
+        result = await wrapper("app/foo", "compute", {}, ctx)
+        assert result["status"] == 200
+        assert result["result"]["type"] == "compute/error"
+        assert result["result"]["data"]["code"] == "permission_denied", (
+            f"an impure op under an empty grant answered "
+            f"{result['result']['data'].get('code')!r}; the empty grant is a "
+            f"ceiling of nothing and must cover nothing"
+        )
 
     @pytest.mark.asyncio
     async def test_present_grant_proceeds(self, setup):

@@ -988,6 +988,29 @@ def check_path_permission(
     if now is None:
         now = int(time.time() * 1000)
 
+    # §6.3 `[MUST]` (0.8.3.17) — *"if authority is null or not decodable as a
+    # capability: return DENY; an absent authority has no grants — fail
+    # closed."*
+    #
+    # This arm did not exist, and its absence was not a permissive default —
+    # it was a **crash**. `capability_data.get(...)` and `temporal_validity`
+    # both assume a dict, so a `None` authority raised `AttributeError` out of
+    # the middle of an authorization check. Whether that surfaces as a `500`,
+    # a dropped connection, or an exception a caller swallows into an `allow`
+    # depends entirely on the call site, which is the worst property an
+    # authorization primitive can have: the answer to *"may this caller touch
+    # this path"* became a question about error handling.
+    #
+    # Reachable from more than one direction. `ctx.caller_capability` is typed
+    # `dict[str, Any]` but an internally-synthesized context can carry an
+    # empty or absent one; `serve_bound` resolves to `handler_grant`, which a
+    # test harness or a future call site may not have populated; and §6.3's
+    # own pseudocode lists *"not decodable as a capability"* beside null,
+    # which is a wire-shaped value this function can be handed by any handler
+    # that read one out of `included`.
+    if not isinstance(capability_data, dict):
+        return False
+
     # V7 §PR-8: grant resource patterns canonicalize against the granter's
     # namespace; the request path against the verifier's.
     grant_frame = granter_peer_id if granter_peer_id is not None else local_peer_id

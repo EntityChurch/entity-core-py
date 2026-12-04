@@ -133,6 +133,55 @@ class UnsupportedKeyTypeError(ValueError):
     `400 unsupported_key_type` (V7 §4.7)."""
 
 
+#: §1.5's `hash_type` registry — the **allocated** set, and nothing else
+#: (0.8.3.16). `0x00` is the identity multihash and `0x01` the SHA-256
+#: fingerprint; every other value is unallocated.
+#:
+#: This set exists because a `peer_id`'s code is **two** codes — its
+#: `key_type` and its `hash_type` — and only the first had a gate. A
+#: `peer_id` carrying `hash_type = 0x02` decoded cleanly here, carried a
+#: digest of whatever length it liked, and reached the identity binding,
+#: where it failed as `401 identity_mismatch`: an authentication verdict on a
+#: caller whose key material was never in question, naming a remedy (*use the
+#: right key*) that is not the one it needs (*use an allocated hash_type*).
+ALLOCATED_HASH_TYPES: frozenset[int] = frozenset({HASH_TYPE_IDENTITY, HASH_TYPE_SHA256})
+
+
+def validate_supported_hash_type(hash_type: int, key_type: int) -> None:
+    """0.8.3.16 — reject a `peer_id`'s `hash_type` this peer cannot dispatch on.
+
+    *"A `peer_id` whose `hash_type` is unallocated, or allocated but not one
+    this peer implements for its `key_type`, is refused* **`400
+    unsupported_key_type`** *; `invalid_request` only if it does not decode."*
+
+    Both halves are here deliberately. **Unallocated** is the registry
+    question above. **Allocated-but-not-implemented** is the per-key-type
+    one: Ed448's identity form is 57 bytes and exceeds the floor, so a peer
+    implementing Ed448 implements it in SHA-256-form only — an Ed448 peer_id
+    in identity form is a well-formed address this peer cannot resolve, which
+    is the same refusal for the same reason.
+
+    Raises :class:`UnsupportedKeyTypeError` — one exception type for one wire
+    code, because §4.7 gives the two inputs one row and `hash_type` has no
+    code of its own. Ordered at §4.7 step 7 with the key types, never at step
+    4: *"a value the version does not allocate is not structure"*.
+    """
+    if hash_type not in ALLOCATED_HASH_TYPES:
+        raise UnsupportedKeyTypeError(
+            f"unallocated hash_type {hash_type:#x} in peer_id; "
+            f"§1.5 allocates {sorted(ALLOCATED_HASH_TYPES)}"
+        )
+    # Ed448 (and any key whose raw form exceeds the floor) is implemented in
+    # SHA-256-form only; identity-form is allocated but unreachable for it.
+    if key_type == KEY_TYPE_ED448 and hash_type == HASH_TYPE_IDENTITY:
+        raise UnsupportedKeyTypeError(
+            f"hash_type {hash_type:#x} (identity) is allocated but not "
+            f"implemented for key_type {key_type:#x} (ed448): the raw key "
+            "exceeds the floor digest size, so this peer reads ed448 "
+            "peer-ids in SHA-256-form only"
+        )
+
+
 def validate_supported_key_type(key_type: int) -> None:
     """V7 v7.66 §4.4 surface 6 — reject unallocated/unsupported key_type bytes.
 

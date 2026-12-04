@@ -255,13 +255,29 @@ class TestIsHashRef:
         assert is_hash_ref(compute_ecf_hash({"type": "x", "data": {}}))
         assert is_hash_ref(bytes([ALG_ECFV1_SHA256]) + b"\x00" * 32)
 
-    def test_longer_digest_algorithms_recognized(self):
-        """SHA-384 (49 bytes) and SHA-512 (65 bytes) refs are recognized.
-
-        This is the crux: len==33 would miss both of these.
+    def test_a_longer_digest_in_a_supported_format_is_recognized(self):
+        """SHA-384 (49 bytes) is a ref. This is the crux: `len == 33` misses it.
         """
         assert is_hash_ref(bytes([ALG_ECFV1_SHA384]) + b"\x00" * 48)
-        assert is_hash_ref(bytes([ALG_ECFV1_SHA512]) + b"\x00" * 64)
+
+    def test_a_reserved_format_code_is_not_a_hash_ref(self):
+        """`0x02` is **Reserved** (§1.2), and this row used to assert the
+        opposite.
+
+        It asserted *SHA-512 refs are recognized*, bracketed with SHA-384 as
+        though the two were the same kind of thing. They are not: `0x01` is
+        Validated and `0x02` is held, not allocated — *"an algorithm may be
+        earmarked for the code, and the earmark may be withdrawn"* — and a
+        peer MUST NOT emit a reserved code or dispatch on one (0.8.3.8,
+        0.8.3.12).
+
+        Saying *yes* here is what makes something downstream go and resolve
+        the value, and every reader consults
+        `SUPPORTED_CONTENT_HASH_FORMATS` and refuses. So the old behaviour
+        manufactured a reference that this peer recognised and could not
+        read — the asymmetry is why no round-trip test caught it.
+        """
+        assert not is_hash_ref(bytes([ALG_ECFV1_SHA512]) + b"\x00" * 64)
 
     def test_unknown_format_byte_rejected(self):
         """A 33-byte value with an unknown leading byte is NOT a hash ref.
@@ -269,6 +285,36 @@ class TestIsHashRef:
         Stricter (and more correct) than len==33, which accepted any 33 bytes.
         """
         assert not is_hash_ref(bytes([0xFF]) + b"\x00" * 32)
+
+    def test_the_mint_refuses_a_reserved_format_code(self):
+        """The other half, and the one that is a MUST rather than a
+        predicate: *"a peer MUST NOT emit a reserved code"*, and *"emitting
+        is minting or transmitting under the code, wherever the value sits"*
+        (§1.2, 0.8.3.8/0.8.3.12).
+
+        `compute_ecf_hash` had a live `elif algorithm == ALG_ECFV1_SHA512`
+        branch, so this peer minted a permanent content address under a code
+        whose assignment is not final, on request — and every other peer
+        would then have to read that name. Nothing drove it, because the
+        **verify** path already refused `0x02`: we could not read what we
+        could write, so no round-trip could see it.
+        """
+        import pytest
+
+        from entity_core.utils.ecf import UnsupportedContentHashFormatError
+
+        with pytest.raises(UnsupportedContentHashFormatError):
+            compute_ecf_hash({"type": "x", "data": {}}, algorithm=ALG_ECFV1_SHA512)
+
+    def test_the_mint_still_serves_both_supported_formats(self):
+        """The control. The row above is satisfied by a mint that refuses
+        everything, including the floor."""
+        assert len(
+            compute_ecf_hash({"type": "x", "data": {}}, algorithm=ALG_ECFV1_SHA256)
+        ) == 33
+        assert len(
+            compute_ecf_hash({"type": "x", "data": {}}, algorithm=ALG_ECFV1_SHA384)
+        ) == 49
 
     def test_wrong_length_for_algorithm_rejected(self):
         """Known algorithm byte but mismatched digest length is not a ref."""

@@ -48,6 +48,7 @@ from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     DEFAULT_ADVERTISED_KEY_TYPES,
+    SUPPORTED_CONTENT_HASH_FORMATS,
     Hash,
     default_advertised_hash_formats,
     hash_equals,
@@ -273,7 +274,26 @@ def handle_connect_hello(
             status=409,
         )
 
-    # Params is a full entity per spec - data contains the actual fields
+    # ------------------------------------------------------------------
+    # §4.7 refusal order step 4 — STRUCTURE. `400 invalid_request`.
+    #
+    # The order below is §4.7's and it is a `[MUST]` (0.8.3.5, made total at
+    # 0.8.3.10 and 0.8.3.14): pre-admission · operation · state · **structure**
+    # · `protocols` · `hash_formats` · key types. An input failing more than
+    # one row is refused by the FIRST, "the order in which the responder can
+    # know each fact".
+    #
+    # ⚠ **The key-type gate used to sit HERE, above `protocols`, and that was
+    # the defect 0.8.3.10 names.** The reasoning that put it here was §4.5's
+    # "canonical earliest reject point for an unsupported `key_type`", which
+    # is true about *which surface* (hello, not authenticate) and says nothing
+    # about *which step*. §4.7 now settles the step and the whole cohort moves
+    # together: every hello field except the three structural ones is "defined
+    # by the protocol version, so it is evaluated only once a version is
+    # shared". A peer that answers `unsupported_key_type` to a caller it
+    # shares no protocol version with has told it about a vocabulary neither
+    # of them agreed to use.
+    # ------------------------------------------------------------------
     params_data = params.get("data", {})
     remote_peer_id = params_data.get("peer_id", "")
     their_nonce = params_data.get("nonce", b"")
@@ -284,47 +304,55 @@ def handle_connect_hello(
     if not their_nonce:
         raise ConnectError("Missing nonce in hello")
 
-    # V7 §4.5 — the unsupported-`key_type` CANONICAL REJECT POINT, which this
-    # peer was not honoring: §4.5 says in terms that "hello negotiation is the
-    # canonical earliest reject point for an unsupported `key_type`" and that
-    # "hello-time reject is the canonical guidance for new implementations
-    # (matches Rust's choice)". Ours rejected at `authenticate` (§4.6 step 0)
-    # and nowhere else, which the AGILITY-UNKNOWN-1 vector tolerated — it is
-    # satisfied "at any handshake surface" — so the gap read as green for as
-    # long as the hello let the frame through.
+    # Step 4 — "a `peer_id` that does not decode as a peer-id" is STRUCTURE
+    # (0.8.3.14), and 0.8.3.16 draws the line the other side of it: an
+    # undecodable peer_id is `400 invalid_request`; one that decodes to a
+    # value the version does not allocate is step 7's `unsupported_key_type`.
     #
-    # **It stopped reading as green the moment the protocols check landed, and
-    # that is the whole reason this is here.** go's probe sends a hello whose
-    # `peer_id` encodes key_type 0xFD *and* whose `protocols` is
-    # `entity-core/v7` — a THIRD spelling of the version string, in no spec and
-    # no implementation. With the intersection checked and no hello-side
-    # key-type gate, that frame is refused `incompatible_protocol` and the
-    # key-type vector never gets a surface to be satisfied at. Adding a check
-    # that should always have run is a behaviour change; this is the second
-    # finding it exposed, and the fix is the one §4.5 already asked for rather
-    # than a reordering to suit a probe.
-    #
-    # Ordered BEFORE the protocols check deliberately: a `peer_id` whose
-    # key_type is unallocated is a statement about WHO is calling, and §4.5
-    # gives that reject point a name and a "canonical earliest" status it gives
-    # no other hello check. An undecodable peer_id is NOT refused here — that
-    # is §4.6 step 3's identity binding (§4.7 row 8, a 401), and pulling it
-    # forward would move a row nobody asked us to move.
+    # This arm previously did not exist. An undecodable hello peer_id was
+    # waved through with `_hello_key_type = None` on the reasoning that it is
+    # §4.6 step 3's identity binding — but step 3 is an **`authenticate`**
+    # step, so on a connection that never sent one the refusal simply never
+    # happened, and the hello was answered `200` with an unreadable peer-id
+    # recorded as the connection's remote identity.
     from entity_core.crypto.identity import (
         UnsupportedKeyTypeError,
         decode_peer_id as _decode_peer_id_hello,
+        validate_supported_hash_type as _validate_hash_type_hello,
         validate_supported_key_type as _validate_key_type_hello,
     )
 
     try:
-        _hello_key_type, _, _ = _decode_peer_id_hello(remote_peer_id)
-    except Exception:
-        _hello_key_type = None  # §4.6 step 3's row, not this one.
-    if _hello_key_type is not None:
-        try:
-            _validate_key_type_hello(_hello_key_type)
-        except UnsupportedKeyTypeError as exc:
-            raise ConnectError(str(exc), code="unsupported_key_type")
+        _hello_key_type, _hello_hash_type, _ = _decode_peer_id_hello(remote_peer_id)
+    except Exception as exc:
+        raise ConnectError(
+            f"peer_id {remote_peer_id!r} does not decode as a peer-id: {exc} "
+            "(§4.7 refusal order step 4 — structure)",
+            code="invalid_request",
+        ) from exc
+
+    # Step 4 — "a `hello` authored under a supported format other than the
+    # floor" is `400 invalid_request` (§4.5a, 0.8.3.14). There is no active
+    # format yet, so **both legs of `hello` are authored at the floor
+    # (`0x00`)** and the value every party must read first is pinned, exactly
+    # as §4.5a item 1a pins the identity entity. A hello in a format the
+    # responder does NOT support is a different row — step 1's
+    # `unsupported_content_hash_format` — and is refused pre-admission, so it
+    # is not reached here.
+    _hello_hash = params.get("content_hash")
+    if isinstance(_hello_hash, (bytes, bytearray)) and len(_hello_hash) >= 1:
+        _hello_format = _hello_hash[0]
+        if (
+            _hello_format in SUPPORTED_CONTENT_HASH_FORMATS
+            and _hello_format != ALG_ECFV1_SHA256
+        ):
+            raise ConnectError(
+                f"hello is authored under content_hash_format "
+                f"{_hello_format:#x} ({hash_format_name(_hello_format)}); both "
+                "legs of hello MUST be authored at the floor 0x00 "
+                "(§4.5a, §4.7 step 4)",
+                code="invalid_request",
+            )
 
     # V7 §4.5 — `protocols` is "Intersection, must be non-empty"; §4.7 row 1
     # pins the refusal as `400 incompatible_protocol`. Both halves are LANDED
@@ -358,10 +386,11 @@ def handle_connect_hello(
     # already required the field and passed conformance, so reading 1 would have
     # made 46 generated peers non-conformant.
     #
-    # Ordered AFTER the key_type gate and BEFORE the intersection, matching
-    # `entity-core-go`: the empty set is refused as malformed before anything
-    # tries to compare it, so `incompatible_protocol` can only ever be answered
-    # about a comparison that actually happened.
+    # Ordered with the rest of STRUCTURE (step 4) and BEFORE the intersection
+    # (step 5), matching `entity-core-go`: the empty set is refused as
+    # malformed before anything tries to compare it, so
+    # `incompatible_protocol` can only ever be answered about a comparison
+    # that actually happened.
     #
     # Absent and empty are ONE input here by ruling ("no `protocols` field, or
     # an empty list") — the `or []` fold that used to be a silent second ruling
@@ -400,12 +429,46 @@ def handle_connect_hello(
             code="incompatible_hash_format",
         )
 
+    # ------------------------------------------------------------------
+    # §4.7 refusal order step 7 — KEY TYPES. `400 unsupported_key_type`.
+    #
+    # The step covers two inputs and §4.7 gives them one row: *"the key type
+    # the hello's `peer_id` encodes, and the `key_types` accept-set (§4.5
+    # mutual verifiability)"*. Both land here, last, because a value the
+    # protocol version does not allocate is only meaningful once a version is
+    # shared (step 5) and a hash format is agreed (step 6).
+    #
+    # Steps 6 and 7 are ORDERED although neither depends on the other
+    # (0.8.3.10) — leaving them free lets one conformant responder answer
+    # `incompatible_hash_format` and another `unsupported_key_type` to the
+    # same hello, which is the cross-peer divergence §4.6's step order exists
+    # to prevent, in a table clients key error handling off.
+    # ------------------------------------------------------------------
+
+    # The key type the `peer_id` encodes. §4.5 names hello "the canonical
+    # earliest reject point for an unsupported `key_type`" — that is about
+    # the surface, and this is its step on that surface.
+    try:
+        _validate_key_type_hello(_hello_key_type)
+    except UnsupportedKeyTypeError as exc:
+        raise ConnectError(str(exc), code="unsupported_key_type") from exc
+
+    # 0.8.3.16 — and the peer_id's OTHER code, which had no gate at all. A
+    # `peer_id`'s code is its `key_type` **and** its `hash_type`, §1.5
+    # allocates `0x00` and `0x01` and nothing else, and an unallocated or
+    # unimplemented one is this row rather than `400 invalid_request`: it
+    # decoded fine, it just names something the version does not define.
+    try:
+        _validate_hash_type_hello(_hello_hash_type, _hello_key_type)
+    except UnsupportedKeyTypeError as exc:
+        raise ConnectError(str(exc), code="unsupported_key_type") from exc
+
     # Accept-set (§4.5): key_type is identity-bound — our own key_type MUST be
     # in the initiator's advertised verify-set (mutual verifiability). The
     # symmetric direction (initiator's key_type in ours) is structurally
     # satisfied because we advertise the full accept-set; a custom-set
     # initiator omitting an allocated key_type lands on the authenticate-side
-    # reject (§4.6). Hello is the canonical earliest reject point (§4.5).
+    # reject (§4.6).
     if local_keypair.key_type not in initiator_key_types:
         raise ConnectError(
             f"key_type {local_keypair.key_type!r} not in initiator verify-set "
@@ -427,6 +490,15 @@ def handle_connect_hello(
     # Create hello entity as result — advertise our negotiation sets so the
     # initiator computes the same active format and authors its authenticate
     # under it.
+    #
+    # **Authored at the FLOOR, explicitly** (§4.5a, §4.7; 0.8.3.14): *"both
+    # legs of `hello` are authored under the floor, ECFv1-SHA-256 (`0x00`)"*
+    # — there is no active format yet, so the value every party must read
+    # first is pinned. This was the process-global default, which is the same
+    # byte on a floor peer and a different one the moment a deployment sets
+    # its default to SHA-384: that peer's own hello is then the input its
+    # counterpart refuses `400 invalid_request` at step 4, and it is
+    # unreachable from any test whose peers share a default.
     hello_entity = Entity(
         type="system/protocol/connect/hello",
         data={
@@ -437,6 +509,7 @@ def handle_connect_hello(
             "hash_formats": our_hash_formats,
             "key_types": our_key_types,
         },
+        hash_algorithm=ALG_ECFV1_SHA256,
     )
 
     # Hello receives EXECUTE_RESPONSE with hello data as result
@@ -516,26 +589,50 @@ def handle_connect_authenticate(
     """
     logger.debug("[connect] op=authenticate phase=%s", state.phase)
 
-    if state.phase != "awaiting_authenticate":
-        # §4.7 row 6 / §4.6 step 1 / §4.2 (0.8.2.1, FM-1): an `authenticate`
-        # arriving before any hello nonce was issued is `401 invalid_nonce`,
-        # NOT §4.7's out-of-order row. §4.7 says so in terms — a captured
-        # `authenticate` replayed onto a fresh connection IS this input, so it
-        # is an authentication failure and not a malformed request, and it
-        # takes the same status the Hardening block pins for the adjacent
-        # same-connection replay (RT-6). The caller has already answered the
-        # established-connection case, so the only phase reaching here is
-        # `awaiting_hello`.
-        #
-        # The status is carried, not just the code: the wire boundary emits
-        # whatever `ConnectError.status` says, and setting the code alone
-        # would produce `400 invalid_nonce` — a pair in no §4.7 row, on the
-        # surface whose entire defect was a pair in no §4.7 row.
+    # ------------------------------------------------------------------
+    # STATE, and it precedes everything — §4.7 refusal order step 3, and
+    # §4.6 step 1's no-live-nonce arm, which 0.8.3.10 places **before step
+    # 0**. *"An `authenticate` on a connection holding no live issued nonce —
+    # none issued yet, or the issued one already consumed — is refused by the
+    # connection's state, and state precedes content: no value of its fields
+    # makes it runnable. It answers 401 `invalid_nonce` whatever else it
+    # carries, including an unsupported `key_type`."*
+    #
+    # So the predicate is **the nonce, not the phase**. It used to be the
+    # phase alone, which answered the pre-hello input correctly (0.8.2.1,
+    # FM-1) and could not see the consumed-nonce one at all, because nothing
+    # consumed a nonce on a refusal — see the consumption below.
+    #
+    # The status is carried, not just the code: the wire boundary emits
+    # whatever `ConnectError.status` says, and setting the code alone would
+    # produce `400 invalid_nonce` — a pair in no §4.7 row, on the surface
+    # whose entire defect was a pair in no §4.7 row.
+    # ------------------------------------------------------------------
+    if state.phase != "awaiting_authenticate" or not state.our_nonce:
         raise ConnectError(
-            f"Unexpected authenticate in phase: {state.phase}",
+            f"invalid_nonce: no live issued nonce on this connection "
+            f"(phase {state.phase}, nonce "
+            f"{'consumed' if state.phase == 'awaiting_authenticate' else 'never issued'})",
             code="invalid_nonce",
             status=401,
         )
+
+    # **The nonce is consumed HERE, on admission, before any step can refuse
+    # the frame `[MUST]` (0.8.3.14).** *"Every admitted `authenticate` on a
+    # connection holding a live nonce consumes it, whether it is accepted or
+    # refused at any later step"* — one proof attempt per issued challenge,
+    # and a connection whose nonce is consumed without establishing is dead
+    # to the handshake. Consuming at the top rather than on each exit is what
+    # makes that total: an early `return`/`raise` added later cannot forget.
+    #
+    # Two observable consequences, both of them the point: a refused
+    # `authenticate` followed by a *valid* one answers `401 invalid_nonce`
+    # (the state arm above), and a second `hello` after it answers `409
+    # connection_sequence_error` (the phase is no longer `awaiting_hello`).
+    # Before this, a caller got unlimited signature attempts against one
+    # issued challenge.
+    issued_nonce = state.our_nonce
+    state.our_nonce = b""
 
     # Params is a full entity per spec - data contains the actual fields
     params_data = params.get("data", {})
@@ -543,16 +640,17 @@ def handle_connect_authenticate(
     remote_peer_id = params_data.get("peer_id", "")
     public_key_raw = params_data.get("public_key")
     key_type = params_data.get("key_type", "ed25519")
-    nonce = params_data.get("nonce", b"")
 
-    # Structurally undecodable authenticate params (this raise, the public_key
-    # type check, and the two content_hash raises below) keep the §4.7 default
-    # `400 bad_request`. The line drawn here, stated because it decides inputs
-    # no probe has driven: a §4.6 numbered step names a failure, so its inputs
-    # take that step's row; a frame that cannot be read far enough to REACH a
-    # step is not any row of §4.7 and takes the table's 400 class. Widening the
-    # 401 rows to cover frame shape would put an authentication verdict on a
+    # ------------------------------------------------------------------
+    # §4.7 refusal order step 4 — STRUCTURE. `400 invalid_request`.
+    #
+    # The line drawn here, stated because it decides inputs no probe has
+    # driven: a §4.6 numbered step names a failure, so its inputs take that
+    # step's row; a frame that cannot be read far enough to REACH a step is
+    # not any row of §4.7 and takes the table's 400 class. Widening the 401
+    # rows to cover frame shape would put an authentication verdict on a
     # caller who never presented a claim to authenticate.
+    # ------------------------------------------------------------------
     if not remote_peer_id or not public_key_raw:
         raise ConnectError("Missing required authenticate fields")
 
@@ -561,90 +659,20 @@ def handle_connect_authenticate(
         raise ConnectError(f"Invalid public_key format: {type(public_key_raw)}")
     public_key_bytes = public_key_raw
 
-    # Verify peer_id matches hello.
-    #
-    # §4.7 row 8 names TWO inputs — "`peer_id` not derived from `public_key`,
-    # **or** `hello`/`authenticate` peer_id mismatch (§4.6 step 3)" — and pins
-    # both to `401 identity_mismatch`. This is the second of them; the
-    # derivation check below is the first. They are one row, so they carry one
-    # pair: a peer that codes only the derivation half answers a §4.7 row for
-    # one input and a generic 400 for the other.
-    if remote_peer_id != state.remote_peer_id:
+    # **An ABSENT `nonce` field is structure, step 4 — not step 1 `[MUST]`
+    # (0.8.3.14).** §4.7's `invalid_nonce` row now says so in the row itself.
+    # This peer defaulted the field to `b""` and let it fall into the
+    # mismatch comparison below, which answered `401 invalid_nonce`: a caller
+    # that simply forgot a required field was told its *authentication*
+    # failed, and the remedy that names (*get a fresh nonce and retry*) is
+    # not the one it needs (*send the field*).
+    if "nonce" not in params_data:
         raise ConnectError(
-            f"identity_mismatch: authenticate peer_id {remote_peer_id} does not "
-            f"match the hello peer_id {state.remote_peer_id} on this connection",
-            code="identity_mismatch",
-            status=401,
+            "Missing nonce field in authenticate params (§4.7 step 4 — "
+            "structure; an absent field is not a nonce failure)",
+            code="invalid_request",
         )
-
-    # Verify peer_id is BOUND to the presented public_key (V7 v7.64 §1.5
-    # construction: Base58(varint(key_type) ‖ varint(hash_type) ‖ digest)).
-    # Without this the self-consistency check above only proves hello and
-    # authenticate name the same peer_id — an attacker can claim a victim's
-    # peer_id, present their own public_key, echo the nonce and sign with their
-    # own key, minting a connection authorized as the victim (G-A identity
-    # spoofing). Derive with the SAME (key_type, hash_type) the presented
-    # peer_id encodes so identity-form and SHA-256-form peers both pass.
-    from entity_core.crypto.identity import (
-        UnsupportedKeyTypeError,
-        _peer_id_from_bytes,
-        decode_peer_id as _decode_peer_id,
-        validate_supported_key_type,
-    )
-    try:
-        presented_key_type, presented_hash_type, _ = _decode_peer_id(remote_peer_id)
-    except Exception as exc:
-        # §4.6 step 3 / §4.7 row 8. An undecodable peer_id cannot equal the
-        # peer-id derived from `public_key`, so it fails the identity binding
-        # rather than being a separate malformed-frame class — and the message
-        # here has claimed `identity_mismatch` since long before the code did.
-        raise ConnectError(
-            f"identity_mismatch: peer_id {remote_peer_id} undecodable: {exc}",
-            code="identity_mismatch",
-            status=401,
-        )
-    # V7 v7.66 §4.4 surface 6 / AGILITY-UNKNOWN-1 — reject unallocated
-    # key_type bytes at the handshake boundary. Protocol maps to
-    # `400 unsupported_key_type` (V7 §4.7).
-    try:
-        validate_supported_key_type(presented_key_type)
-    except UnsupportedKeyTypeError as exc:
-        raise ConnectError(str(exc), code="unsupported_key_type")
-    # V7 v7.66 §3.3 — wire-acceptance binding-verification re-derives the
-    # presented (key_type, hash_type) pair to verify pubkey binding. Public
-    # mint API is canonical-only; this verification path uses the internal
-    # assembly helper.
-    derived_peer_id = _peer_id_from_bytes(
-        public_key_bytes,
-        key_type=presented_key_type,
-        hash_type=presented_hash_type,
-    )
-    if remote_peer_id != derived_peer_id:
-        # §4.6 step 3 / §4.7 row 8 — `401 identity_mismatch`. This is the
-        # security-load-bearing half of the row: step 2 proves possession of
-        # *some* private key, and only this check binds that proof to the
-        # identity the caller claims.
-        raise ConnectError(
-            f"identity_mismatch: peer_id {remote_peer_id} does not derive from "
-            f"presented public_key (derived {derived_peer_id})",
-            code="identity_mismatch",
-            status=401,
-        )
-
-    # Verify nonce echoes our nonce.
-    #
-    # §4.6 step 1 / §4.7 row 6 — "Nonce mismatch / absent / pre-hello" is one
-    # row at `401 invalid_nonce`. FM-1 fixed the *pre-hello* input (the phase
-    # check at the top of this function); the mismatch input is the same row
-    # and was still answering a generic 400 here. A captured authenticate
-    # replayed against a fresh nonce is exactly this input.
-    if nonce != state.our_nonce:
-        raise ConnectError(
-            f"invalid_nonce: expected {state.our_nonce[:8].hex()}..., got "
-            f"{nonce[:8].hex() if nonce else 'empty'}...",
-            code="invalid_nonce",
-            status=401,
-        )
+    nonce = params_data.get("nonce", b"")
 
     # Params is a full entity per spec - use its content_hash for verification
     if not params_hash:
@@ -655,7 +683,76 @@ def handle_connect_authenticate(
     if not authenticate_hash:
         raise ConnectError("Invalid content_hash format")
 
-    # Find signature via target-matching (not refs).
+    from entity_core.crypto.identity import (
+        UnsupportedKeyTypeError,
+        _peer_id_from_bytes,
+        decode_peer_id as _decode_peer_id,
+        validate_supported_hash_type,
+        validate_supported_key_type,
+    )
+
+    # Step 4 — a `peer_id` that does not decode is STRUCTURE (0.8.3.14), and
+    # 0.8.3.16 confirms the boundary: `400 invalid_request` *"only if it does
+    # not decode"*. This answered `401 identity_mismatch`, on the reasoning
+    # that an undecodable peer_id cannot equal the derived one — true, and it
+    # reaches the wrong row: step 3 is about **which key**, and these bytes
+    # never named one.
+    try:
+        presented_key_type, presented_hash_type, _ = _decode_peer_id(remote_peer_id)
+    except Exception as exc:
+        raise ConnectError(
+            f"peer_id {remote_peer_id!r} does not decode as a peer-id: {exc} "
+            "(§4.7 refusal order step 4 — structure)",
+            code="invalid_request",
+        ) from exc
+
+    # ------------------------------------------------------------------
+    # §4.6 steps 0 → 1 → 2 → 3, **in that order**, and the order is the
+    # normative part (0.8.2.4): *"for an input that fails more than one step
+    # the responder MUST emit the code of the lowest-numbered failing step."*
+    #
+    # ⚠ **This block used to run 3 → 0 → 3 → 1 → 2**, which is conformant on
+    # every input that fails exactly one step and wrong on every input that
+    # fails two. An `authenticate` carrying an unallocated key type *and* a
+    # peer-id that does not match the hello answered `identity_mismatch`
+    # where step 0 owns it; one carrying a bad signature *and* a mismatched
+    # identity answered `identity_mismatch` where step 2 owns it. The spec is
+    # explicit that an implementation MAY do the underlying work in any
+    # order: the constraint is on the emitted `(status, code)`. Doing the
+    # work in the order too is simply the cheapest way not to get it wrong
+    # again.
+    # ------------------------------------------------------------------
+
+    # Step 0 — key-type support (0.8.1 UN-b/F48), hoisted above the identity
+    # binding so an unknown algorithm is never reported as a mismatched
+    # identity. `400 unsupported_key_type`.
+    try:
+        validate_supported_key_type(presented_key_type)
+    except UnsupportedKeyTypeError as exc:
+        raise ConnectError(str(exc), code="unsupported_key_type") from exc
+
+    # Step 0, the `hash_type` half (0.8.3.16) — a `peer_id`'s code is its
+    # `key_type` **and** its `hash_type`. §4.6 step 3's place in the §4.7
+    # order is where a key-type fact lands at `authenticate`, and this is one.
+    try:
+        validate_supported_hash_type(presented_hash_type, presented_key_type)
+    except UnsupportedKeyTypeError as exc:
+        raise ConnectError(str(exc), code="unsupported_key_type") from exc
+
+    # Step 1 — nonce echo, the MISMATCH arm. A live nonce exists (the state
+    # check admitted this frame) and the presented one differs: that is "a
+    # comparison of content and keeps its place after step 0" (0.8.3.10). A
+    # captured authenticate replayed against a fresh nonce is exactly this
+    # input. `401 invalid_nonce`.
+    if nonce != issued_nonce:
+        raise ConnectError(
+            f"invalid_nonce: expected {issued_nonce[:8].hex()}..., got "
+            f"{nonce[:8].hex() if nonce else 'empty'}...",
+            code="invalid_nonce",
+            status=401,
+        )
+
+    # Step 2 — proof of possession. Find signature via target-matching (not refs).
     #
     # Everything from here to the end of the verification block is §4.6 step 2,
     # and §4.7 row 7 pins the whole step to `401 authentication_failed`. Step 2
@@ -725,6 +822,50 @@ def handle_connect_authenticate(
         raise ConnectError(
             f"authentication_failed: signature verification raised: {e}",
             code="authentication_failed",
+            status=401,
+        )
+
+    # ------------------------------------------------------------------
+    # Step 3 — IDENTITY BINDING. `401 identity_mismatch`.
+    #
+    # §4.7 row 8 names TWO inputs — *"`peer_id` not derived from
+    # `public_key`, **or** `hello`/`authenticate` peer_id mismatch"* — and
+    # pins both to one pair. Both are below, and both are here rather than
+    # above step 2 because the numbering is the normative order: an
+    # unverifiable signature is step 2's and outranks either of them.
+    # ------------------------------------------------------------------
+
+    # Binding. Without this, step 2 proves possession of *some* private key
+    # but not the key for the identity the caller claims — an attacker claims
+    # a victim's peer_id, presents their own public_key, echoes the nonce and
+    # signs with their own key, and mints a connection authorized as the
+    # victim (G-A identity spoofing). Derive with the SAME (key_type,
+    # hash_type) the presented peer_id encodes so identity-form and
+    # SHA-256-form peers both pass: this step tests the BINDING, not the FORM
+    # (0.8.2.29), and a non-canonical but well-formed wire form that decodes
+    # to the presented public_key binds correctly and MUST NOT be refused.
+    derived_peer_id = _peer_id_from_bytes(
+        public_key_bytes,
+        key_type=presented_key_type,
+        hash_type=presented_hash_type,
+    )
+    if remote_peer_id != derived_peer_id:
+        raise ConnectError(
+            f"identity_mismatch: peer_id {remote_peer_id} does not derive from "
+            f"presented public_key (derived {derived_peer_id})",
+            code="identity_mismatch",
+            status=401,
+        )
+
+    # The connection's claimed identity does not change mid-handshake;
+    # combined with the binding above this ties the whole handshake to one
+    # key. §4.6 states it directly after step 3 and §4.7 rows it with the
+    # binding, so it carries that row's pair.
+    if remote_peer_id != state.remote_peer_id:
+        raise ConnectError(
+            f"identity_mismatch: authenticate peer_id {remote_peer_id} does not "
+            f"match the hello peer_id {state.remote_peer_id} on this connection",
+            code="identity_mismatch",
             status=401,
         )
 
@@ -870,6 +1011,10 @@ def create_connect_hello_execute(keypair: Keypair) -> tuple[Execute, bytes]:
     #type is system/protocol/connect/hello
     # V7 v7.69 §4.5 — advertise preference-ordered hash_formats (single active
     # value) and the key_types accept-set so the responder can negotiate.
+    #
+    # Authored at the floor (§4.5a, 0.8.3.14) — the initiator's leg of the
+    # same rule the responder's hello above carries. The `hash_formats` list
+    # is how this peer says it can do better; the hello carrying it may not.
     hello_entity = Entity(
         type="system/protocol/connect/hello",
         data={
@@ -880,6 +1025,7 @@ def create_connect_hello_execute(keypair: Keypair) -> tuple[Execute, bytes]:
             "hash_formats": default_advertised_hash_formats(),
             "key_types": DEFAULT_ADVERTISED_KEY_TYPES,
         },
+        hash_algorithm=ALG_ECFV1_SHA256,
     )
 
     execute = Execute.create(

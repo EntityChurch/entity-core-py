@@ -414,15 +414,23 @@ class TestRow10ConnectionSequenceError:
         )
 
     @pytest.mark.asyncio
-    async def test_an_unknown_connect_operation_is_400_invalid_request(
+    async def test_an_unimplemented_connect_operation_is_501(
         self, server_peer: Peer
     ):
-        """The invalid-request half, and the one that moved.
+        """The unimplemented-operation half, and the one that moved twice.
 
         It was pinned only by a `!= 401` assertion in the FM-1 file — a negative
         assertion that stayed green while the code was `bad_request`, and would
-        have stayed green through this change too. That is why the pair is
-        asserted positively here.
+        have stayed green through the move to `invalid_request` too. That is
+        why the pair is asserted positively here.
+
+        **And then the pair itself moved: 0.8.3.10 took it off
+        `400 invalid_request` and onto `501 unsupported_operation`.** The
+        reasoning is §4.7's own: `invalid_request` names the remedy *fix your
+        request*, and a well-formed call to an operation that exists in no
+        state does not have that remedy. The connect handler IS registered at
+        this path and does not implement the named operation, which is §3.3's
+        501 row.
         """
         execute = Execute(
             request_id="row10-unknown-op",
@@ -431,10 +439,11 @@ class TestRow10ConnectionSequenceError:
             params={},
         )
         response = await _drive(None, (execute, []))
-        assert _pair(response) == (400, "invalid_request"), (
-            f"an unknown connect operation answered {_pair(response)}; the "
-            f"ruled pair is (400, 'invalid_request') — the operation name "
-            f"exists in no state, so nothing is out of ORDER"
+        assert _pair(response) == (501, "unsupported_operation"), (
+            f"an unimplemented connect operation answered {_pair(response)}; "
+            f"the ruled pair is (501, 'unsupported_operation') (0.8.3.10) — "
+            f"the operation name exists in no state, so nothing is out of "
+            f"ORDER and nothing about the request is malformed"
         )
 
     @pytest.mark.asyncio
@@ -670,16 +679,19 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         )
 
     @pytest.mark.asyncio
-    async def test_an_unknown_operation_on_an_established_connection_is_400(
+    async def test_an_unimplemented_operation_on_an_established_connection_is_501(
         self, server_peer: Peer
     ):
-        """Row 10's *"in any state"* clause, on the state no probe reaches.
+        """The *"in any state"* clause, on the state no probe reaches.
 
         This peer answered `409 connection_already_established` — which is not
         merely the wrong pair, it is the precise misdirection the 0.8.2.4 split
         removed: it tells the caller its frame was refused for the connection's
         STATE when the defect is its NAME, and re-handshaking (the remedy that
-        code selects) cannot help.
+        code selects) cannot help. 0.8.3.10 then moved the pair itself to
+        `501 unsupported_operation`, and the "in any state" clause is why this
+        row exists: the two wire boundaries read one shared set, so they
+        cannot disagree about which operations exist — or now, about the code.
         """
         keypair = Keypair.generate()
         reader, writer = await _established(keypair)
@@ -696,11 +708,11 @@ class TestTheSplitIsClassifiedByWhatWeImplement:
         finally:
             writer.close()
             await writer.wait_closed()
-        assert _pair(response) == (400, "invalid_request"), (
-            f"an unknown connect operation on an established connection "
-            f"answered {_pair(response)}; row 10 says 'in any state' and the "
+        assert _pair(response) == (501, "unsupported_operation"), (
+            f"an unimplemented connect operation on an established connection "
+            f"answered {_pair(response)}; the row says 'in any state' and the "
             f"pre-hello input of the same frame answers "
-            f"(400, 'invalid_request')"
+            f"(501, 'unsupported_operation') (0.8.3.10)"
         )
 
     @pytest.mark.asyncio

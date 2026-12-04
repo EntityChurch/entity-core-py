@@ -269,10 +269,85 @@ def _forbidden_with_rejected_marker(
     bind itself failed per §3.10.8), the response is byte-identical to
     a bare ``ExecuteResponse.forbidden``.
     """
-    response = ExecuteResponse.forbidden(request_id=request_id, message=message)
+    return _attach_rejected_marker(
+        ExecuteResponse.forbidden(request_id=request_id, message=message),
+        rejected_marker_hash,
+    )
+
+
+def _permission_denied_with_rejected_marker(
+    request_id: str,
+    message: str,
+    rejected_marker_hash: bytes | None,
+) -> "ExecuteResponse":
+    """The same 403 shape for §6.8's **handler-grant** refusal.
+
+    A second named function rather than a ``code=`` parameter on the one
+    above, on :meth:`ExecuteResponse.handler_not_found`'s precedent and for
+    the same two reasons: *a default argument is a wire decision with no call
+    site to review it*, and *a helper named for a status silently enrols
+    every caller in a class.* The six callers of
+    :func:`_forbidden_with_rejected_marker` are §5.2's caller-DENY set and
+    this one is not — §3.3's 403 row puts `permission_denied` **outside** it,
+    and the two split on whether a coverage check ran at all (0.8.3.13). An
+    optional `code=` would have made that distinction invisible at five of
+    the seven call sites.
+    """
+    return _attach_rejected_marker(
+        ExecuteResponse.permission_denied(request_id=request_id, message=message),
+        rejected_marker_hash,
+    )
+
+
+def _attach_rejected_marker(
+    response: "ExecuteResponse", rejected_marker_hash: bytes | None,
+) -> "ExecuteResponse":
+    """Hang the §3.10.4 mirror pointer on a 403, whatever its code."""
     if rejected_marker_hash is not None and isinstance(response.result, dict):
         response.result["rejected_marker"] = rejected_marker_hash
     return response
+
+
+async def _no_runnable_body(path, operation, params, ctx):  # noqa: ARG001
+    """Sentinel body for a handler §6.6's tree walk RESOLVED but whose
+    implementation cannot be bound — no compiled function and no
+    `expression_path`.
+
+    It is never invoked: `_resolve_for_dispatch` recognises it and answers
+    **`501 unsupported_operation`** (§6.1, 0.8.3.6; ordered after
+    `check_permission`, 0.8.3.13). It exists as a *resolved handler* rather
+    than as a `None` so that the resolution genuinely stops here.
+
+    ⚠ **It used to return `None` and fall through to the registry lookup**,
+    with a `logger.warning` and a docstring claiming *"return None so
+    dispatch can respond 501"* — which nothing did. Two outcomes, both wrong:
+    the fall-through reached a shorter-prefix wildcard handler and **a
+    different handler served the request**, or it matched nothing and the
+    answer was `404 handler_not_found`, which denies the handler exists when
+    its manifest is right there in the tree. arch routed this to us as
+    *"drive it; the answer must be 501 after check_permission"* (packet
+    `2026-10-01-b` §5 item 2).
+    """
+    raise AssertionError(
+        "_no_runnable_body must never be dispatched — §6.1/0.8.3.6 requires "
+        "501 at resolution-plus-permission, which _resolve_for_dispatch does"
+    )
+
+
+def _serve_bound_grants(registered: Any) -> list[dict[str, Any]] | None:
+    """§6.3 `serve_bound`'s declared half — the manifest's `max_scope`, as
+    wire dicts, or ``None`` when none is declared (0.8.3.2).
+
+    ``None`` is not a permissive default: `HandlerContext.serve_bound`
+    resolves it to the handler's own grant, which is what `serve_bound` says
+    to do, and §6.8's dispatch-time validation guarantees that grant exists.
+    So the ceiling is *"never absent"* without this function ever having to
+    invent one.
+    """
+    max_scope = getattr(registered, "max_scope", None)
+    if not max_scope:
+        return None
+    return [g.to_dict() if hasattr(g, "to_dict") else g for g in max_scope]
 
 
 def _collect_wire_included(
@@ -444,6 +519,20 @@ class PeerConnectionState:
     pending_reentry: dict[str, asyncio.Future[Envelope]] = field(
         default_factory=dict,
     )
+    #: `EXTENSION-NETWORK` 1.12 — the acceptor half of the keepalive.
+    #:
+    #: ``last_activity`` is a monotonic stamp bumped by **inbound traffic we
+    #: answered**, which the spec names in terms: *"an answered inbound ping
+    #: is activity, a loop's own ping is not."* The asymmetry is the whole
+    #: mechanism — a loop that counted its own pings as activity would
+    #: suppress itself forever and detect nothing.
+    #:
+    #: ``keepalive_task`` is the per-connection loop. Per-connection and not
+    #: per-peer: `RemoteConnectionPool` keys its loops by peer-id because a
+    #: pool holds one outbound connection per peer, and an acceptor may hold
+    #: several from the same peer at once.
+    last_activity: float = 0.0
+    keepalive_task: "asyncio.Task[None] | None" = None
     # Ruling C (full tier): content hash of the `system/connection` entity
     # this connection's authenticate-complete wrote — the close-transition's
     # no-clobber token (a re-handshake's fresh `active` write must not be
@@ -808,9 +897,16 @@ class Peer:
                 manifest_providers.append(
                     (handler_config.name, handler_config.manifest_provider)
                 )
-            # Collect handler grant info for later creation
+            # Collect handler grant info for later creation.
+            #
+            # **`internal_scope`, not `max_scope` (0.8.3.2).** This read the
+            # ceiling and minted the handler's own signed grant from it, so a
+            # declared `max_scope` silently rewrote the handler's authority
+            # instead of bounding its callers — one object in two slots.
+            # `serve_bound` still defaults to this grant when no `max_scope`
+            # is declared, which is why nothing observed the conflation.
             handler_grants_to_create.append(
-                (handler_config.pattern, handler_config.max_scope)
+                (handler_config.pattern, handler_config.internal_scope)
             )
 
         # EXTENSION-DURABILITY §4 / §8: the receiver's own durability
@@ -1003,7 +1099,12 @@ class Peer:
         dispatch-time validation can verify it (spec-gap §S2).
 
         Args:
-            handler_configs: List of (pattern, max_scope) tuples.
+            handler_configs: List of ``(pattern, internal_scope)`` tuples.
+                ``internal_scope`` is §6.2's *"the `grants` array is built
+                from `requested_scope` (or `internal_scope` when absent)"*.
+                It is **not** `max_scope`: that is row 1's ceiling, is
+                unsigned, and is read through
+                :attr:`HandlerContext.serve_bound` (0.8.3.2).
         """
         from entity_core.capability.grant_signing import (
             build_signed_handler_grant, grant_signature_path,
@@ -1016,9 +1117,9 @@ class Peer:
         # granter hash referenced by every grant resolves.
         self._ensure_local_identity_in_store()
 
-        for pattern, max_scope in handler_configs:
-            if max_scope:
-                grants = max_scope
+        for pattern, internal_scope in handler_configs:
+            if internal_scope:
+                grants = internal_scope
             else:
                 # §6.2 default self-grant (pinned normatively at 0.8.2.3):
                 # any handler, any operation, the whole LOCAL store including
@@ -1222,11 +1323,44 @@ class Peer:
                     handler=handler_fn,
                     name=f"tree-walked:{pattern}",
                 )
-            # Tree has manifest but no implementation can be bound.
-            # Fall through — caller may still get a wildcard fallback.
-            logger.warning(
-                "Tree-walked handler at %s has no implementation "
-                "(no compiled binding and no expression_path)", pattern,
+            # Tree has a manifest and nothing can be bound to it. This IS a
+            # resolved handler (§6.6's walk found it), so resolution stops
+            # here — §6.1/0.8.3.6's `501 unsupported_operation`, answered by
+            # `_resolve_for_dispatch` after `check_permission`.
+            #
+            # It used to fall through to the registry lookup, which could
+            # reach a SHORTER-PREFIX wildcard handler: a different handler
+            # then served the request under this one's pattern. Where no
+            # wildcard matched, the answer was `404 handler_not_found` —
+            # denying the handler's existence while its manifest sits in the
+            # tree, which is also the §6.5 existence question answered the
+            # wrong way round.
+            # **The fall-through stays, and it is load-bearing.** A
+            # shorter-prefix registered handler is a runnable body: this peer
+            # registers `system/*` and `*`, and the tree carries a
+            # `system/handler` manifest at `system/compute`, `system/type`
+            # and others whose implementation is the wildcard. Stopping here
+            # answered 501 for forty live rows, which is the measurement that
+            # scoped this rule: *"no runnable body"* means nothing runnable
+            # resolves at all, not *"no body bound at this exact pattern"*.
+            fallback = self.handlers.find_handler_info(path)
+            if fallback is not None:
+                return fallback
+            # Nothing runnable anywhere, and §6.6's walk DID resolve a
+            # manifest. §6.1/§3.3's 501 row (0.8.3.6): a resolved handler
+            # with no runnable body is `501 unsupported_operation`, after
+            # `check_permission` — never `404`, which denies the handler
+            # exists while its manifest sits in the tree.
+            logger.debug(
+                "Tree-walked handler at %s has no runnable body and no "
+                "fallback (no compiled binding, no expression_path) -> 501",
+                pattern,
+            )
+            return RegisteredHandler(
+                pattern=pattern,
+                priority=0,
+                handler=_no_runnable_body,
+                name=f"no-body:{pattern}",
             )
 
         return self.handlers.find_handler_info(path)
@@ -2194,6 +2328,48 @@ class Peer:
         self._store_included_entities(envelope)
         self._bind_envelope_signatures(envelope)
 
+    @staticmethod
+    def _envelope_own_signature_hashes(envelope: Envelope) -> set[bytes]:
+        """The `included` entries that are **this envelope's own signature**.
+
+        §6.5 `[MUST]` (0.8.3.18): *"A signature whose `target` is the
+        envelope's root entity — the request's, or the response's — is
+        consumed from `included` by `verify_request` (§5.2) and dereferenced
+        by nothing after it; binding it would persist one entry per request,
+        which §4.10(b) forbids. It is skipped in the content store and the
+        tree alike, so every peer holds the same post-state for one
+        envelope."*
+
+        **We ingested it, in both places.** Every signed EXECUTE this peer
+        received left a permanent `system/signature/{hex(execute hash)}`
+        binding plus a content-store entry, and nothing ever read either —
+        the request hash is unique per request, so no second lookup can
+        name it. That is unbounded growth proportional to traffic, which is
+        exactly what §4.10(b)'s resource bound forbids, and it also means
+        two peers that saw different numbers of requests hold different
+        post-states for the same envelope.
+
+        It is returned as a set of **signature-entity** hashes rather than
+        tested inline at each site so the content store and the tree cannot
+        disagree about which entry is the envelope's own — the spec names
+        both surfaces in one sentence, and skipping it in one would leave
+        the other still growing.
+        """
+        root_hash = envelope.root.get("content_hash")
+        if not isinstance(root_hash, (bytes, bytearray)):
+            return set()
+        root_hash = bytes(root_hash)
+        own: set[bytes] = set()
+        for entity_dict in envelope.included:
+            if entity_dict.get("type") != "system/signature":
+                continue
+            target = entity_dict.get("data", {}).get("target")
+            if isinstance(target, (bytes, bytearray)) and bytes(target) == root_hash:
+                sig_hash = entity_dict.get("content_hash")
+                if isinstance(sig_hash, (bytes, bytearray)):
+                    own.add(bytes(sig_hash))
+        return own
+
     def _store_included_entities(self, envelope: Envelope) -> None:
         """Store all included entities in the content store.
 
@@ -2209,7 +2385,17 @@ class Peer:
         Args:
             envelope: The received envelope with included entities.
         """
+        own_signatures = self._envelope_own_signature_hashes(envelope)
         for entity_dict in envelope.included:
+            # §6.5 (0.8.3.18) — the envelope's OWN signature is skipped here
+            # as well as in the tree. `verify_request` reads it out of
+            # `included` directly; nothing dereferences it afterwards.
+            wire_hash_peek = entity_dict.get("content_hash")
+            if (
+                isinstance(wire_hash_peek, (bytes, bytearray))
+                and bytes(wire_hash_peek) in own_signatures
+            ):
+                continue
             # §1.8: these entities were validated on receipt by the framing
             # layer, so carry the claimed hash + any unknown top-level fields
             # verbatim (trust the validated hash, MUST NOT recompute) rather
@@ -2272,6 +2458,13 @@ class Peer:
         # Build a hash → identity_data index from envelope.included.
         # Identities may also be in content store from earlier envelopes
         # on this connection; we fall back to that if needed.
+        #
+        # §6.5 (0.8.3.18) — **except the envelope's own signature.** Every
+        # signed EXECUTE used to leave a permanent
+        # `system/signature/{hex(execute hash)}` binding that nothing could
+        # ever look up (the request hash is unique per request), i.e. one
+        # tree entry per request forever. §4.10(b) forbids exactly that.
+        own_signatures = self._envelope_own_signature_hashes(envelope)
         identity_index: dict[bytes, dict[str, Any]] = {}
         signature_entities: list[Entity] = []
         for entity_dict in envelope.included:
@@ -2284,7 +2477,7 @@ class Peer:
                 continue
             if etype == "system/peer":
                 identity_index[entity.compute_hash()] = entity.data
-            else:
+            elif entity.compute_hash() not in own_signatures:
                 signature_entities.append(entity)
 
         if not signature_entities:
@@ -2479,6 +2672,21 @@ class Peer:
                         data = envelope.root.get("data", {})
                         uri = data.get("uri", "")
 
+                        # `EXTENSION-NETWORK` 1.12 §5.4 adaptive
+                        # suppression: an inbound EXECUTE we are about to
+                        # answer is activity, and *"an answered inbound ping
+                        # is activity"* — so this stamp covers the
+                        # counterpart's own keepalive, which is the common
+                        # case on an otherwise-idle connection and the
+                        # reason both ends pinging is not wasteful.
+                        #
+                        # Stamped on INBOUND frames only. Our own loop's
+                        # ping does not come through here, which is what
+                        # keeps the suppression window from silencing the
+                        # loop on a connection whose only traffic is the
+                        # loop itself.
+                        conn_state.last_activity = time.monotonic()
+
                         # Extract handler-relative path from URI
                         from entity_core.utils.path import extract_handler_path
                         path = extract_handler_path(uri)
@@ -2644,6 +2852,14 @@ class Peer:
                         )
                     )
             conn_state.pending_reentry.clear()
+            # `EXTENSION-NETWORK` 1.12 — the loop is scoped to the
+            # connection *"for as long as it is held"*, so it ends here.
+            # Cancelled BEFORE the reentry slots are cleared above would
+            # race its in-flight ping; after, its future is already
+            # resolved with the ConnectionError and the loop exits on its
+            # own next tick regardless. Cancelling explicitly means the task
+            # cannot outlive the writer it holds.
+            self._cancel_accepted_keepalive(conn_state)
             # The §6.11(b) seam and the §6.5 (b) connection-scoped grant it
             # carries both die with the connection.
             self._unregister_inbound_reentry(conn_state)
@@ -2898,17 +3114,31 @@ class Peer:
         # shim to tolerate both forms.
         params = data.get("params", {})
 
-        # V7 §4.7 row 10 (0.8.2.4) — "an operation name the responder does not
-        # implement, **in any state**" is `400 invalid_request`. State-
-        # independent, so it is classified before any phase is read: the
-        # alternative is a peer that answers `invalid_request` for `frobnicate`
-        # pre-hello and `connection_already_established` for the same frame one
-        # round-trip later, which is two rows for one input.
+        # §4.7's own row, and **step 2 of its refusal order**: "a well-formed
+        # connect operation the responder does not implement — `501
+        # unsupported_operation`, in any state" (0.8.3.10). State-independent,
+        # so it is classified before any phase is read: the alternative is a
+        # peer that answers one row for `frobnicate` pre-hello and
+        # `connection_already_established` for the same frame one round-trip
+        # later, which is two rows for one input.
+        #
+        # ⚠ **This was `400 invalid_request` until 0.8.3.10 was absorbed**, and
+        # the code was wrong for the reason §4.7 gives: `invalid_request` names
+        # the remedy *fix your request*, which a well-formed call to an
+        # operation that exists in no state does not have. The connect handler
+        # IS registered at this path and does not implement the named
+        # operation, which is §3.3's 501 row. 0.8.2.4 had put both this and the
+        # state conflict on one row with one code; 0.8.3.10 split them.
+        #
+        # §3.3's "501 only after `check_permission`" ordering is vacuous here
+        # and deliberately so: connect is pre-authorized in **every** state
+        # (§4.2; §6.5's chart said "AND not established" and was stale since
+        # 0.8.2.6, corrected at 0.8.3.14), so there is no permission check this
+        # could leak past.
         if operation not in IMPLEMENTED_CONNECT_OPERATIONS:
-            response = ExecuteResponse.bad_request(
+            response = ExecuteResponse.unsupported_operation(
                 request_id=request_id,
-                message=f"Unknown connect operation: {operation}",
-                code="invalid_request",
+                message=f"Unimplemented connect operation: {operation}",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
             return
@@ -3099,6 +3329,15 @@ class Peer:
                 # seam has to be findable by peer-id.
                 self._register_inbound_reentry(conn_state, writer)
 
+                # `EXTENSION-NETWORK` 1.12 — the acceptor's own keepalive
+                # loop, started at the same point the seam is registered
+                # because both are properties of an *established* connection
+                # and neither is reachable before it. Until this, the loop
+                # ran on the dial path only, so a counterpart that stopped
+                # without closing left this peer holding a dead socket with
+                # no read error to notice.
+                self._start_accepted_keepalive(conn_state, writer)
+
                 # Amendment 12 §A3: `connected` on establish — the
                 # responder end of the handshake (the dialer end writes
                 # its own in RemoteConnectionPool). Soft-fail inside the
@@ -3268,6 +3507,194 @@ class Peer:
             keypair=self.keypair,
             active_hash_format=conn_state.connect.active_hash_format,
         )
+
+    def _start_accepted_keepalive(
+        self,
+        conn_state: PeerConnectionState,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """`EXTENSION-NETWORK` 1.12 — run the keepalive on an **accepted**
+        connection.
+
+        *"Every established full-duplex connection runs the keepalive at
+        both ends, inbound or outbound, for as long as it is held"*
+        (`tcp`, `websocket`, `webrtc`, `quic`). On `http` only the
+        originating end runs it; `http-poll` carries no EXECUTE, so neither
+        does — and this seam is reached only from the full-duplex serve
+        loop, so neither case arrives here.
+
+        ⚠ **This peer ran the loop on the dial path only**
+        (`RemotePeerPool._start_keepalive`, one call site), and 1.11 — the
+        revision before the correction — agreed with us: it scoped the
+        keepalive to *"the pool"*. **1.12 says that scoping is the defect,
+        and the reasoning is what makes it one rather than a preference:**
+        the argument for not needing it was that the serve loop sees an
+        inbound connection die as a read error. A counterpart that stops
+        *without closing* — a dropped NAT mapping, a frozen host, a stalled
+        loop — produces **no read error at all** on an idle connection. The
+        acceptor then holds a dead socket indefinitely, believing it has a
+        live peer, and the §5.4 demotion that should have fired never does.
+
+        The plumbing was already here and that is worth recording, because
+        `entity-core-keystone` reviewed the sibling implementation and
+        concluded the accepted side *"has no way to send a request and match
+        its reply"* — which arch checked and corrected (packet
+        `2026-10-01-d` §3.2). The same correction holds for us:
+        ``pending_reentry`` already demuxes `EXECUTE_RESPONSE` by
+        `request_id` on this exact wire. **It was a missing loop, not
+        missing plumbing.**
+        """
+        self._cancel_accepted_keepalive(conn_state)
+        conn_state.last_activity = time.monotonic()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - no loop under test harness
+            return
+        conn_state.keepalive_task = loop.create_task(
+            self._accepted_keepalive_loop(conn_state, writer)
+        )
+
+    @staticmethod
+    def _cancel_accepted_keepalive(conn_state: PeerConnectionState) -> None:
+        task = conn_state.keepalive_task
+        conn_state.keepalive_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _accepted_ping(
+        self,
+        conn_state: PeerConnectionState,
+        writer: asyncio.StreamWriter,
+        sequence: int,
+        timeout_s: float,
+    ) -> bool:
+        """One unauthenticated connect `ping` out over an accepted wire.
+
+        **Deliberately not routed through :class:`ReentryChannel`**, which
+        requires a capability and fails closed without one. A connect `ping`
+        needs none: connect is **pre-authorized in every state** (§4.2, and
+        §6.5's chart said *"AND not established"* until 0.8.3.14 corrected
+        it), so the frame carries no `author` and no `capability` — exactly
+        as the dialer's loop sends it. Demanding a reciprocal grant here
+        would make the keepalive work only on rendezvous establishments,
+        which is the subset that least needs it.
+        """
+        from entity_core.peer import liveness
+
+        execute = Execute.create(
+            uri=f"entity://{conn_state.session.remote_peer_id}/{CONNECT_URI}"
+            if conn_state.session else f"entity://unknown/{CONNECT_URI}",
+            operation="ping",
+            params={
+                "type": "system/network/ping",
+                "data": {
+                    "timestamp": liveness.now_ms(),
+                    "sequence": sequence,
+                },
+            },
+        )
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[Envelope] = loop.create_future()
+        request_id = execute.request_id
+        if request_id in conn_state.pending_reentry:
+            return False
+        conn_state.pending_reentry[request_id] = future
+        try:
+            await self._send_locked(
+                writer, conn_state, Envelope(root=execute.to_entity()),
+            )
+            response_env = await asyncio.wait_for(future, timeout=timeout_s)
+        finally:
+            conn_state.pending_reentry.pop(request_id, None)
+        return int(ExecuteResponse.from_entity(response_env.root).status) == 200
+
+    async def _accepted_keepalive_loop(
+        self,
+        conn_state: PeerConnectionState,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """§5.4 failure detection for one **accepted** connection.
+
+        Mirrors `RemotePeerPool._keepalive_loop`'s contract — idle-period
+        ping, adaptive suppression, demote after ``max_missed`` — with three
+        differences 1.12 pins:
+
+        * **The sleep is jittered** within ``[0.75 × interval, interval]``
+          (SHOULD). Both ends now run a loop against each other on the same
+          wire; unjittered, two peers that established together stay in
+          lockstep and ping simultaneously forever.
+        * **Duplicate pings are conformant.** Both ends pinging is the
+          intended steady state, not a fault to suppress.
+        * **Only inbound traffic counts as activity.** Our own ping must
+          not reset the suppression window, or the loop silences itself.
+
+        On exhaustion the connection is closed rather than demoted in place:
+        the acceptor does not own the pool binding that `_write_demotion`
+        updates, and closing is what drives the serve loop's `finally` into
+        the teardown that writes the close transition. One mechanism, one
+        owner.
+        """
+        cfg = self._remote_pool._keepalive_config
+        interval_s = cfg.interval_ms / 1000.0
+        timeout_s = cfg.timeout_ms / 1000.0
+        missed = 0
+        sequence = 0
+        # Per-connection phase offset, so two peers that established at the
+        # same instant do not stay in lockstep. Derived from the object's
+        # identity rather than a RNG: deterministic under test, and distinct
+        # per connection, which is all the jitter has to achieve.
+        phase = (id(conn_state) % 1000) / 1000.0
+        try:
+            while True:
+                await asyncio.sleep(interval_s * (0.75 + 0.25 * phase))
+                if conn_state.keepalive_task is not asyncio.current_task():
+                    return  # superseded by a re-handshake on this state
+                # §5.4 adaptive suppression. `last_activity` is bumped by
+                # inbound frames only — see `PeerConnectionState`.
+                if time.monotonic() - conn_state.last_activity < interval_s:
+                    missed = 0
+                    continue
+
+                sequence += 1
+                ok = False
+                try:
+                    ok = await self._accepted_ping(
+                        conn_state, writer, sequence, timeout_s,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.debug(
+                        "accepted-connection keepalive ping %d failed: %s",
+                        sequence, e,
+                    )
+
+                if ok:
+                    missed = 0
+                    # NOT `last_activity` — a pong to our own ping is the
+                    # loop talking to itself. Resetting the window here
+                    # would suppress the next ping on a connection whose
+                    # only traffic is this loop, which is precisely the idle
+                    # connection the loop exists to watch.
+                    continue
+
+                missed += 1
+                if missed < cfg.max_missed:
+                    continue
+
+                logger.info(
+                    "accepted connection to %s missed %d keepalives; closing",
+                    (conn_state.session.remote_peer_id[:16]
+                     if conn_state.session else "<unknown>"),
+                    missed,
+                )
+                try:
+                    writer.close()
+                except Exception:  # pragma: no cover - already torn down
+                    pass
+                return
+        except asyncio.CancelledError:
+            raise
 
     def _unregister_inbound_reentry(
         self,
@@ -3782,6 +4209,18 @@ class Peer:
                     f" in peer {target_peer}'s namespace"
                     if target_peer != self.peer_id else ""
                 ),
+            )
+        # §6.1 / §3.3's 501 row (0.8.3.6), ordered AFTER the permission check
+        # (0.8.2.30, 0.8.3.13): *"a resolved handler with no runnable body →
+        # 501 unsupported_operation"*, and *"501 is reachable only after
+        # `check_permission` passes"* — testing body-existence first would
+        # make the response an oracle over which of this peer's manifests have
+        # implementations, for any caller holding any grant on the path.
+        if registered.handler is _no_runnable_body:
+            return _DispatchDenied(
+                501,
+                f"Handler {registered.pattern} has no runnable body "
+                f"(§6.1; 0.8.3.6)",
             )
         return registered
 
@@ -4482,20 +4921,20 @@ class Peer:
         # of any granted resource. Everything else on the connect path is
         # rejected after connect is complete.
         if path == CONNECT_URI:
-            # V7 §4.7 row 10 (0.8.2.4) — "in any state", and this is the other
-            # state. An operation name this peer does not implement is `400
-            # invalid_request` here exactly as it is pre-handshake; it fell
-            # through to `connection_already_established` below, which says the
-            # frame was refused for the connection's STATE when the defect is
-            # its NAME — the misdirected remedy the row split exists to stop,
-            # arriving on the established side where no probe drove it. The
-            # classifier is the same set the pre-connect boundary reads, so the
-            # two cannot disagree about which operations exist.
+            # §4.7 refusal order step 2 — "in any state", and this is the other
+            # state. An operation name this peer does not implement is `501
+            # unsupported_operation` here exactly as it is pre-handshake
+            # (0.8.3.10); it fell through to `connection_already_established`
+            # below, which says the frame was refused for the connection's
+            # STATE when the defect is its NAME — the misdirected remedy the
+            # row split exists to stop, arriving on the established side where
+            # no probe drove it. The classifier is the same set the pre-connect
+            # boundary reads, so the two cannot disagree about which operations
+            # exist, and the code is now the same one too.
             if operation not in IMPLEMENTED_CONNECT_OPERATIONS:
-                response = ExecuteResponse.bad_request(
+                response = ExecuteResponse.unsupported_operation(
                     request_id=request_id,
-                    message=f"Unknown connect operation: {operation}",
-                    code="invalid_request",
+                    message=f"Unimplemented connect operation: {operation}",
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity())
@@ -4793,6 +5232,15 @@ class Peer:
                 response = ExecuteResponse.handler_not_found(
                     request_id=request_id, message=resolved.message,
                 )
+            elif resolved.status == 501:
+                # §6.1 (0.8.3.6) — resolved, authorized, nothing to run.
+                logger.debug(
+                    "[dispatch] -> response status=501 "
+                    "code=unsupported_operation"
+                )
+                response = ExecuteResponse.unsupported_operation(
+                    request_id=request_id, message=resolved.message,
+                )
             else:
                 logger.warning(
                     "[dispatch] handler scope denied: op=%s path=%s", operation, path
@@ -4957,23 +5405,44 @@ class Peer:
                 await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
                 return
 
-        # Step 2.5: Resolve and validate the handler's grant (V7 §6.2 +
-        # spec-gap §S2 — granter must be local peer, signature must verify).
-        # Missing or invalid grant → permission_denied (same fail-closed
-        # treatment as §7.1).
-        # Step 2.5: resolve + validate the handler's own grant (shared).
+        # Step 2.5 — resolve and validate the executing handler's OWN grant
+        # (§6.2, §6.8 + spec-gap §S2: granter must be the local peer, the
+        # signature must verify). Missing, or failing §6.8 validation →
+        # **`403 permission_denied`** (0.8.3.6, code pinned 0.8.3.13).
+        #
+        # ⚠ **This answered `capability_denied` and that was wrong in the one
+        # way that matters to a caller.** The debug line below said *"handler
+        # grant missing or invalid"* — so the code and the log disagreed
+        # about what had happened, and the code is the half that goes on the
+        # wire. §3.3's 403 row now states the discriminator: the two codes
+        # split on **whether a coverage check ran.** `capability_denied` says
+        # one was evaluated and denied — the caller's capability, or the
+        # serve bound it was evaluated under, does not cover the access.
+        # Here nothing of the caller's was read at all; the handler holds no
+        # valid credential, so no check can be evaluated on its authority.
+        # Answering `capability_denied` told the caller to present a wider
+        # capability, which is a remedy no caller can act on.
+        #
+        # Ordered **after** `check_permission` and before the handler step
+        # (§6.8 `[MUST]`) — which is where it already sat; only the code
+        # moved. arch's census found no seat in the cohort emitting the right
+        # one, which is why 0.8.3.13 pinned it rather than assuming it.
         authorized = self._authorize_handler_grant(handler_pattern)
         if isinstance(authorized, _DispatchDenied):
             logger.debug(
-                "[dispatch] -> response status=403 code=capability_denied "
+                "[dispatch] -> response status=403 code=permission_denied "
                 "(handler grant missing or invalid)",
             )
             marker_hash = self._bind_chain_rejected_marker(
                 bounds=bounds, request_id=request_id, message=authorized.message,
                 requesting_peer_id=conn_state.session.remote_peer_id,
                 attempted_uri=path,
+                # §3.10.5's single rule: the marker's `{reason}` IS the body
+                # code. Leaving the default here would have the audit trail
+                # record a different failure from the one the wire reported.
+                code="permission_denied",
             )
-            response = _forbidden_with_rejected_marker(
+            response = _permission_denied_with_rejected_marker(
                 request_id, authorized.message, marker_hash,
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
@@ -5023,6 +5492,10 @@ class Peer:
             local_peer_id=self.peer_id,
             remote_peer_id=conn_state.session.remote_peer_id,
             handler_grant=handler_grant,
+            # §6.3 / §6.7 (0.8.3.2, 0.8.3.3) — row 1's ceiling, carried
+            # separately from the grant because they are different objects
+            # the moment a manifest declares `max_scope`.
+            serve_bound_grants=_serve_bound_grants(resolved),
             caller_capability=capability_data,
             emit_pathway=self.emit_pathway,
             bounds=bounds,
@@ -5477,7 +5950,21 @@ class Peer:
                 "[dispatch:internal] -> status=%d %s",
                 resolved.status, resolved.message,
             )
-            return ExecuteResult(status=resolved.status, error=resolved.message)
+            # The §3.3 code for each status this resolution can refuse with,
+            # so the in-process surface classifies the same input the same way
+            # the wire does (see `ExecuteResult.code`). 404 is the dispatch
+            # boundary's row, not a domain `not_found`; 501 is §6.1's no-body
+            # row (0.8.3.6); 403 here is the handler-scope check, which ran
+            # and denied.
+            return ExecuteResult(
+                status=resolved.status,
+                error=resolved.message,
+                code={
+                    404: "handler_not_found",
+                    501: "unsupported_operation",
+                    403: "capability_denied",
+                }.get(resolved.status),
+            )
 
         handler = resolved.handler
         handler_pattern = resolved.pattern
@@ -5513,17 +6000,33 @@ class Peer:
                     "[dispatch:internal] resource scope denied: targets=%s",
                     resource_targets,
                 )
-                return ExecuteResult(status=403, error=msg)
+                # `capability_denied`, and it is the control for the
+                # `permission_denied` below: a coverage check **ran here**
+                # and denied. Giving only one of the two a code would leave
+                # the pair indistinguishable in exactly the direction the
+                # 0.8.3.13 split cares about.
+                return ExecuteResult(
+                    status=403, error=msg, code="capability_denied",
+                )
 
         # Step 2.5: resolve + validate the target handler's grant (shared).
+        # The in-process twin of the wire site above, and it now carries the
+        # same code — `permission_denied` (0.8.3.13), not the 403 default.
+        # The two surfaces answering one input with two classifications is
+        # the shape §6.8 exists to prevent, and until `ExecuteResult.code`
+        # existed this side could not state a classification at all.
         authorized = self._authorize_handler_grant(handler_pattern)
         if isinstance(authorized, _DispatchDenied):
             logger.debug(
-                "[dispatch:internal] -> status=403 handler grant missing/invalid "
-                "for %s",
+                "[dispatch:internal] -> status=403 code=permission_denied "
+                "(handler grant missing/invalid) for %s",
                 handler_pattern,
             )
-            return ExecuteResult(status=authorized.status, error=authorized.message)
+            return ExecuteResult(
+                status=authorized.status,
+                error=authorized.message,
+                code="permission_denied",
+            )
         target_handler_grant, target_handler_grant_hash = authorized
 
         # Check and decrement bounds
@@ -5599,6 +6102,7 @@ class Peer:
             local_peer_id=self.peer_id,
             remote_peer_id=effective_author_peer_id,
             handler_grant=target_handler_grant,
+            serve_bound_grants=_serve_bound_grants(resolved),
             caller_capability=effective_caller_capability,
             emit_pathway=self.emit_pathway,
             bounds=bounds,

@@ -148,10 +148,15 @@ async def test_an_unknown_connect_operation_is_still_the_out_of_order_row(
     equally satisfied by the ruling below, which is the second time this one
     row's negativity hid a change.
 
-    **The pair moved 2026-09-01** (arch's FM-2 Edit D): row 10 turned out to be
-    two failures, and this input — an operation name that exists in no state —
-    is `400 invalid_request`, not `connection_sequence_error`. Nothing is out of
-    ORDER. FM-1's carve-out is still the point of this row: the pre-hello
+    **The pair moved twice.** 2026-09-01 (arch's FM-2 Edit D): row 10 turned
+    out to be two failures, and this input — an operation name that exists in
+    no state — is not `connection_sequence_error`, because nothing is out of
+    ORDER. Then 0.8.3.10: it is not `400 invalid_request` either, because
+    nothing about the request is malformed. It is **`501
+    unsupported_operation`** — the connect handler is registered at this path
+    and does not implement the operation, which is §3.3's 501 row.
+
+    FM-1's carve-out is still the point of this row: the pre-hello
     `authenticate` is 401 and this is not, which is what it discriminates. Full
     row family: `test_connect_error_table_4_7.py`.
     """
@@ -171,10 +176,11 @@ async def test_an_unknown_connect_operation_is_still_the_out_of_order_row(
         await writer.wait_closed()
 
     assert (int(response.status), response.result["data"]["code"]) == (
-        400, "invalid_request",
+        501, "unsupported_operation",
     ), (
-        f"an unknown connect operation answered "
+        f"an unimplemented connect operation answered "
         f"{(int(response.status), response.result['data']['code'])} — the ruled "
-        f"pair is (400, 'invalid_request'); FM-1 moved the pre-hello "
-        f"`authenticate` out of row 10, and FM-2 Edit D split what was left"
+        f"pair is (501, 'unsupported_operation'); FM-1 moved the pre-hello "
+        f"`authenticate` out of row 10, FM-2 Edit D split what was left, and "
+        f"0.8.3.10 took the unimplemented half off the 400 class entirely"
     )

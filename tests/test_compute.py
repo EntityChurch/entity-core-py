@@ -2747,7 +2747,19 @@ class TestInstallUninstall:
         result = await handler("system/compute/install", "install",
                                {"data": {}}, ctx)
         assert result["status"] == 403
-        assert result["result"]["data"]["code"] == "permission_denied"
+        # `capability_denied`, not `permission_denied` (`EXTENSION-COMPUTE`
+        # v3.34). The two registries meet at this line and are **swapped**:
+        # compute's value-registry `permission_denied` means *not covered*,
+        # which on the wire is §3.3's `capability_denied`; compute's
+        # no-credential case is `installation_grant_invalid`, which at the
+        # dispatch layer is §3.3's `permission_denied`. This refusal carries
+        # a **403 status**, so *"a refusal that reaches the wire as a status
+        # takes §3.3's code, never this table's"* (§2.4).
+        #
+        # The caller's capability simply does not cover an impure operation.
+        # Telling it `permission_denied` reported the **handler's** missing
+        # credential — an operator's problem it cannot act on.
+        assert result["result"]["data"]["code"] == "capability_denied"
         assert "system/secret/x" in result["result"]["data"]["message"]
 
     @pytest.mark.asyncio

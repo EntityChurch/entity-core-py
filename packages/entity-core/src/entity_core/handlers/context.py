@@ -63,12 +63,33 @@ class ExecuteResult:
             points at. None when the handler returned the legacy
             system/envelope wrapper shape or no bundle is needed.
         error: Error message if failed.
+        code: The §3.3 ``result.data.code`` this failure would carry on the
+            wire. ``None`` for a success, and for the failures that have not
+            been given one yet.
+
+            **This field did not exist, and its absence was routed to us by
+            `entity-system-architecture` (packet `2026-10-01-d` §4.3,
+            relayed by `entity-core-go` as item 9).** An internal
+            sub-dispatch refused at 403 carried a status and a prose message
+            and nothing a caller could key on — so the in-process surface
+            could not express the distinction §3.3's 403 row is built on
+            (`capability_denied`, a coverage check that ran and denied, vs
+            `permission_denied`, a handler with no credential to check).
+            Two refusals that are *different failures on the wire* were the
+            same object in process, and a handler deciding what to do about
+            one had only the message string to go on.
+
+            It is additive and optional on purpose: every existing
+            construction site keeps working and reads ``None``, so this is
+            not a flag day. Sites are given a code as the rows that need
+            them are driven.
     """
 
     status: int
     result: dict[str, Any] | None = None
     envelope_included: dict[bytes, dict[str, Any]] | None = None
     error: str | None = None
+    code: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -174,6 +195,27 @@ class HandlerContext:
     # back to `remote_identity_hash`.
     author_identity_hash: bytes | None = None
     handler_grant_hash: bytes | None = None
+    #: §6.3 `serve_bound` / §6.7 `ctx.serve_bound` (0.8.3.2, named 0.8.3.3) —
+    #: **row 1's ceiling: how far a caller may direct this handler.**
+    #:
+    #: *"The manifest's `max_scope` when declared (§3.7), and the handler's own
+    #: grant when it is not. Never absent. A bound is not an authority: it is
+    #: only ever intersected with a principal's capability, so it is not
+    #: signed and confers nothing."*
+    #:
+    #: ⚠ **This peer held ONE object in these two slots.** `max_scope` was
+    #: read as the grant itself — `_create_handler_grants` did `if max_scope:
+    #: grants = max_scope` — and `with_entity_native_handler` passed its
+    #: `internal_scope` straight into the `max_scope` parameter. Under
+    #: 0.8.3.2 they are different things with different lifetimes: the own
+    #: grant is **signed**, is the sole authority for a row-2 access, and is
+    #: built from `internal_scope`; the serve bound is **unsigned**, confers
+    #: nothing, and only ever narrows a caller.
+    #:
+    #: ``None`` means *no `max_scope` declared*, and the property below
+    #: resolves it to the own grant — which is `serve_bound`'s own default,
+    #: not a permissive fallback.
+    serve_bound_grants: list[dict[str, Any]] | None = None
     tree_registry: "TreeRegistry | None" = None
     # V7.8 Inbox Extension fields
     deliver_to: "DeliverySpec | None" = None
@@ -427,6 +469,41 @@ class HandlerContext:
             reactive_trigger=True,
         )
 
+    @property
+    def serve_bound(self) -> dict[str, Any]:
+        """§6.3 `serve_bound(handler, handler_grant)` — row 1's ceiling
+        (0.8.3.2; this name is §6.7's `ctx.serve_bound`, 0.8.3.3).
+
+        ``{data: {grants: max_scope}}`` when the manifest declares
+        `max_scope`, otherwise the handler's own grant. **Never absent** —
+        §6.8's dispatch-time validation means a handler with no valid grant
+        does not run, so the default is always there and *"Both MUST pass"*
+        always binds.
+
+        It is a shape, not a credential, and the shape is deliberate: a
+        serve bound is **only ever intersected with a principal's
+        capability**, so it carries no `granter`, no `grantee` and no
+        signature. :func:`check_path_permission` reads `grants` and nothing
+        else, which is exactly the surface a bound is allowed to have — and
+        a reader that went looking for a signature here would be asking the
+        wrong question of it.
+
+        ⚠ **`{"grants": …}`, not the spec pseudocode's literal
+        `{data: {grants: …}}`.** §6.3 writes `serve_bound` as returning an
+        entity-shaped value because its pseudocode threads entities; this
+        peer's :func:`check_path_permission` takes the **grant body** —
+        `handler_grant` here is already the entity's `data`, which is why the
+        two are passed to the same function. Returning the spec's literal
+        nesting made every ceiling check read an absent `grants` and DENY,
+        i.e. a declared `max_scope` would have refused the caller it was
+        meant to permit. Caught by the positive row in
+        `test_serve_bound_is_not_the_grant_0_8_3_2.py`; a deny-only file
+        would have shipped it.
+        """
+        if self.serve_bound_grants is None:
+            return self.handler_grant
+        return {"grants": self.serve_bound_grants}
+
     def check_caller_permission(
         self,
         operation: str,
@@ -584,8 +661,17 @@ class HandlerContext:
         # read is a tree read whoever's grant is being consulted), and giving
         # the two checks different frames would be SA-PY-58's defect with the
         # ceiling as the victim.
+        #
+        # ⚠ **The ceiling is `serve_bound`, not `handler_grant` (0.8.3.2).**
+        # They coincide whenever no `max_scope` is declared — which is why
+        # this read the grant and nothing observed a difference — and they
+        # are different objects the moment one is: *"the serve bound is the
+        # manifest's `max_scope` when declared and the handler's own grant
+        # when it is not."* Reading the grant here makes a declared
+        # `max_scope` do nothing at row 1, which is the only place it has any
+        # effect at all.
         return check_path_permission(
-            self.handler_grant,
+            self.serve_bound,
             operation,
             path,
             self.local_peer_id,

@@ -179,6 +179,26 @@ ERR_INVALID_EXPRESSION = "invalid_expression"
 ERR_CASCADE_LIMIT = "cascade_limit"
 ERR_PERMISSION_DENIED = "permission_denied"
 ERR_INSTALLATION_GRANT_INVALID = "installation_grant_invalid"
+
+#: §3.3's wire code for *a coverage check ran and denied* — used by
+#: `_handle_install`'s refusals, which carry a **403 status** and therefore
+#: take core's code, not this module's value vocabulary.
+#:
+#: **The two registries meet here and they are not the same registry**
+#: (`EXTENSION-COMPUTE` §2.4, restated at v3.34). Compute's `compute/error`
+#: codes are *values*, carried inside a `200`, and compute's own
+#: `permission_denied` means **not covered** — which on the wire is §3.3's
+#: `capability_denied`. Compute's no-valid-credential case is
+#: `installation_grant_invalid`, which at the dispatch layer is §3.3's
+#: `permission_denied`. So the two names are **swapped** between the two
+#: registries, and *"a refusal that reaches the wire as a status takes
+#: §3.3's code, never this table's."*
+#:
+#: That is exactly where `_handle_install` went wrong: six refusals with a
+#: 403 status emitted the value-registry spelling, telling a caller whose
+#: capability simply did not cover an impure operation that the **handler**
+#: held no credential — an operator's problem, not theirs.
+ERR_CAPABILITY_DENIED = "capability_denied"
 #: §3.3's 400 resource row is NOT spelled here. Its three arms live in
 #: `_common.require_single_resource_target`, which this module's three
 #: resource-requiring operations call with `result_type="compute/error"`.
@@ -3616,7 +3636,7 @@ async def _handle_install(
             return {
                 "status": 403,
                 "result": {"type": "compute/error", "data": {
-                    "code": ERR_PERMISSION_DENIED,
+                    "code": ERR_CAPABILITY_DENIED,
                     "message": f"Capability does not cover read: {read_path}",
                 }},
             }
@@ -3640,7 +3660,7 @@ async def _handle_install(
                 return {
                     "status": 403,
                     "result": {"type": "compute/error", "data": {
-                        "code": ERR_PERMISSION_DENIED,
+                        "code": ERR_CAPABILITY_DENIED,
                         "message": (
                             f"Capability does not cover handler: "
                             f"{target['path']}.{target['operation']} "
@@ -3661,7 +3681,7 @@ async def _handle_install(
             return {
                 "status": 403,
                 "result": {"type": "compute/error", "data": {
-                    "code": ERR_PERMISSION_DENIED,
+                    "code": ERR_CAPABILITY_DENIED,
                     "message": f"Capability does not cover handler: {target['path']}.{target['operation']}",
                 }},
             }
@@ -3675,7 +3695,7 @@ async def _handle_install(
         return {
             "status": 403,
             "result": {"type": "compute/error", "data": {
-                "code": ERR_PERMISSION_DENIED,
+                "code": ERR_CAPABILITY_DENIED,
                 "message": f"Capability does not cover result write: {result_path}",
             }},
         }
@@ -3689,7 +3709,7 @@ async def _handle_install(
             return {
                 "status": 403,
                 "result": {"type": "compute/error", "data": {
-                    "code": ERR_PERMISSION_DENIED,
+                    "code": ERR_CAPABILITY_DENIED,
                     "message": f"Capability does not cover write: {wp}",
                 }},
             }
@@ -3730,7 +3750,7 @@ async def _handle_install(
                 return {
                     "status": 403,
                     "result": {"type": "compute/error", "data": {
-                        "code": ERR_PERMISSION_DENIED,
+                        "code": ERR_CAPABILITY_DENIED,
                         "message": f"Caller grant does not cover tree GET at: {entry_path}",
                     }},
                 }
@@ -4448,23 +4468,38 @@ class ComputeExtension(Extension):
             params: dict[str, Any],
             ctx: HandlerContext,
         ) -> dict[str, Any]:
-            # V7 §7.1 fail-closed: handler grant MUST be present and non-empty.
-            # The dispatcher (Peer._get_handler_grant) already rejects missing
-            # or invalid grants before we get here; this is defense-in-depth
-            # against test paths and future call sites that bypass dispatch.
-            # `handler_grant_hash is None` ⇒ no grant entity in the tree.
+            # §6.8 fail-closed: the handler grant MUST be **present** and
+            # pass validation. The dispatcher (`Peer._get_handler_grant`)
+            # already rejects missing or invalid grants before we get here;
+            # this is defense-in-depth against test paths and future call
+            # sites that bypass dispatch. `handler_grant_hash is None` ⇒ no
+            # grant entity in the tree. The code is §3.3's
+            # `permission_denied` and that is correct here — no credential,
+            # so no check can be evaluated (0.8.3.13).
             if ctx.handler_grant_hash is None:
                 return _entity_native_error(
                     403, ERR_PERMISSION_DENIED,
                     f"Entity-native handler grant missing at "
                     f"system/capability/grants/{ctx.handler_pattern}",
                 )
-            if not ctx.handler_grant or not ctx.handler_grant.get("grants"):
-                return _entity_native_error(
-                    403, ERR_PERMISSION_DENIED,
-                    f"Entity-native handler grant is empty at "
-                    f"system/capability/grants/{ctx.handler_pattern}",
-                )
+            # ⚠ **A second check refused an EMPTY grant here, and it was
+            # non-conformant.** §6.8: *"A grant with an empty `grants` array
+            # (no scope entries) is a valid, signed grant for a
+            # pure-functional handler."* §6.2 item 1 says the same and names
+            # this exact error: the rule read *"present and non-empty"*
+            # until **0.8.1 CAP-1**, which corrected it because it
+            # *"contradicted §6.8 … and refused to dispatch the
+            # pure-functional entity-native handler §6.8 exists to bless."*
+            #
+            # So this was not a 0.8.3 miss — we carried the pre-0.8.1
+            # reading for the whole 0.8.2 line, and it made an entire
+            # legitimate handler class undispatchable on this peer. The
+            # ceiling model is satisfied by presence and validity:
+            # non-emptiness added no safety, because every impure operation
+            # in the handler still fails its own per-op capability check
+            # against an empty grant. `entity-core-rust` already allowed it;
+            # the divergence was ours (routed to us in arch's packet
+            # `2026-10-01-e` §2 item 2).
 
             # v3.19b N3: bind `params` as an entity value (Entity) so the
             # handler body navigates it by kind — `field(params,"x")` reads

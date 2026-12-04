@@ -74,7 +74,21 @@ class _HandlerConfig:
     handler: Handler
     priority: int = 0
     name: str = ""
+    #: §6.3 `serve_bound`'s declared value — the manifest's `max_scope` (§3.7),
+    #: **row 1's ceiling and nothing else** (0.8.3.2). Unsigned; confers no
+    #: authority; only ever intersected with a principal's capability.
     max_scope: list[Grant] | None = None
+    #: §6.2 / §3.7 `internal_scope` — what the handler's **own signed grant**
+    #: at `system/capability/grants/{pattern}` is built from. `None` → §6.2's
+    #: default self-grant.
+    #:
+    #: ⚠ **These were one field.** `max_scope` fed `_create_handler_grants`
+    #: (`if max_scope: grants = max_scope`), so declaring a ceiling silently
+    #: rewrote the handler's own authority, and `with_entity_native_handler`
+    #: passed its `internal_scope` into the `max_scope` slot. Under 0.8.3.2
+    #: the two have different lifetimes and different natures — see
+    #: `HandlerContext.serve_bound`.
+    internal_scope: list[Grant] | None = None
     # Protocol implementations (auto-detected from handler)
     type_provider: TypeProvider | None = None
     manifest_provider: ManifestProvider | None = None
@@ -85,7 +99,10 @@ class _ExtensionConfig:
     """Configuration for an extension to be registered."""
 
     extension: Extension
+    #: Row 1's ceiling (§6.3 `serve_bound`), not the extension handler's grant.
     max_scope: list[Grant] | None = None
+    #: What the extension handler's own signed grant is built from (§6.2).
+    internal_scope: list[Grant] | None = None
 
 
 @dataclass
@@ -464,6 +481,7 @@ class PeerBuilder:
         priority: int = 0,
         name: str = "",
         max_scope: list[Grant] | None = None,
+        internal_scope: list[Grant] | None = None,
     ) -> PeerBuilder:
         """Register a handler at a path pattern.
 
@@ -480,9 +498,24 @@ class PeerBuilder:
             handler: Async function or handler object with __call__.
             priority: Higher = checked first.
             name: Optional human-readable name (auto-detected from NamedHandler).
-            max_scope: Optional list of grants defining max capabilities.
-                If set, effective capability = intersection of request
-                capability and max_scope.
+            max_scope: §6.3 `serve_bound`'s declared value — **row 1's
+                ceiling** (§3.7, 0.8.3.2): how far a caller may direct this
+                handler. The effective authority for a caller-serving access
+                is the intersection of the caller's capability and this. It
+                is **not** a credential: unsigned, confers nothing, and
+                never consulted on its own.
+            internal_scope: What the handler's **own signed grant** at
+                `system/capability/grants/{pattern}` is built from (§6.2).
+                `None` → §6.2's default self-grant. This is the sole
+                authority for a row-2 access (the handler acting on its own
+                behalf), so narrowing it narrows what the handler can do
+                *unprompted*; narrowing `max_scope` narrows what a caller
+                can make it do.
+
+                ⚠ **`max_scope` used to do both**, which made a declared
+                ceiling silently rewrite the handler's own authority. A
+                caller that wants both narrow passes both — see
+                `with_validate_handlers`.
 
         Returns:
             Self for method chaining.
@@ -508,6 +541,7 @@ class PeerBuilder:
                 priority=priority,
                 name=name,
                 max_scope=max_scope,
+                internal_scope=internal_scope,
                 type_provider=type_provider,
                 manifest_provider=manifest_provider,
             )
@@ -928,7 +962,23 @@ class PeerBuilder:
             self.with_handler(
                 DISPATCH_OUTBOUND_HANDLER_PATTERN, DispatchOutboundHandler(),
                 priority=111, name="validate/dispatch-outbound",
+                # **Both slots, deliberately** (0.8.3.2). The docstring
+                # above says why this is a requirement rather than
+                # hardening — without it §1.4's compose-vs-bypass
+                # discriminator is unconstructible — and that argument is
+                # about the handler's OWN authority: it originates outbound
+                # EXECUTEs from caller-supplied params, so the narrow grant
+                # is what stops it originating widely (`internal_scope`,
+                # row 2). The ceiling is narrow for the same scaffold
+                # reason (`max_scope`, row 1).
+                #
+                # Before the split, one `max_scope=` did both by accident.
+                # Passing both keeps this handler's behaviour byte-identical
+                # while the two slots become separately statable — which is
+                # the point: the next handler to want only one of them can
+                # now say so.
                 max_scope=dispatch_outbound_narrow_grant(),
+                internal_scope=dispatch_outbound_narrow_grant(),
             )
         return self
 
@@ -1179,7 +1229,14 @@ class PeerBuilder:
                 handler=wrapper,
                 priority=priority,
                 name=name,
-                max_scope=internal_scope,
+                # §6.2 — `internal_scope` drives the handler's own grant and
+                # that is where it goes. It used to be passed as `max_scope`,
+                # i.e. into row 1's ceiling slot, which is a different rule
+                # about a different authority (0.8.3.2). With no `max_scope`
+                # declared, `serve_bound` defaults to the own grant, so the
+                # effective ceiling is unchanged — but it is now the DEFAULT
+                # rather than a declaration, which is what the manifest says.
+                internal_scope=internal_scope,
                 manifest_provider=_EntityNativeManifestProvider(),
             )
         )

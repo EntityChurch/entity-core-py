@@ -75,7 +75,21 @@ def _hello_params(
         data["hash_formats"] = hash_formats
     if key_types is not None:
         data["key_types"] = key_types
-    return Entity(type="system/protocol/connect/hello", data=data).to_dict()
+    # Authored at the FLOOR, explicitly, because these vectors run under
+    # `_default_format(ALG_ECFV1_SHA384)` and this entity used to take the
+    # process-global default — which made the fixture a hello authored under
+    # SHA-384, i.e. the input 0.8.3.14 refuses `400 invalid_request` at §4.7
+    # step 4. *"Both legs of `hello` are authored under the floor,
+    # ECFv1-SHA-256"*: there is no active format yet, so the value every party
+    # must read first is pinned, and `hash_formats` is how a peer says it can
+    # do better. Pinning it here keeps the fixture a conformant initiator;
+    # what these vectors exercise is the format of everything **after** the
+    # hello, which is the part negotiation decides.
+    return Entity(
+        type="system/protocol/connect/hello",
+        data=data,
+        hash_algorithm=ALG_ECFV1_SHA256,
+    ).to_dict()
 
 
 # ---------------------------------------------------------------------------

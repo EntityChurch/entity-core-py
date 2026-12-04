@@ -410,6 +410,77 @@ class ExecuteResponse:
         )
 
     @classmethod
+    def permission_denied(
+        cls, request_id: str, message: str = "Handler grant missing or invalid",
+    ) -> ExecuteResponse:
+        """The §6.1 / §6.8 403 row: **the executing handler's own grant** is
+        missing or fails §6.8 validation (0.8.3.6, code pinned 0.8.3.13).
+
+        Named for its input, on :meth:`handler_not_found`'s precedent, because
+        it shares a status with :meth:`forbidden` and shares nothing else.
+        §3.3's 403 row states the discriminator and it is not a shade of
+        meaning: **the two codes split on whether a coverage check ran.**
+        `capability_denied` says one was evaluated and denied — the caller's
+        capability, or the serve bound it was evaluated under (§6.3), does not
+        cover the access. `permission_denied` says the handler holds no valid
+        credential, so **no check can be evaluated on its authority at all**.
+        A valid handler grant that does not cover an access is therefore
+        `capability_denied`, never this.
+
+        It is **outside** §3.3's §5.2 caller-DENY set, and §6.8 orders it
+        **after** `check_permission` and **before** the handler step — so a
+        caller `check_permission` refuses never learns whether the handler it
+        addressed holds a grant.
+
+        This peer answered `capability_denied` here until 0.8.3.13 was
+        absorbed, which told a caller its *own* capability had been evaluated
+        and rejected when nothing of the caller's had been read — the remedy
+        it names (*present a wider capability*) is one no caller can act on.
+        `entity-core-rust` had the identical defect at
+        `dispatch_tree_only_handler`; arch's census found no seat emitting the
+        right code, which is why the code was pinned rather than assumed.
+        """
+        return cls(
+            request_id=request_id, status=Uint(403),
+            result={"code": "permission_denied", "message": message},
+        )
+
+    @classmethod
+    def unsupported_operation(
+        cls, request_id: str, message: str = "Operation not implemented",
+    ) -> ExecuteResponse:
+        """§3.3's 501 row: a handler **is** registered at the path and does not
+        implement the named operation — **including a handler that resolves
+        with no runnable body** (§6.1, 0.8.3.6), and including a well-formed
+        **connect** operation this responder does not implement (§4.2, §4.7's
+        refusal order step 2; 0.8.3.10).
+
+        Two rules ride on this constructor and both are MUSTs:
+
+        * **`unknown_operation` is a synonym and MUST NOT be emitted**
+          (0.8.2.6), and §9.1 extends that to `not_implemented`,
+          `not_supported` and `not_available`. The code is a literal here so
+          there is one place to be wrong.
+        * **501 is reachable only after `check_permission` passes `[MUST]`**
+          (0.8.2.30, §6.5, §6.7). Testing operation-existence first makes the
+          response a two-valued oracle over the handler's manifest for any
+          caller holding *any* grant on the path, and §6.5's chain is
+          normative, not illustrative. The connect surface is the one place
+          this ordering is vacuous — connect is pre-authorized in every state
+          (§4.2, §6.5's chart corrected at 0.8.3.14) — so the connect call
+          sites may classify by operation name before reading any state.
+
+        This peer answered **`400 invalid_request`** for an unimplemented
+        connect operation at both wire boundaries until 0.8.3.10 was absorbed:
+        a code whose remedy (*fix your request*) a well-formed call does not
+        have.
+        """
+        return cls(
+            request_id=request_id, status=Uint(501),
+            result={"code": "unsupported_operation", "message": message},
+        )
+
+    @classmethod
     def bad_request(
         cls, request_id: str, message: str = "Bad request",
         *, code: str = "invalid_request",

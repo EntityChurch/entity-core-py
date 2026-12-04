@@ -306,17 +306,24 @@ class TestTheChangeDidNotSmear:
         assert _pair(response) == (409, "connection_sequence_error")
 
     @pytest.mark.asyncio
-    async def test_an_unknown_connect_operation_is_still_400(
+    async def test_an_unimplemented_connect_operation_is_still_not_401(
         self, server_peer: Peer
     ) -> None:
-        """§4.7 row 10's unknown-operation arm, same state. `400 invalid_request`."""
+        """§4.7's unimplemented-operation arm, same state. `501
+        unsupported_operation` (0.8.3.10).
+
+        What this row guards for CE-1 is that the pre-establishment 401 does
+        not smear over the connect path's own rows; the pair it asserts has
+        moved under it twice (`invalid_request` at 0.8.2.4, `501` here) and
+        the discrimination is unchanged either way.
+        """
         response = await _send_before_handshake(
             Execute.create(
                 uri=f"entity://{server_peer.peer_id}/system/protocol/connect",
                 operation="nonesuch",
             )
         )
-        assert _pair(response) == (400, "invalid_request")
+        assert _pair(response) == (501, "unsupported_operation")
 
     @pytest.mark.asyncio
     async def test_a_real_authorization_denial_is_still_403(

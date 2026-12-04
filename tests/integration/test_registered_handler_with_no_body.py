@@ -15,6 +15,31 @@ and the reply to a cohort poll would have been wrong with it — and a poll is
 ruling input, so a wrong answer here does not fail a test, it moves a
 specification.
 
+.. rubric:: RULED — `0.8.3.6`, and our own argument carried
+
+§6.1 / §3.3's 501 row now says it: **a resolved handler with no runnable body
+answers `501 unsupported_operation`**, after `check_permission` (ordered at
+0.8.3.13). So the status we measured is the status, and go's `no_handler_body`
+spelling is not conformant — the 501 slot carries no synonym (§9.1).
+
+What this file routed was never the status, though; it was that our 501 came
+from the **wildcard fallback's own vocabulary** rather than from a decision,
+so *"a conformance row keyed on this code would be measuring which handlers a
+deployment happens to register."* **That argument carried, and the fix is
+here:** resolution now answers 501 *because* a resolved manifest has no
+runnable body, in both configurations. The second row below used to assert
+`404` for the no-fallback peer and now asserts `501`, which is the whole
+change.
+
+⚠ **The fall-through to a shorter-prefix handler stays**, and scoping that
+correctly is the measurement worth keeping. *"No runnable body"* means nothing
+runnable resolves **at all** — not *"nothing bound at this exact pattern"*. A
+first attempt stopped resolution at the tree walk and answered 501 for **forty
+live rows**: this peer registers `system/*` and `*`, and the tree carries
+`system/handler` manifests at `system/compute`, `system/type` and others whose
+implementation *is* the wildcard. Those have a body; it is just not at their
+own pattern.
+
 .. rubric:: The state, and why it is reachable rather than exotic
 
 A `system/handler` entity is bound in the tree whose `data` carries a manifest
@@ -95,21 +120,16 @@ async def test_what_this_peer_answers(peer_with_a_bodyless_handler):
     operation **it** implements. The status is a coincidence of the fallback's
     own vocabulary.
 
-    So py's answer is not evidence of a considered position, and it should not
-    be read as one when three spellings are being compared. Two things follow
-    that arch can rule on, both arguments from the spec rather than from
-    convenience:
-
-    - A peer with **no** `*` fallback registered answers something else
-      entirely for the identical input, so the code is a property of the
-      peer's handler table rather than of the request. That alone makes it
-      unsuitable as a conformance row until it is pinned.
-    - `501 unsupported_operation` is a claim that **this peer does not
-      implement that operation**, and the manifest in the tree says it does.
-      §6.6 makes the tree the resolution surface, so a caller who reads the
-      manifest and then dispatches gets two answers that contradict each
-      other. That is the argument for a distinct code; it is the same
-      argument as go's, reached from a different defect.
+    **Both of those are now closed, and the history is the point of keeping
+    this docstring.** We routed two arguments: that the code was a property of
+    the peer's handler table rather than of the request, and that `501` is a
+    claim this peer does not implement an operation its own manifest says it
+    does. 0.8.3.6 ruled the status `501` and this peer now answers it **by
+    decision** at resolution, so the first argument no longer describes us —
+    see the row below, which changed from `404` to `501`. The second was an
+    argument for a distinct code and did not carry; §9.1 keeps the 501 slot
+    free of synonyms, so `no_handler_body` is non-conformant for go and
+    minting one here would be too.
     """
     result = await _dispatch(peer_with_a_bodyless_handler)
 
@@ -121,14 +141,21 @@ async def test_what_this_peer_answers(peer_with_a_bodyless_handler):
 
 
 @pytest.mark.asyncio
-async def test_the_answer_comes_from_the_wildcard_fallback_not_from_a_decision():
-    """The finding, driven: **without** the `*` fallback the identical input
-    gets a different answer.
+async def test_the_answer_is_a_decision_and_not_the_wildcard_fallback():
+    """The finding this file routed, **now closed** — and inverted, which is
+    why the row is kept rather than deleted.
 
-    This is what makes py's `501` unsuitable as evidence about what a peer
-    *should* say, and it is the half worth routing. A conformance row keyed on
-    this code would be measuring which handlers a deployment happens to
-    register — two conformant peers would disagree with no rule broken.
+    It used to assert `404`: without the `*` fallback the identical input got
+    a different answer, which is what made our `501` unsuitable as evidence
+    about what a peer *should* say. A conformance row keyed on it would have
+    been measuring which handlers a deployment happens to register, and two
+    conformant peers would have disagreed with no rule broken.
+
+    0.8.3.6 ruled the status, so resolution now answers it directly: a
+    resolved manifest with no runnable body anywhere is `501`, fallback or no
+    fallback. **This row is the one that proves the answer no longer depends
+    on the handler table** — which is the property that was missing, and the
+    reason the two rows in this file are not duplicates.
 
     Built with `with_capability_handler()` only, so nothing is bound at `*`.
     """
@@ -144,12 +171,13 @@ async def test_the_answer_comes_from_the_wildcard_fallback_not_from_a_decision()
 
     result = await _dispatch(peer)
 
-    assert (result.status, _code(result)) != (501, "unsupported_operation"), (
-        "the answer is the same with and without the `*` fallback, which "
-        "would mean py has a considered position on F60 after all — "
-        "re-measure and update the routed reply"
+    assert result.status == 501, (
+        f"a resolved manifest with no runnable body and no fallback answered "
+        f"{result.status} {_code(result)!r} ({result.error!r}); 0.8.3.6 pins "
+        f"501, and 404 would deny the handler exists while its manifest sits "
+        f"in the tree"
     )
-    assert result.status == 404, (
-        f"unexpected answer without the fallback: {result.status} "
-        f"{_code(result)!r} {result.error!r}"
+    assert result.code == "unsupported_operation", (
+        f"the in-process result carries code {result.code!r}; the wire and "
+        f"in-process surfaces must classify this input the same way"
     )

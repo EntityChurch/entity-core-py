@@ -444,6 +444,13 @@ class TestTheHelloSideKeyTypeGate:
     *adding a check that should always have run is a behaviour change; budget
     for the second finding it exposes* — and the fix is what §4.5 already asked
     for, not a reordering chosen to make a probe pass.
+
+    ⚠ **The gate is still at hello and it is no longer first (0.8.3.10).** We
+    also inferred a *position* from §4.5's "canonical earliest", and that half
+    was ours rather than the spec's: §4.7's refusal order is now total and
+    `[MUST]`, and key types are **step 7**, below `protocols` (5) and
+    `hash_formats` (6). Both rows below are kept and one of them inverted —
+    see `test_a_bad_key_type_with_a_bad_version_reports_the_protocol`.
     """
 
     async def test_an_unallocated_key_type_is_refused_at_hello(
@@ -488,15 +495,34 @@ class TestTheHelloSideKeyTypeGate:
             f"({body['status']}, {code!r})"
         )
 
-    async def test_a_bad_key_type_with_a_bad_version_still_reports_the_key_type(
+    async def test_a_bad_key_type_with_a_bad_version_reports_the_protocol(
         self, server_peer
     ) -> None:
-        """go's actual probe frame, reproduced.
+        """go's actual probe frame, reproduced — and **the answer inverted at
+        0.8.3.10**, which is why the row is kept rather than deleted.
 
-        This is the row that would have caught the regression before the
-        validator did. It is deliberately the *malformed-in-two-dimensions*
-        frame rather than a tidy one, because the tidy frame is the one our own
-        fixtures would have written and it cannot discriminate the ordering.
+        It is deliberately the *malformed-in-two-dimensions* frame rather than
+        a tidy one, because the tidy frame is the one our own fixtures would
+        have written and it cannot discriminate the ordering. That property is
+        what makes it worth keeping through a reversal: it is the only row in
+        this file that can tell the two orders apart.
+
+        **The order it asserted was ours, and it was wrong.** We read §4.5's
+        *"canonical earliest reject point for an unsupported `key_type`"* as
+        fixing a position in the refusal order; it fixes a **surface** (hello,
+        not authenticate) and says nothing about position. §4.7's order is now
+        total and `[MUST]`, and key types are **step 7** — last — because
+        *"every other hello field … is defined by the protocol version, so it
+        is evaluated only once a version is shared."* A peer that answers
+        `unsupported_key_type` to a caller it shares no protocol version with
+        has told it about a vocabulary neither of them agreed to use.
+
+        The consequence for AGILITY-UNKNOWN-1 is not a lost surface: the
+        row above drives the same key type with a *conformant* `protocols`,
+        which is what 0.8.3.10 requires of such a check — *"a conformance
+        check asserting a negotiation row … MUST present a hello that fails
+        that dimension only."* This row is the other kind, the one that
+        presents the doubly-failing input deliberately.
         """
         import base58
 
@@ -529,9 +555,11 @@ class TestTheHelloSideKeyTypeGate:
         finally:
             writer.close()
 
-        assert code == "unsupported_key_type", (
-            f"got {code!r} — the key-type gate must precede the protocols "
-            "intersection, or AGILITY-UNKNOWN-1 loses its surface"
+        assert code == "incompatible_protocol", (
+            f"got {code!r} — §4.7's refusal order is total and `[MUST]` "
+            "(0.8.3.10): `protocols` is step 5 and key types are step 7, so a "
+            "hello failing both is refused by the protocol. A peer answering "
+            "`unsupported_key_type` here is the pre-0.8.3.10 order"
         )
 
 

@@ -496,6 +496,59 @@ class Connection:
         self._inbound_tasks.add(task)
         task.add_done_callback(self._inbound_tasks.discard)
 
+    async def _maybe_serve_keepalive_ping(self, env: Envelope) -> bool:
+        """Answer an inbound §5.1 connect `ping`; return whether we did.
+
+        The dialer-side twin of `Peer._handle_execute`'s ping arm, and the
+        two are deliberately the same shape: echo the ping's `timestamp` and
+        `sequence`, add `server_time`, answer `200` with a
+        `system/network/pong`.
+
+        Scoped to `system/protocol/connect` op `ping` and nothing else. A
+        `Connection` is not a peer and must not grow a serving surface; this
+        one operation is here because it is pre-authorized in every
+        connection state, carries no capability to check, and is the one
+        frame a conformant counterpart will send us unprompted under
+        `EXTENSION-NETWORK` 1.12.
+        """
+        import time as _time
+
+        from entity_core.handlers.connect import CONNECT_URI
+        from entity_core.utils.path import extract_handler_path
+
+        data = env.root.get("data", {})
+        if data.get("operation") != "ping":
+            return False
+        if extract_handler_path(data.get("uri", "")) != CONNECT_URI:
+            return False
+
+        params = data.get("params") or {}
+        payload = params.get("data", params) if isinstance(params, dict) else {}
+        response = ExecuteResponse.success(
+            data.get("request_id", ""),
+            {
+                "type": "system/network/pong",
+                "data": {
+                    "timestamp": int(payload.get("timestamp", 0) or 0),
+                    "sequence": int(payload.get("sequence", 0) or 0),
+                    "server_time": int(_time.time() * 1000),
+                },
+            },
+        )
+        # Under the write lock: this pong is written from the reader task
+        # while `execute` writers may be mid-frame on the same wire, which is
+        # the interleaving the lock exists for.
+        try:
+            envelope = Envelope(root=response.to_entity())
+            if self._write_lock is not None:
+                async with self._write_lock:
+                    await send_envelope(self.writer, envelope)
+            else:
+                await send_envelope(self.writer, envelope)
+        except Exception as e:  # pragma: no cover - writer already gone
+            logger.debug("failed to answer inbound keepalive ping: %s", e)
+        return True
+
     async def _reader_loop(self) -> None:
         """Read frames; demux ``EXECUTE_RESPONSE`` by request_id.
 
@@ -514,6 +567,35 @@ class Connection:
                 self._ingest(env)
                 msg_type = env.root.get("type", "")
                 if msg_type == Execute.TYPE:
+                    # `EXTENSION-NETWORK` 1.12 — an inbound connect `ping` is
+                    # answered HERE, ahead of the dispatcher, and that is a
+                    # requirement rather than a convenience.
+                    #
+                    # ⚠ **This client answered nothing.** Without an
+                    # `inbound_dispatcher` — which is the state of every
+                    # `Connection` not owned by a `Peer`, i.e. every plain SDK
+                    # client — `_dispatch_inbound_execute` logs and drops.
+                    # That was survivable only while the cohort ran the
+                    # keepalive on dial paths alone (1.11's "the pool"
+                    # scoping). **Under 1.12 both ends probe, so a conformant
+                    # go or rust peer now pings every connection we dial to
+                    # it, gets no pong, and demotes us to `suspect` and then
+                    # closes** — on a connection that was never broken. We
+                    # would have met that as an unexplained disconnect after
+                    # `interval × max_missed` of idleness, from the far side.
+                    #
+                    # Served inline and unconditionally because §5.1 liveness
+                    # is a property of the established connection, not of any
+                    # granted resource: connect is **pre-authorized in every
+                    # state** (§4.2; §6.5's chart said "AND not established"
+                    # until 0.8.3.14 corrected it), so the frame carries no
+                    # `author` and no `capability` and there is nothing for a
+                    # dispatcher to authorize. It also does not depend on the
+                    # §6.5 (b) reciprocal grant, which exists on rendezvous
+                    # establishments only — the subset that least needs
+                    # liveness.
+                    if await self._maybe_serve_keepalive_ping(env):
+                        continue
                     # V7 §6.11(b) dialer-side reentry / EXTENSION-SIGNALING
                     # §6.5 (b) reach-back serving [MUST]. Not every inbound
                     # frame is a reply to something we sent: the counterpart
