@@ -1225,3 +1225,105 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   ruling took none of them — it took our *argument* (the discriminator is not in the state)
   and found a better discriminator. **Name the property that is missing, not only the readings
   you can see.**
+
+- ⭐⭐ **A COMPARISON AGAINST A FIELD A THIRD PARTY CONTROLS CAN ONLY REFUSE A GENUINE
+  SIGNATURE. IT CAN NEVER ADMIT A FALSE ONE.** *2026-10-29, core post-`0.8.3.30` C item 2,
+  F173. Seven sites. Enforcement point: `entity_core.protocol.signature_binding` is the one
+  locator — `pointer_candidate` returns the entity and compares nothing, `signatures_over`
+  filters only in `included`, and `signed_by` is what every reader calls.*
+  A `system/signature`'s `target`, `signer` and (removed) `algorithm` sit **outside** the
+  signature bytes, so anyone holding the entity rewrites them. Comparing one at a pointer is
+  therefore all cost: the math already refuses a false signature, and the comparison adds a
+  refusal of a **genuine** one that a passer-by can trigger. **The asymmetry is the whole
+  argument**, and it is why three drafts of *fix what a pointer may hold* were withdrawn rather
+  than tightened — each closed one free field and the next review found another.
+  The seven here: attestation's `_verify_one_signature`, quorum's K-of-N slot, registry's
+  `_find_signature_for` **and** `_verify_proof_by`, relay's inbox-relay declaration,
+  substitute's source entry, and the multi-granter count. ⚠ **Two were worse than a
+  denial** — relay's and registry's read a *peer-relative* pointer, which normalizes into the
+  **local** namespace: a slot claiming this peer signed someone else's statement.
+  **`included` is the exception and the reason is bounded-ness**, not trust: there is no path
+  there, so the fields are the locator. A reader that verified everything carried against every
+  key it needs would find a relabel a field-filtering reader does not, and the two would answer
+  one chain `200` and `403`.
+
+- ⭐⭐ **THE WRONG ANSWER FROM A REFUSED CONSTITUENT IS AN UNDER-COUNT, AND AN UNDER-COUNT ON A
+  THRESHOLD READS AS "THE WITHDRAWAL DID NOT REACH THRESHOLD".** *2026-10-29. Enforcement
+  point: `capability/multi_granter.py` now calls `signed_by` and holds no comparison.*
+  The live-signature count for a multi-signature granter re-tested `target` and `signer` on
+  every candidate before verifying. **Same wrong answer the F159 decoy produced** — a count one
+  short — now reachable by anyone who can rewrite a field on a signature they hold, with no
+  grinding and no decoy. Worth separating from the general class because the *consequence*
+  differs: elsewhere a refused signature denies one request, here it silently reverses a
+  threshold verdict.
+
+- ⭐⭐ **`extract_peer` RETURNING THE LOCAL PEER FOR A MALFORMED AUTHORITY IS DIMENSION 4
+  CHECKED AGAINST THE ONE PEER EVERY UNSCOPED GRANT COVERS.** *2026-10-29, post-`0.8.3.30` D
+  item 1, F195. Enforcement point: `extract_peer` is the first segment of `dispatch_path`'s
+  result and returns `NO_PEER`; `tests/unit/test_an_address_names_a_peer_or_is_refused.py`
+  round-trips the chain.*
+  §1.4's grammar is `"entity://" peer_id "/" path`, and the dispatch chain already refused
+  anything else — **the one place that read it differently was `extract_peer`**, which took the
+  raw uri, split a `first_segment` the text never defines, and fell back to local. So the
+  address check and the permission check disagreed about one input, and a sub-dispatch naming a
+  malformed foreign authority was evaluated against **this** peer's scope.
+  ⚠ **The fallback's legitimate case is peer-relative input** (`system/tree`), and the fix is
+  not to delete it but to make it come out of the **one parser**: *two parsers of one uri are
+  how the disagreement arose.* Three implementations answered this input three ways.
+
+- ⭐ **"VERIFIED AS THIS PARTY'S STATEMENT" IS K-OF-N WHEN THE PARTY IS A QUORUM, AND THE
+  SINGLE-SIGNATURE FORM REFUSES EVERY QUORUM STATEMENT.** *2026-10-29, companion item 18.
+  Enforcement point: `attestation.verified_as_party`.*
+  A quorum has no key and no signature names it as `signer`, so
+  `verify_specific_signer(statement, quorum_id)` is `False` for every correctly K-of-N-signed
+  publish. Item 18 read through a single-signature predicate therefore refuses the whole
+  surface it governs.
+  ⚠ **The re-entrancy guard is load-bearing, not defensive clutter.** Resolving a quorum's
+  current signer set walks that quorum's own live update attestations, whose `attesting` **is
+  the quorum** — so *"is this update verified as the quorum's?"* can ask for the signer set the
+  walk is in the middle of resolving. The guard falls back to the single-signature form, which
+  is what the code did before quorums were recognised here, so the fallback is a known answer
+  rather than a guess.
+
+- ⭐ **ITEM 15 NEEDS TWO CHECKS AND NOT ONE, AND A NON-ADMISSIBLE SUCCESSOR IS SKIPPED RATHER
+  THAN TREATED AS DEAD.** *2026-10-29, companion item 15. Enforcement point:
+  `attestation._is_superseded` + `_entitled_to_supersede`;
+  `tests/unit/test_attestation.py::TestLivenessCountsOnlyVerifiedStatements`.*
+  A successor must be `admissible` — verified as **its own** `attesting` party's statement —
+  **and** verified as the party entitled to supersede, which is the **superseded** one's
+  `attesting`. A correctly signed attestation by a stranger passes the first and fails the
+  second, so running only `admissible` lets *foreign supersession* kill a statement.
+  ⚠ **And *skipped* is not *dead*:** marking a non-admissible successor dead lets the walk
+  continue **past** it to its own descendants, so a forged middle link still carries a kill
+  from below. Skipping cuts the branch.
+
+- ⭐⭐ **A STORE FALLBACK ADDED TO RESOLVE A LINK THE CALLER CANNOT CARRY WILL ALSO SILENTLY
+  REPAIR A FORGED ENVELOPE, AND THE REPAIR ANSWERS `200`.** *2026-10-29, F174. Enforcement
+  point: the leaf-hash guard in `auth.find_signatures_by_signer`, the
+  `system/capability/` type guard in `peer._chain_lookup`, and
+  `tests/integration/test_miskeyed_resolved_included_census_1_8.py`, which fails on
+  either.*
+  Two gate reds (`signature_keep_*`) both traced to the peer refusing its **own** minted
+  connect grant: the chain walk read `included` only, so the parent the peer itself holds
+  was *"not found"* and the signature it itself kept *"did not verify (depth 1)"*. The fix
+  — fall back to the content store and the invariant pointer — closed both and **opened a
+  §1.8 forgery**: the census substitutes each `included` entry in turn, and entries 3 and 4
+  (the depth-0 cap signature and granter identity) went from `403` to **`200`**, because the
+  peer now quietly rebuilt what the forgery had removed. The peer used authentic bytes, so
+  nothing *looked* wrong — it simply stopped noticing that the envelope had been tampered
+  with.
+  ⚠ **The discriminator is not trust, it is OBLIGATION: what was the caller required to
+  carry?** A client presents a capability, so the **leaf** and its supporting entities are
+  its to supply — carried or refused, never recovered. An **ancestor** is the connect grant
+  this peer minted one layer above what the client holds, which the client provably cannot
+  carry. `collect_authority_chain` only ever resolves ancestors, so the leaf's own hash is
+  the exact line; `verify_capability_chain` hands **one** lookup both the chain's parents
+  *and* every level's granter identity, which is why the type guard is needed as well — an
+  identity is always the caller's to carry.
+  ⛔ **My own code comment asserted this was "not the fail-open of the same seam" because
+  the lookup is content-addressed.** That reasoning is true of the *bytes* and irrelevant to
+  the *defect*: content-addressing guarantees you resolve the right entity, and says nothing
+  about whether you should have resolved it at all. ⚠ **The census file's docstring states
+  as settled fact that *"there is no store fallback on this path"* — it is the written
+  refutation of a go red. A change that silently falsifies a neighbouring test's stated
+  premise is why that premise is written down.**

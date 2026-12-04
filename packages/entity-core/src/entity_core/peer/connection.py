@@ -990,6 +990,7 @@ class Connection:
         envelope_ingest: Callable[[Envelope], None] | None = None,
         accept_identity: Callable[[str], Any] | None = None,
         channel: str = DEFAULT_CHANNEL,
+        open_stream: Callable[[], Any] | None = None,
     ) -> Connection:
         """Connect to a peer and complete EXECUTE-based connect handshake.
 
@@ -1056,7 +1057,21 @@ class Connection:
                 code="incompatible_protocol",
             )
 
-        reader, writer = await asyncio.open_connection(host, port)
+        # ⭐ **The one seam a non-TCP transport needs, and the reason it is a
+        # factory rather than a pair.** Everything below this line is the
+        # protocol — the channel, the connect handshake, the session — and
+        # none of it knows what carries the bytes. §1.6: *"framing is
+        # per-transport; other transports define their own."*
+        #
+        # `EXTENSION-NETWORK` §6.5.2b's WebSocket is the case that forced it:
+        # the stream is *"the same stream inside it as TCP"*, so a dialer needs
+        # to substitute the socket and change nothing else. Taking a factory
+        # rather than an open pair keeps the connect attempt's lifetime here,
+        # where the retry and the error mapping already live.
+        if open_stream is not None:
+            reader, writer = await open_stream()
+        else:
+            reader, writer = await asyncio.open_connection(host, port)
         try:
             # ------------------------------------------------------------
             # §4.0 — the channel, FIRST. *"Every connection begins with a

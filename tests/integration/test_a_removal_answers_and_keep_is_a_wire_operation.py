@@ -345,6 +345,65 @@ async def test_keep_stores_a_verifying_signature_over_a_held_target(peer) -> Non
 
 
 @pytest.mark.asyncio
+async def test_keep_takes_its_two_members_as_bare_data_maps(peer) -> None:
+    """⛔ **THE SHAPE THE GATE SENDS, AND THE ONE NO LOCAL ROW COVERED.**
+
+    `keep-request`'s members are typed `{type_ref: "system/signature"}` and
+    `{type_ref: "system/peer"}`, and a `type_ref` member carries the
+    referenced type's **`data` map**, not a `{type, data}` wrapper. The first
+    build read them as entities, so **every one of the nine
+    `signature_keep_*` rows failed on the gate's first run** — against a
+    local suite that was 5,823 green.
+
+    ⚠ **Why nothing local could see it.** Every in-process row calls
+    `keep_signature` directly, which takes the entity because that is the
+    rule's own shape. The handler's *decode* was the one layer no in-process
+    row crosses — the same seam that has produced this class before: *a
+    fixture that hands a handler a better-formed value than the wire does is
+    not a test of the wire path.*
+
+    So this row drives the bare map explicitly, and the entity-shaped row
+    above keeps covering the in-process caller.
+    """
+    conn = await _connect()
+    try:
+        thing = Entity(type="primitive/any", data={"keep": "bare"})
+        assert (await _tree_put(conn, peer, "app/keep/bare", thing)).status == 200
+
+        signer = Keypair.generate()
+        identity = create_identity_entity(signer)
+        target_hash = thing.compute_hash()
+        signature = create_signature_entity(
+            signer, target_hash, identity.compute_hash(),
+        )
+
+        answer = await asyncio.wait_for(
+            conn.execute(
+                uri=f"entity://{peer.keypair.peer_id}/system/signature",
+                operation="keep",
+                params={
+                    "type": "system/signature/keep-request",
+                    "data": {
+                        # Bare `data` maps, exactly as the reference
+                        # implementation encodes them.
+                        "signature": dict(signature.data),
+                        "identity": dict(identity.data),
+                    },
+                },
+            ),
+            timeout=5.0,
+        )
+        assert answer.status == 200, answer.result
+        assert answer.result["data"]["stored"] is True
+        assert peer.entity_tree.get(
+            invariant_signature_path(signer.peer_id, target_hash),
+        ) == signature.compute_hash()
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_keep_answers_404_target_not_held_for_a_target_it_only_carries(
     peer,
 ) -> None:

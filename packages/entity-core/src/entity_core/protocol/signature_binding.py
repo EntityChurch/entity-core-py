@@ -521,8 +521,15 @@ def keep_signature(
             False, None, "signature_unverified",
             "`identity` derives no peer_id",
         )
-    path = invariant_signature_path(signer_peer_id, bytes(target))
-    full = entity_tree.normalize_uri(path)
+    # ⚠ **`keep-result.path` is the ABSOLUTE form**, which is what C item 3c
+    # writes — *"stores the entity at `/{signer_peer_id}/system/signature/
+    # {hex(target)}`"* — and the cohort's row compares it literally. Returning
+    # the peer-relative spelling answered `200 stored:true` at the right place
+    # with the wrong name, which is the one failure mode a success can have.
+    full = entity_tree.normalize_uri(
+        invariant_signature_path(signer_peer_id, bytes(target)),
+    )
+    path = full
 
     # ⚠ **The identity is stored whether or not the signature is**, because a
     # reader at the pointer verifies under the key of the identity the pointer

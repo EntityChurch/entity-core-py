@@ -86,6 +86,32 @@ _STATUS_FOR_CODE = {
 }
 
 
+def _as_data_map(value: Any) -> Any:
+    """A member's `data` map, whether it arrived bare or entity-shaped.
+
+    ⚠ **It must NOT reshape the map it returns.** `identity` is judged *as
+    carried* (C item 3c): a decoder that drops a member it does not model,
+    rebuilds the floor shape and hashes that gets `signer` — and so accepts
+    what a handler reading the map refuses. So this unwraps and nothing else.
+    """
+    if isinstance(value, Entity):
+        return value.data
+    if isinstance(value, dict) and "data" in value and "type" in value:
+        return value.get("data")
+    return value
+
+
+def _as_signature_entity(value: Any) -> dict[str, Any] | None:
+    """The member as a `{type, data}` dict, or ``None`` if it is neither shape."""
+    if isinstance(value, Entity):
+        return value.to_dict()
+    if not isinstance(value, dict):
+        return None
+    if "data" in value and "type" in value:
+        return value
+    return {"type": "system/signature", "data": value}
+
+
 async def signature_handler(
     path: str,
     operation: str,
@@ -118,22 +144,29 @@ async def signature_handler(
     if not isinstance(data, dict):
         return _error(400, "invalid_params", "`params.data` is not a map")
 
-    signature = data.get("signature")
-    if isinstance(signature, Entity):
-        signature = signature.to_dict()
-    if not isinstance(signature, dict):
+    # ⛔ **`signature` AND `identity` ARRIVE AS BARE `data` MAPS, not as
+    # entities**, and reading them as entities is why every `signature_keep_*`
+    # row failed on the gate's first run against this build.
+    #
+    # `keep-request`'s two members are typed `{type_ref: "system/signature"}`
+    # and `{type_ref: "system/peer"}`, and a `type_ref` member carries the
+    # **referenced type's data**, not a `{type, data}` wrapper — the reference
+    # implementation encodes `{signature: SignatureData, identity: PeerData}`.
+    # The local rows could not see it: they call `keep_signature` directly,
+    # which takes the entity because it is the rule's own shape, so the
+    # handler's decode was the one layer no in-process row crosses.
+    #
+    # ⚠ **The entity-shaped form is still accepted**, because an in-process
+    # caller and the SDK both have an `Entity` in hand and wrapping it twice at
+    # every call site is how one of them ends up wrapping it once.
+    signature = _as_signature_entity(data.get("signature"))
+    if signature is None:
         return _error(
             400, "invalid_params",
-            "`signature` is required and must be a `system/signature` entity",
+            "`signature` is required and must be a `system/signature`",
         )
 
-    identity = data.get("identity")
-    if isinstance(identity, Entity):
-        identity = identity.data
-    elif isinstance(identity, dict) and "data" in identity and "type" in identity:
-        # An entity-shaped `identity` — the map this handler judges is its
-        # `data`, which is what `system/peer`'s content hash is over.
-        identity = identity.get("data")
+    identity = _as_data_map(data.get("identity"))
 
     pathway = ctx.emit_pathway
     outcome = keep_signature(

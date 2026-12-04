@@ -29,7 +29,6 @@ from entity_core.capability.checking import (
 )
 from entity_core.capability.temporal import temporal_validity
 from entity_core.capability.token import get_scope
-from entity_core.crypto.signing import public_key_from_bytes, verify_signature
 from entity_core.handlers.context import HandlerContext
 from entity_core.utils.ecf import Hash, compute_ecf_hash, hash_equals
 
@@ -439,53 +438,61 @@ def _verify_source_signature(
     source_peer_bytes: bytes,
     ctx: HandlerContext,
 ) -> str | None:
-    """Verify a source entry's signature via the V7 invariant signature path.
+    """Is a source entry the SOURCE's statement? — core §3.5's read recipe.
 
-    Python's V4 refless entity model carries no ``refs`` field; signatures
-    are discovered at the invariant path
-    ``{source_peer_id_str}/system/signature/{source_hash_hex}`` (see
-    ``entity_core.utils.path.invariant_signature_path``). This matches
-    the existing Python pattern for signed entities.
+    Companion item 19: an entry's signature is checked **at consultation
+    time**, long after the request that configured it, which carries nothing.
+    So *"the party that configures an entry keeps the source's signature over
+    it"* — and this is the reader that then finds it.
+
+    ⛔ **The `target` comparison was an item-S site.** At the source's pointer
+    the path already names the source and the hash, and `target` is outside
+    the signature bytes — so comparing it could only refuse a **genuine**
+    relabelled signature (F173) and could never admit a false one. It answered
+    `signature_target_mismatch`, which reads as *the source signed something
+    else* about a statement the source did sign.
+
+    ⚠ **The absolute path was already right here**, which is worth recording
+    because item 19 names SUBSTITUTE's peer-relative paths as a defect: §2's
+    *"`system/signature/{hex(...)}`, signed by `source_peer_id`"* is the
+    relative form, and at the consulting peer that is *"the slot that claims
+    the consulting peer signed it."* This function derived the source's
+    peer-id and used it.
+
+    ⚠ **And `included` is consulted now**, which it was not: a consultation
+    driven by a request that carries the signature should find it there, which
+    is companion §0's first road.
 
     Returns:
         None on success. A human-readable skip-reason string on failure
         (the operator-override log uses it).
     """
+    from entity_core.protocol.signature_binding import signed_by
+
     source_hash = compute_ecf_hash(
         {"type": source_entity_dict["type"], "data": source_entity_dict["data"]}
     )
-    peer_id_str = _peer_id_string_from_hash(source_peer_bytes)
-    if peer_id_str is None:
+    if _peer_id_string_from_hash(source_peer_bytes) is None:
         return "cannot_derive_publisher_peer_id_string"
-
-    tree = ctx.emit_pathway.entity_tree
-    store = ctx.emit_pathway.content_store
-    sig_path = f"{peer_id_str}/system/signature/{source_hash.hex()}"
-    sig_hash = tree.get(sig_path)
-    if sig_hash is None:
-        return "no_signature_at_invariant_path"
-    sig_entity = store.get(sig_hash)
-    if sig_entity is None:
-        return "signature_entity_missing_from_store"
-    sig_data = sig_entity.data if isinstance(sig_entity.data, dict) else {}
-    sig_target = sig_data.get("target")
-    sig_bytes = sig_data.get("signature")
-    if not isinstance(sig_target, (bytes, bytearray)) or not isinstance(
-        sig_bytes, (bytes, bytearray)
-    ):
-        return "signature_entity_malformed"
-    if not hash_equals(bytes(sig_target), source_hash):
-        return "signature_target_mismatch"
 
     pubkey_bytes = _lookup_peer_pubkey(ctx, source_peer_bytes)
     if pubkey_bytes is None:
         return "publisher_pubkey_not_in_local_tree"
-    try:
-        pk = public_key_from_bytes(pubkey_bytes)
-    except Exception as exc:
-        return f"invalid_publisher_pubkey: {exc}"
-    if not verify_signature(pk, source_hash, bytes(sig_bytes)):
-        return "ed25519_verify_failed"
+
+    identity_data = {"public_key": bytes(pubkey_bytes), "key_type": "ed25519"}
+    if not signed_by(
+        source_hash,
+        source_peer_bytes,
+        lambda _h: identity_data,
+        included=getattr(ctx, "included", None) or {},
+        entity_tree=ctx.emit_pathway.entity_tree,
+        content_store=ctx.emit_pathway.content_store,
+    ):
+        # ⚠ **One reason, and that is deliberate.** *Not found* and *does not
+        # verify* are the same outcome for a reader (§3.5), and the five
+        # strings this replaced told an operator which of its forgeries was
+        # closer while saying nothing a correct caller could act on.
+        return "no_verifying_source_signature"
     return None
 
 

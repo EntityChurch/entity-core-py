@@ -1370,3 +1370,63 @@ in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.
   so the stub is a check rather than a silencer:
   `tests/integration/test_connection_robustness.py::test_reject_request_with_error_answers_execute`
   now returns `(envelope, request_hash)` and asserts both.
+
+- ⭐⭐ **A FIXTURE WHOSE DOCSTRING NAMES THE WIRE SHAPE WHILE IT WRITES SOMEWHERE ELSE IS WORTH
+  MORE THAN THE DEFECT IT HIDES.** *2026-10-29, companion item 11. Enforcement point:
+  `tests/integration/test_registry.py::_carry_proof` returns the `included` map and every call
+  site passes it to `_call(..., included=...)`.*
+  `_sign_into_store`'s own docstring said *"the shape that arrives in the request envelope's
+  `included`"* — and it put the registry ownership proof in the **content store**. Companion
+  item 11 then ruled the proof `included`-only (*"the issuer holds no request before it
+  arrives, so `keep` cannot have stored the proof ahead of it, and the only pointer copy would
+  be a write the core says not to grant"*) and **forty-five rows went red at once.** Every one
+  had been exercising a road the rule removes, and the docstring is why nobody looked.
+  ⚠ Two of the forty-five were rows whose whole subject is the proof's absence
+  (`..._wholly_unsigned_rejected_401`), and a mechanical sweep adding `included=` to the next
+  `_call` after each fixture call **armed them with a proof**. A rewrite of a fixture's
+  contract needs the negative rows read by hand.
+
+- ⭐⭐ **A HANDLER'S DECODE IS THE ONE LAYER NO IN-PROCESS ROW CROSSES.** *2026-10-29, core C
+  item 3c. Enforcement point:
+  `tests/integration/test_a_removal_answers_and_keep_is_a_wire_operation.py::test_keep_takes_its_two_members_as_bare_data_maps`.*
+  `system/signature:keep`'s two members are typed `{type_ref: …}`, which carries the referenced
+  type's **`data` map** and not a `{type, data}` wrapper. The handler read them as entities, so
+  **all nine `signature_keep_*` gate rows failed** against a 5,823-green local suite. Every
+  local row called `keep_signature` directly — correctly, because the entity is the *rule's*
+  shape — so the decode was untested by construction.
+  **The rule: when a rule's helper and its handler take different shapes, the row that matters
+  drives the handler.** Same family as *a fixture that hands a handler a better-formed value
+  than the wire does is not a test of the wire path*, with the better-formed value supplied by
+  the production helper rather than by the test.
+
+- ⭐⭐ **A CONTROL FAILING IS A REPORT ABOUT THE FIXTURE, NOT ABOUT THE RULE UNDER TEST — AND
+  READING IT THE OTHER WAY COSTS A ROUND.** *2026-10-29.*
+  Two gate rows failed on one defect (the entitled-signer keep was on IDENTITY's handler, not
+  the substrate's). The louder was not the keep row: it was
+  `attestation_unsigned_supersession_does_not_kill`'s **control** — *"A, created with its
+  attester's signature, is not valid."* That row is about **item 15**, liveness and verified
+  successors, and its subject simply did not verify — so the available reading was *"item 15 is
+  wrong"* while **item 23** was the whole defect.
+  **The move: when a row fails on its control, fix the control's premise before reading
+  anything into the row's subject.** A control's job is to make the subject measurable; a
+  broken one measures nothing, in either direction.
+
+- **A FIXTURE THAT WRITES WHAT THE READER READS AGREES WITH THE READER AND PROVES NOTHING.**
+  *2026-10-29, companion item 21. Enforcement point:
+  `tests/integration/test_relay.py::_seed_inbox_relay` uses `invariant_signature_path`.*
+  The inbox-relay fixture bound a **destination's** declaration signature at
+  `system/signature/{hex}` — peer-relative, so it normalized into the **relay's own**
+  namespace, a slot claiming this relay signed the destination's declaration. The resolver read
+  the same wrong slot, so the pair agreed and all twenty-four rows passed.
+  ⚠ **And fixing the namespace made the forged-signature row green for the wrong reason:** the
+  forgery, filed under the attacker's own name, is now refused by the **locator** (nothing at
+  the destination's pointer) rather than by the math. Fail-closed either way, and the row is no
+  longer about the defence it names. **Relabel the forgery's `signer` to the expected one** so
+  it sits exactly where a genuine signature would and is refused by verification.
+
+- **A PARAMETRIZE VALUE GOES IN THE TEST ID, SO BUILD IT LAZILY AND KEY BY NAME.**
+  *Candidate, 2026-10-29.* An over-the-read-limit WebSocket frame as a `parametrize` value put
+  65 KB of masked bytes into the test id: one assertion failure rendered as a screenful of hex
+  and buried the one line that mattered. `{"name": lambda: build()}` plus
+  `@pytest.mark.parametrize("name", sorted(...))` costs one indirection and keeps the id a
+  word.

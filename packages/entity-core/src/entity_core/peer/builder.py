@@ -1680,6 +1680,45 @@ class PeerBuilder:
                     name="compute",
                 )
             )
+            # ⛔ **AND AT THE BARE PATTERN, because a capability written from
+            # the published manifest did not cover a dispatch to this
+            # handler.** `COMPUTE_HANDLER_MANIFEST` declares
+            # `pattern: "system/compute"`; the registration above is
+            # `system/compute/*`, which is what `EXTENSION-COMPUTE` §3 says
+            # the handler sits at. Both are defensible and they **disagreed**:
+            # a grant author reads `system/compute` off the manifest, dispatch
+            # resolves `system/compute/*/`, and `check_handler_scope` answers
+            # *"capability doesn't allow install on handler
+            # system/compute/*/"*.
+            #
+            # ⚠ **The extension writes the two forms for two different
+            # things**, which is why registering both is not a divergence:
+            # the owned **operations** are spelled `system/compute:eval` /
+            # `system/compute:install`, and the **pattern** `system/compute/*`
+            # is what captures the entity-native expression paths
+            # (`system/compute/<expr>`). A dispatch to the bare name is the
+            # handler's own ops; a dispatch below it is an expression.
+            #
+            # ⭐ **Found by the gate's `signature_keep_released_at_its_end_event`**,
+            # which is the first row anywhere to mint a capability naming the
+            # compute handler **explicitly** — every other compute row rides
+            # the connection grant's `*`, so a published pattern that no
+            # grant could name had nothing to fail against. The reference
+            # implementation registers the bare form only, so its own rows
+            # could not see it either.
+            #
+            # No handler scope in this tree names `system/compute/*` (the
+            # three that look like it are `resources` scopes), so the exact
+            # registration adds coverage and removes none.
+            if "system/compute" not in patterns:
+                self._state.handlers.append(
+                    _HandlerConfig(
+                        pattern="system/compute",
+                        handler=compute_ext.handler(),
+                        priority=104,  # above the glob, so the ops resolve here
+                        name="compute-ops",
+                    )
+                )
             extension_types = {type(e.extension) for e in self._state.extensions}
             if ComputeExtension not in extension_types:
                 self._state.extensions.append(_ExtensionConfig(compute_ext))

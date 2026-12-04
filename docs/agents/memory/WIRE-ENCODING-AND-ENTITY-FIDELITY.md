@@ -632,3 +632,26 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
   `git checkout --` restore took the fix out with the mutation. The "mutate a committed file"
   rule below, hit in exactly the shape it describes — it is a rule about the restore step, and
   the restore step is the one you run on autopilot.*
+
+- ⭐⭐ **THE LIBRARY'S ANSWER IS NOT THE PROTOCOL'S, AND `S + L` NEEDS NO KEY AT ALL.**
+  *2026-10-29, core §7.3 under post-`0.8.3.30` C item 7, F175. Enforcement point:
+  `entity_core.crypto.strict`, in front of every `verify_signature` /
+  `verify_ed448_signature`; `tests/conformance/test_ed25519_strict_vectors.py` (the anchor's
+  eleven) and `tests/unit/test_strict_verification.py` (the half that cannot skip).*
+  OpenSSL — and so `cryptography` — implements ref10's checks, which test that the **top three
+  bits of `S` are clear** rather than `S < L`. `L` sits just above `2**252`, so `S + L` for
+  every `S` a signer produces clears those bits and **verifies**. Read a genuine signature off
+  the wire, add a constant, and this peer accepted it as the signer's. No key is involved. The
+  conformance anchor measured **five of six** Ed25519 libraries lenient by default.
+  ⚠ **The set is EXACT IN BOTH DIRECTIONS**, and over-building it is the easy mistake: a
+  **mixed-order `A`** whose cofactorless equation holds is **accepted** — there is no
+  prime-order subgroup test, because only the holder of `A`'s key can make such a signature.
+  Cofactored (ZIP-215) verification is a *different* rule that accepts points this one refuses.
+  ⭐ **Why delegating the equation is sound, written down because it is the part a reader will
+  doubt:** ref10 recomputes `R' = [S]B − [k]A` and compares its **encoding** with the `R`
+  received — that is cofactorless; comparing encodings equals comparing points **once `R` is
+  known canonical**, which the pre-checks establish; and the library performs no subgroup test,
+  which the rule requires it not to. So pre-checks plus OpenSSL is the ruled set and not a
+  superset. All eleven anchor vectors agreed on the first run, both *accept* rows included.
+  ⚠ **State the small-order test as `[cofactor]P == identity`, not as a blocklist of
+  encodings** — a blocklist is a list that can be short by one and reads as complete.

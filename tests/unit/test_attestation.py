@@ -27,6 +27,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
+from entity_core.utils.path import invariant_signature_path
 from entity_handlers._common import normalize_hash as _normalize_hash
 from entity_handlers.attestation import (
     ATTESTATION_TYPE,
@@ -76,6 +77,25 @@ def _make_ctx() -> Ctx:
         keypair=keypair,
     )
     return Ctx(keypair=keypair, pathway=pathway, handler=handler)
+
+
+def _make_ctx_sharing(ctx: Ctx) -> HandlerContext:
+    """A fresh `HandlerContext` over the SAME tree and store, carrying nothing.
+
+    The discriminator a *"keeps its signature"* row needs: the statement is
+    bound and the signature is kept, and the reader has **no `included`** —
+    so a verify that passes passed on what the peer holds rather than on what
+    the request handed it.
+    """
+    return HandlerContext(
+        local_peer_id=ctx.keypair.peer_id,
+        remote_peer_id=ctx.keypair.peer_id,
+        handler_grant={},
+        caller_capability={},
+        emit_pathway=ctx.pathway,
+        handler_pattern="system/attestation",
+        keypair=ctx.keypair,
+    )
 
 
 def _bootstrap_emit(pathway: EmitPathway, path: str, entity: Entity) -> bytes:
@@ -1251,3 +1271,109 @@ def test_identity_resolver_finds_bound_identity():
     # peer_id is a presentation handle derived from public_key.
     assert data.get("public_key") == kp.public_key_bytes()
     assert resolver(b"\x00" + b"\xFF" * 32) is None
+
+
+# ---------------------------------------------------------------------------
+# A creating operation keeps its entitled signers' signatures (item 23)
+# ---------------------------------------------------------------------------
+
+
+class TestCreateKeepsEntitledSignersOnly:
+    """Companion item 23 — and the first build put this on the WRONG handler.
+
+    ⛔ **It landed on `system/identity:create_attestation` alone**, because
+    that is where the removed IDENTITY §6.2 *signature ingestion* had been.
+    The cohort's gate drives the **substrate** handler,
+    `system/attestation:create`, and two rows went red.
+
+    ⚠ **The second of those two is the shape worth carrying.** It was not the
+    keep row: it was `attestation_unsigned_supersession_does_not_kill`'s
+    **CONTROL** — *"A, created with its attester's signature, is not
+    valid."* An item-15 row cannot establish anything about supersession if
+    its own subject does not verify, so **item 15 looked wrong while item 23
+    was the defect.** A control failing is a report about the fixture, not
+    about the rule under test, and reading it the other way costs a round.
+    """
+
+    def test_the_attesters_signature_is_kept_and_a_fresh_keys_is_not(self):
+        ctx = _make_ctx()
+        attester = Keypair.from_seed(b"\xD1" * 32)
+        attester_h = _bind_identity(ctx.pathway, attester)
+        stranger = Keypair.from_seed(b"\xD2" * 32)
+        stranger_h = _bind_identity(ctx.pathway, stranger)
+
+        att = make_attestation(
+            attesting=attester_h,
+            attested=b"\x00" + b"K" * 32,
+            properties={"kind": "x"},
+        )
+        att_hash = att.compute_hash()
+        entitled = create_signature_entity(attester, att_hash, attester_h)
+        fresh = create_signature_entity(stranger, att_hash, stranger_h)
+
+        import asyncio as _asyncio
+
+        from entity_handlers.attestation import attestation_handler
+
+        ctx.handler.resource_targets = [_att_path(att_hash)]
+        result = _asyncio.run(attestation_handler(
+            "system/attestation", "create",
+            {"data": {
+                **att.data,
+                "included": [entitled.to_dict(), fresh.to_dict()],
+            }},
+            ctx.handler,
+        ))
+        assert result["status"] == 200, result
+
+        tree = ctx.pathway.entity_tree
+        assert tree.get(
+            invariant_signature_path(attester.peer_id, att_hash)
+        ) == entitled.compute_hash(), (
+            "the entitled signer's signature was not kept — a later `:verify` "
+            "with nothing carried then reports the attestation unsigned"
+        )
+        assert tree.get(
+            invariant_signature_path(stranger.peer_id, att_hash)
+        ) is None, (
+            "a fresh key's signature over the attestation was kept: the "
+            "creating operation keeps its ENTITLED signers' and nothing else "
+            "from `included`, which is the bound that makes keeping safe at "
+            "all (companion §1)"
+        )
+
+    def test_and_a_later_verify_with_nothing_carried_then_passes(self):
+        """⭐ **The control the gate reported through.** Without the keep, this
+        is where `:verify` answers `invalid_signature` for a statement whose
+        signature the create request was holding."""
+        import asyncio as _asyncio
+
+        from entity_handlers.attestation import attestation_handler
+
+        ctx = _make_ctx()
+        attester = Keypair.from_seed(b"\xD3" * 32)
+        attester_h = _bind_identity(ctx.pathway, attester)
+        att = make_attestation(
+            attesting=attester_h,
+            attested=b"\x00" + b"V" * 32,
+            properties={"kind": "x"},
+        )
+        att_hash = att.compute_hash()
+        sig = create_signature_entity(attester, att_hash, attester_h)
+
+        ctx.handler.resource_targets = [_att_path(att_hash)]
+        created = _asyncio.run(attestation_handler(
+            "system/attestation", "create",
+            {"data": {**att.data, "included": [sig.to_dict()]}},
+            ctx.handler,
+        ))
+        assert created["status"] == 200, created
+
+        # A fresh context: nothing carried, nothing in this request's view.
+        verified = _asyncio.run(attestation_handler(
+            "system/attestation", "verify",
+            {"data": {"attestation_hash": att_hash}},
+            _make_ctx_sharing(ctx),
+        ))
+        assert verified["status"] == 200, verified
+        assert verified["result"]["data"]["valid"] is True

@@ -1081,6 +1081,27 @@ async def _handle_create(
     emit_ctx = EmitContext.from_handler_grant(ctx, "create")
     ctx.emit_pathway.emit(target_path, att, emit_ctx)
 
+    # ⭐ **THE CREATING OPERATION KEEPS ITS ENTITLED SIGNERS' SIGNATURES, AND
+    # IT IS THE SUBSTRATE HANDLER THAT OWES IT** (companion items 2 and 23).
+    #
+    # ⛔ **The first build put this on IDENTITY's `create_attestation` alone**,
+    # because that is where the removed §6.2 *signature ingestion* had been —
+    # and the cohort's gate drives `system/attestation:create`. Two rows went
+    # red on it, and the second one is the instructive shape: the failure was
+    # reported not against the keep row but against **`attestation_unsigned_
+    # supersession_does_not_kill`'s CONTROL**, where *"A, created with its
+    # attester's signature, is not valid."* An item-15 row cannot establish
+    # anything about supersession if its subject does not verify in the first
+    # place, so item 15 looked wrong while item 23 was the defect. **A control
+    # failing is a report about the fixture, not about the rule under test.**
+    #
+    # ⚠ **After the bind.** `keep` answers `404 target_not_held` for a target
+    # the request merely carries, so keeping first stores nothing and reports
+    # success. And §6.1's *"the handler does NOT validate the signature"*
+    # stands: a create is not refused for lacking one, which is why this
+    # returns no error.
+    keep_entitled_signatures(ctx, att, included=data.get("included"))
+
     return _ok(
         "system/attestation/create-result",
         {
@@ -1120,6 +1141,12 @@ async def _handle_supersede(
     expires_at = data.get("expires_at")
     if isinstance(expires_at, int):
         new_data["expires_at"] = expires_at
+    # ⚠ **`included` is threaded**, because `:supersede` keeps its entitled
+    # signers' signatures too (item 23 names all three operations) and
+    # dropping it here would make the keep depend on which operation a caller
+    # reached `create` through.
+    if data.get("included") is not None:
+        new_data["included"] = data["included"]
 
     return await _handle_create(ctx, {"data": new_data})
 
@@ -1142,13 +1169,14 @@ async def _handle_revoke(
     if isinstance(reason, str):
         properties["reason"] = reason
 
-    return await _handle_create(ctx, {
-        "data": {
-            "attesting": attesting,
-            "attested": target_hash,
-            "properties": properties,
-        },
-    })
+    create_data: dict[str, Any] = {
+        "attesting": attesting,
+        "attested": target_hash,
+        "properties": properties,
+    }
+    if data.get("included") is not None:
+        create_data["included"] = data["included"]
+    return await _handle_create(ctx, {"data": create_data})
 
 
 async def _handle_verify(

@@ -328,3 +328,27 @@
   peer privately, `HandlerRegistration` is the only way back out, and **a test asserts the
   public names** — because *"we didn't add an accessor"* is exactly what a later convenience
   method erases.
+
+- ⭐⭐ **A RELEASE THAT MATCHES NOTHING READS EXACTLY LIKE A RELEASE THAT WORKED.**
+  *2026-10-29, extension companion item 6. Enforcement point:
+  `tests/unit/test_every_retention_names_the_event_that_ends_it.py` — a structural gate, plus
+  `_chain_proof.effect_at`, which normalizes the path.*
+  A retention's two halves live in **two operations**, which take their path from two different
+  places: an install's resource target and an uninstall's. A peer-relative spelling at one end
+  and an absolute one at the other produces a retention that is created and never released,
+  and **nothing observable fails** — no error, no wrong answer, just a store that grows for the
+  peer's lifetime. So the path goes through one normalizing constructor, and the gate requires
+  every `kind` in use to be *declared* (a sixth kind with no release otherwise slips past every
+  check keyed to a name the file already knows).
+  ⚠ **Keyed by EFFECT, never counted.** A count cannot tell a re-install from a second keeper,
+  so the first release would unhold a link a live subscription still needs; and a double
+  release would under-count and unhold one still in use. *"A link two effects retain stays held
+  until both end."*
+  ⚠ **A spanning retention must release in a `finally`.** Two sites retain a statement, keep
+  its signature, bind the statement, release — because `keep` refuses an unheld target and the
+  statement is deliberately bound *after*. If the keep raises, a release outside `finally`
+  leaves the statement held forever, on the one path nobody exercises.
+  ⭐ **And declare the kinds that have NO end here, with the reason.** Three do
+  (`capability-policy`, `inbox`, `held-capability`): an unlisted kind and a missed one are
+  indistinguishable from that file, and the one with no sweeper is a row so the next person to
+  write one finds the retention waiting rather than discovering it.

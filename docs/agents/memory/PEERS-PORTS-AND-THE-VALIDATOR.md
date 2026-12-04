@@ -395,3 +395,19 @@ Nine instances of one class: a fixed port held by something that is not the peer
   performable is the pre-flight (`ss -ltn` plus a grep of both trees) and a fresh port block.
   Asked of go in `ROUTING-2026-10-15-a` §6: `peer-manager stop` should fall back to the
   deterministic `entity-pm-<name>` container when the state entry is gone.
+
+- ⭐ **A GATE ROW THAT DIALS A PUBLISHED ADDRESS NEEDS THE LISTENER *ON BY DEFAULT*, BECAUSE THE
+  HARNESS FLAGS IT FOR SOME TARGETS AND NOT OTHERS.** *2026-10-29. Enforcement point: the CLI
+  opens the §6.5.2b listener with no flag to enable it; `--no-websocket` turns it off and
+  `--ws-url` names an advertised address.*
+  `validate-complete.sh`'s `ws_peer_args()` is `case "$TYPE" in rust) echo "--ws-addr …"`, so a
+  **python** target is passed nothing — and `negotiation.floor_websocket_listener` lists the
+  target's transport prefix, takes the `websocket` profile's URL and dials it, with *"no
+  published profile → FAIL"*. A listener behind a flag the harness does not pass for this
+  target is a listener the row cannot see.
+  ⚠ And the two facts that make the published address reachable at all: peer-manager runs the
+  container with **`--network host`**, so `127.0.0.1` inside it is the host's loopback; and the
+  core-profile passes bind `127.0.0.1` rather than `0.0.0.0`, which matters because
+  post-`0.8.3.30` B §3a item 3 forbids publishing an unspecified address — a `0.0.0.0` bind
+  publishes **nothing** and the row then fails for a reason that has nothing to do with the
+  listener.

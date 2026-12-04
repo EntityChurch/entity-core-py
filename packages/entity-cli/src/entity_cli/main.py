@@ -1129,6 +1129,44 @@ async def cmd_start(args: argparse.Namespace) -> None:
 
     await peer.start(host, port)
 
+    # ⭐ **`ecs` over a WebSocket, on by default, no flag** — post-`0.8.3.30`
+    # B §3 item 2 (a SHOULD) with §3a's three sentences. An ephemeral port on
+    # the same host as the stream listener, because §3a item 1 forbids sharing
+    # the stream port: a byte stream there that does not open with a Flight 1,
+    # an HTTP request line included, is closed with no byte.
+    #
+    # ⚠ **The advertised host is the one the stream listener was given, not
+    # the one the socket bound to**, and the two differ exactly where it
+    # matters: a peer told to listen on `0.0.0.0` publishes nothing by §3a
+    # item 3 (*"an unspecified address is never published"*), so `--ws-url`
+    # is how an operator names a reachable one. A profile naming `0.0.0.0` is
+    # worse than no profile — a dialer reads it, tries it, and fails.
+    ws_url = getattr(args, "ws_url", None)
+    if not getattr(args, "no_websocket", False):
+        try:
+            ws_listener = await peer.start_websocket(
+                host, 0, advertised_url=ws_url,
+            )
+            if ws_url:
+                print(f"WebSocket listening on {host}:{ws_listener.port} "
+                      f"(advertised as {ws_url})")
+            elif host in ("0.0.0.0", "::"):  # noqa: S104
+                print(
+                    f"WebSocket listening on {host}:{ws_listener.port} — NOT "
+                    f"advertised: an unspecified address names no host a "
+                    f"dialer can reach (post-0.8.3.30 B §3a item 3). Pass "
+                    f"--ws-url to publish a reachable one."
+                )
+            else:
+                print(
+                    f"WebSocket listening on ws://{host}:{ws_listener.port}/ws"
+                )
+        except OSError as exc:
+            # A peer that cannot open the second listener is still
+            # floor-conformant: the transport floor is TCP, and the WebSocket
+            # listener is a SHOULD. Reported, not fatal.
+            print(f"WARNING: the WebSocket listener did not bind: {exc}")
+
     # Phase P / C1: publish a signed root over the current tree BEFORE the
     # serving scope is built, so a --serve-closure-root scope can cover the
     # published root's closure (and MANIFEST_GET serves a real signed root).
@@ -1612,6 +1650,32 @@ def build_parser() -> argparse.ArgumentParser:
         "--identity", "-i",
         default="default",
         help="Identity name from ~/.entity/identities/ (default: 'default')",
+    )
+    # ⭐ **`ecs` over a WebSocket — on by DEFAULT and with no flag to enable
+    # it**, matching the reference implementation (*"go now binds an ephemeral
+    # port on the same host, always on, no flag"*). The two flags here are the
+    # two things an operator genuinely cannot be guessed into: the advertised
+    # URL, and turning it off.
+    start_parser.add_argument(
+        "--ws-url",
+        default=None,
+        help=(
+            "Public WebSocket URL to advertise in the `websocket` profile "
+            "(EXTENSION-NETWORK §6.5.2b). Required to advertise at all when "
+            "--listen binds an unspecified address: post-0.8.3.30 B §3a item "
+            "3 forbids publishing 0.0.0.0 or ::, so without this the "
+            "listener runs and publishes nothing. Example: "
+            "--ws-url wss://peer.example.com/ws"
+        ),
+    )
+    start_parser.add_argument(
+        "--no-websocket",
+        action="store_true",
+        help=(
+            "Do not open the WebSocket listener. The transport floor is TCP "
+            "(post-0.8.3.30 B §3 item 1), and the WebSocket listener is a "
+            "SHOULD, so a peer without it is still floor-conformant."
+        ),
     )
     # ⭐ **go asked each seat to NAME its session switch** so `peer-manager`
     # can forward it (`-10-13-a` §4: *"rust told go `--session`; py has not

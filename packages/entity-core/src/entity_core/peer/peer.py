@@ -697,6 +697,12 @@ class PeerConnectionState:
     #: responder that never received any look identical from every
     #: instrument there is.
     discarded_response_frames: int = 0
+    #: The retention of the connection grant this handshake minted, released
+    #: when the connection ends (companion item 6: *"an extension that
+    #: declares a retention names the event that ends it"*). `keep` refuses a
+    #: target that is not held and the grant is bound at no path, so the
+    #: retention is what lets its own signature be kept at all.
+    connection_grant_effect: Any | None = None
     session: Session | None = None
     # Capability we granted to the remote peer
     granted_capability: Entity | None = None
@@ -2451,6 +2457,62 @@ class Peer:
             f"system/peer/transport/{peer_id_hex}/{profile_id}", entity, ctx
         )
 
+    def _publish_websocket_profile(
+        self,
+        peer_id: str,
+        url: str,
+        *,
+        public_key: bytes | None = None,
+        profile_id: str,
+        priority: int | None = None,
+        channel: str | None = None,
+    ) -> None:
+        """Emit a `websocket` profile — `EXTENSION-NETWORK` §6.5.2b.
+
+        At `system/peer/transport/{peer_id_hex}/{profile_id}`, which is
+        post-`0.8.3.30` B §3a item 2: *"`{peer_id_hex}` is the hex of the
+        identity entity's content hash (§3.5). All three reference builds write
+        that form."* §6.5.1a's `{peer_id}` is corrected to it as wording.
+
+        ⚠ **`channel` is OMITTED for `ecs`, not written.** §6.5.1 makes it
+        OPTIONAL with *"absent means `ecs`"*, so writing it would be a member
+        the floor does not need and a second place for the binding to drift
+        from what the listener actually speaks.
+
+        ⚠ **And the TLS of a `wss://` URL is the TRANSPORT'S, not a channel
+        binding** (§6.5.2b, v1.18): `ecs` over `wss://` is the browser's floor,
+        and no property of the session rests on the outer TLS.
+        """
+        import time
+
+        from entity_core.protocol.auth import compute_peer_identity_hash
+        from entity_core.protocol.transport_ops import EXECUTE
+
+        if not (url.startswith("ws://") or url.startswith("wss://")):
+            raise ValueError(
+                f"websocket endpoint url must use ws:// or wss:// scheme: {url}"
+            )
+        data: dict[str, Any] = {
+            "peer_id": peer_id,
+            "transport_type": "websocket",
+            "endpoint": {"url": url},
+            "supported_ops": [EXECUTE],
+            "freshness": "live",
+            "nonce_required": True,
+            "cap_flow": "both",
+            "advertised_at": int(time.time() * 1000),
+        }
+        if priority is not None:
+            data["priority"] = priority
+        if channel is not None:
+            data["channel"] = channel
+        entity = Entity(type="system/peer/transport/websocket", data=data)
+        ctx = EmitContext.bootstrap()
+        peer_id_hex = compute_peer_identity_hash(peer_id, public_key).hex()
+        self.emit_pathway.emit(
+            f"system/peer/transport/{peer_id_hex}/{profile_id}", entity, ctx
+        )
+
     def _publish_http_poll_profile(
         self,
         peer_id: str,
@@ -2748,6 +2810,56 @@ class Peer:
             self._http_servers: list[HttpServer] = []
         self._http_servers.append(http_server)
         return http_server
+
+    async def start_websocket(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        *,
+        advertised_url: str | None = None,
+        profile_id: str = "primary-websocket",
+        url_path: str = "/ws",
+    ) -> Any:  # the WebSocketListener; imported locally, like HttpServer
+        """Accept `ecs` over a WebSocket — `EXTENSION-NETWORK` §6.5.2b.
+
+        Post-`0.8.3.30` B §3 item 2, a **SHOULD**: *"a peer that wants browser
+        dialers SHOULD accept `ecs` over a WebSocket."* It was a MUST in
+        DRAFT 1 and 2; DRAFT 3 demoted it, because *"a MUST does not deliver
+        what it was for"* — a listener publishing `ws://` is refused as mixed
+        content by a browser on an `https` page, so reaching browsers is a
+        deployment with a certificate in it either way.
+
+        ⛔ **Its own port, by §3a item 1.** A byte stream on the stream port
+        that does not open with a Flight 1 — *"an HTTP request line
+        included"* — is closed with no byte (S-1/K-1), so an upgrade could
+        never complete there. `port=0` takes an ephemeral one.
+
+        Args:
+            host: Bind address.
+            port: Bind port; ``0`` for an ephemeral one.
+            advertised_url: The URL to publish. Defaults to the bound address,
+                and **nothing is published for an unspecified bind address**
+                (§3a item 3) — pass this to publish a reachable one.
+            profile_id: The §6.5.1a profile-id segment.
+            url_path: The upgrade path. Cosmetic: the handshake accepts any
+                path, because a dialer reads the path out of the profile.
+
+        Returns:
+            The bound listener, for ``await listener.stop()`` on teardown.
+        """
+        from entity_core.peer.websocket_listener import WebSocketListener
+
+        listener = WebSocketListener(
+            self,
+            advertised_url=advertised_url,
+            profile_id=profile_id,
+            url_path=url_path,
+        )
+        await listener.start(host, port)
+        if not hasattr(self, "_websocket_listeners"):
+            self._websocket_listeners: list[Any] = []
+        self._websocket_listeners.append(listener)
+        return listener
 
     async def start_http_poll(
         self,
@@ -3200,6 +3312,15 @@ class Peer:
 
         if self._server:
             await self._server.wait_closed()
+
+        # The WebSocket listeners go with the TCP one: a second listener left
+        # bound after `stop()` holds a port for the process's lifetime, which
+        # is the shape this repo has paid for seven times on the gate's ports.
+        for ws_listener in getattr(self, "_websocket_listeners", []):
+            try:
+                await ws_listener.stop()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"WebSocket listener stop error: {e}")
 
         # Close outbound connections
         if hasattr(self, "_remote_pool"):
@@ -4712,6 +4833,16 @@ class Peer:
                     session=conn_state.session.session_id,
                     expected_hash=conn_state.connection_entity_hash,
                 )
+            # The connection ends, so its grant's retention ends with it
+            # (companion item 6). ⚠ **In the `finally`**, because a connection
+            # that dies mid-frame is the common case and a retention that only
+            # releases on a clean close holds its grant for the peer's
+            # lifetime — one entry per connection, which §4.10(b) is about.
+            if conn_state.connection_grant_effect is not None:
+                self.emit_pathway.retentions.release(
+                    conn_state.connection_grant_effect,
+                )
+                conn_state.connection_grant_effect = None
             if task:
                 self._connections.discard(task)
             self._live_sessions.pop(id(conn_state), None)
@@ -5358,8 +5489,58 @@ class Peer:
                 # — granter side). Chain = [leaf] only (root cap has no
                 # parent). Supporting entities (granter identity, cap
                 # signature) are reconstructed on reuse — NOT in chain.
+                # ⭐ **THE PEER KEEPS THE SIGNATURE OVER THE GRANT IT JUST
+                # MINTED, AND WITHOUT IT NO DELEGATED SUB-DISPATCH VERIFIES.**
+                #
+                # C §3a: *"A peer keeps the signatures over its own handler
+                # grants and seed capability at its own invariant pointers."*
+                # The connection capability is the same row, and it is the
+                # **parent of every chain a client presents** — so with the
+                # signature unkept the chain walk answers *"no signature over
+                # this capability by its granter verifies (depth 1)"* about a
+                # signature this peer wrote itself, one second earlier.
+                #
+                # ⛔ **Found by the gate, and reported two layers from its
+                # cause.** `signature_keep_released_at_its_end_event` mints a
+                # child under the connection grant and presents it to
+                # `compute:install`; the row's message was *"install under the
+                # delegated link answered 403/capability_denied — the release
+                # below is unattributable"*. A retention row, failing on an
+                # authorization defect, failing on an unkept signature.
+                #
+                # ⚠ **`keep` refuses a target that is not held, and the
+                # connection capability is bound at no path** — the content
+                # store is not *held* (C item 3c). So this is a retention with
+                # a real end event: the grant is retained for as long as the
+                # connection, and `_handle_connection`'s teardown releases it.
+                from entity_core.protocol.signature_binding import keep_signature
+                from entity_core.storage.retention import Effect
+
+                cap_entity, granter_id, cap_sig = cap_triple
+                cap_hash_minted = cap_entity.compute_hash()
+                if not self.content_store.has(cap_hash_minted):
+                    self.content_store.put(cap_entity)
+                connection_effect = Effect(
+                    "connection-grant", f"session:{remote_peer_id}",
+                )
+                conn_state.connection_grant_effect = connection_effect
+                self.emit_pathway.retentions.retain(
+                    cap_hash_minted, connection_effect,
+                )
+                keep_outcome = keep_signature(
+                    cap_sig, dict(granter_id.data or {}),
+                    self.entity_tree, self.content_store,
+                    is_held=self.emit_pathway.is_held,
+                )
+                if not keep_outcome.ok:
+                    logger.warning(
+                        "the connection grant's own signature was not kept at "
+                        "%s: %s (%s) — a client's delegated chain will not "
+                        "verify",
+                        keep_outcome.path, keep_outcome.detail, keep_outcome.code,
+                    )
+
                 if minted_fresh:
-                    cap_entity, _granter_id, _cap_sig = cap_triple
                     write_session(
                         self.emit_pathway,
                         self.content_store,
@@ -8255,8 +8436,65 @@ class Peer:
             # `system/capability/revocations/{hex(h)}`"*. Markers are the only
             # revocation authority, and a key is no longer a revocable thing.
         )
+        # ⛔ **THE CHAIN WALK READ THE ENVELOPE ONLY, SO A PARENT THIS PEER
+        # HOLDS WAS "NOT FOUND".** `verify_request_integrity` falls back to
+        # `envelope.find_included` when given no lookup, and nothing passed
+        # one — so a presented capability whose `parent` is **this peer's own
+        # minted connect grant** was refused `403 capability_denied` with
+        # *"Parent capability not found"*, naming a hash sitting in this
+        # peer's content store.
+        #
+        # ⚠ **Every delegated sub-dispatch from a client is that shape**, and
+        # the gate's new `signature_keep_released_at_its_end_event` row is
+        # what surfaced it: it mints a child under the connection grant and
+        # presents it, and the peer could not resolve the parent it minted
+        # itself. The row reported *"install under the delegated link answered
+        # 403/capability_denied — the release below is unattributable"*, i.e.
+        # a retention row failing on an authorization defect one layer down.
+        #
+        # ⚠ **This is not the fail-open of the same seam.** The one that
+        # failed open was a *granter* that stopped resolving and **defaulted
+        # to this peer** (`-08-a` §4.2) — a substitution. This resolves a
+        # **content-addressed** link by its hash and substitutes nothing: the
+        # parent is whatever that hash names, and every link's signature,
+        # attenuation and validity are still checked. The order is the request's
+        # view **first**, so a caller's own carried link always wins over
+        # anything the peer happens to hold under the same hash — which,
+        # being content-addressed, is the same bytes anyway.
+        #
+        # ⛔ **CAPABILITIES ONLY, and that restriction is load-bearing.**
+        # `verify_capability_chain` hands this one lookup both the chain's
+        # *parents* and each level's *granter identity*. Open to every type,
+        # it recovered a `system/peer` the envelope was carrying — and
+        # `test_miskeyed_resolved_included_census_1_8` caught it: substituting
+        # the depth-0 granter identity went from `403 chain invalid: Granter
+        # identity` to `200`, because the peer quietly repaired a forged
+        # envelope out of its own store. **An identity is the caller's to
+        # carry; only an ancestor capability is this peer's to supply**, and a
+        # parent is the one thing a client provably cannot hold — the connect
+        # grant was minted for it, one layer above what it presents.
+        def _chain_lookup(hash_ref: Any) -> dict[str, Any] | None:
+            carried = envelope.find_included(hash_ref)
+            if carried is not None:
+                return carried
+            from entity_core.utils.ecf import normalize_hash
+
+            try:
+                key = normalize_hash(hash_ref)
+            except Exception:  # noqa: BLE001
+                return None
+            if not key:
+                return None
+            stored = self.content_store.get(bytes(key))
+            if stored is None or not str(
+                getattr(stored, "type", "") or "",
+            ).startswith("system/capability/"):
+                return None
+            return stored.to_dict(include_hash=True)
+
         verification = verify_request_integrity(
             envelope,
+            entity_lookup=_chain_lookup,
             # The verifier's own clock (S-8). Revisions 4-10 read `F` from a
             # `ValidityClock` so the rev-6 seam could move it; §0.4 withdraws
             # the machinery and the clock is the wall clock again.

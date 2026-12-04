@@ -685,13 +685,67 @@ def verify_request_integrity(
     lookup = entity_lookup if entity_lookup else envelope.find_included
 
     # The one locator every chain arm quantifies over (§5.2
-    # `signature_verifies`, 0.8.3.29 / F159). Scoped to the envelope's
-    # `included`, as the spec scopes signature lookups — signatures are
-    # wire artifacts; identity lookups follow each call site's own scope.
+    # `signature_verifies`, F159) — and it is **core §3.5's read recipe**:
+    # the envelope's `included` first, then the signer's invariant pointer.
+    #
+    # ⛔ **IT WAS `included`-ONLY, AND THAT REFUSED EVERY DELEGATED
+    # SUB-DISPATCH FROM A CLIENT.** The old comment reasoned *"scoped to the
+    # envelope's `included`, as the spec scopes signature lookups — signatures
+    # are wire artifacts"* — which is true of a signature a caller carries and
+    # false of the one at the top of every presented chain: the parent is this
+    # peer's own minted connect grant, and **the peer keeps the signature over
+    # its own grants at its own invariant pointer** (C §3a, and §1's *what
+    # stays*: *"the dispatcher's checks of the peer's own grant signature
+    # (§6.2) and seed capability (§6.9a), which read the peer's own pointer"*).
+    # So the chain answered *"no signature over this capability by its granter
+    # verifies (depth 1)"* about a signature the peer itself wrote.
+    #
+    # ⚠ **No field is compared at the pointer** (C item 2): the path names the
+    # signer and the target, and the candidate is handed to the caller's own
+    # verification like any other.
+    #
+    # ⛔ **AND NOT FOR THE LEAF — the pointer answers for ANCESTORS ONLY.**
+    # The first build of this read the pointer at every depth, which admitted
+    # a §1.8 forgery: `test_miskeyed_resolved_included_census_1_8` substitutes
+    # each `included` entry in turn, and with the pointer open at depth 0 the
+    # peer recovered its own kept signature over the presented leaf and
+    # answered `200` to an envelope whose carried signature was a forgery.
+    # That is the *"no store fallback on this path"* property that file is
+    # written to assert, and go's `preadmission_miskeyed_included_refused`
+    # reads the same surface.
+    #
+    # The line is **what the caller is obliged to carry**: a client presents a
+    # capability, so the leaf and its supporting entities are its to supply in
+    # full. An *ancestor* is this peer's own minted connect grant, which the
+    # client never held and cannot carry — that, and only that, is what the
+    # pointer is allowed to answer for.
     def find_signatures_by_signer(
         target_hash: bytes, signer_hash: bytes,
     ) -> list[dict[str, Any]]:
-        return envelope.signatures_by_signer(target_hash, signer_hash)
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+        from entity_core.protocol.signature_binding import pointer_candidate
+
+        candidates = list(envelope.signatures_by_signer(target_hash, signer_hash))
+        if capability_hash is not None and hash_equals(target_hash, capability_hash):
+            # The presented leaf. Carried or refused — never recovered.
+            return candidates
+        tree = getattr(revocation_ctx, "entity_tree", None)
+        store = getattr(revocation_ctx, "content_store", None)
+        if tree is None or store is None:
+            return candidates
+        identity = lookup(signer_hash)
+        if not isinstance(identity, dict):
+            return candidates
+        data = identity.get("data") if "data" in identity else identity
+        if not isinstance(data, dict):
+            return candidates
+        signer_peer_id = peer_id_from_identity_entity({"data": data})
+        if not signer_peer_id:
+            return candidates
+        bound = pointer_candidate(target_hash, signer_peer_id, tree, store)
+        if bound is not None:
+            candidates.append(bound)
+        return candidates
 
     chain_result = verify_capability_chain(
         capability_dict,

@@ -690,3 +690,22 @@ What we send is somebody else's premise. These entries are the ways an outbound 
   waits on it"*. From the other side, a withdrawn filing and a forgotten one are
   indistinguishable — which is the same argument as the tracker's *"deliberately-not-sent"*
   section, one level down.
+
+- ⭐⭐ **A RELAY PACKET CAN CITE A DRAFT THAT MOVED UNDER IT, AND THE RELAY IS THE PART THAT
+  LOOKS AUTHORITATIVE.** *2026-10-29. Enforcement point: D12 — read the canonical text the
+  packet cites, by its own path, before building what the packet says.*
+  go's `ROUTING-2026-10-22-b` §2 says the WebSocket listener is *"MUST for this fold
+  `[operator]`"*, names it *"the one real build item in this fold"*, and cites
+  `PROPOSAL-POST-0.8.3.30-B` §3. **B is at DRAFT 3, dated one day after that packet, and
+  DRAFT 3 demotes it to a SHOULD** — with a reason that is itself worth having: *"a MUST does
+  not deliver what it was for. go's floor listener publishes `ws://`, and a browser on an
+  `https` page refuses it as mixed content."* §6's row moved with it, from a floor row to a
+  profile row *"for a peer that declares one"*. The transport floor is **TCP**.
+  ⚠ **Nothing about the packet is wrong-looking.** It names its tip, cites a section, and the
+  section exists. The only tell is the proposal's own `Status:` line, which costs one `sed`.
+  **The rule: a packet's cite is a pointer, not a quotation.** Open it — especially when the
+  packet's ask is *"build this, it is a MUST"*, because a demotion is exactly the change a
+  relay is most likely to predate.
+  ⭐ We built it anyway (the row exists in the oracle, the cost was a day) and routed the
+  discrepancy. **Building a withdrawn MUST is cheap; believing one is not** — the cohort has
+  already lost a round to converging on an unruled reading that was deleted the next morning.

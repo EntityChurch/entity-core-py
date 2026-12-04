@@ -53,6 +53,27 @@ SPANNING_KINDS = {
     "published-root-publish": "the head binds on the next line",
 }
 
+#: Retentions whose end event is a **connection ending**, not an operation.
+#: Their effect is keyed by the session rather than by a bound path, so
+#: `effect_at`'s normalization has nothing to normalize and they are built
+#: with `Effect` directly — the one sanctioned reason to do so, and why these
+#: are not in `KINDS_WITH_AN_END_HERE` (whose structural row demands the
+#: `effect_at`/`release_chain_proof` pair).
+#:
+#: ⛔ **The release MUST be in a `finally`.** A connection that dies mid-frame
+#: is the common case, not the exception; a retention that only releases on a
+#: clean close holds its grant for the peer's lifetime, one entry per
+#: connection — which is precisely the unbounded growth item 6 forbids.
+KINDS_ENDING_WITH_THE_CONNECTION = {
+    "connection-grant": (
+        "`_handle_connection`'s teardown. The peer keeps the signature over "
+        "the connect capability it mints (C §3a), and `keep` refuses a target "
+        "that is not held — the grant is bound at no path, so this retention "
+        "is what lets its own signature be kept at all. It ends when the "
+        "connection does."
+    ),
+}
+
 #: Declared and deliberately absent at this seat, with the reason. ⚠ **Stated
 #: rather than left out**, because an unlisted kind and a missed one are
 #: indistinguishable from this file.
@@ -146,6 +167,7 @@ def test_every_kind_in_use_is_accounted_for() -> None:
     declared = (
         set(KINDS_WITH_AN_END_HERE)
         | set(SPANNING_KINDS)
+        | set(KINDS_ENDING_WITH_THE_CONNECTION)
         | set(KINDS_WITH_NO_SITE_HERE)
         | {"held-capability"}  # the core's own row; see below
     )
@@ -206,6 +228,58 @@ def test_a_spanning_retention_releases_in_the_same_function(kind: str) -> None:
         assert "finally:" in source, (
             f"{kind}: the release must be in a `finally`, or a failed keep "
             f"leaves the target held forever"
+        )
+
+
+def _releases_in_a_finally(source: str) -> bool:
+    """Is there a `…retentions.release(…)` inside some `try`'s `finalbody`?
+
+    ⚠ **AST, not `"finally:" in source`.** The substring row that
+    `SPANNING_KINDS` uses is only meaningful in a small module; the site for
+    these kinds is `peer.py`, which has dozens of unrelated `finally` blocks,
+    so a substring check there passes for a release sitting on the happy path.
+    A declaration whose check cannot fail is not a check.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:  # pragma: no cover
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        for stmt in node.finalbody:
+            for inner in ast.walk(stmt):
+                if (
+                    isinstance(inner, ast.Call)
+                    and getattr(inner.func, "attr", None) == "release"
+                    and getattr(
+                        getattr(inner.func, "value", None), "attr", None,
+                    ) == "retentions"
+                ):
+                    return True
+    return False
+
+
+@pytest.mark.parametrize("kind", sorted(KINDS_ENDING_WITH_THE_CONNECTION))
+def test_a_connection_scoped_retention_releases_on_teardown(kind: str) -> None:
+    """Retained, and released in the `finally` that ends the connection.
+
+    ⛔ **The failure this forbids is unobservable at runtime**: a connection
+    that drops mid-frame skips a release on the clean-close path, and the
+    grant is held for the peer's lifetime. Nothing errors and no answer is
+    wrong — the store just grows, one entry per connection.
+    """
+    hits = {
+        path: source for path, source in _sources().items()
+        if f'"{kind}"' in source
+    }
+    assert hits, f"{kind} is declared here and used nowhere"
+    for path, source in hits.items():
+        assert "retentions.retain(" in source, f"{kind}: nothing retains at {path}"
+        assert _releases_in_a_finally(source), (
+            f"{kind}: the release at {path} is not in a `finally` — "
+            f"{KINDS_ENDING_WITH_THE_CONNECTION[kind]}, and a connection that "
+            f"dies mid-frame is the common case, not the exception"
         )
 
 

@@ -239,3 +239,33 @@ fix then looked like it worked because clearing the image also cleared the cache
 believe it.** One `grep` of the named package's `METADATA` for `Requires-Dist` settles it, and
 if the declaration is right the fault is in the cache or the unpack, not in your
 `pyproject.toml`.
+
+---
+
+- ⭐⭐ **THE TRUNCATED-uv-CACHE FAILURE RECURRED, THE ENTRY ABOVE ALREADY NAMED THE PACKAGE AND
+  THE DIAGNOSTIC, AND IT WAS RE-DERIVED FROM SCRATCH ANYWAY. SO IT IS A SCRIPT NOW.**
+  *2026-10-29, second instance. Enforcement point: `scripts/check-uv-archive-cache.sh`
+  (`--fix` removes only entries it can name and show to be truncated).*
+  `make test` died in `uv sync --frozen` with `AttributeError: module 'trove_classifiers' has
+  no attribute 'classifiers'` — the **same** package the entry above lists, with the same
+  mechanism: the `archive-v0` entry held `trove_classifiers/py.typed` and no `__init__.py`, so
+  the import succeeded as a namespace package. Everything above was correct and the session
+  still spent a diagnosis on it, because `AGENTS.md`'s trigger (*open this before you debug the
+  build*) fires only if you decide you are debugging the build — and `make test` failing after
+  a large diff reads as *debug the diff*.
+  **The transferable rule: a memory entry whose trigger is a judgement call should become a
+  command the failure points at.** The remedy is unchanged; what was missing was a path from
+  the symptom to the entry that does not require recognising the symptom first.
+  ⛔ **And the script's first draft reported a CLEAN cache as broken, which is worse than no
+  check.** *"A package directory with no `.py`"* flagged **eleven** entries in a bucket `du`
+  reports as 0 bytes — a dead placeholder, every package directory empty — and would have sent
+  the next reader deleting cache entries for nothing. The discriminator is the entry's own
+  `RECORD`: it lists at least one `.py`, the package directory **has** files, and none of them
+  is a `.py`. Checked against what the entry claims about itself rather than against a list of
+  package names, because the six truncated the first time and the one truncated the second were
+  **different sets**.
+  ⚠ Two other facts worth not re-deriving: `podman build --no-cache` does **not** clear a
+  `--mount=type=cache` volume (it rebuilds every layer against the same poisoned cache and
+  fails identically), and reproducing the failure **at the pre-session tip** is what attributes
+  it — one `git worktree add --detach <old-tip>` plus `make build` settles *is this my diff* in
+  one command.

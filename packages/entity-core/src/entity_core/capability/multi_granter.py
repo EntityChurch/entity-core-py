@@ -35,7 +35,6 @@ from typing import Any
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
-from entity_core.utils.path import invariant_signature_path
 
 __all__ = [
     "included_index",
@@ -115,12 +114,6 @@ def _verify_signer_signature(
     facts the presenter would never attach — withdrawals and key revocations
     — are still read from this peer's own tree by the caller.
     """
-    from entity_core.crypto.identity import (
-        key_type_byte_from_entity_data,
-        peer_id_from_identity_entity,
-    )
-    from entity_core.crypto.signing import verify_for_key_type
-
     inc = included or {}
 
     identity = content_store.get(signer_hash)
@@ -129,64 +122,49 @@ def _verify_signer_signature(
         if not isinstance(carried, dict) or carried.get("type") != "system/peer":
             return False
         identity = Entity.from_dict(carried)
-    signer_peer_id = peer_id_from_identity_entity({"data": identity.data})
-    if not signer_peer_id:
+    # ⚠ **The peer-id is derived here only to establish the identity resolves
+    # to a key at all.** `signed_by` derives it again for the pointer, from the
+    # same identity, so there is one derivation of record and this is a
+    # precondition rather than an input.
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+
+    if not peer_id_from_identity_entity({"data": identity.data}):
         return False
 
-    # ⛔ **F159 (§5.2 `signature_verifies`, 0.8.3.29) — a constituent of a
+    # ⛔ **F159 (§5.2 `signature_verifies`) — a constituent of a
     # multi-signature granter is a verification by a NAMED SIGNER**, so the
-    # rule binds here too: *any* signature over the root by this signer
-    # that verifies counts it. This read `find_signature_by_signer`, took
-    # the single candidate it returned and verified only that one — so one
-    # decoy naming this constituent held the withdrawal count down, and the
-    # effect of an under-count on a threshold is that a withdrawal that
-    # reached threshold reads as one that did not.
+    # rule binds here too: *any* signature over the root by this signer that
+    # verifies counts it. This read `find_signature_by_signer`, took the
+    # single candidate it returned and verified only that one — so one decoy
+    # naming this constituent held the withdrawal count down, and the effect
+    # of an under-count on a threshold is that a withdrawal which reached
+    # threshold reads as one that did not.
     #
-    # The bound signature at the signer's invariant pointer is still
-    # preferred: it is this peer's own stored fact and S-10 bound it only
-    # after it verified. Only the CARRIED arm quantifies, because only
-    # `included` is the presenter's to fill.
-    candidates: list[dict[str, Any]] = []
-    bound = entity_tree.get(invariant_signature_path(signer_peer_id, root_hash))
-    if isinstance(bound, (bytes, bytearray)) and bound:
-        stored = content_store.get(bytes(bound))
-        if stored is not None and stored.type == "system/signature":
-            candidates.append(stored.to_dict())
-    if not candidates:
-        from entity_core.capability.delegation import find_signatures_by_signer
+    # ⛔ **AND THE THREE FIELD COMPARISONS BELOW IT WERE AN ITEM-S SITE**
+    # (post-`0.8.3.30` C item 2, companion item S's sweep). Every candidate —
+    # the pointer's included — was re-tested on `target` and `signer` before
+    # verifying. At a **pointer** the path already names both and the fields
+    # are outside the signature bytes, so the comparison could only refuse a
+    # **genuine** relabelled signature and could never admit a false one. A
+    # refused constituent is an under-count, which is the same wrong answer
+    # the decoy produced, reachable by anyone who can rewrite a field.
+    #
+    # ⚠ **The preference for the bound signature is also gone.** It read *"it
+    # is this peer's own stored fact and S-10 bound it only after it
+    # verified"* — and S-10's verify-before-bind is withdrawn with the rest of
+    # the slot model, so nothing makes a pointer's occupant privileged. Both
+    # places are candidate sources and every candidate is verified.
+    from entity_core.protocol.signature_binding import signed_by
 
-        candidates = find_signatures_by_signer(root_hash, signer_hash, inc)
-    if not candidates:
-        return False
-
-    public_key = identity.data.get("public_key")
-    if not isinstance(public_key, (bytes, bytearray)):
-        return False
-    try:
-        key_type_byte = key_type_byte_from_entity_data(
-            identity.data.get("key_type", "ed25519"),
-        )
-    except ValueError:
-        return False
-
-    for candidate in candidates:
-        sig_data = candidate.get("data")
-        if not isinstance(sig_data, dict):
-            continue
-        target = sig_data.get("target")
-        signer = sig_data.get("signer")
-        signature_bytes = sig_data.get("signature")
-        if not isinstance(target, (bytes, bytearray)) or bytes(target) != root_hash:
-            continue
-        if not isinstance(signer, (bytes, bytearray)) or bytes(signer) != signer_hash:
-            continue
-        if not isinstance(signature_bytes, (bytes, bytearray)):
-            continue
-        if verify_for_key_type(
-            key_type_byte, bytes(public_key), root_hash, bytes(signature_bytes),
-        ):
-            return True
-    return False
+    identity_data = dict(identity.data or {})
+    return signed_by(
+        root_hash,
+        signer_hash,
+        lambda _h: identity_data,
+        included=inc,
+        entity_tree=entity_tree,
+        content_store=content_store,
+    )
 
 
 def live_signature_count(
