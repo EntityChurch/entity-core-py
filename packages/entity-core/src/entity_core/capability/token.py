@@ -17,7 +17,7 @@ V4 Changes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from entity_core.utils.ecf import Hash
@@ -242,24 +242,54 @@ class MultiGranter:
     Attributes:
         signers: Identity hashes of the K-of-N constituent peers.
         threshold: K — how many of `signers` must sign the cap (M2).
+        audience: The **one** peer at which this root is valid (S-7, rev 4).
+            A `system/peer-id` string, required, and a member of `signers`.
+
+    .. rubric:: `audience` and the exposure it closes
+
+    Landed §5.5 accepted a K-of-N root at **every** constituent that signed
+    it. That contradicts the premise the whole revocation design rests on —
+    *one peer verifies a chain, so the root peer is the only place a
+    revocation needs to reach* — and it contradicts §5.5's own statement that
+    each participant holds its own capability rooted at its own peer. A group
+    that wants authority at several peers issues **one root per peer**.
+
+    Until this field exists, a root minted for constituent A is honoured at
+    constituent B, who never agreed to serve it. Both this seat and
+    `entity-core-rust` admitted exactly that (`multisig.audience_absent_
+    rejected`, `_other_constituent_rejected`), and it was **not a defect under
+    landed text** — it is the exposure revision 4 closes.
     """
 
     signers: list[Hash]
     threshold: int
+    audience: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to entity-data form: {"signers": [bytes...], "threshold": int}.
+        """Convert to entity-data form.
 
-        Map keys go through ECF deterministic CBOR ordering at encode time.
+        ``audience`` is omitted when absent rather than written as null: an
+        absent optional field and a null one are different ECF bytes, and the
+        verifier's refusal below is keyed on absence.
         """
-        return {"signers": list(self.signers), "threshold": self.threshold}
+        out: dict[str, Any] = {
+            "signers": list(self.signers), "threshold": self.threshold,
+        }
+        if self.audience is not None:
+            out["audience"] = self.audience
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> MultiGranter:
         """Parse from entity-data dict; no validity checks here (see validate)."""
         signers = list(d.get("signers", []))
         threshold = int(d.get("threshold", 0))
-        return cls(signers=signers, threshold=threshold)
+        audience = d.get("audience")
+        return cls(
+            signers=signers,
+            threshold=threshold,
+            audience=audience if isinstance(audience, str) else None,
+        )
 
 
 # N ceiling per PROPOSAL §6 (M9). SHOULD-level; implementations MAY accept
@@ -345,6 +375,27 @@ def validate_multi_granter(
         if b in seen:
             return False, "multi-granter has duplicate signers"
         seen.add(b)
+
+    # S-7 / §3.6 (rev 4): `audience` is REQUIRED. A root with none is valid at
+    # every constituent, which is the exposure the field exists to close, so
+    # absence is refused here at the shape gate — before any signature work,
+    # like the rest of M3 — and not left to the root check to notice.
+    #
+    # Membership in `signers` is NOT tested here: `audience` is a peer-id
+    # string and `signers` are identity hashes, so the comparison needs each
+    # signer's identity entity resolved, which this function has no lookup
+    # for. It is tested at the root check, where the lookup exists. Filed as
+    # `SA-PY-74`: the cross-representation comparison reintroduces the
+    # "comparison needs a public key" pattern 0.8.3.21 deleted
+    # `canonicalize_peer_id` for.
+    if multi.audience is None or not multi.audience:
+        return False, (
+            "multi-granter is missing `audience`; §3.6 (rev 4) requires the "
+            "one peer-id at which the root is valid — a root without it is "
+            "valid at every constituent"
+        )
+    if not isinstance(multi.audience, str):
+        return False, "multi-granter `audience` must be a peer-id string"
 
     return True, None
 

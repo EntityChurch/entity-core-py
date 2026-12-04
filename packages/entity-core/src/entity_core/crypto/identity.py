@@ -589,12 +589,15 @@ def _read_peer_id_varint(data: bytes, pos: int) -> tuple[int, int]:
     `uint8` range §1.5 allocates (a continuation past the second byte, or a
     second byte above `0x01`).
 
-    ⚠ **A non-minimal two-byte encoding of a small value (`0x80 0x00` for
-    `0`) is ACCEPTED, and that is deliberate**: `entity-core-go`'s
-    `readVarintU8` accepts it, §7.4 does not name minimality among its
-    malformed cases, and a stricter decoder here would refuse a string a
-    sibling peer admits. Routed as an observation rather than settled
-    locally.
+    ⚠ **A non-minimal two-byte encoding (`0x80 0x00` for `0`) is now
+    REFUSED (post-`0.8.3.25` Y-2).** It was accepted here, deliberately and
+    on the record, because `entity-core-go`'s `readVarintU8` accepted it and
+    §7.4 did not name minimality among its malformed cases — so a stricter
+    decoder would have refused a string a sibling peer admits. Y-2 settles it
+    the other way for the whole cohort, and go fixed its own decoder in the
+    same round: *"an encoder emits the minimal encoding and a decoder refuses
+    any other."* The observation we filed rather than settled is what the
+    rule now says.
     """
     if pos >= len(data):
         raise ValueError("peer_id varint is empty (§7.4: does not decode)")
@@ -617,6 +620,16 @@ def _read_peer_id_varint(data: bytes, pos: int) -> tuple[int, int]:
             f"peer_id varint second byte {second:#04x} exceeds the uint8 "
             "range §1.5 allocates (§7.4: does not decode)",
         )
+    if second == 0x00:
+        # Y-2. `0x80 0x00` and `0x00` both carry 0; two strings for one
+        # identity is the split this refusal closes. `0x81 0x00` carries 1,
+        # which `0x01` already carried — same case, which is why the test is
+        # on the terminating byte and not on the value.
+        raise ValueError(
+            f"peer_id varint {first:#04x} {second:#04x} is non-minimal: it "
+            f"encodes {first & 0x7F}, which one byte already encodes "
+            "(Y-2: one encoding per varint; §7.4: does not decode)",
+        )
     return (first & 0x7F) | (second << 7), pos + 2
 
 
@@ -627,16 +640,47 @@ def decode_peer_id(peer_id: str) -> tuple[int, int, bytes]:
     ``(hash_type, digest) = read_varint(rest)``; if either varint is
     malformed, or digest is empty: return does-not-decode."*
 
-    Raises ``ValueError`` on Base58-decode failure or a malformed varint.
-    Does NOT validate the digest length against the key_type — that is
-    `is_canonical_peer_id` / `in_declared_form`'s job (§7.4: *"It does NOT
-    check the form"*). An **empty** digest is returned as ``b""`` rather than
-    raised, structurally, and every form predicate fails closed on it.
+    Raises ``ValueError`` on Base58-decode failure, a malformed varint, **or
+    an empty digest**. Does NOT validate the digest *length* against the
+    key_type — that is `is_canonical_peer_id` / `in_declared_form`'s job
+    (§7.4: *"It does NOT check the form"*).
+
+    .. rubric:: The empty digest is does-not-decode, and the code it reaches
+       is the whole point
+
+    It was returned as ``b""``, structurally, on the reasoning that every form
+    predicate fails closed on it — which is true, and **reaches the wrong
+    refusal**. §7.4's own list is *"if either varint is malformed, **or digest
+    is empty**: return does-not-decode"*, so the empty digest belongs with the
+    malformed varints, at §4.7 **step 4** (`400 invalid_request`). Falling
+    through to a form predicate put it at **step 0/7**
+    (`400 unsupported_key_type`) instead: a caller whose bytes named no key at
+    all was told its *algorithm* was unsupported, and the remedy that names
+    (*use another key type*) is not the one it needs (*send a digest*).
+    Measured at `entity-core-go`'s validator as
+    `connect_hello_undecodable_peer_id_invalid_request`, py-only
+    (`ROUTING-2026-10-06-c` §3).
+
+    Both `peer_id` fields are fixed by fixing this one function: `hello` and
+    `authenticate` each run their step-4 decode before any key-type check, so
+    a raise here lands on the right row at both without a second edit. The
+    ``if not digest`` guards left standing in `is_canonical_peer_id`,
+    `derive_peer_from_peer_id` and `validate_absolute_path` are now
+    unreachable, and they stay: each is a *different* function's fail-closed
+    default, and a later caller that decodes by some other route still meets
+    one.
     """
     data = base58.b58decode(peer_id)
     key_type, pos = _read_peer_id_varint(data, 0)
     hash_type, pos = _read_peer_id_varint(data, pos)
-    return key_type, hash_type, data[pos:]
+    digest = data[pos:]
+    if not digest:
+        raise ValueError(
+            f"peer_id {peer_id!r} decodes to key_type {key_type:#04x} / "
+            f"hash_type {hash_type:#04x} with an EMPTY digest; §7.4: "
+            "does not decode",
+        )
+    return key_type, hash_type, digest
 
 
 def peer_id_from_identity_entity(id_ent: dict) -> str:

@@ -10,20 +10,13 @@ Field format: {"field_name": {"type_ref": "...", "optional": true, ...}}
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-from entity_core.capability.token import CapabilityToken
+from entity_core.primitives import PeerId, TreePath, TypeName, Uint, WireBytes
 from entity_core.protocol.entity import Entity
-from entity_core.protocol.messages import (
-    Execute,
-    ExecuteResponse,
-)
-from entity_core.primitives import Uint, TreePath, TypeName, PeerId, WireBytes
 from entity_core.types.schema import dataclass_to_fields
-from entity_core.types.field_spec import FieldSpec
 from entity_core.utils.ecf import Hash
-
 
 # =============================================================================
 # Supporting Type Dataclasses
@@ -1471,6 +1464,12 @@ def type_system_handler() -> Entity:
                 "max_scope": {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": True},
                 "internal_scope": {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": True},
                 "expression_path": {"type_ref": "system/tree/path", "optional": True},
+                # S-13: carried through from the manifest at `register`, and
+                # **this** is the copy the dispatcher reads — *"the dispatcher
+                # reads it from the stored `system/handler`"*. Reading the
+                # manifest instead would let a caller who can rebind the
+                # manifest path widen what a grant entry may carry.
+                "constraint_keys": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
             },
         },
     )
@@ -1500,6 +1499,13 @@ def type_system_handler_manifest() -> Entity:
                 "max_scope": {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": True},
                 "internal_scope": {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": True},
                 "expression_path": {"type_ref": "system/tree/path", "optional": True},
+                # S-13 (rev 4, go `-06-f` §0.6): the `constraints` keys this
+                # handler ENFORCES. Absent means none. The dispatcher reads
+                # it from the stored `system/handler` and skips any grant
+                # entry carrying a key not in it — so a key listed here
+                # without the check beside it is the fail-open S-13 closes,
+                # re-created by declaration.
+                "constraint_keys": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
             },
         },
     )
@@ -1652,11 +1658,23 @@ def type_system_capability_request() -> Entity:
 
 
 def type_system_capability_revocation() -> Entity:
-    """Persisted revocation MARKER entity (V7 §3.6, v7.62).
+    """Persisted revocation MARKER entity (§3.6; S-7 adds two fields).
 
     Stored at ``system/capability/revocations/{cap_hash_hex}``. The handler
     sets ``revoked_at`` from server wall-clock; caller-supplied values are
     ignored (cross-cutting timestamp convention, §6.2).
+
+    S-7 (proposal `POST-0.8.3.25`) adds:
+
+    * ``expires_at`` — the **earliest** `expires_at` on the revoked token's
+      chain, copied by the handler. Not the target's own: the chain dies when
+      its first link does, and a marker outliving the authority it cancels is
+      the one shape a grow-only set must not have. Absent only when no link
+      on the chain carries one, in which case the marker is **permanent**.
+    * ``revoked_by`` — the revoking caller's `system/peer`, so a marker says
+      who wrote it. Case (b) makes that a real question: a marker can now be
+      written by a granter upstream of the target and not only by the root's
+      own operator.
     """
     return Entity(
         type="system/type",
@@ -1666,6 +1684,96 @@ def type_system_capability_revocation() -> Entity:
                 "token": {"type_ref": "system/hash"},
                 "reason": {"type_ref": "primitive/string", "optional": True},
                 "revoked_at": {"type_ref": "primitive/uint"},
+                "expires_at": {"type_ref": "primitive/uint", "optional": True},
+                "revoked_by": {"type_ref": "system/hash", "optional": True},
+            },
+        },
+    )
+
+
+def type_system_capability_withdrawal() -> Entity:
+    """A multi-granter constituent's withdrawal of **its own signature** (S-7).
+
+    Stored at ``system/capability/withdrawals/{hex(token)}/{hex(signer)}``,
+    under the same grow-only reservation as the markers.
+
+    .. rubric:: Why this is not a `system/capability/revocation`
+
+    A withdrawal **removes one signature from a count**; it never revokes the
+    token. A K-of-N root signed by `threshold + 1` constituents survives one
+    withdrawal — which is the whole point of K-of-N — so writing a revocation
+    marker at a withdrawal path would kill a grant that is still valid. The
+    two records are read by different predicates and they are different types
+    for that reason. ``entity-core-go`` bound a `system/capability/revocation`
+    naming the root with `revoked_by` the constituent, and revision 5 moved
+    both seats onto this type (Q-19, go `-07-d` §3.3).
+
+    ``expires_at`` is the root's, copied by the handler; a withdrawal without
+    one is permanent.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/capability/withdrawal",
+            "fields": {
+                "token": {"type_ref": "system/hash"},
+                "signer": {"type_ref": "system/hash"},
+                "revoked_at": {"type_ref": "primitive/uint"},
+                "expires_at": {"type_ref": "primitive/uint", "optional": True},
+            },
+        },
+    )
+
+
+def type_system_peer_revocation() -> Entity:
+    """A peer key's own signed revocation (S-9, new §7.7).
+
+    Stored at ``system/peer/revocations/{hex(peer)}``, grow-only.
+
+    **Signed by the revoked key itself.** That is what makes it carriable by
+    anyone and forgeable by no one: a statement a key signs about itself can
+    only *destroy* the key, never extend it, so there is no reason to
+    restrict who may deliver it (OpenPGP's self-revocation). A peer accepts
+    one from the ``included`` of **any** envelope, including one whose request
+    it then refuses.
+
+    ``revoked_at`` and ``reason`` are recorded and **never read**: a
+    revocation is total. A signer chooses its own timestamps, so
+    *"superseded voids only later statements"* would protect a thief's
+    backdated forgeries exactly as well as it protects honest history.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/peer/revocation",
+            "fields": {
+                "peer": {"type_ref": "system/hash"},
+                "revoked_at": {"type_ref": "primitive/uint"},
+                "reason": {"type_ref": "primitive/string", "optional": True},
+            },
+        },
+    )
+
+
+def type_system_peer_deny() -> Entity:
+    """A local deny entry for a peer key (S-9, new §7.7).
+
+    Stored at ``system/peer/deny/{hex(peer)}``; written only by a caller
+    holding a capability on that subtree, and removable by the operator —
+    unlike a revocation, which is the key's own statement and grow-only.
+
+    ``before`` absent means **everything**. Present, it applies to links and
+    statements whose ``created_at`` (or ``issued_at``) is at or before it:
+    the lever for withdrawing authority from request-minted tokens a granter
+    cannot name individually.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/peer/deny",
+            "fields": {
+                "peer": {"type_ref": "system/hash"},
+                "before": {"type_ref": "primitive/uint", "optional": True},
             },
         },
     )
@@ -7230,12 +7338,16 @@ ALL_TYPE_DEFINITIONS = [
     type_system_capability_grant,
     type_system_capability_request,
     type_system_capability_revocation,
+    type_system_capability_withdrawal,
     type_system_capability_revoke_request,
     type_system_capability_delegate_request,
     type_system_capability_policy_entry,
     # Identity and signature
     type_system_peer,
     type_system_signature,
+    # Peer key revocation (S-9, new §7.7)
+    type_system_peer_revocation,
+    type_system_peer_deny,
     # Tree types (IMPLEMENTATION-SPEC §3.6 V7.7)
     type_system_tree_listing_entry,
     type_system_tree_listing,

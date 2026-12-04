@@ -18,12 +18,12 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from entity_core.capability.temporal import temporal_validity
 from entity_core.crypto.identity import (
     Keypair,
     UnsupportedKeyTypeError,
     key_type_byte_from_entity_data,
 )
-from entity_core.capability.temporal import temporal_validity
 from entity_core.crypto.signing import verify_for_key_type
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
@@ -244,8 +244,20 @@ def verify_handler_grant(
                 f"Handler grant {reason.split(':', 1)[1]} is not a uint64 "
                 f"timestamp — malformed, not unbounded",
             )
+        # S-8's predicate has **three** failure reasons, not two. The
+        # two-way `expired`-or-else map reported an inverted interval
+        # (`created_at` after `expires_at`) as *"not yet valid"*, which is
+        # the one thing it is not: `start < end` fails, so the grant is
+        # valid at **no** instant and waiting is not the remedy.
         raise GrantValidationError(
             "permission_denied",
-            "Handler grant expired" if reason == "expired"
-            else "Handler grant not yet valid",
+            {
+                "expired": "Handler grant expired",
+                "not_yet_valid": "Handler grant not yet valid",
+                "empty_interval": (
+                    "Handler grant interval is empty — `created_at`/"
+                    "`not_before` is at or after `expires_at`, so it is valid "
+                    "at no instant (S-8 `start < end`, CAP-6 rule 2)"
+                ),
+            }.get(reason or "", "Handler grant is not valid at this time"),
         )

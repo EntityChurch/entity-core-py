@@ -68,7 +68,6 @@ from entity_core.utils.ecf import (
     SUPPORTED_CONTENT_HASH_FORMATS,
     UnsupportedContentHashFormatError,
     compute_ecf_hash,
-    content_hash_format,
     decode_content_hash_format,
     ecf_encode,
     hash_to_display,
@@ -76,8 +75,11 @@ from entity_core.utils.ecf import (
     validate_hash,
     validate_supported_content_hash_format,
 )
-from entity_core.utils.varint import decode_leb128, encode_leb128
-
+from entity_core.utils.varint import (
+    NonMinimalVarintError,
+    decode_leb128,
+    encode_leb128,
+)
 
 # ---------- §7 corpus fixture: Ed448 cohort cross-impl pin ----------
 #
@@ -358,16 +360,41 @@ def test_varint_reserved_ff_1_content_hash_format_axis_rejects_255() -> None:
         validate_content_hash_format_code(0xFF)
     assert "reserved" in str(excinfo.value).lower()
 
-    # Decoded-from-content_hash path (single-byte form 0xFF doesn't have the
-    # continuation bit, so it decodes to value 255 in a single byte)
-    bogus = bytes([0xFF]) + b"\x00" * 32
-    with pytest.raises(UnsupportedContentHashFormatError):
-        decode_content_hash_format(bogus)
+    # ⛔ **This arm asserted the reservation and never reached it.** It read
+    # `bytes([0xFF]) + 32 zeros` with the comment *"single-byte form 0xFF
+    # doesn't have the continuation bit, so it decodes to value 255 in a
+    # single byte"* — and `0xFF` is `0b11111111`, so the continuation bit IS
+    # set. The decoder consumed `0xFF 0x00` and returned **127**, which is
+    # unsupported-but-not-reserved, so the expected exception was raised for
+    # the wrong reason. Three of the four assertions below were measuring an
+    # unallocated code while claiming to measure a reserved one.
+    #
+    # The LEB128 encoding of 255 is `0xFF 0x01`. That is the input.
+    reserved_255 = bytes([0xFF, 0x01]) + b"\x00" * 32
+    with pytest.raises(UnsupportedContentHashFormatError) as excinfo:
+        decode_content_hash_format(reserved_255)
+    assert "reserved" in str(excinfo.value).lower()
 
     # validate_supported_content_hash_format inherits the rejection
     with pytest.raises(UnsupportedContentHashFormatError):
-        validate_supported_content_hash_format(bogus)
+        validate_supported_content_hash_format(reserved_255)
 
     # validate_hash also rejects (format-code check is upstream of digest-length)
     with pytest.raises(UnsupportedContentHashFormatError):
-        validate_hash(bogus)
+        validate_hash(reserved_255)
+
+    # And the shape the old arm actually sent is now its own row, with the
+    # code Y-2 gives it: `0xFF 0x00` is a non-minimal encoding of 127, so it
+    # is **not a hash** (`400 invalid_request`), not an unsupported format.
+    # Keeping both rows is the point — they differ in one byte and in which
+    # refusal the caller must act on.
+    non_minimal_127 = bytes([0xFF, 0x00]) + b"\x00" * 32
+    with pytest.raises(NonMinimalVarintError):
+        decode_content_hash_format(non_minimal_127)
+    assert not isinstance(
+        NonMinimalVarintError("x"), UnsupportedContentHashFormatError,
+    ), (
+        "Y-2's refusal must NOT be an UnsupportedContentHashFormatError: the "
+        "framing boundary maps that class to `unsupported_content_hash_format` "
+        "and Y-2 pins `invalid_request`"
+    )

@@ -1,0 +1,216 @@
+"""S-10 — a signature is bound only after it verifies. Proposal `POST-0.8.3.25`.
+
+> **Edit, §3.5, *Signature storage*, add `[MUST]`:** *"A signature is bound at
+> its invariant pointer only after it verifies. A slot holding a signature
+> that does not verify is reclaimed by one that does; a verified binding is
+> never displaced."*
+
+.. rubric:: The defect, concretely
+
+Landed §3.5 said **where** an `included` signature is stored and not that it
+is verified first. This seat bound first-writer-wins: `_bind_envelope_signatures`
+wrote whatever arrived to `/{signer}/system/signature/{target}` and, on a
+conflict, logged `signature_path_conflict` and **kept the incumbent**. So any
+peer that learns a target hash could:
+
+1. plant junk at the genuine signer's slot — the signer's `system/peer` is
+   public, so the path is constructible by anyone — and
+2. **suppress the genuine signature delivered afterwards**, because
+   first-writer-wins.
+
+go measured it on the wire:
+`security.signature_junk_does_not_suppress_genuine` — *"junk bound, genuine
+bound, then junk displaced the verified one (`200`)"*.
+
+And once statements count only when signed (S-10's other half), suppressing a
+signed **revocation** revives what it revoked. That is why this is a
+revocation-adjacent defect and not a storage-hygiene one.
+
+.. rubric:: Why the conflict arm re-verifies the incumbent
+
+S-10's two sentences are a pair, and the pair needs a decision procedure for
+*"a signature is already here and a different one has arrived."* First-writer
+cannot answer it (that is the defect) and last-writer cannot either (it hands
+the slot to whoever speaks last). The rule is **verified beats unverified**, so
+the incumbent's validity has to be known at conflict time. It is not recorded
+anywhere, so it is recomputed: read the bound signature and verify it. A
+verified incumbent stands; an unverified one is reclaimed.
+
+That makes the slot's state a function of the signatures themselves rather
+than of arrival order — which is the same property S-10's equivocation rule
+buys for `seq` (*"the one with the bytewise-lower content hash is current"*,
+because a first-seen rule leaves consumers that saw them in different orders
+disagreeing).
+
+.. rubric:: What go found when it built this, and what to expect
+
+go's §2.2: putting verify-before-bind at its single tree-bind choke point
+*"immediately refused four of go's own flows"*, each of which had filed a
+signature under the **wrong signer's** invariant pointer. **A gate going red
+on flows that passed is the check starting to work.** The equivalent sweep
+here is :func:`bind_verified_signature`'s rejection log plus
+`test_s10_verify_before_bind.py`'s census of every caller.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from entity_core.protocol.entity import Entity
+from entity_core.storage.content_store import ContentStore
+from entity_core.storage.entity_tree import EntityTree
+from entity_core.utils.path import invariant_signature_path
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "SignatureBindOutcome",
+    "signature_verifies",
+    "bind_verified_signature",
+]
+
+
+@dataclass(frozen=True)
+class SignatureBindOutcome:
+    """What happened to one bind attempt.
+
+    Three outcomes rather than a boolean, because *"refused: it does not
+    verify"* and *"refused: a verified signature is already here"* are
+    different facts and only the first is a caller error.
+    """
+
+    bound: bool
+    reason: str
+    path: str | None = None
+
+
+def signature_verifies(
+    signature: dict[str, Any] | Entity,
+    identity_for: Any,
+) -> bool:
+    """Does this `system/signature` verify against the key its `signer` names?
+
+    ``identity_for`` resolves an identity hash to a `system/peer` entity dict
+    (or ``None``). It is injected because the two call sites resolve
+    differently — envelope ingest prefers the envelope's own `included`, the
+    conflict arm reads the content store — and a function that picked one
+    would be wrong at the other.
+
+    Verification is dispatched on the **identity entity's** ``key_type``, not
+    on a field of the signature: a signature's ``algorithm`` is the key type
+    (`"ed25519"`), and writing the identity entity's *type* (`"system/peer"`)
+    there is a mistake go made at seven sites including a fixture generator
+    (go `-06-g` §2.4). Reading the key type from the key removes the field
+    from the trust path entirely.
+    """
+    from entity_core.crypto.identity import key_type_byte_from_entity_data
+    from entity_core.crypto.signing import verify_for_key_type
+
+    sig_dict = signature.to_dict() if isinstance(signature, Entity) else signature
+    if not isinstance(sig_dict, dict) or sig_dict.get("type") != "system/signature":
+        return False
+    sig_data = sig_dict.get("data") or {}
+
+    target = sig_data.get("target")
+    signer = sig_data.get("signer")
+    signature_bytes = sig_data.get("signature")
+    if not isinstance(target, (bytes, bytearray)) or not target:
+        return False
+    if not isinstance(signer, (bytes, bytearray)) or not signer:
+        return False
+    if not isinstance(signature_bytes, (bytes, bytearray)):
+        return False
+
+    identity = identity_for(bytes(signer))
+    if not isinstance(identity, dict):
+        return False
+    identity_data = identity.get("data") if "data" in identity else identity
+    if not isinstance(identity_data, dict):
+        return False
+
+    public_key = identity_data.get("public_key")
+    if not isinstance(public_key, (bytes, bytearray)):
+        return False
+
+    try:
+        key_type_byte = key_type_byte_from_entity_data(
+            identity_data.get("key_type", "ed25519"),
+        )
+    except ValueError:
+        return False
+
+    return verify_for_key_type(
+        key_type_byte, bytes(public_key), bytes(target), bytes(signature_bytes),
+    )
+
+
+def bind_verified_signature(
+    signature: Entity,
+    signer_peer_id: str,
+    target_hash: bytes,
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+    identity_for: Any,
+) -> SignatureBindOutcome:
+    """Bind ``signature`` at its invariant pointer, if S-10 allows it.
+
+    The order is the rule: **verify, then look at the slot.** Checking the
+    slot first and verifying only on conflict would bind an unverified
+    signature into an empty slot, which is the whole defect — the junk
+    arrives first precisely because the attacker chooses when to send it.
+    """
+    path = invariant_signature_path(signer_peer_id, target_hash)
+
+    if not signature_verifies(signature, identity_for):
+        return SignatureBindOutcome(
+            bound=False,
+            reason="signature does not verify against its `signer`'s key",
+            path=path,
+        )
+
+    sig_hash = signature.compute_hash()
+    full = entity_tree.normalize_uri(path)
+    existing = entity_tree.get(full)
+
+    if existing is None:
+        entity_tree.set_reclaiming_reserved(full, sig_hash)
+        return SignatureBindOutcome(bound=True, reason="first binding", path=path)
+
+    if bytes(existing) == sig_hash:
+        return SignatureBindOutcome(bound=True, reason="idempotent", path=path)
+
+    # Conflict. S-10: verified beats unverified, and a verified binding is
+    # never displaced.
+    incumbent = content_store.get(bytes(existing))
+    incumbent_verifies = incumbent is not None and signature_verifies(
+        incumbent.to_dict(),
+        lambda h: (
+            content_store.get(h).to_dict()
+            if content_store.get(h) is not None
+            else identity_for(h)
+        ),
+    )
+    if incumbent_verifies:
+        return SignatureBindOutcome(
+            bound=False,
+            reason=(
+                "a verified signature is already bound here and is never "
+                "displaced (S-10)"
+            ),
+            path=path,
+        )
+
+    logger.info(
+        "S-10 reclaim: %s held a signature that does not verify (%s), "
+        "replaced by %s",
+        path,
+        bytes(existing).hex()[:16],
+        sig_hash.hex()[:16],
+    )
+    entity_tree.set_reclaiming_reserved(full, sig_hash)
+    return SignatureBindOutcome(
+        bound=True, reason="reclaimed a slot holding an unverified signature",
+        path=path,
+    )

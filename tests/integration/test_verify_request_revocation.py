@@ -1,5 +1,5 @@
 """F2 (V7 §5.2 v7.63): ``verify_request_integrity`` MUST invoke
-``is_revoked`` when ``revocation_ctx.supports_revocation`` is true.
+``is_revoked``, unconditionally (S-7 deletes the opt-out).
 
 The marker mechanism is the only path that catches wire-only cap
 revocation; an impl that writes the marker on ``revoke`` but does not
@@ -12,8 +12,8 @@ from __future__ import annotations
 import pytest
 
 from entity_core.capability.revocation import (
-    DefaultRevocationContext,
     REVOCATIONS_ROOT,
+    DefaultRevocationContext,
 )
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
@@ -24,7 +24,6 @@ from entity_core.protocol.auth import (
 )
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.messages import Execute
-
 from entity_handlers.capability import (
     CAPABILITY_HANDLER_PATTERN,
     capability_handler,
@@ -110,10 +109,21 @@ async def test_verify_request_passes_without_revocation_ctx(peer) -> None:
 
 
 @pytest.mark.asyncio
-async def test_verify_request_passes_when_supports_revocation_false(peer) -> None:
-    """The MUST is gated on supports_revocation=true; false skips is_revoked."""
+async def test_there_is_no_opt_out_from_the_revocation_check(peer) -> None:
+    """S-7 deletes `supports_revocation`, so this assertion is **inverted**.
+
+    ⛔ It read *"the MUST is gated on `supports_revocation=true`; false skips
+    `is_revoked`"* — a faithful record of landed §5.1, and of a posture under
+    which a peer could skip the check and still answer `200` to `revoke`: a
+    revocation accepted and never applied. S-7: *"the opt-out is deleted:
+    `supports_revocation` and its `false` arm are removed, and every peer
+    checks every link."*
+
+    The row now proves the **absence** of the flag two ways — the field is
+    gone from the context, and a context built without any revocation
+    argument still refuses a revoked capability.
+    """
     envelope, cap_hash = await _mint_and_authenticate(peer, peer.keypair)
-    # Pre-write the marker — but the gate is off, so verify still passes.
     marker = Entity(
         type="system/capability/revocation",
         data={"token": cap_hash, "revoked_at": 0},
@@ -122,22 +132,32 @@ async def test_verify_request_passes_when_supports_revocation_false(peer) -> Non
     peer.entity_tree.set(
         f"{REVOCATIONS_ROOT}/{cap_hash.hex()}", marker.compute_hash(),
     )
+
+    # The constructor no longer accepts it. A peer carrying the old kwarg is
+    # a peer whose check may be off, so the failure must be loud.
+    with pytest.raises(TypeError):
+        DefaultRevocationContext(
+            entity_tree=peer.entity_tree,
+            content_store=peer.content_store,
+            supports_revocation=False,
+        )
+
     rev_ctx = DefaultRevocationContext(
         entity_tree=peer.entity_tree,
         content_store=peer.content_store,
         included={ent.get("content_hash"): ent for ent in envelope.included
                   if isinstance(ent.get("content_hash"), bytes)},
-        supports_revocation=False,
     )
     result = verify_request_integrity(
         envelope, local_peer_id=peer.peer_id, revocation_ctx=rev_ctx,
     )
-    assert result.valid is True, result.error
+    assert result.valid is False, "every peer checks every link (S-7)"
+    assert result.error_code == "revoked", result.error_code
 
 
 @pytest.mark.asyncio
 async def test_verify_request_rejects_revoked_cap(peer) -> None:
-    """F2: supports_revocation=true + marker → verify rejects with error_code=revoked."""
+    """S-7: a marker → verify rejects with `error_code=revoked`, no flag."""
     envelope, cap_hash = await _mint_and_authenticate(peer, peer.keypair)
     # Pre-write the revocation marker for the cap.
     marker = Entity(
@@ -153,7 +173,6 @@ async def test_verify_request_rejects_revoked_cap(peer) -> None:
         content_store=peer.content_store,
         included={ent.get("content_hash"): ent for ent in envelope.included
                   if isinstance(ent.get("content_hash"), bytes)},
-        supports_revocation=True,
     )
     result = verify_request_integrity(
         envelope, local_peer_id=peer.peer_id, revocation_ctx=rev_ctx,

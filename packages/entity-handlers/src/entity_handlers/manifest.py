@@ -25,6 +25,7 @@ def build_handler_manifest(
     expression_path: str | None = None,
     internal_scope: list[Any] | None = None,
     max_scope: list[Any] | None = None,
+    constraint_keys: list[str] | None = None,
 ) -> Entity:
     """Build a system/handler/manifest entity.
 
@@ -38,6 +39,11 @@ def build_handler_manifest(
         internal_scope: Handler's declared internal access (drives the
             handler grant created at registration).
         max_scope: Handler's max scope ceiling.
+        constraint_keys: S-13 — the `constraints` keys this handler
+            **enforces**. Absent means none, and the dispatcher then skips
+            every grant entry carrying a constraint key. ⚠ Listing a key here
+            is a claim that the handler applies it; a key listed to stop a
+            skip, with no check behind it, is the fail-open S-13 closes.
 
     Returns:
         A system/handler/manifest entity (registration input).
@@ -53,6 +59,8 @@ def build_handler_manifest(
         data["internal_scope"] = internal_scope
     if max_scope is not None:
         data["max_scope"] = max_scope
+    if constraint_keys is not None:
+        data["constraint_keys"] = list(constraint_keys)
 
     return Entity(type="system/handler/manifest", data=data)
 
@@ -428,6 +436,11 @@ QUERY_HANDLER_MANIFEST = build_handler_manifest(
             "output_type": "primitive/uint",
         },
     },
+    # S-13: the two `constraints` keys the query handler ENFORCES.
+    # `type_scope` narrows which types a grant entry may reach (`query.py`
+    # §_type_scope sites) and `max_results` caps the page size. Both are
+    # read and applied — which is the bar for listing a key here.
+    constraint_keys=["type_scope", "max_results"],
 )
 
 
@@ -469,6 +482,14 @@ COMPUTE_HANDLER_MANIFEST = build_handler_manifest(
             "output_type": "system/protocol/status",
         },
     },
+    # S-13: compute reads its budget from a **nested** constraint key,
+    # `constraints["system/compute"]["max_compute_operations" | "…depth"]`.
+    # The declaration is the OUTER key, because that is what a grant entry
+    # carries and what the dispatcher's set-difference compares. ⚠ The nested
+    # shape means an unknown key *inside* `system/compute` is not caught by
+    # this mechanism — S-13 keys on the container, and the inner map is a
+    # second container the spec does not name. Filed as `SA-PY-75`.
+    constraint_keys=["system/compute"],
 )
 
 
@@ -798,6 +819,10 @@ SUBSTITUTE_HTTP_HANDLER_MANIFEST = build_handler_manifest(
             "output_type": "primitive/any",
         },
     },
+    # S-13: `substitute/chain.py` reads both — `source_peer_id` pins which
+    # peer a substitution may be sourced from, `substitute_types` which
+    # types it may carry. Both narrow, so both are restrictions.
+    constraint_keys=["source_peer_id", "substitute_types"],
 )
 
 

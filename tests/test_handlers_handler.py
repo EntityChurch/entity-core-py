@@ -7,7 +7,6 @@ from unittest.mock import MagicMock
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
@@ -453,6 +452,11 @@ class TestUnregister:
         assert et.get("local/foo") is not None
         assert et.get("system/handler/local/foo") is not None
         assert et.get("system/capability/grants/local/foo") is not None
+        grant_hash = et.get("system/capability/grants/local/foo")
+        from entity_core.capability.grant_signing import grant_signature_path
+
+        sig_path = grant_signature_path(grant_hash)
+        assert et.get(sig_path) is not None, "register binds the grant signature"
 
         # Unregister: pattern derived from resource (P-V7-2).
         result = await handlers_handler(
@@ -463,10 +467,20 @@ class TestUnregister:
         )
         assert result["status"] == 200
 
-        # All four locations gone
+        # ⚠ The comment here read *"all four locations gone"* over **three**
+        # assertions — the signature was the fourth and was never checked,
+        # while the handler was deleting it. S-7 (rev 5) makes the right
+        # number three, and the fourth assertion is now its opposite.
         assert et.get("local/foo") is None
         assert et.get("system/handler/local/foo") is None
         assert et.get("system/capability/grants/local/foo") is None
+        assert et.get(sig_path) is not None, (
+            "S-7 (rev 5): `unregister` removes NO signature. The landed form "
+            "removed the signature over whatever `grants/{pattern}` named at "
+            "the time, and that path is writable by anyone holding a "
+            "capability on it — so rebinding it to another signed token and "
+            "then unregistering deleted that token's verified signature"
+        )
 
     @pytest.mark.asyncio
     async def test_unregister_with_no_resource_is_path_required(self):

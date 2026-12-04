@@ -21,7 +21,6 @@ from entity_core.types.registry import _normalize_pattern
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import require_single_resource_target
 
-
 HANDLERS_HANDLER_PATTERN = "system/handler"
 
 
@@ -92,6 +91,13 @@ def _decompose_manifest(manifest_data: dict[str, Any]) -> tuple[Entity, Entity, 
         handler_data["internal_scope"] = manifest_data["internal_scope"]
     if manifest_data.get("expression_path") is not None:
         handler_data["expression_path"] = manifest_data["expression_path"]
+    # S-13: carry the declared constraint keys through to the entity the
+    # dispatcher reads. A handler that declares none simply omits the field,
+    # which is a *different* state from the dispatcher not having resolved
+    # declarations at all — the first makes every constraint-bearing grant
+    # entry unreadable here, the second skips the test.
+    if manifest_data.get("constraint_keys") is not None:
+        handler_data["constraint_keys"] = manifest_data["constraint_keys"]
 
     handler_entity = Entity(type="system/handler", data=handler_data)
     return interface_entity, handler_entity, interface_path, storage_pattern
@@ -346,22 +352,34 @@ async def _handle_unregister(
     emit_ctx = EmitContext.bootstrap()
     ep = ctx.emit_pathway
 
-    # v7.74 v0.4 §3.4 unregister teardown: the grant-signature now lives
-    # at the invariant-pointer path `system/signature/{grant_hash}`, keyed
-    # by the grant's content hash — so read the grant hash from the tree
-    # BEFORE deleting the grant, then remove the signature alongside it.
-    # (Prevents the half-removed state where the grant is gone but the
-    # signature lingers — the writer/unregister symmetry §3.4 requires.)
-    grant_uri = ep.entity_tree.normalize_uri(grant_path)
-    grant_hash = ep.entity_tree.get(grant_uri)
+    # ⭐ **S-7 (rev 5): `unregister` removes NO signature.** Three unbinds —
+    # the manifest, the interface, and the grant — and that is all.
+    #
+    # The *"writer/unregister symmetry"* this used to implement was a real
+    # rule and it had a hole underneath it. `system/capability/grants/
+    # {pattern}` is written by **anyone holding a capability on that path**,
+    # and the signature was removed at whatever token the path named *at the
+    # time*. So: rebind the path to another token this peer had signed, then
+    # `unregister` — and that unrelated token's verified signature is gone.
+    # With S-10 in force, deleting a verified binding also revives whatever
+    # the suppressed statement had established.
+    #
+    # S-7 states the replacement in one line: *"a signature is not authority
+    # (markers are, S-7), and a verified signature binding is never displaced
+    # (S-10). An orphaned signature is harmless."* Keystone found the same
+    # fail-open in its own M1 build (C-1/C-2) and go moved off it this round
+    # (Q-33). The half-removed state the old comment feared — grant gone,
+    # signature lingering — is now the *intended* end state.
+    #
+    # ⚠ **Not changed:** `unregister` at a `system/*` pattern is authorized
+    # by the capability check alone, as `register` is. Q-33's `system/*` half
+    # was **not taken**: 0.8.2.13 withdrew the prefix rule deliberately.
 
     # Removal via emit_pathway.delete fires DELETED events so consumers
     # (subscriptions, history, etc.) observe the unregistration.
     ep.delete(storage_pattern, emit_ctx)
     ep.delete(interface_path, emit_ctx)
     ep.delete(grant_path, emit_ctx)
-    if grant_hash is not None:
-        ep.delete(grant_signature_path(grant_hash), emit_ctx)
 
     return {
         "status": 200,

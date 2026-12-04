@@ -100,7 +100,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from entity_core.capability.delegation import grant_covered_by
+from entity_core.capability.revocation import write_revocation_marker
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.extensions import Extension, ExtensionContext
@@ -113,12 +113,19 @@ from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext, EmitP
 from entity_core.utils.path import invariant_signature_path
 from entity_handlers._common import (
     error_response as _error,
+)
+from entity_handlers._common import (
     now_ms as _now_ms,
+)
+from entity_handlers._common import (
     ok_response as _ok,
+)
+from entity_handlers._common import (
     params_data as _params_data,
+)
+from entity_handlers._common import (
     require_single_resource_target as _require_single_resource_target,
 )
-
 
 # -- Constants --------------------------------------------------------------
 
@@ -606,13 +613,25 @@ def _sweep_role_derived_paths(
         if prev is not None:
             revoked.append(prev)
         pathway.delete(full_uri, emit_ctx)
-        # Unbind the cap's signature at the V7 §3.5 invariant pointer
-        # path (signer = local/minting peer, target = the cap hash
-        # `prev`). The legacy `{full_uri}/signature` sibling is gone.
+        # ⭐ **S-7: write the MARKER.** This swept by unbinding the path and
+        # then deleting the cap's signature, and both halves are now wrong:
+        #
+        # * the path is an index, so with §5.1's path check deleted an
+        #   unbind-only sweep is a **silent no-op** — every swept token keeps
+        #   working and `exclude` still answers `200`. go routed this exact
+        #   warning after finding the same four unbind-only flows in its own
+        #   tree (`-06-g` §2.1);
+        # * deleting the signature is forbidden by S-10 (*"a verified binding
+        #   is never displaced"*) and pointless under S-7 (*"a signature is
+        #   not authority — markers are. An orphaned signature is
+        #   harmless."*).
+        #
+        # The unbind stays: it stops the token being **found**, which is what
+        # the index is for. The marker is what revokes it.
         if prev is not None:
-            sig_uri = invariant_signature_path(tree.local_peer_id, prev)
-            if tree.get(sig_uri) is not None:
-                pathway.delete(sig_uri, emit_ctx)
+            write_revocation_marker(
+                pathway, prev, emit_ctx=emit_ctx, revoked_at=_now_ms(),
+            )
     return revoked
 
 
@@ -649,15 +668,14 @@ def _revoke_token_at_role_derived_path(
     if pathway.entity_tree.get(storage_path) is None:
         return False
     pathway.delete(storage_path, emit_ctx)
-    # The role-derived cap's signature now lives at the V7 §3.5 invariant
-    # pointer path (signer = the minting/local peer, target = the cap
-    # hash), not the removed `{storage_path}/signature` sibling. Unbind it
-    # there so revocation does not leak the signature.
-    sig_path = invariant_signature_path(
-        pathway.entity_tree.local_peer_id, token_hash,
+    # S-7: the marker is the revocation — see the long note in
+    # `_sweep_role_derived_paths`. The signature deletion that used to be
+    # here is **removed**, not moved: S-10 forbids displacing a verified
+    # binding, and S-7 says an orphaned signature is harmless because a
+    # signature was never authority.
+    write_revocation_marker(
+        pathway, token_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
     )
-    if pathway.entity_tree.get(sig_path) is not None:
-        pathway.delete(sig_path, emit_ctx)
     return True
 
 
@@ -675,12 +693,20 @@ def _rollback_role_derived_cap(
     a concurrent `:exclude` lands during an `:assign` / `:re-derive`
     per-assignee leg / `:delegate` target — the canonical SEC-2 fix.
 
-    Removes the cap and its signature unconditionally. The linkage
+    Unbinds the cap and **writes its revocation marker** (S-7). The linkage
     entity is removed only when this flow wrote one (assign/re-derive
     over the assignee's own role-derived path); the delegation flow
     passes `role_name=None` because it doesn't write a linkage entity
     for the delegate. The assignment entity is removed only on the
     `:assign` path, which owns it.
+
+    ⚠ **A rollback writes a marker like any other revocation**, and that
+    reads oddly for a cap *"freshly issued"* and never handed out. It is
+    right anyway: a rollback races a concurrent `:exclude`, so the cap may
+    already have reached its grantee in the same window — and a marker for a
+    cap nobody holds costs one tree entry, while a missing one leaves a live
+    token nothing revokes. The signature deletion this used to do is gone
+    (S-10).
     """
     _revoke_token_at_role_derived_path(
         pathway, context, peer_id_hex, token_hash, emit_ctx=emit_ctx,

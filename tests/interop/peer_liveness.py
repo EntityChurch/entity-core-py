@@ -22,6 +22,24 @@ diverges at the copy nobody re-reads.
 The rule this encodes: **a probe must complete a handshake and read the remote
 peer id before declaring a peer available, and every step must be bounded by a
 timeout.** Anything less is a claim about TCP, not about a peer.
+
+.. rubric:: 2026-10-07 — a fourth instance, and the shape is new
+
+The squatter on 9000 was **an entity peer**: `entity-avalonia`, from the
+browser repo, which completes the handshake and reports a `peer_id` — and
+serves no `type:get`. So `peer_available` was right, the suite did not skip,
+and `test_type_parity` reported *"Remote missing type"* for all 23 core types.
+Two red rows in a clean tree, reading exactly like a cohort type-census
+divergence.
+
+**A handshake proves "an entity peer", and a parity suite needs "a peer that
+serves the surface I am about to compare".** Those are different claims, and
+the gap between them is filled by every peer in this ecosystem that is not a
+core reference peer. The generic probe cannot be tightened to close it —
+suites that only need *a* peer are right to use it — so the fix is a second,
+narrower predicate (:func:`peer_serves_core_types`) and the rule that **a
+suite comparing a surface probes that surface in its skip guard**. A probe one
+level weaker than its suite's assertion reports the difference as a defect.
 """
 
 from __future__ import annotations
@@ -106,6 +124,45 @@ async def peer_available(
     return True
 
 
+#: A core type every reference peer registers. `system/peer` is the one the
+#: protocol cannot function without, so a peer that does not serve it is not
+#: serving the type surface at all — which makes it the cheapest discriminator
+#: and the one least likely to need revising as the census grows.
+CORE_TYPE_PROBE = "system/peer"
+
+
+async def peer_serves_core_types(
+    host: str,
+    port: int,
+    keypair: Keypair | None = None,
+    *,
+    timeout: float = HANDSHAKE_TIMEOUT_S,
+) -> bool:
+    """``True`` only if a peer here answers `type:get` for a core type.
+
+    The predicate a **parity** suite needs. :func:`peer_available` answers *is
+    there an entity peer*, which an app-tier or browser-tier peer satisfies
+    while serving no types; a suite that then compares type definitions
+    reports the tier difference as a census divergence in its own diff.
+
+    Bounded by the same timeout and, like every probe here, **never raises**.
+    """
+    conn = await open_peer(host, port, keypair, timeout=timeout)
+    if conn is None:
+        return False
+    try:
+        from entity_cli.main import fetch_remote_type
+
+        remote = await asyncio.wait_for(
+            fetch_remote_type(conn, CORE_TYPE_PROBE), timeout=timeout,
+        )
+    except Exception:
+        return False
+    finally:
+        await close_quietly(conn)
+    return isinstance(remote, dict) and remote.get("name") == CORE_TYPE_PROBE
+
+
 def skip_reason(host: str, port: int) -> str:
     """The message a skip should carry.
 
@@ -118,4 +175,20 @@ def skip_reason(host: str, port: int) -> str:
         "(nothing listening, or something listening that is not an entity "
         "peer — check `ss -ltnp` and `podman ps` before treating this as a "
         "missing peer)"
+    )
+
+
+def skip_reason_core_types(host: str, port: int) -> str:
+    """The skip message for a suite guarded by :func:`peer_serves_core_types`.
+
+    It names the **third** case, which is the one that cost this session two
+    red rows: a peer answered, and it was not a peer that serves types.
+    """
+    return (
+        f"no core-tier entity peer at {host}:{port} — nothing listening, "
+        "something listening that is not an entity peer, or an entity peer "
+        f"that does not serve `type:get` for `{CORE_TYPE_PROBE}` (an app- or "
+        "browser-tier peer handshakes and serves no types; check `ss -ltnp` "
+        "for who holds the port before reading this as a type-census "
+        "divergence)"
     )

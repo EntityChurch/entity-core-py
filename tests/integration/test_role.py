@@ -23,15 +23,13 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-import pytest
-
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-
+from entity_core.utils.path import invariant_signature_path
 from entity_handlers import (
     ROLE_ASSIGNMENT_TYPE,
     ROLE_DERIVED_TOKEN_LINK_TYPE,
@@ -40,8 +38,6 @@ from entity_handlers import (
     ROLE_TYPE,
     role_handler,
 )
-from entity_core.utils.path import invariant_signature_path
-
 from entity_handlers.role import (
     role_assignment_path,
     role_definition_path,
@@ -49,7 +45,6 @@ from entity_handlers.role import (
     role_derived_token_path,
     role_exclusion_path,
 )
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -304,15 +299,49 @@ class TestRoleLifecycleFlow:
             "Amendment 7 mandates a clean break (invariant-path only)"
         )
 
-        # Revocation unbinds the invariant entry (no signature leak).
+        # ⛔ **This assertion is INVERTED by S-7/S-10, and the inversion is
+        # the finding.** It read *"revocation unbinds the invariant entry (no
+        # signature leak); sweep must unbind it there"* — so `exclude` swept
+        # by deleting the cap's path **and** its signature, and nothing wrote
+        # a revocation marker.
+        #
+        # Under S-7 that sweep is a **silent no-op**: §5.1's path check is
+        # deleted, the marker set is the sole authority, and an unbind-only
+        # sweep leaves every swept token working while `exclude` answers
+        # `200`. go routed this exact warning after finding four unbind-only
+        # flows in its own tree (`-06-g` §2.1: *"grep your role and identity
+        # revocation paths for an unbind with no marker write"*).
+        #
+        # And deleting the signature is forbidden independently: S-10's *"a
+        # verified binding is never displaced"*, with S-7's reason — *"a
+        # signature is not authority (markers are). An orphaned signature is
+        # harmless."*
+        #
+        # So the row now asserts both halves of the replacement.
+        from entity_core.capability.revocation import REVOCATIONS_ROOT
+
         excl_path = role_exclusion_path("admin", assignee_hex)
         ctx = _make_handler_ctx(peer, resource_targets=[excl_path])
         assert _run(role_handler(
             excl_path, "exclude", {"data": {"reason": "x"}}, ctx,
         ))["status"] == 200
-        assert tree.get(inv_path) is None, (
-            "role-derived cap signature leaked at the invariant path "
-            "after revocation — sweep must unbind it there"
+
+        # (1) The marker exists — this is what revokes the token now.
+        assert tree.get(f"{REVOCATIONS_ROOT}/{token_hash.hex()}") is not None, (
+            "S-7: `exclude` must WRITE A MARKER. With §5.1's path check "
+            "deleted, an unbind-only sweep revokes nothing and still "
+            "answers 200"
+        )
+        # (2) The storage path is unbound — the index, not the authority.
+        assert tree.get(
+            role_derived_token_path("admin", assignee_hex, token_hash),
+        ) is None
+        # (3) The signature SURVIVES.
+        assert tree.get(inv_path) is not None, (
+            "S-10: a verified signature binding is never displaced. The "
+            "sweep used to delete it, and under S-10 deleting a verified "
+            "binding can revive whatever the suppressed statement had "
+            "established"
         )
 
     def test_multi_role_per_peer_per_context(self):

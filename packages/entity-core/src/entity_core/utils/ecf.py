@@ -22,13 +22,22 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
 from typing import Any
 
-import threading
-
-import cbor2
+# The pure-Python encoder only registers its own `cbor2._types.CBORTag` /
+# `CBORSimpleValue` / `undefined` classes. The C-extension decoder returns
+# instances of the *C-extension's* `_cbor2.CBORTag` / `CBORSimpleValue` /
+# `undefined` — distinct classes the pure-Python encoder rejects with
+# "cannot serialize type CBORTag". The two share their public shape
+# (.tag / .value attributes), so we register adapters mapping the C-ext
+# types to the existing pure-Python encode methods. This is what lets a
+# decode-then-encode round-trip stay byte-faithful for tagged data on the
+# wire.
+import _cbor2 as _cext_types  # noqa: E402
 import cbor2._decoder as _cbor2_dec
 import cbor2._types as _cbor2_types
+
 # cbor2's C extension (the default backing of cbor2.dumps) does NOT minimize
 # float16-representable values at |x| >= 2**15 (e.g. 32768.0, 65504.0) — it
 # emits float32. That violates RFC 8949 §4.2 Rule 4 ("shortest float encoding
@@ -49,17 +58,6 @@ import cbor2._types as _cbor2_types
 # hand-rolled encoder mirroring Rust's `core/ecf/src/encoder.rs`, not a
 # return to the buggy C path.
 from cbor2._encoder import CBOREncoder as _PyCBOREncoder
-
-# The pure-Python encoder only registers its own `cbor2._types.CBORTag` /
-# `CBORSimpleValue` / `undefined` classes. The C-extension decoder returns
-# instances of the *C-extension's* `_cbor2.CBORTag` / `CBORSimpleValue` /
-# `undefined` — distinct classes the pure-Python encoder rejects with
-# "cannot serialize type CBORTag". The two share their public shape
-# (.tag / .value attributes), so we register adapters mapping the C-ext
-# types to the existing pure-Python encode methods. This is what lets a
-# decode-then-encode round-trip stay byte-faithful for tagged data on the
-# wire.
-import _cbor2 as _cext_types  # noqa: E402
 
 
 def _register_cext_type_adapters(encoder: _PyCBOREncoder) -> None:
@@ -509,9 +507,13 @@ def decode_content_hash_format(content_hash: Hash) -> tuple[int, int]:
             "SHALL NOT be allocated as an algorithm code"
         )
     if code not in SUPPORTED_CONTENT_HASH_FORMATS:
+        # The message carries the wire code string because this is now the
+        # single decoder behind `validate_hash` too, and that function's
+        # message was the one callers and tests grep for. Two wordings for one
+        # refusal is how a merged predicate grows a second behaviour.
         raise UnsupportedContentHashFormatError(
-            f"unsupported content_hash_format {code:#x}; "
-            f"supported: {sorted(SUPPORTED_CONTENT_HASH_FORMATS)}"
+            f"unsupported_content_hash_format: format-code {code:#x} "
+            f"not in supported set {sorted(SUPPORTED_CONTENT_HASH_FORMATS)}"
         )
     return code, n
 
@@ -802,22 +804,43 @@ def validate_hash(h: Hash) -> None:
     ValueError; protocol boundary maps to
     ``400 unsupported_content_hash_format``).
 
+    .. rubric:: Y-2 — this reads the varint, it no longer reads byte 0
+
+    It read ``h[0]`` as the format code. That is correct for every allocated
+    code (all are < `0x80`) and it gave the **wrong refusal class** for a
+    multi-byte leading varint, which is the half Y-2 (post-`0.8.3.25`) pins:
+
+    * a **non-minimal** varint — `0x80 0x00`, `0xFF 0x00` — *is not a hash*,
+      so `400 invalid_request`. Byte-0 reading answered
+      `unsupported_content_hash_format` (byte `0x80` is in no supported set),
+      which tells the caller *this peer cannot speak your format* about bytes
+      that named no format.
+    * a **minimal** multi-byte varint naming an unallocated code — `0xFF
+      0x01`, value 255 — really is `unsupported_content_hash_format`, and
+      byte-0 reading reached that verdict by accident, on the byte `0xFF`
+      rather than on the value 255. ⛔ The test that claimed to assert the
+      255 reservation sent `0xFF ‖ 32 zeros` and measured **127**, because
+      `0xFF` has its continuation bit set and the first zero of the digest
+      terminated the chain.
+
+    Routing both through :func:`decode_content_hash_format` makes the two
+    codes fall out of the decode instead of out of a byte, and the digest
+    length is then measured from the varint's end rather than from offset 1 —
+    which is what v7.67 §5.4 asked for and what a future multi-byte
+    allocation needs.
+
     Raises:
-        ValueError: hash too short or digest-length mismatch.
-        UnsupportedContentHashFormatError: leading format-code byte is
-            not in :data:`SUPPORTED_CONTENT_HASH_FORMATS`.
+        ValueError: hash too short, non-minimal leading varint (Y-2), or
+            digest-length mismatch. Each is `400 invalid_request` at the
+            framing boundary.
+        UnsupportedContentHashFormatError: the decoded format code is
+            reserved or not in :data:`SUPPORTED_CONTENT_HASH_FORMATS`.
     """
     if len(h) < 1:
         raise ValueError("Hash too short")
 
-    algorithm = h[0]
-    digest = h[1:]
-
-    if algorithm not in SUPPORTED_CONTENT_HASH_FORMATS:
-        raise UnsupportedContentHashFormatError(
-            f"unsupported_content_hash_format: format-code {algorithm:#x} "
-            f"not in supported set {sorted(SUPPORTED_CONTENT_HASH_FORMATS)}"
-        )
+    algorithm, digest_offset = decode_content_hash_format(bytes(h))
+    digest = h[digest_offset:]
 
     expected_size = DIGEST_SIZES[algorithm]
     if len(digest) != expected_size:

@@ -88,18 +88,67 @@ def unrepresentable_temporal_field(capability_data: dict[str, Any]) -> str | Non
     return None
 
 
+#: `S_MAX`, a **protocol constant** (S-5, rev 5): 300 s in milliseconds. The
+#: declared skew `S` is bounded by it, and every **discard** is keyed on
+#: `S_MAX` rather than on the declared `S` — so a later increase of `S`
+#: reopens nothing that was already given up.
+S_MAX_MS = 300_000
+
+#: This peer's declared skew `S` (S-5: finite, stated in the documentation and
+#: in `hello`'s `freshness`). RECOMMENDED 30 s.
+DEFAULT_SKEW_MS = 30_000
+
+
 def temporal_validity(
     capability_data: dict[str, Any],
     now: int,
+    *,
+    skew_ms: int = DEFAULT_SKEW_MS,
+    discard_record_ms: int = 0,
 ) -> tuple[bool, str | None]:
-    """Check representability then bounds.
+    """S-8's **one** validity predicate, plus representability.
 
-    Returns ``(ok, reason)`` where ``reason`` is ``None`` when ok, and otherwise
-    one of ``"malformed:<field>"``, ``"expired"``, ``"not_yet_valid"``. Callers
-    that only need a verdict ignore the reason; the chain walk uses it to say
-    which of the three happened, because "malformed" and "expired" are different
-    things to tell a caller — one is a bug in their token, the other is time
-    passing.
+    > *"A time-bounded statement with interval `[start, end)` on its issuer's
+    > clock is valid at a verifier iff `start < end ∧ start − S ≤ F ∧ max(F, R)
+    > < end + S`, with `F` the validity clock, `R` the discard record and `S`
+    > the verifier's declared skew."*
+
+    Returns ``(ok, reason)`` with ``reason`` one of ``"malformed:<field>"``,
+    ``"expired"``, ``"not_yet_valid"``, ``"empty_interval"``.
+
+    .. rubric:: What changed, and why each term is load-bearing
+
+    This computed ``expires_at < now`` and ``not_before > now`` — two of the
+    **four** expiry rules S-8 collapses (§5.5's `expires_at < t`, §5.6's
+    `now_ms() >= expires_at`, §6.2 W7 Knob 3's `expires_at + δ < t` with a
+    deployment `δ`, and S-5's request deadline). *"Two verifiers that apply
+    different inequalities to the same instant disagree on whether a request
+    is authorized"*, and the four were in one code base.
+
+    * **`S`, the declared skew**, replaces W7 Knob 3's `δ`. It is declared
+      once and bounded by `S_MAX`, and it widens validity at **both** ends,
+      which the old pair did at neither. A token *"expired 1 s ago"* is still
+      valid under one skew-aware predicate — which is why go had to move its
+      expiry vectors ten minutes back (go `-06-g` §2.6), and why any local
+      test minting a near-boundary expiry flips here too.
+    * **`max(F, R)` on the upper side**, not `F` and **not `D`. `R` is the
+      highest `end + S_MAX` of everything this peer has **actually
+      discarded**, and it never decreases — so anything discarded is expired
+      at every later instant whatever the wall clock does, and *"revocation
+      never depends on the clock"* follows. Revision 4 put the *discard
+      guard* `D` here instead, and `D` advances toward the wall clock whether
+      or not anything was discarded: after a forward step it overshoots true
+      time and refuses every request for the overshoot even once the clock is
+      corrected (keystone's Q-3/Q-4; K-21 asserted the opposite, so a correct
+      implementation failed it). **The value in the predicate is the smallest
+      one that is safe.**
+    * **`start < end`** keeps CAP-6 rule 2: `ttl_ms: 0` is an empty interval,
+      valid at no instant. Without the term, an empty interval is merely
+      *"expired"*, and a caller told to wait would wait forever.
+
+    ``discard_record_ms`` is `R`. It defaults to 0 so that a caller which has
+    no discard record behaves as `max(F, 0) = F` — correct, because a peer
+    that has discarded nothing has nothing `R` protects.
     """
     bad_field = unrepresentable_temporal_field(capability_data)
     if bad_field is not None:
@@ -109,11 +158,26 @@ def temporal_validity(
         return True, None
 
     expires_at = capability_data.get("expires_at")
-    if expires_at is not None and expires_at < now:
-        return False, "expired"
-
     not_before = capability_data.get("not_before")
-    if not_before is not None and not_before > now:
+    created_at = capability_data.get("created_at")
+
+    # `start` is `not_before` if present, else `created_at` (S-8). `end` is
+    # `expires_at`; absent means no end.
+    start = not_before if not_before is not None else created_at
+
+    # `start < end` — an empty or inverted interval is valid at no instant,
+    # and it is neither expired nor not-yet-valid.
+    if start is not None and expires_at is not None and not start < expires_at:
+        return False, "empty_interval"
+
+    # Expired: `max(F, R) ≥ end + S`.
+    if expires_at is not None:
+        if max(now, discard_record_ms) >= expires_at + skew_ms:
+            return False, "expired"
+
+    # Not yet valid: `F < start − S`. Judged on `F` alone — `R` says what was
+    # discarded, which has nothing to do with whether a statement has begun.
+    if not_before is not None and now < not_before - skew_ms:
         return False, "not_yet_valid"
 
     return True, None

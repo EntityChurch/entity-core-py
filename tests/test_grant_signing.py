@@ -29,7 +29,6 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_handlers import HANDLERS_HANDLER_PATTERN
 from entity_handlers.handlers import handlers_handler
 
-
 # ============================================================================
 # build_signed_handler_grant + verify_handler_grant unit tests
 # ============================================================================
@@ -167,6 +166,45 @@ class TestVerifyRejections:
         assert "algorithm" in exc.value.message.lower()
 
     def test_rejects_expired_grant(self):
+        """⚠ The fixture was an **inverted interval**, not an expired grant.
+
+        It set `expires_at = now − 60 s` and let `created_at` default to
+        `now`, so `start < end` fails and S-8's predicate answers
+        `empty_interval` — valid at no instant, which is a different verdict
+        and a different remedy from *expired*. The two-way message map
+        reported it as *"not yet valid"*, and the row passed anyway because
+        it only grepped for the word "expired" in a message it never read
+        carefully.
+
+        A genuinely expired grant has both stamps in the past, and far enough
+        back to clear the declared skew (S-8).
+        """
+        kp, identity, identity_hash = self._setup()
+        # `build_signed_handler_grant` stamps `created_at = now`, so the only
+        # way to express *"issued long ago and now expired"* is to give the
+        # grant a lifetime and verify it from a later clock — which is also
+        # the real case: a grant read back off the tree after its window
+        # closed. The skew is why `now + 10 min` and not `now + 1 ms`.
+        from entity_core.capability.temporal import DEFAULT_SKEW_MS
+
+        issued = int(time.time() * 1000)
+        grant, signature, _ = build_signed_handler_grant(
+            kp, [], expires_at=issued + 1_000,
+        )
+        later = issued + 1_000 + DEFAULT_SKEW_MS + 1
+        with pytest.raises(GrantValidationError) as exc:
+            verify_handler_grant(
+                grant, signature, identity, identity_hash, now=later,
+            )
+        assert "expired" in exc.value.message.lower(), exc.value.message
+
+    def test_rejects_an_inverted_interval_as_such(self):
+        """The shape the row above used to send, with the verdict it earns.
+
+        Kept as its own row because the two differ only in `created_at` and
+        because *"renew it"* and *"this can never be valid"* are different
+        things to tell a caller.
+        """
         kp, identity, identity_hash = self._setup()
         past = int(time.time() * 1000) - 60_000
         grant, signature, _ = build_signed_handler_grant(
@@ -174,7 +212,7 @@ class TestVerifyRejections:
         )
         with pytest.raises(GrantValidationError) as exc:
             verify_handler_grant(grant, signature, identity, identity_hash)
-        assert "expired" in exc.value.message.lower()
+        assert "empty" in exc.value.message.lower(), exc.value.message
 
     def test_rejects_not_yet_valid(self):
         kp, identity, identity_hash = self._setup()

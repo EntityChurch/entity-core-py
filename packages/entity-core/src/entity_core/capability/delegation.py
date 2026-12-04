@@ -19,28 +19,30 @@ V6.0 Changes:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable
+from typing import Any
 
 from entity_core.capability.checking import matches_pattern, unmatchable_scope_pattern
 from entity_core.capability.temporal import temporal_validity
-from entity_core.protocol.entity import Entity
 from entity_core.capability.token import (
     CapabilityScope,
-    MultiGranter,
     get_multi_granter,
     get_scope,
     is_multi_granter,
     validate_multi_granter,
 )
-from entity_core.utils.ecf import Hash, hash_equals, hash_to_display, normalize_hash
+from entity_core.protocol.entity import Entity
+from entity_core.utils.ecf import hash_equals, hash_to_display, normalize_hash
 
 # Use shared normalize_hash from ecf module
 _normalize_hash = normalize_hash
 
 
-from entity_core.crypto.identity import peer_id_from_identity_entity as _peer_id_from_identity_entity  # noqa: E402
+from entity_core.crypto.identity import (
+    peer_id_from_identity_entity as _peer_id_from_identity_entity,  # noqa: E402
+)
 
 
 @dataclass
@@ -870,23 +872,67 @@ def verify_capability_chain(
                     ),
                     chain_depth=depth,
                 )
+            # S-6/S-8: **expiry and not-yet-valid have their own codes.**
+            #
+            # Both answered `403 capability_denied`, which is the code of a
+            # SCOPE denial — so a holder could not tell *renew* from *ask for
+            # more*, and that is the whole defect S-6 names: *"an expired
+            # capability is `403 capability_denied`, the code of a scope
+            # denial, so a holder cannot tell renew from ask-for-more."* The
+            # remedies differ and the caller must be able to pick one: renew
+            # from whoever issued the expired link, or wait.
+            #
+            # go measured `authz.authz_expired_1` red here for exactly this
+            # (*"unchanged: `capability_denied`"*).
+            #
+            # An **empty interval** (`ttl_ms: 0`, CAP-6 rule 2) is neither:
+            # it is valid at no instant, so neither remedy applies and it
+            # keeps the generic denial.
+            if reason == "expired":
+                return DelegationResult(
+                    valid=False,
+                    error=f"Capability expired (depth {depth})",
+                    chain_depth=depth,
+                    error_code="capability_expired",
+                )
+            if reason == "not_yet_valid":
+                return DelegationResult(
+                    valid=False,
+                    error=f"Capability not yet valid (depth {depth})",
+                    chain_depth=depth,
+                    error_code="capability_not_yet_valid",
+                )
             return DelegationResult(
                 valid=False,
                 error=(
-                    f"Capability expired (depth {depth})"
-                    if reason == "expired"
-                    else f"Capability not yet valid (depth {depth})"
+                    f"Capability interval is empty — `start < end` fails "
+                    f"(depth {depth}); valid at no instant, so neither "
+                    f"renewing nor waiting is the remedy (CAP-6 rule 2)"
                 ),
                 chain_depth=depth,
             )
 
         if depth == last_index:
-            # Root level. M6 (PROPOSAL §4.3) — root granter must "be" the
-            # local peer: single-sig means literal identity match; multi-sig
-            # means local peer is in `signers` AND has signed.
+            # Root level. M6 — the root granter must "be" the local peer.
+            # Single-sig: literal identity match. Multi-granter: S-7 / §5.5 M6
+            # as revision 4 rewrites it — **`local_peer_id = audience`, and the
+            # local peer has signed.**
+            #
+            # ⚠ This read *"local peer is in `signers` AND has signed"*, which
+            # is landed §5.5 and is the exposure revision 4 closes: a K-of-N
+            # root minted for constituent A was honoured at constituent B,
+            # which never agreed to serve it. go measured both halves red here
+            # (`multisig.audience_other_constituent_rejected`,
+            # `audience_absent_rejected`) and recorded that neither was a
+            # defect under landed text.
+            #
+            # The two checks are **not** redundant. `audience` says which peer
+            # the group chose; *"and has signed"* says this peer took part.
+            # Keystone's C-2 is the row for dropping the second — a root
+            # naming the local peer as `audience` that the local peer never
+            # signed must be `403`, or a coordinator mints authority at a
+            # victim by naming it.
             if multi is not None:
-                # Multi-sig root: at least one signer must be the local peer
-                # AND must have a verified signature.
                 if find_signature_by_signer is None:
                     return DelegationResult(
                         valid=False,
@@ -895,6 +941,31 @@ def verify_capability_chain(
                         ),
                         chain_depth=depth,
                     )
+
+                # (1) `audience` is this peer. Peer-id to peer-id, byte
+                #     equality, no key lookup — the comparison discipline
+                #     0.8.3.21 left in place.
+                if multi.audience != local_peer_id:
+                    return DelegationResult(
+                        valid=False,
+                        error=(
+                            f"Multi-granter root is valid only at its "
+                            f"`audience`: audience={multi.audience}, "
+                            f"local={local_peer_id} (§5.5 M6, rev 4)"
+                        ),
+                        chain_depth=depth,
+                    )
+
+                # (2) `audience` is a member of `signers`. This is the
+                #     cross-representation comparison SA-PY-74 names: the
+                #     field is a peer-id and `signers` are identity hashes, so
+                #     membership needs every signer's identity entity
+                #     resolved. A signer that does not resolve cannot be the
+                #     audience *as far as this peer can tell*, so the loop
+                #     fails closed — and since (1) already pinned the audience
+                #     to the local peer, this is the same loop that answers
+                #     (3), run once.
+                local_is_a_signer = False
                 local_in_validated_signers = False
                 for candidate in multi.signers:
                     candidate_hash = _normalize_hash(candidate)
@@ -907,6 +978,7 @@ def verify_capability_chain(
                     candidate_peer_id = _peer_id_from_identity_entity(candidate_identity)
                     if candidate_peer_id != local_peer_id:
                         continue
+                    local_is_a_signer = True
                     sig = find_signature_by_signer(current_hash, candidate_hash) if current_hash else None
                     if sig is None:
                         continue
@@ -915,13 +987,24 @@ def verify_capability_chain(
                     ):
                         local_in_validated_signers = True
                         break
+                if not local_is_a_signer:
+                    return DelegationResult(
+                        valid=False,
+                        error=(
+                            f"Multi-granter `audience` {multi.audience} is not "
+                            "a member of `signers`; §3.6 (rev 4) requires it "
+                            "to be one"
+                        ),
+                        chain_depth=depth,
+                    )
+                # (3) And the local peer has signed.
                 if not local_in_validated_signers:
                     return DelegationResult(
                         valid=False,
                         error=(
-                            f"Multi-sig root not granted by local peer: "
-                            f"local peer must be in signers AND have signed "
-                            f"(local={local_peer_id})"
+                            f"Multi-granter root names this peer as `audience` "
+                            f"and this peer has not signed it "
+                            f"(local={local_peer_id}); §5.5 M6"
                         ),
                         chain_depth=depth,
                     )
@@ -1016,6 +1099,7 @@ def verify_capability_chain(
                 valid=False,
                 error=f"Caveat check failed: {caveat_result.error}",
                 chain_depth=depth,
+                error_code=caveat_result.error_code,
             )
 
     return DelegationResult(valid=True, chain_depth=last_index)
@@ -1202,7 +1286,6 @@ def grant_subset(
     from entity_core.capability.checking import (
         canonicalize,
         grant_readable,
-        matches_pattern,
     )
 
     # §5.6 `grant_subset` `[MUST]` (0.8.3.24) — readability is **PER GRANT
@@ -1519,7 +1602,7 @@ def scope_exclude_inherited(
     Returns:
         True if child scope inherits the parent exclude.
     """
-    from entity_core.capability.checking import canonicalize, matches_pattern
+    from entity_core.capability.checking import canonicalize
 
     if not child_scope.exclude:
         return False
@@ -1593,6 +1676,28 @@ class CaveatResult:
 
     valid: bool
     error: str | None = None
+    #: S-13: the code an unknown caveat key earns. `403 capability_denied` is
+    #: the same code a caveat this verifier *does* understand and that fails
+    #: produces, which is correct — from the caller's side both say *this
+    #: link does not authorize you*, and the distinction (*we could not read
+    #: your restriction*) is in the message, not in a new code the status set
+    #: does not have.
+    error_code: str | None = None
+
+
+#: The `delegation_caveats` keys this verifier enforces (§5.7). **S-13 reads
+#: this set as a whitelist**: a key inside the container that is not here is a
+#: restriction we cannot apply, so the link is denied.
+#:
+#: ⚠ Adding a key here is a claim that this verifier **enforces** it. A key
+#: added to stop a deny, without the check beside it, is the fail-open S-13
+#: closes, re-created by hand — which is why the set lives next to the
+#: function that reads it and not in a types module.
+KNOWN_DELEGATION_CAVEATS: frozenset[str] = frozenset({
+    "no_delegation",
+    "max_delegation_depth",
+    "max_delegation_ttl",
+})
 
 
 def check_caveats(
@@ -1650,18 +1755,85 @@ def check_caveats(
         child_expires = child_data.get("expires_at")
 
         if child_expires is None:
-            # Infinite lifetime exceeds any finite limit
+            # Under a `max_delegation_ttl` caveat specifically, a link with no
+            # `expires_at` is refused (S-8). Outside the caveat it is
+            # **accepted** — see the note at the end of this function.
             return CaveatResult(
                 valid=False,
                 error="Child has infinite TTL but parent limits delegation TTL",
             )
 
-        child_ttl = child_expires - child_created
+        # S-8: `child_ttl` is measured from `min(created_at, F + S)`, not from
+        # the `created_at` the DELEGATOR wrote.
+        #
+        # ⛔ **This was the defect S-8 names, verbatim.** §5.7's `child_ttl =
+        # expires_at − created_at` measures a delegated lifetime against a
+        # timestamp the delegate chooses, and nothing refused a future-dated
+        # one — so a delegate sets `created_at = expires_at −
+        # max_delegation_ttl` and gets **any lifetime it likes**. *"A bound is
+        # a bound only if the party it constrains cannot choose the clock it
+        # is measured on."*
+        #
+        # Clamping the measurement origin to `F + S` is what closes it: a
+        # future-dated `created_at` buys nothing, because the TTL is then
+        # measured from now (plus skew) rather than from the claim. The
+        # separate future-dating refusal in `validate_delegation` is the other
+        # half, and either alone leaves a gap — this one still measures a
+        # *slightly* future stamp correctly, and that one refuses it outright.
+        from entity_core.capability.temporal import DEFAULT_SKEW_MS
+
+        origin = min(child_created, now + DEFAULT_SKEW_MS)
+        child_ttl = child_expires - origin
         if child_ttl > max_ttl:
             return CaveatResult(
                 valid=False,
-                error=f"Child TTL {child_ttl}ms exceeds limit {max_ttl}ms",
+                error=(
+                    f"Child TTL {child_ttl}ms exceeds limit {max_ttl}ms "
+                    f"(measured from min(created_at, F+S) = {origin}, S-8)"
+                ),
             )
+
+    # ⭐ **S-13 — a restriction a verifier does not understand DENIES.**
+    #
+    # Every check above is keyed on a field name this implementation knows.
+    # Landed §5.7 said unknown `delegation_caveats` fields *"follow standard
+    # open type rules (§2.10): preserved on forwarding, **not enforced by
+    # peers that do not understand them**"* — so a delegator that wrote a
+    # restriction the root verifier does not implement had issued a link
+    # **wider than it wrote**, the narrowing silently collapsed at the
+    # verifier, and no test at the issuer could see it. go measured
+    # `security.restriction_unknown_caveat_denied` red here: *"admitted"*.
+    #
+    # MUST-ignore is the right rule for **extensibility** and the wrong rule
+    # for **restriction**, where skipping is widening. Macaroons fail an
+    # unrecognized caveat, Biscuit fails a check that does not pass, X.509
+    # rejects an unrecognized critical extension, JOSE has `crit`.
+    #
+    # The rule is keyed on the **container**, never on the field (S-13, rev 4
+    # L-17): a verifier cannot tell whether a field it does not know narrows
+    # authority, so `delegation_caveats` is declared restriction-bearing and
+    # **every key inside it is a restriction**. An allowance is never added
+    # inside it — only in a field of its own outside, where MUST-ignore still
+    # governs.
+    #
+    # Scope: an unknown `delegation_caveats` key denies the **whole link**
+    # (`403 capability_denied`), unlike an undeclared `constraints` key, which
+    # makes one grant entry unreadable and is skipped. The asymmetry is the
+    # spec's and it follows from what each container restricts: a caveat binds
+    # the link, an entry is one term of a union.
+    unknown = sorted(set(caveats) - KNOWN_DELEGATION_CAVEATS)
+    if unknown:
+        return CaveatResult(
+            valid=False,
+            error=(
+                f"delegation_caveats carries {len(unknown)} key(s) this "
+                f"verifier does not understand: {', '.join(unknown)}. A "
+                "restriction-bearing container is fail-closed when not "
+                "understood (S-13) — ignoring it would issue a link wider "
+                "than its delegator wrote"
+            ),
+            error_code="capability_denied",
+        )
 
     return CaveatResult(valid=True)
 
@@ -1718,6 +1890,7 @@ def validate_delegation(
         return DelegationResult(
             valid=False,
             error=f"Caveat check failed: {caveat_result.error}",
+            error_code=caveat_result.error_code,
         )
 
     return DelegationResult(valid=True)

@@ -13,8 +13,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 from entity_core.capability.grant import (
     Grant,
@@ -22,7 +23,6 @@ from entity_core.capability.grant import (
     create_default_handler_self_grant,
     create_full_access_grant,
 )
-from entity_core.capability.token import CapabilityToken
 
 if TYPE_CHECKING:
     from entity_core.handlers.registry import RegisteredHandler
@@ -34,9 +34,9 @@ from entity_core.handlers.connect import (
     IMPLEMENTED_CONNECT_OPERATIONS,
     ConnectError,
     ConnectState,
-    handle_connect_hello,
-    handle_connect_authenticate,
     _grants_fingerprint,
+    handle_connect_authenticate,
+    handle_connect_hello,
 )
 from entity_core.handlers.context import ExecuteResult, HandlerContext
 from entity_core.handlers.registry import HandlerRegistry
@@ -50,19 +50,19 @@ from entity_core.peer.session_entity import (
     read_minted_capability,
     write_session,
 )
+from entity_core.primitives import Uint
 from entity_core.protocol.bounds import (
-    Bounds,
     BUDGET_EXHAUSTED_CODE,
     BUDGET_EXHAUSTED_MESSAGE,
     TTL_EXHAUSTED_CODE,
     TTL_EXHAUSTED_MESSAGE,
+    Bounds,
 )
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import recv_envelope, send_envelope
-from entity_core.primitives import Uint
 from entity_core.protocol.messages import Execute, ExecuteResponse
-from entity_core.storage.content_store import ContentStore, NotifyingContentStore
+from entity_core.storage.content_store import NotifyingContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.types import register_types
@@ -166,7 +166,7 @@ class _DispatchDenied:
 
 def _pre_establishment_refusal(
     request_id: str, *, uri: str = "", local_peer_id: str = "",
-) -> "ExecuteResponse":
+) -> ExecuteResponse:
     """The §4.2 third-bullet refusal: a non-connect EXECUTE before the handshake.
 
     .. rubric:: Address before authentication (0.8.2.6 Q1)
@@ -298,7 +298,7 @@ def _forbidden_with_rejected_marker(
     request_id: str,
     message: str,
     rejected_marker_hash: bytes | None,
-) -> "ExecuteResponse":
+) -> ExecuteResponse:
     """Build a 403 response with the optional ``rejected_marker`` mirror.
 
     Per EXTENSION-CONTINUATION v1.20 §3.10.4 mirror-pointer SHOULD: when
@@ -321,7 +321,7 @@ def _permission_denied_with_rejected_marker(
     request_id: str,
     message: str,
     rejected_marker_hash: bytes | None,
-) -> "ExecuteResponse":
+) -> ExecuteResponse:
     """The same 403 shape for §6.8's **handler-grant** refusal.
 
     A second named function rather than a ``code=`` parameter on the one
@@ -342,8 +342,8 @@ def _permission_denied_with_rejected_marker(
 
 
 def _attach_rejected_marker(
-    response: "ExecuteResponse", rejected_marker_hash: bytes | None,
-) -> "ExecuteResponse":
+    response: ExecuteResponse, rejected_marker_hash: bytes | None,
+) -> ExecuteResponse:
     """Hang the §3.10.4 mirror pointer on a 403, whatever its code."""
     if rejected_marker_hash is not None and isinstance(response.result, dict):
         response.result["rejected_marker"] = rejected_marker_hash
@@ -432,7 +432,7 @@ _RESOLVER_CONFIG_PATH = "system/registry/resolver-config"
 
 
 def _install_peer_issued_registries(
-    peer: "Peer", registries: list[tuple[str, str]],
+    peer: Peer, registries: list[tuple[str, str]],
 ) -> None:
     """Pin peer-issued registries: the trust root **and** the §4 chain entry.
 
@@ -604,7 +604,7 @@ class PeerConnectionState:
     #: pool holds one outbound connection per peer, and an acceptor may hold
     #: several from the same peer at once.
     last_activity: float = 0.0
-    keepalive_task: "asyncio.Task[None] | None" = None
+    keepalive_task: asyncio.Task[None] | None = None
     # Ruling C (full tier): content hash of the `system/connection` entity
     # this connection's authenticate-complete wrote — the close-transition's
     # no-clobber token (a re-handshake's fresh `active` write must not be
@@ -689,7 +689,7 @@ class PeerConnectionState:
 REENTRY_REQUEST_TIMEOUT_SECONDS: float = 60.0
 
 
-def _wire_bounds_for_dispatch(bounds: "Bounds | None") -> "Bounds | None":
+def _wire_bounds_for_dispatch(bounds: Bounds | None) -> Bounds | None:
     """PROPOSAL-CONTINUATION-BOUNDS-PROPAGATION Delta 1 / §5 — which cross-peer
     dispatches carry ``system/bounds`` on the wire.
 
@@ -744,7 +744,7 @@ class ReentryChannel:
         capability: dict[str, Any] | None,
         capability_chain: list[dict[str, Any]] | None = None,
         resource_targets: list[str] | None = None,
-        bounds: "Bounds | None" = None,
+        bounds: Bounds | None = None,
         included: list[dict[str, Any]] | None = None,
     ) -> ExecuteResponse:
         """Send one authenticated EXECUTE over the inbound wire; await reply.
@@ -933,6 +933,25 @@ class Peer:
         # Server state
         peer._server = None
         peer._connections = set()
+
+        # S-9 — the two stores a peer key revocation needs.
+        #
+        # `revoked_key_cache` is the **bounded** third tier: revocations for
+        # keys with no authority here. It is consulted wherever the grow-only
+        # subtree is, so a floor-only key's revocation still refuses that
+        # key's `authenticate` while it is cached.
+        #
+        # `_live_sessions` exists only so that *"binding a revocation ends
+        # every session with that key"* (P-11) can be carried out. ⚠ Before
+        # this, nothing on the peer indexed live connections by remote
+        # identity: `_connections` is a set of asyncio **tasks**. A rule that
+        # says *"end every session with that key"* is unimplementable without
+        # that index, and the absence is invisible — the hook can be written,
+        # pass review, and end nothing.
+        from entity_core.capability.key_revocation import RevokedKeyCache
+
+        peer.revoked_key_cache = RevokedKeyCache()
+        peer._live_sessions: dict[int, tuple[Any, Any]] = {}
         # Per V7 v7.48 §4.8 (A.2): bounds concurrent inbound handler
         # tasks per peer process. The reader is never blocked by this
         # semaphore — only handler dispatch awaits a slot. A modest cap
@@ -994,8 +1013,8 @@ class Peer:
         # it are unaffected.
         from entity_core.protocol.durability import (
             DEFAULT_DURABILITY_POLICY,
-            DurabilityPolicy,
             LEVEL_STORED,
+            DurabilityPolicy,
         )
 
         if state.durability_policy is not None:
@@ -1045,7 +1064,6 @@ class Peer:
 
         # Process ManifestProvider protocols - decompose manifests into
         # interface + handler entities per PROPOSAL-HANDLER-NORMALIZATION
-        from entity_core.storage.emit import EmitContext
         for name, provider in manifest_providers:
             if not name:
                 logger.warning("ManifestProvider without name - skipping manifest registration")
@@ -1074,7 +1092,6 @@ class Peer:
         # Initialize extensions
         if state.extensions:
             from entity_core.peer.extensions import ExtensionContext
-            from entity_core.handlers.context import ExecuteResult
 
             # Create extension execute callback that uses a system grant
             async def extension_execute(
@@ -1179,7 +1196,8 @@ class Peer:
                 :attr:`HandlerContext.serve_bound` (0.8.3.2).
         """
         from entity_core.capability.grant_signing import (
-            build_signed_handler_grant, grant_signature_path,
+            build_signed_handler_grant,
+            grant_signature_path,
         )
         from entity_core.storage.emit import EmitContext
 
@@ -1311,7 +1329,9 @@ class Peer:
         on missing/invalid grant (rejection).
         """
         from entity_core.capability.grant_signing import (
-            GrantValidationError, grant_signature_path, verify_handler_grant,
+            GrantValidationError,
+            grant_signature_path,
+            verify_handler_grant,
         )
 
         grant_path = f"system/capability/grants/{handler_pattern}"
@@ -1457,7 +1477,7 @@ class Peer:
             segments = segments[:-1]
         return None
 
-    def _handler_for_tree_entity(self, handler_entity: "Entity", pattern: str):
+    def _handler_for_tree_entity(self, handler_entity: Entity, pattern: str):
         """Build a callable handler for a tree-resolved handler entity.
 
         - Entity-native (`expression_path` set) → wrapper from a registered
@@ -1882,9 +1902,9 @@ class Peer:
         base_url: str | None = None,
         url_path: str = "/entity",
         poll_prefix: str | None = None,
-        scope_predicate: "ScopePredicate | None" = None,  # noqa: F821
+        scope_predicate: ScopePredicate | None = None,  # noqa: F821
         poll_base_url: str | None = None,
-    ) -> "HttpServer":  # noqa: F821 (forward ref to avoid top-level import)
+    ) -> HttpServer:  # noqa: F821 (forward ref to avoid top-level import)
         """Bind a live HTTP listener (Chunk D — POST EXECUTE / EXECUTE-RESPONSE).
 
         Self-publishes a ``system/peer/transport/http`` profile entity at
@@ -1932,10 +1952,10 @@ class Peer:
         host: str = "127.0.0.1",
         port: int = 9201,
         *,
-        scope_predicate: "ScopePredicate",  # noqa: F821
+        scope_predicate: ScopePredicate,  # noqa: F821
         poll_prefix: str = "",
         poll_base_url: str | None = None,
-    ) -> "HttpServer":  # noqa: F821
+    ) -> HttpServer:  # noqa: F821
         """Bind a Chunk E serving listener on its OWN port (Posture 1).
 
         Per CHUNK-E-IMPL-PLAN §2 Posture 1 (RECOMMENDED): isolated port for
@@ -2046,9 +2066,9 @@ class Peer:
         *,
         dispatch_capability_entity: dict[str, Any] | None = None,
         dispatch_capability_chain: list[dict[str, Any]] | None = None,
-        bounds: "Bounds | None" = None,
+        bounds: Bounds | None = None,
         included: dict[bytes, dict[str, Any]] | None = None,
-        reentry: "ReentryChannel | None" = None,
+        reentry: ReentryChannel | None = None,
     ) -> ExecuteResult:
         """Execute an operation on a remote peer.
 
@@ -2525,7 +2545,6 @@ class Peer:
         Args:
             envelope: The received envelope with included entities.
         """
-        from entity_core.utils.path import invariant_signature_path
 
         # Build a hash → identity_data index from envelope.included.
         # Identities may also be in content store from earlier envelopes
@@ -2555,7 +2574,37 @@ class Peer:
         if not signature_entities:
             return
 
-        emit_ctx = EmitContext.bootstrap()
+        # ⭐ **S-10 — verify, THEN bind.** This loop bound first-writer-wins
+        # and verified nothing, so any peer that learned a target hash could
+        # plant junk at the genuine signer's slot (the path is constructible
+        # from a public `system/peer`) and the genuine signature arriving
+        # afterwards was logged as a `signature_path_conflict` and **dropped**.
+        # go measured it: `security.signature_junk_does_not_suppress_genuine`.
+        # Once statements count only when signed, suppressing a signed
+        # revocation revives what it revoked.
+        #
+        # The decision procedure now lives in
+        # `entity_core.protocol.signature_binding`: verified beats unverified,
+        # and a verified binding is never displaced. Expect this to go red on
+        # flows that previously "passed" — go's did, at four sites, each
+        # filing a signature under the wrong signer's pointer.
+        from entity_core.protocol.signature_binding import bind_verified_signature
+
+        def _identity_for(signer_hash: bytes) -> dict[str, Any] | None:
+            """Envelope `included` first, then the content store.
+
+            The envelope is preferred because a signature and the identity it
+            is by usually arrive together, and a store lookup would otherwise
+            resolve a *stale* key for a peer whose entity we already hold.
+            """
+            data = identity_index.get(signer_hash)
+            if data is not None:
+                return {"data": data}
+            stored = self.content_store.get(signer_hash)
+            if stored is not None and stored.type == "system/peer":
+                return {"data": stored.data}
+            return None
+
         for sig_entity in signature_entities:
             # Best-effort, per-signature: a malformed signature/identity entry
             # (an unexpected wire shape) is logged and skipped — it MUST NOT
@@ -2568,40 +2617,177 @@ class Peer:
                 if target is None or signer is None:
                     continue
 
-                # Recover signer_peer_id: prefer envelope.included identity
-                # entries, fall back to content store.
-                identity_data = identity_index.get(signer)
-                if identity_data is None:
-                    stored = self.content_store.get(signer)
-                    if stored is not None and stored.type == "system/peer":
-                        identity_data = stored.data
-                if identity_data is None:
+                identity = _identity_for(signer)
+                if identity is None:
                     continue
                 # v7.65 §2: peer_id no longer in entity data — derive from pubkey
                 from entity_core.crypto.identity import peer_id_from_identity_entity
-                signer_peer_id = peer_id_from_identity_entity({"data": identity_data})
+                signer_peer_id = peer_id_from_identity_entity(identity)
                 if not signer_peer_id:
                     continue
 
-                sig_hash = sig_entity.compute_hash()
-                path = invariant_signature_path(signer_peer_id, target)
-                full = self.emit_pathway.entity_tree.normalize_uri(path)
-                existing = self.emit_pathway.entity_tree.get(full)
-                if existing is not None:
-                    if existing != sig_hash:
-                        # Per SI-11 §5: spec says reject the envelope. We log
-                        # and skip — the downstream validator will surface
-                        # the signature mismatch and that translates into a
-                        # 4xx for the request being signed. Future: surface
-                        # at dispatcher with `signature_path_conflict`.
-                        logger.warning(
-                            "signature_path_conflict at %s (existing %s != %s)",
-                            path, existing.hex()[:16], sig_hash.hex()[:16],
-                        )
-                    continue  # idempotent (existing == sig_hash) or conflict
-                self.emit_pathway.emit_hash(path, sig_hash, emit_ctx)
+                outcome = bind_verified_signature(
+                    sig_entity,
+                    signer_peer_id,
+                    target,
+                    self.emit_pathway.entity_tree,
+                    self.content_store,
+                    _identity_for,
+                )
+                if not outcome.bound:
+                    logger.warning(
+                        "S-10 refused a signature binding at %s: %s",
+                        outcome.path, outcome.reason,
+                    )
             except Exception as e:
                 logger.warning("skipping malformed envelope signature: %s", e)
+
+        # S-9 — **a revocation is accepted from the `included` of ANY
+        # envelope, including one whose request is then refused.** Run after
+        # the signature bindings, because a revocation counts only when its
+        # signature does and the signature has to be resolvable.
+        self._ingest_peer_revocations(envelope, identity_index)
+
+    def _ingest_peer_revocations(
+        self,
+        envelope: Envelope,
+        identity_index: dict[bytes, dict[str, Any]],
+    ) -> None:
+        """S-9: accept carried `system/peer/revocation`s from any envelope.
+
+        Open acceptance is the design: the only party that can speak for a key
+        without a third party is the key, so a self-revocation can be carried
+        by anyone and forged by no one, and the owner of a *stolen* key must be
+        able to reach a peer that will not otherwise talk to it.
+
+        Retention is **not** open — see
+        :mod:`entity_core.capability.key_revocation`. A key with no authority
+        here goes in the bounded cache, because binding every accepted
+        revocation lets any identity grow this peer's permanent store: open a
+        session, revoke itself, repeat.
+        """
+        from entity_core.capability.key_revocation import (
+            PEER_REVOCATION_TYPE,
+            PEER_REVOCATIONS_ROOT,
+            verify_peer_revocation,
+        )
+
+        revocations = [
+            ent for ent in envelope.included
+            if ent.get("type") == PEER_REVOCATION_TYPE
+        ]
+        if not revocations:
+            return
+
+        def _identity_dict(signer_hash: bytes) -> dict[str, Any] | None:
+            data = identity_index.get(signer_hash)
+            if data is not None:
+                return {"type": "system/peer", "data": data}
+            stored = self.content_store.get(signer_hash)
+            if stored is not None and stored.type == "system/peer":
+                return stored.to_dict()
+            return None
+
+        emit_ctx = EmitContext.bootstrap()
+        for revocation in revocations:
+            try:
+                revocation_entity = Entity.from_dict(revocation)
+                revocation_hash = revocation_entity.compute_hash()
+                signature = envelope.find_signature_for_target(revocation_hash)
+                peer_hash = (revocation.get("data") or {}).get("peer")
+                identity = (
+                    _identity_dict(bytes(peer_hash))
+                    if isinstance(peer_hash, (bytes, bytearray)) and peer_hash
+                    else None
+                )
+                verified = verify_peer_revocation(revocation, signature, identity)
+                if verified is None:
+                    continue
+
+                if self._key_has_authority_here(verified):
+                    path = f"{PEER_REVOCATIONS_ROOT}/{verified.hex()}"
+                    if self.entity_tree.get(path) is None:
+                        self.emit_pathway.emit(path, revocation_entity, emit_ctx)
+                    self.revoked_key_cache.discard(verified)
+                else:
+                    self.revoked_key_cache.add(verified, revocation)
+                self._end_sessions_for_key(verified)
+            except Exception as e:
+                logger.warning("skipping malformed carried peer revocation: %s", e)
+
+    def _key_has_authority_here(self, peer_hash: bytes) -> bool:
+        """S-9's retention predicate: does this key hold authority at this peer?
+
+        ⚠ **Not *"is its `system/peer` in my content store"*.** Envelope
+        ingest stores every included identity, so that test lets any caller
+        make its own fresh key known and fill the grow-only subtree — the
+        reading revision 5 struck down (go `-07-c` §3.3; §11.2's ruling on
+        go's §3.5). Nor is it *"it holds a live session"* or *"it has a
+        record"*, both of which revision 4 allowed and which any identity
+        manufactures on demand.
+
+        What counts: a **policy entry**, a **deny entry**, or a **stored
+        capability link** it granted or holds. Each is something this peer's
+        operator or this peer's own grant decided.
+        """
+        from entity_core.capability.key_revocation import PEER_DENY_ROOT
+
+        hex_key = peer_hash.hex()
+        if self.entity_tree.get(f"{PEER_DENY_ROOT}/{hex_key}") is not None:
+            return True
+        if self.entity_tree.get(f"system/capability/policy/{hex_key}") is not None:
+            return True
+        # A stored capability link naming the key as granter or grantee. The
+        # scan is over bound grants only — the content store is deliberately
+        # not consulted, for the reason in the docstring.
+        for uri, cap_hash in self.entity_tree.all_bindings():
+            if "system/capability/grants/" not in uri:
+                continue
+            stored = self.content_store.get(cap_hash)
+            if stored is None or stored.type != "system/capability/token":
+                continue
+            # Named `key_field`, not `field`: `field` is `dataclasses.field`
+            # at module scope here, and shadowing it inside a loop is the
+            # shape that turns a later `field(default_factory=...)` in this
+            # function into a `TypeError` at import time.
+            for key_field in ("granter", "grantee"):
+                value = stored.data.get(key_field)
+                if isinstance(value, (bytes, bytearray)) and bytes(value) == peer_hash:
+                    return True
+        return False
+
+    def _end_sessions_for_key(self, peer_hash: bytes) -> None:
+        """S-9: *"binding a revocation … ends every session with that key."*
+
+        A key revoked mid-session must authenticate nothing more on that
+        session than on a new one (P-11), so the hook fires wherever a
+        revocation or an unbounded deny entry becomes known — **including a
+        deny entry the operator writes through `tree:put`**, which is why go
+        put it at its tree-bind choke point and not only at ingest
+        (go `-06-g` §2.4).
+        """
+        ended = 0
+        for key, (conn_state, writer) in list(self._live_sessions.items()):
+            session = getattr(conn_state, "session", None)
+            remote = getattr(session, "remote_identity_hash", None)
+            if not isinstance(remote, (bytes, bytearray)):
+                continue
+            if bytes(remote) != peer_hash:
+                continue
+            try:
+                # The session ends as a **truncation** from the peer's view
+                # (§4.0): there is no authenticated answer to give a key we
+                # no longer trust, so no `CLOSE` and no refusal frame.
+                writer.close()
+                ended += 1
+            except Exception:  # pragma: no cover - teardown is best effort
+                pass
+            self._live_sessions.pop(key, None)
+        if ended:
+            logger.info(
+                "S-9: ended %d session(s) for revoked key %s",
+                ended, peer_hash.hex()[:16],
+            )
 
     async def _handle_connection(
         self,
@@ -2628,6 +2814,10 @@ class Peer:
             self._connections.add(task)
 
         conn_state = PeerConnectionState()
+        # S-9: register the live connection so a peer-key revocation can end
+        # it. Keyed by `id(conn_state)` because two connections to the same
+        # remote are independent sessions (§4.2) and both must end.
+        self._live_sessions[id(conn_state)] = (conn_state, writer)
         # EXTENSION-NETWORK §6.7.1: the observed transport source, captured at
         # accept. Read here — not at dispatch — because it is a property of
         # the socket, and by the time a handler runs the peer must not have to
@@ -2973,6 +3163,40 @@ class Peer:
                 )
             if task:
                 self._connections.discard(task)
+            self._live_sessions.pop(id(conn_state), None)
+
+    def _declared_constraint_keys(self, handler_pattern: str) -> frozenset[str]:
+        """S-13: the `constraints` keys ``handler_pattern`` declares it enforces.
+
+        Read from the **stored `system/handler`**, as S-13 pins it — not from
+        the manifest. The manifest path is writable by anyone holding a
+        capability on it, so reading declarations there would let a caller
+        widen what a grant entry may carry by rebinding one entity.
+
+        Returns an **empty frozenset** for a handler that declares none, which
+        is deliberately a different value from ``None``: empty means *"this
+        handler enforces no constraint key, so any entry carrying one is
+        unreadable here"*, and `None` means *"declarations were never
+        resolved"* and skips the test entirely.
+        """
+        registered = self._resolve_handler(handler_pattern)
+        pattern = registered.pattern if registered is not None else handler_pattern
+        bound = self.entity_tree.get(pattern)
+        if isinstance(bound, (bytes, bytearray)) and bound:
+            stored = self.content_store.get(bytes(bound))
+            if stored is not None and stored.type == "system/handler":
+                declared = stored.data.get("constraint_keys")
+                if isinstance(declared, list):
+                    return frozenset(
+                        k for k in declared if isinstance(k, str)
+                    )
+        # A handler with no stored `system/handler` entity (the built-ins
+        # before `register` runs, and the bootstrap connect handler) declares
+        # nothing. Falling back to the in-process manifest would read a
+        # declaration the dispatcher is told not to trust; falling back to
+        # `None` would switch the check off for every built-in, which is the
+        # majority of this peer's surface.
+        return frozenset()
 
     def _inbound_sem(self) -> asyncio.Semaphore:
         """Lazy accessor for the per-peer inbound concurrency semaphore.
@@ -3885,7 +4109,7 @@ class Peer:
         if existing is not None and existing.conn_state is conn_state:
             self._inbound_reentry.pop(session.remote_peer_id, None)
 
-    def _inbound_for_reentry(self, peer_id: str) -> "ReentryChannel | None":
+    def _inbound_for_reentry(self, peer_id: str) -> ReentryChannel | None:
         """The accepted connection from ``peer_id``, if one is live."""
         channel = self._inbound_reentry.get(peer_id)
         if channel is None:
@@ -3942,7 +4166,7 @@ class Peer:
                 timeout=RECIPROCAL_GRANT_WAIT_SECONDS,
             )
             return True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.debug(
                 "[§6.5] reciprocal grant from %s not in hand within %ss — "
                 "originating fails closed",
@@ -4318,7 +4542,7 @@ class Peer:
 
     def set_grant_resolver(
         self,
-        resolver: "Callable[[str, bytes | None], list[Grant] | None] | None",
+        resolver: Callable[[str, bytes | None], list[Grant] | None] | None,
     ) -> None:
         """Install (or clear) the AUTHENTICATE-time grant resolver.
 
@@ -4343,7 +4567,7 @@ class Peer:
         caller_capability: dict[str, Any],
         *,
         target_peer: str,
-    ) -> "RegisteredHandler | _DispatchDenied":
+    ) -> RegisteredHandler | _DispatchDenied:
         """Resolve the handler for `path` (V7 §6.6) and check that
         `caller_capability` permits `operation` on the matched handler scope.
 
@@ -4372,6 +4596,10 @@ class Peer:
         if not check_handler_scope(
             caller_capability, registered.pattern, operation, self.peer_id,
             target_peer=target_peer,
+            # S-13: resolved, never `None`, at every dispatch site.
+            declared_constraint_keys=self._declared_constraint_keys(
+                registered.pattern,
+            ),
         ):
             return _DispatchDenied(
                 403,
@@ -4406,7 +4634,7 @@ class Peer:
         dispatch_capability_entity: dict[str, Any] | None,
         dispatch_capability_chain: list[dict[str, Any]] | None,
         included: dict[bytes, dict[str, Any]] | None = None,
-    ) -> "_DispatchDenied | None":
+    ) -> _DispatchDenied | None:
         """§1.4 PD-2 (0.8.2.19) — authorize a locally-originated sub-dispatch
         **before it leaves the peer**. Returns a denial, or None to proceed.
 
@@ -4551,6 +4779,7 @@ class Peer:
             caller_capability, handler_path, operation, self.peer_id,
             target_peer=target_peer,
             relax_peers=relax_peers,
+            declared_constraint_keys=self._declared_constraint_keys(handler_path),
         ):
             # Which dimension to name. `check_handler_scope` covers 1
             # (handlers), 2 (operations) and 4 (peers), so naming Dimension 4
@@ -4782,6 +5011,9 @@ class Peer:
 
         # Revocation, on the same terms the wire path uses (F2: a peer that
         # writes the marker on `revoke` and does not read it here fails open).
+        from entity_core.capability.key_revocation import (
+            default_key_revocation_check,
+        )
         from entity_core.capability.revocation import (
             DefaultRevocationContext,
             is_revoked,
@@ -4793,7 +5025,10 @@ class Peer:
                 entity_tree=self.entity_tree,
                 content_store=self.content_store,
                 included=bundle,
-                supports_revocation=True,
+                any_key_revoked=default_key_revocation_check(
+                    self.revoked_key_cache,
+                ),
+                revoked_key_cache=self.revoked_key_cache,
             ),
         ):
             logger.debug("[dispatch:outbound] presented capability is revoked")
@@ -4821,6 +5056,12 @@ class Peer:
         if not check_handler_scope(
             cap_data, handler_path, operation, target_peer,
             target_peer=target_peer,
+            # S-13 at the OUTBOUND gate too. This arm evaluates in the
+            # target's frame, and the declarations it reads are **this
+            # peer's** — which is the only set available and is stated as a
+            # limit rather than papered over: a target handler declaring a
+            # key we do not have is a key we cannot enforce either.
+            declared_constraint_keys=self._declared_constraint_keys(handler_path),
         ):
             return False
         if resource_targets and not check_resource_scope(
@@ -4851,7 +5092,7 @@ class Peer:
     def _bind_chain_rejected_marker(
         self,
         *,
-        bounds: "Bounds | None",
+        bounds: Bounds | None,
         request_id: str,
         message: str,
         requesting_peer_id: str | None,
@@ -4899,7 +5140,7 @@ class Peer:
 
     def _authorize_handler_grant(
         self, handler_pattern: str,
-    ) -> "tuple[dict[str, Any], bytes | None] | _DispatchDenied":
+    ) -> tuple[dict[str, Any], bytes | None] | _DispatchDenied:
         """Resolve and validate the handler's own grant (V7 §6.2 + spec-gap
         §S2 — granter must be local, signature must verify) and compute its
         content hash for history recording (W1/W6).
@@ -4925,7 +5166,7 @@ class Peer:
         seed_author_peer_id: str | None,
         seed_author_identity_hash: bytes | None,
         seed_included: dict[bytes, dict[str, Any]] | None = None,
-        reentry: "ReentryChannel | None" = None,
+        reentry: ReentryChannel | None = None,
     ) -> Callable[..., Any]:
         """Build the `_execute_dispatcher` closure handed to a HandlerContext.
 
@@ -5014,9 +5255,8 @@ class Peer:
 
         # V1: Validate dispatch path per R12
         # Canonicalize(normalize(uri)) then validate_absolute_path
+        from entity_core.capability.checking import canonicalize, extract_peer
         from entity_core.capability.checking import normalize as normalize_uri
-        from entity_core.capability.checking import canonicalize
-        from entity_core.capability.checking import extract_peer
         from entity_core.utils.path import extract_handler_path, validate_absolute_path
 
         # Canonicalize is a pure transform (§5.4); validate_absolute_path is the
@@ -5239,8 +5479,8 @@ class Peer:
         # Two-level verification
         # Step 1: Verify request integrity (signature, chain, grantee,
         # revocation — V7 §5.2 v7.63 Step 4 wired via revocation_ctx).
-        from entity_core.protocol.auth import verify_request_integrity
         from entity_core.capability.revocation import DefaultRevocationContext
+        from entity_core.protocol.auth import verify_request_integrity
 
         # Build the envelope-included map (by content_hash) so is_revoked
         # can walk chains whose intermediate caps haven't been persisted yet.
@@ -5250,11 +5490,21 @@ class Peer:
             if isinstance(h, bytes) and h:
                 included_by_hash[h] = ent
 
+        from entity_core.capability.key_revocation import (
+            default_key_revocation_check,
+        )
+
         revocation_ctx = DefaultRevocationContext(
             entity_tree=self.entity_tree,
             content_store=self.content_store,
             included=included_by_hash,
-            supports_revocation=True,
+            # S-7's `any_key_revoked`, with S-9's bounded cache behind it.
+            # The default on `DefaultRevocationContext` is fail-open by
+            # construction (a caller with no key store cannot answer), so
+            # every peer-side construction MUST pass this. `test_s7_every_
+            # link.py` asserts the peer's contexts carry it.
+            any_key_revoked=default_key_revocation_check(self.revoked_key_cache),
+            revoked_key_cache=self.revoked_key_cache,
         )
         verification = verify_request_integrity(
             envelope,
@@ -5315,6 +5565,55 @@ class Peer:
                 )
                 if isinstance(response.result, dict):
                     response.result["code"] = "capability_revoked"
+            elif verification.error_code in (
+                "capability_expired", "capability_not_yet_valid",
+            ):
+                # S-6/S-8: expiry and not-yet-valid get their **own** codes,
+                # both at 403. Both answered `capability_denied` — the code of
+                # a scope denial — so a holder could not tell *renew* from
+                # *ask for more*. §3.3's 403 paragraph gains both, and *"there
+                # is no separate `capability_expired` string"* is deleted.
+                #
+                # Still a chain-dispatch denial, so the WB-27 rejected marker
+                # fires exactly as for `capability_revoked`: the surfaced code
+                # differs, the disposition does not.
+                code = verification.error_code
+                logger.debug("[dispatch] -> response status=403 code=%s", code)
+                msg = verification.error or "Capability not valid at this time"
+                marker_hash = self._bind_chain_rejected_marker(
+                    bounds=bounds, request_id=request_id, message=msg,
+                    requesting_peer_id=(
+                        conn_state.session.remote_peer_id
+                        if conn_state.session else None
+                    ),
+                    attempted_uri=path,
+                )
+                response = _forbidden_with_rejected_marker(
+                    request_id, msg, marker_hash,
+                )
+                if isinstance(response.result, dict):
+                    response.result["code"] = code
+            elif verification.error_code == "peer_revoked":
+                # S-9: *"a request it authors is `403 peer_revoked`."* Not
+                # 401: the key authenticated fine — this peer has stopped
+                # trusting it, which is an authorization verdict. (`401
+                # peer_revoked` is the `authenticate` and `renew` arm, where
+                # there is no authorization question yet.)
+                logger.debug("[dispatch] -> response status=403 code=peer_revoked")
+                msg = verification.error or "Author's key is revoked"
+                marker_hash = self._bind_chain_rejected_marker(
+                    bounds=bounds, request_id=request_id, message=msg,
+                    requesting_peer_id=(
+                        conn_state.session.remote_peer_id
+                        if conn_state.session else None
+                    ),
+                    attempted_uri=path,
+                )
+                response = _forbidden_with_rejected_marker(
+                    request_id, msg, marker_hash,
+                )
+                if isinstance(response.result, dict):
+                    response.result["code"] = "peer_revoked"
             elif verification.error_code == "chain_depth_exceeded":
                 # V7 §4.10(b) (v7.75 resource-bounds floor): a capability
                 # chain deeper than the declared max_chain_depth is a
@@ -5575,7 +5874,18 @@ class Peer:
             from entity_core.utils.path import extract_handler_path
             inbox_path = extract_handler_path(inbox_path)
 
-            if not check_handler_scope(token_data, "system/inbox", deliver_to.operation, self.peer_id):
+            # S-13 here too. ⭐ **This site was missed on the first pass and
+            # `test_the_dispatcher_always_resolves_declarations` found it** —
+            # a one-line call on one line, which is exactly the shape a
+            # review of the three multi-line sites walks past. The counting
+            # gate is the point: *"we meant to pass it"* is what a `None`
+            # default erases.
+            if not check_handler_scope(
+                token_data, "system/inbox", deliver_to.operation, self.peer_id,
+                declared_constraint_keys=self._declared_constraint_keys(
+                    "system/inbox",
+                ),
+            ):
                 logger.warning("[dispatch] deliver_token doesn't authorize inbox handler")
                 logger.debug("[dispatch] -> response status=403 code=capability_denied")
                 msg = "deliver_token doesn't authorize inbox handler"
@@ -5854,7 +6164,7 @@ class Peer:
                 reason=durability_field.reason,
             )
 
-        def _honest(df: "DurabilityResult | None", status: int):
+        def _honest(df: DurabilityResult | None, status: int):
             """Never claim a durability not physically in place (§5 / §8
             invariant). A handler error / non-2xx means the synchronous
             store did not happen — downgrade an optimistic `applied` and
@@ -6035,7 +6345,7 @@ class Peer:
         dispatch_capability_entity: dict[str, Any] | None = None,
         dispatch_capability_chain: list[dict[str, Any]] | None = None,
         included: dict[bytes, dict[str, Any]] | None = None,
-        reentry: "ReentryChannel | None" = None,
+        reentry: ReentryChannel | None = None,
         reactive_trigger: bool = False,
     ) -> ExecuteResult:
         """Dispatch an internal execute request to handlers.

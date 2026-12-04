@@ -33,7 +33,6 @@ from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
-
 from entity_handlers.attestation import (
     ATTESTATION_TYPE,
     KIND_REVOCATION,
@@ -41,14 +40,9 @@ from entity_handlers.attestation import (
     make_attestation,
 )
 from entity_handlers.identity import (
-    ALL_MODES,
-    ZERO_HASH,
-    identity_confers_function,
-    CONTACTS_ROOT,
     FUNCTION_AGENT,
     FUNCTION_CONTROLLER,
     FUNCTION_IDENTIFIER,
-    IDENTITY_LIFECYCLE_KINDS,
     INTERNAL_ROOT,
     KIND_IDENTITY_CERT,
     KIND_RETIREMENT,
@@ -63,10 +57,12 @@ from entity_handlers.identity import (
     PUBLIC_ROOT,
     RELATIONSHIPS_ROOT,
     RESOLUTION_IDENTITY_RESOLVED,
+    ZERO_HASH,
     canonical_storage_path,
     cert_internal_path,
     cert_public_path,
     contacts_quorum_publish_path,
+    identity_confers_function,
     identity_handler,
     identity_topology_for,
     identity_verify_cert,
@@ -81,7 +77,6 @@ from entity_handlers.quorum import (
     quorum_entity_path,
     quorum_event_path,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1301,9 +1296,9 @@ class TestControllerEventsStream:
         the path unique by construction.
         """
         from entity_handlers.identity import (
+            EVENT_SUBKIND_RECOVERY_SIGNAL,
             EVENT_TYPE,
             EVENTS_ROOT,
-            EVENT_SUBKIND_RECOVERY_SIGNAL,
             HANDLER_ID_PUBLISH_ATTESTATION,
             _emit_controller_event,
         )
@@ -2085,13 +2080,32 @@ class TestEmbeddedResultShape:
             ctx.handler,
         ))
         assert revoke["status"] == 200, revoke
-        # Cap AND invariant-pointer signature MUST be unbound after cascade.
+        # ⛔ **Inverted by S-7/S-10.** This read *"cap AND invariant-pointer
+        # signature MUST be unbound after cascade"* — so the PI-13 cascade
+        # revoked by **unbinding only**, with no marker written anywhere. It
+        # is the identity half of the four unbind-only revocation flows
+        # `entity-core-go` warned about (`-06-g` §2.1), and with §5.1's path
+        # check deleted it is a **silent no-op**: every cascaded cap keeps
+        # authorizing while `revoke_attestation` answers `200`.
+        from entity_core.capability.revocation import REVOCATIONS_ROOT
+
         assert ctx.pathway.entity_tree.get(cap_full) is None, (
             "cap must be unbound by PI-13 cascade"
         )
-        assert ctx.pathway.entity_tree.get(inv_sig_full) is None, (
-            "cap signature at V7 invariant pointer must be unbound "
-            "alongside the cap"
+
+        # (1) The marker is what revokes it now. `cap_hash` was read above,
+        #     before the cascade — which is the only time it is readable.
+        assert ctx.pathway.entity_tree.get(
+            f"{REVOCATIONS_ROOT}/{cap_hash.hex()}",
+        ) is not None, (
+            "S-7: the PI-13 cascade must WRITE A MARKER — an unbind alone "
+            "revokes nothing once the path check is deleted"
+        )
+        # (2) The signature survives (S-10).
+        assert ctx.pathway.entity_tree.get(inv_sig_full) is not None, (
+            "S-10: a verified signature binding is never displaced; S-7: an "
+            "orphaned signature is harmless because a signature was never "
+            "authority"
         )
 
     def test_pi3_publish_unbind_retry_failure_emits_recovery_signal(self):

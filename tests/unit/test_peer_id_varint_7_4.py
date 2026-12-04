@@ -190,15 +190,53 @@ class TestMalformedVarints:
         with pytest.raises(ValueError):
             decode_peer_id("")
 
-    def test_a_non_minimal_varint_is_accepted_and_that_matches_go(self):
-        """⚠ A recorded divergence-avoidance, not an endorsement.
+    def test_a_non_minimal_varint_does_not_decode(self):
+        """Y-2 (post-`0.8.3.25`): one encoding per varint, MUST.
 
-        ``0x80 0x00`` is a non-minimal encoding of `0`. `entity-core-go`'s
-        `readVarintU8` accepts it and §7.4 does not name minimality among its
-        malformed cases, so refusing it here would make py reject a string go
-        admits. Routed as an observation.
+        ``0x80 0x00`` is a non-minimal encoding of `0`. This assertion was
+        **inverted** until Y-2: the decoder accepted it, deliberately and on
+        the record, because `entity-core-go`'s `readVarintU8` accepted it and
+        §7.4 did not name minimality among its malformed cases. Refusing it
+        unilaterally would have made py reject a string go admits, so we filed
+        the observation instead of settling it. Y-2 settles it for the cohort
+        and go fixed its own decoder in the same round.
+
+        ⚠ **The old assertion is why this test file is worth reading.** It was
+        a correct record of a divergence we chose not to create, and it passed
+        for a year while the fail-open it documented stayed live. A test that
+        pins the *behaviour we would rather not have* needs the filing id in
+        it, or the next reader cannot tell it from an endorsement.
         """
         peer_id = base58.b58encode(
             bytes([0x80, 0x00]) + bytes([0x00]) + bytes(32),
         ).decode("ascii")
-        assert decode_peer_id(peer_id) == (0, 0, bytes(32))
+        with pytest.raises(ValueError, match="non-minimal"):
+            decode_peer_id(peer_id)
+
+    def test_a_non_minimal_varint_in_the_hash_type_position_does_not_decode(self):
+        """Y-2 binds the SECOND varint too, which is a different code path.
+
+        ``_read_peer_id_varint`` is called twice and the minimality test lives
+        inside it, so both positions are covered by construction — but only an
+        assertion proves the second call is the same function.
+        """
+        peer_id = base58.b58encode(
+            bytes([0x00]) + bytes([0x80, 0x00]) + bytes(32),
+        ).decode("ascii")
+        with pytest.raises(ValueError, match="non-minimal"):
+            decode_peer_id(peer_id)
+
+    def test_a_non_minimal_varint_of_a_nonzero_value_does_not_decode(self):
+        """``0x81 0x00`` carries 1, which ``0x01`` already carried.
+
+        The test is on the terminating byte, not on the value, which is what
+        makes it one line. A rule written as *"refuse a value a shorter
+        encoding carries"* needs a re-encode-and-compare; the normative
+        wording (*"a varint of more than one byte whose final byte is
+        `0x00`"*) is the same predicate without the arithmetic.
+        """
+        peer_id = base58.b58encode(
+            bytes([0x81, 0x00]) + bytes([0x00]) + bytes(32),
+        ).decode("ascii")
+        with pytest.raises(ValueError, match="non-minimal"):
+            decode_peer_id(peer_id)

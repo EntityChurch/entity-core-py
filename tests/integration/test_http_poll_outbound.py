@@ -11,8 +11,6 @@ unbound trie nodes are answerable (the §1.1 walk needs them).
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
 from entity_core.crypto.identity import Keypair
@@ -102,11 +100,26 @@ async def test_unsigned_root_rejected():
     kp = Keypair.generate()
     peer = PeerBuilder().with_keypair(kp).with_all_handlers().build()
     peer.publish_root()
-    # Remove the signature pointer so the consumer can't verify the root.
     pr_hash = peer.entity_tree.get("system/peer/published-root")
     from entity_core.peer.published_root import published_root_signature_path
 
-    peer.entity_tree.remove(published_root_signature_path(bytes(pr_hash)))
+    # The fixture needs a published root whose signature pointer is absent.
+    # It used `entity_tree.remove(...)`, and S-7's grow-only reservation now
+    # refuses that: a signature slot is one of the reserved subtrees, because
+    # S-10's *"a verified binding is never displaced"* is the same rule.
+    #
+    # ⭐ **The refusal is the reservation working, and the fixture is the
+    # reason the escape hatch is explicit.** The state under test — *"a root
+    # served with no locatable signature"* — is one a **conformant peer
+    # cannot reach by any operation**, which is exactly why the consumer-side
+    # fail-closed matters: it is reachable by a corrupted store or a hostile
+    # server, not by `publish_root`. Fabricating it through the private map
+    # says that out loud; routing it through a public unbind would have made
+    # the reservation look negotiable.
+    sig_uri = peer.entity_tree.normalize_uri(
+        published_root_signature_path(bytes(pr_hash)),
+    )
+    peer.entity_tree._tree.pop(sig_uri, None)
     scope = closure_scope_for_published_root(peer.entity_tree, peer.content_store)
     server = await peer.start_http_poll("127.0.0.1", 0, scope_predicate=scope, poll_prefix="")
     try:

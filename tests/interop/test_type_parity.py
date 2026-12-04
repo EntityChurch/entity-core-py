@@ -14,8 +14,6 @@ import pytest
 
 from entity_cli.main import (
     CORE_TYPE_PATHS,
-    TypeComparisonResult,
-    compare_type_data,
     compare_types_with_peer,
     fetch_remote_type,
 )
@@ -30,13 +28,19 @@ PEER_PORT = int(os.environ.get("INTEROP_PEER_PORT", "9000"))
 
 
 async def check_peer_available() -> bool:
-    """Is a real entity peer answering at PEER_HOST:PEER_PORT?
+    """Is a peer that **serves the type surface** answering at PEER_HOST:PORT?
 
-    Handshake, not socket — see `peer_liveness`.
+    Handshake, not socket — and, since 2026-10-07, `type:get` and not just the
+    handshake. An `entity-avalonia` browser peer held 9000, completed the
+    handshake, reported a `peer_id` and served no types, so this suite did not
+    skip and reported *"Remote missing type"* for all 23 core types: two red
+    rows in a clean tree that read as a cohort type-census divergence. **A
+    parity suite's skip guard probes the surface it is about to compare** —
+    see `peer_liveness`.
     """
     from tests.interop import peer_liveness
 
-    return await peer_liveness.peer_available(PEER_HOST, PEER_PORT)
+    return await peer_liveness.peer_serves_core_types(PEER_HOST, PEER_PORT)
 
 
 @pytest.fixture
@@ -45,7 +49,7 @@ async def peer_connection():
     from tests.interop import peer_liveness
 
     if not await check_peer_available():
-        pytest.skip(peer_liveness.skip_reason(PEER_HOST, PEER_PORT))
+        pytest.skip(peer_liveness.skip_reason_core_types(PEER_HOST, PEER_PORT))
 
     keypair = Keypair.generate()
     conn = await Connection.connect(PEER_HOST, PEER_PORT, keypair)

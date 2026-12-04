@@ -42,8 +42,10 @@ validate attestations as caps).
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
+from entity_core.capability.revocation import write_revocation_marker
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.auth import (
     create_identity_entity,
@@ -52,12 +54,22 @@ from entity_core.protocol.auth import (
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.path import invariant_signature_path
-
 from entity_handlers._common import (
     error_response as _error,
+)
+from entity_handlers._common import (
     normalize_hash as _normalize_hash,
+)
+from entity_handlers._common import (
+    now_ms as _now_ms,
+)
+from entity_handlers._common import (
     ok_response as _ok,
+)
+from entity_handlers._common import (
     params_data as _params_data,
+)
+from entity_handlers._common import (
     resource_target as _resource_target,
 )
 from entity_handlers.attestation import (
@@ -75,18 +87,13 @@ from entity_handlers.attestation import (
 )
 from entity_handlers.quorum import (
     KIND_QUORUM_PUBLISH,
-    QUORUM_TYPE,
     QuorumResolverUnavailable,
     current_signer_set,
-    encode_hash_segment as _qhex,
     get_quorum_extension,
     is_quorum_id,
     process_quorum_attestation,
-    quorum_entity_path,
-    quorum_event_path,
     verify_k_of_n_signatures,
 )
-
 
 # ---------------------------------------------------------------------------
 # Constants (per §3, §4, §5)
@@ -609,7 +616,7 @@ def identity_is_quorum_link(att: Entity, ctx: HandlerContext) -> bool:
 
 def _identity_find_authorizing(
     peer_hash: bytes, ctx: HandlerContext,
-) -> "Entity | None":
+) -> Entity | None:
     """Identity-specific chain-walk hook (per §5.1 "Multi-context peers
     note"): find the live identity-cert attesting `peer_hash`, filtering
     by `kind == identity-cert` and skipping the substrate's single-sig
@@ -1166,12 +1173,25 @@ def _revoke_local_peer_to_controller_cap(
     *,
     operation: str = _OP_PROCESS_ATTESTATION,
 ) -> bool:
-    """Unbind the cap and its V7 invariant-pointer signature.
+    """Revoke the cap: unbind its path and **write its marker** (S-7).
 
-    Per EXTENSION-IDENTITY v3.6 (I-7): the signature lives at
-    `/{local_peer_id}/system/signature/{cap_hash_hex}`, not at the
-    v3.5 sibling `{cap_path}/signature`. Defensive: also unbind any
-    legacy sibling-path signature so pre-v3.6 binding state cleans up.
+    ⭐ This was *"unbind the cap and its V7 invariant-pointer signature"*,
+    with no marker write anywhere — the identity half of the four unbind-only
+    revocation flows `entity-core-go` warned about (`-06-g` §2.1). With
+    §5.1's path check deleted (S-7), an unbind-only revocation is a **silent
+    no-op**: the cap keeps authorizing and the operation answers `200`.
+
+    Two changes, both S-7/S-10:
+
+    * a `system/capability/revocation` marker is written for the cap hash —
+      that is now the only thing a verifier reads;
+    * the invariant-pointer signature is **not** deleted. S-10: *"a verified
+      binding is never displaced"*; S-7: *"a signature is not authority
+      (markers are). An orphaned signature is harmless."*
+
+    The legacy v3.5 sibling sweep stays: `{cap_path}/signature` is not an
+    invariant pointer and not under the reservation, so cleaning up pre-v3.6
+    state is still ordinary hygiene.
     """
     storage_path = _local_peer_to_controller_cap_path(controller_hash)
     pathway = ctx.emit_pathway
@@ -1179,16 +1199,15 @@ def _revoke_local_peer_to_controller_cap(
     cap_hash = pathway.entity_tree.get(full)
     found = cap_hash is not None
     emit_ctx = EmitContext.from_handler_grant(ctx, operation)
-    if found:
-        # V7 invariant pointer (v3.6) — resolve granter_peer_id from the
-        # local keypair (this peer was the granter).
-        local_peer_id = ctx.keypair.peer_id if ctx.keypair else None
-        if local_peer_id and cap_hash is not None:
-            inv_sig_path = invariant_signature_path(local_peer_id, cap_hash)
-            inv_sig_full = pathway.entity_tree.normalize_uri(inv_sig_path)
-            if pathway.entity_tree.get(inv_sig_full) is not None:
-                pathway.delete(inv_sig_path, emit_ctx)
+    if found and cap_hash is not None:
         pathway.delete(storage_path, emit_ctx)
+        write_revocation_marker(
+            pathway,
+            cap_hash,
+            emit_ctx=emit_ctx,
+            revoked_at=_now_ms(),
+            content_store=pathway.content_store,
+        )
     # Legacy v3.5 sibling cleanup (no-op if the sibling was never written).
     legacy_sig_path = f"{storage_path}/signature"
     legacy_sig_full = pathway.entity_tree.normalize_uri(legacy_sig_path)
@@ -1212,12 +1231,11 @@ def _cascade_revoke_caps_for_grantee(
     """V7 PI-13 (Rev 3) — cascade cap cleanup on revocation.
 
     Walks `system/capability/grants/identity/peer-to-controller/*`, reads
-    each cap entity's `grantee`, and unbinds caps whose grantee matches the
-    revoked controller's `attested`. Per EXTENSION-IDENTITY v3.6 (I-7) the
-    cap signature lives at the V7 invariant pointer
-    `/{local_peer_id}/system/signature/{cap_hash_hex}` and is unbound
-    alongside the cap entity; the v3.5 sibling `{cap_path}/signature` is
-    swept defensively in case legacy state exists.
+    each cap entity's `grantee`, and **revokes** caps whose grantee matches
+    the revoked controller's `attested`: the path is unbound and a
+    `system/capability/revocation` marker is written (S-7). The invariant
+    pointer's signature is left alone (S-10). The v3.5 sibling
+    `{cap_path}/signature` is still swept, as ordinary legacy hygiene.
 
     Returns (unbound_cap_hashes, errors). On any per-cap failure the cascade
     continues for the rest (PI-5 handler-failure-isolation); after the walk
@@ -1256,16 +1274,17 @@ def _cascade_revoke_caps_for_grantee(
             _PEER_TO_CONTROLLER_PREFIX + rest
         )
         try:
-            # V7 invariant-pointer signature path (v3.6, I-7). Compute
-            # BEFORE deleting the cap so we still have cap_hash for the
-            # hex segment.
-            local_peer_id = ctx.keypair.peer_id if ctx.keypair else None
-            if local_peer_id:
-                inv_sig_path = invariant_signature_path(local_peer_id, cap_hash)
-                inv_sig_full = pathway.entity_tree.normalize_uri(inv_sig_path)
-                if pathway.entity_tree.get(inv_sig_full) is not None:
-                    pathway.delete(inv_sig_path, emit_ctx)
+            # S-7: unbind the index, then write the marker that revokes it.
+            # The invariant-pointer signature deletion that used to be here
+            # is removed (S-10) — see `_revoke_local_peer_to_controller_cap`.
             pathway.delete(cap_storage_path, emit_ctx)
+            write_revocation_marker(
+                pathway,
+                cap_hash,
+                emit_ctx=emit_ctx,
+                revoked_at=_now_ms(),
+                content_store=pathway.content_store,
+            )
             # Defensive legacy sweep — v3.5 sibling sigs.
             legacy_sig_path = f"{cap_storage_path}/signature"
             legacy_sig_full = pathway.entity_tree.normalize_uri(legacy_sig_path)
@@ -1343,7 +1362,7 @@ def _reconcile_stale_peer_to_controller_caps(
 
 def _make_identity_resolved_resolver(
     ctx_template: HandlerContext,
-) -> Callable[..., "bytes | None"]:
+) -> Callable[..., bytes | None]:
     """Returns a closure suitable for QuorumExtension.register_resolver.
 
     Per QUORUM §5.2 v1.1 (SI-16): the resolver receives `(signer_ref,
@@ -1783,7 +1802,6 @@ async def _handle_attestation_write(
     flat top-level fields `{attesting, attested, properties, supersedes?,
     not_before?, expires_at?}`. There is no envelope-wrapped
     `{attestation: <entity>}` form."""
-    from entity_handlers.attestation import make_attestation  # avoid cycle
 
     # Per IDENTITY §6.2 v3.3 / SI-11: ingest signatures from envelope.included
     # before validation runs. Path conflicts are reported as 400.
@@ -2009,7 +2027,7 @@ async def handle_revoke_attestation(
       wire form per EXTENSION-ATTESTATION §6.3).
     - `ctx.resource_targets[0]` or `params.path`: the canonical storage
       path (Python-internal convenience)."""
-    from entity_handlers.attestation import KIND_REVOCATION, make_attestation
+    from entity_handlers.attestation import KIND_REVOCATION
 
     data = _params_data(params)
     reason = data.get("reason")

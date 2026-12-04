@@ -33,7 +33,8 @@ v7.18 Changes:
 from __future__ import annotations
 
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from entity_core.capability.temporal import temporal_validity
 from entity_core.capability.token import CapabilityScope, get_scope
@@ -832,6 +833,46 @@ def grant_allows_peer(
     return matches_id_scope(peers_scope, target_peer)
 
 
+#: ``None`` means *"the caller has not resolved the target handler's
+#: declarations"*, and the S-13 constraint-key test is then **skipped**.
+#:
+#: ⚠ That is a bounded fail-open and it needs its enforcement point named.
+#: The dispatcher MUST resolve the set and pass it — an empty
+#: ``frozenset()`` when the handler declares none, which is a *different*
+#: value from ``None`` and makes every entry carrying a constraint key
+#: unreadable there. `test_s13_restrictions_fail_closed.py` greps the
+#: dispatch call sites for a non-``None`` argument, because *"we meant to
+#: pass it"* is exactly what a default like this erases.
+#:
+#: The sentinel exists because `check_handler_scope` has seven callers and
+#: several (registry, compute, inbox) authorize against their **own** pattern
+#: from inside a handler that already knows its own declarations; forcing
+#: them through a resolver they do not have would be a wider change than the
+#: item, and a `None` they pass deliberately is visible in the diff.
+UNRESOLVED_CONSTRAINT_KEYS: None = None
+
+
+def _entry_has_undeclared_constraint(
+    grant: dict[str, Any],
+    declared_constraint_keys: frozenset[str] | None,
+) -> bool:
+    """S-13: is this grant entry unenforceable at the target handler?
+
+    One function so the three authorization algorithms that must apply it
+    (`check_handler_scope`, `check_path_permission`, `grant_subset`) cannot
+    drift — the five-copies-of-one-predicate shape this repo keeps finding.
+
+    ``None`` declarations skip the test; see
+    :data:`UNRESOLVED_CONSTRAINT_KEYS`.
+    """
+    if declared_constraint_keys is None:
+        return False
+    constraints = grant.get("constraints")
+    if not isinstance(constraints, dict) or not constraints:
+        return False
+    return bool(set(constraints) - declared_constraint_keys)
+
+
 def check_handler_scope(
     capability_data: dict[str, Any],
     handler_pattern: str,
@@ -840,6 +881,7 @@ def check_handler_scope(
     now: int | None = None,
     target_peer: str | None = None,
     relax_peers: bool = False,
+    declared_constraint_keys: frozenset[str] | None = UNRESOLVED_CONSTRAINT_KEYS,
 ) -> bool:
     """Check if capability grants operation on handler scope.
 
@@ -894,6 +936,32 @@ def check_handler_scope(
     # :func:`grant_readable` for why a matcher-level test cannot see the hole
     # it closes.
     for grant in readable_grants(capability_data):
+        # ⭐ **S-13 — a `constraints` key the target handler does not declare
+        # makes that grant ENTRY unreadable for that handler.**
+        #
+        # `check_permission` skips it and tries the next entry, *"as it
+        # already does for an entry that fails `grant_readable`"*. That is
+        # the shape, and it took a correction to get there: go read §5.7 as
+        # denying the whole request on a matching undeclared constraint, and
+        # revision 4 **did not take it** — *"the entry is skipped and the
+        # next one tried. Grant entries are a union."*
+        #
+        # The asymmetry with `delegation_caveats` (which denies the whole
+        # LINK) follows from what each container restricts: a caveat binds
+        # the link, an entry is one term of a union. An entry that cannot be
+        # enforced contributes nothing and **takes nothing from its
+        # siblings** — so an entry with `handlers: ["*"]` and a
+        # handler-specific key is usable only at handlers declaring that key,
+        # and grant authors write one entry per handler. That is intended.
+        #
+        # go measured both rows here: `restriction_undeclared_constraint_
+        # denied` red (*"lone undeclared entry admitted `200`"*) and
+        # `_entry_skipped` passing **for the wrong reason** — we ignored
+        # constraints entirely, so the pair was admitted either way. A row
+        # that passes because the mechanism is absent is not evidence of it.
+        if _entry_has_undeclared_constraint(grant, declared_constraint_keys):
+            continue
+
         # V6.0: operations is now a CapabilityScope
         operations_scope = get_scope(grant, "operations")
         if not matches_id_scope(operations_scope, operation):

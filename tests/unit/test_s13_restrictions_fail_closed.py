@@ -1,0 +1,329 @@
+"""S-13 — a restriction a verifier does not understand denies. K-29.
+
+> *"MUST-ignore is the right rule for **extensibility** — an unknown field
+> that a reader skips costs nothing — and the wrong rule for **restriction**,
+> where skipping is widening."*
+
+Two containers, **two different scopes**, and the asymmetry is the item's:
+
+* an unknown `delegation_caveats` key denies the **whole link**
+  (`403 capability_denied`);
+* a `constraints` key the target handler does not declare makes that **grant
+  entry** unreadable, and `check_permission` skips it and tries the next.
+
+It follows from what each container restricts. A caveat binds the link; a
+grant entry is one term of a **union**, so *"an entry that cannot be enforced
+contributes nothing, and takes nothing from its siblings"*. go read §5.7 as
+denying the whole request on a matching undeclared constraint and revision 4
+**did not take it**.
+
+.. rubric:: Two of go's three "passing" rows were passing for the wrong reason
+
+`restriction_undeclared_constraint_entry_skipped` passed at both ground-up
+seats *"because you ignore constraints, so the pair is admitted for the wrong
+reason"*. A row that passes because the mechanism is **absent** is not
+evidence of the mechanism, and each such row is built to pair with one that
+is red. That is why every row below has a positive control beside it.
+"""
+
+from __future__ import annotations
+
+import inspect
+
+from entity_core.capability.checking import check_handler_scope
+from entity_core.capability.delegation import (
+    KNOWN_DELEGATION_CAVEATS,
+    check_caveats,
+)
+
+# ---------------------------------------------------------------------------
+# `delegation_caveats` — denies the LINK
+# ---------------------------------------------------------------------------
+
+
+def _parent(caveats: dict) -> dict:
+    return {"data": {"delegation_caveats": caveats}}
+
+
+def _child(**data) -> dict:
+    return {"data": {"created_at": 1_000, **data}}
+
+
+def test_an_unknown_caveat_key_denies_the_link():
+    """`security.restriction_unknown_caveat_denied` — *"admitted"* here.
+
+    A delegator that writes a restriction the root verifier does not
+    implement has issued a link **wider than it wrote**, and no test at the
+    issuer can see it: the issuer's own peer understands the key.
+    """
+    result = check_caveats(
+        _parent({"max_geofence_radius_km": 5}), _child(), 0, 1_000,
+    )
+    assert not result.valid
+    assert "does not understand" in (result.error or "")
+    assert result.error_code == "capability_denied"
+
+
+def test_a_known_caveat_that_passes_still_admits():
+    """The positive control. A deny-everything implementation passes the row
+    above; this is what tells the two apart."""
+    result = check_caveats(
+        _parent({"max_delegation_depth": 5}), _child(), 0, 1_000,
+    )
+    assert result.valid, result.error
+
+
+def test_a_known_caveat_that_fails_still_fails_for_its_own_reason():
+    """And the refusal must stay attributable: *"depth exceeds limit"*, not
+    *"we could not read your restriction"*."""
+    result = check_caveats(
+        _parent({"max_delegation_depth": 1}), _child(), 3, 1_000,
+    )
+    assert not result.valid
+    assert "depth" in (result.error or "").lower()
+
+
+def test_an_unknown_key_beside_known_ones_still_denies():
+    """A link whose caveats are *mostly* understood is not mostly enforced.
+
+    This is the shape a real delegator produces — it narrows on three axes,
+    two of which this verifier implements — and the tempting reading is
+    *"apply what you know"*. That is the widening.
+    """
+    result = check_caveats(
+        _parent({
+            "no_delegation": False,
+            "max_delegation_depth": 9,
+            "max_rate_per_minute": 10,
+        }),
+        _child(), 0, 1_000,
+    )
+    assert not result.valid
+    assert "max_rate_per_minute" in (result.error or "")
+
+
+def test_the_known_set_is_exactly_what_this_verifier_enforces():
+    """The set is a whitelist, so adding to it is a claim.
+
+    This row is the reason the set sits next to the function that reads it:
+    a key added to stop a deny, without the check beside it, is the fail-open
+    S-13 closes, re-created by hand. Each name below must appear in
+    `check_caveats`'s body.
+    """
+    body = inspect.getsource(check_caveats)
+    for key in KNOWN_DELEGATION_CAVEATS:
+        assert f'"{key}"' in body or f"'{key}'" in body, (
+            f"`{key}` is declared known and `check_caveats` never reads it — "
+            "a declaration with no check is the widening S-13 closes"
+        )
+
+
+# ---------------------------------------------------------------------------
+# `constraints` — skips the ENTRY
+# ---------------------------------------------------------------------------
+
+
+def _grant(constraints: dict | None = None, *, ops: list[str] | None = None) -> dict:
+    grant: dict = {
+        "handlers": {"include": ["*"]},
+        "resources": {"include": ["*"]},
+        "operations": {"include": ops or ["read"]},
+    }
+    if constraints is not None:
+        grant["constraints"] = constraints
+    return grant
+
+
+def _cap(*grants: dict) -> dict:
+    return {"grants": list(grants), "created_at": 1_000}
+
+
+LOCAL = "2KANcoiXUWmdEwiNVedVQJoPBoctxjhobYyyfu1JFhBofg"
+
+
+def test_a_lone_entry_with_an_undeclared_constraint_authorizes_nothing():
+    """`security.restriction_undeclared_constraint_denied` — admitted `200`.
+
+    With one entry and nothing to fall through to, skipping the entry leaves
+    no entry that authorizes, so the request is refused.
+    """
+    cap = _cap(_grant({"type_scope": ["system/*"]}))
+    assert check_handler_scope(
+        cap, "system/tree", "read", LOCAL,
+        declared_constraint_keys=frozenset(),
+    ) is False
+
+
+def test_the_same_entry_authorizes_where_the_key_is_declared():
+    """The positive control, and it is the whole mechanism: *"an entry with
+    `handlers: ["*"]` and a handler-specific key is usable only at handlers
+    that declare that key. That is intended."*"""
+    cap = _cap(_grant({"type_scope": ["system/*"]}))
+    assert check_handler_scope(
+        cap, "system/query", "read", LOCAL,
+        declared_constraint_keys=frozenset({"type_scope"}),
+    ) is True
+
+
+def test_a_sibling_entry_still_authorizes_the_request():
+    """`restriction_undeclared_constraint_entry_skipped` — the row that was
+    passing for the wrong reason.
+
+    Grant entries are a **union**. The unenforceable entry contributes
+    nothing and must take nothing from its sibling. go's deny-on-match
+    reading would refuse this, and revision 4 moved it to skip.
+    """
+    cap = _cap(
+        _grant({"type_scope": ["system/*"]}),
+        _grant(),
+    )
+    assert check_handler_scope(
+        cap, "system/tree", "read", LOCAL,
+        declared_constraint_keys=frozenset(),
+    ) is True
+
+
+def test_an_entry_whose_keys_are_all_declared_is_not_skipped():
+    cap = _cap(_grant({"type_scope": ["x"], "max_results": 5}))
+    assert check_handler_scope(
+        cap, "system/query", "read", LOCAL,
+        declared_constraint_keys=frozenset({"type_scope", "max_results"}),
+    ) is True
+
+
+def test_one_undeclared_key_among_declared_ones_skips_the_entry():
+    """Partially-enforceable is not enforceable. Same reasoning as the caveat
+    row: applying the subset you understand is the widening."""
+    cap = _cap(_grant({"type_scope": ["x"], "max_geofence": 1}))
+    assert check_handler_scope(
+        cap, "system/query", "read", LOCAL,
+        declared_constraint_keys=frozenset({"type_scope", "max_results"}),
+    ) is False
+
+
+def test_an_empty_constraints_map_is_not_a_restriction():
+    """`constraints: {}` narrows nothing, so there is nothing to fail closed
+    on. Treating it as unenforceable would refuse a grant that says *"no
+    constraints"* the long way."""
+    cap = _cap(_grant({}))
+    assert check_handler_scope(
+        cap, "system/tree", "read", LOCAL,
+        declared_constraint_keys=frozenset(),
+    ) is True
+
+
+def test_unresolved_declarations_skip_the_test_and_say_so():
+    """`None` ≠ empty frozenset, and the difference is the bounded fail-open.
+
+    `None` means *the caller never resolved declarations*; empty means *this
+    handler declares none*. Collapsing them either breaks every non-dispatch
+    caller or switches the check off at the dispatcher, and the gate below is
+    what stops the second.
+    """
+    cap = _cap(_grant({"type_scope": ["system/*"]}))
+    assert check_handler_scope(
+        cap, "system/tree", "read", LOCAL, declared_constraint_keys=None,
+    ) is True
+
+
+def test_the_dispatcher_always_resolves_declarations():
+    """The enforcement point for the `None` default.
+
+    Every `check_handler_scope` call in `peer.py` — the dispatch sites — must
+    pass `declared_constraint_keys`. *"We meant to pass it"* is exactly what
+    a default like this erases, so it is counted rather than reviewed.
+    """
+    from entity_core.peer import peer as peer_module
+
+    source = inspect.getsource(peer_module)
+    calls = source.count("check_handler_scope(")
+    passed = source.count("declared_constraint_keys=")
+    assert calls == passed, (
+        f"{calls} `check_handler_scope` call(s) in peer.py and only {passed} "
+        "pass `declared_constraint_keys`; a dispatch site that omits it runs "
+        "S-13's constraint arm switched off"
+    )
+
+
+def test_the_handlers_that_enforce_keys_declare_them():
+    """A manifest declaration is a claim the handler applies the key.
+
+    The reverse claim is the one worth gating: a handler that **reads** a
+    constraint key and does not declare it has every grant entry carrying
+    that key skipped at its own dispatch — so it silently stops working. The
+    three handlers that read one are asserted here by name, because the grep
+    that found them (`constraints.get(`) is not a predicate a test can run.
+    """
+    from entity_handlers.manifest import (
+        COMPUTE_HANDLER_MANIFEST,
+        QUERY_HANDLER_MANIFEST,
+        SUBSTITUTE_HTTP_HANDLER_MANIFEST,
+    )
+
+    expected = {
+        "query": {"type_scope", "max_results"},
+        "compute": {"system/compute"},
+        "substitute-http": {"source_peer_id", "substitute_types"},
+    }
+    for manifest in (
+        QUERY_HANDLER_MANIFEST,
+        COMPUTE_HANDLER_MANIFEST,
+        SUBSTITUTE_HTTP_HANDLER_MANIFEST,
+    ):
+        name = manifest.data["name"]
+        declared = set(manifest.data.get("constraint_keys") or [])
+        assert declared == expected[name], (
+            f"{name} declares {sorted(declared)}, expected "
+            f"{sorted(expected[name])}"
+        )
+
+
+def test_register_carries_constraint_keys_into_the_stored_handler():
+    """S-13: *"the dispatcher reads it from the stored `system/handler`."*
+
+    Not from the manifest — that path is writable by anyone holding a
+    capability on it, so reading declarations there lets a caller widen what
+    a grant entry may carry by rebinding one entity.
+    """
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from entity_core.crypto.identity import Keypair
+    from entity_core.storage.content_store import ContentStore
+    from entity_core.storage.emit import EmitPathway
+    from entity_core.storage.entity_tree import EntityTree
+    from entity_handlers.handlers import (
+        HANDLERS_HANDLER_PATTERN,
+        handlers_handler,
+    )
+
+    kp = Keypair.generate()
+    store = ContentStore()
+    tree = EntityTree(kp.peer_id)
+    pathway = EmitPathway(store, tree)
+    ctx = MagicMock()
+    ctx.emit_pathway = pathway
+    ctx.local_peer_id = kp.peer_id
+    ctx.handler_pattern = HANDLERS_HANDLER_PATTERN
+    ctx.bounds = None
+    ctx.keypair = kp
+    ctx.resource_targets = ["system/handler/local/withkeys"]
+
+    manifest = {
+        "type": "system/handler/manifest",
+        "data": {
+            "pattern": "local/withkeys",
+            "name": "withkeys",
+            "operations": {"do": {}},
+            "constraint_keys": ["my_key"],
+        },
+    }
+    result = asyncio.run(handlers_handler(
+        HANDLERS_HANDLER_PATTERN, "register",
+        {"data": {"manifest": manifest}}, ctx,
+    ))
+    assert result["status"] == 200, result
+
+    stored = store.get(tree.get("local/withkeys"))
+    assert stored is not None and stored.type == "system/handler"
+    assert stored.data.get("constraint_keys") == ["my_key"]

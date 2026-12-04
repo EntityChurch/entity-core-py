@@ -17,8 +17,9 @@ V4 Changes:
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from entity_core.crypto.identity import Keypair
 from entity_core.crypto.signing import verify_for_key_type
@@ -294,7 +295,7 @@ def verify_request_integrity(
     now: int | None = None,
     entity_lookup: EntityLookup | None = None,
     local_peer_id: str = "",
-    revocation_ctx: "RevocationContext | None" = None,
+    revocation_ctx: RevocationContext | None = None,
 ) -> VerificationResult:
     """Verify request integrity per V7 §5.2.
 
@@ -303,11 +304,10 @@ def verify_request_integrity(
     2. sig.signer == execute.author
     3. Capability chain is valid (including root cap verification)
     4. Grantee matches author
-    5. (F2 / V7 §5.2 v7.63) Revocation check when ``revocation_ctx`` is
-       supplied AND ``revocation_ctx.supports_revocation`` is true: the
-       MUST-level wire-in of ``is_revoked`` (§5.1). Catches caps revoked
-       since issuance — including wire-only caps that only the marker
-       mechanism can intercept.
+    5. (S-7) Revocation of **every link**, whenever ``revocation_ctx`` is
+       supplied. ``is_revoked`` is unconditional: landed §5.1's
+       ``supports_revocation`` opt-out is deleted, and the walk checks a
+       marker at each link rather than at the root alone.
 
     Does NOT check handler scope or path permission - those are separate.
 
@@ -316,11 +316,13 @@ def verify_request_integrity(
         now: Current timestamp in milliseconds.
         entity_lookup: Optional function to look up entities by hash (for delegation chains).
         local_peer_id: Local peer ID for root capability verification.
-        revocation_ctx: Optional revocation context. When provided AND
-            ``supports_revocation == True``, ``is_revoked`` is invoked on
-            the capability after chain validation and its rejection is
-            honored (V7 §5.2 v7.63 MUST). Pass ``None`` only when the
-            peer genuinely does not support revocation.
+        revocation_ctx: Revocation context. When provided, ``is_revoked``
+            runs on every link of the chain and its rejection is honored
+            (S-7). ⚠ ``None`` is **not** *"this peer does not support
+            revocation"* — S-7 deletes that posture. It means the caller has
+            no tree, which is true only of wire-shape verification with no
+            peer behind it; a peer that passes ``None`` has switched its
+            revocation check off.
 
     Returns:
         VerificationResult indicating validity. Rejection by ``is_revoked``
@@ -448,6 +450,39 @@ def verify_request_integrity(
             error_code="authentication_failed",
         )
 
+    # S-9: **a request authored by a revoked key is `403 peer_revoked`.**
+    #
+    # Placed here — after the signature verified, before the chain is walked
+    # — because the question *"is this key still trusted"* is about the
+    # author, not about the chain, and asking it after the chain walk would
+    # let a revoked key's request be refused for the wrong reason (and would
+    # make the refusal depend on whether its capability also happened to be
+    # bad). The chain's own links are separately checked by `is_revoked`'s
+    # `any_key_revoked`.
+    if revocation_ctx is not None:
+        from entity_core.capability.key_revocation import key_revocation_state
+
+        author_state = key_revocation_state(
+            author_hash,
+            revocation_ctx.entity_tree,
+            revocation_ctx.content_store,
+            getattr(revocation_ctx, "revoked_key_cache", None),
+        )
+        # A bounded deny entry (`before`) is judged on the request's own
+        # `issued_at` — read from the raw dict, not from the decoded
+        # `Execute`, so a field the decoder does not model yet is still seen.
+        issued_at = (execute_dict.get("data") or {}).get("issued_at")
+        if author_state.refuses_statement_at(
+            issued_at
+            if isinstance(issued_at, int) and not isinstance(issued_at, bool)
+            else None,
+        ):
+            return VerificationResult(
+                valid=False,
+                error="Author's peer key is revoked or denied (S-9)",
+                error_code="peer_revoked",
+            )
+
     # Verify capability grantee matches author
     cap_data = capability_dict.get("data", {})
     grantee_hash = cap_data.get("grantee")
@@ -511,11 +546,15 @@ def verify_request_integrity(
             error_code=chain_result.error_code,
         )
 
-    # F2 (V7 §5.2 v7.63): MUST wire `is_revoked` in when the peer advertises
-    # `supports_revocation = true`. The marker mechanism is the only path
-    # that catches wire-only cap revocation; an impl that writes the marker
-    # on `revoke` but does not read it here silently fails open.
-    if revocation_ctx is not None and revocation_ctx.supports_revocation:
+    # S-7 (proposal POST-0.8.3.25): **every peer checks every link, and there
+    # is no flag.** This was gated on `revocation_ctx.supports_revocation`,
+    # per landed §5.1's opt-out — which S-7 deletes, because a peer could set
+    # it false, skip the check, and still answer `200` to `revoke`: a
+    # revocation accepted and never applied. The gate is now only *"did the
+    # caller give us a tree to read markers from"*, and the one caller that
+    # legitimately has none is a pure wire-shape verification with no peer
+    # behind it.
+    if revocation_ctx is not None:
         from entity_core.capability.revocation import is_revoked
         if is_revoked(capability_dict, revocation_ctx):
             return VerificationResult(

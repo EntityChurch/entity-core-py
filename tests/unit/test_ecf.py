@@ -6,7 +6,6 @@ from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     ALG_ECFV1_SHA384,
     ALG_ECFV1_SHA512,
-    Hash,
     compute_ecf_hash,
     ecf_decode,
     ecf_encode,
@@ -232,8 +231,26 @@ class TestValidateHash:
             validate_hash(b"")
 
     def test_validate_unknown_algorithm(self):
-        """V7 v7.66 §5.2 — unsupported format code raises the spec-aligned error."""
+        """V7 v7.66 §5.2 — unsupported format code raises the spec-aligned error.
+
+        ⛔ **This row sent `0xFF ‖ 32 zeros` and never had an unknown
+        algorithm in it.** `0xFF` has its continuation bit set, so the varint
+        was `0xFF 0x00` — a non-minimal encoding of **127** — and the digest
+        was 31 bytes, not 32. It passed because 127 is also unsupported. Y-2
+        splits the two inputs onto different codes, so the accident is now a
+        failure and the input needs to be the one the name claims: a
+        **minimal** varint naming a code nothing allocates.
+        """
         with pytest.raises(ValueError, match="unsupported_content_hash_format"):
+            validate_hash(bytes([0x05]) + b"\x00" * 32)
+
+    def test_validate_non_minimal_format_varint_is_not_an_unknown_algorithm(self):
+        """Y-2: the input the row above used to send, with the code it earns.
+
+        Kept as its own row precisely because the two differ by one byte and
+        by which remedy the caller is handed.
+        """
+        with pytest.raises(ValueError, match="non-minimal"):
             validate_hash(bytes([0xFF]) + b"\x00" * 32)
 
     def test_validate_wrong_digest_length(self):
@@ -438,6 +455,7 @@ class TestTagPreservingDecode:
     def test_entity_with_tag_55799_data_field_hash_validates(self):
         """End-to-end §1.8: hash check passes on entity whose data carries tag-55799."""
         import hashlib
+
         from entity_core.protocol.framing import validate_entity_hash
 
         raw_data = bytes([0xD9, 0xD9, 0xF7, 0xA0])
