@@ -239,8 +239,12 @@ class TestTheTruncatedArmIsUnreachableOnASession:
                 session.stream._binding.protect(encode_message(CLOSE)),
             )
             await session.stream.drain()
-            await session.stream.drain()
-            assert await _read_frame(session) is None, (
+            # ⚠ Raw bytes to EOF, not `_read_frame`: that returns ``None`` for
+            # a `CLOSE` as for an EOF, so it passed while this peer SENT a
+            # `CLOSE` here (conformance `-28-f`, `CORE-CLOSE-FRAME-BOUNDARY-1`,
+            # measured at `1bb1230`).
+            answer = await asyncio.wait_for(session.stream._reader.read(), 3.0)
+            assert answer == b"", (
                 "a `CLOSE` on a half-written frame was ANSWERED; §4.0 makes "
                 "it a malformed transport message, which ends the session "
                 "with no byte sent"
@@ -642,3 +646,35 @@ class TestTheTeeth:
             "longer selects the caller's remedy, which is the whole reason "
             "§4.11 splits the class from the cause."
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plaintext", [
+    bytes([0x00]), bytes([0x03]), bytes([0x04]), bytes([0x7F]), bytes([0xFF]),
+    bytes([0x7F, 0x00]), bytes([0x02, 0x00]), bytes([0x02]) + b"\x00" * 16,
+], ids=[
+    "type-00", "type-03", "type-04", "type-7f", "type-ff", "type-7f-one-byte",
+    "close-1-byte-body", "close-16-byte-body",
+])
+async def test_a_malformed_transport_message_ends_the_session_with_no_byte(
+    listening_peer, plaintext,
+) -> None:
+    """§4.0: *"an unknown type, a `CLOSE` with a body … ends the session with
+    no byte sent"* — read as raw bytes to EOF, so a `CLOSE` is visible.
+
+    conformance ``ROUTING-2026-11-28-f-entity-core-py-five-session-rules-the-peer-breaks-at-0-8-3-40``,
+    ``CORE-TRANSPORT-MALFORMED-1``: all twelve arms sent a `CLOSE` at
+    ``1bb1230``. ``bd90f92`` fixed it with no row that could see the `CLOSE`.
+    """
+    _peer, port = listening_peer
+    session, _first = await open_established("127.0.0.1", port)
+    try:
+        session.stream._writer.write(session.stream._binding.protect(plaintext))
+        await session.stream.drain()
+        answer = await asyncio.wait_for(session.stream._reader.read(), 3.0)
+        assert answer == b"", (
+            f"a malformed transport message {plaintext[:4].hex()} was "
+            f"answered with {len(answer)} bytes; §4.0 sends none"
+        )
+    finally:
+        await session.aclose()

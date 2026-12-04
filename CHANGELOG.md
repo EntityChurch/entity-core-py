@@ -51,7 +51,7 @@ DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's
 proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (issuance records; the record checked after
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
-**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built), **`0.8.3.41`** (its folded items were already built here), and four drafts built ahead of their fold: **`POST-0.8.3.41-A`** DRAFT 5 (the zero hash has one spelling; a present `expected_hash` never writes unconditionally; a zero value is a value; a value outside an enumerated set is not a default), **`POST-0.8.3.41-B`** DRAFT 7 (G1, G2, G4 and G7, G14's dial bound declared at 10 s; G6 waits), **`POST-0.8.3.41-C`** DRAFT 5 (F1, F2, F8, F9, G9 to G12), and **`PROPOSAL-AN-EMBEDDED-CAPABILITY-IS-WHAT-THE-REQUEST-CARRIES-AND-CREATOR-AUTHORITY-READS-NO-STORE`** DRAFT 1,
+**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built), **`0.8.3.41`** (its folded items were already built here), and four drafts built ahead of their fold: **`POST-0.8.3.41-A`** DRAFT 5 (the zero hash has one spelling; a present `expected_hash` never writes unconditionally; a zero value is a value; a value outside an enumerated set is not a default), **`POST-0.8.3.41-B`** DRAFT 10 (G1, G2, G4 and G7; G14, one 10 s bound over the whole establishment; R28; G6 waits), **`POST-0.8.3.41-C`** DRAFT 7 (F1, F2, F8, F9, G9 to G12), **`PROPOSAL-CONCURRENT-MAINTAIN-PEER-CALLS-ANSWER-AS-ONE-AT-A-TIME-AND-A-RELATIONSHIP-BEGINS-WHEN-IT-IS-ESTABLISHED`** DRAFT 1 (M1–M3), and **`PROPOSAL-AN-EMBEDDED-CAPABILITY-IS-WHAT-THE-REQUEST-CARRIES-AND-CREATOR-AUTHORITY-READS-NO-STORE`** DRAFT 1,
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
 chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 3 (D-1 through D-5, callers and responders), the type-block proposal DRAFT 1's `authorized_data_hashes` rule, the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
@@ -65,6 +65,23 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A hash read returns the hash itself, overlapping `maintain-peer` calls agree, and three handshake defects are fixed (2026-12-01)**
+
+- **`tree:get` with `mode: "hash"` returns a `system/hash` whose `data` is the hash as a byte string.** It was a
+  one-key map, `{hash: …}`, which is not that type. **A caller that read `data["hash"]` must read `data`.**
+- **A dial's 10 s bound covers the whole establishment.** It was applied to each transport profile in turn, so a
+  peer publishing several unresponsive profiles held the dialer for several bounds.
+- **Concurrent `maintain-peer` calls for one peer answer as if made one at a time.** Calls that waited on a first
+  connection attempt that failed answered `200`. They now answer `502`, as the first call does, and leave nothing
+  behind. A relationship exists only once a call has connected and installed its graph, and calls that connect
+  together install it once.
+- **An empty `plain` message ends the session with no byte sent.** It was answered with a `400` and a `CLOSE`.
+- **An establishing `authenticate` with a mis-filed `included` entry is answered `400 hash_mismatch`.** The session
+  used to close with no answer.
+- **An establishing `authenticate` carrying `author`, `capability`, `audience` or `expires_at` is refused
+  `400 invalid_request`.** It used to establish the session. The same request on an established session was
+  already refused.
 
 **A request is judged on what it carries, and several restrictions no reading drops (2026-11-30)**
 

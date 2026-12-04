@@ -463,6 +463,9 @@ class HashValidationError(Exception):
     cohort that could fail it.
     """
 
+    #: Set by :func:`recv_envelope`, as on :class:`FramingError` (G1).
+    names_authenticate: bool = False
+
     #: Arm (d)'s coded answer, pinned in the imperative at 0.8.2.24 and the same
     #: code+condition `EXTENSION-CONTENT` §6.3 and `EXTENSION-TREE` Appendix A
     #: define. Declared here so the triple lives on the exception for this cause
@@ -915,11 +918,20 @@ async def recv_envelope(
     # `admit_decoded_frame`.
     try:
         return admit_decoded_frame(data, validate_hashes=validate_hashes, raw=payload)
-    except FramingError as exc:
+    except (FramingError, HashValidationError) as exc:
         # G1 (post-`0.8.3.41` -B DRAFT 5): before establishment only a frame
         # that is an `authenticate` — by its `uri` and `operation`, §4.7 step
         # 1a — is answered when it fails a §4.11 cause. The serve loop cannot
         # re-read a refused frame, so the boundary says which it was.
+        #
+        # ⛔ **Both §4.11 classes, not one.** A hash-binding failure (§1.8: a
+        # mis-keyed `included` entry, *"referenced or not"*, is `400
+        # hash_mismatch`, *"a pre-admission refusal"*) is a
+        # `HashValidationError`, which is not a `FramingError`, so it was
+        # never tagged and an establishing `authenticate` carrying one was
+        # closed with no answer (conformance
+        # `ROUTING-2026-11-28-f-entity-core-py-five-session-rules-the-peer-breaks-at-0-8-3-40`,
+        # `CORE-AUTHN-STEP-ORDER-3`).
         exc.names_authenticate = names_authenticate(data)
         raise
 

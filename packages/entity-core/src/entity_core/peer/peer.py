@@ -1083,6 +1083,34 @@ def _remote_execute_result(response: Any) -> ExecuteResult:
     return ExecuteResult(status=response.status, result=result, code=code, error=error)
 
 
+def _connect_member_refusal(
+    data: dict[str, Any], request_id: str,
+) -> ExecuteResponse | None:
+    """§4.7 step 4: a connect EXECUTE carries none of the four (0.8.3.29, D-6).
+
+    > *"A connect EXECUTE carries none of `author`, `capability`, `audience`
+    > and `expires_at` `[MUST]`: any of them is `400 invalid_request` at this
+    > step."*
+
+    ONE check for both connect paths — the establishing `authenticate` and an
+    operation on an established session — because the second copy is what
+    was missing.
+    """
+    for forbidden in ("author", "capability", "audience", "expires_at"):
+        if data.get(forbidden) is not None:
+            return ExecuteResponse.bad_request(
+                request_id=request_id,
+                message=(
+                    f"a connect EXECUTE carries no `{forbidden}` "
+                    f"(§4.7 step 4, §4.2a): a connect operation has "
+                    f"no author and no signature, so it would be a "
+                    f"claim nobody signed"
+                ),
+                code="invalid_request",
+            )
+    return None
+
+
 class Peer:
     """Entity Core peer implementation.
 
@@ -5451,6 +5479,20 @@ class Peer:
             )
             return
 
+        # §4.7 STEP 4 on the ESTABLISHING `authenticate` too — it is a connect
+        # EXECUTE. ⛔ Only the established-session path ran it, so an
+        # `authenticate` carrying `author`, `capability`, `audience` or
+        # `expires_at` established the session (conformance
+        # `ROUTING-2026-11-28-f-entity-core-py-five-session-rules-the-peer-breaks-at-0-8-3-40`,
+        # `CORE-CONNECT-BARE-2`); `renew` was refused correctly.
+        refusal = _connect_member_refusal(data, request_id)
+        if refusal is not None:
+            await self._send_locked(
+                writer, conn_state, Envelope(root=refusal.to_entity()),
+                request_hash=request_hash,
+            )
+            return
+
         try:
             # ⛔ **There is no `hello` branch** (0.8.3.26): the hello is the
             # responder's first frame, sent unprompted at establishment, and
@@ -7974,7 +8016,10 @@ class Peer:
 
         try:
             # Bounded like every dial road (rust `-30-b` §3: this one was not).
-            from entity_core.peer.remote import _bounded
+            from entity_core.peer.remote import (
+                _bounded,
+                _establishment_deadline,
+            )
 
             conn = await _bounded(Connection.connect(
                 host, port, self.keypair,
@@ -7984,7 +8029,7 @@ class Peer:
                 # what this peer would hand the other were it dialed by it,
                 # and the one slot per remote makes a repeat dial reuse it.
                 grant_for=self._dial_grant_for,
-            ))
+            ), _establishment_deadline())
         except DiscoveryDialRefusedError as refused:
             return refused.peer_id, False
         conn.close()
@@ -8707,24 +8752,14 @@ class Peer:
             # fifth member until 0.8.3.40 took `once` out of the core; it is
             # now an unknown member, ignored (§2.10), and a `renew` carrying
             # it is served.
-            for forbidden in ("author", "capability", "audience", "expires_at"):
-                if data.get(forbidden) is not None:
-                    response = ExecuteResponse.bad_request(
-                        request_id=request_id,
-                        message=(
-                            f"a connect EXECUTE carries no `{forbidden}` "
-                            f"(§4.7 step 4, §4.2a): a connect operation has "
-                            f"no author and no signature, so it would be a "
-                            f"claim nobody signed"
-                        ),
-                        code="invalid_request",
-                    )
-                    await self._send_locked(
-                        writer, conn_state,
-                        Envelope(root=response.to_entity()),
-                        request_hash=request_hash,
-                    )
-                    return
+            refusal = _connect_member_refusal(data, request_id)
+            if refusal is not None:
+                await self._send_locked(
+                    writer, conn_state,
+                    Envelope(root=refusal.to_entity()),
+                    request_hash=request_hash,
+                )
+                return
 
             if operation == "ping":
                 # `EXTENSION-NETWORK` 1.15 ① — an inbound ping is one of the

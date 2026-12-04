@@ -333,6 +333,11 @@ class NetworkExtension(Extension):
         self._execute = None
         self._keypair = None
         self._sessions: dict[str, _MaintainSession] = {}
+        # M3: calls for one peer_id decide and install one at a time. The
+        # DIAL is not under it — the pool already gives one bounded dial per
+        # peer to every caller, and a gate across the dial would make N
+        # waiters take N bounds (G14).
+        self._peer_gates: dict[str, asyncio.Lock] = {}
         # §6.7 — holds only the two per-requester rate limiters. No peer or
         # storage seam: the facts are read from the live connection and
         # returned, never persisted (§6.7.1 MUST 2).
@@ -356,12 +361,25 @@ class NetworkExtension(Extension):
     def get_session(self, peer_id: str) -> _MaintainSession | None:
         return self._sessions.get(peer_id)
 
-    def _get_or_create_session(
-        self, peer_id: str, remote_hash: bytes, params: dict[str, Any]
-    ) -> tuple[_MaintainSession, bool]:
+    def _gate(self, peer_id: str) -> asyncio.Lock:
+        gate = self._peer_gates.get(peer_id)
+        if gate is None:
+            gate = self._peer_gates[peer_id] = asyncio.Lock()
+        return gate
+
+    def _relationship(self, peer_id: str) -> _MaintainSession | None:
+        """M1: the relationship with ``peer_id``, if one is ESTABLISHED.
+
+        A session whose graph is installed — never the bare record a
+        concurrent first call is still filling in. Nothing tree-resident
+        needs adopting here: this peer's store does not survive a restart.
+        """
         sess = self._sessions.get(peer_id)
-        if sess is not None:
-            return sess, True
+        return sess if sess is not None and sess.graph_installed else None
+
+    def _new_session(
+        self, peer_id: str, remote_hash: bytes, params: dict[str, Any]
+    ) -> _MaintainSession:
         session_id = secrets.token_hex(8)
         sess = _MaintainSession(
             peer_id=peer_id,
@@ -375,7 +393,7 @@ class NetworkExtension(Extension):
             params=params,
         )
         self._sessions[peer_id] = sess
-        return sess, False
+        return sess
 
     def _drop_session(self, peer_id: str) -> _MaintainSession | None:
         sess = self._sessions.pop(peer_id, None)
@@ -431,12 +449,12 @@ class NetworkExtension(Extension):
         """§4.1: connect if needed, install the reconnect lifecycle graph +
         lifecycle subscriptions, return session info.
 
-        Ordering nuance vs the §4.1 pseudocode (connect first, 502 with no
-        graph on failure): that holds for the FIRST imperative call. On a
-        re-entry for an existing session (the backoff continuation
-        re-EXECUTing maintain-peer after a failed reconnect), a connect
-        failure must NOT strand the retry loop — the next delayed advance of
-        the standing backoff continuation is scheduled before the 502 returns.
+        M1–M3 (arch's concurrent-maintain-peer proposal): a relationship
+        exists once a call has connected AND installed the graph. A failed
+        connect answers ``200`` with the retry armed only on such a
+        relationship with ``reconnect`` on (the backoff continuation's
+        re-entry); every other failed connect is ``502`` with nothing
+        installed. Calls for one peer decide and install one at a time.
         """
         peer = self._peer
         if peer is None:
@@ -484,111 +502,136 @@ class NetworkExtension(Extension):
                 )
 
         clean_params = {k: v for k, v in params.items() if v is not None}
-        sess, existed = self._get_or_create_session(
-            peer_id, remote_hash, clean_params
-        )
 
         # 1. Connect if needed (§4.1 step 1). The pool seam reuses the pooled
         # binding or dials + handshakes; the establish path writes the §3.13
         # connected status and pool insert starts keepalive (§4.1 steps 2 and
         # 5 are ambient in entity-core — the handler adds no second write or
-        # loop, §A4).
+        # loop, §A4). OUTSIDE the gate: concurrent calls share the pool's one
+        # bounded dial, and each then answers from its outcome.
+        connect_error: Exception | None = None
         try:
             await peer.ensure_connected(peer_id)
-        except Exception as e:
-            if existed and sess.reconnect_enabled():
-                # Re-entry from the backoff continuation: keep the retry
-                # loop alive.
-                try:
-                    self._arm_backoff_retry(ctx, sess)
-                except Exception as arm_err:  # noqa: BLE001
-                    logger.warning(
-                        "maintain-peer %s: re-arm backoff failed: %s",
-                        peer_id[:16], arm_err,
-                    )
-                # Arch ruling 2: 200, not 502 — the contract is MAINTAIN, not
-                # connect-now. The retry is armed, so an unreachable peer is
-                # this operation succeeding at what it promises. 502 is
-                # retained below for reconnect:false, where "connect now" IS
-                # the whole contract and no later retry can succeed.
-                #
-                # Coupled with ruling 3's on_error (see
-                # _install_reconnect_continuations): the backoff continuation
-                # forward-dispatches maintain-peer, so a 502 here was a
-                # no-on_error forward non-2xx and bound a lost marker PER
-                # RETRY. Ruling 3 alone only moved that marker from the
-                # on-disconnect continuation to this one — the two rulings are
-                # one change, and together they empty the marker tree for a
-                # peer that is merely away.
-                #
-                # No `status` field on the result: that would rebuild the
-                # connected/disconnected mirror §3.13 already owns.
-                logger.debug(
-                    "maintain-peer %s: unreachable, retry armed — 200 "
-                    "(maintain, not connect-now): %s",
-                    peer_id[:16], e,
+        except Exception as e:  # noqa: BLE001 - answered below, under the gate
+            connect_error = e
+
+        # ⛔ **M1–M3** (arch `PROPOSAL-CONCURRENT-MAINTAIN-PEER-CALLS-ANSWER-AS-
+        # ONE-AT-A-TIME-AND-A-RELATIONSHIP-BEGINS-WHEN-IT-IS-ESTABLISHED`; go
+        # `-01-d` G-01d-1). The re-entry branch keyed on `existed`, a record a
+        # concurrent FIRST call created before its dial ended: the calls that
+        # waited on a failed first dial answered 200 naming a session already
+        # dropped (N-a, measured by go's G14-a), and calls that connected
+        # together each read `graph_installed` False across an await and each
+        # subscribed (N-b). Now the answer is decided, and the graph
+        # installed, one call at a time per peer, keyed on an ESTABLISHED
+        # relationship.
+        async with self._gate(peer_id):
+            rel = self._relationship(peer_id)
+            if connect_error is not None:
+                return self._answer_failed_connect(
+                    ctx, peer_id, rel, clean_params, connect_error,
                 )
-                return ok_response(
-                    "system/network/maintain-result",
-                    {
-                        "peer_id": peer_id,
-                        "session_id": sess.session_id,
-                        "subscriptions": list(sess.subscription_ids),
-                        "chain_id": sess.chain_id,
-                    },
-                )
-            if not existed:
-                # First imperative call failed — no session, no graph (§4.1).
+
+            if rel is not None:
+                # M1: a call on an existing relationship installs nothing new.
+                # Recovery: close the failure episode. The TREE's
+                # `failing_since` is cleared by the ambient `connected` write
+                # (§3.13, by omission); this clears the in-memory
+                # never-connected fallback in lockstep.
+                rel.failing_since = None
+                rel.params = clean_params
+                return _maintain_result(rel)
+
+            # 2–4. A first establishment: install the continuation graph +
+            # lifecycle subscriptions. The session is registered before the
+            # subscriptions exist, so a lifecycle delivery that lands while
+            # they are being made finds it (the `reconnect` op reads it).
+            sess = self._new_session(peer_id, remote_hash, clean_params)
+            failure = await self._install_graph(ctx, sess)
+            if failure is not None:
                 self._drop_session(peer_id)
-            return error_response(
-                502, "connection_failed", f"connect to {peer_id}: {e}"
-            )
-
-        # Recovery: close the failure episode. The TREE's `failing_since` is
-        # cleared by the ambient `connected` write (§3.13, by omission); this
-        # clears the in-memory never-connected fallback in lockstep.
-        sess.failing_since = None
-        sess.params = clean_params
-
-        # 2–4. Install the continuation graph + lifecycle subscriptions.
-        # Continuation re-puts are content-idempotent; subscriptions are
-        # created once per session.
-        if not sess.graph_installed:
-            try:
-                if sess.reconnect_enabled():
-                    self._install_reconnect_continuations(ctx, sess)
-                if sess.resubscribe_enabled():
-                    self._install_resubscribe_continuation(ctx, sess)
-            except Exception as e:  # noqa: BLE001
-                return error_response(500, "storage_error", str(e))
-
-            sub_ids: list[str] = []
-            if sess.reconnect_enabled():
-                resp = await self._subscribe_lifecycle(
-                    ctx, sess.remote_hash, on_disconnect_path(peer_id)
-                )
-                if isinstance(resp, dict):
-                    return resp
-                sub_ids.append(resp)
-            if sess.resubscribe_enabled():
-                resp = await self._subscribe_lifecycle(
-                    ctx, sess.remote_hash, on_reconnect_path(peer_id)
-                )
-                if isinstance(resp, dict):
-                    return resp
-                sub_ids.append(resp)
-            sess.subscription_ids = sub_ids
+                return failure
             sess.graph_installed = True
+            return _maintain_result(sess)
 
-        return ok_response(
-            "system/network/maintain-result",
-            {
-                "peer_id": peer_id,
-                "session_id": sess.session_id,
-                "subscriptions": list(sess.subscription_ids),
-                "chain_id": sess.chain_id,
-            },
+    def _answer_failed_connect(
+        self,
+        ctx: HandlerContext,
+        peer_id: str,
+        rel: _MaintainSession | None,
+        params: dict[str, Any],
+        error: Exception,
+    ) -> dict[str, Any]:
+        """M2: ``200`` with the retry armed only where a relationship EXISTS
+        and ``reconnect`` is on; every other failed connect is ``502``, with
+        nothing installed and nothing bound."""
+        if (
+            rel is not None
+            and params.get("reconnect") is not False
+            and rel.reconnect_enabled()
+        ):
+            # Re-entry from the backoff continuation: keep the retry loop
+            # alive.
+            try:
+                self._arm_backoff_retry(ctx, rel)
+            except Exception as arm_err:  # noqa: BLE001
+                logger.warning(
+                    "maintain-peer %s: re-arm backoff failed: %s",
+                    peer_id[:16], arm_err,
+                )
+            # Arch ruling 2: 200, not 502 — the contract is MAINTAIN, not
+            # connect-now. The retry is armed, so an unreachable peer is this
+            # operation succeeding at what it promises.
+            #
+            # Coupled with ruling 3's on_error (see
+            # _install_reconnect_continuations): the backoff continuation
+            # forward-dispatches maintain-peer, so a 502 here was a
+            # no-on_error forward non-2xx and bound a lost marker PER RETRY.
+            # The two rulings are one change, and together they empty the
+            # marker tree for a peer that is merely away.
+            #
+            # No `status` field on the result: that would rebuild the
+            # connected/disconnected mirror §3.13 already owns.
+            logger.debug(
+                "maintain-peer %s: unreachable, retry armed — 200 "
+                "(maintain, not connect-now): %s",
+                peer_id[:16], error,
+            )
+            return _maintain_result(rel)
+        return error_response(
+            502, "connection_failed", f"connect to {peer_id}: {error}"
         )
+
+    async def _install_graph(
+        self, ctx: HandlerContext, sess: _MaintainSession
+    ) -> dict[str, Any] | None:
+        """§4.1 steps 2–4 for a first establishment; an error response, or
+        ``None`` once the continuations and subscriptions exist."""
+        try:
+            if sess.reconnect_enabled():
+                self._install_reconnect_continuations(ctx, sess)
+            if sess.resubscribe_enabled():
+                self._install_resubscribe_continuation(ctx, sess)
+        except Exception as e:  # noqa: BLE001
+            return error_response(500, "storage_error", str(e))
+
+        sub_ids: list[str] = []
+        if sess.reconnect_enabled():
+            resp = await self._subscribe_lifecycle(
+                ctx, sess.remote_hash, on_disconnect_path(sess.peer_id)
+            )
+            if isinstance(resp, dict):
+                return resp
+            sub_ids.append(resp)
+        if sess.resubscribe_enabled():
+            resp = await self._subscribe_lifecycle(
+                ctx, sess.remote_hash, on_reconnect_path(sess.peer_id)
+            )
+            if isinstance(resp, dict):
+                return resp
+            sub_ids.append(resp)
+        sess.subscription_ids = sub_ids
+        return None
 
     def _install_reconnect_continuations(
         self, ctx: HandlerContext, sess: _MaintainSession
@@ -1099,7 +1142,14 @@ class NetworkExtension(Extension):
                 400, "invalid_params", "release-request requires peer_id"
             )
         reason = params.get("reason") or "shutdown"
+        # M3: a release runs between maintain-peer calls for the same peer,
+        # never inside one's decide-and-install.
+        async with self._gate(peer_id):
+            return await self._release_peer(peer, peer_id, reason, ctx)
 
+    async def _release_peer(
+        self, peer: Any, peer_id: str, reason: str, ctx: HandlerContext,
+    ) -> dict[str, Any]:
         # Stop the retry timer and forget the session first — a timer firing
         # mid-teardown must find no session and bail.
         sess = self._drop_session(peer_id)
@@ -1286,6 +1336,18 @@ class NetworkExtension(Extension):
         if ent is None:
             return None
         return ent.data.get("status")
+
+
+def _maintain_result(sess: _MaintainSession) -> dict[str, Any]:
+    return ok_response(
+        "system/network/maintain-result",
+        {
+            "peer_id": sess.peer_id,
+            "session_id": sess.session_id,
+            "subscriptions": list(sess.subscription_ids),
+            "chain_id": sess.chain_id,
+        },
+    )
 
 
 def _remote_identity_hash(peer_id: str) -> bytes | None:

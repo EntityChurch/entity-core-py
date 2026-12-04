@@ -135,6 +135,37 @@ async def test_v3_tree_leaf_pointer_resolves():
         await server.stop()
 
 
+@pytest.mark.asyncio
+async def test_v3b_the_leaf_body_is_byte_equal_to_tree_get_hash_mode():
+    """The leaf route's docstring says its body is *"exactly `tree:get
+    mode:"hash"` over HTTP"*. ⛔ Nothing held that, and it was false: the
+    route served `{type: "system/hash", data: <bstr>}` while `tree:get`
+    answered `data: {"hash": …}` (go `-01-b`, R28-a). Now one assertion
+    holds the two surfaces to one byte string."""
+    peer, kp, authored = _make_blog_publisher()
+    server, base = await _serve(peer)
+    grant = {"grants": [{
+        "handlers": {"include": ["*"]},
+        "operations": {"include": ["*"]},
+        "resources": {"include": ["/*/*"]},
+    }]}
+    try:
+        client = HttpPollClient(base)
+        for path, _ent, _ in authored:
+            status, body = await client._get(f"/{kp.peer_id}/{path}.bin")
+            assert status == 200, path
+            got = await peer._dispatch_local_execute(
+                "system/tree", "get", {"data": {"mode": "hash"}}, grant,
+                None, None, resource_targets=[path],
+            )
+            assert int(got.status) == 200, got.result
+            assert body == ecf_encode(
+                {"type": got.result["type"], "data": got.result["data"]},
+            ), f"the HTTP leaf and tree:get disagree at {path}"
+    finally:
+        await server.stop()
+
+
 # -- v4: CONTENT_GET returns a byte-equal entity that re-hashes to H ----------
 
 

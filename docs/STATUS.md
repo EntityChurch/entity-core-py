@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-30 · public: v0.8.0 (master)_
+_Updated: 2026-12-01 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-30 at `6904 passed, 81 skipped in 197.16s`, exit 0.** The skips are
+measured 2026-12-01 at `6928 passed, 81 skipped in 212.73s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -50,7 +50,21 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## Every listed signer is checked, a storage failure ends no subscription, and a registered handler's whole chain is re-read (2026-11-30, latest)
+## A hash read returns the hash itself, overlapping `maintain-peer` calls agree, and three handshake defects are fixed (2026-12-01, latest)
+
+- **`tree:get` in hash mode returns the hash as a byte string**, the shape its declared type has. It was a one-key
+  map, and that was the one failure left in the cross-implementation conformance run before the release.
+- **A dial gives up after one 10 s bound in total**, however many transport profiles the other peer lists.
+- **Overlapping `maintain-peer` calls for one peer give the answers they would give one at a time.** Callers that
+  waited on a failed first connection were told it succeeded. They now get the same `502` as the first caller.
+- **Three handshake defects, found by an independent conformance suite, are fixed:** an empty `plain`
+  message, a mis-filed entry in the opening `authenticate`, and an opening `authenticate` carrying authoring fields
+  were each answered the wrong way.
+
+The containerized suite is green: 6928 passed, 81 expected skips. One earlier run failed one row, a shutdown
+test that races the peer's startup; that race is in the CLI's start-up order, predates this round, and is open.
+
+## Every listed signer is checked, a storage failure ends no subscription, and a registered handler's whole chain is re-read (2026-11-30)
 
 - **A multi-signature root is judged on every signer it lists.** A signer under a hash format this peer does not run
   is refused wherever it appears in the list. It was admitted when listed after enough valid signatures.

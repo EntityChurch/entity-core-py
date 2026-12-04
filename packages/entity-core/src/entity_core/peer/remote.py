@@ -138,15 +138,35 @@ class RemoteEndpoint(Protocol):
 DIAL_ESTABLISH_TIMEOUT_S: float = 10.0
 
 
-async def _bounded(attempt: Any) -> Any:
-    """One establishment attempt, failed at :data:`DIAL_ESTABLISH_TIMEOUT_S`."""
+def _establishment_deadline() -> float:
+    """When the establishment that starts now must have ended, in loop time."""
+    return asyncio.get_running_loop().time() + DIAL_ESTABLISH_TIMEOUT_S
+
+
+async def _bounded(attempt: Any, deadline: float) -> Any:
+    """One profile's attempt, failed at the ESTABLISHMENT's ``deadline``.
+
+    ⛔ **The bound is the walk's, not the attempt's** (`-41-B` G14 DRAFT 10,
+    core §4.10(i): *"every transport profile it tries … included"*; go `-01-d`
+    G-01d-3). Each attempt had its own ``wait_for(…, DIAL_ESTABLISH_TIMEOUT_S)``,
+    so a counterpart publishing N silent profiles held the dialer N bounds —
+    the counterpart's signed transport set chose the wait.
+    """
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        attempt.close()  # never awaited; closing it silences the warning
+        raise ConnectionError(_past_the_bound())
     try:
-        return await asyncio.wait_for(attempt, DIAL_ESTABLISH_TIMEOUT_S)
+        return await asyncio.wait_for(attempt, remaining)
     except TimeoutError as exc:
-        raise ConnectionError(
-            f"the dial did not establish within {DIAL_ESTABLISH_TIMEOUT_S:g}s "
-            "(connect, channel and authenticate)"
-        ) from exc
+        raise ConnectionError(_past_the_bound()) from exc
+
+
+def _past_the_bound() -> str:
+    return (
+        f"the dial did not establish within {DIAL_ESTABLISH_TIMEOUT_S:g}s "
+        "(every profile tried: connect, channel and authenticate)"
+    )
 
 
 class RemoteConnectionPool:
@@ -258,7 +278,7 @@ class RemoteConnectionPool:
         # counterpart that accepted and went silent blocked dials to EVERY
         # peer, forever, and each queued caller then redialed in turn. Now one
         # dial is in flight per peer, every caller waiting on it shares its
-        # outcome, and each attempt is bounded (`DIAL_ESTABLISH_TIMEOUT_S`).
+        # outcome, and the walk is bounded once (`DIAL_ESTABLISH_TIMEOUT_S`, G14).
         pending = self._dials.get(peer_id)
         if pending is None:
             pending = asyncio.ensure_future(
@@ -296,6 +316,7 @@ class RemoteConnectionPool:
         from entity_core.peer.http_client import HttpConnection
 
         failures: list[str] = []
+        deadline = _establishment_deadline()
         for profile_id, transport_type, url, channel in candidates:
             logger.debug(
                 "Dialing remote peer %s via %s/%s at %s over %s",
@@ -320,12 +341,12 @@ class RemoteConnectionPool:
                         # Passing it is the whole of the fix; the value
                         # was already resolved where the profile was read.
                         channel=channel,
-                    ))
+                    ), deadline)
                 elif transport_type == "http":
                     endpoint = await _bounded(HttpConnection.connect(
                         url, self._keypair, expected_peer_id=peer_id,
                         envelope_ingest=self.envelope_ingest,
-                    ))
+                    ), deadline)
                 else:
                     failures.append(
                         f"{profile_id}({transport_type}): unsupported transport"
@@ -333,6 +354,8 @@ class RemoteConnectionPool:
                     continue
             except Exception as e:
                 failures.append(f"{profile_id}({transport_type} {url}): {e}")
+                if asyncio.get_running_loop().time() >= deadline:
+                    break  # the establishment's bound is spent; try no more
                 continue
 
             if self.on_dialed is not None:

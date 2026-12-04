@@ -361,13 +361,17 @@ async def _handle_get(
             },
         }
 
-    # Mode "hash" = return only the hash (as bytes for wire format)
+    # Mode "hash" = the bound hash as a `system/hash`, whose `data` IS the
+    # CBOR byte string (`ENTITY-NATIVE-TYPE-SYSTEM` §4.5; `-41-B` R28). This
+    # was `{"hash": …}`, a map, which is not that type; go answered
+    # `{"content_hash": …}` and rust the bstr (go `-01-b`, R28-a). Our own
+    # HTTP leaf route (`_handle_tree_entity`) already served the bstr.
     if mode == "hash":
         return {
             "status": 200,
             "result": {
                 "type": "system/hash",
-                "data": {"hash": content_hash},
+                "data": bytes(content_hash),
             },
         }
 

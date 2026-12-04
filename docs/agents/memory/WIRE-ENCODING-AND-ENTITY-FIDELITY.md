@@ -10,6 +10,23 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⭐⭐ **THE SERVE LOOP DISPATCHES ON EXCEPTION TYPE, SO THE CLASS DECIDES THE DISPOSITION — NOT ITS
+  DOCSTRING.** *2026-12-01, conformance `ROUTING-2026-11-28-f-entity-core-py-five-session-rules-the-peer-breaks-at-0-8-3-40`.
+  Enforcement points: `test_the_plain_binding_on_the_wire.py::test_an_empty_message_on_an_established_session_ends_it_with_no_byte`,
+  `test_the_establishing_authenticate_is_judged_like_any_connect_execute.py`.*
+  `PlainError`'s docstring said *"every raise here is a close, never a coded frame"*; its base was `Exception`,
+  so the serve loop's generic arm answered an empty `plain` body with a signed `400` and a `CLOSE`. Separately,
+  `recv_envelope` tagged `names_authenticate` on `FramingError` only, and §4.11's hash-binding cause is a
+  `HashValidationError` — a different hierarchy — so an establishing `authenticate` with a mis-keyed `included`
+  entry was closed unanswered. **Second instance of the hierarchy split:** `HashValidationError`'s own docstring
+  records the first (an arm-(f) row that drove *"one cause of five, and the one that happens to be a
+  `FramingError`"*). Same mechanism twice, different shape → **promotion candidate.** Before adding an `except` arm
+  or a tag keyed on one class, list every class the receive path raises for that §4.11 / §4.0 disposition
+  (`FramingError`, `HashValidationError`, `SessionTransportError` and its subclasses, `NoiseError`), and read each
+  one's base, not its prose.
+  ⚠ **The same week, a rule held in two copies lost one:** §4.7 step 4 ran on the established-session connect path
+  and not on the establishing `authenticate`. It is now one helper, `_connect_member_refusal`, called from both.
+
 - ⭐⭐⭐ **`Entity.from_dict(x).compute_hash()` IS A RECOMPUTE UNDER THE HOME, NOT UNDER `x`'S FORMAT — AND AT A
   SHA-384 HOME ON A SHA-256 CONNECTION IT MADE EVERY AUTHENTICATED REQUEST WE SENT A `401`.**
   *2026-11-22, answering go's G-22d-3 at go `6bd9be7f`. Fixed `271431c` at `create_authenticated_request`. Rows:

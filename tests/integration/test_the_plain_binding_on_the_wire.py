@@ -300,3 +300,39 @@ async def test_ecs_still_works_on_a_peer_that_serves_plain(plain_peer) -> None:
     finally:
         conn.close()
         await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_an_empty_message_on_an_established_session_ends_it_with_no_byte(
+    plain_peer,
+) -> None:
+    """§2 `1 ≤ len`, and *"a malformed message ends the session with no byte
+    sent"* (`ENTITY-CORE-PROTOCOL` §4.0).
+
+    ⛔ conformance ``ROUTING-2026-11-28-f-entity-core-py-five-session-rules-the-peer-breaks-at-0-8-3-40``
+    (``CORE-PLAIN-DELIMIT-1``): `len16 = 0x0000`, then a well-formed request,
+    was answered with a signed ``400 invalid_request`` and a ``CLOSE``.
+    ``PlainError`` was a bare ``Exception``, so it reached the serve loop's
+    generic (coded-refusal) arm instead of the no-byte one.
+    """
+    conn = await Connection.connect(
+        "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME,
+    )
+    try:
+        # Take the socket from the dialer's reader loop: this row reads raw.
+        task = conn._reader_task
+        assert task is not None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raw_reader, raw_writer = conn.reader._reader, conn.writer._writer
+
+        raw_writer.write(b"\x00\x00")  # a `plain` message whose len16 is 0
+        await raw_writer.drain()
+        answer = await asyncio.wait_for(raw_reader.read(), timeout=3.0)
+        assert answer == b"", (
+            f"an empty `plain` message was answered {answer[:24]!r}…; §2 "
+            f"ends the session with no byte"
+        )
+    finally:
+        conn.close()
+        await conn.wait_closed()

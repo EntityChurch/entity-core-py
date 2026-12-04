@@ -45,6 +45,8 @@ import hashlib
 import os
 from dataclasses import dataclass
 
+from entity_core.protocol.session_transport import SessionTransportError
+
 __all__ = [
     "LARGEST_DATA_BODY",
     "PLAIN_BINDING_LABEL",
@@ -99,12 +101,19 @@ LEN16_MAX = 0xFFFF
 LARGEST_DATA_BODY = LEN16_MAX - 1
 
 
-class PlainError(Exception):
+class PlainError(SessionTransportError):
     """A defect in this binding's own bytes.
 
     §2: *"a malformed message ends the session with no byte sent"*
     (`ENTITY-CORE-PROTOCOL` §4.0) — so every raise here is a close, never a
     coded frame. The channel is beneath the layer that can answer.
+
+    ⛔ **It said so here and nowhere the serve loop could read.** As a bare
+    ``Exception``, an empty body (``len16 = 0``) fell to the loop's generic
+    arm, which answers a coded ``400 invalid_request`` and then sends
+    ``CLOSE`` (conformance ``ROUTING-2026-11-28-f-entity-core-py-five-session-rules-the-peer-breaks-at-0-8-3-40``,
+    ``CORE-PLAIN-DELIMIT-1``). Being a :class:`SessionTransportError` puts it
+    in the no-byte arm at both ends.
     """
 
 

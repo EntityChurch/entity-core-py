@@ -10,6 +10,14 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐ **`read_raw_frame` CANNOT SEE A `CLOSE`, SO A "NO BYTE" ROW BUILT ON IT PASSES A PEER THAT SENDS ONE.**
+  *2026-12-01, conformance `-28-f` (`CORE-CLOSE-FRAME-BOUNDARY-1`, `CORE-TRANSPORT-MALFORMED-1`). Enforcement point:
+  the two rows in `test_preadmission_refusal_4_11.py` now read `session.stream._reader.read()` to EOF and assert
+  `b""`.* `tests/session_helpers.py`'s `read_raw_frame` returns `None` for a `CLOSE`, an EOF and any exception
+  alike, so `test_a_close_mid_frame_is_refused_with_no_byte` was green at `1bb1230` while the peer sent a 19-byte
+  `CLOSE` — the conformance seat's independent suite saw it, and go's oracle passed it too (conformance `-28-g`).
+  **A row about *no byte* reads bytes**: raw to EOF, `== b""`. Neither tightened row was run against the
+  pre-`bd90f92` code, so neither is mutation-verified.
 - ⛔ **A "NO BYTE" ROW THAT READS WITH `session.recv()` CANNOT SEE A `CLOSE`: IT RAISES ON A CLOSE AND ON A BARE END
   ALIKE. COUNT THE RAW BYTES UNTIL EOF.**
   *2026-11-30, go `-29-c` §4 and `-30-d` G1. Enforcement point: `_bytes_until_eof` in
