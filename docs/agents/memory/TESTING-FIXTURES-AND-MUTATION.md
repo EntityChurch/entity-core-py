@@ -10,6 +10,43 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐⭐ **A FIXTURE THAT HANDS A HANDLER A BETTER-FORMED VALUE THAN THE WIRE DOES IS NOT A
+  TEST OF THE WIRE PATH — AND IT PASSES.**
+  *2026-10-12, core rev 14 S-15 rule 3 (K-38). Enforcement point:
+  `tests/unit/test_s15_mints_are_bounded_by_the_caller.py::test_register_persists_the_callers_
+  chain_so_parent_resolves_later` builds its caller capability as `token.data`, the bare dict
+  the dispatcher actually passes, and is mutation-checked against the entity-shaped form.*
+  S-15 rule 3 records the caller's token as a handler grant's `parent`; dispatch resolves it
+  from durable state. We built the mint, built the reader, wrote the row, went green — and the
+  cohort gate failed **both** K-38 rows on their *positive controls*: the handler was refused
+  **before** anything was revoked. Three sub-defects, and the last one is this entry.
+  Our dispatcher sets `caller_capability = verification.capability_entity.data` — the **bare
+  data dict**, no `type`, no `data` key. The row's fixture built it with
+  `to_dict(include_hash=True)` instead, so the walk found a `data.parent`, re-hashed a
+  well-formed entity, and did the right thing with a value no wire request produces. Against
+  the real shape the walk collapsed to one link and `Entity.from_dict` built a **typeless**
+  entity whose hash is not the one recorded as `parent`.
+  **Ask of every fixture: did I construct this, or did I copy what the dispatcher constructs?**
+  For anything that walks, re-hashes or re-encodes a caller-supplied value, grep the
+  dispatcher for the field's assignment and use *that* expression. This is rust's *"assert on
+  the artifact, not the verdict"* one level further out: assert on the artifact **in the shape
+  the wire delivers it**.
+
+- ⭐⭐ **A POSITIVE CONTROL IS THE ONLY THING THAT CATCHES A RULE THAT REFUSES EVERYTHING —
+  AND A ROW WHOSE FIXTURE ESTABLISHES THE STATE THE BEHAVIOUR IS SUPPOSED TO ESTABLISH CANNOT
+  CATCH IT EITHER.**
+  *2026-10-12, same round. Enforcement point: the row above presents a token it asserts is
+  **not** in the store first (`assert store.get(...) is None, "fixture must not pre-store it"`).*
+  Every local K-37/K-38 row built its caller token with `store.put(...)` to make the fixture
+  work. That is the one thing a wire caller never does — the token arrives in `included`,
+  request-scoped, and persists nothing. So the rows proved the mint and the reader and were
+  **structurally incapable** of proving that `register` establishes the durable state the
+  reader depends on. go's rows caught it because they drive the sequence over a socket and
+  assert the **200 before the revoke**.
+  Two habits: when a rule's effect is *"refuse X after Y"*, the row asserts **not-refused
+  before Y** as loudly as refused after. And when a fixture calls `put`/`set`/`emit` to set
+  something up, ask whether the thing under test is supposed to be what puts it there.
+
 - ⭐⭐⭐ **WHEN A ROW DRIVES A SEQUENCE, THE ORDER *IS* THE FIXTURE — AND AN ATTACK THAT
   REORDERS THE SAME THREE STEPS WILL PASS IT.**
   *2026-10-09/10, core rev 9 S-7 → rev 10 A-32 (our `SA-PY-82`). Enforcement point: the

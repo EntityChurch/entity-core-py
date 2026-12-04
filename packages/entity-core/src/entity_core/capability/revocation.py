@@ -64,8 +64,7 @@ there is no second place a marker can live and no promotion to get right. See
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from entity_core.protocol.entity import Entity
@@ -120,26 +119,14 @@ def capability_path_for(
     return None
 
 
-#: Decides whether any key on a link — its granter(s) or its grantee — is
-#: revoked (S-9). Injected rather than imported so that `entity-core`'s
-#: capability tier does not depend on the peer-key tier, and so a caller
-#: holding only a content store and a tree can still run the chain walk.
-KeyRevocationCheck = Callable[[dict[str, Any], "RevocationContext"], bool]
-
-
-def _no_key_revocation(_link: dict[str, Any], _ctx: Any) -> bool:
-    """The default ``any_key_revoked``: no key is known-revoked.
-
-    ⚠ This default is **fail-open by construction**, and that is deliberate
-    and bounded: a caller with no peer-key store cannot answer the question,
-    and answering *"revoked"* instead would refuse every chain at every peer
-    that has not built S-9. The real check is wired in by
-    :func:`entity_core.capability.key_revocation.default_key_revocation_check`
-    at every site that has a tree to read it from, and
-    ``test_s7_every_link.py`` asserts the peer's own context carries it — the
-    default must never be what a peer runs in production.
-    """
-    return False
+# ⚠ **`KeyRevocationCheck` and its fail-open default are GONE** (revision
+# 12). S-9 made a *key* a revocable thing, so the chain walk asked of every
+# link whether its granter(s) or grantee had been revoked, through an
+# injected predicate whose default answered "no" for any caller with no
+# peer-key store. S-9 is withdrawn — *"a stolen identity key is that
+# identity"* — and with it the only fail-open default in this module. S-7's
+# algorithm now asks exactly one question per link, and markers are the only
+# revocation authority.
 
 
 @dataclass
@@ -153,20 +140,13 @@ class DefaultRevocationContext:
     entity_tree: EntityTree
     content_store: ContentStore
     included: dict[bytes, dict[str, Any]] | None = None
-    any_key_revoked: KeyRevocationCheck = field(default=_no_key_revocation)
-    #: S-9's bounded cache (`RevokedKeyCache`), when the caller has one. Typed
-    #: ``Any`` so this module does not import the peer-key tier — the
-    #: dependency direction that keeps ``any_key_revoked`` injectable. A
-    #: context without one reads only the grow-only subtree, which **misses a
-    #: floor-only key's revocation**: that is the one tier that lives in the
-    #: cache alone.
-    revoked_key_cache: Any = None
-    #: ⚠ **There is no ``marker_cache`` member, and there is no
-    #: ``promote_cached_marker`` hook.** Revisions 7 to 9 had both; revision
-    #: 10 withdrew the tier they served (`SA-PY-82`), and a dataclass field
-    #: is exactly where a withdrawn mechanism survives its deletion — a
-    #: context still carrying one satisfies the protocol and nothing reads
-    #: it. A marker lives in the grow-only subtree or nowhere.
+    #: ⚠ **There is no ``any_key_revoked``, no ``revoked_key_cache``, no
+    #: ``marker_cache`` and no ``promote_cached_marker`` hook.** Revisions 7
+    #: to 10 had each of them and the proposal withdrew each in turn, and **a
+    #: dataclass field is exactly where a withdrawn mechanism survives its
+    #: deletion** — a context still carrying one satisfies the protocol while
+    #: nothing reads it. A marker lives in the grow-only subtree or nowhere,
+    #: and a key is not a revocable thing.
 
     def capability_path_for(self, cap_hash: bytes) -> str | None:
         return capability_path_for(self.entity_tree, cap_hash)
@@ -241,9 +221,6 @@ def is_revoked(
 
     * a repeated hash is a cycle and returns true (defensive);
     * a marker at **this** link's hash returns true;
-    * a revoked key on this link returns true (S-9 — every granter and the
-      grantee; for a multi-granter root, fewer than ``threshold`` live,
-      unwithdrawn signatures);
     * a null ``parent`` is the root with nothing revoked → false;
     * an **unresolvable** parent returns true.
 
@@ -259,9 +236,6 @@ def is_revoked(
     content_store = ctx.content_store
     entity_tree = ctx.entity_tree
     included = getattr(ctx, "included", None)
-    any_key_revoked: KeyRevocationCheck = getattr(
-        ctx, "any_key_revoked", _no_key_revocation,
-    )
     visited: set[bytes] = set()
 
     while True:
@@ -288,8 +262,6 @@ def is_revoked(
         # to promote.
         if marker_exists(entity_tree, current_hash):
             return True
-        if any_key_revoked(current, ctx):
-            return True
 
         data = current.get("data") or {}
         parent_hash = data.get("parent")
@@ -311,12 +283,12 @@ def resolve_chain_links(
     """:func:`chain_links` for a caller that holds a tree and a store.
 
     The **only** reason this exists is that chain resolution and the
-    revocation predicate are different questions with different safety
-    properties, and the predicate's context carries an injected
-    `any_key_revoked` whose default is fail-open. A caller resolving links
-    for a marker's `expires_at` has no business constructing that object —
-    and the gate that counts those constructions is right to refuse to tell
-    the two apart.
+    revocation predicate are different questions, and a caller resolving
+    links has no business constructing the predicate's context. Until
+    revision 12 that context also carried an injected `any_key_revoked`
+    whose default was fail-open, which made the separation a safety property
+    and not just tidiness; S-9's withdrawal removes the hazard and leaves
+    the distinction.
     """
     return chain_links(
         capability,

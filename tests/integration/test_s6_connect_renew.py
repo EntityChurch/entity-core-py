@@ -191,24 +191,35 @@ async def test_renew_returns_a_fresh_usable_grant(peer):
 
 @pytest.mark.asyncio
 async def test_renew_mints_the_lifetime_policy_gives_this_key(peer):
-    """S-7 rev 10 reaches renewal too, and by the same lookup.
+    """**A handshake or `renew` mint's lifetime is its policy entry's `ttl_ms`
+    — and with no entry, there is none** (S-6).
 
-    *"Every capability the handshake **or `connect:renew`** mints for a key
-    that no policy entry names … carries `expires_at`."* A renewal that read
-    a fixed default would quietly undo the scoping for every long-lived
-    client of a key the operator named — which is the population renewal
-    exists for, so the divergence would be invisible to a short test and
-    permanent in a deployment.
+    > *"A token the handshake or `renew` mints under a policy entry —
+    > `default` included — carries that entry's `ttl_ms`; absent, no
+    > `expires_at`."*
+
+    A renewal that read a fixed default instead would quietly undo the
+    operator's scoping for every long-lived client — which is the population
+    renewal exists for, so the divergence would be invisible to a short test
+    and permanent in a deployment. That is why the lookup is the same one at
+    both surfaces.
+
+    ⚠ **The stranger arm is inverted from revision 10.** S-7 rev 9/10 made
+    *every* mint for a key no policy entry names carry `expires_at`, so this
+    row asserted the opposite of what it asserts now. Revision 12 deletes the
+    floor's forced expiry: there is no longer a stranger/named-key
+    distinction, only *"is there an entry, and does it set `ttl_ms`"*.
     """
     keypair = Keypair.generate()
     conn = await _connect(keypair)
     try:
-        stranger = _token_from(await _renew(peer, conn))
-        created = stranger.data["created_at"]
-        assert stranger.data.get("expires_at") is not None, (
-            "a key no policy entry names renewed into non-expiring authority"
+        unnamed = _token_from(await _renew(peer, conn))
+        assert unnamed.data.get("expires_at") is None, (
+            "a key no policy entry names was renewed into a token with a "
+            "forced `expires_at`: the floor is minted as landed §4.4 says, "
+            f"and nothing forces a lifetime on it: {unnamed.data}"
         )
-        assert stranger.data["expires_at"] > created
+        assert "created_at" in unnamed.data
 
         # Name the key, with no `ttl_ms`: its authority is durable here.
         identity_hash = create_identity_entity(keypair).compute_hash()
@@ -340,50 +351,17 @@ async def test_revoke_alone_does_not_withdraw_the_scope_renew_mints(peer):
         await conn.wait_closed()
 
 
-@pytest.mark.asyncio
-async def test_renew_from_a_revoked_key_is_401_peer_revoked(peer):
-    """S-9 names this surface in terms: *"a `connect:renew` from it is 401
-    `peer_revoked`."*
-
-    ⚠ **401, not 403**, and the pair is deliberate: at `authenticate` and
-    `connect:renew` there is no authorization question yet, so a revoked key
-    fails *authentication*. A request authored by a revoked key is `403
-    peer_revoked` — same code, different status, and the status is what tells
-    a caller which remedy it needs.
-    """
-    keypair = Keypair.generate()
-    conn = await _connect(keypair)
-    try:
-        assert (await _renew(peer, conn)).status == 200, (
-            "positive control: renewal must work before the revocation, or "
-            "the row below cannot attribute"
-        )
-
-        # The key's own signed self-revocation, bound here. Writing it
-        # directly is the shortest honest route: the carriage path is S-9's
-        # and is driven in `test_s9_peer_key_revocation.py`.
-        identity = create_identity_entity(keypair)
-        identity_hash = identity.compute_hash()
-        revocation = Entity(
-            type="system/peer/revocation",
-            data={"peer": identity_hash, "revoked_at": 1},
-        )
-        peer.content_store.put(revocation)
-        peer.entity_tree.set(
-            peer.entity_tree.normalize_uri(
-                f"system/peer/revocations/{identity_hash.hex()}",
-            ),
-            revocation.compute_hash(),
-        )
-
-        refused = await _renew(peer, conn)
-        assert refused.status == 401, (
-            f"renewal from a revoked key answered {refused.status}: "
-            f"{refused.result}"
-        )
-        assert refused.result["data"].get("code") == "peer_revoked", (
-            refused.result
-        )
-    finally:
-        conn.close()
-        await conn.wait_closed()
+# ⚠ **`test_renew_from_a_revoked_key_is_401_peer_revoked` is GONE**
+# (revision 12). S-9 named this surface in terms — *"a `connect:renew` from
+# it is 401 `peer_revoked`"* — and the 401/403 pair was deliberate: at
+# `authenticate` and `renew` there is no authorization question yet, so a
+# revoked key failed *authentication*, while a request authored by one was
+# `403 peer_revoked`. Same code, different status, and the status told a
+# caller which remedy it needed.
+#
+# S-9 is withdrawn (§0.4): **a stolen identity key is that identity**, and to
+# whoever dials its `peer_id` the thief *is* that peer until each
+# counterparty's operator withdraws what its policy and tokens grant. So a
+# renewal is never refused on account of the caller's key — only on what
+# policy grants it, which `test_revoke_alone_does_not_withdraw_the_scope_
+# renew_mints` above covers.

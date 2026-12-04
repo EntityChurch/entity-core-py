@@ -14,6 +14,27 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⭐⭐⭐ **A RELAY LIST WHOSE ITEMS ARE MOSTLY NO-OPS AT YOUR SEAT IS THE MOST DANGEROUS KIND —
+  AND WE WROTE "BUILT" IN A TRACKER FOR SOMETHING WE HAD NOT BUILT.**
+  *2026-10-12, go's revision-13 relay (`ROUTING-2026-10-11-c` §2). Enforcement point: a build
+  list enters the tracker as a **per-item checklist**, and an item is marked built only when
+  the entry names the test or the gate row that holds it.*
+  go's §2 listed seven deletions. **Four were no-ops here** — S-5's request records,
+  `freshness`, `401 stale_request` and the 128-bit `request_id` were never built at this seat,
+  because the session is step 2 and unbuilt. The three real items got folded into one tracker
+  sentence, and one of them — *"`revoke`'s resource is its marker path"* (K-23) — **was not
+  built at all.** The tracker said it was. The cohort gate found it: a grant covering
+  `system/capability:revoke` whose resources were `app/only/*` answered `200` and bound the
+  marker.
+  The mechanism is not laziness. The deletions were real work, the row was written while they
+  were fresh, and *"and the three builds"* became a clause. **A list you can mostly discharge
+  by doing nothing reads as handled**, and the two or three items that are real work are
+  exactly the ones nobody re-checks.
+  ⚠ **And the gate is what found it, not a reading** — which is the second half: a claim about
+  our own build state is checkable, so check it rather than remembering it. This is go's own
+  lesson from `-10-11-a` §3 (*"go's packets said 'holds' when they meant 'built and green'"*)
+  in a smaller shape, read the same week we committed it.
+
 - ⭐ **A SIBLING'S CODE READ OF OUR PREDICATE CANNOT SEE A DEFECT IN THE ENCODING ITS OPERANDS
   ARRIVE IN — AND IT SCORED US CLEAN ON A ROW WE FAILED.**
   *2026-10-05, go's `ROUTING-2026-10-05-e` §2. The fifteenth axis of this file's law, and the

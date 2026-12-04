@@ -585,21 +585,21 @@ class TestThe404Row:
             PACKAGES
             / "entity-core/src/entity_core/peer/peer.py"
         ).read_text()
-        assert source.count("ExecuteResponse.handler_not_found(") == 2, (
-            "the row has exactly two call sites in this tree — the no-handler "
-            "branch and rev 7 R-3's unloaded seam; a third is a new 404 "
-            "surface to argue for, not a convenience"
+        assert source.count("ExecuteResponse.handler_not_found(") == 1, (
+            "the row has exactly ONE call site in this tree, the no-handler "
+            "branch. ⚠ It had TWO until revision 11: rev 7 R-3's unloaded "
+            "seam answered 404 for every `system/validate/` path in a build "
+            "that did not register the conformance surface, because *\"off by "
+            "default is not a property the wire can show\"* and a catch-all "
+            "would otherwise match and answer 501. The whole restriction is "
+            "withdrawn — *\"a token grants what it grants\"* — so a "
+            "conformance handler resolves like any other. A second call site "
+            "is a new 404 surface to argue for, not a convenience"
         )
         arm = source.split("if resolved.status == 404:", 1)
         assert len(arm) == 2, "the no-handler branch moved; re-point this row"
         assert "ExecuteResponse.handler_not_found(" in arm[1][:800], (
             "the no-handler branch must emit the row's own constructor"
-        )
-        seam = source.split("seam_refusal = self._refuse", 1)
-        assert len(seam) == 2, "the seam refusal moved; re-point this row"
-        assert "ExecuteResponse.handler_not_found(" in seam[1][:1200], (
-            "the unloaded-seam branch must emit the row's own constructor "
-            "(rev 7 R-3: 404, never the catch-all's 501)"
         )
 
     @pytest.mark.asyncio

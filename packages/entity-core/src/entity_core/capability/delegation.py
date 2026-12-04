@@ -1043,20 +1043,29 @@ def verify_capability_chain(
             # as revision 4 rewrites it — **`local_peer_id = audience`, and the
             # local peer has signed.**
             #
-            # ⚠ This read *"local peer is in `signers` AND has signed"*, which
-            # is landed §5.5 and is the exposure revision 4 closes: a K-of-N
-            # root minted for constituent A was honoured at constituent B,
-            # which never agreed to serve it. go measured both halves red here
-            # (`multisig.audience_other_constituent_rejected`,
-            # `audience_absent_rejected`) and recorded that neither was a
-            # defect under landed text.
+            # ⚠ **The `audience` checks are GONE and this is landed §5.5
+            # again** (revision 12): *"the local peer is in `signers` AND has
+            # signed."*
             #
-            # The two checks are **not** redundant. `audience` says which peer
-            # the group chose; *"and has signed"* says this peer took part.
-            # Keystone's C-2 is the row for dropping the second — a root
-            # naming the local peer as `audience` that the local peer never
-            # signed must be `403`, or a coordinator mints authority at a
-            # victim by naming it.
+            # Revision 4 rewrote M6 as **`local_peer_id = audience`, and the
+            # local peer has signed**, to close a real exposure: under landed
+            # text a K-of-N root minted for constituent A is honoured at
+            # constituent B, which never agreed to serve it. go measured both
+            # halves red here (`multisig.audience_other_constituent_rejected`,
+            # `audience_absent_rejected`) and recorded that **neither was a
+            # defect under landed text**. Revision 6 then typed the field a
+            # `system/hash` so the membership test was a byte compare, which
+            # was our `SA-PY-74` taken.
+            #
+            # Revision 12 withdraws the field. The exposure is the text's and
+            # a seat must not patch it locally — a group that wants authority
+            # at several peers issues one root per peer.
+            #
+            # ⭐ **Keystone's C-2 still binds, and it is the half that
+            # survives.** *"And has signed"* is not redundant with membership:
+            # a root naming the local peer in `signers` that the local peer
+            # never signed must be `403`, or a coordinator mints authority at
+            # a victim by naming it.
             if multi is not None:
                 if find_signature_by_signer is None:
                     return DelegationResult(
@@ -1067,46 +1076,17 @@ def verify_capability_chain(
                         chain_depth=depth,
                     )
 
-                # (1) `audience` is the content hash of **this peer's**
-                #     `system/peer` (§5.5 M6, rev 6). A byte compare, and the
-                #     reason it is one: as a `system/peer-id` string this
-                #     needed a cross-representation comparison against
-                #     `signers`, which are hashes — `SA-PY-74`, taken.
+                # (1) The local peer is a member of `signers`.
                 local_identity_hash = local_system_peer_hash
                 if local_identity_hash is None:
-                    # No caller-supplied hash and no resolvable signer whose
-                    # peer-id is ours: this peer is not in `signers`, which
-                    # is check (2)'s refusal and is reported as such.
                     return DelegationResult(
                         valid=False,
                         error=(
                             "Multi-granter root does not name this peer in "
-                            "`signers`, so it cannot be its `audience` "
-                            "either (§3.6, §5.5 M6)"
+                            "`signers` (§5.5 M6)"
                         ),
                         chain_depth=depth,
                     )
-                audience_hash = _normalize_hash(multi.audience)
-                if audience_hash is None or not hash_equals(
-                    audience_hash, local_identity_hash,
-                ):
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            f"Multi-granter root is valid only at its "
-                            f"`audience`: audience="
-                            f"{hash_to_display(audience_hash) if audience_hash else 'None'}"
-                            f", local="
-                            f"{hash_to_display(local_identity_hash)} "
-                            f"(§5.5 M6, rev 6)"
-                        ),
-                        chain_depth=depth,
-                    )
-
-                # (2) `audience` is a member of `signers` — now a byte
-                #     compare, with no identity lookup and no key needed, so
-                #     a listed signer that never signed no longer makes the
-                #     test unanswerable.
                 signer_hashes = [
                     h for h in (_normalize_hash(s) for s in multi.signers)
                     if h is not None
@@ -1117,18 +1097,14 @@ def verify_capability_chain(
                     return DelegationResult(
                         valid=False,
                         error=(
-                            f"Multi-granter `audience` "
-                            f"{hash_to_display(local_identity_hash)} is not a "
-                            "member of `signers`; §3.6 requires it to be one"
+                            f"Multi-granter root does not name this peer "
+                            f"{hash_to_display(local_identity_hash)} in "
+                            "`signers`; §5.5 M6 requires it"
                         ),
                         chain_depth=depth,
                     )
 
-                # (3) And the local peer has signed. Not redundant with (1):
-                #     `audience` says which peer the group chose, this says
-                #     this peer took part. Keystone's C-2 is the row for
-                #     dropping it — otherwise a coordinator mints authority at
-                #     a victim by naming it.
+                # (2) And the local peer has signed — keystone's C-2.
                 local_identity = lookup(local_identity_hash)
                 sig = (
                     find_signature_by_signer(current_hash, local_identity_hash)
@@ -1144,7 +1120,7 @@ def verify_capability_chain(
                     return DelegationResult(
                         valid=False,
                         error=(
-                            f"Multi-granter root names this peer as `audience` "
+                            f"Multi-granter root names this peer in `signers` "
                             f"and this peer has not signed it "
                             f"(local={local_peer_id}); §5.5 M6"
                         ),

@@ -48,8 +48,91 @@ from entity_core.protocol.auth import create_identity_entity, create_signature_e
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import validate_hash
+from entity_handlers._chain_proof import persist_chain_proof, request_entity
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import params_data as _params_data
+
+
+def _persist_callers_chain(ctx: HandlerContext) -> None:
+    """Keep what a later read of the caller's capability will need (S-15/S-10).
+
+    > *"The token's chain is persisted so the reader can answer after the
+    > request (S-10)."*
+
+    ⭐ **Without this, S-15 rule 3 is a bound that refuses everything.** Rule
+    3 records the presented capability's hash as `parent`, and dispatch then
+    reads that `parent` **from durable state** — deliberately, because a
+    `parent` a caller could satisfy by carrying it is a parent that bounds
+    nothing. But an inbound EXECUTE's `included` is request-scoped and
+    persists nothing (S-10), so the token the caller presented is gone the
+    moment the request ends: the next dispatch finds the `parent`
+    unresolvable, treats it as revoked, and the handler never runs again.
+
+    ⛔ **That is exactly how the cohort gate caught it here.** Both K-38 rows
+    failed on their **positive controls** — *"the handler answered
+    403/permission_denied BEFORE its token was revoked, want 200"* — so the
+    rule was enforcing, the mint was right, and the feature was inert. The
+    local suite could not see it: its K-38 rows persist the caller token
+    themselves to build the fixture, which is the one thing a wire caller
+    does not do. **A fixture that sets up the durable state the behaviour
+    depends on cannot test whether the behaviour establishes it.**
+    """
+    # ⚠ **Start from the HASH, not from `ctx.caller_capability`.** On the
+    # wire the dispatcher sets that field to the capability entity's **bare
+    # `data` dict** (`capability_data = verification.capability_entity.data`),
+    # not to `{type, data}`. Walking the bare dict finds no `data.parent`, so
+    # the chain collapses to one link, and `Entity.from_dict` on it builds an
+    # entity with **no type** — whose content hash is therefore not the hash
+    # recorded as `parent`. The peer then persists a wrong-hash entity and the
+    # real `parent` still resolves to nothing.
+    #
+    # ⛔ **This is the second time the same cause reddened the same two gate
+    # rows**, and the first fix (persisting the links at all) was necessary
+    # and not sufficient. The local row that was supposed to cover it built
+    # its fixture with `token.to_dict(include_hash=True)` — the entity shape —
+    # so it exercised a shape the dispatcher never produces. **A fixture that
+    # hands a handler a better-formed value than the wire does is not a test
+    # of the wire path.**
+    cap_hash = ctx.caller_capability_hash
+    if not cap_hash:
+        return
+    from entity_core.capability.delegation import (
+        ChainCollectStatus,
+        collect_authority_chain,
+    )
+
+    def _lookup(h: bytes) -> dict[str, Any] | None:
+        ent = request_entity(ctx, h)
+        return ent.to_dict(include_hash=True) if ent is not None else None
+
+    leaf = _lookup(bytes(cap_hash))
+    if leaf is None:
+        return
+
+    try:
+        collected = collect_authority_chain(leaf, _lookup)
+    except Exception:  # noqa: BLE001 — a failed walk persists nothing
+        return
+    if collected.status != ChainCollectStatus.OK or not collected.chain:
+        return
+
+    # ⚠ **The LINK ENTITIES themselves, and `persist_chain_proof` does not do
+    # it.** That function persists what *verifying* a link needs — each
+    # party's `system/peer` and each verified signature — and
+    # `EXTENSION-CONTINUATION`'s `install` stores the link it was handed
+    # separately, so the gap was invisible until a second caller appeared.
+    # Without this the `parent` hash resolves to nothing and S-15 rule 3
+    # refuses the handler on every later dispatch, revoked or not.
+    for link_dict in collected.chain:
+        try:
+            link = Entity.from_dict(link_dict)
+        except Exception:  # noqa: BLE001 — skip a link we cannot decode
+            continue
+        if ctx.emit_pathway.content_store.get(link.compute_hash()) is None:
+            ctx.emit_pathway.put_content_only(link)
+
+    persist_chain_proof(ctx, collected.chain)
+
 
 CAPABILITY_HANDLER_PATTERN = "system/capability"
 
@@ -465,31 +548,25 @@ def _read_policy_entry(
     if entity is None:
         return None
     data = entity.data
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    # S-15 rules 2/3: *"a mint under an entry (`request`, the handshake,
+    # `renew`) refuses an expired or revoked entry as no entry."*
+    from entity_core.capability.record_lifetime import policy_entry_is_live
+
+    if not policy_entry_is_live(
+        data, ctx.emit_pathway.entity_tree, ctx.emit_pathway.content_store,
+    ):
+        return None
+    return data
 
 
-def _exact_policy_entry_names_caller(
-    ctx: HandlerContext, caller_id: bytes | None,
-) -> bool:
-    """Does an **exact-match** entry with non-empty grants name this caller?
-
-    Not :func:`_resolve_policy_for_caller`, which falls through to
-    `default` — and `default` names no one, which is the whole distinction
-    every rule that reads it turns on (S-9's retention tier, S-7 rev 10's
-    lifetime, §7's seams). One reading of *names*, three rules, so this
-    delegates to the predicate the other two use rather than spelling the
-    lookup a second time.
-    """
-    if not caller_id:
-        return False
-    from entity_core.capability.record_lifetime import policy_names_key
-
-    return policy_names_key(
-        ctx.emit_pathway.entity_tree,
-        ctx.emit_pathway.content_store,
-        bytes(caller_id),
-        ctx.included,
-    )
+# ⚠ **`_exact_policy_entry_names_caller` is GONE** (revision 11). It answered
+# *"does an exact-match entry with non-empty grants name this caller"*, which
+# was the mint-side half of the seam rule — `default` names no one, and three
+# rules turned on that distinction (S-9's retention tier, S-7 rev 10's
+# named-key lifetime, §7's seams). All three are withdrawn, and with them the
+# last caller of this predicate.
 
 
 def _resolve_policy_for_caller(
@@ -786,47 +863,15 @@ async def _handle_request(
             return _error(403, "scope_exceeds_authority",
                           f"request exceeds policy entry: {sub_err}")
 
-    # ⛔ **§7 rev 10 — `request` MINTS A ROOT, so the seam rule has to hold
-    # here, and this is the hole `entity-core-rust` found before we shipped
-    # it** (its `ROUTING-2026-10-10-a` §3; live at go at `5bd856f`).
-    #
-    # Reading (c)'s argument is *"a child is a subset of its parent … only
-    # the root says what the operator issued."* The step missing from it is
-    # that this operation mints `parent: null` **from the caller's own
-    # requested grants**, validated as an attenuation of the caller's
-    # capability. On the posture the seams run in — conformance mode, open
-    # access, floor effectively `*` — a requested scope of
-    # `system/validate/clock` **is** an attenuation of `*`. So a stranger
-    # handshakes, asks the peer to mint it a root naming the seam, and the
-    # dispatch check admits it: `elapse` then `discard` raise `R` past every
-    # deadline, after which the peer mints and signs nothing.
-    #
-    # The remedy is rust's and we build it verbatim, because a cohort split
-    # on an unruled reading costs every seat a red row: **a root this peer
-    # mints names a seam only for a key an exact-match policy entry names.**
-    # The lookup is at the **mint**, where this handler already consults the
-    # policy table twice — dispatch still reads the token alone and asks
-    # nothing of any delegator, which is the property that made (c) better
-    # than (b).
-    #
-    # ⚠ **`delegate-request` needs no such clause**: it mints with a
-    # `parent`, so the chain walk reaches a root that does not name the
-    # seams and the dispatch check refuses there.
-    if not _exact_policy_entry_names_caller(ctx, caller_id):
-        from entity_core.capability.record_lifetime import without_seam_names
-
-        narrowed = without_seam_names(grants)
-        if narrowed is not grants:
-            if not narrowed:
-                return _error(
-                    403, "scope_exceeds_authority",
-                    "a requested scope naming only the conformance seams "
-                    "(`system/validate/`) is refused for a key no exact-match "
-                    "policy entry names: neither the floor nor the `default` "
-                    "entry may confer them, and `request` mints a root "
-                    "(§7, rev 10)",
-                )
-            grants = narrowed
+    # ⚠ **The mint-side seam clause that stood here is GONE** (revision 11).
+    # `request` mints a root, so reading (c) needed a clause here as well as
+    # at dispatch — a stranger could otherwise ask the peer for a root naming
+    # `system/validate/clock` and be minted one, because on an open-access
+    # posture that scope *is* an attenuation of `*`. rust found it, all three
+    # seats built it, and the proposal withdrew the entire restriction the
+    # next morning: *"a token grants what it grants."* The two ceilings above
+    # — the caller's capability and the policy entry — are the whole bound on
+    # what this operation mints.
 
     granter_hash, identity_entity = _local_identity_hash(ctx)
     if granter_hash is None or identity_entity is None:
@@ -992,7 +1037,8 @@ async def _handle_revoke(
     write the marker only.
 
     Authorization is the standard dispatch check on
-    ``system/capability:revoke`` — no granter-identity carve-out.
+    ``system/capability:revoke`` — no granter-identity carve-out — **plus the
+    resource check below**, which the dispatcher cannot run for us.
     """
     data = _params_data(params)
     token_hash = data.get("token")
@@ -1001,6 +1047,53 @@ async def _handle_revoke(
                       "revoke requires `token` (hash bytes of the target capability)")
     if all(b == 0 for b in token_hash):
         return _error(400, "invalid_request", "revoke target is the zero hash")
+
+    # ⭐ **S-7 (revision 13), K-23 — `revoke`'s resource is the MARKER IT
+    # WRITES**, so a grant's `resources` bound what it may revoke exactly as
+    # they bound every other write.
+    #
+    # > *"**`revoke`'s resource is the marker it writes**,
+    # > `system/capability/revocations/{hex(target)}`, so a grant's
+    # > `resources` bound what it may revoke as they bound every other write.
+    # > **The refusal code is `403 capability_denied`**, the dispatch check's,
+    # > replacing `scope_exceeds_authority`, which is the code for a mint that
+    # > exceeds its caller."*
+    #
+    # ⛔ **Checked HERE and not by the dispatcher, and that is the whole
+    # reason this was missed.** The target is in `params`, so an EXECUTE
+    # carrying no `resource` presents the dispatcher with nothing to check —
+    # go hit the same thing and said so in one line: *"the target is in
+    # `params`, so dispatch never saw a resource."* A reviewer reading the
+    # dispatch path finds a resource check that looks complete and is simply
+    # never reached for this operation.
+    #
+    # ⚠ **The local suite could not see this and the cohort gate could.**
+    # `security.revocation_resource_not_covering_marker_denied` drives a
+    # grant covering `system/capability:revoke` whose resources are
+    # `app/only/*` and wants `403`; this peer answered **`200`** and bound
+    # the marker. Our own revoke rows all grant `revoke` with resources that
+    # happen to cover `system/capability/*`, so every one of them passed
+    # through a check that did not exist.
+    marker_path = _revocation_path_for(token_hash)
+    caller_cap = _caller_cap_data(ctx)
+    if caller_cap is not None:
+        from entity_core.capability.checking import check_path_permission
+
+        if not check_path_permission(
+            caller_cap,
+            operation="revoke",
+            path=marker_path,
+            local_peer_id=ctx.local_peer_id,
+            handler_pattern=CAPABILITY_HANDLER_PATTERN,
+            granter_peer_id=ctx.caller_capability_granter_peer_id,
+        ):
+            return _error(
+                403, "capability_denied",
+                f"the caller's capability does not cover {marker_path}, the "
+                "marker this revoke would write (S-7, K-23): a grant's "
+                "`resources` bound what it may revoke as they bound every "
+                "other write",
+            )
 
     # The target SHOULD resolve so we can produce a sensible marker, but a
     # wire-only target hash with no resolvable entity is still legitimate
@@ -1016,54 +1109,39 @@ async def _handle_revoke(
     now = _now_ms()
     reason = data.get("reason")
 
-    # ⭐ **S-7 rev 9/10: a record is bound only when its LIFETIME is known
-    # here. Otherwise the revoke is REFUSED `404 target_unresolved`.**
+    # ⚠ **Three mechanisms stood here and revisions 12/13 delete all three.**
     #
-    # > *"Any other revoke whose target does not resolve here to a chain
-    # > rooted at this peer is refused `404 target_unresolved` (rev 10): the
-    # > revoker learns at once that nothing was recorded, and its remedy is
-    # > to present the chain."*
-    #
-    # Revision 9 cached it and answered `200 cached: true`; we filed that as
-    # fail-open (`SA-PY-82`) and revision 10 withdrew the cache rather than
-    # patching it — see :func:`_refuse_unresolvable_revoke`.
-    #
-    # ⛔ **Two things this replaced, and both were fail-opens in a direction
-    # nobody expected.** Revisions 5 to 8 asked *who pays* instead of *when
-    # does it die*: a case-(b) revoke on a floor-rooted chain was cached
-    # because the floor names no one, and everything else was charged against
-    # a declared quota. The quota **refused revocations** past the limit
-    # (go's F-5), which is the fail-open direction — refusing to record a
-    # revocation keeps the revoked authority alive — and the chosen set it
-    # charged against leaked four ways. Both are withdrawn (§15.1).
+    # * **`404 target_unresolved`** — a revoke whose target did not resolve
+    #   here to a chain rooted at this peer was refused, so the revoker
+    #   learned at once that nothing was recorded. Revision 9 had cached it
+    #   and answered `200 cached: true`; we filed that as fail-open
+    #   (`SA-PY-82`) and revision 10 withdrew the cache. **Revision 12
+    #   withdraws the refusal too**: a bare-hash revoke of an unknown link is
+    #   `200` with a marker that carries no `expires_at`.
+    # * **The withdrawal branch** — a multi-granter constituent removing its
+    #   own signature, written as its own type at its own path because a
+    #   withdrawal takes one signature off a count and never revokes the
+    #   token. Deleted with case (b) and withdrawals.
+    # * **The marker's `expires_at`** (revision 13) — the earliest expiry on
+    #   the target's chain, so a marker never outlived what it cancelled.
+    #   §0.4: *"discarding a marker when the chain it cancels expires revives
+    #   that chain if the clock is set back. A marker is a write `revoke`'s
+    #   authority caused, and it is kept, as landed."* And with nothing
+    #   discarded, nothing needs a lifetime.
     #
     # A revocation **is never refused for want of a budget.** There is no
-    # `429` on this path and there is no counter to exceed; a revoke falls
-    # under §4.10's ordinary bounds like any other write, and *"a peer that
-    # must shed load SHOULD shed anything else first."*
-    if not ctx.revoke_lifetime_known:
-        return _refuse_unresolvable_revoke(token_hash)
+    # `429` on this path and no counter to exceed; a revoke falls under
+    # §4.10's ordinary bounds like any other write.
 
-    # **A constituent's withdrawal is its own type, at its own path.**
+    # **A repeat answers the record already bound** (rev 7 G-3). A repeat is
+    # idempotent rather than claiming to have written something it did not.
     #
-    # A withdrawal removes **one signature from a count**; it never revokes
-    # the token. A K-of-N root signed by `threshold + 1` constituents
-    # survives one withdrawal — which is the whole point of K-of-N — so
-    # writing a `system/capability/revocation` at a withdrawal path would
-    # kill a grant that is still valid. go bound a revocation naming the root
-    # with `revoked_by` the constituent, and revision 5 moved both seats onto
-    # this type (Q-19).
-    if ctx.case_b_kind == "withdrawal":
-        return _write_withdrawal(ctx, token_hash, now=now)
-
-    # **A repeat answers the record already bound** (rev 7 G-3). The record
-    # is never overwritten — the subtree is grow-only — so a repeat is
-    # idempotent and *says so*, instead of claiming to have written something
-    # it did not.
-    marker_path = _revocation_path_for(token_hash)
-    existing = _bound_record(ctx, marker_path)
-    if existing is not None:
-        return _revoke_result(path=marker_path, record=existing)
+    # ⚠ **Not "the subtree is grow-only" any more** — revisions 12/14 delete
+    # that reservation and A-52 makes unbinding a marker a stated way to
+    # restore what it revoked. A rebind is an ordinary write; this arm is
+    # about not re-emitting an identical record, not about refusing one.
+    if _bound_record(ctx, marker_path) is not None:
+        return _revoked_status(token_hash)
 
     # Universal revoke: unbind the cap's path (an INDEX — S-7 deletes the
     # path check, so this no longer revokes anything by itself) and write the
@@ -1072,82 +1150,46 @@ async def _handle_revoke(
     if storage_path is not None:
         ep.entity_tree.remove(storage_path)
 
+    # ⚠ **No `revoked_by`** (revision 12). S-7 rev 8 (R-h) made it required —
+    # *"this peer is the revoker of what it revokes on its own decision"* —
+    # because case (b) made *who wrote this marker* a real question: a marker
+    # could be written by a granter upstream of the target and not only by
+    # the root's own operator. Case (b) is gone, so `revoke` is authorized by
+    # a capability at this peer like any other write and the field answers a
+    # question nobody can now ask.
     marker_data: dict[str, Any] = {"token": token_hash, "revoked_at": now}
     if isinstance(reason, str) and reason:
         marker_data["reason"] = reason
-    # S-7: `revoked_by` — who wrote it. Case (b) makes that a real question:
-    # a marker can now be written by a granter upstream of the target and not
-    # only by the root's own operator.
-    # S-7 rev 8 (R-h): `revoked_by` is **required**, and the premise this
-    # seat filed against it was answered by naming the peer — *"this peer is
-    # the revoker of what it revokes on its own decision."* So a marker
-    # written on this peer's own decision (`EXTENSION-ROLE`'s unassign,
-    # `EXTENSION-IDENTITY`'s cascade) names this peer, and there is no marker
-    # without the field.
-    marker_data["revoked_by"] = (
-        ctx.author_identity_hash
-        if ctx.author_identity_hash is not None
-        else _local_identity_hash(ctx)[0]
-    )
-    # S-7: `expires_at` is the **earliest** on the target's chain, because the
-    # chain dies when its first link does. A marker carrying the target's own
-    # expiry would outlive the chain whenever an ancestor expires sooner, and
-    # a marker discardable while the authority it cancels is still
-    # presentable is the one shape a grow-only set must not have.
-    #
-    # ⚠ **Read from the chain the authorizer resolved**, not re-resolved from
-    # the store. Under rev 9 a case-(a) target may be presented in `included`
-    # and stored nowhere, so a store-only read returns `None` and writes a
-    # **permanent** marker for a chain that expires in 24 hours — the exact
-    # shape S-7 is bounding. go's row reads the value off the wire
-    # (`revocation_case_b_marker_lifetime_is_the_chain_s`).
-    chain_expiry = _chain_expiry_for(ctx, token_hash)
-    if chain_expiry is not None:
-        marker_data["expires_at"] = chain_expiry
 
     marker_entity = Entity(type="system/capability/revocation", data=marker_data)
     ep.emit(marker_path, marker_entity, emit_ctx)
 
-    return _revoke_result(path=marker_path, record=marker_entity)
+    return _revoked_status(token_hash)
 
 
-def _revoke_result(*, path: str, record: Entity) -> dict[str, Any]:
-    """``200`` with a ``system/capability/revoke-result`` (rev 7 G-3).
+def _revoked_status(token_hash: bytes) -> dict[str, Any]:
+    """``200`` with landed §6.2's `system/protocol/status`.
 
-    ⭐ **Both fields are required, and a `200` always means a record is
-    bound** (rev 10). They were optional, beside a `cached` flag, for the one
-    case this handler no longer has: a revoke whose lifetime was unknown
-    here, held in a bounded cache and answered `200` with nothing bound.
-    That case is `404 target_unresolved` now, so there is no `200` left that
-    names no record — and keeping the fields optional would leave the shape
-    of the withdrawn answer reachable.
+    ⚠ **This was a `system/capability/revoke-result`** carrying `{path,
+    record}` plus the record itself in `envelope_included` (rev 7 G-3), so a
+    caller could read *which* record a revoke wrote and when it could be
+    discarded. It existed because the peer decided which record a revoke
+    produced — a marker or a withdrawal, case (a) or case (b) — and *"the
+    caller cannot otherwise learn either"*: a case-(b) revoker typically
+    holds no read on `system/capability/`.
 
-    Landed §3.6 types `revoke`'s **input** and nothing it returns, and the
-    peer decides which record a revoke writes — case (a) or case (b), a
-    marker or a withdrawal — and whom it charges. **The caller cannot
-    otherwise learn either**: a case-(b) revoker typically holds no read on
-    `system/capability/`, which is the whole point of case (b) needing no
-    capability. go's rows read the record out of the response for exactly
-    that reason.
-
-    The record also goes in the response's ``included``, so the caller can
-    read its ``expires_at`` and know when the record may be discarded.
+    **Revision 12 deletes the type with case (b) and withdrawals.** There is
+    one record a revoke can write again, the caller is authorized at this
+    peer and can read it, and landed §3.6 types `revoke`'s input and nothing
+    it returns.
     """
-    data: dict[str, Any] = {"path": path, "record": record.compute_hash()}
-    result: dict[str, Any] = {
-        "type": "system/capability/revoke-result",
-        "data": data,
+    return {
+        "status": 200,
+        "result": {
+            "type": "system/protocol/status",
+            "data": {"status": "revoked", "token": token_hash},
+        },
     }
-    included: list[dict[str, Any]] = [record.to_dict(include_hash=True)]
-    out: dict[str, Any] = {"status": 200, "result": result}
-    if included:
-        # §3.3's cross-impl convention for a multi-entity result, and the
-        # dispatcher's own key: `envelope_included`, not `included`. A handler
-        # that writes `included` here is silently dropped — the entity never
-        # reaches the wire and the result names a record the caller cannot
-        # resolve.
-        out["envelope_included"] = included
-    return out
 
 
 def _bound_record(ctx: HandlerContext, path: str) -> Entity | None:
@@ -1163,145 +1205,13 @@ def _bound_record(ctx: HandlerContext, path: str) -> Entity | None:
     return ctx.emit_pathway.content_store.get(bytes(bound))
 
 
-def _refuse_unresolvable_revoke(token_hash: bytes) -> dict[str, Any]:
-    """A revoke whose lifetime is unknown here: **refused** (rev 10).
-
-    > *"Any other revoke whose target does not resolve here to a chain rooted
-    > at this peer is refused `404 target_unresolved`: the revoker learns at
-    > once that nothing was recorded, and its remedy is to present the chain.
-    > A token whose chain is not rooted here confers nothing here until it is
-    > presented, and it cannot be presented without its chain."*
-
-    .. rubric:: This seat filed the defect and lost the remedy, correctly
-
-    Revision 9 held such a revoke in a bounded cache and answered `200` with
-    `cached: true`. We filed `SA-PY-82` against it: a revoke is *"never
-    refused for want of a budget"*, so any identity able to reach case (a)
-    sends `declared_size` junk revokes and evicts the operator's genuine
-    record, after which **the revoked authority is honoured again**. Our
-    remedy was to bind the record the moment the walk resolved the link it
-    named. Arch upheld the defect and withdrew the mechanism instead
-    (rev 10 §16.1 (1)): promotion closes the window **after** the first use,
-    and a flood between the revoke and that use still evicts it — *"a
-    bounded store of records that may still matter cannot be made safe by
-    promotion."* Our own end-to-end row drove *revoke, use, flood* and never
-    *revoke, flood, use*, which is why we did not see it.
-
-    ⚠ **A `404` here is not a refusal for budget.** Nothing was recorded
-    because nothing could be bounded, and the revoker is told so at once —
-    which is strictly more than a `200` it may later discover was forgotten.
-    The remedy is to resend presenting the chain, and the SDK's `revoke`
-    already holds the token entity wherever it held the hash, because it
-    reads the hash *off* the entity.
-    """
-    return _error(
-        404,
-        "target_unresolved",
-        f"revoke target {bytes(token_hash).hex()[:16]}… does not resolve "
-        "here, from the store or this request's `included`, to a chain "
-        "rooted at this peer, and this peer did not author the revoke: "
-        "nothing is recorded, and the remedy is to present the target's "
-        "chain (S-7, rev 10; §6.2 `target_unresolved`)",
-    )
-
-
-def _write_withdrawal(
-    ctx: HandlerContext, token_hash: bytes, *, now: int,
-) -> dict[str, Any]:
-    """A constituent's withdrawal of its own signature (S-7, rev 5)."""
-    from entity_core.capability.multi_granter import withdrawal_path
-
-    signer = ctx.author_identity_hash
-    if signer is None:
-        return _error(
-            400, "invalid_request",
-            "a withdrawal needs an authenticated author to name as `signer`",
-        )
-
-    path = withdrawal_path(token_hash, signer)
-    # A repeat answers the record already bound (rev 7 G-3): the subtree is
-    # grow-only, so the record is never overwritten.
-    existing = _bound_record(ctx, path)
-    if existing is not None:
-        return _revoke_result(path=path, record=existing)
-
-    withdrawal_data: dict[str, Any] = {
-        "token": token_hash,
-        "signer": signer,
-        "revoked_at": now,
-    }
-    # The root's `expires_at`, copied by the handler (S-7: *"a withdrawal's is
-    # its root's"*). A withdrawal without one is permanent.
-    #
-    # Read from the resolved chain, not only from the store: a withdrawal's
-    # target is a multi-granter **root**, so the chain is one link and its
-    # earliest expiry *is* the root's — but under rev 9 that root may have
-    # been presented rather than stored, and a store-only read then makes
-    # every withdrawal permanent.
-    expires_at = _chain_expiry_for(ctx, token_hash)
-    if expires_at is None:
-        target = _resolve_token_entity(ctx, token_hash)
-        if target is not None:
-            value = (target.data or {}).get("expires_at")
-            if isinstance(value, int) and not isinstance(value, bool):
-                expires_at = value
-    if expires_at is not None:
-        withdrawal_data["expires_at"] = expires_at
-
-    entity = Entity(type="system/capability/withdrawal", data=withdrawal_data)
-    ctx.emit_pathway.emit(path, entity, EmitContext.bootstrap())
-    # ⚠ **The record is carried, and the RESULT is a `revoke-result`.**
-    #
-    # Two moves, one after the other. First this answered
-    # `system/protocol/status` with the three values inside, and go's rows
-    # read the *type*: a caller that needs the record's `expires_at` cannot
-    # get it from a status. So it answered the record itself. Revision 7 then
-    # typed `revoke`'s output for the whole operation (G-3) — because a
-    # caller also cannot tell a marker from a withdrawal, or a bound record
-    # from a cached one, from the record alone. The record is now in
-    # `included` and the result says where it went.
-    return _revoke_result(path=path, record=entity)
-
-
-def _chain_expiry_for(
-    ctx: HandlerContext, token_hash: bytes,
-) -> int | None:
-    """The earliest `expires_at` on the target's chain, or ``None`` (S-7).
-
-    **The authorizer's chain first.** `ctx.revoke_target_chain` is the chain
-    the dispatcher resolved and rehashed to decide whether this record's
-    lifetime is known at all, so it is by construction the same chain the
-    binding decision was made on. Re-resolving here would let the two drift —
-    and under revision 9 it would drift in the one direction that matters: a
-    presented-but-unstored chain resolves to nothing from the store, and a
-    marker with no `expires_at` is **permanent**.
-
-    The store walk remains as the fallback for an internally-synthesised
-    context (`EXTENSION-ROLE`'s unassign, the identity cascade), which has no
-    dispatcher behind it and whose targets are bound by definition.
-    """
-    from entity_core.capability.revocation import (
-        DefaultRevocationContext,
-        chain_links,
-        earliest_expires_at,
-    )
-
-    if ctx.revoke_target_chain:
-        return earliest_expires_at(ctx.revoke_target_chain)
-
-    stored = ctx.emit_pathway.content_store.get(token_hash)
-    if stored is None:
-        return None
-    links = chain_links(
-        stored.to_dict(),
-        DefaultRevocationContext(
-            entity_tree=ctx.emit_pathway.entity_tree,
-            content_store=ctx.emit_pathway.content_store,
-        ),
-    )
-    if links is None:
-        return None
-    return earliest_expires_at(links)
+# ⚠ **Three helpers stood here and are GONE** (revisions 12/13):
+# `_refuse_unresolvable_revoke` (the `404 target_unresolved` body),
+# `_write_withdrawal` (a constituent's withdrawal of its own signature, at
+# `system/capability/withdrawals/{hex(token)}/{hex(signer)}`) and
+# `_chain_expiry_for` (the earliest `expires_at` on a target's chain, which
+# a marker copied so it never outlived what it cancelled). Each served a
+# mechanism the proposal withdrew; see `revoke`'s body for which and why.
 
 
 # ---------------------------------------------------------------------------
@@ -1369,6 +1279,39 @@ async def _handle_configure(
     if (refusal := _reject_unreadable_grants(grants, "configure")) is not None:
         return refusal
 
+    # ⭐ **S-15 (revision 14) — the entry is bounded by the caller, in scope,
+    # time and revocation.**
+    #
+    # `configure` wrote a policy entry with **no bound at all**: a caller
+    # holding `system/capability:configure` could write an entry granting
+    # anything to anyone, and a policy entry is consulted at every
+    # authenticate-response. That is the confused deputy with a longer reach
+    # than `register`'s — *"write authority over
+    # `system/capability/policy/` is authority over everything an entry
+    # there can grant"*, which §6.2 now says in terms and asks operators to
+    # *"grant as you would grant administration"*.
+    #
+    # ⚠ **Rule 1's subset is read in the GRANTER's frame** (§6.3, revision
+    # 13), like `register`'s and `request`'s.
+    # ⚠ **A configure with no presented capability is the peer's own act**,
+    # which S-15 exempts — *"startup, local configuration … are not at a
+    # caller's request"*, and seeding a `seed-policy` at bootstrap is exactly
+    # local configuration. `system/capability` is not bootstrap-reachable, so
+    # a wire caller always presented one; see the same note at
+    # `handlers._handle_register`.
+    caller_cap = _caller_cap_data(ctx) or {}
+    caller_grants = caller_cap.get("grants")
+    at_a_callers_request = isinstance(caller_grants, list)
+    if at_a_callers_request:
+        frame = ctx.caller_capability_granter_peer_id or ctx.local_peer_id
+        ok, sub_err = _grants_subset(grants, caller_grants, frame)
+        if not ok:
+            return _error(
+                403, "scope_exceeds_authority",
+                f"the entry's `grants` exceed the configurer's own authority "
+                f"(S-15 rule 1): {sub_err}",
+            )
+
     entry_data: dict[str, Any] = {
         "peer_pattern": peer_pattern,
         "grants": grants,
@@ -1379,6 +1322,27 @@ async def _handle_configure(
     notes = data.get("notes")
     if isinstance(notes, str):
         entry_data["notes"] = notes
+
+    # S-15 rules 2 and 3, on the entry itself. §3.6's
+    # `system/capability/policy-entry` gains `expires_at` and `parent`.
+    #
+    # ⚠ **The peer sets both and DROPS whatever the caller put there.** A
+    # caller-chosen `expires_at` would let the configurer outlive its own
+    # token, which is the whole point of rule 2; a caller-chosen `parent`
+    # would let it name a capability that is never revoked.
+    if at_a_callers_request:
+        caller_expires = caller_cap.get("expires_at")
+        if isinstance(caller_expires, int) and not isinstance(
+            caller_expires, bool,
+        ):
+            entry_data["expires_at"] = caller_expires
+        if ctx.caller_capability_hash:
+            entry_data["parent"] = bytes(ctx.caller_capability_hash)
+
+    if at_a_callers_request:
+        # S-15, as at `register`: the configuring token's chain is persisted
+        # so a later mint reading this entry's `parent` can answer.
+        _persist_callers_chain(ctx)
 
     entry_entity = Entity(type="system/capability/policy-entry", data=entry_data)
     ep = ctx.emit_pathway

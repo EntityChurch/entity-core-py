@@ -54,44 +54,14 @@ from entity_core.types.definitions import (
 # ---------------------------------------------------------------------------
 
 
-def test_case_b_bypasses_the_four_dimension_scope_check():
-    """`revocation_by_granter_without_revoke_cap`, `_of_expired_link`.
-
-    S-7: *"case (b) needs no capability: it is self-certifying."* The
-    `capability` a case-(b) revoke carries **is the target** — whose grant
-    covers whatever it was delegated for, not `system/capability:revoke` — so
-    `check_handler_scope` refuses it.
-
-    ⛔ `verify_request` authorized the request as case (b) and the scope
-    check then refused it `403 capability_denied` anyway, which from the wire
-    is **indistinguishable from not having built case (b) at all**. Every
-    unit test of the case-(b) predicate passed.
-
-    Both gates are counted, because the bypass has to reach both dimensions
-    and a bypass that reaches one reads as working.
-    """
-    from entity_core.peer import peer as peer_module
-
-    source = inspect.getsource(peer_module)
-    assert "self_certifying=verification.case_b_kind is not None" in source, (
-        "the handler-scope check must be told when `verify_request` "
-        "authorized the request as case (b)"
-    )
-    assert "if resource_targets and verification.case_b_kind is None:" in source, (
-        "the RESOURCE dimension needs the same bypass — a `revoke` naming "
-        "`system/capability` as its resource target is otherwise refused on "
-        "the target link's grant"
-    )
-    body = inspect.getsource(peer_module.Peer._resolve_for_dispatch)
-    assert "if not self_certifying and not check_handler_scope(" in body, (
-        "the bypass must gate the check itself, not be computed and dropped"
-    )
-
-
-# ---------------------------------------------------------------------------
-# 2. The caveat container is read per LINK
-# ---------------------------------------------------------------------------
-
+# ⚠ **`test_case_b_bypasses_the_four_dimension_scope_check` is GONE**
+# (revision 12). S-7 case (b) authorized a granter's revoke by its having
+# signed the target's chain rather than by a presented capability, so the
+# request was self-certifying and skipped all four scope dimensions. The
+# validator found this seat checking them anyway — a `revoke` naming
+# `system/capability` as its resource target was refused on the target
+# link's grant. Case (b) is withdrawn, every request is scope-checked again,
+# and `revoke`'s own resource is now its **marker path**.
 
 def test_the_caveat_whitelist_is_not_called_per_pair():
     """`restriction_unknown_caveat_denied` — *"ACCEPTED with status 200"*.
@@ -179,113 +149,16 @@ def test_the_manifest_defines_every_field_the_handler_entity_carries():
 # ---------------------------------------------------------------------------
 
 
-def test_the_multi_granter_type_publishes_audience():
-    """`type_system_capability_multi_granter_match`.
-
-    ⭐ **The one row in this round no behavioural test could have caught**:
-    the peer *behaved* correctly — it required `audience` and refused a root
-    without one — and *described itself* wrongly, serving a two-field shape
-    from `type:get`. A cross-impl type census compares the **definitions**.
-
-    So the gate is a comparison between the dataclass the verifier uses and
-    the type entity the peer publishes. Nothing else connects them.
-    """
-    from entity_core.capability.token import MultiGranter
-
-    published = set(type_system_capability_multi_granter().data["fields"])
-    carried = {
-        f.name for f in __import__("dataclasses").fields(MultiGranter)
-    }
-    assert published == carried, (
-        f"the published `system/capability/multi-granter` type defines "
-        f"{sorted(published)} and `MultiGranter` carries {sorted(carried)}; a "
-        "peer that requires a field it does not publish fails a type census "
-        "while behaving correctly"
-    )
-    assert "audience" in published
-
-
-def test_the_withdrawal_result_is_the_withdrawal_record():
-    """`withdrawal_at_threshold_kills_root`, `_with_slack_survives`.
-
-    The withdrawal was written correctly — go's message says *"token match
-    true, signer match true"* — and the row was red on the **result entity's
-    type** alone: it answered `system/protocol/status` where rev 5 types the
-    record `system/capability/withdrawal {token, signer, revoked_at,
-    expires_at?}`.
-
-    A caller that needs the record's `expires_at`, to know when it may be
-    discarded, cannot get it from a status, and `revoke`'s own result is the
-    only place it is published.
-
-    ⚠ **This row asserts the RETURNED VALUE, not the source.** Its first
-    draft grepped `_write_withdrawal` for the absence of
-    `"system/protocol/status"` — and the comment explaining the fix names
-    that type twice, so the gate matched its own explanation. Fourth instance
-    this session of *"a gate that cannot tell a sanctioned mention from a
-    smuggled emission stops meaning anything"*, and the lesson is now
-    sharper than the discriminator trick: **where the function can be
-    called, call it.** A source grep is the tool of last resort, for
-    properties that are absences.
-    """
-    from unittest.mock import MagicMock
-
-    from entity_core.crypto.identity import Keypair
-    from entity_core.protocol.entity import Entity
-    from entity_core.storage.content_store import ContentStore
-    from entity_core.storage.emit import EmitPathway
-    from entity_core.storage.entity_tree import EntityTree
-    from entity_handlers.capability import _write_withdrawal
-
-    kp = Keypair.generate()
-    store = ContentStore()
-    tree = EntityTree(kp.peer_id)
-    root = Entity(
-        type="system/capability/token",
-        data={"granter": b"\x00" + b"\x01" * 32, "expires_at": 9_000},
-    )
-    store.put(root)
-
-    ctx = MagicMock()
-    ctx.emit_pathway = EmitPathway(store, tree)
-    ctx.author_identity_hash = b"\x00" + b"\x02" * 32
-    ctx.included = {}
-
-    result = _write_withdrawal(ctx, root.compute_hash(), now=1_234)
-    assert result["status"] == 200
-    # Rev 7 G-3 moved the result one level out: `revoke` answers a
-    # `system/capability/revoke-result {path?, record?, cached}` and **carries
-    # the record in `included`**, because a caller also cannot tell a marker
-    # from a withdrawal, or a bound record from a cached one, from the record
-    # alone. The obligation this row exists for is unchanged — the record's
-    # own fields must reach the caller — and it is now checked where they
-    # actually travel.
-    assert result["result"]["type"] == "system/capability/revoke-result"
-    record_hash = result["result"]["data"]["record"]
-    carried = {
-        e["content_hash"]: e for e in result["envelope_included"]
-    }
-    assert record_hash in carried, (
-        "the result names a record the response's `included` must carry, or "
-        "the caller cannot resolve it"
-    )
-    record = carried[record_hash]
-    assert record["type"] == "system/capability/withdrawal", (
-        "rev 5 types the record `system/capability/withdrawal {token, "
-        "signer, revoked_at, expires_at?}`; a status carrying the same "
-        "values is the shape go measured red"
-    )
-    data = record["data"]
-    assert data["token"] == root.compute_hash()
-    assert data["signer"] == ctx.author_identity_hash
-    assert "charged_to" not in data, (
-        "rev 9 withdraws `charged_to` with the whole quota: nothing pays for "
-        "a record any more, because a record lives only as long as what it "
-        "cancels"
-    )
-    assert data["revoked_at"] == 1_234
-    assert data["expires_at"] == 9_000, (
-        "the root's `expires_at` is copied by the handler, and it is the "
-        "field a caller needs to know when the record may be discarded — "
-        "which is precisely what a status result cannot carry"
-    )
+# ⚠ **Two more rows stood here and are GONE** (revision 12):
+#
+# * `test_the_multi_granter_type_publishes_audience` — the published
+#   `system/capability/multi-granter` type had to carry `audience` as well as
+#   the verifier, because *"a type that validates a bound entity"* refused
+#   the operator's own group otherwise. Arch took it (rev 6 #13) and revision
+#   12 withdraws the field: landed M6 stands.
+# * `test_the_withdrawal_result_is_the_withdrawal_record` — `revoke` answered
+#   a `system/capability/revoke-result` naming which record it wrote, because
+#   a withdrawal and a marker are different types at different paths and the
+#   caller could not otherwise tell. Withdrawals, case (b) and the
+#   `revoke-result` type are all deleted; `revoke` answers landed §6.2's
+#   `system/protocol/status` again.

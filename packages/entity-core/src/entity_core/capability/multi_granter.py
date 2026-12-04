@@ -38,127 +38,30 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_core.utils.path import invariant_signature_path
 
 __all__ = [
-    "WITHDRAWALS_ROOT",
-    "MULTI_GRANTERS_ROOT",
-    "MULTI_GRANTER_GROUP_TYPE",
     "included_index",
-    "withdrawal_path",
-    "group_path",
-    "group_entity_for",
-    "peer_holds_group",
-    "is_signature_withdrawn",
     "live_signature_count",
     "root_signature_count_is_met",
 ]
 
-WITHDRAWALS_ROOT = "system/capability/withdrawals"
-
-#: Where a peer binds the multi-granter groups it **holds** (S-7, rev 6).
-#:
-#: It is the **only** referent of *"a group definition the local peer holds"*
-#: (S-11 (1), (3)) — a clause revision 5 used in a MUST and never defined, so
-#: two seats could not build it (`SA-PY-78`). Without it, any identity mints a
-#: root that names itself a signer and this peer the `audience`, signs it, and
-#: withdraws: **one durable write per fresh identity**, which is the bound
-#: revision 5 thought it had.
-MULTI_GRANTERS_ROOT = "system/capability/multi-granters"
-
-
-def withdrawal_path(token_hash: bytes, signer_hash: bytes) -> str:
-    """``system/capability/withdrawals/{hex(token)}/{hex(signer)}`` (S-7)."""
-    return f"{WITHDRAWALS_ROOT}/{token_hash.hex()}/{signer_hash.hex()}"
-
-
-def group_path(group_hash: bytes) -> str:
-    """``system/capability/multi-granters/{hex(content_hash)}`` (S-7, rev 6)."""
-    return f"{MULTI_GRANTERS_ROOT}/{bytes(group_hash).hex()}"
-
-
-#: The held group's own type (S-7, rev 8 R-e). **Not**
-#: `system/capability/multi-granter`, which is the granter carried inline in
-#: a root's `granter` field.
-MULTI_GRANTER_GROUP_TYPE = "system/capability/multi-granter-group"
-
-
-def group_entity_for(multi: Any) -> Entity | None:
-    """The held-group entity of ``multi``, or ``None`` if it has no group shape.
-
-    A `system/capability/multi-granter-group` (rev 8) carrying
-    `{signers sorted bytewise ascending, threshold}`. A root's group is found
-    by sorting the root's `signers` the same way and hashing: **one lookup,
-    no scan**.
-
-    ⛔ **This was the multi-granter type itself, and that was two types under
-    one name.** Revision 6 called the group *"the existing type"*, and
-    revision 4 had made `audience` required on it — so a peer that validates
-    a bound entity against its type refused the operator's own group, and a
-    group carrying an `audience` hashed differently from the one a root's
-    signers compute. All three seats worked around it identically: keep
-    `audience` required on the type, add a predicate requiring it absent. We
-    filed it as T-1/ARCH-A1's sibling and arch ruled a **new type** (R-e),
-    for the reason the workaround could not reach: *"a type that is a granter
-    in one place and a group in another can be presented as either."* The
-    type string is inside the hashed bytes, so the confusion is now
-    impossible rather than merely checked for.
-
-    ⚠ **The hash changes with the type string**, so every group an operator
-    bound under the old name is at the wrong path and is no longer held. That
-    is a re-binding, not a migration — there is no back-compat path here by
-    policy, and a group the operator must re-bind is the operator noticing
-    that the referent moved.
-
-    ⚠ **Hashed under the local peer's own content-hash format.** The group is
-    local configuration, so the root issuer's format does not apply (rev 7,
-    the minor ruling) — which is why this builds an `Entity` and lets the
-    process's authoring format decide, rather than copying a format off the
-    root.
-    """
-    from entity_core.capability.token import get_multi_granter
-
-    parsed = get_multi_granter(multi)
-    if parsed is None:
-        return None
-    group = parsed.group_form()
-    if not group.is_valid_group():
-        return None
-    return Entity(type=MULTI_GRANTER_GROUP_TYPE, data=group.to_dict())
-
-
-def peer_holds_group(entity_tree: EntityTree, multi: Any) -> bool:
-    """Does this peer **hold** ``multi``'s group? (S-7, rev 6)
-
-    The binding is the operator's, written by a caller holding a capability
-    on the path, and may be removed by the operator.
-
-    .. rubric:: The lookup re-checks what it found (rev 7)
-
-    The path is hex of a content hash and nothing stops some *other* entity
-    being bound there, so the entity found is the root's group only if its
-    content hash **is** the path's, its `signers` are sorted and distinct, and
-    it satisfies §5.5 M3. Anything else is no group — go's validator binds a
-    different group at the right path for exactly this arm.
-    """
-    expected = group_entity_for(multi)
-    if expected is None:
-        return False
-    expected_hash = expected.compute_hash()
-    bound = entity_tree.get(group_path(expected_hash))
-    if not isinstance(bound, (bytes, bytearray)) or not bound:
-        return False
-    # The whole of the re-check, in one comparison, and content-addressing is
-    # what makes it one: a path that binds the hash we computed binds **the
-    # entity we built**, so `signers` sorted and distinct, no `audience`, and
-    # §5.5 M3 all come with it (`group_entity_for` refused otherwise). A path
-    # binding anything else is no group, which is the arm go's validator
-    # drives by putting a *different* group at the right path.
-    return bytes(bound) == expected_hash
-
-
-def is_signature_withdrawn(
-    entity_tree: EntityTree, token_hash: bytes, signer_hash: bytes,
-) -> bool:
-    """Has this constituent withdrawn its signature from this root?"""
-    return entity_tree.get(withdrawal_path(token_hash, signer_hash)) is not None
+# ⚠ **Four mechanisms stood here and revision 12 deletes all of them.**
+#
+# * **Withdrawals** (`WITHDRAWALS_ROOT`, `withdrawal_path`,
+#   `is_signature_withdrawn`) — a constituent removing its own signature from
+#   a K-of-N root, which removed one signature from a count and never revoked
+#   the root. A second cancellation channel beside markers.
+# * **The held group** (`MULTI_GRANTERS_ROOT`, `MULTI_GRANTER_GROUP_TYPE`,
+#   `group_path`, `group_entity_for`, `peer_holds_group`) — the operator
+#   binding a constituent set it approved, found from a root by hashing
+#   `{signers, threshold}`: one lookup, no scan. It was *"the only referent"*
+#   of a clause revision 5 used in a MUST and never defined, which this seat
+#   filed as `SA-PY-78`; arch then ruled it a new type (R-e) because the
+#   group and the inline granter had been two types under one name.
+# * **`audience`** on the granter itself — see `token.MultiGranter`.
+#
+# All of it existed to bound a durable write or to decide *where* a K-of-N
+# root is valid. Markers and `expires_at` are the whole mechanism again, and
+# **landed M6 stands**: a root is accepted at every constituent that signed
+# it, which is the exposure the text carries and not a seat's to patch.
 
 
 def included_index(included: Any) -> dict[bytes, dict[str, Any]]:
@@ -278,13 +181,18 @@ def live_signature_count(
 ) -> int:
     """How many of the root's constituent signatures still count.
 
-    A signature counts when it **verifies**, its signer's key is **not
-    revoked** (S-9), and it has **not been withdrawn** (S-7). The three are
-    one count, as S-7 states — not three separate gates — so that a root with
-    slack is not killed by one of them.
-    """
-    from entity_core.capability.key_revocation import key_revocation_state
+    **A signature counts when it verifies.** That is the whole predicate
+    again, as landed M6 has it.
 
+    ⚠ **Two limbs stood here and revision 12 deletes both.** A signature
+    also had to have a signer whose key was not revoked (S-9) and not have
+    been **withdrawn** (S-7's withdrawal mechanism). S-9 is withdrawn from
+    the proposal entirely, and so are withdrawals — a constituent that wants
+    to stop vouching for a root has the root's own markers and `expires_at`,
+    not a second cancellation channel. The three-into-one count the old
+    docstring argued for (*"so that a root with slack is not killed by one
+    of them"*) is moot once there is only one.
+    """
     data = root.get("data") or {}
     granter = data.get("granter")
     if not isinstance(granter, dict):
@@ -301,13 +209,6 @@ def live_signature_count(
             return 0
     root_hash = bytes(root_hash)
 
-    created_at = data.get("created_at")
-    created_at = (
-        created_at
-        if isinstance(created_at, int) and not isinstance(created_at, bool)
-        else None
-    )
-
     inc = included_index(included)
     counted = 0
     seen: set[bytes] = set()
@@ -318,13 +219,6 @@ def live_signature_count(
         if signer_hash in seen:
             continue
         seen.add(signer_hash)
-        if is_signature_withdrawn(entity_tree, root_hash, signer_hash):
-            continue
-        state = key_revocation_state(
-            signer_hash, entity_tree, content_store, cache,
-        )
-        if state.refuses_statement_at(created_at):
-            continue
         if _verify_signer_signature(
             root_hash, signer_hash, entity_tree, content_store, inc,
         ):

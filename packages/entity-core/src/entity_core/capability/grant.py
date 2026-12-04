@@ -199,12 +199,23 @@ def create_full_access_grant() -> list[Grant]:
     return [query_grant, general_grant]
 
 
-def create_default_handler_self_grant() -> list[Grant]:
-    """The §6.2 default per-handler self-grant — what a handler declaring
-    neither ``requested_scope`` nor ``internal_scope`` receives.
+def create_wide_local_store_grant() -> list[Grant]:
+    """A grant over the whole LOCAL store: `handlers: ["*"]`,
+    `operations: ["*"]`, `resources: ["/*/*"]`, `peers` **omitted**.
 
-    Pinned normatively at protocol 0.8.2.3, and the two dimensions pull in
-    opposite directions on purpose (§6.3):
+    ⚠ **This was `create_default_handler_self_grant`, and it is no longer any
+    handler's default.** §6.2's *Default self-grant shape (normative,
+    0.8.2.3)* paragraph and its three rationale paragraphs are **deleted** at
+    revision 14 (S-15): *"every handler, the peer's built-ins included,
+    receives exactly the scope it declares"*, and a handler that declares
+    nothing gets an **empty** grant. The name is changed with the meaning,
+    because a helper still called *the default* is exactly where a deleted
+    default gets re-wired by someone reading the name and not the text.
+
+    What each built-in declares now lives in
+    :mod:`entity_core.capability.builtin_scopes`.
+
+    .. rubric:: Why the shape is still worth having, and why `peers` is omitted
 
     - ``resources`` spans namespaces (``/*/*``) because a peer's store is one
       local address space keyed by peer id (§1.4). ``/{them}/…`` names a
@@ -214,28 +225,16 @@ def create_default_handler_self_grant() -> list[Grant]:
       breaks the common follow-mirror write.
     - ``peers`` is **omitted**, which §5.2 Dimension 4 defaults to
       ``{include: [local_peer_id]}`` **and still checks**. The whole network
-      bound is carried here. The spec calls ``peers: ["*"]`` — what this repo
-      shipped, via :func:`create_full_access_grant` — *"specifically wrong …
-      the one direction that must not be widened"*: it authorizes sub-dispatch
-      at *foreign peers'* handlers under a grant nobody minted for that
-      purpose.
+      bound is carried there. The spec calls ``peers: ["*"]`` — what
+      :func:`create_full_access_grant` carries — *"specifically wrong … the
+      one direction that must not be widened"*: it authorizes sub-dispatch at
+      *foreign peers'* handlers under a grant nobody minted for that purpose.
 
-    **This is a ceiling, not merely a default.** For a handler that declares
-    nothing, this grant IS its §5.2 Dimension 3 ceiling on the in-process
-    sub-dispatch path — so the silent case is not the harmless case when the
-    silent value is a ceiling. That is why it is its own function rather than
-    a shared open-access one: :func:`create_full_access_grant` is still the
-    right shape for the two surfaces that genuinely reach across peers (the
-    debug-mode grants handed to connecting peers, and the extension execute
-    pathway that delivers notifications to remote subscribers), and folding
-    three authorities into one helper is how the wrong one gets widened.
-
-    Cohort: `entity-core-go` `defaultHandlerSelfGrant` has always omitted
-    ``peers`` and routed the divergence as spec-issue ``2026-08-23-a``; it was
-    ruled in that shape, so this is convergence on a ruling, not on a peer.
+    Used by tests that need to construct a deliberately wide authority, and
+    by nothing in the peer's own wiring.
 
     Returns:
-        The single-entry default scope, as a list (the grant array shape).
+        The single-entry wide local scope, as a list (the grant array shape).
     """
     return [Grant.create(
         handlers=["*"],

@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-10 · public: v0.8.0 (master)_
+_Updated: 2026-10-12 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-09 at `5442 passed, 58 skipped in 133.95s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
+measured 2026-10-12 at `5372 passed, 58 skipped in 123.77s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
 implementation and skip cleanly without one — and `v0.8.0` ("Genesis") is cut as the initial public research-preview release.
 The next release is **0.9.0** — this package set's own version, which since 0.9.0 is deliberately
 **not** the protocol version it implements (0.8.3); at Genesis the two coincided because the
@@ -46,6 +46,52 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Revisions 11-14 of the post-`0.8.3.25` proposal are built (2026-10-12)
+
+The cohort gate — the Go implementation's `validate-complete.sh`, driving this peer from an
+independent implementation at its revision-14 check set — is **`1739 · 1720 P · 18 W · 0 F ·
+1 S`, exit 0**, with 7 of its nine passes running against a Python peer (two are Go-only: the
+capability-token scope pass and the encrypted-session pass, which waits on the session work).
+Re-run under SHA-384 the same 1739 checks give `2 F` — two long-standing peer-issued-registry
+rows, unchanged by this round — and the core-profile pass is `0 F` on both hash formats.
+
+**This round was mostly deletion: 8,780 lines removed.** The proposal withdrew four
+mechanisms this repo had built and measured green:
+
+- **the conformance-handler restriction** (revision 11) — all three implementations built
+  go's reading (c) plus a mint-side clause on 2026-10-10, and the proposal deleted the whole
+  rule the next morning: *"a token grants what it grants."* `system/validate/clock` and the
+  discovery-dial seam went with it; `Peer.discovery_dial` stays as an implementation API.
+- **S-9, peer-key revocation** (revision 12) — three retention tiers, a bounded key cache, an
+  authority-promotion hook, a party-configuration registry and `peer_revoked` at three
+  surfaces. *"A stolen identity key is that identity"*: what it holds beyond a fresh identity
+  is what policy entries and tokens grant it, so the operator withdraws the entry and revokes
+  the tokens.
+- **S-7 case (b)**, withdrawals, the held group, the multi-granter `audience`, the clock
+  machinery, and the grow-only reservation over the revocation stores — the last reversed
+  outright: write authority over `system/capability/revocations/` is now *stated* to be
+  authority to restore what was revoked.
+- **the marker's `expires_at`** (revision 13).
+
+**What was added is S-15: no handler receives a scope it did not declare.** §6.2's default
+self-grant — any handler, any operation, the whole local store — is deleted, and a handler
+that declares nothing gets an empty grant whose serve bound admits nothing. A mint made
+*because a caller asked* (`register`, `configure`) is now bounded by that caller's presented
+capability in scope, in time, and in revocation: it records the capability as `parent`, and
+dispatch refuses the handler once that authority is revoked or expired.
+
+Deleting the default took **174 integration rows** down while the unit suite stayed green,
+which is the shape of the finding: the default had been standing in for three different
+things — sub-dispatch authority, the serve bound of every handler with no declared ceiling,
+and one handler presenting its own grant as a caller capability. What each built-in declares
+now lives in one table, `entity_core.capability.builtin_scopes`, with the reason beside each
+entry.
+
+Two findings went upstream: `SA-PY-89` (S-15 exempts *"the peer's own acts"* but names no
+discriminator an implementation can test) and `SA-PY-90` (with no default, every handler that
+declares nothing mints a byte-identical grant, and a revocation marker is keyed by hash).
+
 
 ## Where we left off
 

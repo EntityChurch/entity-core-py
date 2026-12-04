@@ -67,7 +67,7 @@ import pytest
 from entity_core.capability.grant import (
     Grant,
     create_capability_token,
-    create_default_handler_self_grant,
+    create_wide_local_store_grant,
 )
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
@@ -97,7 +97,7 @@ def target_peer_id():
 
 def _default_scope_capability() -> dict:
     """Exactly what §6.2 gives a handler that declares no scope."""
-    return {"grants": [g.to_dict() for g in create_default_handler_self_grant()]}
+    return {"grants": [g.to_dict() for g in create_wide_local_store_grant()]}
 
 
 def _grant_reaching(target_peer_id: str) -> dict:
@@ -180,7 +180,7 @@ class TestTheDimensionIsLiveAtThePredicate:
     ):
         from entity_core.capability.checking import grant_allows_peer
 
-        grant = create_default_handler_self_grant()[0].to_dict()
+        grant = create_wide_local_store_grant()[0].to_dict()
         assert grant_allows_peer(grant, peer.peer_id, peer.peer_id) is True
         assert grant_allows_peer(grant, target_peer_id, peer.peer_id) is False
 

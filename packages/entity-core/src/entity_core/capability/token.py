@@ -242,110 +242,50 @@ class MultiGranter:
     Attributes:
         signers: Identity hashes of the K-of-N constituent peers.
         threshold: K — how many of `signers` must sign the cap (M2).
-        audience: The **one** peer at which this root is valid (S-7, rev 4).
-            A ``system/hash`` — the content hash of that peer's
-            `system/peer` — required, and a member of `signers` (rev 6).
 
-    .. rubric:: `audience` is a hash, and that is not cosmetic (rev 6 #13)
+    .. rubric:: ⚠ There is no `audience` field, and there was one
 
-    Revision 4 typed it `system/peer-id`. The membership rule *"it MUST be a
-    member of `signers`"* then compared a peer-id with a list of identity
-    **hashes**, so testing it needed each signer's public key resolved to
-    derive a peer-id from — and **a listed signer that has not signed
-    supplies no key**, so the test could not be made for the signer that
-    mattered. We filed that as `SA-PY-74` and arch took it: the field is the
-    `system/peer`'s content hash, the membership test is a byte compare over
-    `signers`, and §5.5 M6's *"valid only where this peer is the audience"*
-    becomes a byte compare against the local peer's own `system/peer` hash.
-    EXECUTE's `audience` stays a `system/peer-id` — that one is compared with
-    `local_peer_id` at the address gate.
+    Revision 4 added `audience` — *"the one peer at which this root is
+    valid"* — because landed §5.5 accepts a K-of-N root at **every**
+    constituent that signed it, which contradicts the premise the revocation
+    design rests on (one peer verifies a chain, so the root peer is the only
+    place a revocation needs to reach). A root minted for constituent A was
+    honoured at constituent B, who never agreed to serve it. Both this seat
+    and `entity-core-rust` admitted exactly that, and it was **not a defect
+    under landed text**.
 
-    .. rubric:: `audience` and the exposure it closes
-
-    Landed §5.5 accepted a K-of-N root at **every** constituent that signed
-    it. That contradicts the premise the whole revocation design rests on —
-    *one peer verifies a chain, so the root peer is the only place a
-    revocation needs to reach* — and it contradicts §5.5's own statement that
-    each participant holds its own capability rooted at its own peer. A group
-    that wants authority at several peers issues **one root per peer**.
-
-    Until this field exists, a root minted for constituent A is honoured at
-    constituent B, who never agreed to serve it. Both this seat and
-    `entity-core-rust` admitted exactly that (`multisig.audience_absent_
-    rejected`, `_other_constituent_rejected`), and it was **not a defect under
-    landed text** — it is the exposure revision 4 closes.
+    **Revision 12 withdraws the field: landed M6 stands.** The exposure is
+    real and is now nobody's local patch — a group that wants authority at
+    several peers issues one root per peer, and the text says what it says.
+    Our `SA-PY-74` (the field should be a hash, not a `system/peer-id`, so
+    the membership test is a byte compare) was taken at revision 6 and goes
+    with the field. EXECUTE's `audience` is a different field and survives:
+    that one is S-5's, a `system/peer-id`, compared with `local_peer_id` at
+    the address gate.
     """
 
     signers: list[Hash]
     threshold: int
-    audience: Hash | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to entity-data form.
-
-        ``audience`` is omitted when absent rather than written as null: an
-        absent optional field and a null one are different ECF bytes, and the
-        verifier's refusal below is keyed on absence.
-        """
-        out: dict[str, Any] = {
-            "signers": list(self.signers), "threshold": self.threshold,
-        }
-        if self.audience is not None:
-            out["audience"] = self.audience
-        return out
+        """Convert to entity-data form."""
+        return {"signers": list(self.signers), "threshold": self.threshold}
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> MultiGranter:
         """Parse from entity-data dict; no validity checks here (see validate)."""
-        signers = list(d.get("signers", []))
-        threshold = int(d.get("threshold", 0))
-        audience = d.get("audience")
         return cls(
-            signers=signers,
-            threshold=threshold,
-            audience=(
-                bytes(audience)
-                if isinstance(audience, (bytes, bytearray)) and audience
-                else None
-            ),
+            signers=list(d.get("signers", [])),
+            threshold=int(d.get("threshold", 0)),
         )
 
-    def group_form(self) -> MultiGranter:
-        """This root's **held-group** shape (S-7, rev 6): ``{signers, threshold}``.
-
-        `signers` sorted bytewise ascending and **no `audience`** — a root
-        names its set *and* its audience; the group is only the set, so one
-        group serves every root the operator approved for it. Sorting is done
-        on a copy; this instance is unchanged.
-        """
-        return MultiGranter(
-            signers=sorted(bytes(s) for s in self.signers),
-            threshold=self.threshold,
-        )
-
-    def is_valid_group(self) -> bool:
-        """Is this a well-formed held group? (rev 7, *"the lookup re-checks"*)
-
-        No `audience`, `signers` sorted bytewise ascending **and distinct**,
-        and §5.5 M3 (N ≥ 2, K ∈ [2, N]). The lookup re-checks what it found
-        because the path is hex of a content hash and nothing stops the
-        operator — or a caller holding a capability on the path — from
-        binding some *other* entity there; an entity whose hash is not its
-        path's is no group.
-        """
-        if self.audience is not None:
-            return False
-        signers = [s for s in self.signers if isinstance(s, (bytes, bytearray))]
-        if len(signers) != len(self.signers) or len(signers) < 2:
-            return False
-        if isinstance(self.threshold, bool) or not isinstance(self.threshold, int):
-            return False
-        if self.threshold < 2 or self.threshold > len(signers):
-            return False
-        return all(
-            bytes(signers[i - 1]) < bytes(signers[i])
-            for i in range(1, len(signers))
-        )
+    # ⚠ **`group_form` and `is_valid_group` are GONE** (revision 12) with the
+    # **held group** they served. A root's group was found by hashing
+    # `{signers, threshold}` and looking it up under
+    # `system/capability/multi-granters/`, so an operator could approve a
+    # constituent set once and have every root for it honoured. The proposal
+    # deletes the held group with case (b) and the rest of the authority
+    # machinery revisions 4-10 grew around multi-granter roots.
 
 
 # N ceiling per PROPOSAL §6 (M9). SHOULD-level; implementations MAY accept
@@ -432,36 +372,16 @@ def validate_multi_granter(
             return False, "multi-granter has duplicate signers"
         seen.add(b)
 
-    # S-7 / §3.6 (rev 4): `audience` is REQUIRED. A root with none is valid at
-    # every constituent, which is the exposure the field exists to close, so
-    # absence is refused here at the shape gate — before any signature work,
-    # like the rest of M3 — and not left to the root check to notice.
+    # ⚠ **The `audience` checks are GONE** (revision 12). Revision 4 made the
+    # field REQUIRED and refused its absence here at the shape gate, before
+    # any signature work, because a root with no `audience` is valid at every
+    # constituent — the exposure the field existed to close. Revision 6 then
+    # made it a `system/hash` so membership in `signers` could be a byte
+    # compare, which was our `SA-PY-74` taken.
     #
-    # ⭐ **Membership in `signers` IS tested here now (rev 6, `SA-PY-74`
-    # taken).** Under revision 4's `system/peer-id` typing it could not be:
-    # the comparison needed every signer's identity entity resolved to derive
-    # a peer-id, this function has no lookup, and a listed signer that never
-    # signed supplies no key at all. As a `system/hash` it is a byte compare
-    # over `signers` — so the shape gate answers the whole of M3, and
-    # `validate` can run it too.
-    if multi.audience is None or not multi.audience:
-        return False, (
-            "multi-granter is missing `audience`; §3.6 (rev 4) requires the "
-            "one peer at which the root is valid — a root without it is "
-            "valid at every constituent"
-        )
-    if not isinstance(multi.audience, (bytes, bytearray)):
-        return False, (
-            "multi-granter `audience` must be a `system/hash` — the "
-            "`system/peer` content hash of the one peer at which the root is "
-            "valid (§3.6, rev 6)"
-        )
-    if bytes(multi.audience) not in seen:
-        return False, (
-            "multi-granter `audience` is not a member of `signers`; §3.6 "
-            "requires it to be one"
-        )
-
+    # The proposal withdraws the field and **landed M6 stands**: a K-of-N
+    # root is accepted at every constituent that signed it. M3 is the whole
+    # of this gate again.
     return True, None
 
 

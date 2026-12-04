@@ -102,7 +102,14 @@ class TestRegister:
         grant = cs.get(h)
         assert grant.type == "system/capability/token"
         assert isinstance(grant.data["grants"], list)
-        assert len(grant.data["grants"]) >= 1
+        # ⚠ **EMPTY, since revision 14.** This asserted `>= 1`, and what it
+        # was asserting was `register`'s no-scope default — `{handlers: ["*"],
+        # operations: ["*"], resources: ["*"]}`, wider even than §6.2's
+        # default self-grant. S-15: *"every handler receives exactly the
+        # scope it declares"*, and this manifest declares none. The grant
+        # entity is still minted and signed — a handler with **no** valid
+        # grant does not run at all (§6.8) — it simply grants nothing.
+        assert grant.data["grants"] == []
 
     @pytest.mark.asyncio
     async def test_register_returns_pattern_and_grant(self):

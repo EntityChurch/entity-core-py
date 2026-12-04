@@ -10,6 +10,30 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐⭐ **A FIELD'S ARRIVAL AND ITS DEPARTURE ARE TWO EDITS, IN THE SAME TWO PLACES, EVERY
+  TIME — THE VERIFIER AND THE PUBLISHED TYPE.**
+  *2026-10-12, core rev 12/14: the multi-granter `audience`, the marker's `revoked_by` and
+  `expires_at`, the policy entry's `expires_at`/`parent`. Enforcement point: the three
+  `types.type_system_*_match` rows in the cohort gate, which are the only thing that sees it.*
+  go taught us this in the arrival direction at revision 6: the verifier required `audience`,
+  the published `system/type` definition did not, and *"`type:get` served a two-field shape
+  while the peer required three"* — **the peer behaved correctly and described itself
+  wrongly.** No behavioural test can catch that, because a cross-impl census compares the
+  **definitions**.
+  Revision 12 withdrew the field and we did the mirror image: removed it from `MultiGranter`,
+  from `validate_multi_granter`, from §5.5's M6 check, and from every fixture — and **left it
+  on the published type**. Same for `revoked_by` on the revocation marker. Warn count went
+  21 → 18 when the three definitions were fixed.
+  ⚠ **And three whole types outlived the mechanisms they described**:
+  `system/capability/withdrawal`, `/revoke-result` and `/multi-granter-group` were still
+  published after withdrawals, case (b) and the held group were deleted. A registered type
+  with no producer is the type-census divergence §6a.9.3 warns about.
+  **The habit: when a field or a type moves, grep `types/definitions.py` in the same edit as
+  the verifier, and check `ALL_TYPE_DEFS` for anything the deletion orphaned.** A cross-impl
+  hash the cohort has pinned (go published `00fd7e1f…1300482` for `policy-entry`, matching
+  keystone's five peers) is not a local choice — field names, order and `type_ref`s are the
+  contract.
+
 - ⭐⭐ **A RULE ADDED TO A PREDICATE DOES NOT REACH A CALL SITE THAT DOES NOT CALL THE
   PREDICATE — AND TWO CORRECT-LOOKING NEIGHBOURS ARE WHAT MAKE THE GAP READ AS COVERED.**
   *2026-10-05, post-`0.8.3.24` X-6 / C-16. Enforcement point:

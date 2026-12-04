@@ -319,20 +319,10 @@ class VerificationResult:
     # the dispatcher can map to the right status code (e.g. 401
     # `unresolvable_grantee`). None falls back to the generic 403.
     error_code: str | None = None
-    #: S-7 case (b): ``"marker"`` or ``"withdrawal"`` when this request was
-    #: authorized as a granter's revoke rather than by a capability.
-    #:
-    #: ⚠ The handler **must** read this rather than re-deriving it. A
-    #: withdrawal and a marker are different types at different paths, and
-    #: a handler that wrote a `system/capability/revocation` at a withdrawal
-    #: path would kill a K-of-N grant that still has slack — which is what go
-    #: did at revision 4 and what Q-19 moved both seats off.
-    case_b_kind: str | None = None
-    #: S-7: the chain's root grantee, as case (b) resolved it. It no longer
-    #: names a payer — the quota and every rule conditioned on *chosen* are
-    #: withdrawn (rev 9, §15) — and what bounds the record store now is that
-    #: a record lives only as long as what it cancels.
-    case_b_root_grantee: bytes | None = None
+    # ⚠ **`case_b_kind` and `case_b_root_grantee` are GONE** (revision 12)
+    # with S-7 case (b). They told a handler that this request was authorized
+    # by its author having signed the target's chain rather than by a
+    # presented capability, and which record that implied.
     #: S-5's pinned order, rev 7 G-1: *chain → scope → validity →
     #: revocation*. Set only when the caller asked for the deferral, and then
     #: ``valid`` means **the chain is sound**, nothing more: the caller MUST
@@ -523,90 +513,24 @@ def verify_request_integrity(
             error_code="authentication_failed",
         )
 
-    # S-9: **a request authored by a revoked key is `403 peer_revoked`.**
-    #
-    # Placed here — after the signature verified, before the chain is walked
-    # — because the question *"is this key still trusted"* is about the
-    # author, not about the chain, and asking it after the chain walk would
-    # let a revoked key's request be refused for the wrong reason (and would
-    # make the refusal depend on whether its capability also happened to be
-    # bad). The chain's own links are separately checked by `is_revoked`'s
-    # `any_key_revoked`.
-    if revocation_ctx is not None:
-        from entity_core.capability.key_revocation import key_revocation_state
+    # ⚠ **S-9's `403 peer_revoked` author check stood here and is GONE**
+    # (revision 12). A request authored by a key whose peer-key revocation
+    # this peer had bound was refused before the chain was ever walked. S-9
+    # is withdrawn — *"a stolen identity key is that identity"* — so an
+    # author's own key is never the reason a request is refused; what it may
+    # reach is bounded by policy entries and tokens.
 
-        author_state = key_revocation_state(
-            author_hash,
-            revocation_ctx.entity_tree,
-            revocation_ctx.content_store,
-            getattr(revocation_ctx, "revoked_key_cache", None),
-        )
-        # A bounded deny entry (`before`) is judged on the request's own
-        # `issued_at` — read from the raw dict, not from the decoded
-        # `Execute`, so a field the decoder does not model yet is still seen.
-        issued_at = (execute_dict.get("data") or {}).get("issued_at")
-        if author_state.refuses_statement_at(
-            issued_at
-            if isinstance(issued_at, int) and not isinstance(issued_at, bool)
-            else None,
-        ):
-            return VerificationResult(
-                valid=False,
-                error="Author's peer key is revoked or denied (S-9)",
-                error_code="peer_revoked",
-            )
-
-    # ⭐ **S-7 case (b) — a granter revoking what it granted, decided HERE.**
-    #
-    # The branch has to be before `grantee == author` and before the chain
-    # walk's expiry check, because *"the ordinary path checks `grantee ==
-    # author` and the target's expiry, and either refuses a granter's revoke
-    # before any case-(b) logic runs"* (go `-07-c` §3.1). A fallback after
-    # case (a) fails is too late: the wrong code has already been chosen.
-    #
-    # The form is a `revoke` whose `capability` equals its `token`. If the
-    # case-(b) predicate then **holds**, this is case (b); otherwise the
-    # request falls through to case (a) and is authorized by the token's own
-    # scope (rev 5, Q-31) — which is what a holder revoking its own token
-    # needs, and landed §6.2 already allowed.
-    from entity_core.capability.revoke_authority import (
-        case_b_authority,
-        has_case_b_form,
-    )
-
-    if has_case_b_form(execute_dict):
-        _lookup = entity_lookup if entity_lookup else envelope.find_included
-        verdict = case_b_authority(
-            capability_dict,
-            author_hash,
-            local_peer_id,
-            _lookup,
-            envelope.find_signature_by_signer,
-            local_identity_hash=local_identity_hash,
-            entity_tree=(
-                revocation_ctx.entity_tree if revocation_ctx is not None else None
-            ),
-            content_store=(
-                revocation_ctx.content_store if revocation_ctx is not None else None
-            ),
-            included=envelope.included,
-        )
-        if verdict.authorized:
-            return VerificationResult(
-                valid=True,
-                identity_entity=identity_entity,
-                capability_entity=capability_entity,
-                case_b_kind=verdict.kind,
-                case_b_root_grantee=verdict.root_grantee,
-            )
-        # ⛔ **There is no longer a case-(b) failure that short-circuits.**
-        # A constituent aiming below its group root used to be refused here,
-        # on the argument that falling through would hand one of N the veto
-        # the threshold denies. Arch did not take it (rev 6): case (a)
-        # authorizes only the presented token's **grantee**, so the
-        # fall-through confers nothing a constituent does not already hold,
-        # and refusing it refused *"the one legitimate case, a constituent
-        # that holds the link."*
+    # ⚠ **And S-7 case (b) is GONE with it** (revision 12). A granter could
+    # revoke what it granted by presenting the target as its own capability,
+    # authorized not by a token at this peer but by having signed the chain.
+    # §0.4 withdraws it: *"a record at the root peer caused by a party
+    # holding no token there is a record nothing bounds"* — a delegator can
+    # mint any number of links offline and revoke each, and the root peer
+    # cannot tell which will ever be presented. **A delegator protects
+    # itself with `expires_at` (S-8) and renewal (S-6)**, or the root peer's
+    # operator grants it revoke authority. Macaroons and Biscuit work the
+    # same way: the revocation list is the verifier's, written by whom the
+    # verifier authorizes.
 
     # Verify capability grantee matches author
     cap_data = capability_dict.get("data", {})

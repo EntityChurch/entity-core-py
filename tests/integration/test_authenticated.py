@@ -49,46 +49,59 @@ async def test_capability_grant_received(server_peer: Peer):
 
 
 @pytest.mark.asyncio
-async def test_the_connection_cap_expires(server_peer: Peer):
-    """**Every capability the handshake mints carries `expires_at`** (S-7,
-    rev 9, MUST).
+async def test_the_connection_cap_has_no_expiry_without_a_policy_entry(
+    server_peer: Peer,
+):
+    """**A handshake mint's lifetime is its policy entry's — and with no
+    entry there is no `expires_at`** (S-6, revision 12).
 
-    ⛔ **This test asserted the opposite, and the opposite was the hole.**
-    It read: *"Connection cap MUST omit `expires_at` … a finite default
-    forces clients minting chained dispatch caps with their own TTL to clamp
-    below the parent's expiry — they don't, so §5.6 attenuation rejects."*
-    The observation was true and the conclusion was backwards: a client that
-    delegates below a connection capability **without** clamping is widening
-    (nil under finite, landed §5.6), and the remedy is the client clamping,
-    not the peer minting immortal authority.
+    > *"A token the handshake or `renew` mints under a policy entry —
+    > `default` included — carries that entry's `ttl_ms` (landed §5.6's
+    > rules, `0` included); absent, no `expires_at`. **What the floor alone
+    > grants is minted as landed §4.4 says.**"*
 
-    What was behind the old assertion is go's own threat model, read from the
-    other end. go filed it on 2026-10-06: *"one holder of a **delegable,
-    non-expiring** capability mints links to throwaway keys offline and
-    revokes each, leaving N permanent markers."* Four revisions answered that
-    with a quota, which refused revocations and needed a set of chosen
-    parties that leaked four ways. Revision 9 answers it by making this
-    token expire — the one word in the threat nobody had acted on.
+    This fixture's peer has no policy entry for a fresh client, so what it
+    mints is the floor and the floor forces nothing.
 
-    The value is local policy and is **declared**, which is the MUST; 24
-    hours is ours and matches go's.
+    .. rubric:: ⚠ This row has now asserted all three positions, and the
+       history is the point
+
+    1. **Landed:** the connection cap omits `expires_at`. The stated reason
+       was that *"a finite default forces clients minting chained dispatch
+       caps with their own TTL to clamp below the parent's expiry — they
+       don't, so §5.6 attenuation rejects."*
+    2. **Revision 9:** every handshake mint MUST carry one. The observation
+       above was true and the conclusion backwards — a client delegating
+       below a connection capability *without* clamping is widening (nil
+       under finite, landed §5.6), and the remedy is the client clamping. The
+       threat was go's, filed 2026-10-06: *"one holder of a delegable,
+       non-expiring capability mints links to throwaway keys offline and
+       revokes each, leaving N permanent markers."* Four revisions answered
+       it with a quota, which refused revocations and needed a set of chosen
+       parties that leaked four ways; revision 9 answered it by making the
+       token expire.
+    3. **Revision 12 deletes the forced expiry.** The marker's own
+       `expires_at` is gone too (revision 13), so nothing is discarded and
+       the record store no longer needs a lifetime to bound it. What bounds a
+       token is the operator's `ttl_ms` on the entry that grants it, and
+       §6.2 CAP-4 now says so in terms: *"an entry that grants above the
+       floor SHOULD set `ttl_ms`."*
+
+    ⭐ **A row that has flipped three times is worth keeping with its
+    history attached**, because the next reader's question is not *"what does
+    it assert"* but *"has this been settled."*
     """
-    from entity_core.handlers.connect import DEFAULT_HANDSHAKE_TTL_MS
-
     client_keypair = Keypair.generate()
     conn = await Connection.connect("127.0.0.1", 19002, client_keypair)
     try:
         assert conn.capability is not None
         data = conn.capability["data"]
-        assert "expires_at" in data, (
-            "a handshake-minted capability MUST carry `expires_at` (S-7, "
-            "rev 9): it is the authority any identity can obtain without an "
-            "operator's act, and lifetime is what bounds the records it can "
-            "cause"
+        assert "expires_at" not in data, (
+            "the peer forced an `expires_at` on a floor-only handshake mint. "
+            "Revision 12 deletes that: the lifetime is the policy entry's "
+            "`ttl_ms`, and this client has no entry"
         )
-        created_at = data["created_at"]
-        assert data["expires_at"] == created_at + DEFAULT_HANDSHAKE_TTL_MS
-        assert data["expires_at"] > created_at
+        assert "created_at" in data
     finally:
         conn.close()
         await conn.wait_closed()

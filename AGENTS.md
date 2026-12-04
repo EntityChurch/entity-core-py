@@ -130,7 +130,7 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-10: `5463 passed, 58 skipped in 127.11s`, exit 0.**
+**Measured on a warm image, 2026-10-12: `5372 passed, 58 skipped in 123.77s`, exit 0.**
 A cold run adds the image build. **The 58 skips are `tests/interop/` with no sibling peer
 running** — that is the expected state for a plain `make test`, and it is the one place a skip
 here is not a failure.
@@ -141,7 +141,7 @@ standing pre-existing count (a local `ruff check .` says ~740 — the image excl
 Judge a change by the ruff **delta** (`ruff check . --statistics`, ≤ 0) and by `make test`.
 *(This read "the green gate" for months. It was never true.)*
 
-⚠ **A local `uv run pytest` reports a different pair** (`5470 passed, 51 skipped`), and neither
+⚠ **A local `uv run pytest` reports a different pair** (`5380 passed, 51 skipped`), and neither
 is wrong: seven `tests/interop/` rows find a peer on this host and run, which the container
 cannot reach. **Cite the container number — `make test` is the gate.**
 

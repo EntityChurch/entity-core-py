@@ -10,6 +10,39 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐⭐ **A DEFAULT THAT IS WIDE ENOUGH TO SATISFY EVERY CHECK IS DOING JOBS NOBODY WROTE
+  DOWN, AND YOU FIND OUT HOW MANY BY DELETING IT.**
+  *2026-10-12, core rev 14 S-15 (*no handler receives a scope it did not declare*).
+  Enforcement point: `entity_core.capability.builtin_scopes` — one table, a reason per entry,
+  and `tests/unit/test_s15_no_default_self_grant.py` asserts every entry carries one.*
+  §6.2's default self-grant — `handlers: ["*"]`, `operations: ["*"]`, `resources: ["/*/*"]` —
+  was *"a grant no one asked for"*, and revision 14 deletes it. Deleting it left our **unit
+  suite green** and took **174 integration rows** down. go's shape was 56 gate checks with a
+  green unit suite.
+  **go named three readers; our own census found five**, and the two extra are ones no routed
+  list could have named:
+  * the `*` **storage handler delegates every operation to `system/tree`** through
+    `ctx.execute`, so its own grant is sub-dispatch authority. Symptom: `403 "Capability
+    doesn't allow put on handler system/tree/"` on every storage write.
+  * **`system/network` reads its grant in both senses at once** — the authority for a
+    `subscribe` sub-dispatch *and* `propagated_caller_capability`, deliberately, because §5.3
+    records `subscriber_identity` from the caller capability's `grantee` and a handler grant
+    is self-granted, which is what makes its lifecycle subscriptions self-owned rather than
+    owned by whichever remote drove `maintain-peer`. It also **re-enters its own operations**
+    through a delayed self-advance, so its grant names `system/network` and `maintain-peer`.
+    Symptom of the last one: **zero dials** — the graph silently stops reacting to a demotion.
+  ⭐ **The method is the transferable part, and it is rust's quantifier lesson applied to a
+  different rule:** *"here are the sites at my seat"* is a courtesy, not a boundary. The
+  question to run is **"list every site that READS a handler's own grant, and ask what for"** —
+  not "which handlers look like they need authority". rust received a four-item list and found
+  six; we received three kinds and found five.
+  ⚠ **And a related trap at the other end:** `ctx.deliver_async` authorized an inbox delivery
+  with the **serving** handler's grant. Any handler can be the deliverer (the caller puts
+  `deliver_to` on an ordinary EXECUTE), so under the default every handler happened to hold
+  `system/inbox:receive`. The fix is not to widen a handler but to use the authority the
+  caller already supplied — INBOX §4.1's `deliver_token`. **When a check passes vacuously,
+  ask which principal it was supposed to be asking about.**
+
 - ⭐⭐⭐ **A BOUNDED STORE OF RECORDS THAT MAY STILL MATTER IS FAIL-OPEN BY CONSTRUCTION, AND
   PROMOTING AN ENTRY ON FIRST USE NARROWS THE WINDOW WITHOUT CLOSING IT.**
   *2026-10-09, core post-`0.8.3.25` rev 9 S-7, filed as `SA-PY-82`; **ruled 2026-10-09 as

@@ -854,7 +854,6 @@ def handle_connect_authenticate(
     expires_in_ms: int | None = DEFAULT_HANDSHAKE_TTL_MS,
     *,
     held_capability: tuple[_Entity, _Entity, _Entity] | None = None,
-    key_revoked: Callable[[bytes], bool] | None = None,
     now_ms: int | None = None,
     hash_is_revoked: Callable[[bytes], bool] | None = None,
 ) -> tuple[ConnectState, ExecuteResponse, Envelope, tuple[_Entity, _Entity, _Entity], bool]:
@@ -1231,41 +1230,17 @@ def handle_connect_authenticate(
         )
 
     # ------------------------------------------------------------------
-    # Step 4 — REVOCATION (S-9). `401 peer_revoked`.
-    #
-    # *"A key that is revoked, or denied without `before`: its `authenticate`
-    # is **401 `peer_revoked`**."* Last of §4.6's five steps, and the
-    # position is normative: a revoked key's `authenticate` must be refused
-    # as a revocation and not as any of the four failures above, because the
-    # four above are all *"we cannot establish who you are"* and this one is
-    # *"we know exactly who you are and have stopped trusting that key."*
-    #
-    # ⚠ **401, not 403.** The pair is deliberate and splits across the two
-    # surfaces: at `authenticate` and `connect:renew` there is no
-    # authorization question yet, so a revoked key fails **authentication**
-    # (§3.3's 401 row gains `peer_revoked`); a *request* authored by a
-    # revoked key is `403 peer_revoked` (§3.3's 403 paragraph gains it too),
-    # because that key authenticated fine and this peer is refusing to act
-    # on its authority. Two statuses, one code, and the code is what tells a
-    # caller which remedy it needs.
-    #
-    # The predicate is injected: this module holds no tree. A caller that
-    # passes `None` has **S-9 switched off at the handshake**, which is why
-    # `test_s9_peer_key_revocation.py` counts the peer's call site.
-    if key_revoked is not None:
-        from entity_core.crypto.identity import KEY_TYPE_BYTE_TO_ENTITY_DATA
-
-        identity_hash = create_peer_entity(
-            public_key_bytes,
-            KEY_TYPE_BYTE_TO_ENTITY_DATA.get(presented_key_type, "ed25519"),
-        ).compute_hash()
-        if key_revoked(identity_hash):
-            raise ConnectError(
-                f"peer_revoked: the key behind peer_id {remote_peer_id} is "
-                "revoked or denied at this peer (§4.6 step 4, S-9)",
-                code="peer_revoked",
-                status=401,
-            )
+    # ⚠ **Step 4, REVOCATION, is GONE** (revision 12). S-9 made a revoked
+    # key's `authenticate` a `401 peer_revoked` — the last of §4.6's five
+    # steps, and the position was normative: *"we know exactly who you are
+    # and have stopped trusting that key"*, refused as a revocation rather
+    # than as any of the four identification failures above. The proposal
+    # withdraws S-9 (§0.4): **a stolen identity key is that identity**, and
+    # to whoever dials its `peer_id` the thief *is* that peer (P-1
+    # authenticates it) until the operator withdraws what policy and tokens
+    # grant that identity. There are four steps again, and the injected
+    # `key_revoked` predicate is off the signature entirely — a parameter
+    # nothing reads is where a withdrawn mechanism quietly survives.
 
     state.remote_public_key_bytes = public_key_bytes
 

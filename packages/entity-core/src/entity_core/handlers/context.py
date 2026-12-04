@@ -150,51 +150,20 @@ class HandlerContext:
     request_id: str | None = None
     resource_targets: list[str] | None = None
     handler_pattern: str | None = None
-    # S-7 case (b): set by the dispatcher when `verify_request` authorized
-    # this request as **a granter revoking what it granted** rather than by a
-    # capability. ``"marker"`` or ``"withdrawal"``; ``None`` is case (a).
+    # ⚠ **Four fields stood here and are GONE** (revisions 12/13):
+    # `case_b_kind` and `case_b_root_grantee` (S-7 case (b) — whether a
+    # granter's revoke was authorized by having signed the chain rather than
+    # by a capability, and which record it wrote), `revoke_lifetime_known`
+    # (whether a marker's lifetime was established here, which decided the
+    # grow-only subtree against a bounded cache and then against a `404
+    # target_unresolved` refusal) and `revoke_target_chain` (the resolved
+    # chain, carried so the marker's `expires_at` and the verdict could not
+    # drift apart).
     #
-    # ⚠ The handler MUST read this rather than re-deriving it. A withdrawal
-    # and a marker are different types at different paths, and the handler
-    # cannot re-run the predicate anyway — it does not hold the envelope's
-    # `included`. Re-deriving it from the params would also mean two answers
-    # to *"which case is this"*, and the authorizer's is the one that chose
-    # the code.
-    case_b_kind: str | None = None
-    #: S-7: the chain's root grantee, as case (b) resolved it.
-    case_b_root_grantee: bytes | None = None
-    #: S-7 (rev 9): was this revoke's **lifetime** established here? A
-    #: record is bound in the grow-only subtree only when it is: the
-    #: target's chain verifies to this peer by signature and root — case (b)
-    #: always presents it, case (a) presents it or the store holds it — or
-    #: this peer authored the revoke. Otherwise the record's lifetime is
-    #: unknown, and a record of unknown lifetime is a record that never
-    #: expires, so the revoke is **refused `404 target_unresolved`**
-    #: (rev 10; revision 9 held it in a bounded cache and answered `200`
-    #: with ``cached: true``, which we filed as fail-open — `SA-PY-82`).
-    #:
-    #: ⛔ **This replaced `case_b_chosen` and `case_b_charged_to`**, and the
-    #: replacement is the whole of revision 9's move: the question stopped
-    #: being *"who is paying for this record"* and became *"when does this
-    #: record die."* The first needed a set of parties the operator chose,
-    #: which leaked four ways (our `SA-PY-80`, go's F-2…F-4); the second is
-    #: a property of the chain in front of us.
-    #: ⚠ **Defaults to True, and the default is the safe direction here.**
-    #: A context built without a dispatcher behind it — an internal
-    #: sub-dispatch, `EXTENSION-ROLE`'s unassign, the identity cascade — is
-    #: **this peer acting on its own decision**, which S-7 binds
-    #: unconditionally. Defaulting to `False` would send those records to an
-    #: evictable cache, and *"refusing to record a revocation keeps the
-    #: revoked authority alive: it is the fail-open direction."* The
-    #: dispatcher sets this explicitly for every request that arrives from a
-    #: wire, so the default is only ever read where there is no counterparty.
-    revoke_lifetime_known: bool = True
-    #: The resolved chain of the revoke's target, leaf first, every link
-    #: rehashed — ``None`` when it does not resolve. Carried beside the
-    #: verdict because the marker's `expires_at` is **this chain's
-    #: earliest** (S-7) and resolving it a second time is how the two
-    #: answers drift apart.
-    revoke_target_chain: list[dict[str, Any]] | None = None
+    # Case (b), the cache, the refusal and the marker's `expires_at` are all
+    # withdrawn. **A dataclass field is exactly where a withdrawn mechanism
+    # survives its deletion** — a context still carrying one satisfies every
+    # caller while nothing reads it — so they go rather than defaulting.
     # PROPOSAL-CONTINUATION-STANDING-MODEL §3 (arch ruling 2026-07-18, MUST) —
     # the explicit reactive-trigger marker. Set True by a *delivery mechanism*
     # (the inbox route, a subscription poke) on the ONE advance it initiates as
@@ -483,8 +452,47 @@ class HandlerContext:
             result=result,
         )
 
-        # Deliver to inbox with fresh bounds (per spec)
-        # Use handler's grant for authorization
+        # ⭐ **The authority for this delivery is the caller's `deliver_token`,
+        # not the serving handler's own grant** (S-15, revision 14).
+        #
+        # ⛔ **This read `self.handler_grant`, and it only ever worked because
+        # of the default self-grant.** Any handler can be asked to deliver
+        # asynchronously — the caller puts `deliver_to` on an ordinary EXECUTE
+        # — so under the old default *every* handler happened to hold
+        # `system/inbox:receive` on the whole store. With the default deleted
+        # the serving handler holds whatever it declared, and
+        # `system/tree`'s own grant is correctly **empty** (it serves
+        # caller-named paths; it has no authority of its own). The symptom was
+        # `convergence.async_delivered_A`: the peer answered `202` and then
+        # silently delivered nothing.
+        #
+        # ⭐ **And the fix is not to widen a handler — it is to use the
+        # authority the caller already supplied.** INBOX §4.1 has the caller
+        # mint a `deliver_token` granting `receive` on its own inbox URI and
+        # carry it with the request; go's harness builds exactly that
+        # (`CreateDeliveryToken(deliverURI, "receive")`). That token *is* the
+        # authority for this dispatch. Reading the handler's grant instead
+        # asks the wrong principal: it makes a delivery to **the caller's**
+        # inbox depend on what the *serving* handler may reach, which is why
+        # go's equivalent finding was *"delivery presented the inbox's grant
+        # as its caller capability — that only worked because the inbox held
+        # the default."*
+        #
+        # ⚠ **Falls back to the handler's grant when no token was carried**,
+        # which is the in-process case: `system/continuation` delivers its own
+        # results and declares the authority to do it.
+        delivery_authority = self.handler_grant
+        if self.deliver_token:
+            carried = (self.included or {}).get(bytes(self.deliver_token))
+            if carried is None:
+                stored = self.emit_pathway.content_store.get(
+                    bytes(self.deliver_token),
+                )
+                carried = stored.to_dict() if stored is not None else None
+            if isinstance(carried, dict):
+                delivery_authority = carried.get("data") or carried
+
+        # Deliver to inbox with fresh bounds (per spec).
         logger.debug(
             f"deliver_async: delivering to {target.uri} "
             f"operation={target.operation} request_id={original_request_id}"
@@ -502,7 +510,7 @@ class HandlerContext:
             target.uri,
             target.operation,
             delivery_params,
-            self.handler_grant,
+            delivery_authority,
             Bounds(),  # Fresh bounds for async delivery
             None,  # No chain_id for async delivery
             [target.uri],  # Per INBOX §4.1

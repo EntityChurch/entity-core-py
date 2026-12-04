@@ -10,6 +10,28 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⭐⭐ **READ WHAT THE PRE-FLIGHT MATCHES *ARE*, NOT HOW MANY THERE ARE — A COUNT ALONE DEFERS
+  FOR NOTHING.**
+  *2026-10-12. Enforcement point: the pre-flight is `ps aux | grep "[v]alidate-complete"` and
+  then **read the lines**, never `grep -c`.*
+  `ps aux | grep -c "[v]alidate-complete"` returned **2**, which reads exactly like *"another
+  seat is running the gate, defer"* — the eighth-instance shape this file exists for. Both
+  matches were **bash wrappers** whose command line merely contained the string, not the
+  script. The three peers actually running were stale go peers on `19801`/`19805`/`19811` from
+  August and October, holding nothing the harness wants. A count would have cost a deferred
+  measurement; reading the lines cost one command.
+
+- ⭐⭐ **`make build` BEFORE EVERY RUN, AND EXPECT TO RUN THE GATE FIVE OR SIX TIMES — EACH
+  RE-RUN UNCOVERS THE NEXT LAYER OF THE SAME DEFECT.**
+  *2026-10-12, revisions 11-14. Six runs: `4 F` → `2 F` → `2 F` → `1 F` → `1 F` → `0 F`.*
+  The py peer runs as a podman container from `entity-core-py:latest`, so a validator run after
+  an edit measures the **last build**. Six runs, six rebuilds.
+  ⚠ **The part worth planning for: three of those six looked like "nearly done" and were a
+  different defect each time.** S-15 rule 3 alone went chain-not-persisted → links-not-
+  persisted → wrong-shape-walk → wrong-code, and each fix was necessary and insufficient. **A
+  falling failure count is not progress toward one root cause**, and budgeting one re-run is
+  how a round ends with a packet claiming green it does not have.
+
 - ⭐⭐ **`make build` BEFORE A `validate-complete.sh` RUN IS REDUNDANT, AND BELIEVING IT IS THE
   SAFEGUARD IS WHAT MAKES A BISECT MEASURE THE WRONG CODE.**
   *2026-10-09. Enforcement point: none needed here — the control is **go's**, in

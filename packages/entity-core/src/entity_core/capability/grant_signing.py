@@ -54,6 +54,7 @@ def build_signed_handler_grant(
     *,
     expires_at: int | None = None,
     not_before: int | None = None,
+    parent: bytes | None = None,
 ) -> tuple[Entity, Entity, Entity]:
     """Build (grant_entity, signature_entity, identity_entity) for a handler.
 
@@ -65,6 +66,20 @@ def build_signed_handler_grant(
     convergence — see ``grant_signature_path``). The identity entity
     should also be retained (in content store at minimum) so the granter
     hash resolves.
+
+    .. rubric:: ``expires_at`` and ``parent`` are S-15 rules 2 and 3
+
+    A grant the peer mints **because a caller asked** (``register``) carries
+    `expires_at` no later than the presented capability's and records that
+    capability's content hash as ``parent``. The peer sets both; the caller
+    does not. Whatever reads the grant — dispatch reading a handler's grant —
+    then checks that link's validity and revocation, so **revoking the
+    caller's token revokes what it minted**.
+
+    ⚠ **A grant the peer mints on its OWN act passes neither** — startup,
+    local configuration, the handlers it registers itself. S-15: *"the peer's
+    own acts are not at a caller's request, carry no `parent`, and are
+    bounded by what they declare."*
     """
     identity_entity = create_identity_entity(keypair)
     identity_hash = identity_entity.compute_hash()
@@ -79,6 +94,8 @@ def build_signed_handler_grant(
         grant_data["expires_at"] = expires_at
     if not_before is not None:
         grant_data["not_before"] = not_before
+    if parent is not None:
+        grant_data["parent"] = bytes(parent)
 
     grant_entity = Entity(type="system/capability/token", data=grant_data)
 

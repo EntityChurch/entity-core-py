@@ -245,20 +245,21 @@ class TestTheOwnGrantIsBuiltFromInternalScope:
             )
         ]
 
-        # Declare ONLY the ceiling. The own grant must stay §6.2's default.
+        # Declare ONLY the ceiling. The own grant must be **EMPTY** — not
+        # §6.2's old default self-grant, which revision 14 deletes.
         peer = (
             PeerBuilder().with_keypair(Keypair.generate())
             .with_handler("app/*", _handler, max_scope=narrow)
             .build()
         )
         grant = peer._get_handler_grant("app/*")
-        assert grant is not None, "the handler got no grant at all"
-        resources = grant["grants"][0]["resources"]["include"]
-        assert resources != ["app/narrow/*"], (
-            f"declaring `max_scope` minted the handler's own grant from it "
-            f"({resources}) — that is the conflation 0.8.3.2 separates. "
-            f"`max_scope` is an unsigned ceiling; the signed grant comes from "
-            f"`internal_scope`"
+        assert grant is not None, "the handler got no grant entity at all"
+        assert grant["grants"] == [], (
+            f"a handler that declared only `max_scope` got a non-empty own "
+            f"grant ({grant['grants']}) — under S-15 *\"every handler, the "
+            f"peer's built-ins included, receives exactly the scope it "
+            f"declares\"*, and `max_scope` is an unsigned ceiling that mints "
+            f"nothing. Before revision 14 this was the whole local store."
         )
 
         # Declare the own grant. Now it IS narrow.

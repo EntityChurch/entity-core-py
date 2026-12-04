@@ -12,6 +12,53 @@ What we send is somebody else's premise. These entries are the ways an outbound 
 
 ---
 
+- ⚠ **`docs/STATUS.md` IS DECLARED `[[doc]]` AND PUBLISHES, AND IT CARRIES ~118 INTERNAL
+  SHA CITATIONS — WHICH IS ~118 CITATIONS THAT RESOLVE TO NOTHING FOR A PUBLIC READER.**
+  *Found 2026-10-12 while adding a revision-11-14 entry. Enforcement point that EXISTS and is
+  not being run: `python3 <arch-tools>/spec-tool/cli.py pins --root .`, which `AGENTS-STANDARD`
+  says to run **before a release cut and after adding any commit citation to a canonical
+  doc**.*
+  [ADR-0012] Am. 1: published commits are authored fresh at the release boundary ([ADR-0027]),
+  so public `master` is a different history from `dev` and **an internal SHA in a published
+  document resolves to nothing**. A canonical doc cites by content, a release tag, or a
+  content digest.
+  `CANONICAL-DOCS.toml` declares `docs/STATUS.md` as a `[[doc]]` with a title and a blurb —
+  deliberately, because *"it is how a repo says publicly what it is working on"* — and the
+  rolling log has been written for the next session, in the `docs/status/` register, the whole
+  time. The comment above the declaration is explicit that the PATH is what separates internal
+  from published here, and the file still reads like an internal one.
+  **This is not a drive-by fix (118 citations is release-cut work, and the tool is the gate),
+  but do not ADD to it:** a new section in `docs/STATUS.md` cites the gate by *what it is* —
+  *"the Go implementation's `validate-complete.sh` at its revision-14 check set"* — and never
+  by `4467dab`. The internal SHAs belong in `docs/outbox/` and `docs/status/TRACKER-*`, which
+  are declared `internal = true` and where they are the right citation.
+  ⚠ **And "internal" is set by the DECLARATION, not by the directory's name** — which is the
+  trap this instance is an example of, in the direction nobody checks: a file that *feels*
+  internal because of what it contains, declared public because of what it is for.
+
+- ⭐⭐⭐ **THREE SEATS CONVERGING ON AN UNRULED READING IS NOT EVIDENCE THE READING SURVIVES —
+  IT IS THREE SEATS WITH THE SAME GAP IN THE TEXT.**
+  *2026-10-10 → 2026-10-12, the conformance-handler restriction. Enforcement point: none
+  mechanical — this is a judgement about what to weigh, and the trigger is the words "all
+  three seats built it the same way" appearing in a packet of ours.*
+  All three of us built go's reading (c) of the seam rule plus the mint-side clause; rust found
+  the hole in ours, we found the mixed arm for rust, go swept four more doors in its own tree,
+  and every seat measured green. **Revision 11 withdrew the entire restriction the next
+  morning** (protocol `42ee763`) — *"a token grants what it grants"*, and §0.2 now forbids any
+  rule that decides by who a party is. Nothing about the builds was wrong and all of it is
+  gone, along with `system/validate/clock`, the discovery-dial seam, and a mint-side clause at
+  `capability:request`.
+  We wrote *"a cohort split on an unruled reading is worse than a cohort wrong together"* in
+  our own packet and then stopped weighing the second half of our own sentence. go named the
+  same defect in its process account: *"when all three seats agreed on a mechanism, nothing in
+  go's process read that as a reason to look harder. **Agreement was treated as a signal it is
+  not.**"*
+  **What to do differently, concretely:** convergence is a reason to ship *and* a reason to
+  put the ask at the top of the packet rather than in §5 — the thing that ends this is a
+  sentence in the text, and three seats agreeing makes the ask *easier to defer*, not more
+  settled. Say what the build costs if the reading is withdrawn, so the ruling has a price
+  attached.
+
 - ⭐⭐⭐ **A FINDING YOU ROUTE OUTWARD IS A FINDING ABOUT YOUR OWN TREE UNTIL YOU HAVE GREPPED
   FOR IT — AND EXTENDING SOMEONE ELSE'S FINDING WITH A NEW NOUN IS THE CASE THAT GETS MISSED.**
   *2026-10-10. Evidence: our `-08-b` GO-1 → rust's `-10-09-a` §3 → revision 10's A-41.

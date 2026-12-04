@@ -19,6 +19,7 @@ from entity_core.capability.grant_signing import (
     grant_signature_path,
     verify_handler_grant,
 )
+from entity_core.capability.grant import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.auth import create_identity_entity
@@ -415,8 +416,21 @@ class TestDispatchGrantRejection:
         peer = self._peer()
         ep = peer.emit_pathway
         # Write an unsigned grant at a fresh pattern.
+        #
+        # ⚠ **`grants` must be NON-EMPTY, since revision 14.** With the
+        # default self-grant deleted, every built-in that declares nothing
+        # mints `{grants: [], granter: L, grantee: L, created_at: T}` — and
+        # the peer emits a signature for it. An "unsigned" grant of exactly
+        # that shape is byte-identical to one the builder has already signed,
+        # so the hash collides and this row passed its own planted grant
+        # through a signature it did not write. Naming a scope makes the
+        # entity distinct, which is what the row is actually about.
         unsigned = Entity(type="system/capability/token", data={
-            "grants": [],
+            "grants": [Grant.create(
+                handlers=["app/unsigned"],
+                operations=["get"],
+                resources=["app/unsigned/*"],
+            ).to_dict()],
             "granter": peer._get_local_identity_hash(),
             "grantee": peer._get_local_identity_hash(),
             "created_at": int(time.time() * 1000),

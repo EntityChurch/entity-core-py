@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from entity_core.capability.delegation import is_attenuated
 from entity_core.capability.grant_signing import (
     build_signed_handler_grant,
     grant_signature_path,
@@ -18,8 +19,113 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.types.registry import _normalize_pattern
+from entity_handlers._chain_proof import persist_chain_proof, request_entity
 from entity_handlers._common import error_response as _error
 from entity_handlers._common import require_single_resource_target
+
+
+def _grants_subset(
+    child_grants: list[dict[str, Any]],
+    parent_grants: list[dict[str, Any]],
+    frame_peer_id: str,
+) -> tuple[bool, str | None]:
+    """True iff every child grant is covered by some parent grant.
+
+    S-15 rule 1's subset relation, which is §6.2's for `request` — so it
+    reuses :func:`is_attenuated` by wrapping both sides in cap-shaped dicts,
+    and the per-grant exclude-inheritance and scope-subset logic is shared
+    with chain validation rather than written twice. The twin of
+    `entity_handlers.capability._grants_subset`, which bounds `request` and
+    `configure`; this one bounds `register`.
+    """
+    result = is_attenuated(
+        {"data": {"grants": child_grants}},
+        {"data": {"grants": parent_grants}},
+        frame_peer_id,
+    )
+    return result.valid, result.error
+
+
+def _persist_callers_chain(ctx: HandlerContext) -> None:
+    """Keep what a later read of the caller's capability will need (S-15/S-10).
+
+    > *"The token's chain is persisted so the reader can answer after the
+    > request (S-10)."*
+
+    ⭐ **Without this, S-15 rule 3 is a bound that refuses everything.** Rule
+    3 records the presented capability's hash as `parent`, and dispatch then
+    reads that `parent` **from durable state** — deliberately, because a
+    `parent` a caller could satisfy by carrying it is a parent that bounds
+    nothing. But an inbound EXECUTE's `included` is request-scoped and
+    persists nothing (S-10), so the token the caller presented is gone the
+    moment the request ends: the next dispatch finds the `parent`
+    unresolvable, treats it as revoked, and the handler never runs again.
+
+    ⛔ **That is exactly how the cohort gate caught it here.** Both K-38 rows
+    failed on their **positive controls** — *"the handler answered
+    403/permission_denied BEFORE its token was revoked, want 200"* — so the
+    rule was enforcing, the mint was right, and the feature was inert. The
+    local suite could not see it: its K-38 rows persist the caller token
+    themselves to build the fixture, which is the one thing a wire caller
+    does not do. **A fixture that sets up the durable state the behaviour
+    depends on cannot test whether the behaviour establishes it.**
+    """
+    # ⚠ **Start from the HASH, not from `ctx.caller_capability`.** On the
+    # wire the dispatcher sets that field to the capability entity's **bare
+    # `data` dict** (`capability_data = verification.capability_entity.data`),
+    # not to `{type, data}`. Walking the bare dict finds no `data.parent`, so
+    # the chain collapses to one link, and `Entity.from_dict` on it builds an
+    # entity with **no type** — whose content hash is therefore not the hash
+    # recorded as `parent`. The peer then persists a wrong-hash entity and the
+    # real `parent` still resolves to nothing.
+    #
+    # ⛔ **This is the second time the same cause reddened the same two gate
+    # rows**, and the first fix (persisting the links at all) was necessary
+    # and not sufficient. The local row that was supposed to cover it built
+    # its fixture with `token.to_dict(include_hash=True)` — the entity shape —
+    # so it exercised a shape the dispatcher never produces. **A fixture that
+    # hands a handler a better-formed value than the wire does is not a test
+    # of the wire path.**
+    cap_hash = ctx.caller_capability_hash
+    if not cap_hash:
+        return
+    from entity_core.capability.delegation import (
+        ChainCollectStatus,
+        collect_authority_chain,
+    )
+
+    def _lookup(h: bytes) -> dict[str, Any] | None:
+        ent = request_entity(ctx, h)
+        return ent.to_dict(include_hash=True) if ent is not None else None
+
+    leaf = _lookup(bytes(cap_hash))
+    if leaf is None:
+        return
+
+    try:
+        collected = collect_authority_chain(leaf, _lookup)
+    except Exception:  # noqa: BLE001 — a failed walk persists nothing
+        return
+    if collected.status != ChainCollectStatus.OK or not collected.chain:
+        return
+
+    # ⚠ **The LINK ENTITIES themselves, and `persist_chain_proof` does not do
+    # it.** That function persists what *verifying* a link needs — each
+    # party's `system/peer` and each verified signature — and
+    # `EXTENSION-CONTINUATION`'s `install` stores the link it was handed
+    # separately, so the gap was invisible until a second caller appeared.
+    # Without this the `parent` hash resolves to nothing and S-15 rule 3
+    # refuses the handler on every later dispatch, revoked or not.
+    for link_dict in collected.chain:
+        try:
+            link = Entity.from_dict(link_dict)
+        except Exception:  # noqa: BLE001 — skip a link we cannot decode
+            continue
+        if ctx.emit_pathway.content_store.get(link.compute_hash()) is None:
+            ctx.emit_pathway.put_content_only(link)
+
+    persist_chain_proof(ctx, collected.chain)
+
 
 HANDLERS_HANDLER_PATTERN = "system/handler"
 
@@ -224,8 +330,24 @@ async def _handle_register(
         _decompose_manifest(manifest_data)
     )
 
-    # Determine grant entries: requested_scope (caller-provided, attenuated
-    # against handler grant) wins, falls back to manifest's internal_scope.
+    # ⭐ **S-15 (revision 14) — `grant_scope = requested_scope or
+    # internal_scope or []`, and the mint is BOUNDED BY THE CALLER.**
+    #
+    # > *"Whenever a peer creates or signs authority because a caller asked
+    # > — a handler's grant at `register`, a policy entry at `configure`, a
+    # > token an extension mints on the caller's behalf — it is attenuated
+    # > from the caller's presented capability."*
+    #
+    # ⛔ **The confused deputy this closes is this exact function.** An
+    # operator grants Alice `system/handler:register` on `app/foo` and
+    # nothing else. She registers a handler whose code she wrote with any
+    # `requested_scope` — compared with **nothing** — or with none at all,
+    # which fell to the wildcard default below, and the peer runs her code
+    # under it. *"A one-hour token leaves a permanent handler, and revoking
+    # the token leaves the handler running."* §3.6's `requested_scope`
+    # comment changes from *"(attenuated from the peer root capability)"* —
+    # a bound against **this peer's** whole authority — to *"(bounded by the
+    # registrant's presented capability)"*.
     requested_scope = params_data.get("requested_scope")
     if requested_scope is not None:
         if not isinstance(requested_scope, list):
@@ -235,11 +357,12 @@ async def _handle_register(
     elif manifest_data.get("internal_scope") is not None:
         grant_entries = manifest_data["internal_scope"]
     else:
-        grant_entries = [{
-            "handlers": {"include": ["*"]},
-            "operations": {"include": ["*"]},
-            "resources": {"include": ["*"]},
-        }]
+        # ⚠ **`[]`, not a wildcard.** This was `{handlers: ["*"],
+        # operations: ["*"], resources: ["*"]}` — wider even than the
+        # default self-grant, which at least omitted `peers` and scoped
+        # resources to `/*/*`. A handler declaring nothing is the landed
+        # pure-functional handler and its serve bound admits nothing.
+        grant_entries = []
 
     if ctx.keypair is None:
         return _error(
@@ -247,9 +370,72 @@ async def _handle_register(
             "system/handler:register requires peer keypair (not provided in HandlerContext)",
         )
 
+    # S-15 rule 1 — **scope.** What it grants ⊆ what the presented capability
+    # covers, by §6.2's subset relation for `request`; beyond it, `403
+    # scope_exceeds_authority`.
+    #
+    # ⚠ **Read in the granter's frame** (§6.3, revision 13): a relative
+    # pattern in the caller's capability names its *granter's* namespace, and
+    # reading it in the local frame is how a foreign-granted `app/*` is taken
+    # for ours.
+    # ⭐ **A register with NO presented capability is the peer's own act, and
+    # S-15 exempts it in terms.**
+    #
+    # > *"The peer's own acts — startup, local configuration, the handlers it
+    # > registers itself — are not at a caller's request, carry no `parent`,
+    # > and are bounded by what they declare."*
+    #
+    # ⚠ **This is not a bypass, and the reason is structural rather than a
+    # policy decision here.** `system/handler` is not in the bootstrap set
+    # (§4.6's `hello`/`identify` are the whole of it), so an EXECUTE arriving
+    # on the wire is refused by the dispatcher before this handler runs
+    # unless it presented a capability. The only way to reach this function
+    # with none is in-process — the builder's own registrations, an operator
+    # tool, a test context — which is exactly the class S-15 exempts. If a
+    # bootstrap-reachable `register` is ever added, this arm becomes the hole
+    # and the exemption has to be re-argued.
+    caller_cap = ctx.caller_capability or {}
+    caller_cap = caller_cap.get("data") or caller_cap
+    caller_grants = caller_cap.get("grants")
+    at_a_callers_request = isinstance(caller_grants, list)
+
+    if grant_entries and at_a_callers_request:
+        frame = (
+            ctx.caller_capability_granter_peer_id
+            or ctx.local_peer_id
+        )
+        ok, sub_err = _grants_subset(grant_entries, caller_grants, frame)
+        if not ok:
+            return _error(
+                403, "scope_exceeds_authority",
+                f"requested_scope exceeds the registrant's own authority "
+                f"(S-15 rule 1): {sub_err}",
+            )
+
+    # S-15 rules 2 and 3 — **time** and **revocation**. The peer sets both;
+    # the caller does not. A presented capability with no `expires_at`
+    # imposes none, and `parent` is what makes *"revoking the caller's token
+    # revokes what it minted"* true: dispatch reads a handler grant's
+    # `parent` from durable state and refuses a revoked or unresolvable one
+    # `403 capability_revoked`, an expired one `403 capability_expired`.
+    # The peer's own registrations pass neither: *"carry no `parent`, and are
+    # bounded by what they declare."*
+    caller_expires = caller_cap.get("expires_at") if at_a_callers_request else None
     grant_entity, signature_entity, identity_entity = build_signed_handler_grant(
         ctx.keypair, grant_entries,
+        expires_at=(
+            caller_expires
+            if isinstance(caller_expires, int)
+            and not isinstance(caller_expires, bool)
+            else None
+        ),
+        parent=ctx.caller_capability_hash if at_a_callers_request else None,
     )
+    if at_a_callers_request:
+        # S-15: *"the token's chain is persisted so the reader can answer
+        # after the request."* Before the grant is bound, so a partial write
+        # cannot leave a grant whose parent is unreadable.
+        _persist_callers_chain(ctx)
     grant_path = f"system/capability/grants/{storage_pattern}"
 
     emit_ctx = EmitContext.bootstrap()

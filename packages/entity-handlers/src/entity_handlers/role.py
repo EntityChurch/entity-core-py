@@ -2383,43 +2383,17 @@ class _RoleDefinitionWatcher:
         return None
 
 
-def _assignment_names_party(
-    entity_tree: Any, content_store: Any, party_hash: bytes,
-) -> bool:
-    """Is ``party_hash`` named by a role assignment bound here? (S-9, rev 9)
-
-    ⭐ **A role assignment is configuration keyed by a party**, which is
-    exactly the clause S-9's configuration tier ends with — *"or any entry an
-    extension keys by a party, such as a role assignment"* — and it is the one
-    go missed in its own build (R9-9). The consequence is a fail-open with a
-    delay on it: a role-holding key whose revocation went to the evictable
-    cache **gets its role back the moment the entry is evicted**, because the
-    assignment is still bound and the revocation that cancelled it is not.
-
-    The path is `system/role/{context}/assignment/{hex(identity hash)}/{role}`
-    (v1.6 SI-1 keys it by the identity hash, not the peer-id), so the party is
-    a **path segment** and the read is a prefix walk of the role subtree
-    looking for that segment. Bounded by the assignments this peer holds, and
-    run once per accepted peer revocation.
-    """
-    marker = f"/{_ASSIGNMENT_SEG}/{bytes(party_hash).hex()}/"
-    for path in entity_tree.list_prefix(ROLE_PREFIX):
-        if marker in path:
-            return True
-    return False
-
-
-def register_role_assignments_as_party_config() -> None:
-    """Declare ROLE's assignments to S-9's configuration tier (R9-9).
-
-    Idempotent, and called from :meth:`RoleExtension.initialize` **before**
-    the emit-pathway guard: a peer that installs the role handler without the
-    extension's hooks still holds assignments, so the registration must not
-    depend on there being a pathway to hook.
-    """
-    from entity_core.capability.party_config import register_party_config
-
-    register_party_config("role.assignments", _assignment_names_party)
+# ⚠ **`_assignment_names_party` and `register_role_assignments_as_party_config`
+# are GONE** (revision 12). A role assignment is configuration keyed by a
+# party, which was exactly the clause S-9's configuration tier ended with —
+# *"or any entry an extension keys by a party, such as a role assignment"* —
+# and it was the one go missed in its own build (R9-9). The consequence was a
+# fail-open with a delay on it: a role-holding key whose revocation went to
+# the evictable cache got its role back the moment the entry was evicted.
+#
+# S-9 is withdrawn entirely (§0.4), so there are no retention tiers, no
+# eviction and no party-config registry for an extension to declare itself
+# to. The hazard goes with the mechanism rather than being fixed.
 
 
 class RoleExtension(Extension):
@@ -2458,7 +2432,6 @@ class RoleExtension(Extension):
         self._definition_watcher: _RoleDefinitionWatcher | None = None
 
     def initialize(self, ctx: ExtensionContext) -> None:
-        register_role_assignments_as_party_config()
         if ctx.emit_pathway is None:
             return
         self._pathway = ctx.emit_pathway

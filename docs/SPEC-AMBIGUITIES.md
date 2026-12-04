@@ -31,6 +31,147 @@ deleting the thing.**
 
 ---
 
+## SA-PY-89 — S-15 exempts "the peer's own acts" and names no discriminator a mint site can read
+
+**Status:** 🔴 **Open, built on a structural argument, and routed 2026-10-12.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 14, S-15 *Mints at a caller's request*, final
+paragraph · §6.2 `register`, `configure`.
+
+### The clause
+
+> *"The peer's own acts — startup, local configuration, the handlers it registers itself —
+> are not at a caller's request, carry no `parent`, and are bounded by what they declare."*
+
+Right, and necessary: without it a peer's own built-ins would each record a `parent` naming a
+capability that does not exist, dispatch would refuse all of them, and the peer would serve
+nothing. We built the exemption.
+
+### The gap
+
+**"At a caller's request" is a property of the call path, and no mint site can read it.**
+`register` and `configure` are ordinary handler functions; what reaches them is a
+`HandlerContext`. The only signal available is *"did this request present a capability"*, and
+that is not the same question — it is a proxy that happens to coincide today.
+
+It coincides **because of a fact about a different section**: `system/handler` and
+`system/capability` are not in §4.6's bootstrap set, so the dispatcher refuses a wire EXECUTE
+to either before the handler runs unless it presented a capability. So at this seat the only
+way to reach those functions with no presented capability is in-process. That is a sound
+argument and it is **not the one S-15 makes** — S-15 appeals to intent, and the code can only
+test provenance.
+
+⚠ **The failure mode if the coincidence ever breaks is silent and total.** Add a
+bootstrap-reachable operation that mints (a `register` during handshake, a seed-policy
+accepted over the wire, an extension that mints before the capability check) and it lands in
+the exemption: no scope bound, no `expires_at`, no `parent`. The confused deputy S-15 exists
+to close, reopened by a change in a list two sections away, with every S-15 test still green.
+
+### What we did
+
+Built the proxy and **named it at both sites**, including the condition that would make it
+wrong:
+
+> *"⚠ This is not a bypass, and the reason is structural rather than a policy decision here.
+> `system/handler` is not in the bootstrap set … If a bootstrap-reachable `register` is ever
+> added, this arm becomes the hole and the exemption has to be re-argued."*
+
+A comment is not an enforcement point and we are not claiming it is. We did not add a gate
+because the thing to gate is *"no mint site is bootstrap-reachable"*, which is a statement
+about §4.6's set, and that set is upstream's.
+
+### What upstream could rule
+
+1. **State the discriminator as provenance, not intent** — *"a mint is at a caller's request
+   iff the dispatch presented a capability; a peer's in-process act presents none."* Then the
+   rule says what every implementation can actually test, and the exemption stops resting on
+   a fact about a different section.
+2. **Say that no bootstrap-reachable operation may mint**, as an invariant on §4.6's set
+   rather than on the mint sites. That is the property three seats would each otherwise
+   re-derive, and it is one sentence.
+3. **Both.** (1) makes the rule testable; (2) makes it stay true. They answer different
+   halves and neither implies the other.
+
+We would adopt either immediately; (1) is a no-op against what we built.
+
+### Worth asking the cohort with it
+
+go's `TestEveryMintSiteNamesItsAuthority` *"classifies every token mint: at whose request,
+and which test proves it is bounded"* — so go has a gate over exactly this set. **Does its
+classification have a category for *"the peer's own act"*, and does anything check that such
+a site is unreachable from the wire?** If it does, that gate is the answer to (2) and should
+be the cohort's; if the category is just "not at a caller's request, by inspection", then all
+three seats are resting on the same unstated coincidence.
+
+## SA-PY-90 — with no default self-grant, every handler that declares nothing mints the SAME grant, and a marker is keyed by hash
+
+**Status:** 🔴 **Open, built to revision 14 as written, and routed 2026-10-12.** Found by
+building S-15, not by reading it.
+
+**Sections:** proposal `POST-0.8.3.25` rev 14, S-15 *no handler receives a scope it did not
+declare* · §6.2 `process_registration` · landed §5.1 `is_revoked` · §6.8.
+
+### The arithmetic
+
+A handler grant's bytes are `{grants, granter, grantee, created_at}`, and the peer mints it
+with `granter == grantee ==` its own identity. Under S-15 a handler that declares nothing
+gets `grants: []`. So **two such handlers registered in the same millisecond produce a
+byte-identical entity** — one content hash, one signature, one content-store entry.
+
+Before revision 14 this was already true of the default self-grant, and already harmless:
+*every* handler had the same wide grant, so a collision changed nothing anyone could observe.
+What revision 14 changes is **which handlers are in the class** — at this seat, the majority
+of built-ins, because most of them neither sub-dispatch nor serve a caller-directed path.
+
+### Why it is not obviously benign
+
+**A revocation marker is keyed by the hash** (§5.1 `marker_exists` reads
+`system/capability/revocations/{hex(h)}`). So a `revoke` aimed at one no-scope handler's
+grant writes a marker that names **every** no-scope handler's grant, and §6.8's dispatch-time
+validation refuses all of them. One revoke, N handlers down, and nothing in the request says
+so.
+
+It is the same arithmetic as go's **R9-3** (*"a fresh mint can be born revoked"* — reconnect
+inside a millisecond and the new token is byte-identical to a revoked one), one layer down:
+there the collision was between a token and its own replacement; here it is between the
+authority of every handler that declares nothing.
+
+⚠ **And it already bit a test.** `tests/test_grant_signing.py` plants a deliberately
+*unsigned* grant of exactly that shape to assert that dispatch refuses one with no signature.
+It now collides with a grant the builder has already signed, so the row passed its planted
+grant through a signature it did not write. Fixed by naming a scope, which makes the entity
+distinct — but the row had been silently asserting nothing.
+
+### What we did
+
+Nothing, deliberately. The behaviour is what the text says, and inventing a disambiguator
+(a nonce, a `pattern` field, a per-handler `created_at` skew) is a wire-visible change to an
+entity type on a reading nobody has ruled. `tests/unit/test_s15_no_default_self_grant.py
+::test_every_handler_that_declares_nothing_shares_one_grant_hash` asserts the **fact**, not
+that it is correct, so the finding has a handle.
+
+### What upstream could rule
+
+1. **It is fine** — a no-scope handler's grant authorizes nothing, so revoking "all of them"
+   removes nothing anyone was relying on. ⚠ This is not quite true: §6.8 says *a handler with
+   no valid grant does not run at all*, so the marker stops those handlers **dispatching**,
+   not merely stops them reaching. That is a liveness effect, not an authority one.
+2. **Distinguish the entity** — the obvious field is the handler `pattern`, which is already
+   in the grant's storage path and would make each grant unique without widening anything.
+   One field, wire-visible, and it ends the class.
+3. **Key the marker on (hash, path)** — bigger blast radius, and it weakens §5.1's *"a
+   capability's storage path is an index"*, which S-7 just finished making true.
+
+We would adopt (2) same-day. It is the smallest edit that closes it and it has no authority
+consequence at all.
+
+### Worth asking the cohort with it
+
+**go cannot have this in the same shape** — go's built-ins declare `max_scope` far more often
+than they declare nothing, and its grant carries its own fields. But the question transfers:
+*at your seat, how many handler grants are byte-identical after revision 14, and is a marker
+keyed by anything but the hash?* The answer is a count, not a reading.
+
 ## SA-PY-88 — A-41's own example cannot be driven from the wire, because the chain walk needs the entity it withholds
 
 **Status:** 🟢 **Built here as ruled, and filed as a REACHABILITY note — not an objection.**

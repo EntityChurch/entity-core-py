@@ -858,16 +858,18 @@ def type_system_capability_multi_granter() -> Entity:
     - len(signers) >= 2 (use single-sig form for N=1)
     - threshold in [2, len(signers)]
     - no duplicate signer hashes
-    - `audience` present, a string, and a member of `signers` (S-7, rev 4)
 
-    ⚠ **The `audience` field has to be HERE as well as in the verifier.**
-    The verifier was built first and the published type definition was not
-    updated with it, so `type:get` served a two-field shape while the peer
-    required three — and a cross-impl type census compares the *definitions*.
-    go measured it (`types.type_system_capability_multi_granter_match`, §3.6,
-    *"`audience` on the type"*), and it is the one row in this round that no
-    behavioural test could have caught: the peer behaved correctly and
-    *described itself* wrongly.
+    ⚠ **`audience` is GONE** (revision 12) — see `token.MultiGranter`. It was
+    required at revisions 4-11 and typed `system/hash` from revision 6
+    (`SA-PY-74`), and **the type definition mattered as much as the
+    verifier**: the verifier was built first and the published type was not,
+    so `type:get` served a two-field shape while the peer required three.
+    go measured exactly that (`types.type_system_capability_multi_granter_
+    match`) — *"the peer behaved correctly and described itself wrongly"*,
+    which no behavioural test can catch because a cross-impl census compares
+    the **definitions**. The same hazard runs in this direction: removing the
+    field from the verifier and leaving it on the type is the same defect
+    mirrored.
     """
     return Entity(
         type="system/type",
@@ -876,60 +878,20 @@ def type_system_capability_multi_granter() -> Entity:
             "fields": {
                 "signers": {"array_of": {"type_ref": "system/hash"}},
                 "threshold": {"type_ref": "primitive/uint"},
-                # S-7 (rev 4): the ONE peer at which this root is valid.
-                # Required — landed §5.5 accepted a K-of-N root at every
-                # constituent that signed it, which is the exposure the
-                # field closes.
-                #
-                # ⭐ **A `system/hash`, not a `system/peer-id` (rev 6 #13 /
-                # `SA-PY-74`).** Revision 4 typed it as a peer-id, so the
-                # membership test against `signers` — which are
-                # `system/hash`es — needed each signer's public key to derive
-                # a peer-id from, and **a listed signer that has not signed
-                # supplies none**. The field is the `system/peer` entity's
-                # content hash and the test is a byte compare, which
-                # `validate` can do too.
-                "audience": {"type_ref": "system/hash"},
             },
         },
     )
 
 
-def type_system_capability_multi_granter_group() -> Entity:
-    """A multi-granter group **this peer holds** (S-7, rev 8 R-e).
-
-    Bound only at `system/capability/multi-granters/{hex(its content hash)}`,
-    and the only referent of *"a group definition the local peer holds"*
-    (S-11 (1), (3)).
-
-    .. rubric:: Why it is its own type, and what one name for two shapes cost
-
-    Revision 6 said the held group was *"the existing type"* — and revision 4
-    had made `audience` **required** on that type. So a peer that validates a
-    bound entity against its type refused the operator's own group, and a
-    group carrying an `audience` hashed differently from the one a root's
-    signers compute. **All three seats worked around it the same way**: keep
-    `audience` required on the type and add a separate predicate requiring it
-    absent. That is two types under one name, and arch's ruling names the
-    consequence exactly — *"a type that is a granter in one place and a group
-    in another can be presented as either."*
-
-    The fix is in the hashed bytes: the type string is inside them, so **no
-    root's granter can be read as a group, and no group as a granter.**
-
-    `signers` is sorted bytewise ascending and distinct, which is what makes
-    the lookup one hash and not a scan.
-    """
-    return Entity(
-        type="system/type",
-        data={
-            "name": "system/capability/multi-granter-group",
-            "fields": {
-                "signers": {"array_of": {"type_ref": "system/hash"}},
-                "threshold": {"type_ref": "primitive/uint"},
-            },
-        },
-    )
+# ⚠ **`system/capability/multi-granter-group` is GONE** (revision 12). The
+# group a peer **holds** — `{signers sorted, threshold}` — found from a root by
+# hashing the same shape: one lookup, no scan. It was *"the only referent"* of
+# a clause revision 5 used in a MUST and never defined, which this seat filed
+# as `SA-PY-78`; arch then ruled it a **new type** (R-e) rather than reusing
+# `system/capability/multi-granter`, because *"a type that is a granter in one
+# place and a group in another can be presented as either."* Revision 12
+# deletes the held group with the rest of the authority machinery revisions
+# 4-10 grew around K-of-N roots.
 
 
 def type_system_peer() -> Entity:
@@ -1750,17 +1712,23 @@ def type_system_capability_revocation() -> Entity:
     sets ``revoked_at`` from server wall-clock; caller-supplied values are
     ignored (cross-cutting timestamp convention, §6.2).
 
-    S-7 (proposal `POST-0.8.3.25`) adds:
+    ⚠ **This is landed's type again** (revisions 12/13). The proposal added
+    two fields and withdrew both:
 
     * ``expires_at`` — the **earliest** `expires_at` on the revoked token's
-      chain, copied by the handler. Not the target's own: the chain dies when
-      its first link does, and a marker outliving the authority it cancels is
-      the one shape a grow-only set must not have. Absent only when no link
-      on the chain carries one, in which case the marker is **permanent**.
-    * ``revoked_by`` — the revoking caller's `system/peer`, so a marker says
-      who wrote it. Case (b) makes that a real question: a marker can now be
-      written by a granter upstream of the target and not only by the root's
-      own operator.
+      chain, so a marker never outlived the authority it cancelled. §0.4
+      withdraws it: *"discarding a marker when the chain it cancels expires
+      revives that chain if the clock is set back. A marker is a write
+      `revoke`'s authority caused, and it is kept, as landed."* With nothing
+      discarded, nothing needs a lifetime.
+    * ``revoked_by`` — the revoking caller's `system/peer`, made **required**
+      at revision 8 (R-h). It existed because case (b) made *who wrote this
+      marker* a real question: a marker could be written by a granter
+      upstream of the target and not only by the root's own operator. ⭐ This
+      seat argued it should stay optional, since a marker the peer writes on
+      its own decision has no caller to name; arch answered by naming the
+      peer. Case (b) is withdrawn, so the question has no asker and the field
+      goes with it.
     """
     return Entity(
         type="system/type",
@@ -1770,89 +1738,33 @@ def type_system_capability_revocation() -> Entity:
                 "token": {"type_ref": "system/hash"},
                 "reason": {"type_ref": "primitive/string", "optional": True},
                 "revoked_at": {"type_ref": "primitive/uint"},
-                "expires_at": {"type_ref": "primitive/uint", "optional": True},
-                # S-7 rev 8 (R-h): **required.** This seat argued it should
-                # stay optional because a marker this peer writes on its own
-                # decision has no caller to name; arch answered by naming the
-                # peer — *"this peer is the revoker of what it revokes on its
-                # own decision."* Optional was the weaker shape: a reader
-                # could not tell a marker whose revoker was unknown from one
-                # whose revoker was this peer.
-                "revoked_by": {"type_ref": "system/hash"},
             },
         },
     )
 
 
-def type_system_capability_withdrawal() -> Entity:
-    """A multi-granter constituent's withdrawal of **its own signature** (S-7).
-
-    Stored at ``system/capability/withdrawals/{hex(token)}/{hex(signer)}``,
-    under the same grow-only reservation as the markers.
-
-    .. rubric:: Why this is not a `system/capability/revocation`
-
-    A withdrawal **removes one signature from a count**; it never revokes the
-    token. A K-of-N root signed by `threshold + 1` constituents survives one
-    withdrawal — which is the whole point of K-of-N — so writing a revocation
-    marker at a withdrawal path would kill a grant that is still valid. The
-    two records are read by different predicates and they are different types
-    for that reason. ``entity-core-go`` bound a `system/capability/revocation`
-    naming the root with `revoked_by` the constituent, and revision 5 moved
-    both seats onto this type (Q-19, go `-07-d` §3.3).
-
-    ``expires_at`` is the root's, copied by the handler; a withdrawal without
-    one is permanent.
-    """
-    return Entity(
-        type="system/type",
-        data={
-            "name": "system/capability/withdrawal",
-            "fields": {
-                "token": {"type_ref": "system/hash"},
-                "signer": {"type_ref": "system/hash"},
-                "revoked_at": {"type_ref": "primitive/uint"},
-                "expires_at": {"type_ref": "primitive/uint", "optional": True},
-            },
-        },
-    )
+# ⚠ **`system/capability/withdrawal` is GONE** (revision 12). A multi-granter
+# constituent's withdrawal of **its own signature** from a K-of-N root, stored
+# at `system/capability/withdrawals/{hex(token)}/{hex(signer)}`. It was its own
+# type at its own path for a good reason: a withdrawal removes **one signature
+# from a count** and never revokes the token — a root signed by `threshold + 1`
+# survives one, which is the whole point of K-of-N — so writing a
+# `system/capability/revocation` at a withdrawal path would kill a grant that
+# is still valid. go did exactly that at revision 4 and Q-19 moved both seats
+# onto this type. Revision 12 deletes withdrawals entirely: markers and
+# `expires_at` are the whole mechanism again.
 
 
-def type_system_capability_revoke_result() -> Entity:
-    """What ``system/capability:revoke`` answers (S-7, rev 7 G-3).
-
-    Landed §3.6 types `revoke`'s **input** and nothing it returns, and the
-    peer decides which record a revoke writes — case (a) or case (b), a
-    marker or a withdrawal. **The caller cannot otherwise learn which**: a
-    case-(b) revoker typically holds no read on `system/capability/`, which
-    is the whole point of case (b) needing no capability.
-
-    * ``path`` — where the record is bound. **Required** (rev 10).
-    * ``record`` — the bound marker or withdrawal, also carried in the
-      response's ``included`` so the caller can read its ``expires_at`` and
-      know when the record may be discarded. **Required** (rev 10).
-
-    ⭐ **A `200` always means a record is bound, and there is no ``cached``
-    field** (rev 10). Revisions 7 to 9 had one: a revoke whose lifetime was
-    unknown here was held in a bounded cache and answered `200` with
-    `cached: true`, with `path` and `record` absent. We filed that tier as
-    fail-open (`SA-PY-82`) and revision 10 withdrew it — such a revoke is
-    `404 target_unresolved` now. **Both fields are required precisely so the
-    withdrawn answer has no shape to come back in.**
-
-    A revoke whose record is already bound answers with the **existing** one:
-    the record is never overwritten, so a repeat is idempotent and says so.
-    """
-    return Entity(
-        type="system/type",
-        data={
-            "name": "system/capability/revoke-result",
-            "fields": {
-                "path": {"type_ref": "primitive/string"},
-                "record": {"type_ref": "system/hash"},
-            },
-        },
-    )
+# ⚠ **`system/capability/revoke-result` is GONE** (revision 12). `revoke`
+# answered `{path, record}` plus the record in `envelope_included` (rev 7 G-3),
+# both fields required from revision 10 so that *"a `200` always means a record
+# is bound"*. It existed because the peer decided **which** record a revoke
+# wrote — a marker or a withdrawal, case (a) or case (b) — and *"the caller
+# cannot otherwise learn either"*: a case-(b) revoker typically held no read on
+# `system/capability/`. With case (b) and withdrawals deleted there is one
+# record a revoke can write, the caller is authorized at this peer and can read
+# it, and landed §3.6 types `revoke`'s input and nothing it returns. `revoke`
+# answers `system/protocol/status` again.
 
 
 def type_system_peer_revocation() -> Entity:
@@ -1964,6 +1876,20 @@ def type_system_capability_policy_entry() -> Entity:
                 },
                 "ttl_ms": {"type_ref": "primitive/uint", "optional": True},
                 "notes": {"type_ref": "primitive/string", "optional": True},
+                # ⭐ **S-15 rules 2 and 3** (revision 14). *"Add `expires_at`
+                # (timestamp, optional) and `parent` (`system/hash`,
+                # optional), set by `configure` as above and absent on an
+                # entry the peer writes itself."*
+                #
+                # ⚠ **This type's hash is a CROSS-IMPL value.** go published
+                # `00fd7e1f50136b82b22b6e56365ccd23564d5109ce27b77ff6dcf1282
+                # db1300482` for it and keystone's five generated peers agree,
+                # so the field names, order and type_refs here are not a
+                # local choice — a census compares the definitions, and a
+                # peer that behaves correctly while describing itself
+                # differently is the one defect no behavioural test can see.
+                "expires_at": {"type_ref": "primitive/uint", "optional": True},
+                "parent": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -7464,13 +7390,10 @@ ALL_TYPE_DEFINITIONS = [
     type_system_capability_grant_entry,
     type_system_capability_delegation_caveats,
     type_system_capability_multi_granter,
-    type_system_capability_multi_granter_group,
     type_system_capability_token,
     type_system_capability_grant,
     type_system_capability_request,
     type_system_capability_revocation,
-    type_system_capability_withdrawal,
-    type_system_capability_revoke_result,
     type_system_capability_revoke_request,
     type_system_capability_delegate_request,
     type_system_capability_policy_entry,

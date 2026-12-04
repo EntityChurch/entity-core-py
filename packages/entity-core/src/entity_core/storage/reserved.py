@@ -1,76 +1,48 @@
-"""The grow-only reservation — S-7, proposal `POST-0.8.3.25` revisions 4–5.
+"""S-10's signature slots: a verified binding is never displaced.
 
-> *"Markers are written only by revocation; the tree handler refuses, for
-> **every** caller, a `put` or delete that would unbind or overwrite an entry
-> under `system/capability/revocations/` (`403 permission_denied`) … **The
-> reservation binds every write path, not one handler**: it is enforced where
-> every bind passes — `tree`, merge, revision, `system/handler`'s
-> `unregister`, and every handler that writes. A merge that writes the index
-> directly does not bypass it."*
+> *"A signature is bound at its invariant pointer only after it verifies. A
+> slot holding one that does not verify is reclaimed by one that does; **a
+> verified binding is never displaced**."*
 
-.. rubric:: Why the predicate lives here and not in the tree handler
-
-A revocation is a fact that only accumulates, so its record must only grow,
-and **it must be the one thing a verifier reads** (S-7 deletes the storage-path
-check for exactly this reason). A record that can be unbound is not an
-authority — and *"the tree handler refuses it"* is a check on one of at least
-five write paths. `entity-core-go` found the same thing from the other
-direction: its single tree-bind choke point was where S-10's verify-before-bind
-had to go, and *"a deny entry the operator writes through `tree:put` ends
-sessions too"* only works if the hook sits where **every** bind passes.
-
-So the enforcement point is :class:`~entity_core.storage.emit.EmitPathway`'s
-`emit`/`emit_hash` and :meth:`EntityTree.remove`, with this module holding the
-predicate. The handler tier still pre-checks, because a pre-check produces the
-wire code with a message naming the subtree; the choke point is what makes the
-absence of a pre-check a loud failure rather than a bypass.
-
-.. rubric:: Grow-only is not write-once
-
-Three dispositions, and conflating any two of them breaks something:
-
-* **a first write** — creating an entry where none exists — is the revocation
-  itself, and is **allowed**;
-* **the identical hash again** is idempotent and **allowed**, because a
-  revocation delivered twice (in two envelopes' `included`, say) must not
-  become an error;
-* **a different hash, or an unbind** is refused. That covers `put(path, null)`,
-  a delete, a revision revert that would restore the pre-marker state, and a
-  merge writing the index directly.
-
-.. rubric:: The five subtrees, and why signature slots are among them
-
-S-7 (rev 4) names `system/capability/revocations/`,
-`system/capability/withdrawals/`, `system/peer/revocations/`,
-`system/peer/successions/` *"and the signature slots S-10 governs."* The last
-one reads oddly next to four revocation stores until you read S-10: *"a
-verified binding is never displaced."* A signature slot is grow-only in the
-same sense — once something verified landed there, nothing may overwrite it —
-and the two rules enforce each other. S-10's own reclaim case (a slot holding
-a signature that does **not** verify may be taken by one that does) is
-therefore handled in the S-10 bind path, which passes the replacement here
+A signature slot is grow-only in exactly that sense: once something that
+verified landed there, nothing may overwrite it. S-10's own reclaim case — a
+slot holding a signature that does **not** verify may be taken by one that
+does — is handled in the S-10 bind path, which passes the replacement here
 only after it has decided the incumbent was never valid.
+
+.. rubric:: ⚠ The four revocation stores are GONE from this reservation
+
+S-7 (rev 4) reserved `system/capability/revocations/`,
+`system/capability/withdrawals/`, `system/peer/revocations/`,
+`system/peer/successions/` *"and the signature slots S-10 governs"*, and this
+module refused an unbind or a displacing overwrite at all five.
+
+**Revisions 12 and 14 delete the four.** Two of them have no writer left at
+all — withdrawals and peer-key revocation/succession are S-7's withdrawal
+mechanism, S-9 and S-14, every one withdrawn. And for markers the proposal
+now says the **opposite** of a reservation, in two places:
+
+* S-7: *"A marker is written by `revoke` under the capability handler's own
+  grant; **raw `tree:put` there is allowed as everywhere**, and unbinding a
+  marker restores what it revoked."*
+* A-52, the sentence revision 14 added: *"Write authority over
+  `system/capability/revocations/` is authority to restore anything
+  revoked."* Granted *"as you would grant administration"* — and with **no
+  content check added to `tree:put`**.
+
+So un-revocation by write authority is now a stated property of the design
+rather than a hole this module closed. Refusing the unbind here would make
+this peer refuse a write the text allows.
 """
 
 from __future__ import annotations
 
 __all__ = [
-    "GROW_ONLY_PREFIXES",
     "SIGNATURE_SLOT_SEGMENT",
     "GrowOnlyError",
     "is_grow_only",
     "grow_only_refusal",
 ]
-
-#: The four revocation stores. Each is matched as a **path segment prefix** on
-#: the normalized URI, so `/{peer}/system/capability/revocations/{hex}` and the
-#: peer-relative spelling both match.
-GROW_ONLY_PREFIXES: tuple[str, ...] = (
-    "system/capability/revocations/",
-    "system/capability/withdrawals/",
-    "system/peer/revocations/",
-    "system/peer/successions/",
-)
 
 #: The S-10 signature slots, which are keyed by target hash under a signer's
 #: namespace (`…/system/signature/{hex(target)}`) rather than sitting under one
@@ -89,7 +61,7 @@ class GrowOnlyError(PermissionError):
 
     def __init__(self, uri: str, reason: str) -> None:
         super().__init__(
-            f"{uri} is under the S-7 grow-only reservation and {reason} "
+            f"{uri} holds a verified signature binding (S-10) and {reason} "
             "(403 permission_denied)",
         )
         self.uri = uri
@@ -97,19 +69,15 @@ class GrowOnlyError(PermissionError):
 
 
 def is_grow_only(uri: str) -> bool:
-    """Whether ``uri`` falls under the reservation.
+    """Whether ``uri`` is an S-10 signature slot.
 
     Takes a normalized or peer-relative URI. The test is on **segment
-    boundaries**: a path like `system/capability/revocations-archive/x` is not
-    reserved, and a sibling subtree whose name merely starts with a reserved
-    one must not inherit the refusal.
+    boundaries**, so a sibling subtree whose name merely starts with
+    `system/signature` does not inherit the refusal.
     """
     if not uri:
         return False
     normalized = uri.strip("/")
-    for prefix in GROW_ONLY_PREFIXES:
-        if normalized.startswith(prefix) or f"/{prefix}" in f"/{normalized}":
-            return True
     return (
         normalized.startswith(SIGNATURE_SLOT_SEGMENT)
         or f"/{SIGNATURE_SLOT_SEGMENT}" in f"/{normalized}"
@@ -135,16 +103,8 @@ def grow_only_refusal(
             # Unbinding something that is not there changes nothing, and
             # refusing it would turn an idempotent cleanup into an error.
             return None
-        return None  # a first write IS the revocation
-    # The two families get different wording, because the remedies differ and
-    # a message naming the wrong one sends the reader to the wrong rule. A
-    # signature slot refusal is S-10 (*"a verified binding is never
-    # displaced"*); the four revocation stores are S-7's grow-only set.
-    kind = (
-        "a verified signature binding (S-10)"
-        if SIGNATURE_SLOT_SEGMENT in f"/{uri.strip('/')}"
-        else "a revocation record (S-7)"
-    )
+        return None  # a first write is the binding itself
+    kind = "a verified signature binding (S-10)"
     if new_hash is None:
         return f"an unbind would remove {kind}"
     if bytes(previous_hash) == bytes(new_hash):

@@ -956,12 +956,8 @@ class PeerBuilder:
         from entity_handlers import (
             DISPATCH_OUTBOUND_HANDLER_PATTERN,
             ECHO_HANDLER_PATTERN,
-            VALIDATE_CLOCK_HANDLER_PATTERN,
-            VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
             DispatchOutboundHandler,
             EchoHandler,
-            ValidateClockHandler,
-            ValidateDiscoveryDialHandler,
             dispatch_outbound_narrow_grant,
         )
 
@@ -994,46 +990,18 @@ class PeerBuilder:
                 internal_scope=dispatch_outbound_narrow_grant(),
             )
 
-        # ⭐ **The two DECLARED SEAMS** (core post-0.8.3.25 rev 6 §7, rev 7
-        # R-3), and they are here rather than in a separate opt-in because
-        # the proposal puts them on the same surface and under the same
-        # switch: *"each is off by default and loaded only in conformance
-        # mode, never in a production build — an operation that moves `F`
-        # from the wire is a remote clock attack."*
-        #
-        # They exist because **unit tests are evidence for a seat and never
-        # satisfaction for a row**: K-21 and K-24's boundary arms are about
-        # where this peer's own `F` sits relative to a capability's interval,
-        # and no black-box probe can drive a wall clock; K-17 is about what a
-        # discovery dial sends *before* the caller accepts an identity, and
-        # no probe can make a peer dial. Until a seat builds them *"its K-17,
-        # K-21 and K-24 are not driven"*.
-        if VALIDATE_CLOCK_HANDLER_PATTERN not in patterns:
-            self.with_handler(
-                VALIDATE_CLOCK_HANDLER_PATTERN,
-                # Resolved per call, so the clock can be the peer's own
-                # object and the handler can be built before the peer is.
-                ValidateClockHandler(lambda: self._built_peer_clock()),
-                priority=111, name="validate/clock",
-            )
-        if VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN not in patterns:
-            self.with_handler(
-                VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
-                ValidateDiscoveryDialHandler(lambda: self._built_peer_dialer()),
-                priority=111, name="validate/discovery-dial",
-            )
+        # ⚠ **The two DECLARED SEAMS registered here are GONE** (revision
+        # 11/12). `system/validate/clock` and `system/validate/discovery-dial`
+        # existed because *"unit tests are evidence for a seat and never
+        # satisfaction for a row"* — K-21 and K-24's boundary arms needed a
+        # drivable clock and K-17 needed a drivable dial. The proposal
+        # withdraws the clock machinery entirely (§0.4: *"the only clock the
+        # core reads is the verifier's, for a capability's validity
+        # interval"*), and K-17 is now explicitly **not driven by the check
+        # set**: *"a discovery dial is an implementation API; the seat's own
+        # tests."* `Peer.discovery_dial` therefore stays; only the wire
+        # handler that aimed it goes.
         return self
-
-    def _built_peer_clock(self) -> Any:
-        """The built peer's :class:`ValidityClock`, or ``None``.
-
-        A late binding on purpose: the seam handler is constructed while the
-        builder runs and the clock belongs to the peer the builder has not
-        made yet. Returning ``None`` makes the handler answer `503`, which is
-        the honest answer for a seam wired over nothing.
-        """
-        peer = getattr(self, "_peer", None)
-        return getattr(peer, "validity_clock", None) if peer is not None else None
 
     def _built_peer_dialer(self) -> Any:
         """The built peer's discovery dialer, or ``None``. See above."""

@@ -107,6 +107,11 @@ from entity_core.protocol.delivery import DeliverySpec
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import Hash, is_hash_ref
 from entity_core.utils.path import invariant_signature_path, sanitize_path_segment
+from entity_handlers._chain_proof import (
+    find_request_signature,
+    persist_chain_proof,
+    request_entity,
+)
 from entity_handlers._common import (
     refuse_an_emptied_resource as _refuse_an_emptied_resource,
     require_single_resource_target,
@@ -414,146 +419,6 @@ async def continuation_handler(
         )
 
 
-def _request_entity(ctx: HandlerContext, h: Hash) -> Entity | None:
-    """An entity by hash: this **request's view** first, then the store.
-
-    Under core rev 7 R-1 an inbound EXECUTE's `included` is request-scoped —
-    verified, resolvable for this dispatch, and persisted nowhere — so the
-    content store alone no longer answers *"did the caller supply this"*. A
-    store-only read reports a well-formed cross-peer install as
-    *"capability not found"*, which reads as a caller error on a request
-    nobody got wrong.
-    """
-    key = bytes(h)
-    carried = (ctx.included or {}).get(key)
-    if isinstance(carried, dict):
-        try:
-            return Entity.from_dict(carried)
-        except Exception:
-            pass
-    return ctx.emit_pathway.content_store.get(key)
-
-
-def _persist_chain_proof(
-    ctx: HandlerContext, chain: list[dict[str, Any]],
-) -> None:
-    """Keep what a **deferred** verification of ``chain`` will need (rev 7 R-1).
-
-    For every link: the `system/peer` of each party it names (its granter or
-    granters, and its grantee), and the granter's signature over the link —
-    **verified before it binds** (S-10). The signature goes through
-    :func:`bind_verified_signature`, which is also what stores its signer's
-    identity, so the same rule applies here as at ingestion.
-
-    ⭐ **And the decision of what to keep reads the DURABLE store, never the
-    request's view.** This is go's second trap and the one that cost them a
-    run: their first fix bound nothing, because it asked *"already bound?"*
-    through the request's own view, where the request's request-scoped
-    signatures read as bound. ``_request_entity`` is for *resolving* what the
-    caller supplied; ``content_store.has`` is for deciding what we have
-    already committed to, and the two must not be confused.
-    """
-    from entity_core.capability.token import get_multi_granter
-    from entity_core.crypto.identity import peer_id_from_identity_entity
-    from entity_core.protocol.signature_binding import bind_verified_signature
-
-    store = ctx.emit_pathway.content_store
-    tree = ctx.emit_pathway.entity_tree
-
-    def _identity_for(hash_value: bytes) -> dict[str, Any] | None:
-        ent = _request_entity(ctx, hash_value)
-        if ent is None or ent.type != "system/peer":
-            return None
-        return {"data": ent.data}
-
-    for link_dict in chain:
-        try:
-            link = Entity.from_dict(link_dict)
-        except Exception:
-            continue
-        link_hash = link.compute_hash()
-        link_data = link.data or {}
-
-        signers: list[bytes] = []
-        granter = link_data.get("granter")
-        multi = get_multi_granter(granter)
-        if multi is not None:
-            signers = [
-                bytes(s) for s in multi.signers
-                if isinstance(s, (bytes, bytearray)) and s
-            ]
-        elif isinstance(granter, (bytes, bytearray)) and granter:
-            signers = [bytes(granter)]
-
-        named = list(signers)
-        grantee = link_data.get("grantee")
-        if isinstance(grantee, (bytes, bytearray)) and grantee:
-            named.append(bytes(grantee))
-
-        for party in named:
-            # Durable store, deliberately: *"do we already hold it"*.
-            if store.has(party):
-                continue
-            identity = _request_entity(ctx, party)
-            if identity is not None and identity.type == "system/peer":
-                ctx.emit_pathway.put_content_only(identity)
-
-        for signer in signers:
-            identity = _identity_for(signer)
-            if identity is None:
-                continue
-            signer_peer_id = peer_id_from_identity_entity(identity)
-            if not signer_peer_id:
-                continue
-            signature = _find_request_signature(ctx, link_hash, signer)
-            if signature is None:
-                continue
-            outcome = bind_verified_signature(
-                signature, signer_peer_id, link_hash, tree, store,
-                _identity_for,
-            )
-            if not outcome.bound:
-                logger.debug(
-                    "continuation install did not keep a chain signature at "
-                    "%s: %s", outcome.path, outcome.reason,
-                )
-
-
-def _find_request_signature(
-    ctx: HandlerContext, target_hash: bytes, signer_hash: bytes,
-) -> Entity | None:
-    """A `system/signature` over ``target_hash`` by ``signer_hash``.
-
-    The request's view first, then the signer's invariant pointer — the
-    order `find_signature_by_signer` uses, and the only order that works
-    while a chain's signatures are request-scoped.
-    """
-    from entity_core.capability.delegation import find_signature_by_signer
-    from entity_core.crypto.identity import peer_id_from_identity_entity
-    from entity_core.utils.path import invariant_signature_path
-
-    carried = find_signature_by_signer(
-        target_hash, signer_hash, ctx.included or {},
-    )
-    if isinstance(carried, dict):
-        try:
-            return Entity.from_dict(carried)
-        except Exception:
-            pass
-    identity = _request_entity(ctx, signer_hash)
-    if identity is None or identity.type != "system/peer":
-        return None
-    signer_peer_id = peer_id_from_identity_entity({"data": identity.data})
-    if not signer_peer_id:
-        return None
-    bound = ctx.emit_pathway.entity_tree.get(
-        invariant_signature_path(signer_peer_id, target_hash),
-    )
-    if not isinstance(bound, (bytes, bytearray)) or not bound:
-        return None
-    return ctx.emit_pathway.content_store.get(bytes(bound))
-
-
 async def _handle_install(
     params: dict[str, Any],
     ctx: HandlerContext,
@@ -699,7 +564,7 @@ async def _handle_install(
     # `dispatch_capability_not_found` for a perfectly well-formed cross-peer
     # install. The message even says *"or envelope"* — the code never looked
     # there.
-    cap_entity = _request_entity(ctx, dispatch_capability)
+    cap_entity = request_entity(ctx, dispatch_capability)
     if cap_entity is None:
         return _error_response(
             404,
@@ -718,7 +583,7 @@ async def _handle_install(
         )
 
     def _chain_lookup(h: Hash) -> dict[str, Any] | None:
-        ent = _request_entity(ctx, h)
+        ent = request_entity(ctx, h)
         return ent.to_dict() if ent is not None else None
 
     # Unified R1 check (PROPOSAL-UNIFIED-CHAIN-WALK-PRIMITIVE §3.2). One
@@ -776,7 +641,7 @@ async def _handle_install(
     # go's gate caught it as `convergence.bisync_a_to_b` the moment R-1
     # landed; a local suite cannot see it, because in-process the install and
     # the advance share one store either way.
-    _persist_chain_proof(ctx, auth.chain)
+    persist_chain_proof(ctx, auth.chain)
 
     # Step 5: persist the continuation entity (params is the entity data).
     # §4.1: round_id/round_started_at_ms are synthesized bookkeeping, added

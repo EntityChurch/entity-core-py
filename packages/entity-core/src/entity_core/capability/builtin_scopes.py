@@ -1,0 +1,317 @@
+"""What each built-in declares, now that there is no default self-grant.
+
+> **S-15, revision 14:** *"Every handler, the peer's built-ins included,
+> receives exactly the scope it declares; a handler that declares none is the
+> landed pure-functional handler, and its serve bound admits nothing."*
+
+.. rubric:: Why this file exists, and why it is a table rather than 24 edits
+
+Until revision 14 every handler this peer registered that declared nothing got
+§6.2's **default self-grant** — `handlers: ["*"]`, `operations: ["*"]`,
+`resources: ["/*/*"]`, with `peers` omitted so §5.2 Dimension 4 still bound it
+to the local peer. Revision 14 deletes the paragraph and its three rationale
+paragraphs: *"a grant no one asked for is fail-open."*
+
+⛔ **The default was doing three jobs nobody had written down**, and deleting
+it without naming them is how a peer goes from fail-open to broken. go deleted
+it, its unit suite stayed green, and **56 gate checks went red** across
+`history`, `query`, `compute` and one `convergence` row. The three readers, in
+this tree:
+
+1. **Sub-dispatch authority** — `ctx.execute(...)` passes
+   `ctx.handler_grant` as the authority for a dispatch the handler makes, and
+   `ctx.execute_with_capability(...)` falls back to it. A handler that
+   sub-dispatches needs to *declare* what it may reach.
+2. **The serve bound** — `ctx.serve_bound` is *"the manifest's `max_scope`
+   when declared, and the handler's own grant when it is not"*, and it is
+   §6.8 row 1's ceiling on **how far a caller may direct this handler**. This
+   is the one that took down `history`, `query` and `compute` at go: those
+   handlers serve caller-directed paths and their bound **was** the default.
+   A handler that serves a caller-directed path declares `max_scope`.
+3. **One handler presenting another's grant** — `ctx.deliver_async` hands
+   `ctx.handler_grant` to the delivery target. At go this was the inbox's
+   grant being presented by subscription delivery, and *"that only worked
+   because the inbox held the default."*
+
+⭐ **A serve bound is not an authority.** It is only ever **intersected** with
+a principal's capability (§6.3), carries no granter, no grantee and no
+signature, and confers nothing. So `max_scope` here is wide wherever the
+handler's job is *"serve whatever path the caller is authorized for"* — the
+caller's own capability is what actually bounds it. `internal_scope` is the
+opposite: it is **signed**, and it is the sole authority for a row-2 access,
+so it is narrow and specific everywhere.
+
+⚠ **An empty grant must fail CLOSED at every reader.** go's own serve-bound
+check read a *nil* bound as *"none populated"* and applied no ceiling, so a
+handler declaring nothing would have served everything its caller's token
+allowed — the exact opposite of revision 14 §5. **At this seat it fails
+closed**: `check_path_permission` returns `False` for a non-dict authority,
+for `{}`, and for `{"grants": []}` alike, so absent and empty are the same
+answer. `tests/unit/test_s15_no_default_self_grant.py` pins that.
+"""
+
+from __future__ import annotations
+
+from entity_core.capability.grant import Grant
+
+__all__ = [
+    "BUILTIN_SCOPE_REASONS",
+    "declared_scopes_for",
+]
+
+
+def _g(
+    handlers: list[str],
+    operations: list[str],
+    resources: list[str],
+) -> Grant:
+    """One grant entry, with ``peers`` **omitted**.
+
+    ⚠ **`Grant.create`, not `Grant.from_dict`, and the difference is
+    `peers`.** §5.2 Dimension 4 defaults an *absent* `peers` to
+    `{include: [local_peer_id]}` **and still checks it** — that is where the
+    whole network bound lives, and it is why the old default self-grant
+    omitted the field. `peers: ["*"]` is what the spec calls *"specifically
+    wrong … the one direction that must not be widened"*. Building these
+    entries any way that materializes a `peers` scope changes the dimension
+    the grant is checked on.
+    """
+    return Grant.create(
+        handlers=handlers,
+        operations=operations,
+        resources=resources,
+    )
+
+
+#: Everything a caller may be authorized to reach. Used as a **serve bound**
+#: only — never as an own grant — for the handlers whose job is to serve a
+#: path the caller names. The caller's own capability is the real bound; this
+#: says *"this handler does not narrow it further"*.
+def _serves_any_caller_path() -> list[Grant]:
+    return [_g(["*"], ["*"], ["/*/*"])]
+
+
+#: ``pattern -> (max_scope, internal_scope, reason)``.
+#:
+#: ``max_scope`` is the serve bound (unsigned, intersected with the caller's
+#: capability). ``internal_scope`` is the handler's **own signed grant**, and
+#: an empty list means *"this handler needs no authority of its own"* — which
+#: is the right answer for every handler that neither sub-dispatches nor acts
+#: on its own behalf.
+_DECLARATIONS: dict[str, tuple[list[Grant] | None, list[Grant] | None, str]] = {}
+
+
+def _declare(
+    pattern: str,
+    *,
+    serves: bool = False,
+    own: list[Grant] | None = None,
+    reason: str,
+) -> None:
+    _DECLARATIONS[pattern] = (
+        _serves_any_caller_path() if serves else None,
+        own,
+        reason,
+    )
+
+
+# --- the handlers that serve a caller-directed path -------------------------
+#
+# Each of these takes a path (or a type, or a query) from its caller and acts
+# on it **in service of that caller's request**, so §6.8 row 1 intersects the
+# caller's capability with this handler's serve bound. Their own grant stays
+# empty: the authority for the access is the caller's, and keystone's trap is
+# exactly this — *"the tree needs a serve bound, not authority."*
+
+_declare(
+    "system/tree", serves=True, own=[],
+    reason="keystone's trap: the tree serves caller-named paths, so it needs "
+           "a serve bound and NO authority of its own. Its own grant being "
+           "the default was why row 1's ceiling was satisfied vacuously at "
+           "every reachable site.",
+)
+_declare(
+    "system/*", serves=True, own=[],
+    reason="peer introspection over caller-named system paths; it makes no "
+           "sub-dispatch, so it needs no authority of its own.",
+)
+_declare(
+    "*", serves=True,
+    own=[_g(["system/tree"], ["get", "put"], ["/*/*"])],
+    reason="⭐ **The fallback storage handler delegates EVERY operation to "
+           "`system/tree` through `ctx.execute`** — read/get, write/put, "
+           "list and delete — so its own grant is read as the authority for "
+           "that sub-dispatch. go has no handler of this shape, so no routed "
+           "list could have named it: it came out of this seat's own census "
+           "of `ctx.execute` call sites, and the symptom was `403 "
+           "\"Capability doesn't allow put on handler system/tree/\"` on "
+           "every storage write.",
+)
+_declare(
+    "system/query", serves=True, own=[],
+    reason="serves caller-directed paths; its serve bound WAS the default — "
+           "one of the three go's gate went red on.",
+)
+_declare(
+    "system/history", serves=True, own=[],
+    reason="serves caller-directed paths; go's gate went red here.",
+)
+_declare(
+    "system/compute", serves=True, own=[],
+    reason="serves caller-directed paths; go's gate went red here.",
+)
+_declare(
+    "system/local-files", serves=True, own=[],
+    reason="serves caller-directed paths under its configured root.",
+)
+
+# --- the handlers that sub-dispatch, and therefore need authority -----------
+#
+# Each of these makes a dispatch of its own, so `ctx.handler_grant` is read as
+# the authority for it. Declared narrowly: this is the signed grant.
+
+_declare(
+    "system/type", serves=True,
+    own=[_g(["*"], ["validate"], ["/*/*"])],
+    reason="constraint dispatch: `validate` on any handler (go's table).",
+)
+_declare(
+    "system/content", serves=True,
+    own=[_g(["*"], ["try"], ["/*/*"])],
+    reason="the miss hook sub-dispatches `try` to a substitute (go's table).",
+)
+_declare(
+    "system/clock", serves=True,
+    own=[_g(["system/subscription"], ["subscribe"], ["system/clock/tick/*"])],
+    reason="`tick` delegates through a subscription (go's table).",
+)
+_declare(
+    "system/inbox", serves=True,
+    own=[_g(["system/continuation"], ["advance"], ["/*/*"])],
+    reason="a receive advances a continuation (go's table). ⚠ At go this "
+           "handler's grant was ALSO what subscription delivery presented as "
+           "its caller capability, and *\"that only worked because the inbox "
+           "held the default\"*; delivery presents its own grant now.",
+)
+_declare(
+    "system/subscription", serves=True,
+    own=[_g(["*"], ["receive"], ["/*/*"])],
+    reason="delivery dispatches `receive` at the subscriber's handler. This "
+           "is reader (3): it presents its OWN grant, not the inbox's.",
+)
+_declare(
+    "system/revision", serves=True,
+    own=[_g(["system/tree"], ["get", "put", "merge"], ["/*/*"])],
+    reason="revision applies a checkout/merge through the tree. ⚠ go narrowed "
+           "its entry 1 from *\"the default self-grant, verbatim\"* to "
+           "`merge` — the declared-name trap, in go's own manifest.",
+)
+_declare(
+    "system/network", serves=True,
+    own=[
+        _g(
+            ["system/subscription", "system/continuation",
+             "system/protocol/connect", "system/inbox", "system/network"],
+            # ⚠ **It names its OWN operations, and that is the surprise.**
+            # The resubscribe continuation drives a **delayed self-advance**
+            # back into this handler, so the grant has to cover
+            # `maintain-peer`, `reconnect` and `restore-subscriptions` and
+            # `system/network` has to name itself. Enumerated from the
+            # operation dispatch at `network.py:399` rather than guessed:
+            # each missing one surfaced as its own `403` on the next run, and
+            # the symptom of the first was **zero dials** — the graph
+            # silently stops reacting to a demotion, which is a worse
+            # failure than the stall those rows were written for.
+            ["subscribe", "unsubscribe", "advance", "receive", "close",
+             "maintain-peer", "release-peer", "status", "reconnect",
+             "restore-subscriptions", "observe-address",
+             "check-reachability"],
+            ["/*/*"],
+        ),
+    ],
+    reason="⭐ **The one built-in here that reads its own grant in BOTH of "
+           "go's senses at once.** `_subscribe_lifecycle` calls "
+           "`ctx.execute_with_capability('system/subscription', "
+           "'subscribe', …)` — so the grant is (a) the **authority** for "
+           "that sub-dispatch — and passes "
+           "`propagated_caller_capability=ctx.handler_grant`, so it is also "
+           "(c) **a handler presenting its own grant as a caller "
+           "capability**, which is the class go found in subscription "
+           "delivery. The presentation is deliberate and load-bearing: §5.3 "
+           "records `subscriber_identity` from the caller capability's "
+           "`grantee`, and a handler grant is self-granted (granter == "
+           "grantee == this peer), which is what makes these lifecycle "
+           "subscriptions genuinely self-owned rather than owned by "
+           "whichever remote happened to drive `maintain-peer`. Symptom "
+           "when the default went: `403 \"Capability doesn't allow "
+           "subscribe on handler system/subscription/\"` across seven "
+           "network-lifecycle rows.",
+)
+_declare(
+    "system/continuation", serves=True,
+    own=[_g(["*"], ["*"], ["/*/*"])],
+    reason="⚠ **The whole space, and the reason is a reading only go holds "
+           "so far.** Landed §5.2 E1 gates dimensions 1-3 of every OUTBOUND "
+           "sub-dispatch on the executing handler's own grant, and a "
+           "continuation dispatches whatever its installer authorized under "
+           "its `dispatch_capability`. So either this handler declares "
+           "everything or no cross-peer continuation can run. go's "
+           "`rexec_delivered` went red on exactly this and go asked arch to "
+           "rule (its §4.1 ask). We build it the same way so the cohort is "
+           "not split, and the ask is live.",
+)
+
+# --- everything else declares nothing ---------------------------------------
+#
+# A handler that neither sub-dispatches nor serves a path under its own grant
+# gets an empty grant and a serve bound that admits nothing, which is exactly
+# what revision 14 §5 says. They are listed rather than defaulted so that a
+# reader can tell *"nobody has looked at this"* from *"this was checked and
+# needs nothing"* — the distinction go's table makes with its last row.
+
+for _pattern, _why in (
+    ("system/handler", "its writes are its own; it neither sub-dispatches "
+                       "nor serves a caller-directed path under its grant. "
+                       "⚠ Its `unregister` refuses a path holding no "
+                       "`system/handler` entity, which is the handler's own "
+                       "check and not a grant — keystone's §3.3.4 question."),
+    ("system/capability", "writes markers and policy entries under the "
+                          "caller's authority; see go's §4.2 ask about "
+                          "whether a built-in's direct writes must be inside "
+                          "its own grant."),
+    ("system/identity", "its attestation and revocation cascade write the tree directly, under the caller's authority; it makes no sub-dispatch."),
+    ("system/role", "role derivation and the re-derive cascade write the tree directly; no sub-dispatch reads this grant."),
+    ("system/attestation", "pure over the entity and signatures it is handed: it reaches no path of its own."),
+    ("system/registry", "writes its own subtree directly."),
+    ("system/discovery", "announce and browse act on its own subtree; it makes no sub-dispatch and serves no caller-named path under its own grant."),
+    ("system/relay", "the terminal hop re-enters the destination's own "
+                     "inbound EXECUTE entrypoint; it authors nothing."),
+    # `system/network` is declared below, not here — it is the one built-in
+    # at this seat that reads its own grant in BOTH of go's senses at once.
+    ("system/quorum", "pure over the votes it is handed: it reaches no path and dispatches nothing."),
+    ("system/substitute", "pure: it answers a `try`, it does not dispatch."),
+):
+    _declare(_pattern, own=[], reason=_why)
+
+
+#: ``pattern -> reason``, for the gate test and for a reader asking *why*.
+BUILTIN_SCOPE_REASONS: dict[str, str] = {
+    pattern: reason for pattern, (_m, _o, reason) in _DECLARATIONS.items()
+}
+
+
+def declared_scopes_for(
+    pattern: str,
+) -> tuple[list[Grant] | None, list[Grant] | None] | None:
+    """``(max_scope, internal_scope)`` for a built-in, or ``None``.
+
+    ``None`` means this pattern is not a declared built-in — a handler an
+    application registered, which gets whatever it passed to
+    ``with_handler`` and, failing that, an empty grant like any other
+    undeclared handler.
+    """
+    found = _DECLARATIONS.get(pattern)
+    if found is None:
+        return None
+    max_scope, internal_scope, _reason = found
+    return max_scope, internal_scope

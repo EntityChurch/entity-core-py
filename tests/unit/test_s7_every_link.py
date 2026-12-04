@@ -216,56 +216,83 @@ def test_there_is_no_supports_revocation_switch():
 # ---------------------------------------------------------------------------
 
 
-def test_a_marker_cannot_be_unbound():
-    """`security.revocation_marker_delete_refused`, at the choke point.
+def test_unbinding_a_marker_restores_what_it_revoked():
+    """⭐ **The grow-only reservation is GONE, and revision 14 says so in
+    terms** (A-52).
 
-    This seat answered `200` to a `tree:put` delete of a marker. The refusal
-    lives at `EntityTree.remove` rather than in the tree handler because S-7
-    (rev 4) binds the reservation to **every** write path: *"a merge that
+    > *"A marker is written by `revoke` under the capability handler's own
+    > grant; **raw `tree:put` there is allowed as everywhere**, and unbinding
+    > a marker restores what it revoked."*
+    >
+    > *"Write authority over `system/capability/revocations/` is authority to
+    > restore anything revoked."*
+
+    This row used to be the opposite assertion, and it mattered: this seat
+    answered `200` to a `tree:put` delete of a marker, and
+    `security.revocation_marker_delete_refused` was the red row. The refusal
+    was put at `EntityTree.remove` rather than in the tree handler, because
+    S-7 rev 4 bound the reservation to **every** write path — *"a merge that
     writes the index directly does not bypass it."*
+
+    ⚠ **Revisions 12 and 14 make un-revocation a stated property of the
+    design**, with **no content check added to `tree:put`** and the authority
+    *"granted as you would grant administration."* So the unbind succeeds and
+    the chain is admitted again — and this row is where a reader finds out
+    that it is deliberate rather than a hole.
     """
     store, tree, links = _chain(1)
     h = links[0]["content_hash"]
     _write_marker(tree, store, h)
-    with pytest.raises(GrowOnlyError):
-        tree.remove(f"{REVOCATIONS_ROOT}/{h.hex()}")
     assert is_revoked(links[0], _ctx(tree, store)) is True
 
+    tree.remove(f"{REVOCATIONS_ROOT}/{h.hex()}")  # must NOT raise
 
-def test_a_marker_cannot_be_overwritten_but_may_be_rewritten_identically():
-    """Grow-only is not write-once.
+    assert is_revoked(links[0], _ctx(tree, store)) is False, (
+        "unbinding the marker must restore what it revoked (A-52)"
+    )
 
-    An identical redelivery must not be an error — the same revocation can
-    arrive in two envelopes' `included` — while a *different* hash at the
-    same path is the displacement the reservation exists to stop.
+
+def test_a_marker_may_be_overwritten():
+    """The displacement half of the same reservation, also gone.
+
+    A *different* hash at a marker's path was the displacement the
+    reservation existed to stop. Under A-52 write authority there is
+    authority to restore, so a rebind is an ordinary write.
     """
     store, tree, links = _chain(1)
     h = links[0]["content_hash"]
     _write_marker(tree, store, h)
     path = f"{REVOCATIONS_ROOT}/{h.hex()}"
-    bound = tree.get(path)
-
-    tree.set(path, bound)  # idempotent: allowed
 
     other = Entity(
         type="system/capability/revocation",
         data={"token": h, "revoked_at": 2, "reason": "different bytes"},
     )
     store.put(other)
-    with pytest.raises(GrowOnlyError):
-        tree.set(path, other.compute_hash())
+    tree.set(path, other.compute_hash())  # must NOT raise
+    assert tree.get(path) == other.compute_hash()
 
 
-def test_a_sibling_subtree_with_a_reserved_prefix_is_not_reserved():
-    """The segment-boundary test, as its own row.
+def test_a_signature_slot_is_still_grow_only():
+    """**S-10's half of the reservation survives**, and it is the only half.
 
-    `system/capability/revocations-archive/...` merely *starts with* a
-    reserved name. A prefix match without the boundary would freeze an
-    unrelated subtree, and the bug would look like the reservation working.
+    > *"A signature is bound at its invariant pointer only after it verifies.
+    > A slot holding one that does not verify is reclaimed by one that does;
+    > **a verified binding is never displaced**."*
+
+    The four revocation stores left the reservation at revisions 12/14; the
+    signature slots did not, and keeping the two straight is the point of
+    this row sitting beside the two above.
     """
     store, tree, _ = _chain(1)
-    tree.set("system/capability/revocations-archive/x", b"\x00" + b"\x01" * 32)
-    tree.remove("system/capability/revocations-archive/x")  # must not raise
+    slot = "alice/system/signature/" + "ab" * 32
+    first = b"\x00" + b"\x01" * 32
+    tree.set(slot, first)
+    tree.set(slot, first)  # idempotent redelivery: allowed
+    with pytest.raises(GrowOnlyError):
+        tree.set(slot, b"\x00" + b"\x02" * 32)
+    with pytest.raises(GrowOnlyError):
+        tree.remove(slot)
 
 
 # ---------------------------------------------------------------------------
@@ -298,28 +325,13 @@ def test_a_chain_with_no_expiry_anywhere_gives_a_permanent_marker():
     assert earliest_expires_at(resolved) is None
 
 
-def test_the_peers_revocation_context_carries_the_real_key_check():
-    """`DefaultRevocationContext`'s `any_key_revoked` default is fail-open by
-    construction — a caller with no key store cannot answer S-9's question.
+# ⚠ **`test_the_peers_revocation_context_carries_the_real_key_check` is GONE**
+# (revision 12). `DefaultRevocationContext.any_key_revoked` defaulted to
+# fail-open by construction — a caller with no key store cannot answer S-9's
+# question — so this row counted the context constructions in `peer.py`
+# against the ones that wired the real check, and the bounded cache with it.
+#
+# S-9 is withdrawn: the predicate, the cache and the fail-open default are
+# all deleted, so there is nothing left to count. **The hazard went with the
+# mechanism** rather than being held by a gate.
 
-    So the default must never be what a peer runs. This asserts the peer
-    wires the real check into both of its contexts, which is the enforcement
-    point the default's docstring names.
-    """
-    import inspect
-
-    from entity_core.peer import peer as peer_module
-
-    source = inspect.getsource(peer_module)
-    constructions = source.count("DefaultRevocationContext(")
-    wired = source.count("any_key_revoked=default_key_revocation_check(")
-    assert constructions == wired, (
-        f"{constructions} DefaultRevocationContext construction(s) in "
-        f"peer.py and only {wired} pass `any_key_revoked` — a context built "
-        "without it runs S-7's chain walk with S-9 switched off"
-    )
-    assert source.count("revoked_key_cache=self.revoked_key_cache") == wired, (
-        "every wired context must also carry the bounded cache: a floor-only "
-        "key's revocation lives THERE and nowhere else, so a context reading "
-        "only the grow-only subtree misses it"
-    )

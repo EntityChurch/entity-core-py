@@ -64,7 +64,7 @@ from __future__ import annotations
 
 import pytest
 
-from entity_core.capability.grant import create_default_handler_self_grant
+from entity_core.capability.grant import create_wide_local_store_grant
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.builder import PeerBuilder
@@ -90,7 +90,7 @@ HANDLER_NARROW = {"grants": [{
 }]}
 
 HANDLER_DEFAULT = {"grants": [g.to_dict() for g in
-                              create_default_handler_self_grant()]}
+                              create_wide_local_store_grant()]}
 
 
 @pytest.fixture
