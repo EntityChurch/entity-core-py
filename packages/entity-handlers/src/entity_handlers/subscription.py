@@ -533,15 +533,28 @@ async def _handle_subscribe(
             "include_payload requires tree:get on the subscribed resource",
         )
 
-    # Validate deliver_token exists in content store
+    # ⛔ **Resolved through the REQUEST'S VIEW, not the store** — S-10 rev
+    # 8/9, and this one sentence is what took 34 cohort rows down.
+    #
+    # The deliver token is a capability **the subscriber mints and carries**:
+    # its own statement about its own inbox. Until revision 9 it was in the
+    # store by the time this ran, because ingestion wrote every carried
+    # entity. With carriage persisting nothing, `content_store.has(...)` is
+    # `False` and `subscribe` answers `400 missing_deliver_token` — and the
+    # `subscriptions` category then reports 28 failures of which 27 are
+    # *"blocked: depends on"*, plus 6 in `liveness`, whose harness subscribes.
+    #
+    # ⚠ **A `has()` check and a `get()` that follows it are one question
+    # asked twice**, and the first one answering from a narrower source is
+    # how a resolution fix misses half of itself. One resolve, one verdict.
     deliver_token_hash = request.deliver_token
-    if not ctx.emit_pathway.content_store.has(deliver_token_hash):
-        return _error_response(400, "missing_deliver_token", "Deliver token not in content store")
-
-    # Validate deliver_token grants access to deliver URI
-    token_entity = ctx.emit_pathway.content_store.get(deliver_token_hash)
+    token_entity = ctx.resolve_carried(deliver_token_hash)
     if token_entity is None:
-        return _error_response(404, "token_not_found", "Deliver token not found")
+        return _error_response(
+            400, "missing_deliver_token",
+            "Deliver token resolves in neither the request's view nor the "
+            "content store",
+        )
 
     # Check token is not expired
     now_ms = int(time.time() * 1000)
@@ -576,7 +589,12 @@ async def _handle_subscribe(
         )
 
     def _chain_lookup(h: Hash) -> dict[str, Any] | None:
-        ent = ctx.emit_pathway.content_store.get(h)
+        # The token's chain is carried too, and for the same reason: the
+        # subscriber authored it, so this peer has never stored it. A
+        # store-only walk answers `404 chain_unreachable` — the error string
+        # already said *"in envelope and content store"*, which is what the
+        # walk was supposed to read and did not.
+        ent = ctx.resolve_carried(h)
         return ent.to_dict() if ent is not None else None
 
     auth = check_creator_authority(

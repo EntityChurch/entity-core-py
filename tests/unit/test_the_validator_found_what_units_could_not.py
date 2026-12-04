@@ -278,9 +278,10 @@ def test_the_withdrawal_result_is_the_withdrawal_record():
     data = record["data"]
     assert data["token"] == root.compute_hash()
     assert data["signer"] == ctx.author_identity_hash
-    assert data["charged_to"] == ctx.author_identity_hash, (
-        "rev 7 R-4: a withdrawal is charged to the withdrawing constituent, "
-        "always — the withdrawer never picks its payer"
+    assert "charged_to" not in data, (
+        "rev 9 withdraws `charged_to` with the whole quota: nothing pays for "
+        "a record any more, because a record lives only as long as what it "
+        "cancels"
     )
     assert data["revoked_at"] == 1_234
     assert data["expires_at"] == 9_000, (

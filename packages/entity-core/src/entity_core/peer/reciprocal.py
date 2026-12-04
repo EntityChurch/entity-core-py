@@ -102,6 +102,9 @@ def build_reentry_grant_envelope(
     grantee_identity: Entity,
     grants: list[Grant],
     active_hash_format: int,
+    *,
+    now_ms: int | None = None,
+    expires_in_ms: int | None = None,
 ) -> Envelope:
     """Mint the reciprocal capability and wrap it in its carriage frame.
 
@@ -123,6 +126,18 @@ def build_reentry_grant_envelope(
     under it, and a cap chain that crosses a format boundary cannot be
     walked.
 
+    ⭐ **This is a handshake mint, so it expires** (S-7, rev 9). Arch's §2
+    item 4 and go's §1 both say so explicitly — *"the S-4 initiator grant is
+    a handshake mint too"* — and it is the one easy to miss, because it is
+    minted at the handshake's **tail** by the dialer rather than inside
+    `authenticate` by the acceptor. A non-expiring reciprocal capability
+    would leave exactly the authority revision 9 exists to bound, reachable
+    by anyone who completes a rendezvous establishment.
+
+    ``now_ms`` is the minting peer's `F` (S-8, go's T-1): what we stamp is
+    judged on the clock we judge validity on, or a seam that moves `F`
+    re-issues tokens already expired.
+
     Raises:
         ReentryGrantError: if there is nothing legitimate to mint.
     """
@@ -136,8 +151,17 @@ def build_reentry_grant_envelope(
             "assembled grant set is empty (nothing to authorize)"
         )
 
+    from entity_core.handlers.connect import DEFAULT_HANDSHAKE_TTL_MS
+
     cap_entity, granter_identity, cap_signature = create_capability_token(
-        keypair, grantee_identity, grants, algorithm=active_hash_format,
+        keypair,
+        grantee_identity,
+        grants,
+        expires_in_ms=(
+            DEFAULT_HANDSHAKE_TTL_MS if expires_in_ms is None else expires_in_ms
+        ),
+        algorithm=active_hash_format,
+        now_ms=now_ms,
     )
 
     execute = Execute(

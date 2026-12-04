@@ -10,6 +10,34 @@
 
 ---
 
+- ⭐⭐⭐ **WHEN INGESTION STOPS PERSISTING WHAT A REQUEST CARRIES, EVERY HANDLER THAT READ A
+  CALLER-SUPPLIED HASH FROM THE CONTENT STORE BREAKS — AND THE LOCAL SUITE CANNOT SEE IT,
+  BECAUSE OUR OWN TESTS BUILD THE HANDLER CONTEXT DIRECTLY.**
+  *2026-10-09, core post-`0.8.3.25` rev 9 S-10 (*"carrying a thing persists nothing"*).
+  Enforcement point: `HandlerContext.resolve_carried`, and the rule is **use it for any hash
+  that arrived in `params`, a `resource` target, or any other caller-supplied field**.*
+  Until revision 9, every entity any caller carried was in the content store by the time a
+  handler ran, because ingestion wrote it. So `content_store.get(a_hash_from_params)` worked,
+  and **139 such reads exist in `entity-handlers`**. With carriage persisting nothing those
+  reads return `None`. The cohort gate found four categories red from it in one run:
+  `tree_operations` 12 F (eight `diff_*`, all cascading from `diff_execute` → `404
+  snapshot_not_found` for snapshots **in the very request that asked**), `subscriptions` 28 F
+  (one real failure, `subscribe` → `400 deliver_token not found`, and 27 blocked on it),
+  `liveness` 6 F (its harness subscribes), and `entity_native` 1 F.
+  ⭐ **This is the MIRROR of the fail-open go found us at last round, from the same sentence.**
+  go's `-08-a` §4.2 warned *"the request needs the view to resolve anything at all"*; there a
+  granter that stopped resolving **fell back to this peer**, so a bare `*` on a foreign grant
+  covered our namespace — fail-open. Here the same removal fails **closed**. One sentence, two
+  directions, and **the only instrument that found either was a cross-implementation run**: a
+  5,448-green local suite was green through both.
+  ⚠ **The cascade count is the trap in reading the result.** 57 F looked like a catastrophe
+  and was **three** real defects plus blocked dependents. Read the first FAIL in each
+  category before counting; *"blocked: depends on"* is not a finding.
+  ⚠ **And do NOT use `resolve_carried` to decide what this peer has already committed to.** A
+  question about durable state answered through the request's view reads the request's own
+  request-scoped entities as committed — go's trap, and it cost them a run.
+
+
 - **Two hand-rolled copies of one traversal are one defect with two consequences, and the measured
   one is not the worse one.** *Candidate, 2026-08-22 — the two-representations law with a
   **traversal** as the subject, found while fixing D8.* `_walk_deps` (reactive dependency

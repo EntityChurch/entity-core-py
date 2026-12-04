@@ -895,6 +895,43 @@ def type_system_capability_multi_granter() -> Entity:
     )
 
 
+def type_system_capability_multi_granter_group() -> Entity:
+    """A multi-granter group **this peer holds** (S-7, rev 8 R-e).
+
+    Bound only at `system/capability/multi-granters/{hex(its content hash)}`,
+    and the only referent of *"a group definition the local peer holds"*
+    (S-11 (1), (3)).
+
+    .. rubric:: Why it is its own type, and what one name for two shapes cost
+
+    Revision 6 said the held group was *"the existing type"* — and revision 4
+    had made `audience` **required** on that type. So a peer that validates a
+    bound entity against its type refused the operator's own group, and a
+    group carrying an `audience` hashed differently from the one a root's
+    signers compute. **All three seats worked around it the same way**: keep
+    `audience` required on the type and add a separate predicate requiring it
+    absent. That is two types under one name, and arch's ruling names the
+    consequence exactly — *"a type that is a granter in one place and a group
+    in another can be presented as either."*
+
+    The fix is in the hashed bytes: the type string is inside them, so **no
+    root's granter can be read as a group, and no group as a granter.**
+
+    `signers` is sorted bytewise ascending and distinct, which is what makes
+    the lookup one hash and not a scan.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/capability/multi-granter-group",
+            "fields": {
+                "signers": {"array_of": {"type_ref": "system/hash"}},
+                "threshold": {"type_ref": "primitive/uint"},
+            },
+        },
+    )
+
+
 def type_system_peer() -> Entity:
     """Type for the V7 peer-keypair entity (system/peer per V7 PR-1)."""
     return type_from_dataclass(Peer, "system/peer")
@@ -1734,16 +1771,14 @@ def type_system_capability_revocation() -> Entity:
                 "reason": {"type_ref": "primitive/string", "optional": True},
                 "revoked_at": {"type_ref": "primitive/uint"},
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
-                "revoked_by": {"type_ref": "system/hash", "optional": True},
-                # S-7 (rev 6): whose quota a case-(b) marker counts against —
-                # the chain's root grantee when that grantee is
-                # operator-chosen (rev 7). Absent on a marker no quota
-                # charged, which is every case-(a) revoke. **The field exists
-                # so the count survives a restart**: a per-process counter is
-                # rebuilt by reading the subtree, and a marker that recorded
-                # only `revoked_by` could not say which chain's root grantee
-                # paid for it.
-                "charged_to": {"type_ref": "system/hash", "optional": True},
+                # S-7 rev 8 (R-h): **required.** This seat argued it should
+                # stay optional because a marker this peer writes on its own
+                # decision has no caller to name; arch answered by naming the
+                # peer — *"this peer is the revoker of what it revokes on its
+                # own decision."* Optional was the weaker shape: a reader
+                # could not tell a marker whose revoker was unknown from one
+                # whose revoker was this peer.
+                "revoked_by": {"type_ref": "system/hash"},
             },
         },
     )
@@ -1778,15 +1813,6 @@ def type_system_capability_withdrawal() -> Entity:
                 "signer": {"type_ref": "system/hash"},
                 "revoked_at": {"type_ref": "primitive/uint"},
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
-                # S-7 (rev 6/7): always the withdrawing constituent, so it
-                # equals `signer`. Revision 6 charged a withdrawal to the
-                # constituent only *"before `threshold`"*, and revision 7
-                # found that let the **withdrawer choose the payer** — the
-                # count is over the signatures in its own `included`, so it
-                # could omit them and pay, or include them and drain the root
-                # grantee's quota, turning that grantee's legitimate
-                # case-(b) revokes into `429`.
-                "charged_to": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -7436,6 +7462,7 @@ ALL_TYPE_DEFINITIONS = [
     type_system_capability_grant_entry,
     type_system_capability_delegation_caveats,
     type_system_capability_multi_granter,
+    type_system_capability_multi_granter_group,
     type_system_capability_token,
     type_system_capability_grant,
     type_system_capability_request,

@@ -17,12 +17,305 @@ proposed. `SA-PY-76` was taken as the *other* reading we offered, on the vacuity
 rather than on preference. A filing that names a concrete edit gets ruled; one that only
 names the gap waits.
 
+⛔ **And on 2026-10-09 revision 9 ruled `SA-PY-79`, `SA-PY-80` and `SA-PY-81` — then deleted
+the mechanism two of them were about.** `SA-PY-80` reported that *"a root bound by an act of
+its operator"* admitted any delegated writer; arch's answer at revision 8 was to redefine
+*chosen*, and at revision 9 to **withdraw the whole concept**, with the quota it existed to
+charge. That is the most useful outcome a filing of ours has had, and the lesson is not about
+the filing: **the hole was in a mechanism nobody had designed whole.** Four revisions each
+closed the hole the previous one opened. The question worth asking earlier is not *"which act
+makes a root operator-bound"* but *"why is there a set of chosen parties at all"* — and go
+asked it (its F-6, *"is a quota the bound at all"*), while we patched our half of it twice.
+**Three of our last five filings proposed the smallest edit; the one that mattered proposed
+deleting the thing.**
+
+---
+
+## SA-PY-85 — S-0's own test, applied literally, unseats rules revision 9 keeps as MUST
+
+**Status:** 🟡 **Open — filed 2026-10-09. Not an objection: the operator has already ruled
+on how the paragraph is meant, and this is the evidence for the rewording, with candidates.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 9, §0.4 S-0 *What the core requires, and what it
+leaves to the peer* · §15.2 · S-5 *The bounds* · §7 *The declared seams*.
+
+### The sentence, and what the operator ruled about it
+
+S-0's new paragraph ends:
+
+> *"**A rule that no counterparty can observe, and whose absence breaks nothing outside the
+> peer, is not a core rule.**"*
+
+The operator read it and ruled (relayed as go's `-09-a` §4, O-1): it is **guidance about
+where things belong, not a strict test that removes text**; an obligation may have an
+observable side and an internal side and *"that does not disqualify them"*; and the whole-core
+classification should produce **candidates to restate, not a deletion list**.
+
+We concur, and we are not re-litigating it. What this entry adds is the thing a concurrence
+cannot: **the sentence applied literally, to revision 9's own text, with the results.**
+Because the test as written does not merely admit a few awkward cases — it unseats rules this
+same revision keeps as `[MUST]`, which is the strongest available argument for the operator's
+reading over the literal one.
+
+### Three candidates from revision 9 itself
+
+| rule | where | what the literal test says |
+|---|---|---|
+| *"A peer served by several processes **shares its records** among them, or partitions authors among them deterministically."* | S-5, *The bounds* `[MUST]` | **Unseated.** Process structure is the canonical example S-0 itself lists as the peer's (*"storage, durability, caches, internal clocks, accounting, process structure"*). The counterparty observes only *at-most-once*, which S-5 already states separately. |
+| *"**Disposable state.** A peer loads the seams only over state it is prepared to discard — a conformance instance, never state it serves."* | §7, *The declared seams* `[MUST]` | **Unseated**, and revision 7 **already noticed**: it added *"Observable off"* precisely because *"off by default is not a property the wire can show."* The disposable-state MUST beside it has no such testable form, and the revision left it a MUST anyway. |
+| *"A receiver **never evicts a live record** — eviction is the replay."* | S-5, *The bounds* `[MUST]` | **Survives**, and it is the useful control case: the counterparty observes the replay. It reads like a storage rule and is a verifier rule. |
+
+The third row is why a deletion list would be wrong even mechanically: two of these three are
+about storage and only one of them is the peer's.
+
+### The second thing the literal test cannot see
+
+**Some obligations are unobservable *today* and become observable when something else lands.**
+`D`'s advancement is revision 9's own example, demoted to a note because *"nothing outside the
+peer observes it"* — true at a seat that discards nothing. At a seat with a discard pass, `D`
+decides **when a marker may be dropped**, and dropping one early resurrects authority that a
+counterparty very much observes. The note is right for the reason given; the reason is
+contingent on build state, and a test whose answer moves with build state cannot be a filter.
+
+### What we did
+
+Nothing in code; this is text. We recorded it here and routed it, and we built revision 9's
+own demotions as ruled (`D` kept as built, the `seq`-floor and WebSocket items are no-ops at
+this seat — see `tests/unit/test_rev6_rev7_the_rest.py`'s *carried but not built* list).
+
+### What upstream could rule
+
+1. **Restate the paragraph as the operator ruled**, and go's shape for it is right: move it
+   out of *"The rule `[MUST]`"*, present it as a design principle, and say that an obligation
+   with both sides keeps its wire or verifier half normative.
+2. **Add the contingency clause**, because it is the half the operator's ruling does not yet
+   cover: *"observable"* is judged against the specification, not against what any seat has
+   built. Without it, A-53's classification produces different answers per seat and the
+   least-built seat wins.
+3. **Take these three as the first rows of A-53's candidate list.** They are from the text the
+   rule was written into, which makes them the cheapest possible test of the rule.
+
+---
+
+## SA-PY-84 — revision 9 makes S-7 depend on S-6, and §5's build order puts S-6 last
+
+**Status:** 🟡 **Open — filed 2026-10-09. A build-order defect, not a design one: the
+dependency is new in revision 9 and §5 was written before it existed.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 9, S-7 *Every capability the handshake or
+`connect:renew` mints carries `expires_at`* · S-6 · §5 *Build order*.
+
+### The dependency
+
+Revision 9's bound on the record store is that the authority anyone can obtain without an
+operator's act **expires**. S-7 says so, and names the remedy for a live holder in the same
+breath: *"Its value is local policy; **renewal (S-6) is how a live holder keeps its
+authority**."*
+
+§5's build order is:
+
+> *"**S-1 with S-2/S-3, S-5 and S-12, together** … **S-7, S-8, S-9, S-10, S-11 and S-13
+> alongside** — local, small, and each a live fail-open or fail-soft; **then S-4, S-6, S-14,
+> Y-1, Y-2.**"*
+
+So S-7 is in the second tranche and S-6 is in the third. A seat that follows the order lands
+expiring handshake tokens **and no renewal path**, for a whole phase. That is not
+hypothetical: it is this seat's state right now. `connect:renew` is unbuilt here (it belongs
+to the session unit), and the only remedy for an expired connection capability is to
+reconnect.
+
+### Why it is mild here and might not be elsewhere
+
+Reconnecting works, and revision 9's own reuse rule is what makes it work: R3a would have
+handed back the same near-dead token, and the half-life guard (go's R9-3, built here) makes a
+reconnect mint a fresh one instead. So the degradation is a reconnect every 24 hours rather
+than a renewal, which for this peer is nothing.
+
+It is worth filing anyway, for two reasons. **An offline delegator has no reconnect** — a
+holder that delegated from its connection token hands out authority that dies with the token
+and cannot extend it without a live session, which is §15.4's first *"what could be wrong"*
+item arriving through the build order rather than through a flow. And **a seat that reads §5
+as a schedule will ship the expiry before the remedy**, which is the ordering that turns a
+bound into an outage.
+
+### What we did
+
+Built S-7's expiry (24 h, declared, `DEFAULT_HANDSHAKE_TTL_MS`) and recorded the missing
+renewal in the *carried but not built* list, so a green suite here does not read as S-6
+coverage.
+
+### What upstream could rule
+
+1. **Move S-6 into the tranche with S-7**, or say explicitly that a seat building S-7 before
+   S-6 should keep its handshake TTL long enough that reconnection is an adequate remedy.
+2. **Say which it is for an offline delegator**: either the delegation is expected to die with
+   the connection token (we read it this way, and §15.4 says *"that is the point"*), or S-6
+   needs a form that works without a live session — in which case it is a new mechanism and
+   not a build-order note.
+
+---
+
+## SA-PY-83 — `revocation_never_refused_for_budget` pins a count S-0 assigns to the operator
+
+**Status:** 🟡 **Open — filed 2026-10-09. Small, and it is a consistency defect between two
+things revision 9 landed in the same revision.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 9, §0.4 S-0 (*"**The values of bounds** are the
+operator's"*) · §7 K-23's revision-9 arm · S-5 *The bounds* (K-20).
+
+### The two sentences
+
+S-0, new in revision 9:
+
+> *"**The values of bounds** are the operator's: the core requires that each exists, is
+> finite and declared, and refuses cleanly (§4.10), and specifies no accounting."*
+
+K-23's revision-9 arm, also new in revision 9:
+
+> *"**1,100 case-(b) revokes by one holder**, then a revoke of that holder's link by its
+> granter → every one `200`, none `429`."*
+
+The row is the right row — F-5 is upheld and a revocation must never be refused for want of a
+budget. But `1,100` is a **value**, and the thing it has to exceed is a bound S-0 just
+assigned to the operator. K-20 keeps a **per-author** bound whose refusal is `429
+rate_limited`, and nothing in the text says that bound must be above 1,100.
+
+So a conformant peer whose operator declares a per-author request bound of 1,000 — finite,
+declared, refusing cleanly, exactly as §4.10 asks — **fails this row**, and fails it with the
+code the row is checking for, for a reason that has nothing to do with the quota the row
+exists to prove is gone.
+
+### Why it does not bite us
+
+This seat has no per-author record bound yet (S-5's record store is the unbuilt session unit),
+so there is nothing to exceed and the row passes. We would rather report it before it becomes
+a seat-specific red than after.
+
+### What upstream could rule
+
+1. **Score the row on the code, not the count.** *"No revoke is refused `429` for a
+   revocation-specific budget"* is the property; a peer that refuses at its declared §4.10
+   per-author bound is conformant and should say so in the refusal. The discriminator already
+   exists — §4.10's refusal is about the **author's request rate**, and the withdrawn quota's
+   was about **the record store** — so the row can require that any `429` it sees cites the
+   former.
+2. **Or state a floor**, if the cohort wants one number: *"a peer's declared per-author bound
+   admits at least N records"*. That is a value in the core, which S-0 says it should not be —
+   so (1) is the one we would adopt.
+
+---
+
+## SA-PY-82 — the cache tier for an unresolvable revoke is defeasible by a third party, and S-7 is missing the sentence S-9 has
+
+**Status:** 🔴 **Open — filed 2026-10-09 while building revision 9. A fail-open with a cheap
+path, found by driving arch's own §15.4 risk rather than reasoning about it. Closed locally
+(`entity_core.capability.revocation.is_revoked` → `Peer.promote_cached_marker`) and the local
+fix is what we propose.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 9, S-7 *Every revocation record lives as long as
+what it cancels* (the cached arm) · S-7 *A revocation is never refused for want of a budget*
+· S-9's third tier (*"bound if the key gains authority while cached"*) · §15.4.
+
+### The asymmetry that is the tell
+
+Revision 9 gives **both** bounded caches a tier-3 arm, and only one of them a promotion rule.
+
+**S-9, for a key revocation:**
+
+> *"**Otherwise** — a key this peer holds nothing from: the revocation is held in a bounded
+> cache of declared size, consulted wherever the subtree is, **and bound if the key gains
+> authority while cached**."*
+
+**S-7, for a marker:**
+
+> *"A revoke whose target this peer cannot resolve to a chain rooted here is held in a bounded
+> cache of declared size, consulted wherever the marker subtree is, and answered `200` with
+> `cached: true` … and the revoker's remedy is to present the chain."*
+
+No promotion sentence. S-9 got one; S-7 did not.
+
+### Why the missing sentence is a fail-open
+
+The cache tier is keyed on **the revoker's** view of the target, and the holder's view is
+different — a holder presents the whole chain, because that is how it gets authorized at all.
+So **a token can be unresolvable at revoke time and fully resolvable at use time**, and the
+record that cancels it then sits in an evictable LRU while the authority it cancels is live.
+
+Now add the other rule revision 9 upholds, correctly: *"A revocation is **never refused** for
+want of a budget."* Then any authenticated identity holding nothing but the floor can:
+
+1. send `declared_size` revokes of hashes that resolve to nothing — each one well-formed, each
+   one answered `200 cached: true`, none refused, because refusing is the fail-open direction;
+2. evict the operator's genuine cached record;
+3. and the holder then presents its chain, nothing names it, and **the revoked authority is
+   honoured again.**
+
+Arch named the cache tier as *"where revision 9 could be wrong"* (§15.4) and described the
+exposure as *"an operator tool … gets `cached: true`, **which is honest**."* It is not merely
+honest. It is **defeasible by a third party who holds nothing**, and the two rules that make
+it so were landed in the same revision.
+
+go's R9-6 is the same tier from the other side — go's check set had to start carrying the
+token because a hash-only revoke got cached — and go judged the tier acceptable on that
+evidence. We think the flood is the case that changes the judgement, and it is not reachable
+from R9-6's instance.
+
+### Why no local suite would find it
+
+The vector needs three parties' views to disagree: a revoker that holds only a hash, a holder
+that holds the chain, and a flooder that holds neither. Every one of our 5,448 local rows
+constructs one party. We found it by **building §15.4's risk and then asking who else can
+reach the cache** — which is the Audit Doctrine's A1 applied to a design rather than a value.
+
+### What we did, and it is the proposed edit
+
+`is_revoked` promotes a cached record to a bound marker **the moment the walk resolves the
+link it names**. The chain resolving *is* the proof the record's lifetime is knowable, so the
+record stops needing to be evictable; the `expires_at` is computed from that chain, so a
+promoted record is indistinguishable from one bound at revoke time. It costs nothing: the walk
+already has the chain, and the promotion runs only on a cache hit.
+
+Driven end to end — revoke by bare hash → `cached: true`; use the token → refused **and**
+promoted; then flood past the declared size → the record survives and the link stays refused
+(`tests/integration/test_s7_durable_write_bound.py::test_a_cached_record_is_promoted_when_its_targets_chain_resolves`,
+mutation-checked).
+
+### What upstream could rule
+
+1. **Give S-7 the sentence S-9 has**, with the better trigger: *"A cached record is bound when
+   its target's chain is next resolved here, with the `expires_at` that chain gives it."* One
+   sentence, no new mechanism, and it closes the flood completely — the attacker cannot keep a
+   token both unresolvable and usable.
+2. **And say the tiers are symmetric**, because the asymmetry is what hid this: both caches
+   hold records whose lifetime is not *yet* knowable, and in both cases the thing that makes it
+   knowable is an event the peer sees.
+3. We would also accept **a per-revoker share of the cache**, but it is strictly worse: it
+   bounds the flood's reach rather than removing the window, and it reintroduces exactly the
+   per-party accounting revision 9 withdrew.
+
 ---
 
 ## SA-PY-81 — R-1 makes AUTHZ-GRANTEE-1's 401 collide with S-7's 403, and only one of the two is normative
 
-**Status:** 🟡 **Open — filed 2026-10-08. A landed vector and a revision's prose want
-different codes for the same request, and the collision became ordinary under R-1.**
+**Status:** 🟢 **RULED AND BUILT — 2026-10-09, revision 8 R-i, in our favour.** *"The leaf
+grantee is matched by hash **before** it is resolved. Mismatch → `403 capability_denied`; `401
+unresolvable_grantee` only for an absent, zero or malformed grantee, or the author's own that
+does not resolve."* `AUTHZ-GRANTEE-1` is **re-read against it**, not kept.
+
+⭐ **Arch's reason is better than the symptom we filed.** We reported a code collision and
+held the landed vector, which was right. Arch's reason to move is that **under request scoping
+resolution-first made the status depend on what some other party happened to carry** — a
+chain presented without the grantee's identity is ordinary now, so the same refusal answered
+`401` or `403` according to an unrelated field. *"Resolving a grantee that is about to be
+refused for not being the author is work with no verdict in it."*
+
+**Built** in `protocol/auth.py`, and the vector is **split in two rather than flipped**,
+because it had been asserting one code for two questions
+(`tests/integration/test_authz_error_codes_v7_71.py`). One thing the ruling's wording made us
+add that our own reading had missed: *absent, **zero** or not well-formed* is three cases, and
+a **zero** hash is well-formed — right length, right format byte — so it reached the author
+comparison and was refused as a mismatch. There is now an explicit well-formedness predicate
+(`_is_well_formed_hash`) and a zero check in front of the match.
 
 **Sections:** landed §5.2 / PR-3 (AUTHZ-GRANTEE-1, *"grantee RESOLUTION precedes
 grantee/author matching"*) · proposal `POST-0.8.3.25` rev 5/6, S-7 *What a constituent may
@@ -80,8 +373,21 @@ We would adopt (1) same-hour.
 
 ## SA-PY-80 — "a root this peer bound by an act of its operator" and rev 6 #4's definition of *bound* disagree, so an authorized tree writer can make anyone operator-chosen
 
-**Status:** 🔴 **Open — filed 2026-10-08 while building revision 7's durable-write bound.
-A privilege escalation with a concrete path, from two sentences that are each fine alone.**
+**Status:** 🟢 **RULED 2026-10-08/09 and the escalation is GONE — not narrowed, deleted.**
+Revision 8 ruled *"**no act**: the kind is replaced by what the root grants"* (R-d), weighing
+both options we offered and taking neither verbatim. Revision 9 then **withdrew chosen-ness
+entirely**, with the quota it existed to charge, so every bullet in *The escalation,
+concretely* below is unreachable: there is no payer, no retention tier keyed on chosen-ness,
+and the clock seam's rule (K-35) is now a lookup by key under the current configuration with
+no provenance limb at all.
+
+⭐ **This is the most useful outcome a filing of ours has had, and the credit is not ours.**
+We proposed the two smallest edits that would close the hole. go asked the question that
+actually closed it — *"is a quota the bound at all"* (F-6) — and the answer was no. Our
+`chain_payer` is deleted; what is left is
+`record_lifetime.chain_root_named_by_configuration`, read **only** by K-35's seam rule, with
+a test that fails if a provenance limb comes back
+(`tests/unit/test_rev9_lifetime_replaces_the_quota.py::test_the_seam_predicate_reads_configuration_and_not_provenance`).
 
 **Sections:** proposal `POST-0.8.3.25` rev 7, S-7 *The durable-write bound* (*"a party the
 operator chose"*, second kind) · rev 6 #4, S-9 (*"a stored capability link"*).
@@ -157,9 +463,16 @@ We would adopt (2) same-hour and (1)'s collapse same-day.
 
 ## SA-PY-79 — §6.5's "both routes produce identical post-state" cannot survive R-1, because a handler's authorized effect is now part of the post-state
 
-**Status:** 🟡 **Open — filed 2026-10-08 while building revision 7's R-1. A sentence the
-revision keeps and its own fix contradicts; routed because a cohort byte-comparison rests on
-it.**
+**Status:** 🟢 **RULED 2026-10-09 (revision 9), and the sentence survives because the thing
+that contradicted it was withdrawn.** Our sentence on post-state was taken at revision 8
+(R-c) — *"the operation's own effect, not ingestion, and not charged"* — and revision 9 then
+removed durable ingestion altogether: *"The landed sentence 'Both routes produce identical
+post-state' holds: **carriage writes nothing by either route**."*
+
+⭐ **The filing was right and the fix was not ours to propose.** We asked for the sentence to
+be qualified; arch made it true instead, by deleting the write that made the two routes
+differ. Worth remembering as the shape: *"this sentence is now false"* is a complete filing,
+and the useful answer may be to change the mechanism rather than the sentence.
 
 **Sections:** proposal `POST-0.8.3.25` rev 7, S-10's edit to §6.5 (*Envelope.included
 signature ingestion*) · landed §6.5 (*"Both routes produce identical post-state"*) ·

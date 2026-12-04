@@ -10,6 +10,36 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⭐⭐⭐ **PINNING A TYPE'S HASH FORMAT IN ITS CONSTRUCTOR FUNCTION PINS ONE ROUTE. THE PIN
+  BELONGS IN THE ENTITY, OR THE OTHER ROUTES HASH UNDER THE PROCESS DEFAULT AND NOBODY
+  NOTICES UNTIL THE DEFAULT IS NOT THE FLOOR.**
+  *2026-10-09, §4.5a item 1a. **This was the SHA-384 gate's red, and go called it without
+  reading our tree.** Enforcement point: `Entity.__post_init__` pins `system/peer` to
+  `ALG_ECFV1_SHA256`, with
+  `tests/unit/test_v7_77_identity_floor.py::test_every_construction_path_for_a_system_peer_is_pinned`.*
+  §4.5a 1a pins a `system/peer`'s content hash to ECFv1-SHA-256 **unconditionally** — the one
+  exception to §1.2's home-format rule. `create_peer_entity` pinned it and **every other route
+  did not**: `Entity(type="system/peer", …)` and `Entity.from_dict({...})` leave
+  `hash_algorithm` as `None`, which resolves to the **process-global default**. On a SHA-384
+  home that is a 49-byte hash for an entity the spec fixes at 33.
+  Those routes are not exotic. They are how an identity arrives from an envelope's `included`
+  and gets **keyed in the index a carried peer revocation is looked up in**, and how a
+  withdrawal's `{signer}` path segment is computed. The measured symptoms were exactly those
+  two: **three carried peer revocations not enforced, four withdrawal records naming a
+  different hash for the constituent.**
+  ⭐ **We had a test file for this exact rule and it guarded one route.** It read item 4's
+  warning — *"two derivation functions"* — as being about a second **function**. It is also
+  about a second **route**. **A pin tested through its own constructor tests the constructor.**
+  ⚠ **And the pin must not be in `compute_hash`.** §1.8 trusts a received entity's hash
+  verbatim; a pin that recomputed would break byte fidelity against every sibling. Constructor
+  for what we author, untouched for what we receive — there is a row for each.
+  ⛔ **Arch proposed a RULE for this at revision 8 (which format a local party index uses) and
+  withdrew it at revision 9 as its own error** (F-1), because landed §4.5a 1a already decided
+  it and the rule *"would have made the very miss it was written to close."* **The rule was
+  never the problem; our code path was.** When a spec gap and a local defect have the same
+  symptom, search the landed text for the subject before proposing text.
+
+
 - ⭐⭐ **AND `cbor2` ALSO *ACCEPTS* BYTES THAT ARE NOT WELL-FORMED, SO IT IS AN ORACLE IN
   NEITHER DIRECTION.**
   *2026-10-05, post-`0.8.3.24` X-9 / C-18. Enforcement point:

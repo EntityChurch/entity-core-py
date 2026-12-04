@@ -10,6 +10,71 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐⭐ **A BOUNDED CACHE WHOSE ENTRY CONDITION IS ONE PARTY'S VIEW, AND WHOSE EVICTION ANY
+  OTHER PARTY CAN DRIVE, IS A FAIL-OPEN WHATEVER THE CACHE IS FOR.**
+  *2026-10-09, core post-`0.8.3.25` rev 9 S-7, filed as `SA-PY-82`. Enforcement point:
+  `Peer.promote_cached_marker`, called from `capability/revocation.py::is_revoked`, driven by
+  `tests/integration/test_s7_durable_write_bound.py::test_a_cached_record_is_promoted_when_
+  its_targets_chain_resolves` (mutation-checked).*
+  Revision 9 holds a revoke whose target **the revoker** cannot resolve to a chain rooted here
+  in a bounded LRU, answered `200 cached: true`. **The holder's view is not the revoker's**: a
+  holder presents the whole chain, because that is how it gets authorized. So a token is
+  unresolvable at revoke time and resolvable at use time, and the record that cancels it is
+  evictable while the authority is live. Add the rule the same revision upholds — *"a
+  revocation is **never refused** for want of a budget"* — and any floor-only identity sends
+  `declared_size` revokes of hashes that resolve to nothing, evicts the operator's genuine
+  record, and the revoked token **is honoured again**.
+  ⭐ **The tell was an asymmetry between two sections, not a symptom.** S-9's cache has a
+  promotion rule (*"bound if the key gains authority while cached"*); S-7's does not. Two
+  caches, one sentence, and the missing one is the hole. **When a design has two instances of
+  the same structure, diff them** — the rule that appears once is either redundant there or
+  missing here.
+  ⚠ Arch had flagged this very tier as *"where revision 9 could be wrong"* and read the
+  exposure as *"honest"*. It is honest about what the **revoker** gets; it is silent about
+  what a **third party** can do to it. go reached the same tier from its own side (R9-6) and
+  judged it acceptable on an instance where no third party appears.
+
+- ⭐⭐ **AN IDEMPOTENT MINT PLUS CONTENT ADDRESSING PLUS A MILLISECOND STAMP MEANS A FRESH
+  TOKEN CAN BE BORN REVOKED — AND REUSE CAN HAND BACK ONE THAT ALREADY IS.**
+  *2026-10-09, core rev 9 (go's trap T-2 / its unruled R9-3). Enforcement point:
+  `handlers/connect.py::_handshake_token_is_reusable` and `_mint_unrevoked`, with four rows in
+  `tests/unit/test_rev9_lifetime_replaces_the_quota.py`.*
+  Landed R3a says two handshakes resolve to the same token. Revision 9 then asks a holder to
+  **revoke its own handshake token** (K-23). Three things go wrong at once: reuse hands back a
+  revoked token; reuse hands back one with almost no life left, so reconnecting stops being a
+  way to stay authorized; and reuse hands back one minted under a clock since set back, which
+  is not-yet-valid on the clock we judge it on. Below all three: a **fresh** mint in the same
+  millisecond has identical bytes — `{grants, granter, grantee, created_at, expires_at}` — so
+  identical hash, so **the marker that revoked the old one names the new one**.
+  ⭐ **We step `created_at` BACKWARD where go steps forward**, and the reason is worth keeping:
+  forward can mint a token that is *not yet valid* (`created_at = F + 1` fails S-8's *started*
+  test), and only the declared skew saves it. Backward is strictly in the past. The value is
+  local policy, so the divergence is unobservable — **a better local choice that no probe can
+  see is still worth routing**, because the other seat's reasoning is what you are correcting.
+
+- ⭐ **A STATUS CODE THAT DEPENDS ON WHETHER AN UNRELATED PARTY'S IDENTITY WAS CARRIED IS A
+  BUG EVEN WHEN BOTH CODES ARE DEFENSIBLE.**
+  *2026-10-09, rev 8 R-i — our `SA-PY-81`, ruled in our favour. Enforcement point:
+  `protocol/auth.py` (match before resolve) + the split vector in
+  `tests/integration/test_authz_error_codes_v7_71.py`.*
+  We filed this as a **code collision** between a landed vector (resolution precedes matching
+  → `401`) and S-7's prose (`403`), and held the landed one. Arch's reason to move was one we
+  had not made: under request scoping, resolution-first made the code depend on **what some
+  other party happened to carry**, so the same refusal answered `401` or `403` by the contents
+  of an irrelevant field. *"Resolving a grantee that is about to be refused for not being the
+  author is work with no verdict in it."*
+  ⚠ **And the ruling's wording caught something our own reading had missed.** *"Absent, zero
+  or not a well-formed hash"* is **three** cases, and a **zero** hash is *well-formed* — right
+  length, right format byte — so it sailed past a well-formedness check and was refused as a
+  mismatch. Two predicates were needed, not one: `_is_well_formed_hash` **and** a zero test.
+  **When a ruling enumerates cases, build the enumeration, not your paraphrase of it.**
+
+- ⛔ **RETIRED 2026-10-09 — the quota these next two entries are about is WITHDRAWN** (rev 9,
+  §15.1), with `charged_to`, the chosen set, and every rule conditioned on them. They are kept
+  for the two lessons that outlived the mechanism: **a charge is a write, so it obeys the
+  same read-durable-state-first rule**, and **a bound nobody designed whole grows one patch per
+  revision**. Neither is about quotas.
+
 - ⭐⭐ **A QUOTA CHARGED PER THING CARRIED, NOT PER THING WRITTEN, EXHAUSTS ITSELF ON THE
   ENTITIES EVERY REQUEST RE-CARRIES — AND THE SYMPTOM IS FOUR REVOCATION ROWS RED.**
   *2026-10-08, core post-0.8.3.25 rev 7 R-1. Enforcement point: the slot read in

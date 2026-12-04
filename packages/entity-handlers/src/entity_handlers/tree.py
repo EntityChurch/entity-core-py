@@ -969,9 +969,14 @@ async def _handle_diff(
     if not base_hash or not target_hash:
         return _error_response(400, "invalid_request", "Both base and target hashes required")
 
-    # Get snapshots from content store
-    base_entity = ctx.emit_pathway.content_store.get(base_hash)
-    target_entity = ctx.emit_pathway.content_store.get(target_hash)
+    # S-10 rev 8/9: the two snapshots are hashes **the caller supplied**, so
+    # they resolve through the request's view and then the store. A
+    # store-only read answers `404 snapshot_not_found` for a snapshot
+    # sitting in the very request that asked, because carriage persists
+    # nothing (rev 9) — eight `tree_operations.diff_*` rows, all cascading
+    # from one.
+    base_entity = ctx.resolve_carried(base_hash)
+    target_entity = ctx.resolve_carried(target_hash)
 
     if base_entity is None:
         return _error_response(404, "snapshot_not_found", "Base snapshot not found")
@@ -1134,7 +1139,8 @@ async def _handle_merge(
         return _error_response(400, "invalid_strategy", f"Strategy must be one of: {valid_strategies}")
 
     # Get source snapshot
-    snapshot = ctx.emit_pathway.content_store.get(source_hash)
+    # S-10 rev 8/9: a caller-supplied hash, so the request's view counts.
+    snapshot = ctx.resolve_carried(source_hash)
     if snapshot is None:
         return _error_response(404, "snapshot_not_found", "Source snapshot not found")
     if snapshot.type != "system/tree/snapshot":

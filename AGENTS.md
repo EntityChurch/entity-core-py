@@ -130,10 +130,14 @@ make check     # lint + test — the green gate
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-10-08: `5422 passed, 58 skipped in 124.75s`.**
-A cold run adds the image build. 5,480 tests are collected; **the 58 skips are `tests/interop/`
+**Measured on a warm image, 2026-10-09: `5442 passed, 58 skipped in 133.95s`.**
+A cold run adds the image build. 5,500 tests are collected; **the 58 skips are `tests/interop/`
 with no sibling peer running** — that is the expected state for a plain `make test`, and it is
 the one place a skip here is not a failure.
+
+⚠ **A local `uv run pytest` reports a different pair** (`5449 passed, 51 skipped`), and neither
+is wrong: seven `tests/interop/` rows find a peer on this host and run, which the container
+cannot reach. **Cite the container number — `make test` is the gate.**
 
 ⚠ **It goes stale silently** — it read `4758 @ 2026-09-17` while the suite grew by 664 tests.
 Re-measure in the same session as anything that adds tests.

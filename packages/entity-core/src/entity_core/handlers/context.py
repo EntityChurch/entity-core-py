@@ -161,33 +161,43 @@ class HandlerContext:
     # to *"which case is this"*, and the authorizer's is the one that chose
     # the code.
     case_b_kind: str | None = None
-    #: S-7 (rev 5): the chain's root grantee — who the durable write is
-    #: charged against. **Not the revoker**: one holder of a delegable
-    #: capability can mint links to fresh keys offline without limit, so a
-    #: per-revoker quota bounds nothing.
+    #: S-7: the chain's root grantee, as case (b) resolved it.
     case_b_root_grantee: bytes | None = None
-    #: S-7 (rev 6/7): whose quota this write counts against and whose
-    #: ``charged_to`` the record carries. A **marker** charges the chain's
-    #: root grantee; a **withdrawal** charges the withdrawing constituent,
-    #: always — the withdrawer never picks its payer (rev 7 R-4).
-    case_b_charged_to: bytes | None = None
-    #: S-7's durable-write bound (rev 7): is this chain rooted at a party the
-    #: **operator chose**? ``False`` means *floor-minted* — the floor and the
-    #: `default` entry name no one — and **no durable write is made**: a
-    #: case-(b) revoke is held in :attr:`marker_cache` and answered `200`
+    #: S-7 (rev 9): was this revoke's **lifetime** established here? A
+    #: record is bound in the grow-only subtree only when it is: the
+    #: target's chain verifies to this peer by signature and root — case (b)
+    #: always presents it, case (a) presents it or the store holds it — or
+    #: this peer authored the revoke. Otherwise the record's lifetime is
+    #: unknown, and a record of unknown lifetime is a record that never
+    #: expires, so it is held in :attr:`marker_cache` and answered `200`
     #: with ``cached: true``.
     #:
-    #: ⚠ It is a **separate field from `case_b_charged_to`**, deliberately. A
-    #: handler that inferred *"not chosen"* from *"no payer"* would also treat
-    #: an unresolvable chain as floor-rooted, and those two need different
-    #: answers.
-    case_b_chosen: bool = False
-    #: S-7's bounded `MarkerCache` (rev 7 R-2) — where a floor-rooted chain's
-    #: case-(b) revokes are held. The same object the dispatcher reads through
-    #: `is_revoked`, so a cached revoke refuses the link it cancels.
+    #: ⛔ **This replaced `case_b_chosen` and `case_b_charged_to`**, and the
+    #: replacement is the whole of revision 9's move: the question stopped
+    #: being *"who is paying for this record"* and became *"when does this
+    #: record die."* The first needed a set of parties the operator chose,
+    #: which leaked four ways (our `SA-PY-80`, go's F-2…F-4); the second is
+    #: a property of the chain in front of us.
+    #: ⚠ **Defaults to True, and the default is the safe direction here.**
+    #: A context built without a dispatcher behind it — an internal
+    #: sub-dispatch, `EXTENSION-ROLE`'s unassign, the identity cascade — is
+    #: **this peer acting on its own decision**, which S-7 binds
+    #: unconditionally. Defaulting to `False` would send those records to an
+    #: evictable cache, and *"refusing to record a revocation keeps the
+    #: revoked authority alive: it is the fail-open direction."* The
+    #: dispatcher sets this explicitly for every request that arrives from a
+    #: wire, so the default is only ever read where there is no counterparty.
+    revoke_lifetime_known: bool = True
+    #: The resolved chain of the revoke's target, leaf first, every link
+    #: rehashed — ``None`` when it does not resolve. Carried beside the
+    #: verdict because the marker's `expires_at` is **this chain's
+    #: earliest** (S-7) and resolving it a second time is how the two
+    #: answers drift apart.
+    revoke_target_chain: list[dict[str, Any]] | None = None
+    #: S-7's bounded marker cache — where a revoke of unknown lifetime is
+    #: held. The same object the dispatcher reads through `is_revoked`, so a
+    #: cached revoke still refuses the link it cancels.
     marker_cache: Any = None
-    #: S-7's :class:`~entity_core.capability.durable_write.QuotaLedger`.
-    durable_write_quota: Any = None
     # PROPOSAL-CONTINUATION-STANDING-MODEL §3 (arch ruling 2026-07-18, MUST) —
     # the explicit reactive-trigger marker. Set True by a *delivery mechanism*
     # (the inbox route, a subscription poke) on the ONE advance it initiates as
@@ -554,6 +564,66 @@ class HandlerContext:
         if self.serve_bound_grants is None:
             return self.handler_grant
         return {"grants": self.serve_bound_grants}
+
+    def resolve_carried(self, content_hash: Any) -> Any:
+        """Resolve a hash **the caller supplied** — request view, then store.
+
+        > *"Every consumer resolves a request's entities through the request's
+        > view `[MUST]`. The view (`ctx`) holds `included` by verified content
+        > hash **beside** the store. A resolution that fails there is a
+        > refusal, never a fallback."* (S-10, rev 8)
+
+        ⛔ **This is the method whose absence revision 9 turned into four
+        failing categories**, and the shape is worth naming because it is the
+        second time this seam has bitten in opposite directions.
+
+        Until revision 9, every entity any caller carried was written to the
+        content store by ingestion, so a handler that read
+        `content_store.get(a_hash_from_params)` found it. Revision 9 persists
+        nothing that is merely carried — so those reads return `None`, and
+        `tree:diff` answered `404 snapshot_not_found` for snapshots sitting
+        in the very request that asked, `subscribe` answered `400
+        deliver_token not found`, and the liveness category went with it.
+        **Fail-closed, and invisible to a local suite** that builds handler
+        contexts directly.
+
+        ⚠ **The mirror of the same removal failed OPEN last round**: a
+        granter that stopped resolving fell back to *this* peer, so a bare
+        `*` on a foreign-granted capability authorized our whole namespace
+        (go's `-08-a` §4.2). Same sentence, two directions, and the only
+        reliable way to find either was a cross-implementation run.
+
+        **Use this for a hash that arrived in `params`, a `resource` target,
+        or any other caller-supplied field.** Do **not** use it to decide
+        what this peer has already committed to — a question about durable
+        state answered through the request's view reads the request's own
+        request-scoped entities as committed, which is go's trap and cost
+        them a run.
+        """
+        if not isinstance(content_hash, (bytes, bytearray)) or not content_hash:
+            return None
+        key = bytes(content_hash)
+
+        stored = self.emit_pathway.content_store.get(key)
+        if stored is not None:
+            return stored
+
+        carried = self.included.get(key)
+        if not isinstance(carried, dict):
+            return None
+        from entity_core.protocol.entity import Entity
+
+        try:
+            # §1.8: the wire form carries its validated hash, and it is
+            # trusted verbatim. `from_dict` would recompute it under the
+            # process default and silently produce a different identity for
+            # the same bytes on a non-floor home format.
+            if "content_hash" in carried:
+                entity, _h = Entity.from_wire_dict(carried)
+                return entity
+            return Entity.from_dict(carried)
+        except (KeyError, TypeError, ValueError):
+            return None
 
     def check_caller_permission(
         self,

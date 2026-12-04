@@ -27,6 +27,7 @@ from entity_core.protocol.auth import (
     create_identity_entity,
     create_peer_entity,
 )
+from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     ALG_ECFV1_SHA384,
@@ -106,3 +107,83 @@ def test_identity_constructor_takes_no_format_parameter():
     kp = Keypair.generate()
     with pytest.raises(TypeError):
         create_identity_entity(kp, algorithm=ALG_ECFV1_SHA384)  # type: ignore[call-arg]
+
+
+# ---------------------------------------------------------------------------
+# The path this file did NOT guard, and it was the SHA-384 gate's red
+# ---------------------------------------------------------------------------
+
+
+def test_every_construction_path_for_a_system_peer_is_pinned():
+    """⛔ **`create_peer_entity` was pinned and every other path was not.**
+
+    This file guarded *the constructor* and read item 4's warning — *two
+    derivation functions* — as being about a second **function**. It was
+    also about a second **route**: `Entity(type="system/peer", …)` and
+    `Entity.from_dict({"type": "system/peer", …})` leave `hash_algorithm`
+    unset, which resolves to the **process-global default**, and on a
+    SHA-384 home that is a 49-byte hash for an entity the spec pins at 33.
+
+    Those routes are not exotic. They are how an identity arrives from an
+    envelope's `included` and gets **keyed in the index a carried peer
+    revocation is looked up in**, and how a withdrawal's `{signer}` path
+    segment is computed. The measured symptoms were exactly those two: three
+    carried peer revocations not enforced, and four withdrawal records naming
+    a different hash for the constituent.
+
+    go called it without reading our tree (`-08-g` §4: *"check whether any
+    `system/peer` you author or look up is hashed under your home
+    format"*), and arch withdrew revision 8's local-format rule as its own
+    error because landed §4.5a 1a already decided it. **The rule was never
+    the problem; this code path was.**
+
+    The pin now lives in `Entity.__post_init__`, so a route added later is
+    pinned without anyone remembering to pin it.
+    """
+    kp = Keypair.generate()
+    pinned = create_identity_entity(kp).compute_hash()
+    peer_dict = create_peer_entity(
+        kp.public_key_bytes(), kp.key_type,
+    ).to_dict(include_hash=False)
+
+    with _home_format(ALG_ECFV1_SHA384):
+        assert get_default_hash_algorithm() == ALG_ECFV1_SHA384
+
+        direct = Entity(type="system/peer", data=dict(peer_dict["data"]))
+        from_dict = Entity.from_dict(peer_dict)
+
+        for label, entity in (("Entity(...)", direct), ("from_dict", from_dict)):
+            h = entity.compute_hash()
+            assert h[0] == ALG_ECFV1_SHA256, (
+                f"{label} authored a `system/peer` under the home format; "
+                "§4.5a item 1a pins it to 0x00 unconditionally"
+            )
+            assert len(h) == 33, f"{label}: {len(h)} bytes"
+            assert h == pinned, (
+                f"{label} and the constructor disagree about one identity's "
+                "hash — which is item 4's 'two derivation functions' exactly"
+            )
+
+
+def test_a_carried_content_hash_is_still_trusted_verbatim():
+    """§1.8 wins over the pin, and that is not a conflict.
+
+    *"On receipt, validate the hash … and then **trust it: MUST NOT
+    recompute**."* The pin decides what **we author**; a received entity's
+    hash is whatever the framing layer validated, and a peer that
+    re-derived it under its own rule would break byte fidelity against
+    every sibling. So `from_wire_dict` must be untouched by the pin — and
+    this row is here because a pin written in `compute_hash` instead of the
+    constructor would have broken it silently.
+    """
+    kp = Keypair.generate()
+    wire = create_peer_entity(kp.public_key_bytes(), kp.key_type).to_dict()
+    # A hash the entity's bytes do not produce: if it is recomputed, this
+    # fails. Validation is the framing layer's job, not this constructor's.
+    claimed = bytes([ALG_ECFV1_SHA384]) + bytes(range(48))
+    wire["content_hash"] = claimed
+
+    with _home_format(ALG_ECFV1_SHA384):
+        entity, carried = Entity.from_wire_dict(wire)
+    assert carried == claimed
+    assert entity.compute_hash() == claimed

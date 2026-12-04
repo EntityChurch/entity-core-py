@@ -165,22 +165,42 @@ async def test_tampered_signature_is_authentication_failed(peer) -> None:
     assert result.error_code == "authentication_failed", result.error
 
 
-# --- Class B-Python-1: unresolvable grantee wins over grantee-mismatch (→ 401) ---
+# --- AUTHZ-GRANTEE-1, re-read against rev 8's R-i ----------------------------
+#
+# ⭐ **The vector flipped, and it flipped on OUR filing.** `SA-PY-81` reported
+# that S-7's prose named `403 capability_denied` for a refusal this vector
+# pinned at `401 unresolvable_grantee`, and that two rules collided with only
+# one of them normative. Arch ruled R-i in our favour: *"the leaf grantee is
+# matched by hash **before** it is resolved. Mismatch → `403
+# capability_denied`; `401 unresolvable_grantee` only for an absent, zero or
+# malformed grantee, or the author's own that does not resolve."*
+#
+# So the vector is not deleted, it is **split**: it was asserting one code
+# for two different questions. The arch reasoning is what the split records
+# — under request scoping, resolution-first made the status depend on whether
+# some other party's identity happened to be carried.
+
 
 @pytest.mark.asyncio
-async def test_unresolvable_grantee_is_401_not_403(peer) -> None:
-    """A leaf cap whose grantee resolves to nothing surfaces
-    unresolvable_grantee, NOT the generic 403 grantee/author mismatch."""
+async def test_a_grantee_that_is_not_the_author_is_403_without_resolution(
+    peer,
+) -> None:
+    """Well-formed, not the author → **403**, and nothing is resolved.
+
+    This is the arm that moved. The grantee below is a perfectly well-formed
+    hash that resolves to nothing, and that no longer decides the code:
+    *"resolving a grantee that is about to be refused for not being the
+    author is work with no verdict in it."*
+    """
     cap_dict, chain = await _mint_cap(peer, peer.keypair)
 
-    # Rewrite the cap's grantee to a fresh hash that resolves to nothing
-    # (33-byte ECFv1-SHA256 form: 0x00 format byte + non-zero digest).
+    # A fresh, well-formed, unresolvable hash (33-byte ECFv1-SHA256 form:
+    # 0x00 format byte + non-zero digest).
     bogus_grantee = bytes([0x00]) + bytes((0xC0 ^ i) & 0xFF for i in range(32))
     cap_entity = Entity(type=cap_dict["type"], data=dict(cap_dict["data"]))
     cap_entity.data["grantee"] = bogus_grantee
-    new_hash = cap_entity.compute_hash()
     cap_dict2 = cap_entity.to_dict()
-    cap_dict2["content_hash"] = new_hash
+    cap_dict2["content_hash"] = cap_entity.compute_hash()
 
     execute = Execute.create(
         uri=f"entity://{peer.keypair.peer_id}/app/anything",
@@ -190,7 +210,44 @@ async def test_unresolvable_grantee_is_401_not_403(peer) -> None:
         keypair=peer.keypair, execute=execute,
         capability_dict=cap_dict2, capability_chain=chain,
     )
-    envelope = auth.to_envelope()
-    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id)
+    result = verify_request_integrity(
+        auth.to_envelope(), local_peer_id=peer.peer_id,
+    )
     assert result.valid is False
-    assert result.error_code == "unresolvable_grantee", result.error
+    assert result.error_code == "capability_denied", result.error
+
+
+@pytest.mark.asyncio
+async def test_an_absent_or_malformed_grantee_is_still_401(peer) -> None:
+    """Absent, zero, or not a well-formed hash → **401**, as it always was.
+
+    Nothing to compare against the author, so the fault really is in the
+    chain and `unresolvable_grantee` is the honest code. This half of the
+    vector did not move.
+    """
+    cap_dict, chain = await _mint_cap(peer, peer.keypair)
+
+    for broken in (None, bytes(33), b"\x00\x01\x02"):
+        cap_entity = Entity(type=cap_dict["type"], data=dict(cap_dict["data"]))
+        if broken is None:
+            cap_entity.data.pop("grantee", None)
+        else:
+            cap_entity.data["grantee"] = broken
+        cap_dict2 = cap_entity.to_dict()
+        cap_dict2["content_hash"] = cap_entity.compute_hash()
+
+        execute = Execute.create(
+            uri=f"entity://{peer.keypair.peer_id}/app/anything",
+            operation="get",
+        )
+        auth = create_authenticated_request(
+            keypair=peer.keypair, execute=execute,
+            capability_dict=cap_dict2, capability_chain=chain,
+        )
+        result = verify_request_integrity(
+            auth.to_envelope(), local_peer_id=peer.peer_id,
+        )
+        assert result.valid is False
+        assert result.error_code == "unresolvable_grantee", (
+            f"grantee={broken!r}: {result.error}"
+        )

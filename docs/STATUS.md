@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-08 · public: v0.8.0 (master)_
+_Updated: 2026-10-09 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-08 at `5422 passed, 58 skipped in 124.75s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
+measured 2026-10-09 at `5442 passed, 58 skipped in 133.95s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
 implementation and skip cleanly without one — and `v0.8.0` ("Genesis") is cut as the initial public research-preview release.
 The next release is **0.9.0** — this package set's own version, which since 0.9.0 is deliberately
 **not** the protocol version it implements (0.8.3); at Genesis the two coincided because the
@@ -49,85 +49,98 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 
 ## Where we left off
 
-> **py built revisions 6 and 7 of the post-`0.8.3.25` proposal, and the cohort gate is green
-> (2026-10-08).** Five commits, `36d3933`..`386b9c3`. The proposal is `entity-core-protocol`
-> `dev` @ `c030106`; relayed as go's `ROUTING-2026-10-08-b`.
+> **py built revision 9 (and revision 8's three sound items) on top of revisions 6 and 7, and
+> the cohort gate is green (2026-10-09).** The proposal is `entity-core-protocol` `dev` @
+> `18997ef`; arch's ruling is `ROUTING-2026-10-09-a`, relayed as go's `ROUTING-2026-10-09-b`.
 >
-> **THE CITABLE NUMBER IS A GATE THIS TIME, NOT A DELTA.**
-> `../entity-core-go/scripts/validate-complete.sh python`, check set at core-go `dev` @
-> `067ba3c`, ports `POLL_PORT=18451 PI_PORT=18401`:
+> **THE CITABLE NUMBER.** `../entity-core-go/scripts/validate-complete.sh python`, check set at
+> core-go `dev` @ `818aa6f`, ports `POLL_PORT=18451 PI_PORT=18401`:
 >
 > | | |
 > |---|---|
-> | pass 1 | **`1744 · 1725 P · 18 W · 0 F · 1 S`** |
+> | pass 1, SHA-256 | **`1753 · 1735 P · 17 W · 0 F · 1 S`** |
 > | `REAL_EXIT` | **0** |
 > | passes | 0, 0b, 1, 1b, 2, 3, 4 ran and exited 0 — **seven of nine**; 5 and 6 are go-only |
+> | SHA-384 | **2 F**, both `peer_issued` registry-resolve rows, **bisected** against `7e0edf9` with `ENTITY_PYTHON_DIR` — the same two rows fail there with the same message, so they are pre-existing and not revision 9's. The baseline's own total is **not citable**: the run reports `PARTIAL — 1 surface UNEXERCISED` |
 > | the one skip | the declared §3.3 total-handler row (0.8.2.8) — this peer registers a catch-all, so the 404 row is unconstructible |
 >
-> ⚠ **Quote it as "seven of nine passes ran and exited 0", never as all nine.** And the
-> number is of `386b9c3`: both runs were preceded by `make build`, because **the py peer runs
-> as a podman container** and a validator run after an edit otherwise measures the last build.
+> ⚠ **Quote it as "seven of nine passes ran and exited 0", never as all nine.**
 >
-> **All 22 of go's failures and both new warnings are closed; the warn count went 20 → 18 and
-> the two that went ARE attributed** (the `capability/revocation` and `capability/withdrawal`
-> census rows — `charged_to`, go's own type moving). Local suite **5418 passed**, ruff delta
-> −1.
+> ⛔ **And `make build` before a validator run is NOT what makes it measure current code** —
+> that sentence sat here for two rounds and is false. `peer-manager` builds the image itself
+> from `../entity-core-py`, reusing `:src-<HEAD>` on a clean tree and forcing `--no-cache` on a
+> dirty one, which is go's own staleness control. The cost of believing otherwise was a bisect
+> that measured the wrong commit and produced the expected answer:
+> `docs/agents/memory/PEERS-PORTS-AND-THE-VALIDATOR.md`. **A baseline is not a baseline until
+> it fails something the new code passes.**
 >
-> **What landed.** Revision 6: `audience` as a `system/hash` (`SA-PY-74`), the held group at
-> `system/capability/multi-granters/{hex}` (`SA-PY-78`), fail-closed **inside** a structured
-> constraint value (`SA-PY-75`), `charged_to` on the marker and the withdrawal (`SA-PY-77`),
-> the sequential discovery decision (`SA-PY-76`), private state, every reserved subtree
-> surviving a revision operation, `now`/`bound` on `system/protocol/error`. **All five of our
-> filings from the previous round were taken and all five are built.** Revision 7: R-1's
-> request-scoped signature ingestion, R-2's bounded marker cache, R-3's two declared seams,
-> R-4's always-the-constituent charge, G-1's total order, G-2, G-3's `revoke-result`, G-4,
-> G-6.
+> **All 12 of go's reds are closed, plus the py-only one.** Canonical gate `make test` **5442 passed, 58 skipped in 133.95s**; a local `uv run
+> pytest` is `5449 passed, 51 skipped` because seven interop rows find a peer on this host that
+> the container cannot reach. Ruff delta −1.
 >
-> ⛔ **THE FIRST GATE RUN AFTER A 5,418-GREEN LOCAL SUITE WAS 15 F, AND THREE OF THE FOUR
-> CAUSES WERE ORDERING OR ACCOUNTING RATHER THAN LOGIC.** A quota charged per signature
-> **carried** rather than per binding **written** — it empties itself on the entities every
-> request re-carries, and the symptom was four revocation rows answering `429`. *"Has this
-> peer signed the root"* read from durable state **only**, which is circular when the binding
-> is what the predicate gates. The threshold count used as case (b)'s signature check, which
-> refuses the pre-threshold withdrawal the later arm exists to serve. And **four scope checks
-> that also refused an expired capability**, which made every expiry a `capability_denied` and
-> hid the G-1 deferral we had just built. None of the four is reachable from a local suite.
+> ⭐ **THE SHA-384 GATE WENT FROM 45 FAILURES TO 2, AND THE CAUSE WAS ONE MISSING PIN.**
+> §4.5a 1a pins a `system/peer`'s hash to the floor unconditionally; `create_peer_entity`
+> pinned it and **every other construction route did not**, so on a SHA-384 home
+> `Entity.from_dict({"type": "system/peer", …})` produced a 49-byte hash for an entity the
+> spec fixes at 33 — which is how a carried identity gets keyed in the index a peer revocation
+> is looked up in, and how a withdrawal's `{signer}` segment is computed. go called it without
+> reading this tree; arch withdrew revision 8's rule about it as **its own error** (F-1),
+> because the landed text already decided the question. **The rule was never the problem.**
+> The pin now lives in `Entity.__post_init__`.
 >
-> ⛔ **AND R-1's BLAST RADIUS INCLUDED ONE FAIL-OPEN.** §PR-8 frames a presented capability's
-> bare `*` on **its granter's** namespace, resolved from the content store — so with nothing
-> stored a foreign granter stopped resolving, the frame fell back to this peer, and **a bare
-> `*` on a foreign-granted capability authorized our whole namespace.** Six sites needed the
-> request's view; that is the only one that failed open. Both the rows that caught it exist
-> because go found the same shape on the wire months ago.
+> **What landed.** The quota, `charged_to`, the chosen set and every rule conditioned on them
+> are **gone** — `capability/durable_write.py` deleted, `capability/record_lifetime.py` in its
+> place. Record lifetime (S-7) with the cached arm and `revoke-result`; expiring handshake and
+> reciprocal mints stamped by `F` with three reuse guards and a collision step (go's T-1, T-2);
+> S-9's three tiers with a party-config registration seam `ext/role` uses (go's R9-9) and a key
+> with a bound statement counted as authority (go's unruled R9-1); carriage persisting nothing
+> for every caller, with an operation binding the signatures it carries over what it binds
+> (K-34); and rev 8's held-group type, required `revoked_by`, and leaf-grantee-before-resolution
+> (our `SA-PY-81`, ruled in our favour).
 >
-> **Three filings, one of them an escalation.** `SA-PY-80` 🔴: rev 7's *"a root this peer
-> bound by an act of its **operator**"* and rev 6 #4's *"by its own act **or an authorized
-> caller's**"* disagree, so a caller with `tree:put` on `system/capability/grants/` can make
-> anyone operator-chosen — and reach `system/validate/clock`. `SA-PY-79`: §6.5's *"both routes
-> produce identical post-state"* cannot survive R-1. `SA-PY-81`: a landed vector and S-7's
-> prose want different codes, and we reverted the repair rather than redden
-> AUTHZ-GRANTEE-1.
+> ⛔ **WE FOUND A FAIL-OPEN IN REVISION 9 ITSELF — `SA-PY-82`, AND IT IS CLOSED HERE.** S-7
+> holds a revoke whose target *the revoker* cannot resolve in a **bounded LRU**. The holder's
+> view is not the revoker's — a holder presents the whole chain — so a token is unresolvable at
+> revoke time and usable at use time. A revoke is *"never refused for want of a budget"*, so
+> any floor identity sends `declared_size` junk revokes, evicts the operator's record, and **the
+> revoked authority is honoured again.** S-9's cache has a promotion sentence and S-7's has
+> none; **that asymmetry was the whole tell.** A cached record is now bound the moment the walk
+> resolves the link it names, with that chain's expiry.
 >
-> ⭐ **rust published their own revision-6/7 packet the same day and it is the most useful
-> thing a sibling has sent this seat.** They named the `threshold`-in-the-chain-predicate
-> shape and **bet on us having it** (we did), and they named the trap inside the fix for the
-> multi-granter deadlock: reading the request's `included` is an **escalation** unless it
-> verifies, and go's rows pass either way. Our fix verifies, and we could check that because
-> rust said what to check for. Six of their eight arch readings are now confirmed by a second
-> independent build.
+> ⛔ **AND THE FIRST ARMED RUN WAS 57 F WHERE GO'S MEASUREMENT OF US SAID 12.** Both numbers
+> are right: **a counterpart measures your last pushed tip, so the failures your own build
+> creates are invisible to it** — and they are the ones you most need. 45 new, **three real
+> defects**, 42 cascading: the dispatcher's `deliver_token`, the subscription handler's
+> `has()`/`get()` pair and its chain walk, and `tree:diff`'s two snapshots — all four reading a
+> **caller-supplied hash from the content store**, which carriage used to fill and no longer
+> does. `HandlerContext.resolve_carried` is the one answer. **This is the mirror of the
+> fail-open go found here last round, from the same sentence**: one rule, two directions, and
+> only a cross-impl run found either.
 >
-> ⛔ **STILL NOT BUILT, AND NAMED SO A GREEN GATE DOES NOT IMPLY OTHERWISE.** S-5's record
-> store, and therefore rev 6 #9's record bounds and any `stale_request` emission (the fields
-> are published and nothing writes them). K-21's discard, restart and crash-loop arms — the
-> clock seam's `F` is real and `discard` answers an honest `(0, R)`. §7.8's floor mechanism.
-> **And the SHA-384 gate was not re-measured this round**: 45 F at `a977b8f`, bisected
-> pre-existing, and rust now exits 0 on both formats, which makes us the outlier.
+> ⚠ **Read the first FAIL in each category before counting a validator result.** *"blocked:
+> depends on"* is not a finding, and 57 looked like a catastrophe.
 >
-> ⛔ **THE SESSION IS STILL NOT BUILT, AND THE BLOCKER IS UNCHANGED.** S-1 defines exactly one
-> mandatory suite and **no ML-KEM-768 is reachable from this stack**. Arch has now ruled
-> (`-08-a` §4.3) that a clean-room build is allowed and that *"a third independent
-> implementation strengthens the vector set"* — so the route is open and unstarted. Passes 5
-> and 6 remain NOT RUN against us.
+> **Four filings and one correction.** `SA-PY-82` 🔴 the floodable cache tier. `SA-PY-83`: the
+> `revocation_never_refused_for_budget` row pins **1,100**, a value that has to exceed a §4.10
+> bound S-0 just assigned to the operator. `SA-PY-84`: revision 9 makes S-7 depend on S-6 and
+> §5's build order puts S-6 last — `connect:renew` is unbuilt here, so reconnection is the only
+> remedy for an expired connection capability. `SA-PY-85`: S-0's literal test unseats three
+> rules revision 9 itself keeps as MUST, which is the evidence for the operator's rewording. And
+> one correction to go: stepping `created_at` **forward** on a revoked-hash collision can mint a
+> **not-yet-valid** token; we step back.
+>
+> ⛔ **ONE LIVE TWO-READING DIVERGENCE, AND IT IS GO'S CODE AGAINST GO'S OWN ASK.** S-7's *"the
+> local peer … has itself signed the root"*: go's peer accepts the signature from `included`
+> (both `multisig.withdrawal_*` rev-4 rows pass there), and go's **R9-8 asks arch for the
+> durable reading** — which is what we had, and why we were red. We matched go's behaviour and
+> routed the contradiction. Finding it exposed an inconsistency of our own: we had already
+> written the argument for the carried reading two modules over, for the same signature on the
+> same root. The limbs are now split deliberately — **the group is durable-only; the peer's own
+> signature is unforgeable, so the request counts.**
+>
+> `SA-PY-79`, `SA-PY-80` and `SA-PY-81` are all **ruled and closed**. `SA-PY-80`'s escalation is
+> not narrowed but **deleted**: we proposed the two smallest edits that would close it, and go
+> asked the question that actually closed it — *"is a quota the bound at all"*.
 
 ## Where we left off before that (2026-10-07)
 

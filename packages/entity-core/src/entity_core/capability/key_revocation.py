@@ -126,6 +126,17 @@ class RevokedKeyCache:
     def discard(self, peer_hash: bytes) -> dict[str, Any] | None:
         return self._entries.pop(peer_hash, None)
 
+    def keys(self) -> list[bytes]:
+        """The cached keys, as a **snapshot** (S-9, rev 9).
+
+        A list and not a view, because the one caller —
+        :meth:`Peer.promote_cached_key_revocations` through the authority
+        hook — binds entries while iterating, and binding discards them.
+        Iterating the live ``OrderedDict`` through that is a
+        ``RuntimeError`` on the first promotion.
+        """
+        return list(self._entries.keys())
+
     def __contains__(self, peer_hash: object) -> bool:
         return isinstance(peer_hash, bytes) and peer_hash in self._entries
 

@@ -260,26 +260,49 @@ def test_store_presence_is_not_authority():
             f"`{forbidden}` in the retention predicate: store presence is "
             "not authority — any caller can put its own key there"
         )
-    # And the three conditions that ARE authority are each present.
+    # ⛔ **And the store SCAN is forbidden too, as of rev 9.** Revision 6's
+    # second tier was *"a stored capability link"* naming the key, so the
+    # predicate walked every bound grant looking for one. That answers
+    # *"somebody once carried a link mentioning this key"* rather than
+    # *"this revocation cancels a chain of ours"*, and revision 8 removed
+    # the tier. The chain tier now reads the chain **this request
+    # presented** (`chain_links`), which is a parameter and not a scan.
+    assert "all_bindings()" not in body, (
+        "the retention predicate scans the tree for a link naming the key; "
+        "rev 8 removed that tier and rev 9 reads the request's own chain"
+    )
+
+    # And each surviving tier is present.
     #
-    # ⚠ **`policy_chosen`, not the path literal** (core rev 7). The policy
-    # limb used to be *"a path under `system/capability/policy/` exists"*,
-    # and revision 7 tightened it twice: the `default` entry **names no one**,
-    # and an entry whose `grants` are empty is a withdrawal of authority
-    # rather than a choice. Both now live in one predicate shared with S-7's
-    # durable-write bound, so the two cannot drift on what *chosen* means.
+    # ⚠ **`policy_names_key`, not the path literal.** The policy limb used to
+    # be *"a path under `system/capability/policy/` exists"*, and revision 7
+    # tightened it twice: the `default` entry **names no one**, and an entry
+    # whose `grants` are empty is a withdrawal of authority rather than a
+    # choice. (It was `policy_chosen` until rev 9 withdrew the word *chosen*;
+    # the lookup is the same one and S-9 still needs it.)
     #
-    # ⚠ **`chain_payer`** is the other tightening: a stored link that is
-    # **floor-minted** is S-9's third tier, not its second. Revision 6 let
-    # both tiers claim a key holding only a floor-minted link, so the answer
-    # depended on which was read first.
+    # ⚠ **`configuration_names_party`** is go's R9-9, and it is the fail-open
+    # this row now covers: S-9's configuration tier includes *"any entry an
+    # extension keys by a party, such as a role assignment"*, and a peer that
+    # reads only policy and deny caches a role holder's revocation — which
+    # hands the role back on eviction.
+    #
+    # ⚠ **`_key_has_bound_statements`** is go's R9-1, unruled: once S-10
+    # binds a statement a key signed, dropping that key's revocation lets the
+    # statement count again, so *"dropping it loses nothing a fresh identity
+    # could not already have"* stops being true.
     for required in (
-        "PEER_DENY_ROOT", "policy_chosen", "capability/grants/", "chain_payer",
+        "PEER_DENY_ROOT",
+        "policy_names_key",
+        "configuration_names_party",
+        "chain_links",
+        "_key_has_bound_statements",
     ):
         assert required in body, (
-            f"the retention predicate no longer reads `{required}`; S-9's "
-            "durable tier is an exact-match policy entry with non-empty "
-            "grants, a deny entry, or a stored link that is not floor-minted"
+            f"the retention predicate no longer reads `{required}`; S-9 rev 9's "
+            "tiers are configuration (policy, deny, held group, any "
+            "party-keyed extension entry), a chain rooted here that the "
+            "request presented, and otherwise the bounded cache"
         )
 
 

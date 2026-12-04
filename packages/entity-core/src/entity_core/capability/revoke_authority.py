@@ -66,6 +66,7 @@ __all__ = [
     "CaseBVerdict",
     "has_case_b_form",
     "resolve_and_rehash_chain",
+    "chain_verifies_here",
     "case_b_authority",
 ]
 
@@ -86,31 +87,22 @@ class CaseBVerdict:
       writing a marker there would kill a K-of-N grant that still has slack,
       which is the whole point of K-of-N.
 
-    ``root_grantee`` is who the durable write is charged against (rev 5): not
-    the revoker. One holder of a delegable capability can mint links to fresh
-    keys offline without limit, and each fresh key is a granter of its own
-    children — so a per-revoker quota bounds nothing. Every chain rooted here
-    starts with a link **this peer granted to a grantee it chose**.
+    ``root_grantee`` is the chain's root grantee, kept because a caller of
+    this predicate occasionally needs to name the party a chain is rooted at.
+
+    ⛔ **There is no ``charged_to`` and no payer any more** (rev 9). Revisions
+    5 to 8 charged every case-(b) write to a party — the chain's root grantee
+    for a marker, the withdrawing constituent for a withdrawal — against a
+    declared quota. The quota is withdrawn with the whole chosen set (§15.1),
+    and what bounds the store now is that **every record lives only as long
+    as what it cancels**. A field recording who paid for a record has nothing
+    left to answer.
     """
 
     authorized: bool
     kind: str | None = None
     root_grantee: bytes | None = None
     reason: str | None = None
-    #: Whose quota the durable write counts against, and whose `charged_to`
-    #: the record carries (S-7, rev 6 #5 / rev 7 R-4). For a **marker** that
-    #: is the chain's root grantee — when the operator chose it; for a
-    #: **withdrawal** it is the withdrawing constituent, **always**.
-    #:
-    #: ⛔ Revision 6 charged a withdrawal to the constituent only *"before
-    #: `threshold`"*, and revision 7 found that let the **withdrawer choose
-    #: its payer**: the count is over the signatures in its own `included`,
-    #: so it could omit them and pay, or include them and drain the root
-    #: grantee's quota until that grantee's own case-(b) revokes answered
-    #: `429`. And a count of `threshold` was never validity here anyway — M6
-    #: also needs this peer's signature — so *"after `threshold`"* did not
-    #: even mean the root conferred anything.
-    charged_to: bytes | None = None
 
 
 def has_case_b_form(execute_dict: dict[str, Any]) -> bool:
@@ -194,6 +186,121 @@ def resolve_and_rehash_chain(
         current = parent
 
 
+def chain_verifies_here(
+    links: list[dict[str, Any]],
+    *,
+    local_peer_id: str,
+    local_identity_hash: bytes | None,
+    lookup: Any,
+    entity_tree: Any,
+    content_store: Any,
+    included: Any = None,
+) -> bool:
+    """Does ``links`` verify to **this** peer by signature and root? (rev 9)
+
+    S-7's *"by signature and root"*, the same **three** checks case (b) runs,
+    extracted so that revision 9's record-lifetime rule can ask the question
+    for a **case-(a)** revoke too: *"case (a) presents the chain, or the store
+    holds it."*
+
+    1. every link's signature verifies against its `granter`;
+    2. each link's `granter` is its parent's `grantee`;
+    3. the root is rooted at this peer.
+
+    **Attenuation, caveats, expiry and revocation are deliberately absent**,
+    as they are in case (b): this answers *"is this a chain of ours, whose
+    lifetime we can therefore read"*, not *"would it authorize anything"*. A
+    chain that is expired, or already revoked, still has a knowable lifetime —
+    and refusing to bind its marker is the one outcome that keeps the
+    authority alive.
+
+    .. rubric:: Why the signature lookup is `_verify_signer_signature`
+
+    Case (b) verifies against the envelope's own ``find_signature_by_signer``,
+    because a case-(b) chain is always presented. A case-(a) target may
+    instead be **in the store**, and S-7 says it counts *"from the store
+    **with its bound signatures**"* — so the lookup here has to read
+    ``included`` *and* the signer's invariant pointer, which is exactly what
+    :func:`~entity_core.capability.multi_granter._verify_signer_signature`
+    does and nothing else in this module does.
+    """
+    from entity_core.capability.multi_granter import (
+        _verify_signer_signature,
+        included_index,
+    )
+    from entity_core.capability.token import get_multi_granter
+    from entity_core.crypto.identity import (
+        peer_id_from_identity_entity as _peer_id_of,
+    )
+
+    if not links:
+        return False
+    inc = included_index(included)
+
+    def _signed(target_hash: bytes, signer_hash: bytes) -> bool:
+        return _verify_signer_signature(
+            bytes(target_hash), bytes(signer_hash), entity_tree, content_store, inc,
+        )
+
+    # ----- check 3: the root is rooted at THIS peer -----
+    root = links[-1]
+    root_data = root.get("data") or {}
+    root_granter = root_data.get("granter")
+    root_multi = get_multi_granter(root_granter)
+    if root_multi is not None:
+        audience = root_multi.audience
+        if (
+            local_identity_hash is None
+            or not isinstance(audience, (bytes, bytearray))
+            or not audience
+            or bytes(audience) != bytes(local_identity_hash)
+        ):
+            return False
+    else:
+        if not isinstance(root_granter, (bytes, bytearray)):
+            return False
+        root_identity = lookup(bytes(root_granter))
+        if not isinstance(root_identity, dict):
+            return False
+        if _peer_id_of(root_identity) != local_peer_id:
+            return False
+
+    # ----- checks 1 and 2, per link -----
+    for depth, link in enumerate(links):
+        link_hash = link.get("content_hash")
+        if not isinstance(link_hash, (bytes, bytearray)) or not link_hash:
+            return False
+        link_data = link.get("data") or {}
+        granter = link_data.get("granter")
+        link_multi = get_multi_granter(granter)
+
+        if link_multi is not None:
+            verified = sum(
+                1
+                for signer in link_multi.signers
+                if isinstance(signer, (bytes, bytearray))
+                and _signed(bytes(link_hash), bytes(signer))
+            )
+            if verified < link_multi.threshold:
+                return False
+        else:
+            if not isinstance(granter, (bytes, bytearray)):
+                return False
+            if not _signed(bytes(link_hash), bytes(granter)):
+                return False
+
+        if depth + 1 < len(links):
+            parent_grantee = (links[depth + 1].get("data") or {}).get("grantee")
+            if (
+                not isinstance(parent_grantee, (bytes, bytearray))
+                or not isinstance(granter, (bytes, bytearray))
+                or bytes(parent_grantee) != bytes(granter)
+            ):
+                return False
+
+    return True
+
+
 def _withdrawal_condition_met(
     root: dict[str, Any],
     local_identity_hash: bytes | None,
@@ -219,15 +326,12 @@ def _withdrawal_condition_met(
     second limb: a peer signs only a held group (S-11 (1)), **so its own
     signature stands for the group** even if the operator later unbinds it.
 
-    ⚠ **The local signature is read from the DURABLE state, not from the
-    request's view.** This is go's second trap, and it cost them a run
-    (`-08-b` §4.1): a question about what this peer has *already* committed to
-    cannot be answered through an overlay in which the request's own
-    request-scoped entities read as committed. ``included`` is accepted and
-    deliberately unused for this limb, so that the asymmetry is visible at
-    the call site rather than implied by an omitted argument.
+    ⚠ **The two limbs read different sources, and that is the point** (rev 9).
+    The **group** is the operator's binding and is read from durable state
+    only. The peer's **own signature** is a thing only this peer's key can
+    produce, so it is read from the request's view as well — see the long note
+    at the call site for why, and for the divergence it closes.
     """
-    from entity_core.capability.durable_write import _signed_by_local
     from entity_core.capability.multi_granter import peer_holds_group
     from entity_core.capability.token import get_multi_granter
 
@@ -240,8 +344,84 @@ def _withdrawal_condition_met(
 
     if entity_tree is None or content_store is None:
         return False
-    return _signed_by_local(
+    # ⭐ **The second limb reads the signature from the REQUEST too (rev 9),
+    # and the first limb deliberately does not.** The two halves of this
+    # condition are different kinds of fact and we had them on one rule.
+    #
+    # *"this peer holds the root's group"* is **the operator's binding**, so
+    # it is answered from durable state only: a question about what we have
+    # committed to, answered through the request's overlay, reads the
+    # request's own request-scoped entities as committed. That is go's trap
+    # and it cost them a run.
+    #
+    # *"or has itself signed the root"* is a **signature only this peer's key
+    # can produce**. Carrying it is not forging it, so reading it from the
+    # request is safe — and we had already written that argument down two
+    # modules over, in `record_lifetime._signed_here_for_request`, for the
+    # same signature on the same root. Applying the opposite rule here was an
+    # inconsistency in our code, not a reading of the text.
+    #
+    # ⛔ **It is also a live two-reading divergence, and the gate scored us
+    # red on it.** Under revision 7 the peer's signature was bound by
+    # *carrying* it on the root's first use; revision 9 binds nothing carried,
+    # so a durable-only read makes the clause **unsatisfiable by any flow
+    # that does not involve this peer's own signing act** — and
+    # `multisig.withdrawal_at_threshold_kills_root` /
+    # `withdrawal_with_slack_survives` have no such act: go's harness signs
+    # with the peer's on-disk key. go passes both, so go reads the carried
+    # signature. go has asked arch to reword the clause to *"its own
+    # signature on the root is bound here"* (its R9-8, **unruled**) — which
+    # is the durable reading, i.e. the opposite of what go's own code does.
+    # We match go's **behaviour** and route the contradiction, because a
+    # cross-impl divergence on an unruled point costs every seat a red row
+    # and buys nothing.
+    if signed_by_local_peer(
         entity_tree, content_store, root, local_identity_hash,
+    ):
+        return True
+    if local_identity_hash is None:
+        return False
+    from entity_core.capability.multi_granter import (
+        _verify_signer_signature,
+        included_index,
+    )
+
+    root_hash = root.get("content_hash")
+    if not isinstance(root_hash, (bytes, bytearray)) or not root_hash:
+        return False
+    return _verify_signer_signature(
+        bytes(root_hash),
+        bytes(local_identity_hash),
+        entity_tree,
+        content_store,
+        included_index(included),
+    )
+
+
+def signed_by_local_peer(
+    entity_tree: Any,
+    content_store: Any,
+    root: dict[str, Any],
+    local_identity_hash: bytes | None,
+) -> bool:
+    """Has this peer signed ``root``, as its own tree records it?
+
+    ⭐ **Read from the DURABLE state, never from the request's view.** This is
+    go's second trap and it cost them a run (`-08-b` §4.1): a decision about
+    what this peer has *already* committed to, taken through the request's own
+    overlay, reads the request's own request-scoped entities as committed. The
+    overlay is for resolving what the request carries; a question about what we
+    have signed is answered by what we have bound.
+    """
+    if local_identity_hash is None:
+        return False
+    root_hash = root.get("content_hash")
+    if not isinstance(root_hash, (bytes, bytearray)) or not root_hash:
+        return False
+    from entity_core.capability.multi_granter import _verify_signer_signature
+
+    return _verify_signer_signature(
+        bytes(root_hash), bytes(local_identity_hash), entity_tree, content_store,
     )
 
 
@@ -387,10 +567,6 @@ def case_b_authority(
                 and root_data.get("grantee")
                 else None
             ),
-            # **Always the withdrawing constituent** (rev 7 R-4), never the
-            # root grantee: the withdrawer must not get to choose who pays
-            # for its durable write.
-            charged_to=bytes(author_hash),
         )
 
     # ----- check 1: every link's signature verifies against its `granter` --
@@ -510,7 +686,6 @@ def case_b_authority(
                 True,
                 kind="marker",
                 root_grantee=root_grantee_bytes,
-                charged_to=root_grantee_bytes,
             )
 
     return CaseBVerdict(

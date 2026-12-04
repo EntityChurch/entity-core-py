@@ -21,10 +21,6 @@ from __future__ import annotations
 import pytest
 
 from entity_core.capability.clock import ValidityClock
-from entity_core.capability.durable_write import (
-    DEFAULT_DURABLE_WRITE_QUOTA,
-    QuotaLedger,
-)
 from entity_core.capability.multi_granter import (
     group_entity_for,
     group_path,
@@ -309,80 +305,35 @@ def test_a_malformed_group_is_no_group_at_all():
 
 
 # ---------------------------------------------------------------------------
-# Rev 6 #5 — the count survives a restart, and `charged_to` is why
+# Rev 9 — what the quota's removal takes with it
 # ---------------------------------------------------------------------------
 
 
-def test_the_quota_count_rebuilds_from_charged_to():
-    """Rev 6 #5: *"the count is durable private state … a marker or
-    withdrawal the quota charged records the charged party in `charged_to`,
-    so its share of the count is rebuilt by reading the subtree."*
+def test_the_quota_and_its_module_are_gone():
+    """Revision 9 withdraws the quota, so its tests go in the same unit.
 
-    ⭐ **This row is the point of the field.** Both this seat and go reported
-    the same limitation at revision 5 — *"a marker records `revoked_by`, not
-    which chain's root grantee it was charged to, so the attribution has to
-    be recomputed by resolving each marker's chain"* — and arch's answer was
-    to add the field rather than the counter. A live probe cannot see any of
-    this: the observable is what the count is **after a restart**, and the
-    restart throws the process away.
+    §5 of the proposal: *"A removal deletes its tests in the same unit … A
+    seat searches for tests asserting each."* Three tests lived here — the
+    count rebuilding from `charged_to`, the refusal past the declared limit,
+    and the declared number itself — and all three asserted a mechanism that
+    no longer exists.
+
+    **This row replaces them rather than leaving a gap**, because the
+    quota's removal is itself a claim worth holding: a seat that merely
+    stopped charging, and left `QuotaLedger` importable, would still have a
+    bound a later caller could reach.
     """
-    _, store, tree, pathway = _world()
-    payer = bytes([0, 9]) + b"\x00" * 31
-    other = bytes([0, 8]) + b"\x00" * 31
+    import entity_core.capability as capability_pkg
 
-    for n, charged in ((1, payer), (2, payer), (3, other)):
-        token = bytes([0, n]) + b"\x00" * 31
-        marker = Entity(
-            type="system/capability/revocation",
-            data={"token": token, "revoked_at": n, "charged_to": charged},
-        )
-        pathway.emit(
-            "system/capability/revocations/" + token.hex(),
-            marker,
-            EmitContext.bootstrap(),
-        )
-    pathway.emit(
-        f"system/capability/withdrawals/{'aa' * 33}/{'bb' * 33}",
-        Entity(
-            type="system/capability/withdrawal",
-            data={
-                "token": bytes([0, 7]) + b"\x00" * 31,
-                "signer": payer, "revoked_at": 7, "charged_to": payer,
-            },
-        ),
-        EmitContext.bootstrap(),
-    )
+    with pytest.raises(ModuleNotFoundError):
+        import entity_core.capability.durable_write  # noqa: F401
 
-    # A **fresh** ledger, as a restart leaves one.
-    ledger = QuotaLedger()
-    assert ledger.count_for(payer) == 0, "before the rebuild it knows nothing"
-    ledger.rebuild(tree, store)
-    assert ledger.count_for(payer) == 3, (
-        "two markers and one withdrawal name this payer in `charged_to`"
-    )
-    assert ledger.count_for(other) == 1
-    # Idempotent: a second rebuild must not double-count.
-    ledger.rebuild(tree, store)
-    assert ledger.count_for(payer) == 3
+    from entity_core.capability import record_lifetime
 
-
-def test_the_quota_refuses_past_its_declared_limit():
-    """S-7: *"past it, `429 rate_limited`."* Declared and finite is the MUST;
-    the number is ours."""
-    ledger = QuotaLedger(limit=2)
-    payer = b"\x00" + b"\x01" * 32
-    assert ledger.charge(payer)
-    assert ledger.charge(payer)
-    assert not ledger.charge(payer)
-    assert not ledger.admits(payer)
-    # The bound is **per party**, which is the whole shape: one revoker
-    # spending its siblings' share is explicitly allowed, a different
-    # grantee's share is not.
-    assert ledger.admits(b"\x00" + b"\x02" * 32)
-
-
-def test_the_declared_quota_is_a_number_we_state():
-    assert DEFAULT_DURABLE_WRITE_QUOTA == 1024
+    assert not hasattr(record_lifetime, "QuotaLedger")
+    assert not hasattr(record_lifetime, "chain_payer")
+    assert "revocation_lifetime_known" in record_lifetime.__all__
+    assert capability_pkg is not None
 
 
 # ---------------------------------------------------------------------------
@@ -491,13 +442,21 @@ def test_the_revoke_result_type_is_published():
     }
 
 
-def test_charged_to_is_published_on_both_records():
-    """Rev 6 #5, and **not** on `system/peer/revocation`.
+def test_charged_to_is_published_nowhere_and_revoked_by_is_required():
+    """Rev 9 withdraws `charged_to`; rev 8 (R-h) makes `revoked_by` required.
 
-    Arch was explicit about the exclusion: *"that is the revoked key's own
-    signed statement, and it cannot carry a field its signer did not
-    sign."* A peer that added it there would be publishing a type whose
-    instances cannot be produced.
+    Both halves matter and they pull in opposite directions, which is why
+    they are one row. The field that recorded **who paid** is gone from both
+    record types, because nothing pays any more. The field that records
+    **who revoked** became mandatory — and this seat argued against that,
+    on the premise that a marker the peer writes on its own decision has no
+    caller to name. Arch answered by naming the peer, and the answer is
+    better than the premise: optional meant a reader could not tell *"the
+    revoker is unknown"* from *"the revoker is this peer."*
+
+    Still **not** on `system/peer/revocation`, and the reason is unchanged:
+    that record is the revoked key's own signed statement, and it cannot
+    carry a field its signer did not sign.
     """
     from entity_core.types.definitions import (
         type_system_capability_revocation,
@@ -505,10 +464,15 @@ def test_charged_to_is_published_on_both_records():
         type_system_peer_revocation,
     )
 
-    expected = {"type_ref": "system/hash", "optional": True}
-    assert type_system_capability_revocation().data["fields"]["charged_to"] == expected
-    assert type_system_capability_withdrawal().data["fields"]["charged_to"] == expected
+    marker_fields = type_system_capability_revocation().data["fields"]
+    withdrawal_fields = type_system_capability_withdrawal().data["fields"]
+
+    assert "charged_to" not in marker_fields
+    assert "charged_to" not in withdrawal_fields
     assert "charged_to" not in type_system_peer_revocation().data["fields"]
+
+    assert marker_fields["revoked_by"] == {"type_ref": "system/hash"}
+    assert "revoked_by" not in type_system_peer_revocation().data["fields"]
 
 
 @pytest.mark.parametrize(
@@ -523,6 +487,28 @@ def test_charged_to_is_published_on_both_records():
             "K-21's discard, restart and crash-loop arms",
             "they need the record store above, and `R` rises only when "
             "something is actually given up",
+        ),
+        (
+            "rev 9's `seq`-floor eviction MAY and the full-floor-store "
+            "refusal it removes (§7.8)",
+            "there is no `seq` floor store at this seat — §7.8's superseding"
+            "-statement machinery is unbuilt, so there is nothing to remove "
+            "and nothing to evict. Recorded because 'we complied' and 'the "
+            "subject does not exist here' are different claims",
+        ),
+        (
+            "rev 9's WebSocket receive bound (MUST -> SHOULD) and K-36's "
+            "carrier-boundary arms",
+            "this peer has no WebSocket transport — `websocket` is a profile "
+            "name in `transport_ops`, not a carrier — so reassembly by "
+            "`len16` is vacuous here and the read limit has nothing to bound",
+        ),
+        (
+            "`connect:renew` (S-6) under rev 9's expiring handshake tokens",
+            "renew is part of the unbuilt session unit (step 2). The "
+            "consequence is real and local: a handshake capability now dies "
+            "after 24 h and the only remedy at this seat is to reconnect, "
+            "which R3a's half-life guard makes mint a fresh one",
         ),
     ],
 )

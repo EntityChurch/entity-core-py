@@ -201,6 +201,16 @@ _OP_PROCESS_ATTESTATION = "process_attestation"
 # ---------------------------------------------------------------------------
 
 
+def _this_peer_hash(ctx: HandlerContext) -> bytes:
+    """This peer's own `system/peer` content hash, for `revoked_by` (R-h).
+
+    `EXTENSION-IDENTITY`'s cascade revokes on **this peer's** decision — a
+    controller's revocation cascading to the caps it granted — so there is
+    no caller to name and arch's ruling names the peer.
+    """
+    return create_identity_entity(ctx.keypair).compute_hash()
+
+
 def encode_hash_segment(h: bytes) -> str:
     return h.hex()
 
@@ -1207,6 +1217,10 @@ def _revoke_local_peer_to_controller_cap(
             emit_ctx=emit_ctx,
             revoked_at=_now_ms(),
             content_store=pathway.content_store,
+            # S-7 rev 8 (R-h): the cascade is **this peer's own decision**,
+            # so this peer is the revoker. Required, with no default — see
+            # the note on `write_revocation_marker`.
+            revoked_by=_this_peer_hash(ctx),
         )
     # Legacy v3.5 sibling cleanup (no-op if the sibling was never written).
     legacy_sig_path = f"{storage_path}/signature"
@@ -1284,6 +1298,7 @@ def _cascade_revoke_caps_for_grantee(
                 emit_ctx=emit_ctx,
                 revoked_at=_now_ms(),
                 content_store=pathway.content_store,
+                revoked_by=_this_peer_hash(ctx),
             )
             # Defensive legacy sweep — v3.5 sibling sigs.
             legacy_sig_path = f"{cap_storage_path}/signature"

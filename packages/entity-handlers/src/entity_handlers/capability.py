@@ -950,34 +950,30 @@ async def _handle_revoke(
     now = _now_ms()
     reason = data.get("reason")
 
-    # ⭐ **S-7's durable-write bound, rev 7 R-2: a case-(b) revoke on a
-    # FLOOR-ROOTED chain is cached, not bound.**
+    # ⭐ **S-7 rev 9: a record is bound only when its LIFETIME is known
+    # here. Otherwise it is cached — and it is never refused.**
     #
-    # Revision 5 charged every case-(b) write to the chain's root grantee, on
-    # the premise that *"every chain rooted at this peer starts with a link
-    # this peer granted to a grantee it chose."* **The floor and the
-    # `default` entry name no one**, so for a floor-minted root that premise
-    # is false: the root grantee is whoever authenticated, and each fresh
-    # identity arrived with its own fresh quota of permanent markers.
-    # Keystone found it adversarially (R-2).
+    # > *"A revoke whose target this peer cannot resolve to a chain rooted
+    # > here is held in a bounded cache of declared size, consulted wherever
+    # > the marker subtree is, and answered `200` with `cached: true`: a
+    # > record of unknown lifetime would be a record that never expires, and
+    # > the revoker's remedy is to present the chain."*
     #
-    # A floor-rooted revoke still *works* — the cache is consulted wherever
-    # the marker subtree is, so the link stays refused — and the result says
-    # `cached: true`. Nothing is lost: *"a floor-rooted link confers only
-    # what any fresh identity gets by authenticating."*
-    if ctx.case_b_kind is not None and not ctx.case_b_chosen:
-        return _cache_case_b_revoke(ctx, token_hash, now=now, reason=reason)
-
-    # S-7 — **the durable write is charged to the party the operator chose**:
-    # the chain's root grantee for a marker (rev 5: a per-revoker quota bounds
-    # nothing, because one holder of a delegable capability can mint links to
-    # fresh keys offline without limit), and the withdrawing **constituent**
-    # for a withdrawal, always (rev 7 R-4: otherwise the withdrawer picks its
-    # own payer and can drain the root grantee's quota).
-    if ctx.case_b_kind is not None:
-        over_quota = _charge_durable_write(ctx, ctx.case_b_charged_to)
-        if over_quota is not None:
-            return over_quota
+    # ⛔ **Two things this replaced, and both were fail-opens in a direction
+    # nobody expected.** Revisions 5 to 8 asked *who pays* instead of *when
+    # does it die*: a case-(b) revoke on a floor-rooted chain was cached
+    # because the floor names no one, and everything else was charged against
+    # a declared quota. The quota **refused revocations** past the limit
+    # (go's F-5), which is the fail-open direction — refusing to record a
+    # revocation keeps the revoked authority alive — and the chosen set it
+    # charged against leaked four ways. Both are withdrawn (§15.1).
+    #
+    # A revocation **is never refused for want of a budget.** There is no
+    # `429` on this path and there is no counter to exceed; a revoke falls
+    # under §4.10's ordinary bounds like any other write, and *"a peer that
+    # must shed load SHOULD shed anything else first."*
+    if not ctx.revoke_lifetime_known:
+        return _cache_revoke(ctx, token_hash, now=now, reason=reason)
 
     # **A constituent's withdrawal is its own type, at its own path.**
     #
@@ -1013,22 +1009,30 @@ async def _handle_revoke(
     # S-7: `revoked_by` — who wrote it. Case (b) makes that a real question:
     # a marker can now be written by a granter upstream of the target and not
     # only by the root's own operator.
-    if ctx.author_identity_hash is not None:
-        marker_data["revoked_by"] = ctx.author_identity_hash
-    # S-7 (rev 6 #5): `charged_to` — **whose quota paid for this marker.**
-    # Without it the count could not survive a restart: `revoked_by` says who
-    # asked, not which chain's root grantee was charged, so the attribution
-    # would have to be recomputed by resolving every marker's chain. go and
-    # this seat both reported that as a limitation at revision 5, and the
-    # field is what closes it.
-    if ctx.case_b_charged_to is not None:
-        marker_data["charged_to"] = bytes(ctx.case_b_charged_to)
+    # S-7 rev 8 (R-h): `revoked_by` is **required**, and the premise this
+    # seat filed against it was answered by naming the peer — *"this peer is
+    # the revoker of what it revokes on its own decision."* So a marker
+    # written on this peer's own decision (`EXTENSION-ROLE`'s unassign,
+    # `EXTENSION-IDENTITY`'s cascade) names this peer, and there is no marker
+    # without the field.
+    marker_data["revoked_by"] = (
+        ctx.author_identity_hash
+        if ctx.author_identity_hash is not None
+        else _local_identity_hash(ctx)[0]
+    )
     # S-7: `expires_at` is the **earliest** on the target's chain, because the
     # chain dies when its first link does. A marker carrying the target's own
     # expiry would outlive the chain whenever an ancestor expires sooner, and
     # a marker discardable while the authority it cancels is still
     # presentable is the one shape a grow-only set must not have.
-    chain_expiry = _earliest_chain_expiry(ctx, token_hash)
+    #
+    # ⚠ **Read from the chain the authorizer resolved**, not re-resolved from
+    # the store. Under rev 9 a case-(a) target may be presented in `included`
+    # and stored nowhere, so a store-only read returns `None` and writes a
+    # **permanent** marker for a chain that expires in 24 hours — the exact
+    # shape S-7 is bounding. go's row reads the value off the wire
+    # (`revocation_case_b_marker_lifetime_is_the_chain_s`).
+    chain_expiry = _chain_expiry_for(ctx, token_hash)
     if chain_expiry is not None:
         marker_data["expires_at"] = chain_expiry
 
@@ -1093,72 +1097,48 @@ def _bound_record(ctx: HandlerContext, path: str) -> Entity | None:
     return ctx.emit_pathway.content_store.get(bytes(bound))
 
 
-def _cache_case_b_revoke(
+def _cache_revoke(
     ctx: HandlerContext,
     token_hash: bytes,
     *,
     now: int,
     reason: Any,
 ) -> dict[str, Any]:
-    """A floor-rooted chain's case-(b) revoke: held, not bound (rev 7 R-2).
+    """A revoke whose lifetime is unknown here: held, not bound (rev 9).
 
-    *"A chain whose root is floor-minted makes no durable write: a case-(b)
-    revoke on it is held in a bounded cache of declared size, consulted
-    wherever the marker subtree is, and answered `200` with a result that
-    says it was not bound."*
+    *"A revoke whose target this peer cannot resolve to a chain rooted here
+    is held in a bounded cache of declared size, consulted wherever the
+    marker subtree is, and answered `200` with `cached: true`."*
 
     The record is built and cached rather than discarded, so the cache entry
-    carries the same `revoked_at`/`reason` a bound marker would — and the
-    link is refused for as long as the entry survives.
+    carries the same `revoked_at`/`reason` a bound marker would — and **the
+    link is refused for as long as the entry survives**, which is the half of
+    this that matters for safety. What binding adds is survival past an
+    eviction.
+
+    .. rubric:: What arch asked a seat to come back about
+
+    §15.4: *"an operator tool revoking a token by hash, without the chain,
+    gets `cached: true` unless the token is in the store. The remedy is to
+    present the chain. If a real tool cannot, revisit."* go reported one
+    instance in its own check set (R9-6) and judged it acceptable. This seat
+    agrees and says why in the packet: the SDK's `revoke` already has the
+    token entity in hand wherever it had the hash, because it reads the hash
+    *off* the entity.
     """
     marker_data: dict[str, Any] = {"token": bytes(token_hash), "revoked_at": now}
     if isinstance(reason, str) and reason:
         marker_data["reason"] = reason
-    if ctx.author_identity_hash is not None:
-        marker_data["revoked_by"] = ctx.author_identity_hash
+    marker_data["revoked_by"] = (
+        ctx.author_identity_hash
+        if ctx.author_identity_hash is not None
+        else _local_identity_hash(ctx)[0]
+    )
     if ctx.marker_cache is not None:
         ctx.marker_cache.add(bytes(token_hash), marker_data)
     # No `path` and no `record`: nothing was bound, and saying otherwise
     # would be the one thing this result exists to prevent.
     return _revoke_result(cached=True)
-
-
-def _charge_durable_write(
-    ctx: HandlerContext, payer: bytes | None,
-) -> dict[str, Any] | None:
-    """Charge one durable write to ``payer``; a `429` when past the quota.
-
-    S-7's durable-write bound (rev 7): *"counted against that party's
-    declared quota (past it, 429 `rate_limited`)."*
-
-    ⭐ **The count survives a restart now, and `charged_to` is why** (rev 6
-    #5). It used to be per-process, and this comment used to say so: *"a
-    marker records `revoked_by`, not which chain's root grantee it was
-    charged to, so the attribution has to be recomputed by resolving each
-    marker's chain."* Both go and this seat reported that limitation, and
-    arch's answer was to add the field rather than the counter — so the
-    ledger rebuilds its counts by reading the subtree, and nothing goes into
-    the tree that the tree would then publish (rev 6 #3, K-33).
-    """
-    if payer is None:
-        # No resolvable payer means no party to charge. Refusing here would
-        # refuse every case-(b) revoke of a chain whose root grantee we cannot
-        # read, a liveness cost for no security gain: `case_b_chosen` has
-        # already decided whether a durable write may be made at all.
-        return None
-    ledger = ctx.durable_write_quota
-    if ledger is None:
-        return None
-    ledger.rebuild(ctx.emit_pathway.entity_tree, ctx.emit_pathway.content_store)
-    if not ledger.charge(bytes(payer)):
-        return _error(
-            429, "rate_limited",
-            "durable writes for this chain's chosen party are past the "
-            f"declared quota of {ledger.limit}; the remedy is the root "
-            "link's own — this peer's operator revokes it by case (a), "
-            "which no quota limits (S-7, rev 7)",
-        )
-    return None
 
 
 def _write_withdrawal(
@@ -1185,20 +1165,24 @@ def _write_withdrawal(
         "token": token_hash,
         "signer": signer,
         "revoked_at": now,
-        # **Always the withdrawing constituent** (rev 7 R-4), so it equals
-        # `signer`. Revision 6 charged it to the constituent only *before*
-        # `threshold`, and the count is over the signatures in the
-        # withdrawer's own `included` — so the withdrawer chose its payer: omit
-        # them and pay, or include them and drain the root grantee's quota.
-        "charged_to": signer,
     }
-    # The root's `expires_at`, copied by the handler. A withdrawal without one
-    # is permanent.
-    target = _resolve_token_entity(ctx, token_hash)
-    if target is not None:
-        expires_at = (target.data or {}).get("expires_at")
-        if isinstance(expires_at, int) and not isinstance(expires_at, bool):
-            withdrawal_data["expires_at"] = expires_at
+    # The root's `expires_at`, copied by the handler (S-7: *"a withdrawal's is
+    # its root's"*). A withdrawal without one is permanent.
+    #
+    # Read from the resolved chain, not only from the store: a withdrawal's
+    # target is a multi-granter **root**, so the chain is one link and its
+    # earliest expiry *is* the root's — but under rev 9 that root may have
+    # been presented rather than stored, and a store-only read then makes
+    # every withdrawal permanent.
+    expires_at = _chain_expiry_for(ctx, token_hash)
+    if expires_at is None:
+        target = _resolve_token_entity(ctx, token_hash)
+        if target is not None:
+            value = (target.data or {}).get("expires_at")
+            if isinstance(value, int) and not isinstance(value, bool):
+                expires_at = value
+    if expires_at is not None:
+        withdrawal_data["expires_at"] = expires_at
 
     entity = Entity(type="system/capability/withdrawal", data=withdrawal_data)
     ctx.emit_pathway.emit(path, entity, EmitContext.bootstrap())
@@ -1215,15 +1199,31 @@ def _write_withdrawal(
     return _revoke_result(path=path, record=entity)
 
 
-def _earliest_chain_expiry(
+def _chain_expiry_for(
     ctx: HandlerContext, token_hash: bytes,
 ) -> int | None:
-    """The earliest `expires_at` on the target's chain, or ``None``."""
+    """The earliest `expires_at` on the target's chain, or ``None`` (S-7).
+
+    **The authorizer's chain first.** `ctx.revoke_target_chain` is the chain
+    the dispatcher resolved and rehashed to decide whether this record's
+    lifetime is known at all, so it is by construction the same chain the
+    binding decision was made on. Re-resolving here would let the two drift —
+    and under revision 9 it would drift in the one direction that matters: a
+    presented-but-unstored chain resolves to nothing from the store, and a
+    marker with no `expires_at` is **permanent**.
+
+    The store walk remains as the fallback for an internally-synthesised
+    context (`EXTENSION-ROLE`'s unassign, the identity cascade), which has no
+    dispatcher behind it and whose targets are bound by definition.
+    """
     from entity_core.capability.revocation import (
         DefaultRevocationContext,
         chain_links,
         earliest_expires_at,
     )
+
+    if ctx.revoke_target_chain:
+        return earliest_expires_at(ctx.revoke_target_chain)
 
     stored = ctx.emit_pathway.content_store.get(token_hash)
     if stored is None:

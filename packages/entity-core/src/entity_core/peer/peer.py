@@ -45,6 +45,7 @@ from entity_core.peer.published_root import (
     PublishedRootRepublisher,
 )
 from entity_core.peer.reciprocal import is_reentry_grant
+from entity_core.protocol.carriage import carriage_scope
 from entity_core.peer.session import Session
 from entity_core.peer.session_entity import (
     read_minted_capability,
@@ -833,6 +834,64 @@ class ReentryChannel:
         return response
 
 
+class _KeyAuthorityWatcher:
+    """S-9's *"bound if the key gains authority while cached"*, as a hook.
+
+    Inline on `emit()`, and therefore **cheap or nothing**: the first test is
+    a substring check on the URI, and every write that is not a configuration
+    entry or a signature slot leaves immediately. It never raises — it runs
+    inside the operator's own write, and a promotion failure must not fail
+    that write.
+
+    .. rubric:: Which paths confer authority, and the one that is not obvious
+
+    * `system/capability/policy/{party}` — an exact-match policy entry;
+    * `system/peer/deny/{party}` — a deny entry;
+    * `system/capability/multi-granters/{group}` — a held group, whose
+      **constituents** are the parties, so the party comes from the entity
+      rather than from the path;
+    * any path a party-keyed extension registered (`EXTENSION-ROLE`'s
+      assignments), where again the party is a path **segment** and not the
+      leaf;
+    * ⭐ `{signer}/system/signature/{target}` — **go's R9-1.** A statement
+      the key signed is now bound here, so the key's revocation cancels
+      something durable and the cache is the wrong place for it. This is the
+      limb the text does not yet carry; go built it and routed it unruled,
+      and we match because the direction is fail-closed.
+
+    For the two shapes where the party is not derivable from the URI alone,
+    the hook sweeps the cache rather than guessing: the cache is bounded and
+    small by declaration, and a sweep of it is cheaper than resolving the
+    bound entity on every write.
+    """
+
+    #: URI fragments worth a second look. Order is by expected frequency.
+    _MARKERS = (
+        "/system/signature/",
+        "system/capability/policy/",
+        "system/peer/deny/",
+        "system/capability/multi-granters/",
+        "system/role/",
+    )
+
+    def __init__(self, peer: Peer) -> None:
+        self._peer = peer
+
+    def on_change_sync(self, event: Any) -> int | None:
+        uri = getattr(event, "uri", "") or ""
+        if not any(marker in uri for marker in self._MARKERS):
+            return None
+        cache = getattr(self._peer, "revoked_key_cache", None)
+        if cache is None or len(cache) == 0:
+            return None
+        try:
+            for party in cache.keys():
+                self._peer.promote_cached_key_revocations(party)
+        except Exception as e:  # noqa: BLE001 - never fail the write
+            logger.warning("S-9: key-revocation promotion skipped: %s", e)
+        return None
+
+
 class Peer:
     """Entity Core peer implementation.
 
@@ -952,19 +1011,38 @@ class Peer:
         from entity_core.capability.revocation import MarkerCache
 
         peer.revoked_key_cache = RevokedKeyCache()
-        # S-7 (rev 7 R-2) — the same shape, one store over: a case-(b) revoke
-        # on a **floor-rooted** chain is held here rather than bound, because
-        # the floor and the `default` entry name no one, so that chain's root
-        # grantee is whoever authenticated and each fresh identity would
-        # otherwise get its own fresh quota of permanent markers.
-        peer.marker_cache = MarkerCache()
-        # S-7's durable-write bound: the per-chosen-party count of durable
-        # writes a request causes beyond its operation's own effect. Durable
-        # **private** state (rev 6 #3) — never in the tree, where every
-        # charged write would move the published root (K-33).
-        from entity_core.capability.durable_write import QuotaLedger
+        # S-10 (rev 9) — *"an operation that binds an entity also binds the
+        # verified signatures its `included` carries over that entity."*
+        # Inline on every write, scoped to the request being dispatched; see
+        # `entity_core.protocol.carriage` for why the scope is a contextvar
+        # and not a parameter threaded through every handler.
+        from entity_core.protocol.carriage import CarriageBindingHook
 
-        peer.durable_write_quota = QuotaLedger()
+        peer._carriage_hook = CarriageBindingHook(peer)
+        peer.emit_pathway._add_internal_hook(
+            peer._carriage_hook,
+            pattern=None,
+            name="protocol/carriage-signature-binding",
+        )
+        # S-9 (rev 9) — *"bound if the key gains authority while cached."*
+        # One inline hook watches the four places authority is conferred (a
+        # policy entry, a deny entry, a held group, a party-keyed extension
+        # entry) **and** the signature slots, which is go's R9-1: once an
+        # operation binds a statement a key signed, that key's cached
+        # revocation has something to cancel here and must stop being
+        # evictable.
+        peer._key_authority_watcher = _KeyAuthorityWatcher(peer)
+        peer.emit_pathway._add_internal_hook(
+            peer._key_authority_watcher,
+            pattern=None,
+            name="capability/key-revocation-promotion",
+        )
+        # S-7 (rev 9) — the same shape, one store over: a revoke whose
+        # target this peer cannot resolve to a chain rooted here has an
+        # **unknown lifetime**, and a record of unknown lifetime would be a
+        # record that never expires. It is held here instead, consulted
+        # wherever the marker subtree is, and answered `200 cached: true`.
+        peer.marker_cache = MarkerCache()
         # S-5's three clocks (`F`, `R`, `D`) as one object. Every site that
         # judges a capability's interval reads `F` from here rather than
         # calling `time.time()` — which is what makes K-24's boundary arms
@@ -2022,9 +2100,10 @@ class Peer:
         from entity_core.utils.path import extract_handler_path
 
         msg_type = envelope.root.get("type", "")
-        # Rev 7 R-1, as on the TCP path: an inbound EXECUTE's `included` is
-        # request-scoped until the chain's root grantee is known to be
-        # operator-chosen. Only the carried peer revocations are taken here.
+        # Rev 9, as on the TCP path: an inbound EXECUTE's `included` is
+        # request-scoped, for every caller — carriage persists nothing. Only
+        # the carried peer revocations are taken here, and only because a
+        # revocation is self-certifying (S-9).
         if msg_type == Execute.TYPE:
             self._ingest_peer_revocations(
                 envelope, self._identity_index_for(envelope),
@@ -2589,54 +2668,46 @@ class Peer:
             index[entity.compute_hash()] = entity.data
         return index
 
-    def ingest_inbound_execute(
-        self, envelope: Envelope, *, chosen: bool, payer: bytes | None,
-    ) -> None:
-        """§6.5 ingestion for an **inbound EXECUTE** — S-7/S-10, rev 7 R-1.
+    def ingest_inbound_execute(self, envelope: Envelope) -> None:
+        """§6.5 ingestion for an **inbound EXECUTE** — S-10, rev 9.
 
-        > *"An inbound EXECUTE's signatures are ingested durably **only when
-        > the request's capability chain is rooted at an operator-chosen
-        > grantee**, after `verify_request`, and each binding counts against
-        > that grantee's quota. Otherwise they are **request-scoped**:
-        > verified, and visible at their invariant pointer through `ctx` for
-        > this request's dispatch alone, and written to neither the content
+        > *"Carrying a thing persists nothing `[MUST]`. What an envelope's
+        > `included` carries — signatures, `system/peer` entities, capability
+        > links — is scoped to processing that envelope: verified, and visible
+        > at its invariant pointer through the request's view (`ctx`) for that
+        > dispatch alone … Being carried writes it to neither the content
         > store nor the tree."*
 
         ⛔ **This was unconditional, and had been since `0.8.3.18`.** Landed
-        §6.5 binds every `system/signature` in any received envelope's
+        §6.5 bound every `system/signature` in any received envelope's
         `included` other than the envelope's own, *"before any handler is
-        selected"* — which on an inbound EXECUTE is **a durable write per
-        signature for any authenticated caller**. A fresh identity signs N
-        targets of its choosing, carries them on a floor `type:get`, and N
-        bindings are permanent, with no quota, the published root moved N
-        times (K-33 broken), and nothing in revisions 5 or 6 able to remove
-        them. It also **undid revision 6's held group**: the attacker whose
-        withdrawal revision 6 had just refused had its signature on its own
-        root bound at unwrap anyway.
+        selected"* — a durable write per signature for any authenticated
+        caller. A fresh identity signs N targets of its choosing, carries
+        them on a floor `type:get`, and N bindings are permanent, with the
+        published root moved N times (K-33 broken). Keystone found it
+        adversarially (R-1).
 
-        Keystone found it adversarially (R-1), and it reproduces from the
-        text — *"a seat built to landed text has the R-1 hole"*.
+        **Revision 7 and 8's answer was a condition**: bind for a chain
+        rooted at a party the operator chose, charge each binding to that
+        party's quota, and keep a separate bound for a solicited envelope.
+        Revision 9 withdraws the condition instead of refining it — *"an
+        operation persists what it binds"* — and the bound that is left is
+        the operation's own grant, which the operator already chose when it
+        granted the operation. **There is nothing here to configure, nothing
+        to count, and nothing left to leak.**
 
-        **Carried peer revocations are ingested either way** (S-9's open
+        **Carried peer revocations are still accepted** (S-9's open
         acceptance: *"a revocation is accepted from the `included` of ANY
-        envelope, including one whose request is then refused"*). Their
-        retention is the tiering's question, not this one's — a revocation
-        beside a floor-rooted chain lands in the bounded cache.
+        envelope, including one whose request is then refused"*). That is not
+        carriage persisting: a revocation is self-certifying and its
+        retention is S-9's tiering decision, made in
+        :meth:`_ingest_peer_revocations`.
         """
-        if chosen:
-            self._store_included_entities(envelope)
-            self._bind_envelope_signatures(envelope, payer=payer)
-            return
-        # Request-scoped. Nothing reaches the content store or the tree; the
-        # request's own view (`ctx.included`) is what the dispatch resolves
-        # from, and `verify_request` already read the chain out of the
-        # envelope rather than the store.
         self._ingest_peer_revocations(envelope, self._identity_index_for(envelope))
 
     def _bind_envelope_signatures(
         self, envelope: Envelope, *,
         ingest_revocations: bool = True,
-        payer: bytes | None = None,
     ) -> None:
         """Per EXTENSION-IDENTITY v3.3 §6.2 (SI-11): bind signatures
         from envelope.included at V7 invariant pointer paths
@@ -2738,50 +2809,6 @@ class Peer:
                 if not signer_peer_id:
                     continue
 
-                # ⛔ **THE CHARGE IS PER NEW BINDING, AND READING THE SLOT
-                # FIRST IS WHAT MAKES THAT TRUE — go's second trap, and it
-                # cost us a validator run too.**
-                #
-                # The first build charged the quota **per signature carried**,
-                # before looking at anything. Every request on a connection
-                # re-carries the same entities — the connect capability's own
-                # signature, the granter identity's — so one operator-chosen
-                # harness burned its entire 1,024-write quota within a few
-                # hundred checks, and from then on every case-(b) revoke
-                # answered `429 rate_limited`. Four rows red, all of them
-                # about revocation, none of them about quotas.
-                #
-                # go wrote the rule down (`-08-b` §4.1): *"decide what to
-                # persist from the durable state."* A signature whose slot
-                # already holds it is not a durable write, so it is not a
-                # charge. The slot read is **accounting only** — binding
-                # itself is still verify-then-slot inside
-                # `bind_verified_signature`, so S-10's order is untouched.
-                from entity_core.utils.path import invariant_signature_path
-
-                slot = self.entity_tree.get(
-                    invariant_signature_path(signer_peer_id, target),
-                )
-                already = (
-                    isinstance(slot, (bytes, bytearray))
-                    and bytes(slot) == sig_entity.compute_hash()
-                )
-                if (
-                    not already
-                    and payer is not None
-                    and self.durable_write_quota is not None
-                ):
-                    self.durable_write_quota.rebuild(
-                        self.entity_tree, self.content_store,
-                    )
-                    if not self.durable_write_quota.charge(bytes(payer)):
-                        logger.warning(
-                            "S-7: signature ingestion past the declared quota "
-                            "for %s; the rest of this envelope's signatures "
-                            "are not bound", bytes(payer).hex()[:16],
-                        )
-                        break
-
                 outcome = bind_verified_signature(
                     sig_entity,
                     signer_peer_id,
@@ -2845,6 +2872,28 @@ class Peer:
                 return stored.to_dict()
             return None
 
+        # S-9's **chain** tier (rev 9): *"the revocation arrives beside a
+        # chain rooted at this peer that verifies here and names the key."*
+        #
+        # Resolved from the envelope the revocation arrived on, once, lazily —
+        # most envelopes carry no revocation at all, and resolving a chain per
+        # inbound frame to answer a question nobody asked is the cost that
+        # made the rev-7 build walk every request's chain.
+        #
+        # ⚠ **"Beside a chain", not "somewhere in the store".** Revision 6's
+        # tier was *"a stored capability link"* naming the key, which answers
+        # *"somebody once carried a link mentioning this key"* — a question
+        # any caller can make true. Revision 8 removed it. This reads the
+        # chain **this request presented**, and only if it verifies here.
+        chain_cache: list[list[dict[str, Any]] | None] = []
+
+        def _chain_links() -> list[dict[str, Any]] | None:
+            if chain_cache:
+                return chain_cache[0]
+            links = self._verified_carried_chains(envelope, identity_index)
+            chain_cache.append(links)
+            return links
+
         emit_ctx = EmitContext.bootstrap()
         for revocation in revocations:
             try:
@@ -2861,7 +2910,9 @@ class Peer:
                 if verified is None:
                     continue
 
-                if self._key_has_authority_here(verified):
+                if self._key_has_authority_here(
+                    verified, chain_links=_chain_links(),
+                ):
                     path = f"{PEER_REVOCATIONS_ROOT}/{verified.hex()}"
                     if self.entity_tree.get(path) is None:
                         self.emit_pathway.emit(path, revocation_entity, emit_ctx)
@@ -2872,78 +2923,341 @@ class Peer:
             except Exception as e:
                 logger.warning("skipping malformed carried peer revocation: %s", e)
 
-    def _key_has_authority_here(self, peer_hash: bytes) -> bool:
-        """S-9's retention predicate: does this key hold authority at this peer?
+    @staticmethod
+    def _revoke_target_hash(envelope: Envelope) -> bytes | None:
+        """The hash a `system/capability:revoke` names, or ``None``.
 
-        ⚠ **Not *"is its `system/peer` in my content store"*.** Envelope
-        ingest stores every included identity, so that test lets any caller
-        make its own fresh key known and fill the grow-only subtree — the
-        reading revision 5 struck down (go `-07-c` §3.3; §11.2's ruling on
-        go's §3.5). Nor is it *"it holds a live session"* or *"it has a
-        record"*, both of which revision 4 allowed and which any identity
-        manufactures on demand.
+        Read from the **raw** envelope dict rather than a decoded `Execute`,
+        the way `has_case_b_form` reads it: the two have to agree about what
+        the target is, and a decoder that does not model a field yet is how
+        they stop agreeing.
 
-        What counts: an **exact-match policy entry with non-empty grants**, a
-        **deny entry**, or a **stored capability link** it granted or holds
-        **that is not floor-minted**. Each is something this peer's operator
-        or this peer's own grant decided.
-
-        .. rubric:: Two rev-7 tightenings, and both close an overlap
-
-        * **The `default` entry names no one**, and an entry whose `grants`
-          are empty is a withdrawal of authority rather than a choice — so
-          the policy limb is `policy_chosen`, not *"a path exists"*.
-        * **A floor-minted link does not count.** Revision 6 said a stored
-          link made a key's revocation *"authority that expires"* (tier 2)
-          **and** said a floor-only key's revocation is cached (tier 3), so
-          for a key holding only a floor-minted link the two tiers
-          overlapped and the answer depended on which was read first.
-          Revision 7 settles it toward the cache: *"a floor-rooted link
-          confers only what any fresh identity gets by authenticating."*
+        ``None`` for every request that is not a revoke, which is what keeps
+        revision 9's lifetime resolution off the path of ordinary traffic.
         """
-        from entity_core.capability.durable_write import (
-            chain_payer,
-            policy_chosen,
+        data = envelope.root.get("data")
+        if not isinstance(data, dict):
+            return None
+        if data.get("operation") != "revoke":
+            return None
+        uri = data.get("uri")
+        if not isinstance(uri, str) or "system/capability" not in uri:
+            return None
+        params = data.get("params")
+        params_data = params.get("data") if isinstance(params, dict) else None
+        token = params_data.get("token") if isinstance(params_data, dict) else None
+        if not isinstance(token, (bytes, bytearray)) or not token:
+            return None
+        return bytes(token)
+
+    def _verified_carried_chains(
+        self,
+        envelope: Envelope,
+        identity_index: dict[bytes, dict[str, Any]],
+    ) -> list[dict[str, Any]] | None:
+        """Every link of every chain this envelope CARRIES that verifies here.
+
+        S-9's chain tier: *"the revocation arrives **beside** a chain rooted at
+        this peer that verifies here and names the key."*
+
+        ⛔ **"Beside" means carried in the same envelope — NOT the request's own
+        capability chain**, and reading it the second way is what made
+        `security.peer_revocation_beside_chain_rooted_here_bound` red here.
+        The flow the row drives says why: a fresh identity **X** delegates a
+        link to **Y** below X's own handshake token, then carries Y's
+        self-revocation *and that link* on an ordinary floor `tree:get`. The
+        request's capability is X's handshake token, which names X and never
+        Y. The chain that names Y is the **carried** one.
+        ⚠ That is also the only shape in which the tier is reachable: Y is
+        revoked, so Y cannot author a request, so the chain naming Y can never
+        *be* the request's chain. A reading that looks only at the request's
+        own chain makes the tier **unreachable**, which is a predicate that
+        passes its unit test and answers no question.
+
+        Each carried chain is resolved and verified by the **same three
+        checks** a case-(b) revoke is admitted by, so *"verifies here"* has
+        one meaning in this repo. Returns the union of their links, or
+        ``None`` when nothing carried verifies.
+        """
+        from entity_core.capability.revoke_authority import (
+            chain_verifies_here,
+            resolve_and_rehash_chain,
         )
-        from entity_core.capability.key_revocation import PEER_DENY_ROOT
 
-        hex_key = peer_hash.hex()
-        if self.entity_tree.get(f"{PEER_DENY_ROOT}/{hex_key}") is not None:
-            return True
-        if policy_chosen(self.entity_tree, self.content_store, peer_hash):
-            return True
+        carried = {
+            ent["content_hash"]: ent
+            for ent in envelope.included
+            if isinstance(ent, dict) and "content_hash" in ent
+        }
 
-        def _stored_lookup(h: bytes) -> dict[str, Any] | None:
+        def _lookup(h: bytes) -> dict[str, Any] | None:
+            found = carried.get(bytes(h))
+            if isinstance(found, dict):
+                return found
+            data = identity_index.get(bytes(h))
+            if data is not None:
+                return {"type": "system/peer", "data": data}
             stored = self.content_store.get(bytes(h))
             return stored.to_dict() if stored is not None else None
 
-        # A stored capability link naming the key as granter or grantee. The
-        # scan is over bound grants only — the content store is deliberately
-        # not consulted, for the reason in the docstring.
-        for uri, cap_hash in self.entity_tree.all_bindings():
-            if "system/capability/grants/" not in uri:
+        candidates: list[dict[str, Any]] = [
+            ent for ent in envelope.included
+            if isinstance(ent, dict)
+            and ent.get("type") == "system/capability/token"
+        ]
+        # The request's own capability counts too — it is carried like
+        # anything else, and a revocation may well arrive beside the very
+        # chain the caller is using.
+        capability = (envelope.root.get("data") or {}).get("capability")
+        if isinstance(capability, (bytes, bytearray)) and capability:
+            own = _lookup(bytes(capability))
+            if isinstance(own, dict) and own not in candidates:
+                candidates.append(own)
+
+        out: list[dict[str, Any]] = []
+        seen: set[bytes] = set()
+        for candidate in candidates:
+            links = resolve_and_rehash_chain(candidate, _lookup)
+            if links is None:
                 continue
-            stored = self.content_store.get(cap_hash)
-            if stored is None or stored.type != "system/capability/token":
-                continue
-            # Rev 7: a **floor-minted** link is tier 3, not tier 2.
-            _, chosen = chain_payer(
-                stored.to_dict(), _stored_lookup,
-                entity_tree=self.entity_tree,
-                content_store=self.content_store,
+            if not chain_verifies_here(
+                links,
                 local_peer_id=self.peer_id,
                 local_identity_hash=self._get_local_identity_hash(),
-            )
-            if not chosen:
+                lookup=_lookup,
+                entity_tree=self.entity_tree,
+                content_store=self.content_store,
+                included=carried,
+            ):
                 continue
-            # Named `key_field`, not `field`: `field` is `dataclasses.field`
-            # at module scope here, and shadowing it inside a loop is the
-            # shape that turns a later `field(default_factory=...)` in this
-            # function into a `TypeError` at import time.
-            for key_field in ("granter", "grantee"):
-                value = stored.data.get(key_field)
-                if isinstance(value, (bytes, bytearray)) and bytes(value) == peer_hash:
-                    return True
+            for link in links:
+                h = link.get("content_hash")
+                if isinstance(h, (bytes, bytearray)) and bytes(h) not in seen:
+                    seen.add(bytes(h))
+                    out.append(link)
+        return out or None
+
+    def promote_cached_marker(
+        self, link_hash: bytes, presented: Any,
+    ) -> bool:
+        """Bind a cached revocation whose target's chain has just resolved.
+
+        ⭐ **This closes a fail-open revision 9 leaves open, and the finding
+        is ours.** See the long note at the call site in
+        :func:`entity_core.capability.revocation.is_revoked`: the cache tier
+        is keyed on *the revoker's* view of the target, the holder presents a
+        different one, and the LRU between them is floodable by any
+        authenticated identity because a revoke is never refused for a
+        budget.
+
+        The record's lifetime is computed **now**, from the chain the walk
+        just resolved — which is the same rule a bound marker gets (S-7: *"a
+        marker's `expires_at` is the earliest `expires_at` on the target's
+        chain"*), so a promoted record is indistinguishable from one that was
+        bound at revoke time. That matters: a promoted record with no expiry
+        would be permanent, which is the thing the cache tier exists to
+        prevent.
+        """
+        cache = self.marker_cache
+        if cache is None:
+            return False
+        record = cache.get(bytes(link_hash))
+        if record is None:
+            return False
+
+        from entity_core.capability.revocation import REVOCATIONS_ROOT
+
+        path = f"{REVOCATIONS_ROOT}/{bytes(link_hash).hex()}"
+        if self.entity_tree.get(self.entity_tree.normalize_uri(path)) is not None:
+            cache.discard(bytes(link_hash))
+            return False
+
+        data = dict(record)
+        if "expires_at" not in data:
+            from entity_core.capability.revocation import (
+                earliest_expires_at,
+                resolve_chain_links,
+            )
+
+            presented_dict = (
+                presented.to_dict() if isinstance(presented, Entity) else presented
+            )
+            if isinstance(presented_dict, dict):
+                links = resolve_chain_links(
+                    presented_dict, self.entity_tree, self.content_store,
+                )
+                if links is not None:
+                    expiry = earliest_expires_at(links)
+                    if expiry is not None:
+                        data["expires_at"] = expiry
+
+        try:
+            self.emit_pathway.emit(
+                path,
+                Entity(type="system/capability/revocation", data=data),
+                EmitContext.bootstrap(),
+            )
+        except Exception as e:  # noqa: BLE001 - never fail the request
+            logger.warning("S-7: cached marker is unbindable: %s", e)
+            return False
+        cache.discard(bytes(link_hash))
+        logger.info(
+            "S-7: promoted a cached revocation to a bound marker at %s — its "
+            "target's chain resolved here, so its lifetime is known", path,
+        )
+        return True
+
+    def promote_cached_key_revocations(self, party_hash: bytes) -> bool:
+        """Bind a cached revocation for a key that has **just** gained
+        authority here (S-9, rev 9).
+
+        > *"Otherwise — a key this peer holds nothing from: the revocation is
+        > held in a bounded cache of declared size, consulted wherever the
+        > subtree is, **and bound if the key gains authority while cached**."*
+
+        The sentence is a MUST with a timing in it, and the timing is what
+        makes it a real rule rather than a nicety: a cached revocation is
+        already consulted on every check, so the key is already refused. What
+        binding adds is **survival past an eviction** — and the moment the key
+        gains authority is the moment eviction starts to matter, because from
+        then on dropping the entry loses something a fresh identity would not
+        have had.
+
+        Returns whether anything was bound, so the caller's hook can log a
+        promotion rather than guess at one.
+        """
+        cached = self.revoked_key_cache.get(bytes(party_hash))
+        if cached is None:
+            return False
+        if not self._key_has_authority_here(bytes(party_hash)):
+            return False
+        from entity_core.capability.key_revocation import PEER_REVOCATIONS_ROOT
+
+        path = f"{PEER_REVOCATIONS_ROOT}/{bytes(party_hash).hex()}"
+        if self.entity_tree.get(path) is None:
+            try:
+                self.emit_pathway.emit(
+                    path, Entity.from_dict(cached), EmitContext.bootstrap(),
+                )
+            except (KeyError, TypeError) as e:
+                logger.warning("S-9: cached revocation is unbindable: %s", e)
+                return False
+        self.revoked_key_cache.discard(bytes(party_hash))
+        return True
+
+    def _key_has_authority_here(
+        self, peer_hash: bytes, *, chain_links: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """S-9's retention predicate, rev 9: **what does this revocation cancel
+        here?**
+
+        Three tiers, and revision 9 replaced the question they are decided by.
+        Revisions 6 to 8 asked *where a capability was stored*, then *whom the
+        operator had chosen*; both are withdrawn (§15). The question now is
+        what the key's revocation **cancels**, because *"a revocation exists
+        to cancel authority"*:
+
+        * **Configuration** — this peer's own configuration names the key.
+          Bound in the grow-only subtree and **permanent**: the operator's
+          configuration is what makes the key's authority durable here, so it
+          is what makes the revocation durable.
+        * **A chain** — the revocation arrives beside a chain rooted here
+          that verifies and names the key. Bound, and discardable once
+          ``D ≥`` that chain's latest ``expires_at + S_MAX``. Every
+          handshake-minted chain expires (S-7, rev 9), so this tier is
+          bounded by lifetimes exactly as markers are.
+        * **Otherwise** — the bounded cache. *"Dropping it loses nothing a
+          fresh identity could not already have here"*, and revision 9 is
+          explicit that the sentence is true **only** of this case.
+
+        ⚠ **Not *"is its `system/peer` in my content store"*.** Envelope
+        ingest used to store every included identity, so that test let any
+        caller make its own fresh key known and fill the grow-only subtree —
+        the reading revision 5 struck down. Under rev 9 carriage stores
+        nothing at all, which removes the trap at its root rather than
+        guarding against it.
+
+        .. rubric:: Two things go found building this, and both are fail-opens
+
+        * **R9-9 — a party-keyed configuration entry is wider than policy and
+          deny.** It includes a held multi-granter group and *"any entry an
+          extension keys by a party, such as a role assignment"*. go's
+          configuration test did not read role assignments, so a role-holding
+          key whose revocation was cached **would have had its role handed
+          back on eviction**. The registry in
+          :mod:`entity_core.capability.party_config` is this seat's seam for
+          it, and `EXTENSION-ROLE` registers assignments through it.
+        * **R9-1 — a statement bound here is authority too** (go's finding,
+          *not yet ruled* by arch). Revision 9's S-10 binds the verified
+          signatures an operation carries, and those statements go on
+          counting (§7.8 (a)). A key that signed one and holds no
+          configuration or chain here falls to the evictable cache, and once
+          evicted **its bound statements count again** — so *"dropping it
+          loses nothing a fresh identity could not already have"* is false,
+          because a fresh identity has no bound statements. We keep such a
+          revocation, as go does, and say so in the packet: on an unruled
+          point the cohort converging is worth more than a seat holding out,
+          and the direction is fail-closed.
+        """
+        from entity_core.capability.key_revocation import PEER_DENY_ROOT
+        from entity_core.capability.party_config import (
+            configuration_names_party,
+        )
+        from entity_core.capability.record_lifetime import policy_names_key
+
+        hex_key = peer_hash.hex()
+        # ----- tier 1: configuration -----
+        if self.entity_tree.get(f"{PEER_DENY_ROOT}/{hex_key}") is not None:
+            return True
+        if policy_names_key(self.entity_tree, self.content_store, peer_hash):
+            return True
+        if configuration_names_party(
+            self.entity_tree, self.content_store, peer_hash,
+        ):
+            return True
+
+        # ----- tier 2: a chain rooted here that names the key -----
+        #
+        # Read from **this request's** chain, never by scanning the store for
+        # a link that mentions the key: the scan was revision 6's *"a stored
+        # capability link"* tier, which revision 8 removed, and it answered
+        # *"somebody once carried a link naming this key"* rather than
+        # *"this revocation cancels a chain of ours."*
+        if chain_links:
+            for link in chain_links:
+                data = link.get("data") or {}
+                for key_field in ("granter", "grantee"):
+                    value = data.get(key_field)
+                    if (
+                        isinstance(value, (bytes, bytearray))
+                        and bytes(value) == peer_hash
+                    ):
+                        return True
+
+        # ----- R9-1: a statement by this key is bound here -----
+        return self._key_has_bound_statements(peer_hash)
+
+    def _key_has_bound_statements(self, peer_hash: bytes) -> bool:
+        """Is any signature by ``peer_hash`` bound at its invariant pointer?
+
+        go's R9-1, by the same method: a **prefix read of the key's own
+        signature slots**. One prefix, no scan of the whole tree — the slot
+        path is `/{signer_peer_id}/system/signature/{target}` (§3.5), so the
+        key's own statements are a contiguous subtree and the read is keyed
+        by the key, which is what makes it cheap enough to run on every
+        accepted revocation.
+        """
+        identity = self.content_store.get(bytes(peer_hash))
+        if identity is None or identity.type != "system/peer":
+            return False
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+
+        signer_peer_id = peer_id_from_identity_entity({"data": identity.data})
+        if not signer_peer_id:
+            return False
+        prefix = f"{signer_peer_id}/system/signature/"
+        for _ in self.entity_tree.list_prefix(prefix):
+            return True
         return False
 
     def _end_sessions_for_key(self, peer_hash: bytes) -> None:
@@ -3425,6 +3739,26 @@ class Peer:
             self.revoked_key_cache,
         ).refuses_everything
 
+    def _capability_hash_is_revoked(self, link_hash: bytes) -> bool:
+        """Does a marker or the bounded cache name ``link_hash``? (S-7, rev 9)
+
+        The handshake's reuse and mint guards need *"is this exact token
+        revoked"* — **not** `is_revoked`, which walks a chain and asks about
+        keys as well. Here the question is about one hash: the token we are
+        about to hand back, or the bytes we have just computed for a fresh
+        one.
+
+        ⚠ **The cache counts.** A revoke whose lifetime was not known here
+        is held rather than bound (rev 9), and it is *"consulted wherever the
+        marker subtree is"* — so a reuse check that read only the subtree
+        would hand back a token the very next request refuses.
+        """
+        from entity_core.capability.revocation import marker_exists
+
+        return marker_exists(
+            self.entity_tree, bytes(link_hash), self.marker_cache,
+        )
+
     def _inbound_sem(self) -> asyncio.Semaphore:
         """Lazy accessor for the per-peer inbound concurrency semaphore.
 
@@ -3822,6 +4156,21 @@ class Peer:
                     # here switches the handshake's revocation check off,
                     # which is what `test_s9_peer_key_revocation.py` counts.
                     key_revoked=self._key_refuses_authentication,
+                    # S-7/S-8, rev 9 — **the two things the mint needs from
+                    # the peer, and neither is reachable from the handler.**
+                    #
+                    # `now_ms` is `F`, not the wall clock: go's T-1 is a mint
+                    # stamped by one clock and judged on another, which is
+                    # invisible until the seam moves `F` and then expires
+                    # every renewal (R9-4).
+                    #
+                    # `hash_is_revoked` is the marker subtree **and the
+                    # bounded cache**, which is what makes R3a's reuse rule
+                    # meet revocation (R9-3). The handler holds no tree, so a
+                    # `None` here is the check switched off — and that is the
+                    # defect, not a configuration.
+                    now_ms=self.validity_clock.f(),
+                    hash_is_revoked=self._capability_hash_is_revoked,
                 )
 
                 # R6 persistence: record the minted cap in the per-peer
@@ -4457,12 +4806,11 @@ class Peer:
 
         async def _serve(envelope: Envelope) -> None:
             # Same pre-dispatch processing the accepted path runs — which
-            # since rev 7 R-1 means: an inbound EXECUTE's `included` is
-            # **request-scoped** and is ingested (if at all) by the
-            # dispatcher once the chain's root grantee is known, and only a
-            # carried peer revocation is taken here. The verifier resolves
-            # the origination's own authority chain out of the envelope, not
-            # out of the store.
+            # since rev 9 means: an inbound EXECUTE's `included` is
+            # **request-scoped** and persists nothing, and only a carried
+            # peer revocation is taken here. The verifier resolves the
+            # origination's own authority chain out of the envelope, not out
+            # of the store.
             if envelope.root.get("type", "") == Execute.TYPE:
                 self._ingest_peer_revocations(
                     envelope, self._identity_index_for(envelope),
@@ -4569,6 +4917,8 @@ class Peer:
             grants = self.assemble_inbound_grants(who, grantee_hash) or []
             envelope = build_reentry_grant_envelope(
                 self.keypair, grantee_identity, grants, conn.active_hash_format,
+                # S-7 rev 9: a handshake mint, stamped on `F`.
+                now_ms=self.validity_clock.f(),
             )
             # Keep what we authored. The ruled Wielding shape (§6.5 (b)
             # Carriage phase 2) has the acceptor cite the cap / granter /
@@ -5292,6 +5642,7 @@ class Peer:
                 ),
                 revoked_key_cache=self.revoked_key_cache,
                 marker_cache=self.marker_cache,
+                promote_cached_marker=self.promote_cached_marker,
             ),
         ):
             logger.debug("[dispatch:outbound] presented capability is revoked")
@@ -5375,14 +5726,15 @@ class Peer:
             for h in self.handlers.list_handlers()
         )
 
-    def _refuse_unloaded_or_unchosen_seam(
-        self, path: str, chain_root_is_chosen: bool,
+    def _refuse_unloaded_or_unconfigured_seam(
+        self, path: str, caller_is_configured: bool,
     ) -> tuple[int, str] | None:
-        """R-3's two refusals for a `system/validate/` path, or ``None``.
+        """K-35's two refusals for a `system/validate/` path, or ``None``.
 
         ``(404, message)`` with the mode off, ``(403, message)`` for a caller
-        the operator did not choose. See the call site for why both are
-        decided here and not at resolution.
+        whose chain is rooted at no party this peer's configuration names.
+        See the call site for why both are decided here and not at
+        resolution.
         """
         if not path.startswith(self.VALIDATE_PREFIX):
             return None
@@ -5394,13 +5746,14 @@ class Peer:
                 f"{self.VALIDATE_PREFIX} answers 404 in a build that does "
                 "not load it (GUIDE-CONFORMANCE §7a, rev 7 R-3)",
             )
-        if not chain_root_is_chosen:
+        if not caller_is_configured:
             return (
                 403,
                 f"{path} is authorized by a capability covering "
                 f"{self.VALIDATE_PREFIX}*, which neither the floor (§4.4) "
                 "nor the `default` policy entry may confer: this request's "
-                "chain is rooted at no party the operator chose (rev 7 R-3)",
+                "chain is rooted at no party this peer's configuration names "
+                "(K-35, rev 7's seam rule, kept by rev 9)",
             )
         return None
 
@@ -5887,6 +6240,10 @@ class Peer:
             # answers `200` and is never read is the shape S-7 deletes
             # `supports_revocation` for.
             marker_cache=self.marker_cache,
+            # ⭐ Our rev-9 finding: a cached record whose chain resolves here
+            # stops being evictable. Set on the **dispatch** context only —
+            # a wire-shape verification has no pathway to bind with.
+            promote_cached_marker=self.promote_cached_marker,
         )
         verification = verify_request_integrity(
             envelope,
@@ -6124,20 +6481,34 @@ class Peer:
             capability_data, self.peer_id, resolve_identity
         )
 
-        # S-7's durable-write bound (rev 7): **is this request's chain rooted
-        # at a party the operator chose?**
+        # §6.5 ingestion, rev 9 — **carriage persists nothing, for every
+        # caller.** Everything this envelope's `included` carries stays
+        # request-scoped: verified, resolvable at its invariant pointer
+        # through `ctx` for this dispatch, and written to neither the content
+        # store nor the tree. What *does* persist is an operation's own
+        # effect, which binds the signatures carried over the entity it binds
+        # (`HandlerContext.bind_carried_signatures_for`).
         #
-        # Decided here, once, from the chain — the handler holds no envelope
-        # and cannot resolve the chain's root itself. `False` means
-        # *floor-minted*: the floor (§4.4) and the `default` entry name no
-        # one, so the root grantee is whoever authenticated, and a chain
-        # rooted there **makes no durable write**. Revision 5 bounded
-        # case-(b) growth on the opposite premise and keystone found it
-        # (R-2): each fresh identity got its own fresh quota of permanent
-        # markers.
-        chain_root_is_chosen = False
-        if verification.capability_entity is not None:
-            from entity_core.capability.durable_write import chain_payer
+        # Revision 7 made this conditional on the chain being rooted at a
+        # party the operator chose, and charged each binding to that party's
+        # quota. Both are withdrawn (§15): *"carrying is not an effect."*
+        self.ingest_inbound_execute(envelope)
+
+        # ⭐ **K-35's seam rule, and it is the only place a chain's root is
+        # still read.** Revision 9 keeps revision 7's rule — a seam operation
+        # is authorized by a capability covering `system/validate/*`, which
+        # neither the floor (§4.4) nor the `default` entry may cover — and
+        # computing it only for a seam path is the shape rev 9 allows: the
+        # chain walk used to run on **every** request because ingestion
+        # needed it too, and ingestion no longer asks.
+        seam_caller_is_configured = False
+        if (
+            path.startswith(self.VALIDATE_PREFIX)
+            and verification.capability_entity is not None
+        ):
+            from entity_core.capability.record_lifetime import (
+                chain_root_named_by_configuration,
+            )
 
             envelope_included = {
                 ent["content_hash"]: ent
@@ -6152,23 +6523,63 @@ class Peer:
                 stored = self.content_store.get(bytes(h))
                 return stored.to_dict() if stored is not None else None
 
-            chain_payer_hash, chain_root_is_chosen = chain_payer(
+            seam_caller_is_configured = chain_root_named_by_configuration(
                 verification.capability_entity,
                 _chain_lookup,
                 entity_tree=self.entity_tree,
                 content_store=self.content_store,
-                local_peer_id=self.peer_id,
                 local_identity_hash=self._get_local_identity_hash(),
                 included=envelope_included,
             )
-            # §6.5 ingestion, rev 7 R-1 — **after `verify_request`, and only
-            # for a chain the operator chose.** Everything this envelope
-            # carries stays request-scoped otherwise: verified, resolvable
-            # through `ctx` for this dispatch, and persisted nowhere.
-            self.ingest_inbound_execute(
-                envelope,
-                chosen=chain_root_is_chosen,
-                payer=chain_payer_hash if chain_root_is_chosen else None,
+
+        # ⭐ **S-7 rev 9 — is this revoke's record lifetime known here?**
+        #
+        # Decided at dispatch, for **both** cases, because the handler holds
+        # no envelope and cannot resolve the target's chain. Case (b) is
+        # always known: `verify_request` admitted it only by resolving and
+        # rehashing that chain and verifying it here. Case (a) is the new
+        # arm — K-23 rev 8/9's *"a case-(a) revoke of a hash with no chain
+        # carried → `cached: true` unless authored by this peer"* — and it is
+        # work this seat had not done at all, because before rev 9 case (a)
+        # bound unconditionally.
+        revoke_lifetime_known = True
+        revoke_target_chain: list[dict[str, Any]] | None = None
+        revoke_target = self._revoke_target_hash(envelope)
+        if revoke_target is not None:
+            from entity_core.capability.record_lifetime import (
+                revocation_lifetime_known,
+            )
+
+            revoke_carried = {
+                ent["content_hash"]: ent
+                for ent in envelope.included
+                if isinstance(ent, dict) and "content_hash" in ent
+            }
+
+            def _revoke_lookup(h: bytes) -> dict[str, Any] | None:
+                found = revoke_carried.get(bytes(h))
+                if isinstance(found, dict):
+                    return found
+                stored = self.content_store.get(bytes(h))
+                return stored.to_dict() if stored is not None else None
+
+            local_hash = self._get_local_identity_hash()
+            revoke_lifetime_known, revoke_target_chain = (
+                revocation_lifetime_known(
+                    revoke_target,
+                    case_b=verification.case_b_kind is not None,
+                    authored_here=bool(
+                        local_hash is not None
+                        and verified_author_hash is not None
+                        and bytes(verified_author_hash) == bytes(local_hash),
+                    ),
+                    lookup=_revoke_lookup,
+                    entity_tree=self.entity_tree,
+                    content_store=self.content_store,
+                    local_peer_id=self.peer_id,
+                    local_identity_hash=local_hash,
+                    included=revoke_carried,
+                )
             )
 
         # ⭐ **The declared seams are refused HERE, before resolution** (rev 7
@@ -6182,20 +6593,20 @@ class Peer:
         #   answers `501 unsupported_operation`. go measured exactly that
         #   here: *"your catch-all answers 501 for all four, so with the mode
         #   off they are not 404."*
-        # * **mode on, a caller the operator did not choose → `403
-        #   capability_denied`.** A seam operation is authorized by a
-        #   capability covering `system/validate/*`, which neither the floor
-        #   (§4.4) nor the `default` entry may confer. Enforced at **dispatch
-        #   and not at the mint**: go excluded it from the floor's grants at
-        #   the mint and broke every child delegated from a floor capability,
-        #   because a child must inherit every exclude its parent carries
+        # * **mode on, a floor-only caller → `403 capability_denied`.** A
+        #   seam operation is authorized by a capability covering
+        #   `system/validate/*`, which neither the floor (§4.4) nor the
+        #   `default` entry may confer. Enforced at **dispatch and not at the
+        #   mint**: go excluded it from the floor's grants at the mint and
+        #   broke every child delegated from a floor capability, because a
+        #   child must inherit every exclude its parent carries
         #   (go `-08-b` §4.4).
         #
         # Keyed on the request **path**, not on the resolved handler, so the
         # refusal beats the `501` a resolved-but-unsupported operation would
         # otherwise produce — which is the shape rust is measured on.
-        seam_refusal = self._refuse_unloaded_or_unchosen_seam(
-            path, chain_root_is_chosen,
+        seam_refusal = self._refuse_unloaded_or_unconfigured_seam(
+            path, seam_caller_is_configured,
         )
         if seam_refusal is not None:
             status, message = seam_refusal
@@ -6416,11 +6827,42 @@ class Peer:
                 await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()))
                 return
 
-            # Validate deliver_token authorizes inbox access
-            # Check if deliver_token is in content store and grants inbox access
+            # ⛔ **Resolved through the REQUEST'S VIEW, not the store** — S-10
+            # rev 8/9, and this was the first thing rev 9 broke here.
+            #
+            # *"Every consumer resolves a request's entities through the
+            # request's view. The view (`ctx`) holds `included` by verified
+            # content hash **beside** the store."*
+            #
+            # The deliver token is a capability the **caller mints and
+            # carries**. Until revision 9 it was in the store by the time
+            # this ran, because ingestion wrote every `included` entity for
+            # any chain the operator had chosen — and the conformance
+            # harness is such a chain. With carriage persisting nothing the
+            # store read returns `None`, and a `subscribe` with a
+            # `deliver_to` answers **`400 deliver_token not found`**.
+            #
+            # ⭐ **That is the mirror image of the fail-open go warned about
+            # last round** (`-08-a` §4.2: *"the request needs the view to
+            # resolve anything at all"*). There, a granter that stopped
+            # resolving fell back to **this** peer and a foreign grant
+            # covered our namespace. Here the same removal fails **closed**,
+            # which is why the cohort gate found it and a 5,400-green local
+            # suite did not: our own tests construct the handler context
+            # directly and never go through this dispatch branch.
             token_entity = self.content_store.get(deliver_token)
             if token_entity is None:
-                logger.warning("[dispatch] deliver_token not found in content store")
+                carried = envelope_included.get(bytes(deliver_token))
+                if isinstance(carried, dict):
+                    try:
+                        token_entity, _h = Entity.from_wire_dict(carried)
+                    except (KeyError, TypeError, ValueError):
+                        token_entity = None
+            if token_entity is None:
+                logger.warning(
+                    "[dispatch] deliver_token resolves in neither the "
+                    "request's view nor the store",
+                )
                 logger.debug("[dispatch] -> response status=400 code=invalid_request")
                 response = ExecuteResponse.bad_request(
                     request_id=request_id,
@@ -6567,13 +7009,12 @@ class Peer:
             # that has to write the right record.
             case_b_kind=verification.case_b_kind,
             case_b_root_grantee=verification.case_b_root_grantee,
-            case_b_charged_to=verification.case_b_charged_to,
-            # S-7's durable-write bound (rev 7): decided HERE, from the
+            # S-7's record-lifetime rule (rev 9): decided HERE, from the
             # chain, and handed to the handler — because the handler holds no
-            # envelope and cannot resolve the chain's root itself.
-            case_b_chosen=chain_root_is_chosen,
+            # envelope and cannot resolve the target's chain itself.
+            revoke_lifetime_known=revoke_lifetime_known,
+            revoke_target_chain=revoke_target_chain,
             marker_cache=self.marker_cache,
-            durable_write_quota=self.durable_write_quota,
             caller_capability_hash=capability_hash,
             caller_capability_granter_peer_id=granter_frame,  # V7 §PR-8
             remote_identity_hash=conn_state.session.remote_identity_hash,
@@ -6792,7 +7233,11 @@ class Peer:
         # locally; replication completes asynchronously & observably,
         # §5 / §6).
         try:
-            result = await handler(path, operation, params, ctx)
+            # S-10 rev 9: every write this handler makes — and every write a
+            # handler it sub-dispatches to makes — binds the signatures this
+            # request carries over the entity it binds (K-34).
+            with carriage_scope(ctx.included):
+                result = await handler(path, operation, params, ctx)
             status = result.pop("status", 200)
             # A replication-class accepted verdict reports 202 (accepted;
             # completes asynchronously) over a 2xx handler status; it
@@ -6873,7 +7318,12 @@ class Peer:
             request_id: Original request ID for correlation.
         """
         try:
-            result = await handler(path, operation, params, ctx)
+            # S-10 rev 9, as on the synchronous path. The contextvar is
+            # **inherited by this task from the dispatcher that created it**,
+            # so re-entering the scope here is what keeps the async-delivery
+            # path from being the one that binds nothing.
+            with carriage_scope(ctx.included):
+                result = await handler(path, operation, params, ctx)
             status = result.pop("status", 200)
             logger.debug(
                 "[dispatch:async] handler completed: status=%d request=%s",
@@ -7196,7 +7646,8 @@ class Peer:
         )
 
         try:
-            result = await handler(path, operation, params or {}, ctx)
+            with carriage_scope(ctx.included):
+                result = await handler(path, operation, params or {}, ctx)
             status = result.pop("status", 200)
             if status >= 400:
                 error_info = result.get("error", "")

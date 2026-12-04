@@ -49,20 +49,46 @@ async def test_capability_grant_received(server_peer: Peer):
 
 
 @pytest.mark.asyncio
-async def test_connection_cap_has_no_finite_expiry(server_peer: Peer):
-    """Connection cap MUST omit `expires_at` (matches Go's
-    `core/protocol/connect.go`). A finite default forces clients minting
-    chained dispatch caps with their own TTL to clamp below the parent's
-    expiry — they don't (cf. cross-impl tv_rd_caller_expiry_inheritance,
-    where validate-peer mints `now+1h`), so V7 §5.6 attenuation rejects."""
+async def test_the_connection_cap_expires(server_peer: Peer):
+    """**Every capability the handshake mints carries `expires_at`** (S-7,
+    rev 9, MUST).
+
+    ⛔ **This test asserted the opposite, and the opposite was the hole.**
+    It read: *"Connection cap MUST omit `expires_at` … a finite default
+    forces clients minting chained dispatch caps with their own TTL to clamp
+    below the parent's expiry — they don't, so §5.6 attenuation rejects."*
+    The observation was true and the conclusion was backwards: a client that
+    delegates below a connection capability **without** clamping is widening
+    (nil under finite, landed §5.6), and the remedy is the client clamping,
+    not the peer minting immortal authority.
+
+    What was behind the old assertion is go's own threat model, read from the
+    other end. go filed it on 2026-10-06: *"one holder of a **delegable,
+    non-expiring** capability mints links to throwaway keys offline and
+    revokes each, leaving N permanent markers."* Four revisions answered that
+    with a quota, which refused revocations and needed a set of chosen
+    parties that leaked four ways. Revision 9 answers it by making this
+    token expire — the one word in the threat nobody had acted on.
+
+    The value is local policy and is **declared**, which is the MUST; 24
+    hours is ours and matches go's.
+    """
+    from entity_core.handlers.connect import DEFAULT_HANDSHAKE_TTL_MS
+
     client_keypair = Keypair.generate()
     conn = await Connection.connect("127.0.0.1", 19002, client_keypair)
     try:
         assert conn.capability is not None
-        assert "expires_at" not in conn.capability["data"], (
-            "connection cap must omit expires_at; finite expiry blocks "
-            "wire-clients from minting chained caps with reasonable TTLs"
+        data = conn.capability["data"]
+        assert "expires_at" in data, (
+            "a handshake-minted capability MUST carry `expires_at` (S-7, "
+            "rev 9): it is the authority any identity can obtain without an "
+            "operator's act, and lifetime is what bounds the records it can "
+            "cause"
         )
+        created_at = data["created_at"]
+        assert data["expires_at"] == created_at + DEFAULT_HANDSHAKE_TTL_MS
+        assert data["expires_at"] > created_at
     finally:
         conn.close()
         await conn.wait_closed()

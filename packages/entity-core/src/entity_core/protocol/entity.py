@@ -65,6 +65,45 @@ class Entity:
     # received entities (a carried ``content_hash`` is trusted verbatim, §1.8).
     hash_algorithm: int | None = field(default=None, compare=False)
 
+    def __post_init__(self) -> None:
+        """⭐ **§4.5a item 1a — a `system/peer` is pinned to the floor, here.**
+
+        *"Every index keyed by a party … and every field naming one
+        (`signer`, `revoked_by`) uses the `system/peer`'s content hash, which
+        landed §4.5a item 1a pins to ECFv1-SHA-256 on every peer: the same
+        bytes at every peer, under every format."* (S-7, rev 9)
+
+        ⛔ **This was the SHA-384 gate's red, and go called it.** `create_peer_entity`
+        pinned the format and **every other construction path did not** —
+        `Entity.from_dict({"type": "system/peer", …})` leaves
+        `hash_algorithm` as `None`, which resolves to the **process-global
+        default**. On a SHA-384 build that is a 49-byte hash for an entity the
+        spec pins at 33, and the symptoms were exactly the ones measured:
+        four withdrawal records naming a different hash for the constituent
+        (the `{signer}` path segment is a party hash) and three carried peer
+        revocations not enforced (the `peer` field is a party hash, and the
+        index they were looked up in was keyed under the wrong one).
+
+        Revision 8 proposed a *rule* about which format a local party index
+        uses; arch withdrew it at revision 9 as **its own error** (F-1,
+        upheld), because landed §4.5a 1a already fixed the answer and the
+        rule would have made the very miss it meant to close. The code defect
+        was ours, under it.
+
+        **One pin, in the constructor, so there is no second place to miss.**
+        A carried `content_hash` is untouched: §1.8 says a received entity's
+        hash is validated and then trusted, never recomputed, so
+        `from_wire_dict` is unaffected by this and must be.
+        """
+        if (
+            self.type == "system/peer"
+            and self.hash_algorithm is None
+            and self.content_hash is None
+        ):
+            from entity_core.utils.ecf import ALG_ECFV1_SHA256
+
+            self.hash_algorithm = ALG_ECFV1_SHA256
+
     def compute_hash(self) -> Hash:
         """Return the content hash: algorithm byte + DIGEST(ECF({type, data})).
 

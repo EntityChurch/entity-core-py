@@ -10,6 +10,35 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⭐⭐ **`make build` BEFORE A `validate-complete.sh` RUN IS REDUNDANT, AND BELIEVING IT IS THE
+  SAFEGUARD IS WHAT MAKES A BISECT MEASURE THE WRONG CODE.**
+  *2026-10-09. Enforcement point: none needed here — the control is **go's**, in
+  `cmd/peer-manager/podman.go::ensureImage`. What is owed is that we stop citing a precaution
+  that is not the one doing the work.*
+  Our own status prose said *"every run was preceded by `make build`, because the py peer runs
+  as a podman container and a validator run after an edit otherwise measures the last build."*
+  The second half is **false for the validator path**. `peer-manager` builds the image itself,
+  from `../entity-core-py` (or `ENTITY_PYTHON_DIR`), and go built the staleness control
+  deliberately: a **clean** tree at HEAD `C` reuses `entity-core-py:src-C` and skips the build;
+  **a dirty tree or a moved HEAD forces `--no-cache`.** So an edited tree is always rebuilt, and
+  `make build` first changes nothing.
+  ⛔ **The cost of believing otherwise was a bisect that silently measured the wrong commit.**
+  To get a pre-revision-9 SHA-384 baseline we added a worktree at the old tip and ran `make
+  build` **in it** — and then ran the validator, which rebuilt from `../entity-core-py` and
+  measured the **new** code. The result looked plausible: `1753 · 2 F`, byte-identical to the
+  tip's, which reads as *"these two failures are pre-existing"* — the exact conclusion the
+  bisect was run to establish. **A control that produces the expected answer for the wrong
+  reason is worse than no control.** What exposed it was one grep: the baseline log **passed**
+  `security.handshake_token_carries_expires_at`, a row the old code cannot pass.
+  ⭐ **The lesson is the discriminator, not the flag.** `ENTITY_PYTHON_DIR=/tmp/py-bisect` is
+  the fix, and the rule is: **before citing a baseline, assert that the baseline FAILS something
+  the new code passes.** A bisect whose two arms agree everywhere has not been shown to have two
+  arms.
+  ⚠ The `make build` sentence is still right for a peer **we** start from the image — `make
+  test`, an interop peer, a manual `podman run`. It is wrong only where peer-manager owns the
+  build, which is every `validate-complete.sh` run.
+
+
 - ⭐⭐ **A LIVENESS PROBE ONE LEVEL WEAKER THAN ITS SUITE'S ASSERTION REPORTS THE DIFFERENCE AS
   A DEFECT. A PARITY SUITE PROBES THE SURFACE IT IS ABOUT TO COMPARE.**
   *2026-10-07, fourth instance of the fixed-port class and a **new shape**. Enforcement point:

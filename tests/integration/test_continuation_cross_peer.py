@@ -47,7 +47,9 @@ async def peer_b():
     await peer.stop()
 
 
-def _scoped_dispatch_cap(kp_a, parent_hash, *, handler, operation, resource):
+def _scoped_dispatch_cap(
+    kp_a, parent_hash, *, handler, operation, resource, parent_expires_at=None,
+):
     """Mint the §4.2 case 3 dispatch_capability by hand: B-rooted
     (parent = the B-conferred connection cap), installer in-chain as the
     leaf granter, **granted to the dispatching host peer A** (grantee =
@@ -68,6 +70,22 @@ def _scoped_dispatch_cap(kp_a, parent_hash, *, handler, operation, resource):
             "grantee": a_id_hash,           # host peer A == EXECUTE author
             "parent": normalize_hash(parent_hash),  # B-rooted
             "created_at": 0,
+            # ⭐ **The child inherits its parent's expiry** — S-7 rev 9 makes
+            # every handshake-minted capability carry `expires_at`, and a
+            # link below one with **no** `expires_at` is a widening (nil
+            # under finite, landed §5.6) and is refused `403`.
+            #
+            # This harness minted without one and the row went red, which is
+            # exactly the consequence arch predicted (§15.4) and go hit twice
+            # in its own check set (T-3, R9-11). **The fix is the harness's,
+            # not the peer's**: a client that delegates from its connection
+            # token without clamping is asking for more authority than it
+            # holds, and `403` is the right answer.
+            **(
+                {"expires_at": parent_expires_at}
+                if parent_expires_at is not None
+                else {}
+            ),
         },
     )
     scoped_sig = create_signature_entity(
@@ -86,6 +104,7 @@ async def test_cross_peer_dispatch_uses_scoped_cap_and_bundles_chain(peer_b):
     try:
         assert conn.capability is not None
         parent_hash = conn.capability["content_hash"]
+        parent_expires_at = conn.capability["data"].get("expires_at")
         # V7 §PR-8: a host (A) minting a cross-peer dispatch cap for B's
         # namespace MUST name B explicitly — a peer-relative resource now
         # canonicalizes against the *granter* (A), not the verifier (B). The
@@ -94,7 +113,7 @@ async def test_cross_peer_dispatch_uses_scoped_cap_and_bundles_chain(peer_b):
         # because of the (now-fixed) verifier-frame canonicalization bug.
         in_scope = f"entity://{peer_b.peer_id}/system/validate/c3-inscope"
         scoped, scoped_sig, a_id = _scoped_dispatch_cap(
-            kp_a, parent_hash,
+            kp_a, parent_hash, parent_expires_at=parent_expires_at,
             handler="system/inbox", operation="receive", resource=in_scope,
         )
         # §4.3 bundle: leaf cap + its signature + host identity + the
@@ -170,6 +189,7 @@ async def test_out_of_scope_denied_no_silent_escalation(peer_b):
     conn = await Connection.connect("127.0.0.1", 19077, kp_a)
     try:
         parent_hash = conn.capability["content_hash"]
+        parent_expires_at = conn.capability["data"].get("expires_at")
         # V7 §PR-8: a host (A) minting a cross-peer dispatch cap for B's
         # namespace MUST name B explicitly — a peer-relative resource now
         # canonicalizes against the *granter* (A), not the verifier (B). The
@@ -179,7 +199,7 @@ async def test_out_of_scope_denied_no_silent_escalation(peer_b):
         in_scope = f"entity://{peer_b.peer_id}/system/validate/c3-inscope"
         out_scope = "system/validate/c3-escalate"
         scoped, scoped_sig, a_id = _scoped_dispatch_cap(
-            kp_a, parent_hash,
+            kp_a, parent_hash, parent_expires_at=parent_expires_at,
             handler="system/inbox", operation="receive", resource=in_scope,
         )
         bundle = [

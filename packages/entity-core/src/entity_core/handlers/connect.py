@@ -697,16 +697,118 @@ def _grants_fingerprint(grants: list[Grant]) -> bytes:
     return hashlib.sha256(_ecf_encode(payload)).digest()
 
 
+#: This peer's declared lifetime for a capability the handshake or
+#: `connect:renew` mints (S-7, rev 9). **Declared and finite is the MUST; the
+#: value is local policy** — S-0 is explicit that *"the values of bounds are
+#: the operator's"*. 24 hours matches go's default, which costs nothing and
+#: means a cross-impl run does not have to reason about two horizons.
+DEFAULT_HANDSHAKE_TTL_MS = 24 * 60 * 60 * 1000
+
+
+def _handshake_token_is_reusable(
+    capability: _Entity,
+    now_ms: int,
+    hash_is_revoked: Callable[[bytes], bool] | None,
+) -> bool:
+    """R3a's reuse, with revision 9's three guards (go's R9-3).
+
+    Reuse is an optimisation — it saves a mint and keeps one token per
+    (grantee, grants) — so **every guard fails toward minting fresh**, which
+    is always correct and never less authority than the caller asked for.
+    """
+    data = capability.data or {}
+    created_at = data.get("created_at")
+    expires_at = data.get("expires_at")
+
+    # Guard 3: minted under a clock since set back. Such a token is
+    # not-yet-valid on the clock we judge it on, so handing it back delivers
+    # authority the next request cannot use.
+    if isinstance(created_at, int) and not isinstance(created_at, bool):
+        if created_at > now_ms:
+            return False
+
+    # Guard 2: more than half its lifetime must remain, so that reconnecting
+    # extends authority rather than handing back a token about to die.
+    if isinstance(expires_at, int) and not isinstance(expires_at, bool):
+        if expires_at <= now_ms:
+            return False
+        if isinstance(created_at, int) and not isinstance(created_at, bool):
+            lifetime = expires_at - created_at
+            if lifetime > 0 and (expires_at - now_ms) * 2 <= lifetime:
+                return False
+
+    # Guard 1: never hand back a token a marker or the bounded cache names.
+    if hash_is_revoked is not None and hash_is_revoked(capability.compute_hash()):
+        return False
+    return True
+
+
+def _mint_unrevoked(
+    local_keypair: Keypair,
+    grantee_identity: _Entity,
+    grants: list[Grant],
+    *,
+    expires_in_ms: int | None,
+    algorithm: int | None,
+    now_ms: int,
+    hash_is_revoked: Callable[[bytes], bool] | None,
+    attempts: int = 8,
+) -> tuple[_Entity, _Entity, _Entity]:
+    """Mint a connection capability whose hash is not already revoked.
+
+    ⛔ **A fresh mint can be born revoked**, and that is not a race — it is
+    arithmetic. The token's bytes are `{grants, granter, grantee, created_at,
+    expires_at}`; reconnect inside the same millisecond as a revoked token
+    and every field matches, so the content hash matches, so the marker that
+    revoked the old one names the new one. go found it below its own reuse
+    layer (R9-3) and steps `created_at` until no marker names the result.
+
+    ⭐ **We step BACKWARD, and go steps forward.** Forward is the obvious
+    direction and it can mint a token that is **not yet valid**: `created_at`
+    = `F + 1` fails S-8's *started* test for a millisecond, and the declared
+    skew is what saves it rather than the design. Backward is strictly in the
+    past, so the token is valid the instant it exists, and the only thing it
+    shortens is the token's own life by a millisecond. The value of
+    `created_at` is local policy either way, so the divergence is unobservable
+    — it is reported to go as a finding, not built as a disagreement.
+    """
+    created = now_ms
+    for _ in range(max(1, attempts)):
+        triple = create_capability_token(
+            local_keypair,
+            grantee_identity,
+            grants,
+            expires_in_ms=expires_in_ms,
+            algorithm=algorithm,
+            now_ms=created,
+        )
+        if hash_is_revoked is None or not hash_is_revoked(triple[0].compute_hash()):
+            return triple
+        created -= 1
+    # Every attempt collided with a revoked hash. Returning the last one
+    # would hand back a token the peer refuses; the honest outcome is to
+    # fail the handshake, because a connection whose capability is revoked
+    # authorizes nothing and saying otherwise is the lie R9-3 is about.
+    raise ConnectError(
+        "could not mint an unrevoked connection capability: every candidate "
+        "hash is named by a revocation marker (S-7, rev 9)",
+        code="capability_revoked",
+        status=403,
+    )
+
+
 def handle_connect_authenticate(
     state: ConnectState,
     params: dict[str, Any],
     envelope: Envelope,
     local_keypair: Keypair,
     grants: list[Grant],
-    expires_in_ms: int | None = None,
+    expires_in_ms: int | None = DEFAULT_HANDSHAKE_TTL_MS,
     *,
     held_capability: tuple[_Entity, _Entity, _Entity] | None = None,
     key_revoked: Callable[[bytes], bool] | None = None,
+    now_ms: int | None = None,
+    hash_is_revoked: Callable[[bytes], bool] | None = None,
 ) -> tuple[ConnectState, ExecuteResponse, Envelope, tuple[_Entity, _Entity, _Entity], bool]:
     """Handle a connect authenticate from the remote peer (responder side).
 
@@ -722,15 +824,29 @@ def handle_connect_authenticate(
         envelope: The envelope containing the AUTHENTICATE (for signature lookup).
         local_keypair: Our keypair.
         grants: Permission grants for the connect capability.
-        expires_in_ms: Optional capability expiration time in milliseconds.
-            Default is None — connection cap omits `expires_at`, matching
-            Go (`core/protocol/connect.go` issues caps with no `ExpiresAt`).
-            A finite default would force callers minting chained caps with
-            their own TTL to clamp below the connection cap's expiry, which
-            cross-impl tests don't do (e.g. tv_rd_caller_expiry_inheritance
-            mints `now + 1h`, parented at a connection cap also issued at
-            `now + 1h` — the chained cap's expiry exceeds the parent by the
-            connect→mint latency and V7 §5.6 attenuation rejects it).
+        expires_in_ms: The connection capability's lifetime, in
+            milliseconds. **Every capability the handshake mints carries
+            `expires_at` (S-7, rev 9, MUST)**; the value is local policy and
+            this peer declares :data:`DEFAULT_HANDSHAKE_TTL_MS`.
+
+            ⛔ **This defaulted to `None`, which minted a NON-EXPIRING
+            connection capability**, and that was the half of go's own threat
+            model nobody had closed. The threat go filed on 2026-10-06 was
+            *"one holder of a **delegable, non-expiring** capability mints
+            links to throwaway keys offline and revokes each, leaving N
+            permanent markers."* Four revisions answered it with a quota;
+            revision 9 answers it by making the authority **anyone can get
+            without an operator's act** expire, which is exactly what this
+            parameter mints. The quota is withdrawn and this default is what
+            replaces it.
+
+            The old docstring's reason for `None` is now the consequence to
+            expect, not an argument against: a caller delegating below a
+            connection capability **must** clamp to the parent's expiry, and
+            one that delegates with no expiry is widening (nil under finite,
+            landed §5.6) and gets `403`. go hit it in its own harness twice
+            (T-3, R9-11). The remedy is the delegator's, and S-6's
+            `connect:renew` is how a live holder keeps authority.
 
     Args (continued):
         held_capability: Optional pre-fetched ``(capability_entity,
@@ -1155,16 +1271,46 @@ def handle_connect_authenticate(
     # `entity_core.peer.session_entity.read_held_capability`). When absent,
     # mint fresh and report ``minted_fresh=True`` so the caller persists the
     # session entity.
+    #
+    # ⭐ **Three guards on reuse, and one below it** — go's trap T-2 / its
+    # unruled finding R9-3, which revision 9 creates by asking a holder to
+    # revoke its own handshake token (K-23 rev 9). Landed R3a says *"two
+    # handshakes resolve to the same token"*; it was written before a
+    # handshake token could be revoked or could expire, and the three ways it
+    # now goes wrong are each a live defect:
+    #
+    #   1. **A revoked token handed straight back.** A holder revokes its own
+    #      handshake token by case (a), reconnects, and R3a returns the same
+    #      one — authority the peer has already been told to stop honouring.
+    #      Observable: go's `revocation_case_a_own_handshake_token_bound`.
+    #   2. **Reuse with almost no lifetime left.** A token reused at 99 % of
+    #      its life is authority that dies seconds after the handshake that
+    #      delivered it, so reconnecting stops being a way to stay
+    #      authorized. Reuse only while **more than half** remains, which
+    #      makes renewal extend authority rather than merely restate it.
+    #      (A *value*, so it is ours: the rule is that reuse must not
+    #      shorten authority.)
+    #   3. **A token minted under a clock since set back** — `created_at`
+    #      ahead of now, which is not-yet-valid on the clock we judge it on.
+    #
+    # And below the reuse layer: a **fresh** mint in the same millisecond as
+    # a revoked token is byte-identical to it (content addressing plus a
+    # millisecond stamp), so it is already revoked the moment it is minted.
+    now_for_mint = int(time.time() * 1000) if now_ms is None else now_ms
     minted_fresh = False
-    if held_capability is not None:
+    if held_capability is not None and _handshake_token_is_reusable(
+        held_capability[0], now_for_mint, hash_is_revoked,
+    ):
         capability_entity, granter_identity, cap_signature = held_capability
     else:
-        capability_entity, granter_identity, cap_signature = create_capability_token(
+        capability_entity, granter_identity, cap_signature = _mint_unrevoked(
             local_keypair,
             grantee_identity,
             grants,
             expires_in_ms=expires_in_ms,
             algorithm=active_format,
+            now_ms=now_for_mint,
+            hash_is_revoked=hash_is_revoked,
         )
         minted_fresh = True
 

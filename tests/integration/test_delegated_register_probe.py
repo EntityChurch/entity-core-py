@@ -65,6 +65,7 @@ def _mint_child(
     delegator_kp: Keypair,
     parent_hash: bytes,
     grants: list[dict],
+    parent_expires_at: int | None = None,
 ) -> tuple[dict, dict]:
     """Client-side self-attenuation: the parent's grantee mints a child under it
     and signs it. Grantee stays the delegator, which is the shape py's own
@@ -85,6 +86,16 @@ def _mint_child(
             "grantee": identity_hash,
             "created_at": _now_ms(),
             "parent": parent_hash,
+            # S-7 rev 9: the parent is a handshake-minted capability and now
+            # carries `expires_at`, so a child with none is a widening (nil
+            # under finite, §5.6) and is refused `403`. A client that
+            # self-attenuates below its connection token has to clamp — go
+            # hit the same thing in its own harness (T-3).
+            **(
+                {"expires_at": parent_expires_at}
+                if parent_expires_at is not None
+                else {}
+            ),
         },
     )
     sig = create_signature_entity(
@@ -141,6 +152,7 @@ async def _register_under_child(peer, conn, *, label, grants) -> tuple[int, str]
         delegator_kp=conn.keypair,
         parent_hash=conn.capability["content_hash"],
         grants=grants,
+        parent_expires_at=conn.capability["data"].get("expires_at"),
     )
     chain = [child_sig, conn.capability, *(conn.capability_chain or [])]
     resp = await asyncio.wait_for(

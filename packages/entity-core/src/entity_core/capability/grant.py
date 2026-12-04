@@ -42,6 +42,7 @@ def create_capability_token(
     expires_in_ms: int | None = None,
     *,
     algorithm: int | None = None,
+    now_ms: int | None = None,
 ) -> tuple[Entity, Entity, Entity]:
     """Create a capability token with supporting entities.
 
@@ -86,7 +87,24 @@ def create_capability_token(
 
     # V4: granter/grantee in data as bytes for content_hash security
     # V4 §3.6: created_at is required, optional fields are omitted (not null)
-    now_ms = int(time.time() * 1000)
+    #
+    # ⛔ **STAMPED BY THE CLOCK VALIDITY IS JUDGED ON** — go's trap T-1, and
+    # it is invisible until something moves `F`.
+    #
+    # This read `time.time()` and validity is judged on `F` (S-8: *"one
+    # validity predicate, on the verifier's clock"*). The two agree in every
+    # ordinary build, so nothing shows — until the declared clock seam steps
+    # `F`, after which **renewal re-issues a token already expired on `F`**
+    # and every signed request on the connection answers `401 stale_request`.
+    # go hit it in its own build and named the remedy as a rule worth
+    # stating: *"a peer stamps what it mints by the clock it judges validity
+    # on."*
+    #
+    # `None` keeps the wall clock, for the callers with no peer behind them
+    # (fixtures, the conformance emitter) — a mint with no verifier has no
+    # `F` to read.
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
     cap_data: dict[str, Any] = {
         "grants": [g.to_dict() for g in grants],
         "granter": granter_hash,  # V4: bytes

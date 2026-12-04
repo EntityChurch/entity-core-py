@@ -439,22 +439,31 @@ def test_a_constituent_targeting_the_root_writes_a_withdrawal():
     assert verdict.kind == "withdrawal"
 
 
-def test_a_withdrawal_is_charged_to_the_constituent_not_the_root_grantee():
-    """Rev 7 R-4: *"always the constituent."*
+def test_a_withdrawal_names_no_payer_at_all():
+    """Rev 9: the verdict carries **no** `charged_to`, because nothing pays.
 
-    Revision 6 charged a withdrawal to the constituent only *before*
-    `threshold`, and that let the **withdrawer choose the payer**: the count
-    is over the signatures in its own `included`, so it could include them
-    and drain the root grantee's quota until that grantee's own case-(b)
-    revokes answered `429`.
+    ⛔ **This row asserted the opposite two revisions running**, and the
+    history is the point. Revision 6 charged a withdrawal to the constituent
+    only *before* `threshold`, and revision 7 found that let the **withdrawer
+    choose the payer**: the count is over the signatures in its own
+    `included`, so it could include them and drain the root grantee's quota
+    until that grantee's own case-(b) revokes answered `429`. Revision 7's
+    answer was *"always the constituent."*
+
+    Revision 9 removes the question. There is no quota to drain, so there is
+    nobody to charge, and the field that recorded it is gone from the verdict
+    and from both record types. `root_grantee` survives — a caller
+    occasionally needs to name the party a chain is rooted at — but it is no
+    longer a payer.
     """
     w = _GroupWorld()
     verdict = w.withdraw(w.root, w.b[2], tree=w.group_tree)
     assert verdict.authorized, verdict.reason
-    assert verdict.charged_to == w.b[2]
-    # The root grantee is carol, and she is NOT who pays.
+    assert not hasattr(verdict, "charged_to"), (
+        "`charged_to` is withdrawn with the quota (rev 9, §15.1); leaving the "
+        "field on the verdict leaves a payer a later caller can resurrect"
+    )
     assert verdict.root_grantee == w.c[2]
-    assert verdict.charged_to != verdict.root_grantee
 
 
 def test_a_withdrawal_with_no_group_held_and_no_local_signature_is_refused():

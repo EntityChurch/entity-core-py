@@ -74,6 +74,29 @@ class AuthenticatedRequest:
         )
 
 
+def _is_well_formed_hash(value: Any) -> bool:
+    """Is ``value`` a syntactically valid `system/hash`? (§1.2's table)
+
+    A format code the table knows, followed by **exactly** that code's digest
+    length. `normalize_hash` deliberately does not check this — it normalizes
+    a shape, it does not adjudicate one — so a three-byte blob reads as
+    *"format 0x00, two-byte digest"* and compares unequal to every real hash.
+
+    ⚠ **The distinction is load-bearing exactly once**, at rev 8's R-i: a
+    malformed grantee is `401 unresolvable_grantee` and a well-formed one
+    that is not the author is `403 capability_denied`. Without this
+    predicate the malformed case falls into the mismatch arm and reports a
+    caller presenting someone else's authority, when what actually arrived
+    was a broken chain.
+    """
+    if not isinstance(value, (bytes, bytearray)) or len(value) < 1:
+        return False
+    from entity_core.utils.ecf import DIGEST_SIZES
+
+    expected = DIGEST_SIZES.get(value[0])
+    return expected is not None and len(value) == expected + 1
+
+
 def create_peer_entity(public_key: bytes, key_type: str = "ed25519") -> Entity:
     """V7 v7.65 §2 — build a canonical system/peer entity from (pubkey, key_type).
 
@@ -305,17 +328,11 @@ class VerificationResult:
     #: path would kill a K-of-N grant that still has slack — which is what go
     #: did at revision 4 and what Q-19 moved both seats off.
     case_b_kind: str | None = None
-    #: S-7 (rev 5): the chain's root grantee, which is who the durable write
-    #: is charged against. **Not the revoker** — one holder of a delegable
-    #: capability can mint links to fresh keys offline without limit, and
-    #: each fresh key is a granter of its own children, so a per-revoker
-    #: quota bounds nothing.
+    #: S-7: the chain's root grantee, as case (b) resolved it. It no longer
+    #: names a payer — the quota and every rule conditioned on *chosen* are
+    #: withdrawn (rev 9, §15) — and what bounds the record store now is that
+    #: a record lives only as long as what it cancels.
     case_b_root_grantee: bytes | None = None
-    #: S-7 (rev 6/7): whose quota this case-(b) write counts against and
-    #: whose `charged_to` the record carries. A **marker** charges the
-    #: chain's root grantee; a **withdrawal** charges the withdrawing
-    #: constituent, always — the withdrawer never picks its payer.
-    case_b_charged_to: bytes | None = None
     #: S-5's pinned order, rev 7 G-1: *chain → scope → validity →
     #: revocation*. Set only when the caller asked for the deferral, and then
     #: ``valid`` means **the chain is sound**, nothing more: the caller MUST
@@ -581,7 +598,6 @@ def verify_request_integrity(
                 capability_entity=capability_entity,
                 case_b_kind=verdict.kind,
                 case_b_root_grantee=verdict.root_grantee,
-                case_b_charged_to=verdict.charged_to,
             )
         # ⛔ **There is no longer a case-(b) failure that short-circuits.**
         # A constituent aiming below its group root used to be refused here,
@@ -606,32 +622,78 @@ def verify_request_integrity(
     # grantee was previously only seen by the == author test below, which
     # collapsed an unresolvable grantee into a generic 403. (AUTHZ-GRANTEE-1.)
     #
-    # ⚠ **R-1 makes this carve-out reach much further than it used to, and we
-    # left it alone.** With an inbound EXECUTE's `included` request-scoped, a
-    # chain presented without some *other* party's identity is ordinary — so
-    # a constituent aiming below a group root now gets `401
-    # unresolvable_grantee` where S-7's prose names `403 capability_denied`
-    # (go measures it as a WARN: *"refused, and the link below survives, but
-    # answered 401"*). Resolving the grantee only when it claims to be the
-    # author would fix that and **contradict a landed vector**:
-    # AUTHZ-GRANTEE-1 / Class B-Python-1 says resolution precedes matching,
-    # and `test_authz_error_codes_v7_71.py::test_unresolvable_grantee_is_401_
-    # not_403` holds it. Two rules collide and only one of them is normative,
-    # so the landed one wins here and the collision is routed as
-    # `SA-PY-81` — reordering on the strength of a prose sentence is how a
-    # seat ends up non-conformant on the vector nobody re-ran.
+    # ⭐ **THE LEAF'S GRANTEE IS MATCHED BEFORE IT IS RESOLVED** — rev 8
+    # (R-i), which is **our own `SA-PY-81` ruled in our favour**.
+    #
+    # > *"At the chain step, the leaf link's `grantee` is compared with the
+    # > request's `author` **by hash** before any resolution: a well-formed
+    # > `grantee` that is not the author is **403 `capability_denied`**, and
+    # > no resolution is attempted. **401 `unresolvable_grantee`** remains
+    # > for a `grantee` that is absent, zero or not a well-formed hash, and
+    # > for one that is the author's and does not resolve."*
+    #
+    # ⛔ **This order was the other way round, deliberately and on the
+    # record.** Landed PR-3 resolves first, and the vector `AUTHZ-GRANTEE-1`
+    # held it; S-7's prose named `403` for a constituent aiming below a group
+    # root. Two rules collided, one was normative, and this comment used to
+    # say *"the landed one wins here and the collision is routed"* — which
+    # was the right call at the time and is the reason the filing exists.
+    #
+    # Arch's reasoning for moving is stronger than the symptom go measured
+    # (a `401` where a `403` was named): **under request scoping,
+    # resolution-first made the status code depend on what some other party
+    # happened to carry.** A chain presented without the grantee's identity
+    # is ordinary now, so the same refusal answered `401` or `403` according
+    # to the contents of an unrelated field — and *"resolving a grantee that
+    # is about to be refused for not being the author is work with no verdict
+    # in it."*
+    #
+    # The three arms, in order, and each is a different question:
+    from entity_core.capability.token import grantee_is_zero
+
     grantee_lookup = entity_lookup if entity_lookup else envelope.find_included
-    if grantee_hash is None or grantee_lookup(grantee_hash) is None:
+    if (
+        grantee_hash is None
+        or grantee_is_zero(grantee_hash)
+        or not _is_well_formed_hash(grantee_hash)
+    ):
+        # Absent, **zero**, or not a well-formed hash — nothing to compare,
+        # so the fault really is in the chain.
+        #
+        # ⚠ **Zero is spelled out, and it is the arm that is easy to lose.**
+        # A zero hash is *well-formed* — right length, right format byte —
+        # so it reaches the author comparison and is refused as a mismatch,
+        # which is the wrong code and the wrong story: a bearer cap naming
+        # nobody is a malformed chain, not a caller presenting someone
+        # else's authority. R-i names all three of absent, zero and
+        # malformed in one breath for that reason.
         return VerificationResult(
             valid=False,
-            error="Capability grantee unresolvable",
+            error="Capability grantee is absent, zero or malformed",
             error_code="unresolvable_grantee",
         )
 
     if not hash_equals(grantee_hash, author_hash):
+        # Well-formed and not the author: **403, and no resolution.** The
+        # answer does not depend on whether this peer can resolve a party
+        # that is irrelevant to the verdict.
         return VerificationResult(
             valid=False,
-            error=f"Capability grantee doesn't match author: grantee={hash_to_display(grantee_hash) if grantee_hash else 'None'}, author={hash_to_display(author_hash) if author_hash else 'None'}"
+            error=(
+                f"Capability grantee doesn't match author: "
+                f"grantee={hash_to_display(grantee_hash)}, "
+                f"author={hash_to_display(author_hash) if author_hash else 'None'}"
+            ),
+            error_code="capability_denied",
+        )
+
+    if grantee_lookup(grantee_hash) is None:
+        # The author's own grantee, and it does not resolve. This is the arm
+        # `AUTHZ-GRANTEE-1` is re-read against, and it is still `401`.
+        return VerificationResult(
+            valid=False,
+            error="Capability grantee unresolvable",
+            error_code="unresolvable_grantee",
         )
 
     # V4 §5.2: Verify full capability chain (including root cap verification)

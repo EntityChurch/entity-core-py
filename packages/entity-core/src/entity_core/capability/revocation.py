@@ -139,6 +139,16 @@ class MarkerCache:
             self._entries.move_to_end(key)
         return entry
 
+    def discard(self, link_hash: bytes) -> dict[str, Any] | None:
+        """Drop an entry, because it has been **bound** (our rev-9 finding).
+
+        The only caller is `Peer.promote_cached_marker`, and the ordering
+        there matters: bind first, discard second. A discard-then-bind that
+        failed between the two would drop the record entirely — which is the
+        fail-open this whole promotion exists to close.
+        """
+        return self._entries.pop(bytes(link_hash), None)
+
     def __contains__(self, link_hash: object) -> bool:
         return (
             isinstance(link_hash, (bytes, bytearray))
@@ -214,6 +224,15 @@ class DefaultRevocationContext:
     #: one cannot see them, so a peer's own contexts MUST carry it: the
     #: alternative is a `revoke` that answers `200` and cancels nothing.
     marker_cache: Any = None
+    #: ⭐ **Our finding against revision 9** — ``(link_hash, presented) ->
+    #: bool``, called when the walk hits a **cached** record for a link whose
+    #: chain it has just resolved. The chain resolving is the proof the
+    #: record's lifetime is knowable, so the record stops needing to be
+    #: evictable; without it, any authenticated identity floods the LRU and
+    #: the revoked authority revives. See the call site in
+    #: :func:`is_revoked`. ``None`` on a bare wire-shape verification, which
+    #: has no peer behind it to bind anything.
+    promote_cached_marker: Any = None
 
     def capability_path_for(self, cap_hash: bytes) -> str | None:
         return capability_path_for(self.entity_tree, cap_hash)
@@ -329,9 +348,41 @@ def is_revoked(
             return True
         visited.add(current_hash)
 
-        if marker_exists(
-            entity_tree, current_hash, getattr(ctx, "marker_cache", None),
-        ):
+        cache = getattr(ctx, "marker_cache", None)
+        if marker_exists(entity_tree, current_hash, cache):
+            # ⭐ **A CACHED RECORD IS PROMOTED THE MOMENT ITS TARGET'S CHAIN
+            # RESOLVES HERE — and this is OUR finding against revision 9, not
+            # something the text asks for.**
+            #
+            # S-7 sends a revoke whose target *the revoker* cannot resolve to
+            # a chain rooted here into a bounded cache. The holder's view is
+            # not the revoker's: a holder presents the whole chain, which is
+            # how it gets authorized at all. So a token can be unresolvable
+            # at revoke time and fully resolvable at use time, and the record
+            # that cancels it sits in an **evictable LRU of declared size**
+            # while the authority it cancels is live.
+            #
+            # ⛔ **That is defeasible by a third party, cheaply.** A revoke is
+            # *"never refused for want of a budget"*, so any authenticated
+            # identity can send `declared_size` revokes of hashes that
+            # resolve to nothing, each answered `200 cached: true`, and evict
+            # the operator's genuine record. The holder then presents its
+            # chain, nothing names it, and **the revoked authority is
+            # honoured again**. Arch flagged the cache tier as *"where
+            # revision 9 could be wrong"* (§15.4) and described it as merely
+            # *honest*; the flood makes it worse than honest.
+            #
+            # The remedy is already in revision 9's own vocabulary, one
+            # section over: S-9 says a cached **key** revocation is *"bound
+            # if the key gains authority while cached."* The same sentence is
+            # missing for markers, and the asymmetry is the tell. Here the
+            # triggering event is better than "gains authority": the chain
+            # walk that just resolved this link **is** the proof its lifetime
+            # is knowable, and it costs nothing extra to act on.
+            if cache is not None and cache.get(current_hash) is not None:
+                promote = getattr(ctx, "promote_cached_marker", None)
+                if callable(promote):
+                    promote(current_hash, capability)
             return True
         if any_key_revoked(current, ctx):
             return True
@@ -347,6 +398,32 @@ def is_revoked(
         current = parent
 
 
+def resolve_chain_links(
+    capability: dict[str, Any] | Entity,
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+    included: dict[bytes, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
+    """:func:`chain_links` for a caller that holds a tree and a store.
+
+    The **only** reason this exists is that chain resolution and the
+    revocation predicate are different questions with different safety
+    properties, and the predicate's context carries an injected
+    `any_key_revoked` whose default is fail-open. A caller resolving links
+    for a marker's `expires_at` has no business constructing that object —
+    and the gate that counts those constructions is right to refuse to tell
+    the two apart.
+    """
+    return chain_links(
+        capability,
+        DefaultRevocationContext(
+            entity_tree=entity_tree,
+            content_store=content_store,
+            included=included,
+        ),
+    )
+
+
 def chain_links(
     capability: dict[str, Any] | Entity,
     ctx: RevocationContext,
@@ -359,6 +436,14 @@ def chain_links(
     root grantee a quota is charged to, case (b)'s linkage check) each have
     their own refusal for an unresolvable chain and none of them is
     *"revoked"*.
+
+    ⚠ **Chain resolution is not a revocation decision**, so a caller that
+    only wants the links should use :func:`resolve_chain_links` and **not**
+    build a `DefaultRevocationContext` for it. A context built for this has
+    no `any_key_revoked` and no caches, and the gate in
+    `tests/unit/test_s7_every_link.py` cannot tell it from one that is about
+    to run the predicate with S-9 switched off — so it correctly fails the
+    whole file. One function, one purpose.
     """
     current = _as_entity_dict(capability)
     if current is None:
@@ -390,7 +475,7 @@ def write_revocation_marker(
     *,
     emit_ctx: Any,
     revoked_at: int,
-    revoked_by: bytes | None = None,
+    revoked_by: bytes,
     reason: str | None = None,
     content_store: ContentStore | None = None,
 ) -> bytes | None:
@@ -426,11 +511,23 @@ def write_revocation_marker(
     if tree.get(path) is not None:
         return None
 
-    marker_data: dict[str, Any] = {"token": token_hash, "revoked_at": revoked_at}
+    marker_data: dict[str, Any] = {
+        "token": token_hash,
+        "revoked_at": revoked_at,
+        # S-7 rev 8 (R-h): **required, with no default.** A keyword with no
+        # default is the enforcement point: this seat's three internal
+        # revocation flows — `EXTENSION-ROLE`'s unassign and re-derive sweeps
+        # and `EXTENSION-IDENTITY`'s cascade — all wrote markers with the
+        # field absent, and nothing could tell that from a marker whose
+        # revoker was genuinely unknown. We argued the field should stay
+        # optional for exactly those flows; arch answered by naming the peer
+        # (*"this peer is the revoker of what it revokes on its own
+        # decision"*), which is the better answer, and making the parameter
+        # mandatory is how the next such flow is forced to answer too.
+        "revoked_by": revoked_by,
+    }
     if reason:
         marker_data["reason"] = reason
-    if revoked_by is not None:
-        marker_data["revoked_by"] = revoked_by
 
     if content_store is not None:
         stored = content_store.get(token_hash)

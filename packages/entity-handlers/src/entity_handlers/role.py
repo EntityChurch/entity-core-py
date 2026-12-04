@@ -331,6 +331,19 @@ def _peer_relative(path: str, local_peer_id: str) -> str:
     return path
 
 
+def _this_peer_hash(keypair: Any) -> bytes:
+    """This peer's own `system/peer` content hash, for `revoked_by`.
+
+    S-7 rev 8 (R-h): a marker this peer writes **on its own decision** —
+    which every revocation in this module is, because the role machinery
+    decides them, not a caller — names **this peer** as the revoker. The
+    field is required, so this has no `None` arm: a role flow without a
+    keypair cannot sign a token in the first place, and returning `b""`
+    would write a marker naming the zero party.
+    """
+    return create_identity_entity(keypair).compute_hash()
+
+
 def role_definition_path(context: str, role_name: str) -> str:
     return f"{ROLE_PREFIX}{context}/{role_name}"
 
@@ -586,6 +599,7 @@ def _sweep_role_derived_paths(
     peer_id_hex: str,
     *,
     emit_ctx: EmitContext,
+    revoked_by: bytes,
 ) -> list[bytes]:
     """Delete all role-derived tokens for (context, peer_id_hex).
 
@@ -631,6 +645,11 @@ def _sweep_role_derived_paths(
         if prev is not None:
             write_revocation_marker(
                 pathway, prev, emit_ctx=emit_ctx, revoked_at=_now_ms(),
+                # S-7 rev 8 (R-h): a marker this peer writes on **its own
+                # decision** names this peer. An `exclude` sweep has no
+                # caller to name — the write is the role machinery's — and
+                # arch's ruling is that this peer is then the revoker.
+                revoked_by=revoked_by,
             )
     return revoked
 
@@ -647,6 +666,7 @@ def _sweep_role_derived_tokens(
         context,
         peer_id_hex,
         emit_ctx=EmitContext.from_handler_grant(ctx, operation),
+        revoked_by=_this_peer_hash(ctx.keypair),
     )
 
 
@@ -657,6 +677,7 @@ def _revoke_token_at_role_derived_path(
     token_hash: bytes,
     *,
     emit_ctx: EmitContext,
+    revoked_by: bytes,
 ) -> bool:
     """Revoke a single token by hash. Returns True if the binding was
     found and removed, False otherwise.
@@ -675,6 +696,7 @@ def _revoke_token_at_role_derived_path(
     # signature was never authority.
     write_revocation_marker(
         pathway, token_hash, emit_ctx=emit_ctx, revoked_at=_now_ms(),
+        revoked_by=revoked_by,
     )
     return True
 
@@ -688,6 +710,7 @@ def _rollback_role_derived_cap(
     role_name: str | None,
     assignment_path: str | None,
     emit_ctx: EmitContext,
+    revoked_by: bytes,
 ) -> None:
     """PR-2 (v2.0 §6.6): roll back a freshly-issued role-derived cap when
     a concurrent `:exclude` lands during an `:assign` / `:re-derive`
@@ -710,6 +733,7 @@ def _rollback_role_derived_cap(
     """
     _revoke_token_at_role_derived_path(
         pathway, context, peer_id_hex, token_hash, emit_ctx=emit_ctx,
+        revoked_by=revoked_by,
     )
     if role_name is not None:
         link_path = role_derived_token_link_path(context, peer_id_hex, role_name)
@@ -985,6 +1009,7 @@ def _re_derive_role_internal(
                     assignee_peer_id_hex,
                     old_hash,
                     emit_ctx=emit_ctx_handler,
+                    revoked_by=_this_peer_hash(keypair),
                 ):
                     revoked.append(old_hash)
 
@@ -1004,6 +1029,7 @@ def _re_derive_role_internal(
                 role_name=role_name,
                 assignment_path=None,
                 emit_ctx=emit_ctx_handler,
+                revoked_by=_this_peer_hash(keypair),
             )
             new_tokens.pop()
             try:
@@ -1485,6 +1511,7 @@ async def _handle_assign(
             role_name=role_name,
             assignment_path=target_path,
             emit_ctx=emit_ctx,
+            revoked_by=_this_peer_hash(ctx.keypair),
         )
         return _error(
             403, "assignee_excluded",
@@ -1513,6 +1540,7 @@ def _unassign_one_role(
     role_name: str,
     assignment_path: str,
     emit_ctx: EmitContext,
+    revoked_by: bytes,
 ) -> list[bytes]:
     """Remove ONE (context, peer, role) assignment + its linkage entity
     + its single role-derived cap. Returns the list of revoked token
@@ -1540,6 +1568,7 @@ def _unassign_one_role(
             peer_id_hex,
             token_hash,
             emit_ctx=emit_ctx,
+            revoked_by=revoked_by,
         ):
             revoked.append(token_hash)
         pathway.delete(
@@ -1590,6 +1619,7 @@ async def _handle_unassign(
             role_name=role_name,
             assignment_path=target_path,
             emit_ctx=emit_ctx,
+            revoked_by=_this_peer_hash(ctx.keypair),
         )
         return _ok(
             "system/role/unassign-result",
@@ -1633,6 +1663,7 @@ async def _handle_unassign(
             role_name=role_seen,
             assignment_path=full_uri,
             emit_ctx=emit_ctx,
+            revoked_by=_this_peer_hash(ctx.keypair),
         ))
 
     # `assignment_path` echoes the resource as received (per SI-27 echo
@@ -2094,6 +2125,7 @@ async def _handle_delegate(
             role_name=None,  # delegate flow writes no linkage entity
             assignment_path=None,
             emit_ctx=EmitContext.from_handler_grant(ctx, _OP_DELEGATE),
+            revoked_by=_this_peer_hash(ctx.keypair),
         )
         return _error(
             403, "delegate_excluded",
@@ -2285,6 +2317,7 @@ class _RoleExclusionWatcher:
             context,
             peer_id,
             emit_ctx=emit_ctx,
+            revoked_by=_this_peer_hash(self._ext._keypair),
         )
         return None
 
@@ -2350,6 +2383,45 @@ class _RoleDefinitionWatcher:
         return None
 
 
+def _assignment_names_party(
+    entity_tree: Any, content_store: Any, party_hash: bytes,
+) -> bool:
+    """Is ``party_hash`` named by a role assignment bound here? (S-9, rev 9)
+
+    ⭐ **A role assignment is configuration keyed by a party**, which is
+    exactly the clause S-9's configuration tier ends with — *"or any entry an
+    extension keys by a party, such as a role assignment"* — and it is the one
+    go missed in its own build (R9-9). The consequence is a fail-open with a
+    delay on it: a role-holding key whose revocation went to the evictable
+    cache **gets its role back the moment the entry is evicted**, because the
+    assignment is still bound and the revocation that cancelled it is not.
+
+    The path is `system/role/{context}/assignment/{hex(identity hash)}/{role}`
+    (v1.6 SI-1 keys it by the identity hash, not the peer-id), so the party is
+    a **path segment** and the read is a prefix walk of the role subtree
+    looking for that segment. Bounded by the assignments this peer holds, and
+    run once per accepted peer revocation.
+    """
+    marker = f"/{_ASSIGNMENT_SEG}/{bytes(party_hash).hex()}/"
+    for path in entity_tree.list_prefix(ROLE_PREFIX):
+        if marker in path:
+            return True
+    return False
+
+
+def register_role_assignments_as_party_config() -> None:
+    """Declare ROLE's assignments to S-9's configuration tier (R9-9).
+
+    Idempotent, and called from :meth:`RoleExtension.initialize` **before**
+    the emit-pathway guard: a peer that installs the role handler without the
+    extension's hooks still holds assignments, so the registration must not
+    depend on there being a pathway to hook.
+    """
+    from entity_core.capability.party_config import register_party_config
+
+    register_party_config("role.assignments", _assignment_names_party)
+
+
 class RoleExtension(Extension):
     """Extension that wires the role machinery to the emit pathway.
 
@@ -2386,6 +2458,7 @@ class RoleExtension(Extension):
         self._definition_watcher: _RoleDefinitionWatcher | None = None
 
     def initialize(self, ctx: ExtensionContext) -> None:
+        register_role_assignments_as_party_config()
         if ctx.emit_pathway is None:
             return
         self._pathway = ctx.emit_pathway

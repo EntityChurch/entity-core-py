@@ -40,6 +40,7 @@ from entity_core.utils.path import invariant_signature_path
 __all__ = [
     "WITHDRAWALS_ROOT",
     "MULTI_GRANTERS_ROOT",
+    "MULTI_GRANTER_GROUP_TYPE",
     "included_index",
     "withdrawal_path",
     "group_path",
@@ -73,13 +74,38 @@ def group_path(group_hash: bytes) -> str:
     return f"{MULTI_GRANTERS_ROOT}/{bytes(group_hash).hex()}"
 
 
+#: The held group's own type (S-7, rev 8 R-e). **Not**
+#: `system/capability/multi-granter`, which is the granter carried inline in
+#: a root's `granter` field.
+MULTI_GRANTER_GROUP_TYPE = "system/capability/multi-granter-group"
+
+
 def group_entity_for(multi: Any) -> Entity | None:
     """The held-group entity of ``multi``, or ``None`` if it has no group shape.
 
-    A `system/capability/multi-granter` — the **existing** §3.6 type, not a
-    new one — carrying `{signers sorted bytewise ascending, threshold}` and
-    no `audience`. A root's group is found by sorting the root's `signers` the
-    same way and hashing: **one lookup, no scan**.
+    A `system/capability/multi-granter-group` (rev 8) carrying
+    `{signers sorted bytewise ascending, threshold}`. A root's group is found
+    by sorting the root's `signers` the same way and hashing: **one lookup,
+    no scan**.
+
+    ⛔ **This was the multi-granter type itself, and that was two types under
+    one name.** Revision 6 called the group *"the existing type"*, and
+    revision 4 had made `audience` required on it — so a peer that validates
+    a bound entity against its type refused the operator's own group, and a
+    group carrying an `audience` hashed differently from the one a root's
+    signers compute. All three seats worked around it identically: keep
+    `audience` required on the type, add a predicate requiring it absent. We
+    filed it as T-1/ARCH-A1's sibling and arch ruled a **new type** (R-e),
+    for the reason the workaround could not reach: *"a type that is a granter
+    in one place and a group in another can be presented as either."* The
+    type string is inside the hashed bytes, so the confusion is now
+    impossible rather than merely checked for.
+
+    ⚠ **The hash changes with the type string**, so every group an operator
+    bound under the old name is at the wrong path and is no longer held. That
+    is a re-binding, not a migration — there is no back-compat path here by
+    policy, and a group the operator must re-bind is the operator noticing
+    that the referent moved.
 
     ⚠ **Hashed under the local peer's own content-hash format.** The group is
     local configuration, so the root issuer's format does not apply (rev 7,
@@ -95,7 +121,7 @@ def group_entity_for(multi: Any) -> Entity | None:
     group = parsed.group_form()
     if not group.is_valid_group():
         return None
-    return Entity(type="system/capability/multi-granter", data=group.to_dict())
+    return Entity(type=MULTI_GRANTER_GROUP_TYPE, data=group.to_dict())
 
 
 def peer_holds_group(entity_tree: EntityTree, multi: Any) -> bool:
