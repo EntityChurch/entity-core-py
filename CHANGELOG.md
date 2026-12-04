@@ -50,7 +50,9 @@ as amended after cut G), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAM
 DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's E-14 ruling, and three post-`0.8.3.33`
 proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (issuance records; the record checked after
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
-the target minted a presented credential), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for) and
+the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
+**`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
+DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for) and
 **`-L`** Amendment 3's first pass with
 **`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 (a hash the caller
 names is authority to nothing; Amendments 2 and 3 in part, see below), REVISION 3.17's H-9, H-11 and H-12, the kept-version
@@ -60,6 +62,50 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A subscription delivers under the subscriber's deliver token, and the inbox's peer judges it (EXTENSION-SUBSCRIPTION 3.23):**
+
+- **`subscribe` checks where the deliver token came from, not what it covers.** The peer the delivery uri names must
+  have minted it for this peer: its chain verifies to a single-signature root that peer granted, and its leaf
+  grantee is this peer. Otherwise `403 deliver_token_insufficient`, before the subscriber-in-chain check. A token is no
+  longer refused at subscribe for its handlers, resources, operations or expiry. That check matched resources in this
+  peer's frame instead of the token granter's, so it refused a correctly written token.
+- **Every notification presents that token.** A remote delivery is sent under it, where it used to ride the
+  connection's grant. A delivery into an inbox on this peer is verified as an arriving request would be (chain,
+  root, validity, revocation, coverage in the granter's frame), under the subscription handler's own grant as the
+  ceiling. It used to run under a full-access grant with whatever operation the subscriber named. So a remote
+  subscriber could write notifications into any inbox on this peer, or drive another handler, with a token it minted
+  itself.
+- **A result delivered to a local inbox by a request's `deliver_to` is verified the same way** (EXTENSION-INBOX 5.16).
+- **Every delivery that fails terminally binds its `lost` marker** (§4.7): a refusal, a transport failure, a limit
+  reached, a rate-limited drop, an expired token, or the subscriber's capability ending. The engine bound none: its one
+  binder raised before writing. The engine is not notified of its own markers.
+
+**A replaced handshake token is revoked (core `-P`):**
+
+- **When an authenticate, a `connect:renew` or a reciprocal grant mints a fresh token for a remote that already holds
+  a live one, the old token is revoked** and is refused `403 capability_revoked`. A remote therefore holds at most one
+  live handshake token from this peer. Before, the slot that names it was overwritten and the old token stayed live,
+  indefinitely if its policy entry set no lifetime. The dialing side now reuses and records its reciprocal grant in
+  the same slot. A holder must adopt the token a renewal returns.
+
+**A peer builds on, signs and serves only a root it computed:**
+
+- **The published-root republisher seeds only from the root this peer last published**, and `seq` and `predecessor`
+  chain from that root, never from whatever is bound at `system/peer/published-root`. The manifest route and the
+  live closure scope serve only this peer's own root. A principal allowed to write that path chose the base the peer
+  then signed, and the closure it served.
+- **The tree root tracker builds only on the root it wrote** at `system/tree/root/*` and repairs any other binding at
+  once from the live tree. Two spellings of one tracked prefix share one root, and disabling one no longer removes
+  the other's.
+
+**A carried hash is verified under the format it declares, at two more sites (§1.8):**
+
+- **`system/validate/dispatch-outbound` sends a presented capability under the hash it carried.** It re-hashed the
+  capability and its signatures under this peer's home format, so on a peer whose home differs from the caller's the
+  capability had an address no signature targets, and every re-entry was refused `403`.
+- **REGISTRY `set-resolver-config` accepts a config whose claimed hash verifies under its own format.** It compared
+  the claim with a hash computed under the home, and refused every such caller `400 invalid_params`.
 
 **A missing principal is never the owner (core `-C` Amendment 1):**
 

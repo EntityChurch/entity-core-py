@@ -896,9 +896,14 @@ class TestTheMultiGranterRootIsFailClosed:
         finder in, this row goes red and points at the row below, which is the
         one that then starts doing the work.
         """
+        # The gate's provenance test is the kernel's `minted_for` since
+        # deliver-token DRAFT 2 gave it a second caller; the gate builds the
+        # finder it passes.
+        from entity_core.capability.provenance import minted_for
+
         src = inspect.getsource(
             type(peer)._presented_credential_relaxes_peers,
-        )
+        ) + inspect.getsource(minted_for)
         assert "verify_capability_chain(" in src
         assert "find_signature_by_signer" not in src, (
             "the outbound gate now passes a by-signer signature finder, so "

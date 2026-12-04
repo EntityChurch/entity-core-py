@@ -29,7 +29,7 @@ was that **four call sites routed an id-scope value into the path matcher**:
 ===================================  =========================================
 site                                 dimension
 ===================================  =========================================
-``subscription._validate_deliver_token``  ``operations``
+``subscription._validate_deliver_token``  ``operations`` (deleted: DRAFT 2)
 ``substitute.chain._find_consult_grants`` ``operations``
 ``query._check_type_scope``               ``type_scope``
 ``query._type_authorized_by_scope``       ``type_scope``
@@ -73,15 +73,14 @@ from entity_core.capability.checking import (
     matches_scope,
 )
 from entity_core.capability.token import CapabilityScope, Grant
-from entity_core.protocol.entity import Entity
 
 # Every one of these canonicalizes to NEVER_MATCH under §5.4 and is an ordinary
 # literal under the id-scope grammar. `*/apply` is arch's own worked example.
 CANONICALIZES_TO_SENTINEL = ["*/apply", "*/secret", "./local", "../escape"]
 
 
-#: §5.2's path-scope canonicalization frame, required by `matches_scope` and
-#: `_validate_deliver_token` since 0.8.3.24. Minted, not typed: a placeholder
+#: §5.2's path-scope canonicalization frame, required by `matches_scope`
+#: since 0.8.3.24. Minted, not typed: a placeholder
 #: is not a peer-id, and `canonicalize` would make one the first segment of a
 #: path no gate would accept.
 FRAME = fixture_peer_id("never-match-is-path-scope-only-n2")
@@ -151,25 +150,6 @@ class TestTheFourCallSites:
     they test the callee. These test the call graph, which is where the defect
     was.
     """
-
-    def test_subscription_deliver_token_operations_is_id_scope(self):
-        from entity_handlers.subscription import _validate_deliver_token
-
-        token = Entity(type="system/capability/token", data={"grants": [
-            Grant.create(
-                handlers=["system/inbox"],
-                operations=["receive"],
-                resources=["*"],
-            ).to_dict() | {"operations": {
-                "include": ["receive"], "exclude": ["*/apply"],
-            }},
-        ]})
-        assert _validate_deliver_token(
-            token, "system/inbox/x", "receive", FRAME,
-        ) is True, (
-            "an `operations` exclude of `*/apply` denied a `receive` the grant "
-            "explicitly includes (0.8.2.24 N2)"
-        )
 
     def test_substitute_chain_operations_is_id_scope(self):
         """``_find_consult_grants`` filters by (handler, operation); the

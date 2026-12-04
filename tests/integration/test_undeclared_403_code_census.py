@@ -190,7 +190,10 @@ UNDEFINED_CEILING = {
     # (PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-
     # READ §12.3). A 403 for *held, elsewhere* was the oracle the row closes.
     "delegation_authority_insufficient": (1, "role"),
-    "token_expired": (1, "subscription"),
+    # `token_expired` RETIRED to zero, and deleted per the rule above: its one
+    # site was `subscribe` refusing an expired deliver token, which
+    # deliver-token DRAFT 2 §3.1 forbids (*"MUST NOT refuse a token that passes
+    # them on … its expiry"*). Validity is the inbox peer's, on arrival.
 }
 
 #: Swept 2026-09-11 and held at a hard zero. Unlike the ceiling above this is

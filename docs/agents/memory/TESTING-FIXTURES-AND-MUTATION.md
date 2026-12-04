@@ -10,6 +10,18 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐ **A ROW THAT STAYS GREEN WITH ITS FIX REVERTED IS DELETED, AND THE REASON GOES WHERE THE ROW WOULD HAVE BEEN.**
+  *2026-11-24, G-24a-2. Enforcement point: the habit of reverting each fix once against its row before committing.
+  `test_a_peer_builds_only_on_a_root_it_computed.py`'s docstring says why auto-version has no row.*
+  A row for *"a planted tracked root never becomes a version"* passed with auto-version reading the raw binding again.
+  Auto-version is armed only by a tracking config, and the tracker's hook runs first and has already repaired the plant,
+  so no in-process input tells the two reads apart. **The row was deleted rather than kept as decoration**, and the
+  code comment says the read is defense in depth.
+  ⚠ **The same round found a stub that had raised on every call for months**: `ExecuteResult(ok=True, …)` in
+  `test_subscription_delivery_class_h.py`. `ok` is derived from the status, so the constructor rejected it after the
+  delivery was recorded, and the engine's `except` swallowed it. It surfaced only when a raised delivery started binding
+  a marker. A stub that raises "after the interesting part" passes every row that reads the interesting part.
+
 - ⭐ **A FIXTURE THAT BORROWS A PRODUCTION WALKER INHERITS ITS TOLERANCE. TIGHTEN THE WALKER AND ROWS ABOUT SOMETHING
   ELSE GO RED, SO STATE THE BORROWED PURPOSE AT THE CALL.**
   *2026-11-22, SA-PY-135. Enforcement point: `tests/trie_envelopes.py` calls `collect_trie_entities_except` with

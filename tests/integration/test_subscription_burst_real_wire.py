@@ -124,6 +124,7 @@ async def _install_subscription(
     publisher,
     subscriber_peer_id: str,
     pattern: str,
+    subscriber,
 ) -> str:
     """Install a subscription on the publisher that delivers to subscriber's
     inbox. Returns the subscription_id.
@@ -134,20 +135,27 @@ async def _install_subscription(
     us focus on the burst-delivery path.
     """
     from entity_handlers.subscription import SubscriptionEntity
-    from tests.subscription_harness import subscribe_write_context, with_live_verdict
+    from tests.subscription_harness import (
+        kept_deliver_token,
+        subscribe_write_context,
+        with_live_verdict,
+    )
 
     subscription_id = f"burst-test-{int(time.time() * 1e6)}"
+    deliver_uri = f"entity://{subscriber_peer_id}/system/inbox/{subscription_id}"
 
-    # Put a no-expiry deliver token in the publisher's content store.
-    token = Entity(type="system/capability/token", data={"grants": []})
-    publisher.emit_pathway.content_store.put(token)
-    token_hash = token.compute_hash()
+    # The subscriber's deliver token, held as subscribe holds it: the
+    # delivery is sent under it and judged by the subscriber on arrival.
+    token_hash = kept_deliver_token(
+        publisher.emit_pathway, publisher.keypair, subscriber.keypair, deliver_uri,
+        inbox_emit=subscriber.emit_pathway,
+    )
 
     sub = SubscriptionEntity(
         subscription_id=subscription_id,
         pattern=pattern,
         events=["created", "updated", "deleted"],
-        deliver_uri=f"entity://{subscriber_peer_id}/system/inbox/{subscription_id}",
+        deliver_uri=deliver_uri,
         deliver_operation="receive",
         subscriber_identity=bytes([0x00]) + b"\x00" * 32,
         deliver_token=token_hash,
@@ -202,7 +210,10 @@ class TestBurstModeA:
         # `system/peer/session/{peer_id}` write that the publisher's
         # outbound pool emits on first dial (PROPOSAL-TRANSPORT-FAMILY R6
         # — the session entity is a real tree entity and fires events).
-        sub_id = await _install_subscription(publisher, sub_peer_id, pattern="data/*")
+        sub_id = await _install_subscription(
+            publisher, sub_peer_id, pattern="data/*",
+            subscriber=subscriber,
+        )
         # Brief settling time for the subscription index update to land
         # via the InternalHook BEFORE the burst begins. Without this,
         # we'd race the index updater with the first data write.
@@ -260,7 +271,10 @@ class TestBurstModeB:
         # `system/peer/session/{peer_id}` write that the publisher's
         # outbound pool emits on first dial (PROPOSAL-TRANSPORT-FAMILY R6
         # — the session entity is a real tree entity and fires events).
-        sub_id = await _install_subscription(publisher, sub_peer_id, pattern="data/*")
+        sub_id = await _install_subscription(
+            publisher, sub_peer_id, pattern="data/*",
+            subscriber=subscriber,
+        )
         await asyncio.sleep(0.05)  # settle the subscription index
 
         N = 50
@@ -306,7 +320,10 @@ class TestBurstBaseline:
         # `system/peer/session/{peer_id}` write that the publisher's
         # outbound pool emits on first dial (PROPOSAL-TRANSPORT-FAMILY R6
         # — the session entity is a real tree entity and fires events).
-        sub_id = await _install_subscription(publisher, sub_peer_id, pattern="data/*")
+        sub_id = await _install_subscription(
+            publisher, sub_peer_id, pattern="data/*",
+            subscriber=subscriber,
+        )
         await asyncio.sleep(0.05)
 
         N = 50

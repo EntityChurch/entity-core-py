@@ -222,14 +222,35 @@ class TestTheOneImplementation:
             )
 
 
-def test_a_token_py_mints_is_accepted_by_py_s_own_subscribe(subscriber, engine):
-    """INBOX §5: the grant's handler is `system/inbox`. `mint_deliver_token`
-    wrote `system/inbox/*` — the subtree below the handler under core §5.4 — so
-    the subscribe validator refused a token this package had just minted."""
-    from entity_handlers.subscription import _validate_deliver_token
+def test_a_token_py_mints_passes_py_s_own_subscribe(subscriber, engine):
+    """The token `mint_deliver_token` writes passes the one check `subscribe`
+    makes of it: **provenance** (deliver-token DRAFT 2 §2). Minted by the inbox's
+    peer (A-rooted), for the engine (grantee), and its chain verifies.
 
-    cap, _granter, _sig = _mint(subscriber, engine)
-    assert _validate_deliver_token(
-        cap, f"entity://{subscriber.peer_id}/system/inbox/phase1", "receive",
-        subscriber.peer_id,
+    Until DRAFT 2 this row drove a subscribe-time *coverage* check, which
+    refused the `system/inbox/*` handler this package once wrote. Coverage is
+    the inbox's peer's now, on arrival, and §3.1 forbids judging it here.
+    """
+    from entity_core.capability.delegation import find_signatures_by_signer
+    from entity_core.capability.provenance import minted_for
+
+    cap, granter, sig = _mint(subscriber, engine)
+    view = {
+        e.compute_hash(): e.to_dict(include_hash=True)
+        for e in (cap, granter, sig, create_identity_entity(engine))
+    }
+    assert minted_for(
+        cap.to_dict(include_hash=True),
+        lookup=lambda h: view.get(bytes(h)),
+        find_signatures_by_signer=lambda t, s: find_signatures_by_signer(t, s, view),
+        minting_peer=subscriber.peer_id,
+        local_peer_id=engine.peer_id,
+    )
+    # Control: the same token is not one the ENGINE minted for itself.
+    assert not minted_for(
+        cap.to_dict(include_hash=True),
+        lookup=lambda h: view.get(bytes(h)),
+        find_signatures_by_signer=lambda t, s: find_signatures_by_signer(t, s, view),
+        minting_peer=engine.peer_id,
+        local_peer_id=engine.peer_id,
     )

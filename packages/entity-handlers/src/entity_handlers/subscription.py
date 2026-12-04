@@ -354,23 +354,23 @@ class _SubscriptionEntry:
         self.event_count += 1
         self.last_notification_times.append(now_ms)
 
-    def is_expired(self, now_ms: int) -> bool:
-        """Check if subscription has expired due to limits."""
+    def limit_reached(self, now_ms: int) -> str | None:
+        """The §4.7 ``{reason}`` of the limit that ends this subscription —
+        ``max_events_reached`` or ``max_duration_reached`` — or ``None``."""
         limits = self.subscription.limits
         if limits is None:
-            return False
-
-        # Check max_events
+            return None
         if limits.max_events is not None and self.event_count >= limits.max_events:
-            return True
-
-        # Check max_duration_ms
+            return "max_events_reached"
         if limits.max_duration_ms is not None:
             expires_at = self.subscription.created_at + limits.max_duration_ms
             if now_ms >= expires_at:
-                return True
+                return "max_duration_reached"
+        return None
 
-        return False
+    def is_expired(self, now_ms: int) -> bool:
+        """Check if subscription has expired due to limits."""
+        return self.limit_reached(now_ms) is not None
 
 
 # =============================================================================
@@ -394,6 +394,28 @@ def subscription_write_context(ctx: HandlerContext, operation: str) -> EmitConte
     return replace(
         EmitContext.from_handler_grant(ctx, operation),
         handler_pattern=SUBSCRIPTION_HANDLER_PATTERN,
+    )
+
+
+#: The operation tag of a §4.7 `lost` marker this engine binds.
+_LOST_MARKER_OPERATION = "lost-marker"
+
+
+def _engine_marker_write_context(author: str) -> EmitContext:
+    """The context the delivery engine binds a §4.7 marker under. It is not a
+    handler, so it says whose write this is rather than impersonating one."""
+    return EmitContext(
+        author=author, source="handler",
+        handler_pattern=SUBSCRIPTION_HANDLER_PATTERN,
+        operation=_LOST_MARKER_OPERATION,
+    )
+
+
+def _is_engine_marker_write(context: EmitContext | None) -> bool:
+    return (
+        context is not None
+        and context.handler_pattern == SUBSCRIPTION_HANDLER_PATTERN
+        and context.operation == _LOST_MARKER_OPERATION
     )
 
 
@@ -548,7 +570,7 @@ async def _handle_subscribe(
 
     Per EXTENSION-SUBSCRIPTION.md §3.1:
     - Pattern is the single effective resource target (§2.3, §3 step 3a)
-    - Validates deliver_token exists and grants inbox access
+    - Checks the deliver token's provenance, never its coverage (DRAFT 2 §2)
     - Applies server limits (can tighten, not loosen)
     - Creates SubscriptionEntity at system/subscription/{id}
 
@@ -654,25 +676,33 @@ async def _handle_subscribe(
             "content store",
         )
 
-    # Check token is not expired
     now_ms = int(time.time() * 1000)
-    expires_at = token_entity.data.get("expires_at")
-    if expires_at is not None and now_ms >= expires_at:
-        return _error_response(403, "token_expired", "Deliver token has expired")
 
-    # Validate token grants access to deliver URI with deliver operation
-    token_valid = _validate_deliver_token(
-        token_entity,
-        request.deliver_to.uri,
-        request.deliver_to.operation,
-        ctx.local_peer_id,
+    # ⛔ **Step 2 is PROVENANCE, never coverage** (deliver-token DRAFT 2 §2,
+    # §3.1's MUST NOT; core §1.4 PD-2 as `-I` amends it). The peer the
+    # delivery uri names minted this token for this peer: its chain verifies
+    # to a single-signature root that peer granted, and the leaf `grantee` is
+    # this peer. Whether it covers a delivery — handler, path, operation,
+    # expiry, revocation — is that peer's to decide on each arrival, and for
+    # a local uri that peer is this one, through its dispatch chain
+    # (`_deliver_notification`).
+    #
+    # ⛔ **Until DRAFT 2 this read the token's own scopes and nothing else**,
+    # and the delivery then ran under a full-access grant of this peer's
+    # (SA-PY-142). So a remote subscriber minted a token rooted at ITSELF
+    # naming an inbox on THIS peer, passed, and every notification was written
+    # there under this peer's authority — with whatever operation it chose.
+    # The coverage check also refused the token that ought to deliver: it
+    # matched resources in this peer's frame, where §5.5a reads them in the
+    # granter's.
+    #
+    # ⚠ **Before SB1**, as DRAFT 2 orders it: a token not minted for this
+    # peer is `deliver_token_insufficient`, whoever is in its chain.
+    provenance = _deliver_token_provenance_refusal(
+        ctx, token_entity, request.deliver_to.uri,
     )
-    if not token_valid:
-        return _error_response(
-            403,
-            "deliver_token_insufficient",
-            "Deliver token does not grant access to deliver URI",
-        )
+    if provenance is not None:
+        return provenance
 
     # SB1 (EXTENSION-SUBSCRIPTION §3.1) — R1 creator-authorization on
     # deliver_token. Unified walker per PROPOSAL-UNIFIED-CHAIN-WALK-PRIMITIVE
@@ -919,68 +949,76 @@ def _subscriber_verdict(
     return DISCLOSURE_EVENT, cap_hash, chain
 
 
-def _validate_deliver_token(
-    token_entity: Entity,
-    deliver_uri: str,
-    deliver_operation: str,
-    local_peer_id: str,
-) -> bool:
-    """Validate that a delivery token grants access to an inbox URI.
+def _deliver_token_provenance_refusal(
+    ctx: HandlerContext, token_entity: Entity, deliver_uri: str,
+) -> dict[str, Any] | None:
+    """``403 deliver_token_insufficient`` unless the peer ``deliver_uri`` names
+    minted ``token_entity`` for this peer (deliver-token DRAFT 2 §2), else
+    ``None``.
 
-    Per SUBSCRIPTION v3.3 §4.2: Validates the deliver_token grants access
-    to the deliver_uri with the specified operation. Uses the same pattern
-    matching as dispatch-level capability checking (spec §5.4).
+    The chain is read from the request's view and then the store: the
+    subscriber carries a chain it authored, and a local principal's root is
+    one this peer issued and holds. Signatures are read from the view and from
+    the invariant pointer, where a kept or self-issued signature lives.
 
-    Args:
-        token_entity: The capability token entity.
-        deliver_uri: The inbox URI to validate.
-        deliver_operation: The operation to validate (receive/notify).
-        local_peer_id: §5.2's canonicalization frame for the two **path-scope**
-            dimensions. Required rather than defaulted (0.8.3.24): `handlers`
-            and `resources` canonicalize both sides, and a frame-less call
-            compares a peer-relative pattern against an absolute one, where an
-            `exclude` carves out nothing.
-
-    Returns:
-        True if token grants access, False otherwise.
+    It judges no coverage, expiry or revocation (§3.1's MUST NOT); the
+    predicate is the outbound gate's own (:func:`minted_for`).
     """
-    from entity_core.capability.checking import (
-        matches_id_scope,
-        matches_pattern,
-        matches_scope,
-    )
-    from entity_core.capability.token import Grant
+    from entity_core.capability.checking import NO_PEER, extract_peer
+    from entity_core.capability.delegation import find_signatures_by_signer
+    from entity_core.capability.provenance import minted_for
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+    from entity_core.protocol.signature_binding import pointer_candidate
+    from entity_core.utils.ecf import normalize_hash
 
-    grants = token_entity.data.get("grants", [])
+    inbox_peer = extract_peer(deliver_uri, ctx.local_peer_id)
+    if inbox_peer == NO_PEER:
+        return _error_response(
+            403, "deliver_token_insufficient",
+            f"deliver_to {deliver_uri!r} names no peer, so no peer can have "
+            f"minted the deliver token for it",
+        )
+    store = ctx.emit_pathway.content_store
+    tree = ctx.emit_pathway.entity_tree
+    token = token_entity.to_dict(include_hash=True)
+    view: dict[bytes, dict[str, Any]] = dict(ctx.included or {})
+    view[bytes(token["content_hash"])] = token
 
-    for grant_data in grants:
+    def _lookup(h: bytes | str) -> dict[str, Any] | None:
+        key = normalize_hash(h)
+        if key is None:
+            return None
+        ent = ctx.resolve_carried(bytes(key))
+        return ent.to_dict(include_hash=True) if ent is not None else None
+
+    def _signatures(target: bytes, signer: bytes) -> list[dict[str, Any]]:
+        found = find_signatures_by_signer(target, signer, view)
+        identity = _lookup(signer)
         try:
-            grant = Grant.from_dict(grant_data)
+            signer_peer = peer_id_from_identity_entity(identity) if identity else None
+        except Exception:  # noqa: BLE001 — an identity that does not derive signs nothing
+            signer_peer = None
+        if signer_peer:
+            bound = pointer_candidate(target, signer_peer, tree, store)
+            if bound is not None:
+                found.append(bound)
+        return found
 
-            # Check handler scope — must cover system/inbox.
-            if not matches_scope(grant.handlers, "system/inbox", local_peer_id):
-                continue
-
-            # Check resource scope — uses spec §5.4 pattern matching
-            # which handles entity:// normalization, wildcards, subtree matching.
-            if not matches_scope(grant.resources, deliver_uri, local_peer_id):
-                continue
-
-            # Check operation scope. `operations` is an ID-SCOPE dimension
-            # (§5.2), so it takes the id-scope matcher: matching it with the
-            # path matcher is the F40 defect §5.2 names, and since 0.8.2.21 it
-            # additionally put an `operations` exclude through the §5.4 path
-            # transforms, where a literal like `*/apply` canonicalizes to
-            # NEVER_MATCH and DENIES THE WHOLE DIMENSION (0.8.2.24 N2).
-            if not matches_id_scope(grant.operations, deliver_operation):
-                continue
-
-            return True
-
-        except (KeyError, TypeError):
-            continue
-
-    return False
+    if minted_for(
+        token,
+        lookup=_lookup,
+        find_signatures_by_signer=_signatures,
+        minting_peer=inbox_peer,
+        local_peer_id=ctx.local_peer_id,
+    ):
+        return None
+    return _error_response(
+        403, "deliver_token_insufficient",
+        f"the deliver token is not one the delivery uri's peer ({inbox_peer}) "
+        f"minted for this peer: its chain must verify to a single-signature "
+        f"root that peer granted, with this peer as leaf grantee "
+        f"(deliver-token DRAFT 2 §2)",
+    )
 
 
 async def _handle_unsubscribe(
@@ -1393,6 +1431,14 @@ class SubscriptionExtension(Extension):
         """
         if "system/subscription/" in event.uri:
             return
+        # ⛔ **This engine's own §4.7 markers are not deliveries.** A marker
+        # is a tree write, so a subscription whose pattern covers it would be
+        # notified of the failure it records — and if that delivery fails too,
+        # it binds another: an unbounded loop of writes (measured on `*` with
+        # a failing deliverer). go binds its markers into the location index,
+        # which fires no event; this is the same property.
+        if _is_engine_marker_write(event.context):
+            return
 
         now_ms = int(time.time() * 1000)
 
@@ -1551,7 +1597,16 @@ class SubscriptionExtension(Extension):
                 if entry is None:
                     break
                 now_ms = int(time.time() * 1000)
-                if entry.is_expired(now_ms):
+                # ⚠ Every terminal failure below binds §4.7's `lost` marker:
+                # *"limit-exceeded suppression, transport failure, or
+                # capability rejection — the subscription engine MUST bind a
+                # `lost` marker"*. It bound none of them until 2026-11-24.
+                chain_id = event.context.chain_id
+                limit = entry.limit_reached(now_ms)
+                if limit is not None:
+                    self._bind_delivery_lost_marker(
+                        entry.subscription, event, limit, 429, chain_id,
+                    )
                     await self._terminate_subscription(
                         subscription_id, "limits_exceeded"
                     )
@@ -1561,10 +1616,17 @@ class SubscriptionExtension(Extension):
                         "Rate limited notification for subscription %s",
                         subscription_id,
                     )
+                    self._bind_delivery_lost_marker(
+                        entry.subscription, event, "rate_limited", 429, chain_id,
+                    )
                     continue
                 if not await self._validate_deliver_token(
                     entry.subscription.deliver_token
                 ):
+                    self._bind_delivery_lost_marker(
+                        entry.subscription, event, "capability_expired", 403,
+                        chain_id,
+                    )
                     await self._terminate_subscription(
                         subscription_id, "token_expired"
                     )
@@ -1581,6 +1643,13 @@ class SubscriptionExtension(Extension):
                     logger.info(
                         "Subscription %s: subscriber capability not live (%s)",
                         subscription_id, not_live,
+                    )
+                    # A liveness end is a capability rejection (§4.7), its
+                    # {reason} the code the failed check answers (A-67 §14.1,
+                    # as go binds it).
+                    self._bind_delivery_lost_marker(
+                        entry.subscription, event, _liveness_code(not_live), 403,
+                        chain_id,
                     )
                     await self._terminate_subscription(
                         subscription_id, "subscriber_capability_not_live"
@@ -1798,6 +1867,32 @@ class SubscriptionExtension(Extension):
         # Dispatch notification via execute (if available)
         # V7.8: Uses inbox handler receive operation
         if self._ctx is not None and self._ctx.execute is not None:
+            # ⛔ **Under the deliver token, wherever the inbox is**
+            # (deliver-token DRAFT 2 §2.4, §4.2's one path). A local inbox is
+            # judged by this peer's dispatch chain against the token — chain,
+            # root, validity, revocation, and what it covers in its granter's
+            # frame — and a remote one by its own peer. This handler's own
+            # grant (`receive`, any handler) is only the ceiling on what may
+            # be sent (§6.8).
+            #
+            # ⛔ **Until DRAFT 2 a delivery presented a full-access grant of
+            # this peer's, with the operation the subscriber chose**
+            # (SA-PY-142): a local `deliver_to` reached any handler on this
+            # peer, and a remote one rode the connection's grant, so the token
+            # was stored and never sent.
+            token = (
+                self._ctx.emit_pathway.content_store.get(bytes(sub.deliver_token))
+                if self._ctx.emit_pathway is not None else None
+            )
+            if token is None:
+                logger.warning(
+                    "Subscription %s: deliver token not held; nothing is "
+                    "delivered under another authority", sub.subscription_id,
+                )
+                self._bind_delivery_lost_marker(
+                    sub, event, "capability_denied", 403, event.context.chain_id,
+                )
+                return
             try:
                 # Create notification entity with v7.8 inbox type
                 notification_entity = Entity(
@@ -1828,6 +1923,8 @@ class SubscriptionExtension(Extension):
                     resource_targets=[sub.deliver_uri],
                     bounds=notification_bounds,
                     included=payload_included,
+                    presenting=token.to_dict(include_hash=True),
+                    ceiling_pattern=SUBSCRIPTION_HANDLER_PATTERN,
                 )
                 if not result.ok:
                     # F-CIMP-2 regression diag — workbench-go
@@ -1874,68 +1971,103 @@ class SubscriptionExtension(Extension):
                     # observed it). Best-effort: any failure to bind is
                     # logged via F11 surface, never affects subscription
                     # lifecycle.
-                    self._bind_sender_side_rejected_mirror(
-                        sub, event, result, notification_bounds,
-                    )
+                    # ⭐ **A refused delivery binds §4.7's `lost` marker**,
+                    # its {reason} the refusal's code: a LOCAL arrival this
+                    # peer refused (DRAFT 2 §4: *"refused on local arrival,
+                    # and a `lost` marker"*), the outbound gate, transport,
+                    # or the inbox's peer. When that peer's 403 names its
+                    # `rejected_marker`, the marker mirrors it (§3.10.4).
+                    self._bind_refused_delivery(sub, event, result, notification_bounds)
             except Exception as e:
                 logger.error(
                     f"Error delivering notification for subscription "
                     f"{sub.subscription_id}: {e}"
+                )
+                # A delivery that raised did not happen: transport, §4.7.
+                self._bind_delivery_lost_marker(
+                    sub, event, "bad_gateway", 502, event.context.chain_id,
                 )
         else:
             logger.debug(
                 f"Notification not delivered (no execute): {sub.subscription_id}"
             )
 
-    def _bind_sender_side_rejected_mirror(
+    def _bind_refused_delivery(
         self,
         sub: SubscriptionEntity,
         event: ChangeEvent,
         result: Any,
         notification_bounds: Any,
     ) -> None:
-        """Bind the WB-27 sender-side ``lost`` mirror per v1.20 §3.10.2.
+        """Bind the §4.7 ``lost`` marker for a refused delivery.
 
-        Only fires when the failed delivery returned 403 with the
-        receiver-side ``rejected_marker`` mirror-pointer (§3.10.4). All
-        other failure paths (timeouts, 5xx, missing mirror field) are
-        out of scope here — they bind under the continuation-engine path
-        if/when they reach it.
+        {reason} is the refusal's code, else ``bad_gateway`` for a 502 (Y-1's
+        default) and ``capability_denied`` otherwise. A 403 carrying the
+        receiver's ``rejected_marker`` (§3.10.4) is mirrored: the marker names
+        it, so a walker follows the pair from either side.
         """
-        if self._ctx is None:
-            return
-        if getattr(result, "status", 0) != 403:
-            return
-        # Pull rejected_marker from the response's error metadata. The
-        # ExecuteResult.error is a str message; the full result lives in
-        # .result. We need the dict result to read .rejected_marker.
+        status = getattr(result, "status", 0) or 0
+        code = getattr(result, "code", None)
         result_payload = getattr(result, "result", None)
         rejected_marker_hash: bytes | None = None
         if isinstance(result_payload, dict):
             val = result_payload.get("rejected_marker")
             if isinstance(val, (bytes, bytearray)) and val:
                 rejected_marker_hash = bytes(val)
+            data = result_payload.get("data")
+            if not code and isinstance(data, dict):
+                code = data.get("code")
+        if not code:
+            code = "bad_gateway" if status == 502 else "capability_denied"
+        self._bind_delivery_lost_marker(
+            sub, event, str(code), status or 403,
+            getattr(notification_bounds, "chain_id", None),
+            rejected_marker_hash=rejected_marker_hash,
+        )
+
+    def _bind_delivery_lost_marker(
+        self,
+        sub: SubscriptionEntity,
+        event: ChangeEvent,
+        code: str,
+        status: int,
+        chain_id: str | None,
+        *,
+        rejected_marker_hash: bytes | None = None,
+    ) -> None:
+        """Bind §4.7's ``lost`` marker for one delivery that did not happen,
+        its step the subscription id:
+        ``system/runtime/chain-errors/lost/{chain_id}/{subscription_id}/{reason}/…``.
+        Best-effort: a failure to bind is logged by the binder (F11) and never
+        affects the subscription."""
+        if self._ctx is None or self._ctx.emit_pathway is None:
+            return
         # Defer import — subscription module loads before continuation
         # in package init order.
-        from entity_handlers.continuation import (
-            CODE_CAPABILITY_DENIED,
-            _bind_lost_marker,
-        )
-        # Build a minimal ctx-like for _bind_lost_marker. The function
-        # only uses: emit_pathway, chain_id, request_id. Construct a
-        # bare shim with those fields.
-        chain_id = getattr(notification_bounds, "chain_id", None) or "unknown"
-        request_id = sub.subscription_id  # subscription_id is the chain-step identity for delivery
+        from entity_handlers.continuation import _bind_lost_marker
+
+        # Given an `emit_ctx`, `_bind_lost_marker` reads only emit_pathway,
+        # chain_id and request_id from its context.
+        request_id = sub.subscription_id  # the chain-step identity for delivery
+
+        pathway = self._ctx.emit_pathway
+
         class _Shim:
-            emit_pathway = self._ctx.emit_pathway
+            emit_pathway = pathway
+
         shim = _Shim()
-        shim.chain_id = chain_id  # type: ignore[attr-defined]
+        shim.chain_id = chain_id or "unknown"  # type: ignore[attr-defined]
         shim.request_id = request_id  # type: ignore[attr-defined]
         _bind_lost_marker(
             shim,  # type: ignore[arg-type]
-            code=CODE_CAPABILITY_DENIED,
-            status=403,
+            code=code,
+            status=status,
             request_id=request_id,
+            # ⛔ The engine is not a handler, so it says whose write this is.
+            # Without it the binder built a handler context from the shim,
+            # which raised, and every `lost` marker this engine ever bound —
+            # the sender-side rejected mirror included — was logged and lost.
+            emit_ctx=_engine_marker_write_context(self._ctx.peer_id),
             target_uri=sub.deliver_uri,
             target_peer_id=getattr(sub, "subscriber_peer_id", None),
             rejected_marker_hash=rejected_marker_hash,
@@ -1972,6 +2104,23 @@ class SubscriptionExtension(Extension):
             )
             ctx = EmitContext.protocol(author=self._ctx.peer_id)
             self._ctx.emit_pathway.delete(uri, ctx)
+
+
+def _liveness_code(not_live: str) -> str:
+    """The wire code of the §13.1 liveness check that failed, as the
+    {reason} of the `lost` marker a liveness end binds (A-67 §14.1)."""
+    if not_live == "revoked":
+        return "capability_revoked"
+    if not_live.startswith("a link is"):
+        if "not yet" in not_live or "not_yet" in not_live:
+            return "capability_not_yet_valid"
+        # An empty interval never begins, so it is expired (go's
+        # `validity_empty_interval_expired`).
+        if "expired" in not_live or "empty_interval" in not_live:
+            return "capability_expired"
+    if not_live.startswith("read failed"):
+        return "storage_error"
+    return "capability_denied"
 
 
 class _IndexUpdater(InternalHook):

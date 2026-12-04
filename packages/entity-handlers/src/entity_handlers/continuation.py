@@ -3379,6 +3379,7 @@ def _bind_chain_error_marker(
     request_id: str,
     timestamp_ms: int | None = None,
     extra_body: dict[str, Any] | None = None,
+    emit_ctx: EmitContext | None = None,
 ) -> bytes | None:
     """Bind a chain-error marker per EXTENSION-CONTINUATION v1.20 §3.10.
 
@@ -3462,7 +3463,11 @@ def _bind_chain_error_marker(
             f"{sanitized_reason}/{marker_hash.hex()}"
         )
         uri = ctx.emit_pathway.entity_tree.normalize_uri(marker_path)
-        emit_ctx = EmitContext.from_handler_grant(ctx, "advance")
+        # A binder that is not a handler (the subscription engine's delivery
+        # worker) states its own context; a shim standing in for a
+        # HandlerContext here raised, and the marker was silently lost.
+        if emit_ctx is None:
+            emit_ctx = EmitContext.from_handler_grant(ctx, "advance")
         result = ctx.emit_pathway.emit(uri, marker, emit_ctx)
         if result.status != 200:
             logger.warning(
@@ -3602,6 +3607,7 @@ def _bind_lost_marker(
     rejected_marker_hash: bytes | None = None,
     timestamp_ms: int | None = None,
     extra_body: dict[str, Any] | None = None,
+    emit_ctx: EmitContext | None = None,
 ) -> bytes | None:
     """Convenience wrapper around :func:`_bind_chain_error_marker` for the
     ``lost`` kind (sender-side / originator-side).
@@ -3636,6 +3642,7 @@ def _bind_lost_marker(
         request_id=request_id,
         timestamp_ms=timestamp_ms,
         extra_body=body_extras,
+        emit_ctx=emit_ctx,
     )
 
 

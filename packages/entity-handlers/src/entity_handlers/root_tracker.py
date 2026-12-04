@@ -18,6 +18,7 @@ each enabled prefix.
 from __future__ import annotations
 
 import logging
+import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,6 @@ from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
 from entity_core.storage.trie import (
     IncompleteWalk,
     build_trie,
-    empty_trie,
     trie_put,
     trie_remove,
 )
@@ -39,6 +39,20 @@ logger = logging.getLogger(__name__)
 TRACKING_CONFIG_TYPE = "system/tree/tracking-config"
 TRACKING_CONFIG_PREFIX = "system/tree/tracking-config/"
 ROOT_BINDING_PREFIX = "system/tree/root/"
+
+#: The tag on this tracker's own root writes, so a write it did not make —
+#: an ordinary `put` by whoever the grant lets write the path — is told apart.
+ROOT_TRACKER_PATTERN = "tree/root-tracker"
+
+#: ⭐ **The root each storage path was last written with, BY THIS TRACKER**
+#: (arch `-24-c` §2, go `f273392f`/`629c713a`): *a peer builds on as its own
+#: root only a root it computed.* Keyed by the binding's absolute storage uri,
+#: never by config name or prefix spelling — two spellings of one prefix share
+#: one storage path, and go's first record keyed otherwise read each one's
+#: write as foreign to the other. One record per pathway, dropped with it.
+_WRITTEN: weakref.WeakKeyDictionary[EmitPathway, dict[str, bytes]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 @dataclass
@@ -134,6 +148,9 @@ class _ConfigIndex:
     def enabled_items(self) -> list[tuple[str, TrackingConfig]]:
         return [(n, c) for n, c in self._configs.items() if c.enabled]
 
+    def enabled_configs(self) -> list[TrackingConfig]:
+        return [c for _n, c in self.enabled_items()]
+
     def absolute_prefix(self, prefix: str) -> str:
         """Convert a peer-relative tracked prefix to an absolute URI prefix."""
         return resolve_prefix(prefix, self._local_peer_id)
@@ -143,17 +160,40 @@ def _absolute_prefix(prefix: str, local_peer_id: str) -> str:
     return resolve_prefix(prefix, local_peer_id)
 
 
-def _read_current_root(
-    emit: EmitPathway,
-    prefix: str,
-) -> bytes | None:
-    """Read the currently-stored root hash for a prefix, if any.
+def _storage_uri(emit: EmitPathway, prefix: str) -> str:
+    return emit.entity_tree.normalize_uri(
+        _root_binding_path(prefix, emit.entity_tree.local_peer_id),
+    )
 
-    Per §3.4.1 the binding at `system/tree/root/{prefix}` is the trie
-    root node's hash directly — there is no wrapping entity.
+
+def _tracker_context() -> EmitContext:
+    return EmitContext(source="bootstrap", handler_pattern=ROOT_TRACKER_PATTERN)
+
+
+def _is_tracker_write(event: ChangeEvent) -> bool:
+    ctx = getattr(event, "context", None)
+    return ctx is not None and getattr(ctx, "handler_pattern", None) == ROOT_TRACKER_PATTERN
+
+
+def tracked_root(emit: EmitPathway, prefix: str) -> bytes | None:
+    """The root this tracker computed for ``prefix``, while its storage path
+    still binds it; ``None`` otherwise.
+
+    Per §3.4.1 the binding at `system/tree/root/{prefix}` is the trie root
+    node's hash directly. ⛔ **That binding is not this peer's root unless
+    this tracker wrote it**: the path is writable by whoever holds `put` over
+    it (arch `-24-c` §2 — no write rule), so a consumer that builds on it as
+    the peer's own — the next incremental root, an auto-version entry — reads
+    this, not the tree.
     """
-    binding_path = _root_binding_path(prefix, emit.entity_tree.local_peer_id)
-    return emit.entity_tree.get(emit.entity_tree.normalize_uri(binding_path))
+    uri = _storage_uri(emit, prefix)
+    wrote = _WRITTEN.get(emit, {}).get(uri)
+    if wrote is None:
+        return None
+    bound = emit.entity_tree.get(uri)
+    if bound is None or bytes(bound) != wrote:
+        return None
+    return wrote
 
 
 def _write_root(emit: EmitPathway, prefix: str, root_hash: bytes) -> None:
@@ -172,7 +212,11 @@ def _write_root(emit: EmitPathway, prefix: str, root_hash: bytes) -> None:
             root_hash.hex() if isinstance(root_hash, bytes) else root_hash,
         )
         return
-    emit.emit(_root_binding_path(prefix, emit.entity_tree.local_peer_id), trie_node, EmitContext.bootstrap())
+    uri = _storage_uri(emit, prefix)
+    # Recorded before the emit: the write fires the hooks, and the updater
+    # must already read it as this tracker's.
+    _WRITTEN.setdefault(emit, {})[uri] = bytes(root_hash)
+    emit.emit(uri, trie_node, _tracker_context())
 
 
 def _initial_build_for_prefix(
@@ -212,9 +256,20 @@ def _apply_change_to_root(
     relative = event.uri[len(abs_prefix):]
     cs = emit.content_store
 
-    current = _read_current_root(emit, config.prefix)
+    # ⛔ **The base is the root THIS tracker wrote, never the binding.** It
+    # read the binding, so a principal holding `put` at the storage path
+    # bound a trie node of its own and every later incremental root carried
+    # its bucket (go `f273392f`). Anything else is a full rebuild from the
+    # location index, which also repairs the binding.
+    current = tracked_root(emit, config.prefix)
     if current is None:
-        current = empty_trie(cs)
+        if emit.entity_tree.get(_storage_uri(emit, config.prefix)) is not None:
+            logger.warning(
+                "RootTracker: %s binds a root this tracker did not write; "
+                "rebuilding from the location index", config.prefix,
+            )
+        _initial_build_for_prefix(emit, config, local_peer_id)
+        return
 
     try:
         if event.kind == ChangeKind.DELETED:
@@ -245,9 +300,16 @@ def _apply_change_to_root(
 def _remove_root_for_prefix(
     emit: EmitPathway,
     prefix: str,
+    still_tracked: list[TrackingConfig] | None = None,
 ) -> None:
-    """Remove the root binding for a no-longer-tracked prefix."""
-    emit.delete(_root_binding_path(prefix, emit.entity_tree.local_peer_id), EmitContext.bootstrap())
+    """Remove the root binding for a no-longer-tracked prefix — unless another
+    enabled config resolves to the same storage path, which still owns it."""
+    uri = _storage_uri(emit, prefix)
+    for other in still_tracked or []:
+        if _storage_uri(emit, other.prefix) == uri:
+            return
+    _WRITTEN.get(emit, {}).pop(uri, None)
+    emit.delete(uri, _tracker_context())
 
 
 class _ConfigWatcher:
@@ -283,7 +345,9 @@ class _ConfigWatcher:
             old = ext._config_index._configs.get(name)
             ext._config_index.update(name, None)
             if old is not None:
-                _remove_root_for_prefix(ext._emit_pathway, old.prefix)
+                _remove_root_for_prefix(
+                    ext._emit_pathway, old.prefix, ext._config_index.enabled_configs(),
+                )
             return
 
         if event.entity is None or event.entity.type != TRACKING_CONFIG_TYPE:
@@ -305,7 +369,9 @@ class _ConfigWatcher:
         else:
             # Disabled: drop stale root per §3.4.1a
             target_prefix = old.prefix if old is not None else config.prefix
-            _remove_root_for_prefix(ext._emit_pathway, target_prefix)
+            _remove_root_for_prefix(
+                ext._emit_pathway, target_prefix, ext._config_index.enabled_configs(),
+            )
 
 
 class _RootUpdater:
@@ -331,8 +397,25 @@ class _RootUpdater:
         if ext._config_index is None or ext._emit_pathway is None:
             return
 
-        # Self-guard (§3.4.1a)
+        # Self-guard (§3.4.1a) — and the repair. A write at a storage path
+        # this tracker maintains that it did not make is a foreign root: it
+        # is rebuilt from the location index at once, so nothing reads it as
+        # this peer's for longer than the write that planted it.
         if _is_root_binding_path(event.uri, ext._local_peer_id):
+            if _is_tracker_write(event):
+                return
+            repaired: set[str] = set()
+            for config in ext._config_index.enabled_configs():
+                uri = _storage_uri(ext._emit_pathway, config.prefix)
+                if uri == event.uri and uri not in repaired:
+                    repaired.add(uri)
+                    logger.warning(
+                        "RootTracker: a write it did not make at %s; repairing",
+                        event.uri,
+                    )
+                    _initial_build_for_prefix(
+                        ext._emit_pathway, config, ext._local_peer_id,
+                    )
             return
 
         # Skip config-path events; the config watcher handles those (it
@@ -341,9 +424,14 @@ class _RootUpdater:
         if event.uri.startswith(config_prefix_abs):
             return
 
+        # Once per storage path: two configs spelling one prefix two ways
+        # maintain one root.
+        applied: set[str] = set()
         for _, config in ext._config_index.enabled_items():
             abs_prefix = ext._config_index.absolute_prefix(config.prefix)
-            if event.uri.startswith(abs_prefix):
+            uri = _storage_uri(ext._emit_pathway, config.prefix)
+            if event.uri.startswith(abs_prefix) and uri not in applied:
+                applied.add(uri)
                 _apply_change_to_root(
                     ext._emit_pathway, config, ext._local_peer_id, event
                 )

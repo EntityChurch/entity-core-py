@@ -10,6 +10,23 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A DISPATCH A PEER MAKES *FOR* A PRINCIPAL RAN UNDER A GRANT OF THE PEER'S OWN, AND EVERY FIXTURE THAT "PROVED"
+  DELIVERY DELIVERED THROUGH THAT HOLE.**
+  *2026-11-24, deliver-token DRAFT 2, arch's ruling of SA-PY-142. Enforcement points:
+  `tests/integration/test_deliver_token_draft2_arrival.py` (Amendment 1 rows 1–3, the operation half, revocation at
+  arrival, the async local inbox; each red with `presenting=None`), `test_subscription_handler.py` (rebuilt on signed
+  tokens), and `tests/subscription_harness.py::kept_deliver_token`.*
+  `subscribe` judged the deliver token's own scopes, in this peer's frame, and the delivery then ran through
+  `extension_execute` under `create_full_access_grant()` **with the operation the subscriber chose**. Remote deliveries
+  rode the connection grant, so the token was stored and **never sent anywhere**. A remote subscriber with a token rooted
+  at itself wrote into any local inbox, or drove `data/…` with `put`. **33 rows went red when the hole closed, and none
+  of them was a regression**: empty-grant tokens (`{"grants": []}`), unsigned fake-hash tokens, a NETWORK token whose
+  signature was stored but never bound. Each had been asserting the shortcut.
+  ⚠ **When a fix makes a fixture fail, ask what the fixture was relying on before you repair it.** A token that no key
+  signed cannot pass a provenance check, and a fixture built from one was never evidence about authorization.
+  ⚠ **The arrival check is `verify_standing_capability` plus scope on the token, not a second verifier**
+  (`Peer._dispatch_presenting`), with the deliverer's grant only as the ceiling. Remote and local take one path.
+
 - ⭐ **A WRITE THAT ANSWERS A HASH IS A READ. GATING THE READS AND NOT THE WRITES THAT ECHO WHAT THEY READ LEAVES THE
   READ OPEN BY ANOTHER NAME.**
   *2026-11-22, go `-22-c` §1 (G-22c-1). Enforcement point:

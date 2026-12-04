@@ -10,6 +10,20 @@
 
 ---
 
+- ⭐⭐ **A WRITER THAT IS NOT A HANDLER MUST STATE ITS EMIT CONTEXT. A SHIM STANDING IN FOR A `HandlerContext` RAISED,
+  AND THE FIRST FIX FED ON ITS OWN OUTPUT.**
+  *2026-11-24, SUBSCRIPTION §4.7. Enforcement point: `tests/integration/test_subscription_lost_markers_4_7.py`
+  (`…does_not_feed_on_its_own_markers` is red with the guard off).*
+  The subscription engine's one `lost`-marker binder handed `_bind_lost_marker` a two-attribute shim, and
+  `EmitContext.from_handler_grant` read `remote_peer_id` off it and raised inside the binder's own `except`. So **every
+  marker the engine ever bound was logged as F11 and lost**, the sender-side rejected mirror included, and no row read
+  one. The binder now takes an `emit_ctx`.
+  ⛔ **Then the fix looped.** A marker is a tree write. A subscription on `*` whose deliveries fail was notified of each
+  marker, failed again, and bound another. go never sees this because it binds into the location index, which fires no
+  event. py's `emit` does fire one, so the engine skips its own tagged marker writes.
+  ⚠ **Any engine that writes the tree in response to the tree needs this guard.** The republisher and the root tracker
+  both carry a self-write tag for the same reason.
+
 - ⭐⭐ **A RESULT NARROWED AT A CONVERSION SEAM: THREE IN ONE ROUND, EACH A DIFFERENT FIELD.** *Candidate.*
   *2026-11-17, -I/-K. Enforcement points: `tests/unit/test_tree_removal_cascade_halt.py`,
   `tests/integration/test_k_issuance_records.py::TestAFailedRecordWriteDeliversNothing` (the status on the wire), and

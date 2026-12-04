@@ -116,8 +116,14 @@ def build_reentry_grant_envelope(
     *,
     now_ms: int | None = None,
     expires_in_ms: int | None | _Unset = UNSET,
+    held: tuple[Entity, Entity, Entity] | None = None,
 ) -> Envelope:
     """Mint the reciprocal capability and wrap it in its carriage frame.
+
+    ``held`` is a ``(capability, granter identity, signature)`` this peer
+    already delivered to the same grantee and may reuse (-P: *"a granter
+    holds at most one live handshake token per remote identity"*, at both
+    ends of a handshake). Given, it is wrapped as it is and nothing is minted.
 
     ``grantee_identity`` MUST be the acceptor's identity entity **as the
     acceptor authored it** — the grantee is its *content hash*, what the
@@ -174,18 +180,21 @@ def build_reentry_grant_envelope(
 
     from entity_core.handlers.connect import DEFAULT_HANDSHAKE_TTL_MS
 
-    cap_entity, granter_identity, cap_signature = create_capability_token(
-        keypair,
-        grantee_identity,
-        grants,
-        expires_in_ms=(
-            DEFAULT_HANDSHAKE_TTL_MS
-            if isinstance(expires_in_ms, _Unset)
-            else expires_in_ms
-        ),
-        algorithm=active_hash_format,
-        now_ms=now_ms,
-    )
+    if held is not None:
+        cap_entity, granter_identity, cap_signature = held
+    else:
+        cap_entity, granter_identity, cap_signature = create_capability_token(
+            keypair,
+            grantee_identity,
+            grants,
+            expires_in_ms=(
+                DEFAULT_HANDSHAKE_TTL_MS
+                if isinstance(expires_in_ms, _Unset)
+                else expires_in_ms
+            ),
+            algorithm=active_hash_format,
+            now_ms=now_ms,
+        )
 
     execute = Execute(
         request_id=REENTRY_GRANT_REQUEST_ID,

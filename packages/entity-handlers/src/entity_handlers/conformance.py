@@ -37,8 +37,6 @@ from typing import Any
 from entity_core.capability.grant import Grant
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
-from entity_core.utils.ecf import ALG_ECFV1_SHA256
-
 from entity_handlers.manifest import build_handler_manifest
 
 # Spec patterns (GUIDE-CONFORMANCE §7a.1).
@@ -294,10 +292,9 @@ class DispatchOutboundHandler:
                 "credential is malformed, not ambient.",
             )
 
-        # Re-canonicalize the in-band authority entities: recompute each
-        # content_hash from {type, data} only — the same rule applied
-        # everywhere. The fields rode as nested CBOR maps, so they arrive as
-        # decoded dicts; rebuilding through Entity recomputes the hash.
+        # The in-band authority entities keep the hash they carried, verified
+        # under the format it declares (§1.8 item 1). They rode as nested CBOR
+        # maps, so they arrive as decoded dicts that framing never validated.
         try:
             cap = _recanonicalize(cap_raw)
             chain = [_recanonicalize(g) for g in granters_raw]
@@ -397,35 +394,35 @@ def _relay_outbound_refusal(result: Any, arm: str) -> dict[str, Any] | None:
 
 
 def _recanonicalize(entity_dict: Any) -> dict[str, Any]:
-    """Rebuild an entity dict so content_hash is recomputed from {type,data}.
+    """The in-band authority entity **under the hash it carried**, verified.
 
-    .. rubric:: ``system/peer`` is floor-pinned here, and it is not cosmetic
+    §1.8 item 1: compute the hash of the received ``{type, data}`` under the
+    format the claimed hash declares, compare, then trust it and never
+    recompute. An entity with no ``content_hash`` is not an entity (§6.3 put
+    step 1), so it is refused rather than authored here.
 
-    V7 §4.5a **item 1a** pins the identity entity to ECFv1-SHA-256 (0x00)
-    **unconditionally** — whatever this peer's home format. Rebuilding a
-    granter identity under the process-global authoring default is therefore a
-    latent defect on a peer running a non-floor format (e.g. ``sha384``): it
-    manufactures a *second* content_hash for the one identity item 1a exists
-    to collapse, on the exact surface where §5.2's granter/grantee equality is
-    evaluated. It would never fail a check on a same-format peer, because both
-    sides of every downstream comparison are wrong the same way — our own
-    constant against our own constant.
+    ⛔ **This rebuilt each entity through ``Entity``, i.e. under this peer's
+    HOME format** (go `615dde44`, the same site at go; arch `-24-a` §4's trace
+    of C1's `t1_2_concurrent_reentry`). The validator mints the
+    ``reentry_capability`` at the floor and signs that hash; on a SHA-384-home
+    peer the rebuilt capability had a second address that no signature in the
+    chain targets, so the far peer's chain walk refused it and the outbound
+    gate saw no target-minted credential: `403` on every re-entry, at C1 only.
+    A same-format run cannot see it — home and the caller's format coincide.
 
-    Found by `entity-core-go` at their matching site (`c46eebd`); confirmed
-    live here rather than accepted from their report. **Keyed on the entity
-    TYPE, not on the carrier position** — go pins the ``reentry_granters``
-    array positionally, which is right for every well-formed input but reads
-    the rule off where a value happened to travel. Item 1a is a statement
-    about ``system/peer`` entities; an identity arriving in any position gets
-    the floor, and a non-identity in the granters array does not get a pin the
-    spec never gave it. Routed as a note, not a divergence: the two agree on
-    every input either seat can construct.
+    A `system/peer` carried here is still the floor (§4.5a item 1a): the
+    granter identity is authored at the floor, and verifying it under the
+    format it declares keeps exactly that.
     """
+    from entity_core.protocol.framing import validate_entity_hash
+
     if not isinstance(entity_dict, dict):
         raise ValueError("authority entity is not an object")
-    etype = entity_dict["type"]
-    return Entity(
-        type=etype,
-        data=entity_dict["data"],
-        hash_algorithm=ALG_ECFV1_SHA256 if etype == "system/peer" else None,
-    ).to_dict()
+    if "content_hash" not in entity_dict:
+        raise ValueError(
+            "authority entity carries no content_hash; an entity is never "
+            "authored on a caller's behalf (§6.3 put step 1)",
+        )
+    validate_entity_hash(entity_dict)
+    entity, _claimed = Entity.from_wire_dict(entity_dict)
+    return entity.to_dict()

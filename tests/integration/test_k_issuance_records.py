@@ -283,4 +283,7 @@ class TestRootTrustIsRelaxedAtOneSiteOnly:
                 enclosing = re.findall(r"\n    def (\w+)\(|\ndef (\w+)\(", text[: m.start()])
                 name = next(n for pair in reversed(enclosing) for n in pair if n)
                 sites.append((path.name, name))
-        assert sites == [("peer.py", "_presented_credential_relaxes_peers")], sites
+        # The presented arm is one kernel predicate since deliver-token DRAFT 2
+        # gave it a second caller (`subscribe`'s provenance check): the outbound
+        # gate and `subscribe` both reach the relaxed check through it.
+        assert sites == [("provenance.py", "minted_for")], sites

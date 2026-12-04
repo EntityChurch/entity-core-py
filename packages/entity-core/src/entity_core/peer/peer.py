@@ -1177,7 +1177,6 @@ class Peer:
         # session_entity`). Per-process state is now bounded to a small
         # fingerprint guard so we don't reuse a tree-cached cap when the
         # configured grants for a peer change at runtime.
-        peer._session_grants_fingerprint: dict[str, bytes] = {}
 
         # Initialize handler registry
         peer.handlers = HandlerRegistry()
@@ -1242,6 +1241,9 @@ class Peer:
         # PROPOSAL-PEER-MANIFEST §4 republisher, installed by
         # `enable_root_republish()` when the operator asks for a signed root.
         peer._root_republisher = None
+        # The published-root this peer last bound: the only one it serves,
+        # seeds from, or chains from (arch -24-c §2).
+        peer._last_published_root = None
 
         # Extensions list
         peer._extensions: list[Extension] = []
@@ -1364,6 +1366,8 @@ class Peer:
                 included: dict[bytes, dict[str, Any]] | None = None,
                 *,
                 reactive_trigger: bool = False,
+                presenting: dict[str, Any] | None = None,
+                ceiling_pattern: str | None = None,
             ) -> ExecuteResult:
                 """Execute a request from an extension using system grant.
 
@@ -1378,7 +1382,33 @@ class Peer:
                 retry-timer re-arm, a subscription poke) declares it reactive,
                 so the advance runs under the continuation's own authority
                 rather than being treated as an administrative invoke.
+
+                ``presenting`` (deliver-token DRAFT 2 §2.4; arch's ruling of
+                SA-PY-142): an act the peer performs FOR a principal — a
+                subscriber's notification — runs under that principal's
+                credential, checked where it arrives, and the full-access
+                grant below is not used. ``ceiling_pattern`` names the handler
+                whose own grant confines what may be sent (§6.8).
                 """
+                if presenting is not None:
+                    ceiling: dict[str, Any] = {}
+                    if ceiling_pattern is not None:
+                        authorized = peer._authorize_handler_grant(ceiling_pattern)
+                        if isinstance(authorized, _DispatchDenied):
+                            return ExecuteResult(
+                                status=authorized.status,
+                                code="permission_denied",
+                                error=authorized.message,
+                            )
+                        ceiling = authorized[0]
+                    return await peer._dispatch_local_execute(
+                        uri, operation, params, ceiling, bounds, None,
+                        resource_targets=resource_targets,
+                        included=included,
+                        reactive_trigger=reactive_trigger,
+                        origin=DispatchOrigin.REQUEST,
+                        presenting=presenting,
+                    )
                 # Use full access grant for extension operations
                 system_grant = {
                     "grants": [g.to_dict() for g in create_full_access_grant()],
@@ -2678,17 +2708,23 @@ class Peer:
             bindings = sorted(self.entity_tree.all_bindings())
             root_hash = build_trie(bindings, self.content_store)
 
-        # Monotonic seq + predecessor chain from any prior published-root.
+        # Monotonic seq + predecessor chain from the prior published-root
+        # **this peer published** — never from whatever is bound at the path.
+        #
+        # ⛔ **It read the binding** (arch `-24-c` §2, go `f273392f`): who may
+        # write `system/peer/published-root` is whoever the grant says, and a
+        # principal holding `put` there chose the `seq` this peer signed next
+        # and put a hash of its choosing into the signed predecessor chain.
+        # *A peer signs, serves under closure, or builds on as its own root
+        # only a root it computed.*
         prev_seq = -1
         predecessor: bytes | None = None
-        prev_hash = self.entity_tree.get("system/peer/published-root")
-        if prev_hash is not None:
-            prev = self.content_store.get(prev_hash)
-            if prev is not None and prev.type == PUBLISHED_ROOT_TYPE:
-                prior_seq = prev.data.get("seq")
-                if isinstance(prior_seq, int):
-                    prev_seq = prior_seq
-                predecessor = prev_hash
+        prev = self._last_published_root
+        if prev is not None and prev.type == PUBLISHED_ROOT_TYPE:
+            prior_seq = prev.data.get("seq")
+            if isinstance(prior_seq, int):
+                prev_seq = prior_seq
+            predecessor = prev.compute_hash()
         seq = prev_seq + 1
 
         pr_entity, sig_entity = build_published_root(
@@ -2769,7 +2805,25 @@ class Peer:
             self.emit_pathway.emit("system/peer/published-root", pr_entity, ctx)
         finally:
             self.emit_pathway.retentions.release(spanning)
+        self._last_published_root = pr_entity
         return pr_entity
+
+    def own_published_root(self) -> Entity | None:
+        """The published-root this peer last bound, while the path still binds
+        it; ``None`` otherwise.
+
+        A binding at `system/peer/published-root` that this peer did not write
+        is data from whoever wrote it (arch `-24-c` §2), so every consumer that
+        signs, serves or builds on the peer's own root asks this rather than
+        the tree.
+        """
+        last = self._last_published_root
+        if last is None:
+            return None
+        bound = self.entity_tree.get("system/peer/published-root")
+        if bound is None or bytes(bound) != bytes(last.compute_hash()):
+            return None
+        return last
 
     def enable_root_republish(self) -> PublishedRootRepublisher:
         """Republish the signed root on **every** tree-root change (§4).
@@ -5591,6 +5645,33 @@ class Peer:
                     )
 
                 if minted_fresh:
+                    # -P §4.2 [MUST]: the token this mint replaces is revoked
+                    # as the new one is recorded, so CAP-4's withdrawal finds
+                    # every live token by naming one. A marker that cannot be
+                    # written fails the mint: nothing is delivered.
+                    from entity_core.capability.revocation import RevocationMarkerError
+
+                    try:
+                        self._revoke_replaced_handshake_token(
+                            remote_identity_hash, cap_hash_minted,
+                        )
+                    except RevocationMarkerError as exc:
+                        logger.warning(
+                            "authenticate: the token this mint replaces could "
+                            "not be revoked, so nothing is delivered: %s", exc,
+                        )
+                        await self._send_locked(
+                            writer, conn_state,
+                            Envelope(root=ExecuteResponse.error(
+                                request_id=request_id,
+                                message=(
+                                    "the handshake token this mint replaces "
+                                    "could not be revoked (-P §4.2)"
+                                ),
+                            ).to_entity()),
+                            request_hash=request_hash,
+                        )
+                        return
                     write_session(
                         self.emit_pathway,
                         self.content_store,
@@ -5600,7 +5681,6 @@ class Peer:
                         remote_public_key=conn_state.connect.remote_public_key_bytes,
                         minted_capability=(cap_entity, []),
                     )
-                    self._session_grants_fingerprint[remote_peer_id] = grants_fp
 
                 # Set request_id on the response
                 response.request_id = request_id
@@ -6390,6 +6470,20 @@ class Peer:
             # construction, and this peer's policy table governs what it
             # hands out in both directions.
             grants = self.assemble_inbound_grants(who, grantee_hash) or []
+            lifetime = self.handshake_lifetime_for(grantee_hash, who)
+            # -P §4.2, at the DIALING end: *"a token the dialing peer delivers
+            # to the peer it dials is a handshake token that peer holds."* So
+            # it shares the remote's one slot with the authenticate mint and
+            # the same reuse rule. ⛔ This minted fresh on every dial and
+            # recorded the token in no slot, so a withdrawal could find none
+            # of them (go `7439b93b` found the same at its dialer). Reuse is
+            # load-bearing: without it each dial would revoke the token a
+            # reverse-direction session to the same remote is using.
+            held = (
+                self._reusable_handshake_token(
+                    grantee_hash, grants, conn.active_hash_format, lifetime,
+                ) if grants else None
+            )
             envelope = build_reentry_grant_envelope(
                 self.keypair, grantee_identity, grants, conn.active_hash_format,
                 # S-7 rev 9: a handshake mint, stamped on `F`.
@@ -6398,7 +6492,8 @@ class Peer:
                 # so it reads the same lifetime function, not one fixed
                 # value for everyone. go found exactly that in its own
                 # dialer-side grant while building this revision.
-                expires_in_ms=self.handshake_lifetime_for(grantee_hash, who),
+                expires_in_ms=lifetime,
+                held=held,
             )
             # Keep what we authored. The ruled Wielding shape (§6.5 (b)
             # Carriage phase 2) has the acceptor cite the cap / granter /
@@ -6407,14 +6502,34 @@ class Peer:
             # only true if we actually kept them. Costs three entities and
             # makes a reference-only origination verifiable here whether or
             # not the counterpart also inlines them.
+            minted: Entity | None = None
             for entity_dict in envelope.included:
                 stored, _ = Entity.from_wire_dict(entity_dict)
                 self.content_store.put(stored)
                 # -K §5.1: the acceptor presents this root back to us, so it
                 # is recorded before it leaves. A failed write raises, the
                 # best-effort arm below logs it, and nothing is sent.
-                if stored.type == "system/capability/token":
+                if stored.type == "system/capability/token" and held is None:
                     self._record_issuance(stored)
+                    minted = stored
+            if minted is not None:
+                # -P: revoke what this mint replaces, then the slot names the
+                # new token. A marker that does not land raises, and the arm
+                # below sends nothing.
+                self._revoke_replaced_handshake_token(
+                    grantee_hash, minted.compute_hash(),
+                )
+                write_session(
+                    self.emit_pathway,
+                    self.content_store,
+                    self.entity_tree,
+                    remote_peer_id=who,
+                    remote_identity_hash=grantee_hash,
+                    remote_public_key=bytes(
+                        (grantee_identity.data or {}).get("public_key") or b"",
+                    ) or None,
+                    minted_capability=(minted, []),
+                )
             async with conn.get_write_lock():
                 await send_envelope(conn.writer, envelope)
             logger.debug(
@@ -6822,6 +6937,34 @@ class Peer:
             return
 
         response.request_id = request_id
+        # -P §4.2 [MUST]: *"When the authenticate exchange or `connect:renew`
+        # delivers a freshly minted token … the granter revokes the previous
+        # token when it records the new one."* A renewal still implies no
+        # revocation of anything else (§5.1); this is the marker -P has the
+        # granter write, at the one point it knows both hashes.
+        from entity_core.capability.revocation import RevocationMarkerError
+
+        try:
+            self._revoke_replaced_handshake_token(
+                identity_hash, cap_entity.compute_hash(),
+            )
+        except RevocationMarkerError as exc:
+            response = ExecuteResponse(
+                request_id=request_id,
+                status=Uint(getattr(exc, "status", 500) or 500),
+                result={
+                    "code": getattr(exc, "code", "internal_error"),
+                    "message": (
+                        f"the token this renewal replaces could not be "
+                        f"revoked, so none is delivered (-P §4.2): {exc}"
+                    ),
+                },
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
+            return
         # R6 / §9.1 R6-a — the granter side records what it minted, so the
         # next handshake's R3a lookup finds the token the holder is actually
         # using rather than the one renewal replaced.
@@ -6842,6 +6985,116 @@ class Peer:
         logger.debug(
             "[connect] renew -> fresh grant for %s", remote_peer_id[:8],
         )
+
+    def _revoke_replaced_handshake_token(
+        self, remote_identity_hash: bytes | None, new_token_hash: bytes,
+    ) -> bytes | None:
+        """-P §4.2: revoke the handshake token a fresh mint replaces.
+
+        > *"When the authenticate exchange or `connect:renew` delivers a
+        > freshly minted token to a remote identity to which this granter
+        > previously delivered one that is unexpired and unrevoked, the
+        > granter revokes the previous token (§5.1) when it records the new
+        > one. So a granter holds at most one live handshake token per remote
+        > identity. This holds at both ends of a handshake."*
+
+        The previous token is the one the remote's session slot names
+        (`minted_capability`), which every handshake mint at this peer —
+        dialed or dialing — records into. Called before the slot is
+        overwritten. Returns the hash revoked, or ``None``.
+
+        ⛔ **Until -P the slot was simply overwritten** (`write_session`), so a
+        replaced token stayed live — indefinitely, when its policy entry set
+        no `ttl_ms` — and CAP-4's withdrawal, which names *the* token
+        delivered to a remote, could not find it.
+
+        Raises :class:`RevocationMarkerError` when the marker does not land:
+        the caller fails the mint rather than deliver a second live token.
+        """
+        from entity_core.capability.revocation import write_revocation_marker
+        from entity_core.capability.temporal import temporal_validity
+        from entity_core.utils.ecf import hash_equals
+
+        if not remote_identity_hash:
+            return None
+        cached = read_minted_capability(
+            self.content_store, self.entity_tree, remote_identity_hash,
+        )
+        if cached is None:
+            return None
+        previous = cached[0]
+        previous_hash = previous.compute_hash()
+        if hash_equals(previous_hash, new_token_hash):
+            return None
+        if self._capability_hash_is_revoked(previous_hash):
+            return None
+        now = int(time.time() * 1000)
+        ok, reason = temporal_validity(previous.data or {}, now)
+        if not ok and reason in ("expired", "empty_interval"):
+            # An ended token is already outside every withdrawal; a marker
+            # would only be a record nobody reads.
+            return None
+        write_revocation_marker(
+            self.emit_pathway, previous_hash,
+            emit_ctx=EmitContext.bootstrap(), revoked_at=now,
+        )
+        logger.debug(
+            "[-P] revoked the handshake token %s replaced for %s",
+            previous_hash.hex()[:16], remote_identity_hash.hex()[:16],
+        )
+        return previous_hash
+
+    def _reusable_handshake_token(
+        self,
+        remote_identity_hash: bytes,
+        grants: list[Any],
+        active_format: int,
+        expires_in_ms: int | None,
+    ) -> tuple[Entity, Entity, Entity] | None:
+        """The slot's token, when §4.2 lets the granter hand it back.
+
+        The same conditions the authenticate exchange applies: same scope
+        (the grants fingerprint), minted under the active format (§4.5a item
+        5), its issuance record held (-K), and R3a's reusability guards
+        (unexpired, unrevoked, lifetime as current policy, half-life).
+        Returns ``(capability, granter identity, signature)``; the signature
+        is re-derived, being deterministic over the token's hash.
+        """
+        from entity_core.capability.grant import Grant
+        from entity_core.capability.issuance import holds_issuance_record
+        from entity_core.handlers.connect import _handshake_token_is_reusable
+        from entity_core.protocol.auth import (
+            create_identity_entity,
+            create_signature_entity,
+        )
+
+        cached = read_minted_capability(
+            self.content_store, self.entity_tree, remote_identity_hash,
+        )
+        if cached is None:
+            return None
+        cap = cached[0]
+        cap_hash = cap.compute_hash()
+        try:
+            cap_fp = _grants_fingerprint(
+                [Grant.from_dict(g) for g in cap.data.get("grants", []) or []],
+            )
+        except Exception:  # noqa: BLE001 — an unreadable token is not reused
+            return None
+        if cap_fp != _grants_fingerprint(grants) or cap_hash[0] != active_format:
+            return None
+        if not holds_issuance_record(self.entity_tree, cap_hash):
+            return None
+        if not _handshake_token_is_reusable(
+            cap, int(time.time() * 1000), self._capability_hash_is_revoked,
+            expires_in_ms,
+        ):
+            return None
+        granter = create_identity_entity(self.keypair)
+        sig = create_signature_entity(
+            self.keypair, cap_hash, granter.compute_hash(), algorithm=cap_hash[0],
+        )
+        return cap, granter, sig
 
     def handshake_lifetime_for(
         self,
@@ -7372,15 +7625,12 @@ class Peer:
         frame.
         """
         from entity_core.capability.delegation import (
-            collect_authority_chain,
-            verify_capability_chain,
+            find_signatures_by_signer as _find,
         )
-        from entity_core.capability.token import is_multi_granter
-        from entity_core.crypto.identity import peer_id_from_identity_entity
+        from entity_core.capability.provenance import minted_for
         from entity_core.utils.ecf import normalize_hash
 
-        cap_data = capability.get("data")
-        if not isinstance(cap_data, dict):
+        if not isinstance(capability.get("data"), dict):
             return False
 
         # The granter/grantee identities and the chain's parents ride with the
@@ -7398,58 +7648,16 @@ class Peer:
             for h, ent in included.items():
                 bundle.setdefault(bytes(h), ent)
 
-        def lookup(h: bytes) -> dict[str, Any] | None:
-            found = bundle.get(bytes(h))
+        def lookup(h: bytes | str) -> dict[str, Any] | None:
+            key = normalize_hash(h)
+            if key is None:
+                return None
+            found = bundle.get(bytes(key))
             if found is not None:
                 return found
-            stored = self.content_store.get(bytes(h))
+            stored = self.content_store.get(bytes(key))
             return stored.to_dict() if stored is not None else None
 
-        def peer_of(hash_value: Any) -> str | None:
-            h = normalize_hash(hash_value)
-            if h is None:
-                return None
-            ent = lookup(bytes(h))
-            if ent is None:
-                return None
-            return peer_id_from_identity_entity(ent)
-
-        # (1) The credential is **rooted at the target** — enforced by the
-        # chain verification in step (3), which runs in the target's frame and
-        # whose root rule is *root granter == the frame peer*.
-        #
-        # It is NOT enforced here as `leaf.granter == target_peer`, and that
-        # correction is the whole of SA-PY-42(c). §1.4 says *"the capability's
-        # `granter` resolves to the target peer's identity"*, which reads
-        # naturally as the leaf's own granter — and we shipped that reading for
-        # one commit. **Measured against the corpus, it is wrong**, and the
-        # shape that proves it is the one `EXTENSION-CONTINUATION` §4.2 case 3
-        # has shipped all along:
-        #
-        #     B grants the installer  ->  the installer grants A
-        #
-        # The leaf's granter is the **installer**, a third party; the chain's
-        # **root** is the target. Under the leaf reading every cross-peer
-        # continuation advance in the cohort is refused — measured as
-        # `convergence.rexec_delivered` FAIL, which additionally skipped the
-        # ~20 checks that declare it a prerequisite.
-        #
-        # The root reading is also the safe one, which is why it is not a
-        # concession: §5.5's attenuation walk binds every link, so the leaf can
-        # only carry what the target granted the installer. The target decided
-        # what could be sub-delegated, and it decided at mint time. A leaf
-        # granter check adds nothing to that and subtracts a shipped,
-        # conformant flow.
-
-        # (2) grantee is this peer — read at the LEAF, per the asymmetry above.
-        if peer_of(cap_data.get("grantee")) != self.peer_id:
-            return False
-
-        # (3) the chain verifies in the TARGET's frame (the target is the root
-        # authority for a credential it minted): signatures, linkage and
-        # attenuation. `defer_validity` carries the expiry verdict out of the
-        # walk, and it is dropped here on purpose: under -I the target judges
-        # expiry on arrival, not the sender.
         # F159 (§5.2 `signature_verifies`, 0.8.3.29): EVERY signature over
         # the target by the named signer, not the first one found. This
         # bundle is assembled from a presented credential, so a party able
@@ -7457,63 +7665,26 @@ class Peer:
         def find_signatures_by_signer(
             target_hash: bytes, signer_hash: bytes,
         ) -> list[dict[str, Any]]:
-            from entity_core.capability.delegation import (
-                find_signatures_by_signer as _find,
-            )
-
             return _find(target_hash, signer_hash, list(bundle.values()))
 
-        chain_result = verify_capability_chain(
-            capability, lookup, find_signatures_by_signer, target_peer,
-            defer_validity=True,
-            # -K §5.5: *"where root trust is relaxed, the record check goes
-            # with it."* The root is the TARGET's, and so is its record; the
-            # target checks it on arrival.
-            holds_issuance_record=None,
-        )
-        if not chain_result.valid:
+        # (1) rooted at the target, (2) granted to this peer, (3) the chain
+        # verifies in the target's frame, (3a) a multi-granter root is the
+        # target itself. One definition, shared with `subscribe`'s
+        # deliver-token provenance (deliver-token DRAFT 2 §2): see
+        # :func:`entity_core.capability.provenance.minted_for` for why the root
+        # and not the leaf is read (SA-PY-42(c)) and why a K-of-N root whose
+        # signers merely include the target is not minted by it (0.8.2.19).
+        if not minted_for(
+            capability,
+            lookup=lookup,
+            find_signatures_by_signer=find_signatures_by_signer,
+            minting_peer=target_peer,
+            local_peer_id=self.peer_id,
+        ):
             logger.debug(
-                "[dispatch:outbound] presented capability chain invalid: %s",
-                chain_result.error,
-            )
-            return False
-
-        # (3a) **Root granter under multi-signature `[MUST]` (0.8.2.19).** The
-        # root-granter rule is undefined when the root `granter` is a §3.6
-        # `system/capability/multi-granter`, and M3 makes multi-signature
-        # root-only — so a K-of-N-rooted credential is exactly where it lands.
-        # Such a credential satisfies the root check **only when the target
-        # peer's identity IS the multi-granter itself; a root whose signer set
-        # merely includes the target does not.**
-        #
-        # This has to be checked HERE and not inside `verify_capability_chain`,
-        # and the distinction is the finding. That walker's M6 rule is *"the
-        # local peer is among the root's signers"*, which is correct for its
-        # own job — verifying a chain in a frame. We call it with the frame set
-        # to `target_peer`, so on this path M6 answers *"the target is among
-        # the signers"* and a K-of-N root whose signer set merely contains the
-        # target passed as presented authority. That is the over-acceptance
-        # 0.8.2.19 names: a K-of-N root is a **group's** authority, and
-        # treating a constituent as the granter lets any one signer's target
-        # confer the group's grant. Tightening M6 instead would break every
-        # legitimate local multi-sig root, which is why the rule is scoped to
-        # this gate.
-        #
-        # A `multi-granter` is a struct (`signers`, `threshold`, `n`), not an
-        # identity entity, so `peer_of` cannot resolve it to a peer id and the
-        # acceptance arm is unreachable in practice. It is written as a
-        # comparison rather than a bare refusal so the rule in the code is the
-        # rule in the spec — a bare `return False` would read as "multi-sig
-        # roots are never presented authority", which is a different sentence
-        # and would silently outlive a future identity shape that can be one.
-        collected = collect_authority_chain(capability, lookup)
-        root = collected.chain[-1] if collected.chain else capability
-        root_granter = root.get("data", {}).get("granter")
-        if is_multi_granter(root_granter) and peer_of(root_granter) != target_peer:
-            logger.debug(
-                "[dispatch:outbound] presented credential has a multi-granter "
-                "root that is not the target itself; it relaxes nothing "
-                "(§1.4, 0.8.2.19)",
+                "[dispatch:outbound] presented credential is not one %s "
+                "minted for this peer; it relaxes nothing (§1.4 PD-2)",
+                target_peer[:16],
             )
             return False
 
@@ -7878,6 +8049,7 @@ class Peer:
             included: dict[bytes, dict[str, Any]] | None = None,
             reactive_trigger: bool = False,
             result_delivery: dict[str, Any] | None = None,
+            presenting: dict[str, Any] | None = None,
         ) -> ExecuteResult:
             return await self._dispatch_local_execute(
                 uri,
@@ -7908,6 +8080,7 @@ class Peer:
                 reentry=reentry,
                 reactive_trigger=reactive_trigger,
                 result_delivery=result_delivery,
+                presenting=presenting,
                 origin=(
                     seed_origin
                     if capability_absent(propagated_caller_capability)
@@ -9889,6 +10062,196 @@ class Peer:
                 status, delivered.status, delivered.error,
             )
 
+    async def _dispatch_presenting(
+        self,
+        uri: str,
+        operation: str,
+        params: dict[str, Any] | None,
+        ceiling: dict[str, Any] | None,
+        presenting: dict[str, Any],
+        bounds: Bounds | None,
+        chain_id: str | None,
+        resource_targets: list[str] | None,
+        *,
+        included: dict[bytes, dict[str, Any]] | None = None,
+        reentry: ReentryChannel | None = None,
+        reactive_trigger: bool = False,
+    ) -> ExecuteResult:
+        """A dispatch a peer makes FOR a principal, under that principal's
+        credential, checked where it arrives (deliver-token DRAFT 2 §2.4).
+
+        > *"A delivery into a local inbox presents the deliver token through
+        > the local dispatch chain `[MUST]`, exactly as a remote one is
+        > presented at its inbox's peer. The deliverer's own handler grant
+        > confines what it may send (core §6.8); it never authorizes the
+        > arrival."*
+
+        arch's ruling of SA-PY-142 is the same sentence from the other side:
+        *an act a peer performs for a principal is authorized by that
+        principal's authority, never a grant of the peer's own.*
+
+        - **Remote:** the outbound gate runs on ``ceiling`` with Dimension 4
+          relaxed by ``presenting`` when the target minted it for us (§1.4
+          PD-2), and the EXECUTE goes on the wire **under ``presenting``**,
+          its chain bundled. Until DRAFT 2 the subscription engine's remote
+          deliveries rode the connection's grant: the token was stored and
+          never sent.
+        - **Local:** ``ceiling`` first (what the deliverer may send), then
+          ``presenting`` is verified as the wire entry verifies an arriving
+          capability — chain, root this peer issued, validity, revocation,
+          issuance record (:func:`verify_standing_capability`) — and its
+          ``grantee`` must be this peer, the author of the delivery. The
+          dispatch then runs with ``presenting`` as its authority, so the
+          resolved handler, the operation and the resource are judged on it,
+          in its granter's frame (§5.5a).
+
+        A ``ceiling`` that is empty confines nothing: it is the caller's
+        statement that no handler grant stands between it and the principal
+        (``deliver_async`` for the request's own ``deliver_token``).
+        """
+        from entity_core.capability.checking import extract_peer
+        from entity_core.capability.delegation import collect_chain_bundle
+        from entity_core.capability.standing import verify_standing_capability
+        from entity_core.crypto.identity import peer_id_from_identity_entity
+        from entity_core.protocol.auth import create_identity_entity
+        from entity_core.utils.ecf import normalize_hash
+        from entity_core.utils.path import invariant_signature_path
+
+        def _refused(status: int, code: str, message: str) -> ExecuteResult:
+            return ExecuteResult(
+                status=status, code=code, error=message,
+                result={
+                    "type": "system/protocol/error",
+                    "data": {"code": code, "message": message},
+                },
+            )
+
+        data = presenting.get("data")
+        if not isinstance(data, dict) or normalize_hash(
+            presenting.get("content_hash"),
+        ) is None:
+            return _refused(
+                403, "capability_denied",
+                "the presented capability is not an entity with a content "
+                "hash, so nothing can verify it",
+            )
+
+        def _entity_lookup(h: Any) -> dict[str, Any] | None:
+            key = normalize_hash(h)
+            if key is None:
+                return None
+            carried = (included or {}).get(bytes(key))
+            if isinstance(carried, dict):
+                return carried
+            ent = self.content_store.get(bytes(key))
+            return ent.to_dict(include_hash=True) if ent is not None else None
+
+        def _bound_sig_lookup(signer_peer_id: str, target: bytes) -> dict[str, Any] | None:
+            path = invariant_signature_path(signer_peer_id, target)
+            sig_hash = self.entity_tree.get(self.entity_tree.normalize_uri(path))
+            if sig_hash is None:
+                return None
+            ent = self.content_store.get(sig_hash)
+            return ent.to_dict(include_hash=True) if ent is not None else None
+
+        bundle = collect_chain_bundle(
+            presenting,
+            entity_lookup=_entity_lookup,
+            bound_signature_lookup=_bound_sig_lookup,
+        )
+
+        if self._is_remote_uri(uri):
+            return await self._dispatch_local_execute(
+                uri, operation, params, ceiling or {}, bounds, chain_id,
+                resource_targets,
+                # The principal is the credential's holder-for, not the
+                # ceiling: an empty ceiling still serves someone.
+                propagated_caller_capability=data,
+                dispatch_capability_entity=presenting,
+                dispatch_capability_chain=bundle,
+                included=included,
+                reentry=reentry,
+                origin=DispatchOrigin.REQUEST,
+            )
+
+        if ceiling and not capability_absent(ceiling):
+            # The same two checks the local arm runs, on the ceiling: the
+            # RESOLVED handler with its operation, then the resource in the
+            # ceiling's granter's frame.
+            from entity_core.capability.checking import (
+                NEVER_MATCH,
+                check_resource_scope,
+                granter_frame_peer_id,
+            )
+            from entity_core.utils.path import extract_handler_path
+
+            resolved = self._resolve_for_dispatch(
+                extract_handler_path(uri), operation, ceiling,
+                target_peer=self.peer_id,
+            )
+            denied = (
+                resolved.message if isinstance(resolved, _DispatchDenied)
+                else None
+            )
+            if denied is None and resource_targets and not check_resource_scope(
+                ceiling, resolved.pattern, operation, resource_targets,
+                None, self.peer_id,
+                granter_peer_id=granter_frame_peer_id(
+                    ceiling, self.peer_id, self._resolve_identity_entity,
+                ) or NEVER_MATCH,
+                target_peer=self.peer_id,
+            ):
+                denied = "its grant does not cover those resource targets"
+            if denied is not None:
+                return _refused(
+                    403, "capability_denied",
+                    f"the deliverer's own grant does not let it send this "
+                    f"(§6.8): {denied}",
+                )
+
+        view: dict[bytes, dict[str, Any]] = dict(included or {})
+        for ent in bundle:
+            h = normalize_hash(ent.get("content_hash"))
+            if h is not None:
+                view.setdefault(bytes(h), ent)
+        refusal = verify_standing_capability(
+            presenting,
+            content_store=self.content_store,
+            entity_tree=self.entity_tree,
+            local_peer_id=self.peer_id,
+            view=view,
+        )
+        if refusal is not None:
+            code, message = refusal
+            return _refused(403, code, f"refused on local arrival: {message}")
+
+        own_identity = create_identity_entity(self.keypair)
+        own_identity_hash = own_identity.compute_hash()
+        grantee = _entity_lookup(data.get("grantee"))
+        try:
+            grantee_peer = (
+                peer_id_from_identity_entity(grantee) if grantee else None
+            )
+        except Exception:  # noqa: BLE001 — an identity that does not derive names no one
+            grantee_peer = None
+        if grantee_peer != self.peer_id or extract_peer(uri, self.peer_id) != self.peer_id:
+            return _refused(
+                403, "capability_denied",
+                "refused on local arrival: the presented capability is not "
+                "granted to this peer, which authors the delivery",
+            )
+
+        return await self._dispatch_local_execute(
+            uri, operation, params, data, bounds, chain_id, resource_targets,
+            propagated_caller_capability=data,
+            propagated_author_peer_id=self.peer_id,
+            propagated_author_identity_hash=own_identity_hash,
+            included=included,
+            reentry=reentry,
+            reactive_trigger=reactive_trigger,
+            origin=DispatchOrigin.REQUEST,
+        )
+
     async def _dispatch_local_execute(
         self,
         uri: str,
@@ -9909,6 +10272,7 @@ class Peer:
         reactive_trigger: bool = False,
         result_delivery: dict[str, Any] | None = None,
         origin: DispatchOrigin = DispatchOrigin.REQUEST,
+        presenting: dict[str, Any] | None = None,
     ) -> ExecuteResult:
         """Dispatch an internal execute request to handlers.
 
@@ -9937,10 +10301,26 @@ class Peer:
             origin: Whose act this dispatch is (core -C Amendment 1). The
                 default is a caller's request, so a dispatch that serves no
                 principal and does not say it is the peer's own is refused.
+            presenting: A capability ENTITY (with its ``content_hash``) that
+                authorizes this dispatch **where it arrives** — a deliver
+                token, presented for a principal (deliver-token DRAFT 2 §2.4).
+                ``caller_capability`` is then only the ceiling on what the
+                deliverer may send, and may be empty. See
+                :meth:`_dispatch_presenting`.
 
         Returns:
             ExecuteResult with status and result/error.
         """
+        # A presented credential IS the principal: the dispatch re-enters
+        # below with it as the authority, and every check here runs then.
+        if presenting is not None:
+            return await self._dispatch_presenting(
+                uri, operation, params, caller_capability, presenting,
+                bounds, chain_id, resource_targets,
+                included=included, reentry=reentry,
+                reactive_trigger=reactive_trigger,
+            )
+
         # ⛔ **No principal, and not the peer's own act: no authority** — core
         # -C Amendment 1 / H-13 (go `makeLocalExecute`). The principal is the
         # capability the child would see (`propagated_caller_capability`, else

@@ -1,15 +1,32 @@
 """Integration tests for subscription_handler subscribe operation.
 
-Focuses on the SB1 chain-root check on `deliver_token` introduced by
-PROPOSAL-COHERENT-CAPABILITY-AUTHORITY (EXTENSION-SUBSCRIPTION v3.10).
+Focuses on the deliver token's two subscribe-time checks, in the order
+deliver-token DRAFT 2 runs them:
+
+1. **provenance** (§3.1 step 2): the peer the delivery uri names minted the
+   token for this peer — a chain that verifies to a single-signature root
+   that peer granted, with this peer as leaf grantee;
+2. **SB1** (§3.1 step 2a, PROPOSAL-COHERENT-CAPABILITY-AUTHORITY): the
+   subscriber is a granter somewhere in that chain.
+
+Every token here is real and signed: a check of provenance cannot be driven by
+a token no key signed, and an unsigned fixture is how both checks stayed
+indistinguishable from each other.
 """
 
 from __future__ import annotations
 
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
 import pytest
 
+from entity_core.capability.grant import create_capability_token
+from entity_core.capability.token import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
+from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
@@ -22,62 +39,88 @@ from entity_handlers.subscription import (
 )
 
 
-HASH_AUTHOR = bytes([ALG_ECFV1_SHA256]) + b"author" + b"\x00" * 26
-HASH_OTHER = bytes([ALG_ECFV1_SHA256]) + b"other_" + b"\x00" * 26
-
-
-def _make_token(
-    *,
-    granter: bytes,
-    parent: bytes | None = None,
-    deliver_uri: str,
-    deliver_operation: str = "receive",
-) -> Entity:
-    """Build a deliver_token entity granting `deliver_operation` on `deliver_uri`."""
-    data = {
-        "granter": granter,
-        "grantee": granter,
-        "grants": [
-            {
-                "handlers": {"include": ["system/inbox"]},
-                "resources": {"include": [deliver_uri]},
-                "operations": {"include": [deliver_operation]},
-            }
-        ],
-    }
-    if parent is not None:
-        data["parent"] = parent
-    return Entity(type="system/capability/token", data=data)
-
-
-def _make_ctx(
-    *,
-    content_store: ContentStore,
-    emit_pathway: EmitPathway,
-    author_hash: bytes | None,
-    keypair: Keypair,
-) -> HandlerContext:
-    return HandlerContext(
-        local_peer_id=keypair.peer_id,
-        remote_peer_id="remote-peer-id",
-        handler_grant={},
-        # caller_capability: minimal grant covering the subscribe op so the
-        # handler's caller_identity lookup succeeds. The SB1 check is
-        # independent of caller_capability — it uses ctx.remote_identity_hash.
-        caller_capability={"grantee": author_hash, "grants": []},
-        emit_pathway=emit_pathway,
-        remote_identity_hash=author_hash,
-        # The pattern is the EXECUTE resource (§2.3, §3), never a param.
-        resource_targets=["data/*"],
+def _inbox_grant(deliver_uri: str) -> Grant:
+    return Grant.create(
+        handlers=["system/inbox"], resources=[deliver_uri],
+        operations=["receive"], peers=["*"],
     )
 
 
-def _build_pathway() -> tuple[ContentStore, EmitPathway, Keypair]:
-    keypair = Keypair.generate()
-    content_store = ContentStore()
-    entity_tree = EntityTree(keypair.peer_id)
-    emit_pathway = EmitPathway(content_store, entity_tree)
-    return content_store, emit_pathway, keypair
+@dataclass
+class _World:
+    """This peer (the engine), the subscriber (author), and a third party."""
+
+    engine: Keypair = field(default_factory=Keypair.generate)
+    author: Keypair = field(default_factory=Keypair.generate)
+    other: Keypair = field(default_factory=Keypair.generate)
+    #: What the subscriber carries: every link, identity and signature.
+    included: dict[bytes, dict[str, Any]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.content_store = ContentStore()
+        self.emit_pathway = EmitPathway(
+            self.content_store, EntityTree(self.engine.peer_id),
+        )
+        # A peer holds its own identity from start.
+        self.content_store.put(create_identity_entity(self.engine))
+
+    def identity(self, kp: Keypair) -> Entity:
+        return create_identity_entity(kp)
+
+    def inbox(self, owner: Keypair) -> str:
+        return f"entity://{owner.peer_id}/system/inbox/sub"
+
+    def carry(self, *entities: Entity) -> None:
+        for e in entities:
+            self.included[e.compute_hash()] = e.to_dict(include_hash=True)
+
+    def root(self, granter: Keypair, grantee: Keypair, deliver_uri: str) -> Entity:
+        token, granter_identity, sig = create_capability_token(
+            granter, self.identity(grantee), [_inbox_grant(deliver_uri)],
+            expires_in_ms=600_000,
+        )
+        self.carry(token, granter_identity, sig)
+        return token
+
+    def leaf(
+        self, granter: Keypair, grantee: Keypair, parent: bytes, deliver_uri: str,
+    ) -> Entity:
+        now = int(time.time() * 1000)
+        # Attenuation: a child expires no later than its parent.
+        parent_entity = self.included.get(parent) or {}
+        expires_at = (parent_entity.get("data") or {}).get("expires_at") or now + 600_000
+        token = Entity(type="system/capability/token", data={
+            "grants": [_inbox_grant(deliver_uri).to_dict()],
+            "granter": self.identity(granter).compute_hash(),
+            "grantee": self.identity(grantee).compute_hash(),
+            "parent": parent,
+            "created_at": now,
+            "expires_at": expires_at,
+        })
+        sig = create_signature_entity(
+            granter, token.compute_hash(), self.identity(granter).compute_hash(),
+        )
+        self.carry(token, self.identity(granter), sig)
+        return token
+
+    def ctx(self, **overrides: Any) -> HandlerContext:
+        author_hash = self.identity(self.author).compute_hash()
+        fields: dict[str, Any] = dict(
+            local_peer_id=self.engine.peer_id,
+            remote_peer_id=self.author.peer_id,
+            handler_grant={},
+            # caller_capability: minimal grant covering the subscribe op so
+            # the handler's caller_identity lookup succeeds. Both checks read
+            # the token and ctx.remote_identity_hash, never this.
+            caller_capability={"grantee": author_hash, "grants": []},
+            emit_pathway=self.emit_pathway,
+            remote_identity_hash=author_hash,
+            # The pattern is the EXECUTE resource (§2.3, §3), never a param.
+            resource_targets=["data/*"],
+            included=self.included,
+        )
+        fields.update(overrides)
+        return HandlerContext(**fields)
 
 
 def _subscribe_params(deliver_token_hash: bytes, *, deliver_uri: str) -> dict:
@@ -90,192 +133,137 @@ def _subscribe_params(deliver_token_hash: bytes, *, deliver_uri: str) -> dict:
     }
 
 
+async def _subscribe(w: _World, token: Entity, deliver_uri: str, **ctx: Any) -> dict:
+    return await subscription_handler(
+        SUBSCRIPTION_HANDLER_PATTERN, "subscribe",
+        _subscribe_params(token.compute_hash(), deliver_uri=deliver_uri),
+        w.ctx(**ctx),
+    )
+
+
+def _code(response: dict) -> str:
+    return response["result"]["data"]["code"]
+
+
+class TestProvenance:
+    """§3.1 step 2: the delivery uri's peer minted the token for this peer."""
+
+    @pytest.mark.asyncio
+    async def test_a_token_the_inbox_peer_minted_for_this_peer_is_accepted(self):
+        w = _World()
+        uri = w.inbox(w.author)
+        assert (await _subscribe(w, w.root(w.author, w.engine, uri), uri))["status"] == 200
+
+    @pytest.mark.asyncio
+    async def test_a_token_rooted_at_a_peer_the_uri_does_not_name_is_refused(self):
+        """The subscriber names a third party's inbox under a token it minted
+        itself. SB1 alone admits it: the subscriber IS in the chain."""
+        w = _World()
+        uri = w.inbox(w.other)
+        r = await _subscribe(w, w.root(w.author, w.engine, uri), uri)
+        assert (r["status"], _code(r)) == (403, "deliver_token_insufficient"), r
+
+    @pytest.mark.asyncio
+    async def test_a_self_rooted_token_naming_this_peers_own_inbox_is_refused(self):
+        """DRAFT 2 §2.4: the hole. A remote subscriber mints a token rooted at
+        itself over an inbox on THIS peer; under the same-peer shortcut every
+        notification was written there under this peer's authority."""
+        w = _World()
+        uri = f"entity://{w.engine.peer_id}/system/inbox/victim"
+        r = await _subscribe(w, w.root(w.author, w.engine, uri), uri)
+        assert (r["status"], _code(r)) == (403, "deliver_token_insufficient"), r
+
+    @pytest.mark.asyncio
+    async def test_a_token_granted_to_another_peer_is_refused(self):
+        """Leaf grantee must be this peer: the publisher is who presents it."""
+        w = _World()
+        uri = w.inbox(w.author)
+        r = await _subscribe(w, w.root(w.author, w.other, uri), uri)
+        assert (r["status"], _code(r)) == (403, "deliver_token_insufficient"), r
+
+    @pytest.mark.asyncio
+    async def test_an_unsigned_token_is_refused(self):
+        w = _World()
+        uri = w.inbox(w.author)
+        token = w.root(w.author, w.engine, uri)
+        for h, e in list(w.included.items()):
+            if e.get("type") == "system/signature":
+                del w.included[h]
+        r = await _subscribe(w, token, uri)
+        assert (r["status"], _code(r)) == (403, "deliver_token_insufficient"), r
+
+    @pytest.mark.asyncio
+    async def test_an_expired_token_is_not_refused_at_subscribe(self):
+        """§3.1's MUST NOT: validity is the inbox peer's, on arrival."""
+        w = _World()
+        uri = w.inbox(w.author)
+        token, granter_identity, sig = create_capability_token(
+            w.author, w.identity(w.engine), [_inbox_grant(uri)],
+            expires_in_ms=1, now_ms=int(time.time() * 1000) - 60_000,
+        )
+        w.carry(token, granter_identity, sig)
+        assert (await _subscribe(w, token, uri))["status"] == 200
+
+    @pytest.mark.asyncio
+    async def test_a_token_that_does_not_cover_the_uri_is_not_refused_at_subscribe(self):
+        """§3.1's MUST NOT: coverage is the inbox peer's, which alone knows the
+        handler it resolves the uri to."""
+        w = _World()
+        uri = w.inbox(w.author)
+        token = w.root(w.author, w.engine, f"entity://{w.author.peer_id}/elsewhere")
+        assert (await _subscribe(w, token, uri))["status"] == 200
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_chain_is_refused_as_not_minted(self):
+        """A parent nothing resolves: no chain, so no peer minted it. Provenance
+        runs first (DRAFT 2), so SB1's `404 chain_unreachable` is not reached."""
+        w = _World()
+        uri = w.inbox(w.author)
+        fabricated = bytes([ALG_ECFV1_SHA256]) + b"fabric" + b"\x00" * 26
+        r = await _subscribe(w, w.leaf(w.author, w.engine, fabricated, uri), uri)
+        assert (r["status"], _code(r)) == (403, "deliver_token_insufficient"), r
+
+
 class TestSubscribeR1ChainRoot:
-    """SB1 — R1 chain-root check on deliver_token in handle_subscribe."""
+    """SB1 — R1 chain-root check on deliver_token, past provenance."""
 
     @pytest.mark.asyncio
-    async def test_self_rooted_token_accepted(self):
-        """Author-rooted deliver_token: chain matches; subscribe succeeds."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-        token = _make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri)
-        token_hash = content_store.put(token)
-
-        ctx = _make_ctx(
-            content_store=content_store,
-            emit_pathway=emit_pathway,
-            author_hash=HASH_AUTHOR,
-            keypair=keypair,
+    async def test_a_token_minted_for_another_subscriber_is_refused(self):
+        """The spam exploit SB1 closes: X's inbox peer minted a token for this
+        peer; the author presents it to force deliveries into X's inbox. It
+        passes provenance — the inbox's peer did mint it — and SB1 refuses."""
+        w = _World()
+        uri = w.inbox(w.other)
+        r = await _subscribe(w, w.root(w.other, w.engine, uri), uri)
+        assert (r["status"], _code(r)) == (403, "embedded_cap_unauthorized"), r
+        # Control: the token's own subscriber is accepted.
+        other_hash = w.identity(w.other).compute_hash()
+        control = await _subscribe(
+            w, w.root(w.other, w.engine, uri), uri,
+            remote_identity_hash=other_hash,
+            caller_capability={"grantee": other_hash, "grants": []},
         )
-
-        response = await subscription_handler(
-            SUBSCRIPTION_HANDLER_PATTERN,
-            "subscribe",
-            _subscribe_params(token_hash, deliver_uri=deliver_uri),
-            ctx,
-        )
-
-        assert response["status"] == 200, response
-
-    @pytest.mark.asyncio
-    async def test_foreign_rooted_token_rejected(self):
-        """Token rooted at a different identity: 403 embedded_cap_unauthorized."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://other-peer/inbox"
-        # Token granted by HASH_OTHER (not the subscribe author)
-        token = _make_token(granter=HASH_OTHER, deliver_uri=deliver_uri)
-        token_hash = content_store.put(token)
-
-        ctx = _make_ctx(
-            content_store=content_store,
-            emit_pathway=emit_pathway,
-            author_hash=HASH_AUTHOR,
-            keypair=keypair,
-        )
-
-        response = await subscription_handler(
-            SUBSCRIPTION_HANDLER_PATTERN,
-            "subscribe",
-            _subscribe_params(token_hash, deliver_uri=deliver_uri),
-            ctx,
-        )
-
-        assert response["status"] == 403
-        assert response["result"]["data"]["code"] == "embedded_cap_unauthorized"
-
-    @pytest.mark.asyncio
-    async def test_unreachable_chain_returns_404(self):
-        """Token references a parent that's not in content store: 404 chain_unreachable."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-        missing_parent_hash = bytes([ALG_ECFV1_SHA256]) + b"missin" + b"\x00" * 26
-        # Granter HASH_OTHER + parent missing -> walker can't terminate.
-        token = _make_token(
-            granter=HASH_OTHER,
-            parent=missing_parent_hash,
-            deliver_uri=deliver_uri,
-        )
-        token_hash = content_store.put(token)
-
-        ctx = _make_ctx(
-            content_store=content_store,
-            emit_pathway=emit_pathway,
-            author_hash=HASH_AUTHOR,
-            keypair=keypair,
-        )
-
-        response = await subscription_handler(
-            SUBSCRIPTION_HANDLER_PATTERN,
-            "subscribe",
-            _subscribe_params(token_hash, deliver_uri=deliver_uri),
-            ctx,
-        )
-
-        assert response["status"] == 404
-        assert response["result"]["data"]["code"] == "chain_unreachable"
-
-    @pytest.mark.asyncio
-    async def test_unreachable_chain_supersedes_leaf_match(self):
-        """Vector 4 analog for SB1: leaf granter matches subscriber, but
-        parent unreachable. CHAIN_UNREACHABLE wins — without this, an
-        attacker could claim leaf granter=self with fabricated parent and
-        subscribe with arbitrary delivery scope."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-        fabricated_parent = bytes([ALG_ECFV1_SHA256]) + b"fabric" + b"\x00" * 26
-        # Leaf: granter=author (matches R1), parent unreachable.
-        token = _make_token(
-            granter=HASH_AUTHOR,
-            parent=fabricated_parent,
-            deliver_uri=deliver_uri,
-        )
-        token_hash = content_store.put(token)
-
-        ctx = _make_ctx(
-            content_store=content_store,
-            emit_pathway=emit_pathway,
-            author_hash=HASH_AUTHOR,
-            keypair=keypair,
-        )
-
-        response = await subscription_handler(
-            SUBSCRIPTION_HANDLER_PATTERN,
-            "subscribe",
-            _subscribe_params(token_hash, deliver_uri=deliver_uri),
-            ctx,
-        )
-        assert response["status"] == 404
-        assert response["result"]["data"]["code"] == "chain_unreachable"
+        assert control["status"] == 200, control
 
     @pytest.mark.asyncio
     async def test_delegated_chain_terminates_at_author(self):
-        """Two-link chain: leaf granter foreign, root granter is author. Accepted."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-
-        # Root cap: granter=author, no parent.
-        root = _make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri)
-        root_hash = content_store.put(root)
-
-        # Leaf cap: granter=other, parent=root.
-        leaf = _make_token(
-            granter=HASH_OTHER,
-            parent=root_hash,
-            deliver_uri=deliver_uri,
-        )
-        leaf_hash = content_store.put(leaf)
-
-        ctx = _make_ctx(
-            content_store=content_store,
-            emit_pathway=emit_pathway,
-            author_hash=HASH_AUTHOR,
-            keypair=keypair,
-        )
-
-        response = await subscription_handler(
-            SUBSCRIPTION_HANDLER_PATTERN,
-            "subscribe",
-            _subscribe_params(leaf_hash, deliver_uri=deliver_uri),
-            ctx,
-        )
-
-        assert response["status"] == 200, response
+        """Two links: the author roots, a third party leafs to this peer."""
+        w = _World()
+        uri = w.inbox(w.author)
+        root = w.root(w.author, w.other, uri)
+        leaf = w.leaf(w.other, w.engine, root.compute_hash(), uri)
+        assert (await _subscribe(w, leaf, uri))["status"] == 200
 
     @pytest.mark.asyncio
     async def test_persistence_of_chain_after_success(self):
-        """After SB1 passes, full authority chain remains in content store."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-
-        root = _make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri)
-        root_hash = content_store.put(root)
-        leaf = _make_token(
-            granter=HASH_OTHER,
-            parent=root_hash,
-            deliver_uri=deliver_uri,
-        )
-        leaf_hash = content_store.put(leaf)
-
-        ctx = _make_ctx(
-            content_store=content_store,
-            emit_pathway=emit_pathway,
-            author_hash=HASH_AUTHOR,
-            keypair=keypair,
-        )
-
-        response = await subscription_handler(
-            SUBSCRIPTION_HANDLER_PATTERN,
-            "subscribe",
-            _subscribe_params(leaf_hash, deliver_uri=deliver_uri),
-            ctx,
-        )
-        assert response["status"] == 200
-
-        # Both leaf and root should be resolvable from content store
-        # (they were put there before the call, but persistence step is idempotent
-        # and would have re-added them if missing).
-        assert content_store.has(leaf_hash)
-        assert content_store.has(root_hash)
+        """After both checks pass, the full authority chain is held (§3.1 2b)."""
+        w = _World()
+        uri = w.inbox(w.author)
+        root = w.root(w.author, w.other, uri)
+        leaf = w.leaf(w.other, w.engine, root.compute_hash(), uri)
+        assert (await _subscribe(w, leaf, uri))["status"] == 200
+        assert w.content_store.has(leaf.compute_hash())
+        assert w.content_store.has(root.compute_hash())
 
 
 class TestIncludePayloadReadAuth:
@@ -283,7 +271,7 @@ class TestIncludePayloadReadAuth:
     tree:get read-authorization at subscribe time, and the option persists on
     the subscription entity for the engine to read at delivery (§4.2)."""
 
-    def _ctx(self, emit_pathway, keypair, *, grant_get: bool) -> HandlerContext:
+    def _ctx(self, w: _World, *, grant_get: bool) -> HandlerContext:
         grants = []
         if grant_get:
             grants = [{
@@ -291,9 +279,8 @@ class TestIncludePayloadReadAuth:
                 "resources": {"include": ["*"]},
                 "operations": {"include": ["*"]},
             }]
-        return HandlerContext(
-            local_peer_id=keypair.peer_id,
-            remote_peer_id="remote-peer-id",
+        author_hash = w.identity(w.author).compute_hash()
+        return w.ctx(
             # §6.2's default per-handler self-grant — what the dispatcher
             # actually installs on every context it builds (`peer.py`
             # `_bootstrap_handler_grants`).
@@ -316,11 +303,8 @@ class TestIncludePayloadReadAuth:
                 "operations": {"include": ["*"]},
                 "resources": {"include": ["/*/*"]},
             }]},
-            caller_capability={"grantee": HASH_AUTHOR, "grants": grants},
-            emit_pathway=emit_pathway,
-            remote_identity_hash=HASH_AUTHOR,
+            caller_capability={"grantee": author_hash, "grants": grants},
             handler_pattern=SUBSCRIPTION_HANDLER_PATTERN,
-            resource_targets=["data/*"],
         )
 
     def _persisted_include_payload(self, emit_pathway, subscription_id: str) -> bool:
@@ -332,10 +316,10 @@ class TestIncludePayloadReadAuth:
     @pytest.mark.asyncio
     async def test_include_payload_without_get_rejected(self):
         """subscribe + include_payload but no tree:get → 403 payload_unauthorized."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-        token_hash = content_store.put(_make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri))
-        ctx = self._ctx(emit_pathway, keypair, grant_get=False)
+        w = _World()
+        deliver_uri = w.inbox(w.author)
+        token_hash = w.root(w.author, w.engine, deliver_uri).compute_hash()
+        ctx = self._ctx(w, grant_get=False)
 
         params = _subscribe_params(token_hash, deliver_uri=deliver_uri)
         params["data"]["include_payload"] = True
@@ -348,10 +332,11 @@ class TestIncludePayloadReadAuth:
     @pytest.mark.asyncio
     async def test_include_payload_with_get_persists(self):
         """subscribe + include_payload with tree:get → 200, persisted on entity."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-        token_hash = content_store.put(_make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri))
-        ctx = self._ctx(emit_pathway, keypair, grant_get=True)
+        w = _World()
+        emit_pathway = w.emit_pathway
+        deliver_uri = w.inbox(w.author)
+        token_hash = w.root(w.author, w.engine, deliver_uri).compute_hash()
+        ctx = self._ctx(w, grant_get=True)
 
         params = _subscribe_params(token_hash, deliver_uri=deliver_uri)
         params["data"]["include_payload"] = True
@@ -365,10 +350,11 @@ class TestIncludePayloadReadAuth:
     @pytest.mark.asyncio
     async def test_default_no_payload_needs_no_read_auth(self):
         """Without include_payload, subscribe succeeds with no get grant; lean."""
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-        token_hash = content_store.put(_make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri))
-        ctx = self._ctx(emit_pathway, keypair, grant_get=False)
+        w = _World()
+        emit_pathway = w.emit_pathway
+        deliver_uri = w.inbox(w.author)
+        token_hash = w.root(w.author, w.engine, deliver_uri).compute_hash()
+        ctx = self._ctx(w, grant_get=False)
 
         resp = await subscription_handler(
             SUBSCRIPTION_HANDLER_PATTERN, "subscribe",
@@ -387,15 +373,10 @@ class TestThePatternIsTheResourceNeverAParam:
     grant reached one path subscribed to any other."""
 
     async def _subscribe(self, *, resource_targets, extra_params):
-        content_store, emit_pathway, keypair = _build_pathway()
-        deliver_uri = "entity://author-peer/inbox"
-        token_hash = content_store.put(
-            _make_token(granter=HASH_AUTHOR, deliver_uri=deliver_uri))
-        ctx = _make_ctx(
-            content_store=content_store, emit_pathway=emit_pathway,
-            author_hash=HASH_AUTHOR, keypair=keypair,
-        )
-        ctx.resource_targets = resource_targets
+        w = _World()
+        deliver_uri = w.inbox(w.author)
+        token_hash = w.root(w.author, w.engine, deliver_uri).compute_hash()
+        ctx = w.ctx(resource_targets=resource_targets)
         params = _subscribe_params(token_hash, deliver_uri=deliver_uri)
         params["data"].update(extra_params)
         return await subscription_handler(

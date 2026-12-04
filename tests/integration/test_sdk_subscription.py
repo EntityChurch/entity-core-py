@@ -22,7 +22,6 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
-from entity_core.protocol.entity import Entity
 from entity_core.sdk import HandlerContextDispatcher
 from entity_core.storage.emit import ChangeKind
 
@@ -95,28 +94,18 @@ def client(peer, ctx) -> EntityClient:
 def deliver(peer, subscriber_identity) -> tuple[str, bytes]:
     """A deliver URI plus a token hash the peer can resolve.
 
-    The handler validates the token out of the content store, checks expiry,
-    checks it grants the deliver operation on the deliver URI, and runs the SB1
-    chain check — so a stub hash is not enough; the token has to be real,
-    stored, and granted by the subscriber.
+    The subscriber here is the peer itself, delivering to its own inbox, so
+    the token is a root **this peer issued** for itself: `subscribe` checks
+    that the delivery uri's peer minted it for this peer (deliver-token DRAFT
+    2 §2) and SB1 that the subscriber is in its chain, and a delivery is
+    judged on it at arrival. So it is real, signed, held and recorded.
     """
+    from tests.subscription_harness import kept_deliver_token
+
     uri = f"entity://{peer.keypair.peer_id}/system/inbox/sub-test"
-    token = Entity(
-        type="system/capability/token",
-        data={
-            "granter": subscriber_identity,
-            "grantee": subscriber_identity,
-            "grants": [
-                {
-                    "handlers": {"include": ["system/inbox"]},
-                    "resources": {"include": [uri]},
-                    "operations": {"include": ["receive"]},
-                }
-            ],
-        },
+    return uri, kept_deliver_token(
+        peer.emit_pathway, peer.keypair, peer.keypair, uri,
     )
-    peer.emit_pathway.content_store.put(token)
-    return uri, token.compute_hash()
 
 
 # ---------------------------------------------------------------------------

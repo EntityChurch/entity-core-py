@@ -59,9 +59,43 @@ unchanged. Rows: `tests/integration/test_relay_terminal_hop_is_a_carried_receive
 session verify a carried request on its own), say so and narrow v1.7's sentence to the declared case; if not, name the
 refusal's code. Also state the receive's `resource.targets` form (absolute or as declared), on which go and rust differ.
 
+## SA-PY-145 — SUBSCRIPTION §4.7: is a remote inbox's refusal a "capability rejection" the publisher binds?
+
+**Status:** open, to route 2026-11-24 in our `-24-a` packet to arch and go.
+
+**The text.** §4.7: *"When a notification delivery fails terminally — limit-exceeded suppression (§4.6), transport
+failure, or capability rejection — the subscription engine MUST bind a `lost` marker."* Deliver-token DRAFT 2 §2.3
+splits refusals in two: one *"refused at the inbox's own peer"* (telling the application is host-local) and one *"refused
+at the publisher, at its outbound gate or by transport"* (§4.7 binds a marker). Neither says whether the publisher binds
+a marker when the remote inbox peer's refusal comes back to it as a `403`.
+
+**Why it matters.** The publisher sees that `403`, so it is a terminal failure it observed. go binds a marker only for a
+local arrival and its own gate (*"a remote inbox's refusal is that peer's to report"*). py binds one for every terminal
+failure, mirroring the receiver's `rejected_marker` when the `403` names one (§3.10.4). No row reads the publisher's
+markers for a remote refusal, so the cohort cannot see the divergence.
+
+**What we do meanwhile.** Bind, on §4.7's text: the publisher observed a terminal capability rejection.
+
+**Proposed edit.** One clause in §4.7: *"capability rejection, at this peer or answered by the inbox's peer"*, or the
+reverse, stated.
+
+## SA-PY-144 — Deliver-token DRAFT 2: step 2a's `404 chain_unreachable` has no input left
+
+**Status:** open, to route 2026-11-24 in our `-24-a` packet to arch.
+
+**The text.** DRAFT 2 §3 puts provenance at step 2: *"`verify_capability_chain_structure(deliver_token, ctx)` … or …
+return error(403, "deliver_token_insufficient")"*. Step 2a, SB1, still returns `404 chain_unreachable` when the token's
+chain does not resolve.
+
+**Why it matters.** A chain that does not resolve cannot verify, so step 2 refuses it first with `403`. Step 2a's `404` is
+now unreachable, and a check-set row that expects it would be asserting an order DRAFT 2 removed. py re-expected its own
+two rows to `403 deliver_token_insufficient`. Wording only; no behaviour depends on it.
+
+**Proposed edit.** Strike step 2a's `chain_unreachable` arm, or note that step 2 subsumes it.
+
 ## SA-PY-142 — `-C` Am. 1: is an extension's full-access dispatch on a principal's behalf the peer's own act?
 
-**Status:** open, routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.2 (P-23a-5).
+**Status:** ✅ **RULED** by arch `ROUTING-2026-11-24-a-entity-core-go-THE-RELEASE-SCORES-0-F-AND-ONE-ROUND-REMAINS-TWO-HOLES-AT-EVERY-SEAT-AND-THE-CARRIED-FORMAT-CLASS-RIDE-THE-TAG` §4: *"an act a peer performs for a principal is authorized by that principal's authority, here the stored deliver token, never a grant of the peer's own."* NETWORK's `_fire` is the peer's own act and keeps the closure. **Built** in `49dfcfd`: `extension_execute` takes `presenting=`, and subscription delivery passes the deliver token. Routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.2 (P-23a-5).
 
 **The text.** `-C` Am. 1: *"That origin is a property the dispatch carries, never one inferred from a capability being
 absent"*, and no ambient authority. **Nothing says what a dispatch the peer makes FOR a principal is.**
@@ -70,11 +104,11 @@ absent"*, and no ambient authority. **Nothing says what a dispatch the peer make
 its own timers, and also subscription delivery and continuation pokes made for a subscriber. The second kind is owner
 authority by a different spelling than the absent-capability fail-open.
 
-**What we do meanwhile.** Unchanged. `reactive_trigger` runs a continuation under its own authority; delivery uses the
-stored L-5 verdict.
+**What we did meanwhile.** Unchanged until the ruling. `reactive_trigger` ran a continuation under its own authority;
+delivery used the stored L-5 verdict, and its dispatch the full-access grant.
 
-**Proposed edit.** One sentence in `-C` Am. 1: *"An act the peer performs for a principal is that principal's, whatever
-grant the dispatch presents."*
+**Proposed edit (taken as a ruling, not as text).** One sentence in `-C` Am. 1: *"An act the peer performs for a
+principal is that principal's, whatever grant the dispatch presents."*
 
 ## SA-PY-141 — EXTENSION-INBOX v5.15 carried admission: four unstated answers, which go and rust settled alike
 

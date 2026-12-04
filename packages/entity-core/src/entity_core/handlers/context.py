@@ -623,6 +623,7 @@ class HandlerContext:
         # which is the in-process case: `system/continuation` delivers its own
         # results and declares the authority to do it.
         delivery_authority = self.handler_grant
+        presenting: dict[str, Any] | None = None
         if delivery_capability is not None:
             delivery_authority = delivery_capability
         elif self.deliver_token:
@@ -631,9 +632,22 @@ class HandlerContext:
                 stored = self.emit_pathway.content_store.get(
                     bytes(self.deliver_token),
                 )
-                carried = stored.to_dict() if stored is not None else None
+                carried = (
+                    stored.to_dict(include_hash=True) if stored is not None else None
+                )
             if isinstance(carried, dict):
                 delivery_authority = carried.get("data") or carried
+                # ⛔ **Into a LOCAL inbox, the token is checked as it would be
+                # on arrival** (deliver-token DRAFT 2 §2.4; INBOX §4.3 as it
+                # amends it: *"a delivery into a local inbox presents the
+                # deliver token and is checked by the local dispatch chain"*).
+                # As bare `data` it was judged on its own scopes alone, so a
+                # caller's token rooted at ITSELF, naming one of this peer's
+                # inboxes by an absolute path, wrote into it.
+                from entity_core.capability.standing import addresses_another_peer
+
+                if not addresses_another_peer(target.uri, self.local_peer_id):
+                    presenting = carried
 
         # Deliver to inbox with fresh bounds (per spec).
         logger.debug(
@@ -653,7 +667,9 @@ class HandlerContext:
             target.uri,
             target.operation,
             delivery_params,
-            delivery_authority,
+            # Presented, the token is the authority and no handler grant is a
+            # ceiling between it and the requester it serves.
+            {} if presenting is not None else delivery_authority,
             Bounds(),  # Fresh bounds for async delivery
             None,  # No chain_id for async delivery
             [target.uri],  # Per INBOX §4.1
@@ -664,6 +680,9 @@ class HandlerContext:
             # continuation's own dispatch_capability. Per-dispatch and not
             # inherited: it marks only this delivery dispatch's context.
             reactive_trigger=True,
+            # Only when set: a dispatcher that predates it (test doubles
+            # included) is called exactly as before.
+            **({"presenting": presenting} if presenting is not None else {}),
         )
 
     def peer_own_act(self) -> bool:

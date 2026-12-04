@@ -35,7 +35,9 @@ def _make_publisher_with_content():
 
 
 async def _serve(peer):
-    scope = closure_scope_for_published_root(peer.entity_tree, peer.content_store)
+    scope = closure_scope_for_published_root(
+        peer.entity_tree, peer.content_store, peer.own_published_root,
+    )
     server = await peer.start_http_poll("127.0.0.1", 0, scope_predicate=scope, poll_prefix="")
     host, port = server.bound_socket()
     return server, f"http://{host}:{port}"
@@ -120,7 +122,9 @@ async def test_unsigned_root_rejected():
         published_root_signature_path(bytes(pr_hash)),
     )
     peer.entity_tree._tree.pop(sig_uri, None)
-    scope = closure_scope_for_published_root(peer.entity_tree, peer.content_store)
+    scope = closure_scope_for_published_root(
+        peer.entity_tree, peer.content_store, peer.own_published_root,
+    )
     server = await peer.start_http_poll("127.0.0.1", 0, scope_predicate=scope, poll_prefix="")
     try:
         host, port = server.bound_socket()

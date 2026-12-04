@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-22 · public: v0.8.0 (master)_
+_Updated: 2026-11-24 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -50,7 +50,25 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A SHA-384 peer speaks the connection's format: its authenticated requests verify again (2026-11-22, last)
+## A subscription delivers under its deliver token, a replaced handshake token is revoked, and a peer builds only on roots it computed (2026-11-24)
+
+The cohort re-froze its subscription checks so they test the delivery rule rather than the shortcut every
+implementation had built. This peer now passes the re-frozen set.
+
+| area | what changed here |
+|---|---|
+| **subscribe** | Checks that the inbox's peer minted the deliver token for this peer, and nothing about what it covers. A correctly written token is no longer refused, and a token the subscriber minted for an inbox on this peer is |
+| **delivery** | Every notification is sent under the deliver token. A delivery into a local inbox is verified the way an arriving request is. It used to run under a full-access grant of this peer's own, with whatever operation the subscriber named |
+| **delivery failures** | Every terminal failure binds its `lost` marker. None did, because the binder failed before it wrote |
+| **handshake tokens** | A token that a fresh authenticate, renewal or reciprocal grant replaces is revoked, so a remote holds at most one live one |
+| **published roots** | The republisher, the manifest route, the closure scope and the tree root tracker trust only a root this peer computed, never whatever another writer bound at the path |
+| **format at two more sites** | The conformance re-entry handler and the resolver-config write verify a carried hash under its own format |
+
+**Still open:** a result delivered to a *remote* inbox by a request's `deliver_to` is still sent under the
+connection's grant rather than the deliver token. Both are credentials the inbox's peer minted, and the inbox's peer
+judges either on arrival.
+
+## A SHA-384 peer speaks the connection's format: its authenticated requests verify again (2026-11-22)
 
 The cohort's check set added a pass that runs this peer at a SHA-384 home against a SHA-256 client, so the
 connection's negotiated format differs from the peer's own. Every other pass runs one format everywhere, where the

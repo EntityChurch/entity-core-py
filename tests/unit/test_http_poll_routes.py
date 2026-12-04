@@ -1025,17 +1025,12 @@ async def test_a5_pin_manifest_with_subpath_returns_404():
 
 @pytest.mark.asyncio
 async def test_a5_pin_manifest_with_published_root_returns_200():
-    """When a `system/peer/{peer}/published-root` is bound, MANIFEST_GET
-    returns its wire entity. Not `immutable`-cached (manifest is
-    mutable; revocation lives here)."""
+    """When this peer has published its root, MANIFEST_GET returns that wire
+    entity. Not `immutable`-cached (manifest is mutable; revocation lives
+    here)."""
     peer = _make_peer()
     namespace = "system/content/public"
-    manifest_entity = Entity(
-        type="system/peer/published-root",
-        data={"signer": peer.peer_id, "epoch": 1},
-    )
-    h = peer.content_store.put(manifest_entity)
-    peer.entity_tree.set(f"/{peer.peer_id}/system/peer/published-root", h)
+    published = peer.publish_root()
 
     def probe(host, port):
         return _do_request(
@@ -1050,7 +1045,28 @@ async def test_a5_pin_manifest_with_published_root_returns_200():
     assert "immutable" not in h_lower.get("cache-control", "").lower()
     decoded = ecf_decode(body)
     assert decoded["type"] == "system/peer/published-root"
-    assert decoded["content_hash"] == h
+    assert decoded["content_hash"] == published.compute_hash()
+
+
+@pytest.mark.asyncio
+async def test_a5_pin_manifest_serves_no_root_this_peer_did_not_publish():
+    """arch `-24-c` §2: a peer serves as its own root only a root it computed.
+    A published-root bound at the path by any other writer is not this peer's
+    manifest, so the route answers as if none were published."""
+    peer = _make_peer()
+    namespace = "system/content/public"
+    planted = Entity(
+        type="system/peer/published-root",
+        data={"signer": peer.peer_id, "epoch": 1},
+    )
+    h = peer.content_store.put(planted)
+    peer.entity_tree.set(f"/{peer.peer_id}/system/peer/published-root", h)
+
+    def probe(host, port):
+        return _do_request(method="GET", host=host, port=port, path="/manifest")
+
+    code, _headers, _body = await _run_against_isolated_poll(peer, namespace, probe)
+    assert code == 404
 
 
 @pytest.mark.asyncio

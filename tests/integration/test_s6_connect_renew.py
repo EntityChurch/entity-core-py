@@ -113,6 +113,20 @@ def _adopt(response) -> tuple[Entity, list[dict]]:
     return token, chain
 
 
+def _adopt_on(conn: Connection, response) -> tuple[Entity, list[dict]]:
+    """Adopt the renewal ON the connection, as a holder must.
+
+    -P §4.2: *"When … `connect:renew` delivers a freshly minted token … the
+    granter revokes the previous token when it records the new one."* So the
+    token the connection was using is revoked by the renewal, and a holder
+    that keeps presenting it is refused `capability_revoked`.
+    """
+    token, chain = _adopt(response)
+    conn.capability = token.to_dict(include_hash=True)
+    conn.capability_chain = chain
+    return token, chain
+
+
 def _token_from(response) -> Entity:
     """The renewed token, read out of the response's `included`.
 
@@ -212,8 +226,12 @@ async def test_renew_mints_the_lifetime_policy_gives_this_key(peer):
     """
     keypair = Keypair.generate()
     conn = await _connect(keypair)
+    # The operator writes policy on its own session: under -P each renewal
+    # revokes the token it replaces, so the renewing key's connection holds
+    # only what its policy entry now grants.
+    operator = await _connect()
     try:
-        unnamed = _token_from(await _renew(peer, conn))
+        unnamed, _ = _adopt_on(conn, await _renew(peer, conn))
         assert unnamed.data.get("expires_at") is None, (
             "a key no policy entry names was renewed into a token with a "
             "forced `expires_at`: the floor is minted as landed §4.4 says, "
@@ -225,7 +243,7 @@ async def test_renew_mints_the_lifetime_policy_gives_this_key(peer):
         identity_hash = create_identity_entity(keypair).compute_hash()
         pattern = identity_hash.hex()
         configured = await asyncio.wait_for(
-            conn.execute(
+            operator.execute(
                 uri=f"entity://{peer.keypair.peer_id}/system/capability",
                 operation="configure",
                 params={
@@ -254,7 +272,7 @@ async def test_renew_mints_the_lifetime_policy_gives_this_key(peer):
 
         # And with a `ttl_ms`, the entry's value is the lifetime.
         configured = await asyncio.wait_for(
-            conn.execute(
+            operator.execute(
                 uri=f"entity://{peer.keypair.peer_id}/system/capability",
                 operation="configure",
                 params={
@@ -281,8 +299,9 @@ async def test_renew_mints_the_lifetime_policy_gives_this_key(peer):
             == 7_200_000
         ), bounded.data
     finally:
-        conn.close()
-        await conn.wait_closed()
+        for c in (conn, operator):
+            c.close()
+            await c.wait_closed()
 
 
 @pytest.mark.asyncio
@@ -302,7 +321,7 @@ async def test_revoke_alone_does_not_withdraw_the_scope_renew_mints(peer):
     """
     conn = await _connect()
     try:
-        first, first_chain = _adopt(await _renew(peer, conn))
+        first, first_chain = _adopt_on(conn, await _renew(peer, conn))
 
         revoke = await asyncio.wait_for(
             conn.execute(

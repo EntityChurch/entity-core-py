@@ -2619,15 +2619,27 @@ async def _handle_set_resolver_config(
     if not isinstance(config_data, dict):
         return _error(400, "invalid_params", "config.data must be a map")
 
-    config = Entity(type=RESOLVER_CONFIG_TYPE, data=config_data)
     # A caller-supplied hash is a claim about bytes we are about to store under
-    # our own name (§1.8): validate it or drop it, never carry it unchecked.
+    # our own name (§1.8): validate it — under the format it DECLARES — or
+    # refuse, never carry it unchecked. `from_dict` keeps a claimed hash only
+    # when it verifies that way.
+    #
+    # ⛔ **This compared the claim with `compute_hash()` under the HOME
+    # format**, so at a SHA-384 home every floor caller's config was refused
+    # `400 invalid_params` (C1's `v15_dispatch_config_refused` and
+    # `v16_ttl_ceiling_reread`, the only rows that drive this write). Same
+    # class as `from_dict`'s own fix: a single-format run cannot see it.
     claimed = _normalize_hash(raw_config.get("content_hash"))
-    if claimed is not None and claimed != config.compute_hash():
+    config = Entity.from_dict({
+        "type": RESOLVER_CONFIG_TYPE, "data": config_data,
+        **({"content_hash": claimed} if claimed is not None else {}),
+    })
+    if claimed is not None and config.content_hash is None:
         return _error(
             400, "invalid_params",
-            "config.content_hash does not match ECF({type, data}) — refusing "
-            "to store bytes under a hash the caller asserted (§1.8)",
+            "config.content_hash does not match ECF({type, data}) under the "
+            "format it declares — refusing to store bytes under a hash the "
+            "caller asserted (§1.8)",
         )
 
     # §4.3 pin-delta `[MUST, v1.19]`, checked BEFORE the disclosure filter

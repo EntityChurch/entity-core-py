@@ -739,7 +739,7 @@ class NetworkExtension(Extension):
         )
         # Persist token + authority chain so subscribe-time validation and
         # async delivery-time re-validation can resolve them by hash.
-        for ent in (token_entity, granter_identity, sig_entity):
+        for ent in (token_entity, granter_identity):
             ctx.emit_pathway.put_content_only(ent)
         # -K §5.1: a delivery presents this self-granted root back at this
         # peer's inbox, so it is recorded before the subscribe sends it.
@@ -749,6 +749,26 @@ class NetworkExtension(Extension):
             record_issuance(ctx.emit_pathway, token_entity)
         except IssuanceRecordError as exc:
             return error_response(exc.status, exc.code, str(exc))
+        # ⚠ **The signature is KEPT, at its invariant pointer, not merely
+        # stored** (core §5.1): a stored signature is found by no one, because
+        # a verifier locates it by target. Until deliver-token DRAFT 2 nothing
+        # verified this chain — `subscribe` read the token's scopes and the
+        # delivery ran under a grant of this peer's — so the gap was latent.
+        # Provenance at subscribe and the local arrival check both walk it.
+        # After the record, which binds the token and so makes it held:
+        # `keep` refuses a signature over a target this peer does not hold.
+        from entity_core.protocol.signature_binding import keep_signature
+
+        kept = keep_signature(
+            sig_entity, dict(granter_identity.data),
+            ctx.emit_pathway.entity_tree, ctx.emit_pathway.content_store,
+            is_held=ctx.emit_pathway.is_held,
+        )
+        if not kept.ok:
+            return error_response(
+                500, "internal_error",
+                f"lifecycle deliver token: its signature could not be kept: {kept}",
+            )
 
         status_path = liveness.peer_status_path(remote_hash)
         # Self-authored dispatch: pin the author to the LOCAL peer.

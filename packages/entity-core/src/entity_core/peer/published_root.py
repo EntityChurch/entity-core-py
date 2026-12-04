@@ -35,6 +35,7 @@ converges on the same representation; see the Phase-P feedback doc.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from entity_core.crypto.identity import (
@@ -191,14 +192,19 @@ class PublishedRootRepublisher:
         self._root = self._seed_root()
 
     def _seed_root(self) -> bytes | None:
-        """Take the trie root the last publish committed to, if any."""
-        pr_hash = self._peer.entity_tree.get("system/peer/published-root")
-        if pr_hash is None:
+        """Take the trie root **this peer's** last publish committed to.
+
+        ⛔ **It took whatever was bound at `system/peer/published-root`,
+        checking only its type** (arch `-24-c` §4): a principal holding `put`
+        there chose the base this republisher folds every later change into,
+        and the peer then signed it. Only a root this peer published, still
+        bound, seeds; anything else is ``None`` — a full rebuild from the
+        live tree at the first publish.
+        """
+        own = self._peer.own_published_root()
+        if own is None:
             return None
-        pr = self._peer.content_store.get(pr_hash)
-        if pr is None or pr.type != PUBLISHED_ROOT_TYPE:
-            return None
-        root = pr.data.get("root_hash")
+        root = own.data.get("root_hash")
         return bytes(root) if isinstance(root, bytes) else None
 
     def on_change_sync(self, event: Any) -> int | None:
@@ -400,15 +406,24 @@ class LivePublishedRootScope:
     #: inside one consumer's fetch→verify window rather than for one.
     _ANCHOR_RETENTION = 64
 
-    def __init__(self, entity_tree: Any, content_store: Any) -> None:
+    def __init__(
+        self, entity_tree: Any, content_store: Any,
+        own: Callable[[], Entity | None],
+    ) -> None:
         self._entity_tree = entity_tree
         self._content_store = content_store
-        pr_hash = entity_tree.get("system/peer/published-root")
-        if pr_hash is None:
+        #: The peer's own current published-root (`Peer.own_published_root`).
+        #: ⛔ The binding at the path is not it: a closure served for a root a
+        #: principal bound there is the whole store, unauthenticated (go
+        #: `f273392f`, `--serve-closure-root`).
+        self._own = own
+        current = own()
+        if current is None:
             raise PublishedRootError(
                 "no_published_root",
                 "no published-root bound; call publish_root() first",
             )
+        pr_hash = current.compute_hash()
         self._pr_hash = bytes(pr_hash)
         #: Superseded roots, oldest first, as (pr_hash, sig_hash, sig_path).
         self._anchors: list[tuple[bytes, bytes | None, str]] = []
@@ -427,10 +442,12 @@ class LivePublishedRootScope:
             del self._anchors[: -self._ANCHOR_RETENTION]
 
     def _current(self) -> Any:
-        pr_hash = self._entity_tree.get("system/peer/published-root")
-        if pr_hash is None:
+        current = self._own()
+        if current is None:
+            # Unbound, or bound by someone else: the last closure this peer
+            # genuinely signed stands, as when the binding disappears.
             return self._inner
-        pr_hash = bytes(pr_hash)
+        pr_hash = bytes(current.compute_hash())
         if pr_hash != self._pr_hash:
             # Retire the outgoing root BEFORE rebuilding: its signature is
             # what an in-flight consumer is about to ask for.
@@ -465,7 +482,9 @@ class LivePublishedRootScope:
         return f"closure:@published:{self._current().root_hash.hex()[:16]}"
 
 
-def closure_scope_for_published_root(entity_tree: Any, content_store: Any) -> Any:
+def closure_scope_for_published_root(
+    entity_tree: Any, content_store: Any, own: Callable[[], Entity | None],
+) -> Any:
     """Serve the signed closure of the peer's **current** published-root.
 
     The publisher-side half of the C2 signed-root walk: it makes a static
@@ -474,9 +493,12 @@ def closure_scope_for_published_root(entity_tree: Any, content_store: Any) -> An
     follows the root as the publisher republishes (see
     :class:`LivePublishedRootScope`).
 
+    ``own`` is ``Peer.own_published_root``: the closure follows the root this
+    peer published, never the binding at the path.
+
     Raises :class:`PublishedRootError` if ``publish_root()`` hasn't run.
     """
-    return LivePublishedRootScope(entity_tree, content_store)
+    return LivePublishedRootScope(entity_tree, content_store, own)
 
 
 def verify_published_root(

@@ -1251,6 +1251,7 @@ async def cmd_start(args: argparse.Namespace) -> None:
             if serve_closure_root in ("", "published", "@published"):
                 scope_predicate = closure_scope_for_published_root(
                     peer.entity_tree, peer.content_store,
+                    peer.own_published_root,
                 )
             else:
                 scope_predicate = ClosureScope(

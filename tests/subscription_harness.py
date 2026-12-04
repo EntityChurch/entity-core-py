@@ -83,7 +83,8 @@ class Harness:
         return self.emit.entity_tree
 
 
-def build_harness() -> Harness:
+def build_harness(*, answer: ExecuteResult | None = None) -> Harness:
+    """``answer`` is what every delivery is answered with (default ``200``)."""
     engine = Keypair.generate()
     emit = EmitPathway(ContentStore(), EntityTree(engine.peer_id))
     # A peer holds its own identity from start (`Peer`'s init does this), and
@@ -94,7 +95,7 @@ def build_harness() -> Harness:
     async def record(uri, operation, params, resource_targets=None, bounds=None,
                      included=None, **_kw) -> ExecuteResult:
         deliveries.append(Delivery(dict((params or {}).get("data") or {}), included))
-        return ExecuteResult(status=200, result=None)
+        return answer if answer is not None else ExecuteResult(status=200, result=None)
 
     extension = SubscriptionExtension()
     extension.initialize(ExtensionContext(keypair=engine, emit_pathway=emit, execute=record))
@@ -173,6 +174,7 @@ async def subscribe(
     h: Harness, cap: Entity | None, pattern: str, *,
     include_payload: bool = False, events: list[str] | None = None,
     serve_bound: list[dict[str, Any]] | None = None, granter_frame: str | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """`subscribe` on ``pattern`` under ``cap``, carrying a fresh deliver token."""
     inbox = f"/{h.subscriber.peer_id}/system/inbox/probe"
@@ -196,6 +198,8 @@ async def subscribe(
     }
     if include_payload:
         params["include_payload"] = True
+    if limits is not None:
+        params["limits"] = limits
     return await subscription_handler(
         SUBSCRIPTION_HANDLER_PATTERN, "subscribe", {"data": params},
         caller_context(h, cap, pattern, included,
@@ -248,6 +252,55 @@ def with_live_verdict(
         subscriber_identity=cap.data["grantee"],
         pattern=canonicalize(sub.pattern, emit.entity_tree.local_peer_id),
     )
+
+
+def kept_deliver_token(
+    emit: EmitPathway, publisher: Keypair, inbox_peer: Keypair, deliver_uri: str,
+    *, operations: list[str] | None = None, handlers: list[str] | None = None,
+    resources: list[str] | None = None, inbox_emit: EmitPathway | None = None,
+) -> bytes:
+    """A deliver token as ``subscribe`` keeps it, for a fixture that installs a
+    record directly. Returns its hash.
+
+    Minted by ``inbox_peer`` — the peer the delivery uri names — for
+    ``publisher``, over ``deliver_uri`` in the inbox peer's own frame
+    (deliver-token DRAFT 2 Amendment 1, row 2), and held the way §3.1 step 2b
+    holds it: the token, its granter's and grantee's identities, and the
+    signature at its invariant pointer.
+
+    ⚠ **A fixture cannot hand the engine an empty token any more.** Until
+    DRAFT 2 a delivery presented a grant of the engine's own, so a token with
+    no grants delivered; the token is now what the delivery is judged by,
+    wherever the inbox is.
+    """
+    token, granter, sig = create_capability_token(
+        inbox_peer, create_identity_entity(publisher),
+        [Grant.create(
+            handlers=handlers or ["system/inbox", "system/inbox/*"],
+            resources=resources or [canonicalize(deliver_uri, inbox_peer.peer_id)],
+            operations=operations or ["receive"],
+            peers=["*"],
+        )],
+        expires_in_ms=600_000,
+    )
+    h = emit.content_store.put(token)
+    emit.content_store.put(granter)
+    emit.content_store.put(create_identity_entity(publisher))
+    kept = keep_signature(
+        sig, dict(granter.data), emit.entity_tree, emit.content_store,
+        is_held=emit.content_store.has,
+    )
+    assert kept.ok, kept
+    # A root is honored only while its issuer holds its record (-K): bind it
+    # at the inbox's peer — this one, or ``inbox_emit`` when it is another.
+    issuer = inbox_emit or (
+        emit if inbox_peer.peer_id == emit.entity_tree.local_peer_id else None
+    )
+    if issuer is not None:
+        issuer.entity_tree.set(
+            issuer.entity_tree.normalize_uri(issuance_record_path(h)), h,
+        )
+    return h
 
 
 def subscribe_write_context(author: str) -> EmitContext:

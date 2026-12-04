@@ -1019,21 +1019,21 @@ class HttpServer:
         The manifest is **mutable** (revocation lives here) ⇒ MUST NOT
         be `immutable`-cached.
 
-        v1 looks up `system/peer/{peer_id}/published-root` in the tree;
-        if present, returns the entity. Python doesn't yet *produce* a
-        signed manifest (PROPOSAL-PEER-MANIFEST-STATIC-HANDSHAKE not yet
-        landed); until then the route serves whatever the operator has
-        bound at that path or 404s.
+        It serves the published-root **this peer published**
+        (``Peer.own_published_root``), or 404s.
+
+        ⛔ **It served whatever was bound at `system/peer/published-root`**,
+        with no check at all: a principal holding `put` there chose what this
+        route hands every cold consumer as the peer's manifest (arch `-24-c`
+        §2 — a peer serves as its own root only a root it computed). A
+        consumer still verifies the signature, but an older genuine root
+        replayed at the path passed that, and the route was the replay.
         """
-        manifest_path = f"/{self.peer.peer_id}/system/peer/published-root"
-        h = self.peer.entity_tree.get(manifest_path)
-        if h is None:
+        entity = self.peer.own_published_root()
+        if entity is None:
             await self._send_404(writer, "no manifest published")
             return
-        entity = self.peer.content_store.get(h)
-        if entity is None:
-            await self._send_404(writer, "manifest bound but not held")
-            return
+        h = entity.compute_hash()
         body = ecf_encode(entity.to_dict())
         await _send_http_response(
             writer, 200, "OK",

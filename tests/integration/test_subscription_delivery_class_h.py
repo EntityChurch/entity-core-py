@@ -155,8 +155,11 @@ def harness():
                 finished_at=finished,
             )
         )
+        # ⚠ `ExecuteResult` has no `ok` argument (it is derived from status):
+        # this stub raised on every delivery, after recording it, and the
+        # engine logged the error and moved on — until §4.7's marker made a
+        # raised delivery a bound failure.
         return ExecuteResult(
-            ok=True,
             status=200,
             result={"type": "system/protocol/execute/response", "data": {}},
         )

@@ -263,7 +263,9 @@ def test_live_closure_scope_follows_the_republished_root():
     kp = Keypair.generate()
     peer = PeerBuilder().with_keypair(kp).with_all_handlers().build()
     peer.publish_root()
-    scope = closure_scope_for_published_root(peer.entity_tree, peer.content_store)
+    scope = closure_scope_for_published_root(
+        peer.entity_tree, peer.content_store, peer.own_published_root,
+    )
     peer.enable_root_republish()
 
     later = Entity(type="system/blob", data={"bound": "after the scope was built"})
@@ -439,7 +441,9 @@ class TestSupersededAnchorsStayServable:
     def _live_scope(peer):
         from entity_core.peer.published_root import closure_scope_for_published_root
 
-        return closure_scope_for_published_root(peer.entity_tree, peer.content_store)
+        return closure_scope_for_published_root(
+            peer.entity_tree, peer.content_store, peer.own_published_root,
+        )
 
     @staticmethod
     def _anchors(peer):

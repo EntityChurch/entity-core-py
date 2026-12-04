@@ -56,9 +56,9 @@ from entity_handlers.revision import (
 from entity_handlers.root_tracker import (
     ROOT_BINDING_PREFIX,
     TRACKING_CONFIG_PREFIX,
-    _root_binding_path,
     resolve_prefix,
 )
+from entity_handlers.root_tracker import tracked_root as _tracked_root
 
 if TYPE_CHECKING:
     from entity_core.storage.emit import EmitPathway
@@ -422,10 +422,13 @@ class AutoVersionExtension(Extension):
         if _exclude_matches(config.exclude, path_in_prefix):
             return
 
-        # Read tracked root via canonical storage path (§6B).
-        root_binding_path = _root_binding_path(config.prefix, self._peer_id)
-        root_uri = emit.entity_tree.normalize_uri(root_binding_path)
-        tracked_root = emit.entity_tree.get(root_uri)
+        # Read the tracked root (§6B) — the one the tracker computed, never
+        # the binding as it stands: a version entry's `root` built on a root a
+        # principal bound at the storage path would version that principal's
+        # trie (arch `-24-c` §2; go's revision consumer, `f273392f`).
+        # ⚠ Defense in depth: the tracker's hook runs first and has already
+        # repaired a planted binding, so today the two reads agree.
+        tracked_root = _tracked_root(emit, config.prefix)
 
         # Tracking-config coordination (§4 MUST-level): if auto_version is on
         # for a prefix but no tracked root is being maintained, we cannot

@@ -68,7 +68,9 @@ def _make_blog_publisher():
 
 async def _serve(peer):
     """Mount the published-root closure as a static http-poll origin."""
-    scope = closure_scope_for_published_root(peer.entity_tree, peer.content_store)
+    scope = closure_scope_for_published_root(
+        peer.entity_tree, peer.content_store, peer.own_published_root,
+    )
     server = await peer.start_http_poll("127.0.0.1", 0, scope_predicate=scope, poll_prefix="")
     host, port = server.bound_socket()
     return server, f"http://{host}:{port}"
