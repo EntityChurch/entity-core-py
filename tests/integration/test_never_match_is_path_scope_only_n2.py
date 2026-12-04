@@ -65,6 +65,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.peer_ids import fixture_peer_id
+
 from entity_core.capability.checking import (
     is_unmatchable_pattern,
     matches_id_scope,
@@ -76,6 +78,13 @@ from entity_core.protocol.entity import Entity
 # Every one of these canonicalizes to NEVER_MATCH under §5.4 and is an ordinary
 # literal under the id-scope grammar. `*/apply` is arch's own worked example.
 CANONICALIZES_TO_SENTINEL = ["*/apply", "*/secret", "./local", "../escape"]
+
+
+#: §5.2's path-scope canonicalization frame, required by `matches_scope` and
+#: `_validate_deliver_token` since 0.8.3.24. Minted, not typed: a placeholder
+#: is not a peer-id, and `canonicalize` would make one the first segment of a
+#: path no gate would accept.
+FRAME = fixture_peer_id("never-match-is-path-scope-only-n2")
 
 
 class TestThePremise:
@@ -92,7 +101,10 @@ class TestThePremise:
         deleted the guard would pass every row in this file and re-open
         0.8.2.21's fail-open one dimension over."""
         scope = CapabilityScope(include=["*"], exclude=[pattern])
-        assert matches_scope(scope, "/peer/data/file") is False
+        # The frame is required since 0.8.3.24 (both sides canonicalize). The
+        # value here is already absolute, so it passes through unchanged and
+        # the row measures the sentinel exactly as before.
+        assert matches_scope(scope, f"/{FRAME}/data/file", FRAME) is False
 
 
 class TestTheIdScopeMatcherIgnoresTheSentinel:
@@ -152,7 +164,9 @@ class TestTheFourCallSites:
                 "include": ["receive"], "exclude": ["*/apply"],
             }},
         ]})
-        assert _validate_deliver_token(token, "system/inbox/x", "receive") is True, (
+        assert _validate_deliver_token(
+            token, "system/inbox/x", "receive", FRAME,
+        ) is True, (
             "an `operations` exclude of `*/apply` denied a `receive` the grant "
             "explicitly includes (0.8.2.24 N2)"
         )

@@ -188,6 +188,56 @@ class ConnectError(Exception):
         self.status = status
 
 
+#: §3.8's `system/protocol/connect/hello` members declared **without**
+#: ``optional: true`` — `peer_id`, `nonce`, `protocols`, `timestamp`.
+#: `hash_formats`, `key_types`, `compression` and `encryption` all carry
+#: ``optional: true`` and are therefore absent-legal.
+#:
+#: One home for the membership question, because 0.8.3.24 makes **both legs**
+#: of the handshake check it and two hand-rolled lists would drift. §3.8 binds
+#: each leg: *"both legs of `hello` are `hello` entities and §3.8 binds
+#: each."*
+HELLO_REQUIRED_MEMBERS = ("peer_id", "nonce", "protocols", "timestamp")
+
+
+def hello_membership_defect(hello_data: dict) -> str | None:
+    """The §3.8 declaration a `hello` entity's data fails, or ``None``.
+
+    Membership and declared type, for the four non-optional members. Used by
+    the **initiator** on the response leg (P-4, 0.8.3.24); the responder's own
+    step-4 arms carry §4.7's ordering and their own codes, and
+    :data:`HELLO_REQUIRED_MEMBERS` is what keeps the two from disagreeing about
+    *which* members are required.
+
+    .. rubric:: ⚠ `bool` is an `int` in Python and is not a `primitive/uint`
+
+    The same hazard the responder's `timestamp` arm names: the obvious
+    predicate is wrong on exactly one input, and `True` is not an unsigned
+    integer on any other peer's reading of the wire.
+    """
+    if not isinstance(hello_data, dict):
+        return "hello result carries no `data` map"
+    for member in HELLO_REQUIRED_MEMBERS:
+        if member not in hello_data:
+            return f"`{member}` is absent and §3.8 declares it required"
+    if not hello_data["peer_id"]:
+        return "`peer_id` is empty"
+    if not hello_data["nonce"]:
+        return "`nonce` is empty"
+    protocols = hello_data["protocols"]
+    if not isinstance(protocols, list) or not protocols:
+        # §4.5: *"a hello carrying no `protocols` field, or an empty one"* is
+        # one input, and the responder refuses it as structure.
+        return "`protocols` must be a non-empty array (§4.5)"
+    timestamp = hello_data["timestamp"]
+    if isinstance(timestamp, bool) or not isinstance(timestamp, int) or timestamp < 0:
+        return (
+            "`timestamp` must be an unsigned integer, got "
+            f"{type(timestamp).__name__} {timestamp!r}"
+        )
+    return None
+
+
 def connect_refusal(prefix: str, response: "ExecuteResponse") -> ConnectError:
     """Build a ``ConnectError`` from a remote's non-200 handshake response,
     preserving what the remote actually said.
@@ -302,6 +352,10 @@ def handle_connect_hello(
         raise ConnectError("Missing peer_id in hello")
     if not their_nonce:
         raise ConnectError("Missing nonce in hello")
+    # The membership half of the step, shared with the INITIATOR's P-4 check
+    # (0.8.3.24). The arms below carry §4.7's ordering and their own messages;
+    # this one exists so that *which members are required* has a single home
+    # and the two legs cannot drift on it. See `hello_membership_defect`.
 
     # Step 4 — `timestamp` absent or not an unsigned integer is STRUCTURE
     # (§4.7 step 4, 0.8.3.22). `ConnectHello` has declared it a required

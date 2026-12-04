@@ -113,12 +113,41 @@ from entity_core.utils.ecf import (
     default_advertised_hash_formats,
 )
 
+from tests.peer_ids import fixture_peer_id
+
 PORT = 19091
 
 #: §5.2a's row for this input, as the spec spells it. Written out rather than
 #: imported from anything of ours: our constant is what was wrong for two
 #: releases, and a row that compares our value to our value cannot fail.
 RULED_PAIR = (401, "authentication_failed")
+
+#: §4.7's pre-establishment order gained a THIRD arm at 0.8.3.24 (P-5), ahead
+#: of both of the two this file was written for::
+#:
+#:     +- path fails validate_absolute_path (§5.4) → 400 invalid_path
+#:     +- foreign namespace (§1.4)                → 400 invalid_request
+#:     +- otherwise                               → 401 authentication_failed
+#:
+#: ⛔ **And adding it revealed that the foreign arm had never been driven with
+#: a foreign peer-id.** Every foreign row below addressed
+#: ``entity://someone-elses-peer-id/…``, which is not a peer-id at all — too
+#: short for §5.4's 46-character floor and carrying hyphens, which are outside
+#: Base58. It reached the foreign arm only because the path arm did not exist;
+#: under the ruled order it is the **path** arm's input. The row passed for a
+#: reason that was not the reason it was written down.
+#:
+#: Same class as the `peers` placeholders `.21` found, on a different surface:
+#: a fabricated identifier satisfies a *shape* gate and nothing else, and when
+#: a sharper gate lands in front of it the test silently changes subject.
+FOREIGN_PEER_ID = fixture_peer_id("ce1-foreign-namespace")
+
+#: A first segment that is not a peer-id in any form — P-5's own input, and
+#: `is_peer_id`'s shape check is what refuses it (§5.4: 46 is a *minimum*).
+NOT_A_PEER_SEGMENT = "someone-elses-peer-id"
+
+PATH_ARM_PAIR = (400, "invalid_path")
+FOREIGN_ARM_PAIR = (400, "invalid_request")
 
 
 @pytest.fixture
@@ -511,7 +540,7 @@ class TestTheTwoRowsNobodyDrove:
         """
         response = await _send_before_handshake(
             Execute.create(
-                uri="entity://someone-elses-peer-id/system/status",
+                uri=f"entity://{FOREIGN_PEER_ID}/system/status",
                 operation="get",
             )
         )
@@ -535,7 +564,7 @@ class TestTheTwoRowsNobodyDrove:
         """
         foreign = await _send_before_handshake(
             Execute.create(
-                uri="entity://someone-elses-peer-id/system/status",
+                uri=f"entity://{FOREIGN_PEER_ID}/system/status",
                 operation="get",
             )
         )
@@ -547,7 +576,7 @@ class TestTheTwoRowsNobodyDrove:
             f"gates; one answer for both inputs means one of them is missing: "
             f"foreign={_pair(foreign)} local={_pair(local)}"
         )
-        assert _pair(foreign) == (400, "invalid_request")
+        assert _pair(foreign) == FOREIGN_ARM_PAIR
         assert _pair(local) == RULED_PAIR
 
     @pytest.mark.asyncio
@@ -574,7 +603,7 @@ class TestTheTwoRowsNobodyDrove:
 
         envelope = Envelope(
             root=Execute.create(
-                uri="entity://someone-elses-peer-id/system/status",
+                uri=f"entity://{FOREIGN_PEER_ID}/system/status",
                 operation="get",
             ).to_entity()
         )
@@ -587,6 +616,143 @@ class TestTheTwoRowsNobodyDrove:
         assert _pair(response) == (400, "invalid_request"), (
             "the HTTP boundary must order address-before-auth exactly as the "
             f"TCP one does: {_pair(response)}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_pre_establishment_bad_PATH_is_400_invalid_path(
+        self, server_peer: Peer
+    ) -> None:
+        """⭐ **P-5 (0.8.3.24)** — §4.7's first pre-establishment arm.
+
+        A first segment that is not a peer-id names **no** peer, so there is no
+        address to route to and no authentication state that changes the
+        answer. `400 invalid_path`, and the caller's remedy is to write a
+        different path.
+
+        go measured `400 invalid_request` here at this seat
+        (`execute_non_peer_segment_before_established_invalid_path`), which is
+        the foreign-namespace arm answering for an input that never reached a
+        namespace.
+        """
+        response = await _send_before_handshake(
+            Execute.create(
+                uri=f"entity://{NOT_A_PEER_SEGMENT}/system/status",
+                operation="get",
+            )
+        )
+        assert _pair(response) == PATH_ARM_PAIR, (
+            "§4.7 (0.8.3.24): a path failing validate_absolute_path is refused "
+            "ahead of the foreign-namespace arm — `invalid_request` claims the "
+            "address was foreign, which is a fact about a path that names no "
+            f"peer at all. Got {_pair(response)}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_pre_establishment_NONCANONICAL_peer_segment_is_400_invalid_path(
+        self, server_peer: Peer
+    ) -> None:
+        """P-5's other row, and the one that needs §1.5's form rule to fire.
+
+        The SHA-256 spelling of an Ed25519 key passes `is_peer_id`'s shape
+        check — right length, right alphabet — and fails
+        `validate_absolute_path` on the `.21`/`.24` declared-form arm. So this
+        row is the one that proves the *form* check, not merely the *shape*
+        one, runs before the handshake.
+
+        go: `execute_noncanonical_peer_segment_before_established_invalid_path`.
+        """
+        import base58
+
+        from entity_core.crypto.identity import HASH_TYPE_SHA256, is_canonical_peer_id
+
+        sha256_form = base58.b58encode(
+            bytes([0x01, HASH_TYPE_SHA256]) + b"\xab" * 32
+        ).decode("ascii")
+        assert not is_canonical_peer_id(sha256_form), "precondition"
+        assert len(sha256_form) >= 46, (
+            "precondition: it must pass the SHAPE check, or this row measures "
+            "the shape gate instead of the form gate"
+        )
+
+        response = await _send_before_handshake(
+            Execute.create(
+                uri=f"entity://{sha256_form}/system/status", operation="get",
+            )
+        )
+        assert _pair(response) == PATH_ARM_PAIR, (
+            "§1.5/§5.4 (0.8.3.21, 0.8.3.24): a peer segment in a form §1.5 "
+            f"does not admit fails validate_absolute_path. Got {_pair(response)}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_all_THREE_pre_establishment_arms_are_distinct(
+        self, server_peer: Peer
+    ) -> None:
+        """⭐ The discriminator, now three-wide.
+
+        §4.7's order only exists if the three inputs get three answers. A peer
+        answering one code to everything before the handshake passes exactly
+        one of the three rows above and fails the other two, and this row is
+        the only one that can say so in a single measurement.
+
+        ⚠ **The two-arm version of this row passed while the path arm was
+        missing**, because its "foreign" input was a non-peer-id string that
+        the foreign arm happily claimed. Two answers for three inputs reads
+        identically to two answers for two inputs.
+        """
+        bad_path = await _send_before_handshake(
+            Execute.create(
+                uri=f"entity://{NOT_A_PEER_SEGMENT}/system/status",
+                operation="get",
+            )
+        )
+        foreign = await _send_before_handshake(
+            Execute.create(
+                uri=f"entity://{FOREIGN_PEER_ID}/system/status", operation="get",
+            )
+        )
+        local = await _send_before_handshake(
+            _non_connect_execute(server_peer.peer_id)
+        )
+        observed = [_pair(bad_path), _pair(foreign), _pair(local)]
+        assert len(set(observed)) == 3, (
+            "§4.7's pre-establishment order is three arms; one answer for two "
+            f"of these inputs means an arm is missing or mis-ordered: {observed}"
+        )
+        assert _pair(bad_path) == PATH_ARM_PAIR
+        assert _pair(foreign) == FOREIGN_ARM_PAIR
+        assert _pair(local) == RULED_PAIR
+
+    @pytest.mark.asyncio
+    async def test_the_http_boundary_answers_the_path_arm_too(
+        self, server_peer: Peer
+    ) -> None:
+        """The HTTP copy, for the same reason the foreign row has one.
+
+        No cohort probe dials HTTP, so an arm present only on TCP can drift
+        back through any number of green cross-impl runs. The refusal is one
+        shared helper, and this row is what keeps the *coverage* shared too.
+        """
+        http_server = await server_peer.start_http("127.0.0.1", 0)
+        bind = http_server.bound_socket()
+        assert bind is not None
+        url = f"http://{bind[0]}:{bind[1]}/entity"
+
+        envelope = Envelope(
+            root=Execute.create(
+                uri=f"entity://{NOT_A_PEER_SEGMENT}/system/status",
+                operation="get",
+            ).to_entity()
+        )
+        status, _headers, body = await http_post(
+            url, _envelope_to_body(envelope),
+            headers={"content-type": "application/cbor"},
+        )
+        assert status == 200, "the refusal rides in the EXECUTE_RESPONSE body"
+        response = ExecuteResponse.from_entity(_body_to_envelope(body).root)
+        assert _pair(response) == PATH_ARM_PAIR, (
+            "the HTTP boundary must order path-before-address-before-auth "
+            f"exactly as the TCP one does: {_pair(response)}"
         )
 
     @pytest.mark.asyncio

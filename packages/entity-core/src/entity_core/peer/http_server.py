@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING, Any
 
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import (
+    classify_undecodable_frame,
+    enforce_receive_depth_bound,
     MAX_MESSAGE_SIZE,
     FramingError,
     admit_decoded_frame,
@@ -256,10 +258,16 @@ def _decode_envelope_body(body: bytes) -> Envelope:
     """
     if not body:
         raise FramingError("empty request body")
+    # §4.10(d) (P-7, 0.8.3.24) — the same gate, ahead of the same decode.
+    enforce_receive_depth_bound(body)
+
     try:
         data = ecf_decode(body)
     except Exception as exc:
-        raise FramingError(f"invalid CBOR payload: {exc}") from exc
+        # P-6 (0.8.3.24) — the same re-adjudication the TCP ingress does.
+        # Hand-rolling `FramingError` here is the third drift of the pair this
+        # file's own comments catalogue; `classify_undecodable_frame` is shared.
+        raise classify_undecodable_frame(body, str(exc)) from exc
 
     # ⛔ THIS USED TO BE A HAND-ROLLED COPY, under the docstring above, and
     # the docstring was true when written and false by the time anyone read

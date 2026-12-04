@@ -172,9 +172,32 @@ def validate_absolute_path(path: str) -> str | None:
     # The narrow reading keeps every security property `.21` is for — the
     # second spelling of a real key is still refused, in a path exactly as in
     # a `peer_id` field — and leaves the address space addressable.
+    # ⭐ **0.8.3.24 names the predicate, and it is `has_declared_form` — NOT
+    # "this peer implements the algorithm".** §1.5: *"as the first segment of
+    # an absolute path, where the `key_type` **has a declared form** in the
+    # table above, it fails `validate_absolute_path` (§5.4), `400
+    # invalid_path` — a `key_type` with **no** declared form is left
+    # addressable, because the universal address space addresses identities
+    # this peer cannot verify (§1.4)."*
+    #
+    # That is the same narrow/wide line `SA-PY-69` drew, now drawn by the
+    # spec — and it lands one notch WIDER than the reading above. The guard
+    # read `canonical_hash_type(key_type) is None` as *"no declared form"*,
+    # but that table holds the three key types this peer can sign with, while
+    # §1.5's canonical-form table declares **eleven** — reserved codes
+    # included, since the table fixes their form in advance. So every
+    # non-canonical spelling under `0x03`–`0x0A` was reaching the
+    # *unallocated* branch and staying addressable. `entity-core-go` found the
+    # identical gap in its own guard the same way and routed it
+    # (`ROUTING-2026-10-05-a` §3 item 5: *"the path guard covers key types you
+    # do not implement"*).
+    #
+    # The digest **length** is half of `in_declared_form` at 0.8.3.24 (U-1):
+    # *"a digest of any other length names no key."*
     from entity_core.crypto.identity import (
-        canonical_hash_type,
         decode_peer_id,
+        has_declared_form,
+        in_declared_form,
     )
 
     try:
@@ -183,22 +206,32 @@ def validate_absolute_path(path: str) -> str | None:
         return None
     if not digest:
         return None
-    canonical = canonical_hash_type(key_type)
-    if canonical is None:
-        # Unallocated `key_type`: not a peer-id of any algorithm this version
-        # knows, so there is no "admitted form" to have departed from. The
-        # shape check above is its gate.
+    if not has_declared_form(key_type):
+        # §1.5 declares no form for this `key_type`, so there is no admitted
+        # form to have departed from — and §1.4's universal address space
+        # *depends* on leaving it addressable. The `is_peer_id` shape check
+        # above (length ≥ 46, Base58) is its gate.
         return None
-    if hash_type != canonical:
+    if not in_declared_form(key_type, hash_type, digest):
+        declared_hash_type, declared_length = _declared_form_of(key_type)
         return (
             f"non-canonical peer_id segment: {segments[0][:20]}... — "
-            f"key_type {key_type:#x} admits only hash_type {canonical:#x} "
-            f"and this carries {hash_type:#x}; §1.5 admits one form per "
-            "key_type and a value decoding with any other is not a peer-id "
-            "(0.8.3.21)"
+            f"key_type {key_type:#x} declares hash_type "
+            f"{declared_hash_type:#x} with a {declared_length}-byte digest "
+            f"and this carries hash_type {hash_type:#x} with "
+            f"{len(digest)} bytes; §1.5 admits one form per key_type and a "
+            "value decoding with any other hash_type or digest length is "
+            "not a peer-id (0.8.3.21, 0.8.3.24)"
         )
 
     return None
+
+
+def _declared_form_of(key_type: int) -> tuple[int, int]:
+    """§1.5's declared ``(hash_type, digest_length)`` — for the message above."""
+    from entity_core.crypto.identity import DECLARED_FORM_FOR_KEY_TYPE
+
+    return DECLARED_FORM_FOR_KEY_TYPE[key_type]
 
 
 def validate_path_chars(path: str) -> str | None:

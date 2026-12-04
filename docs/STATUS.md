@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-02 · public: v0.8.0 (master)_
+_Updated: 2026-10-05 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -48,6 +48,136 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
 ## Where we left off
+
+> **py is built to `0.8.3.24` + `ENTITY-CBOR-ENCODING` 1.11 (2026-10-05).** Six commits,
+> `9b7ca88`..HEAD. Baseline `79883d5`. The fold is landed upstream
+> (`entity-core-protocol` `2df3768`), relayed to this seat as go's
+> `ROUTING-2026-10-05-a`, and **every item in it is built**: G-2, G-5, P-1, P-2, P-3, P-4,
+> P-5, P-6, P-7, P-8, U-1 and U-2.
+>
+> **The citable number is `1685 · 1669 P · 15 W · 0 F · 1 S @ core-go `a977b8f`` —
+> `REAL_EXIT=0`, all eight `validate-complete.sh python` passes exit 0.** Baseline as go
+> measured us: `1685 · 1663 P · 15 W · 6 F · 1 S`. **All six of go's reds are closed** (three
+> `poldf_configure_*`, two P-5 `execute_*_before_established_invalid_path`, one
+> `merge_p6_invalid_utf8_refused`). The one skip is the declared §3.3 total-handler row
+> (0.8.2.8), unchanged. Local suite **5177 passed, 0 failed**; the canonical in-container gate
+> `make test` is **5174 passed, 58 skipped in 131.13s**, exit 0 — the 58 are `tests/interop/`
+> with no sibling peer, the expected state.
+>
+> ⚠ **BOTH DRAWS ARE RECORDED, because the verdict is not the measurement.** The first run at
+> this tip was `1 F` and the second was `0 F`, on the same commit — the differing check is
+> `preadmission_refusal.preadmission_miskeyed_included_refused`, and establishing *why* was the
+> most valuable hour of the session. **Do not cite the `0 F` as though the row were settled.** The check flips run to run:
+> driving the category alone five times against an **unchanged** peer gave **2 FAIL, 3 PASS**,
+> and the two full-gate runs above are a sixth and seventh draw.
+> So go's 10-03 *"FAIL (status=200)"* and its 10-05 *"now a PASS — whatever you landed closed
+> it"* are **two draws of one die**, entered into the cohort record as a before and an after.
+> Nothing was landed for it.
+>
+> ⭐ **Root-caused by CENSUS, and the plausible first theory was wrong.** The hypothesis was a
+> content-store fallback admitting some entries; driving the forgery against **every** entry of
+> py's own envelope refuted it in one run — all five refuse (401 identity, 401 execute
+> signature, 403 capability, 403 cap signature at depth 0, 403 granter identity at depth 0).
+> The real cause is the prober's envelope: go's client appends **everything** from the
+> authenticate response, a superset of what a mechanism-(b) peer consults, then picks the target
+> as `min(hash bytes)`. When it lands on an entry py never resolves the substitution is, from
+> py's side, an **unreferenced** mis-keyed entry — which §1.8 item 1 / §5.2a already exempt.
+> The check's comment says it targets a resolved entry *"on purpose"*, and min-hash selection
+> cannot deliver that. Filed **SA-PY-71** with a harness ask. py is **not** insecure here, and
+> that is measured: a substituted capability granting `/*/*` on every dimension authorizes no
+> foreign-namespace write, because under (b) authority resolves by validated `content_hash` and
+> never by position.
+>
+> ⛔ **THE BIG FIND IS THE SHA-384 HOME, AND IT IS A SURFACE NOBODY HAS EVER MEASURED.**
+> go asked us to run `HASH_TYPE=sha384 validate-complete.sh python` — their own fix today made
+> it possible, because *"go's gate could not measure your SHA-384 handshake before
+> `a977b8f`"*. **45 unique failures.** Bisected against `79883d5`: **49 → 45, four fixed
+> (this session's P-8 and P-6), zero new**, with `continuations 25 P · 1 W · 35 F` **identical
+> at both commits**. So it is pre-existing and the session improved it.
+>
+> **35 of the 45 are one root**: every `continuations` sub-family opens *"failed to install
+> continuation: install returned status 403"* and the rest read *"blocked: depends on"*. The
+> other distinct roots are `authz_revoked_{1,core_1}` (`401 unresolvable_grantee`, where
+> RULING-CLASS-C blesses only three pairs and that is not one of them) and two `peer_issued`
+> registry-resolve rows answering `chain_exhausted`. **This is the next unit.** Two
+> eliminations are banked in `tests/integration/test_sha384_home_surface_0_8_3_24.py`: the home
+> knob really reaches authoring, and the identity entity **is** floor-authored per §4.5a item
+> 1a — which kills the attractive hypothesis (and the one go hit in their own SHA-384 run), so
+> `unresolvable_grantee` is something else.
+> ⚠ **Two attempts to reproduce the install 403 in-process BOTH failed their own SHA-256
+> control** (`400 path_required`, then `400 invalid_params`) — the fixture was wrong about the
+> install's parameter shape, not the peer wrong about the format. Neither was kept: a defect row
+> whose control also fails measures the fixture, and an `assert status == 403` passing for the
+> wrong reason is a worse legacy than none. Start from
+> `tests/integration/test_continuation_join_completion.py` for the shape the handler accepts.
+>
+> **What landed, and the three that were security defects rather than features:**
+>
+> * ⭐ **G-2 — `grant_readable` (§3.6, §5.2), a precondition at FIVE sites.** `get_scope` turned
+>   a missing or ill-typed or `null` dimension into an empty scope silently, and `resources` is
+>   consulted **only when the request names a resource** — so on a resource-less dispatch the
+>   absent dimension was *skipped* and the grant authorized the request. Live at go, keystone's
+>   mechanism. ⚠ **We answered `403` on go's probe and had the leniency anyway** — that child's
+>   `handlers` happened not to match. *"The probe hit a dimension we do match"* is a coincidence,
+>   not a property. **Every test about the resources matcher passes under the defect.**
+> * ⭐ **The `handlers` dimension did not canonicalize, and the exclude half was a live
+>   fail-open.** §5.2 requires canonicalizing **both sides** for a path-scope; we matched raw
+>   strings, so an absolute `handlers` exclude (`/*/system/tree`) never fired and a grant written
+>   to deny a handler authorized it. ⛔ Nothing could have caught it: `0.8.2.21`'s
+>   unmatchable-exclude rule does not reach an already-absolute pattern, and **the exclude loop
+>   was correct the whole time** — it was handed a value it could never match. **The defect was
+>   in the FRAME**, which is a place no exclude-specific check looks. arch read it off
+>   `79883d5`; go's gate does not drive it.
+> * **U-1 — `in_declared_form` had no digest-LENGTH check.** `.21` made the `hash_type` the whole
+>   question, so a right-`hash_type` digest of any length was a peer-id here — matching nothing,
+>   which is fail-closed at a matcher and fail-**open** through an exclude. The same mechanism
+>   `.21` closed, surviving on the axis `.21` did not name.
+> * **P-3** — §1.5 has **two** tables and the §5.4 path guard read the wrong one. The
+>   canonical-form table declares **eleven** codes (reserved included); we keyed on the three
+>   this peer can sign with, so every non-canonical spelling under `0x03`–`0x0A` stayed
+>   addressable. go found the identical gap in their own guard. **`SA-PY-69` is CLOSED** — `.24`
+>   rules it in py's shape and names the predicate (`has_declared_form`), one notch wider.
+> * **P-5** — §4.7's pre-establishment order gained a third arm *ahead* of our two, and the
+>   order is the fix: a non-peer or non-canonical first segment `extract_peer`s to
+>   not-us, so the **foreign-namespace** arm answered `invalid_request` about a path that names
+>   no peer. ⭐ Adding the arm revealed the foreign arm had **never been driven with a foreign
+>   peer-id** — all three rows used `someone-elses-peer-id`, which is not one. The discriminator
+>   is now three-wide; **two answers for three inputs reads like two answers for two.**
+> * **P-6** — `cbor2` refuses a **superset** of *"not well-formed"* and the overflow is a
+>   `non_canonical_ecf` member (invalid UTF-8 is §5.3.2 *validity*, not §3 well-formedness). The
+>   walker existed and **could not be consulted**, because its only caller took an
+>   already-decoded frame: *a validator positioned after the decode cannot correct the decode.*
+>   Plus two classification fixes — a two-byte simple value below 32 is MALFORMED, and the
+>   non-canonical f16 NaN, which the module docstring had claimed and no code checked.
+> * **P-7 — the §4.10(d) depth bound, which we did not have at all.** Enforced **before the
+>   first walk** at all three ingresses, not per walk: a received frame is walked at least four
+>   times and `cbor2`'s decoder recurses in C. Needs a **source-order** assertion, because an
+>   ordering regression there is a segfault rather than a failed assertion. ⚠ The hostile
+>   fixture cannot go through our own encoder — `cbor2.dumps` raises `RecursionError` at 20 000
+>   levels; the attacker writes `b"\x81" * 20000`.
+> * **P-4** — the initiator now checks the response `hello` against §3.8. `0.8.3.22` fixed the
+>   **responder's** defaulted `timestamp` and left this leg unchecked, so we refused a bad
+>   inbound hello and accepted a bad outbound one. No probe could see it: **every probe dials**,
+>   so our initiator is never the thing under test. go's item 7 (both legs floor-authored) does
+>   **not** apply here, and that is now measured rather than read.
+> * **P-2 / P-8** — the mint had **no** readability check (`configure` included; keystone found
+>   all five of their peers storing ill-typed grants) and `invalid_peer_pattern`, a code in no
+>   specification, had four emission sites. Both closed, with a double-quoted-literal gate
+>   holding the zero.
+> * **U-2 — we concur with go: the hex `peer_pattern` is 66 characters, always.** §6.2 sizes it
+>   to the active format; the value is an **identity** hash and §4.5a item 1a floor-authors
+>   identities unconditionally, calling itself the single exception to the home-format rule.
+>   This repo accepted **any** valid content-hash width — wrong under both readings. Filed
+>   **SA-PY-70** against §6.2's clause.
+>
+> **Routed:** `ROUTING-2026-10-05-a` to go (consolidator), cc arch, rust and keystone.
+>
+> ⚠ **A probe peer of mine is still listening on `127.0.0.1:18471`** — started to measure the
+> `preadmission_refusal` category five times, and this box's fleet policy denies process kills
+> to agent seats. **Operator: it needs reaping.** Validator ports 18451/18401 are clean.
+
+<details>
+<summary>Previously (2026-10-02): built to 0.8.3.23, and the first gate run was 15 failures</summary>
 
 > **py is built to `0.8.3.23` + `EXTENSION-NETWORK` 1.15 + `ENTITY-CBOR-ENCODING` 1.10
 > (2026-10-02).** Six commits, `798c91b`..`8cf4f48`. Baseline was `6165e83` with **zero
@@ -144,6 +274,8 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 > pre-existing by stashing the work and re-running. `127.0.0.1:9000` is held by
 > `entity-avalonia`, a real entity peer that answers the handshake and serves none of the core
 > types. Fifth instance of the fixed-port class, recorded as deliberately-not-fixed.
+
+</details>
 
 <details>
 <summary>Previously (2026-10-01): the cohort gate is green again, and the reported crash was a bystander</summary>

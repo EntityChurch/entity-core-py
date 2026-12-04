@@ -276,7 +276,9 @@ def _find_consult_grants(
         if not isinstance(grant, dict):
             continue
         handlers_scope = get_scope(grant, "handlers")
-        if not matches_scope(handlers_scope, SUBSTITUTE_SOURCES_HANDLER):
+        if not matches_scope(
+            handlers_scope, SUBSTITUTE_SOURCES_HANDLER, local_peer_id,
+        ):
             continue
         operations_scope = get_scope(grant, "operations")
         # ID-SCOPE dimension (§5.2) — the id matcher, not the path one. See

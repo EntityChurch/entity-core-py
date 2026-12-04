@@ -10,6 +10,32 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⭐ **"ALLOCATED" AND "HAS A DECLARED FORM" ARE DIFFERENT QUESTIONS, AND THEY GATE DIFFERENT
+  RULES.**
+  *2026-10-05, `0.8.3.24` P-3 / U-1. Enforcement point:
+  `crypto.identity.DECLARED_FORM_FOR_KEY_TYPE` + `ALLOCATED_KEY_TYPES`, pinned row-by-row
+  against §1.5 in `tests/unit/test_grant_readable_0_8_3_24.py::TestDeclaredForm`.*
+  §1.5 has **two** tables and reading one for the other is how both go and py got the §5.4 path
+  guard wrong:
+  - **the canonical-form table** — eleven rows (`0x01`–`0x0A`, `0xFE`), *"reserved codes
+    included, since the table fixes their form in advance"*. `has_declared_form` reads this, and
+    it is *"a fact about the protocol version, not about which algorithms this peer can sign or
+    verify"*.
+  - **the seed table** — `ALLOCATED` means a status **other than Reserved**, so `{0x01, 0x02,
+    0x03, 0xFE}`. `is_canonical_peer_id` reads this.
+  ⚠ **`0x04`–`0x0A` are the pair that makes them observably different**: declared form, not
+  allocated. A guard keyed on the three key types this peer *implements* left every
+  non-canonical spelling under `0x03`–`0x0A` addressable.
+  ⭐ **And the two tables' consumers want OPPOSITE dispositions for an unknown code.** §5.4's
+  path guard leaves an **undeclared** `key_type` addressable — §1.4's universal address space
+  addresses identities this peer cannot verify — while §6.2's policy `peer_pattern` refuses an
+  unallocated one `400 unsupported_key_type`. **Same unknown code, opposite answers, because a
+  path is an address and a policy pattern is a local configuration.** Do not unify them.
+  ⚠ **`declared_digest_length` is what the `hash_type` fixes, not the key's own size**: Ed448
+  declares **32** (SHA-256-form), not 57 — its 57-byte key is precisely *why* §1.5 forces it to
+  the hash form.
+
+
 - ⛔⭐ **A PSEUDOCODE GUARD CAN BE WIDER THAN THE SENTENCE ABOVE IT, AND THE COROLLARY IS THAT
   THE CORPUS BECOMES NON-CONFORMANT INPUT.** *2026-10-02, `SA-PY-69`.*
   §5.4's `0.8.3.21` arm reads *"a segment that decodes as a peer-id **in a form §1.5 does not

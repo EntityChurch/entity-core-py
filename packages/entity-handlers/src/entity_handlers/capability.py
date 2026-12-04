@@ -13,12 +13,15 @@ Operations:
                  (cap covering ``system/capability:revoke`` on the target);
                  no granter-identity carve-out.
   - configure  : write a policy entry at ``system/capability/policy/{peer_pattern}``.
-                 ``peer_pattern`` is the canonical peer identity hash hex
-                 (format-relative width: 66 for SHA-256, 98 for SHA-384) OR
-                 the literal segment ``default`` (default-for-unknown-peers,
-                 V7 §6.2 v7.63 F8: renamed from the prior ``*`` literal so
-                 it no longer collides with the glob-pattern role of ``*``
-                 elsewhere in V7) — no partial-prefix patterns.
+                 ``peer_pattern`` is one of §6.2's three forms — the canonical
+                 peer identity hash hex (**66 chars**, the floor's width: the
+                 identity entity is floor-authored unconditionally, §4.5a item
+                 1a), a canonical Base58 peer-id, or the literal segment
+                 ``default`` (default-for-unknown-peers, §6.2 v7.63 F8:
+                 renamed from the prior ``*`` literal so it no longer collides
+                 with the glob-pattern role of ``*`` elsewhere) — no
+                 partial-prefix patterns. Refusals carry the ruled codes
+                 (P-8, 0.8.3.24), never a minted synonym.
 
 Cross-cutting timestamp convention (§6.2): ``expires_at``, ``revoked_at``,
 ``created_at`` and ttl_ms-derived expiries are wall-clock ms since Unix
@@ -37,7 +40,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from entity_core.capability.checking import unmatchable_scope_pattern
+from entity_core.capability.checking import grant_readable, unmatchable_scope_pattern
 from entity_core.capability.delegation import is_attenuated
 from entity_core.crypto.identity import is_canonical_peer_id
 from entity_core.handlers.context import HandlerContext
@@ -195,65 +198,94 @@ def _reject_unmatchable_scope(grants: Any) -> dict[str, Any] | None:
     )
 
 
-def _reject_noncanonical_peers_scope(grants: Any) -> dict[str, Any] | None:
-    """§1.5 / §3.6 (0.8.3.21) — refuse a MINT whose `peers` value is no peer-id.
+def _peers_form_defect(grant: dict[str, Any]) -> str | None:
+    """The `peers` **value-form** defect in ``grant``, or ``None``.
 
-    *"Implementations MUST NOT construct one and MUST refuse one wherever a
-    peer-id is presented: … in a `peers` value at mint (§3.6) the refusal is
-    `400 unsupported_key_type`."*
+    Narrower than *"`peers` is unreadable"* on purpose: a `peers` that is not a
+    map, or whose `include` is not an array, is a **shape** defect and takes
+    `invalid_request`. Only a *value* that fails the peer-id test is the
+    key-type fact §3.6 item 1 singles out for `unsupported_key_type`.
+    """
+    peers_scope = grant.get("peers")
+    if not isinstance(peers_scope, dict):
+        return None
+    for position in ("include", "exclude"):
+        entry = peers_scope.get(position)
+        if not isinstance(entry, list):
+            continue
+        for value in entry:
+            if value == "*":
+                continue
+            if isinstance(value, str) and is_canonical_peer_id(value):
+                continue
+            return f"`peers.{position}` value {value!r}"
+    return None
 
-    §3.6 rule 2: a `peers` IdScope value is a **flat peer-id** — a bare Base58
-    identifier or the wildcard ``*``, never a path — *in the one form §1.5
-    admits for its `key_type`*. The last clause is `.21`'s addition and it is
-    the whole of this gate.
 
-    .. rubric:: Why the AUTHORING half is separate from the evaluation half
+def _reject_unreadable_grants(grants: Any, operation: str) -> dict[str, Any] | None:
+    """§3.6 item 1 / P-2 (0.8.3.24) — the MINT-side readability gate.
 
-    This is the same two-layer shape as :func:`_reject_unmatchable_scope`
-    directly above, for the same reason, and the pairing is deliberate. The
-    evaluation half is ``checking.peers_scope_readable``, which makes a grant
-    carrying such a value satisfy nothing. That half is **mandatory** — a
-    received capability is signed, so a verifier meets values this gate never
-    saw, and it is the half that closes the fail-open.
+    *"At mint — `configure`, `request` and `delegate` MUST refuse a request
+    whose `grants` is absent or not an array, or carries a grant that is not
+    readable: `400 invalid_request`. The test runs **before** the subset bound,
+    so `403 scope_exceeds_authority` is reserved for real excess."*
 
-    But a mint is *"the only moment the granter can be told"*: refused here,
-    the operator learns the handle they pasted is not a peer-id. Minted and
-    refused later, they hold a signed token that silently authorizes nothing,
-    and the two readings are indistinguishable from the granter's side.
+    .. rubric:: The code precedence, which is the subtle half
 
-    ⚠ **`unsupported_key_type`, not `invalid_path`.** The neighbouring gate
-    answers `invalid_path` because a NEVER_MATCH pattern is a *path* fact. A
-    non-canonical peer-id is a **key-type** fact — §1.5 pins the code and §4.7
-    step 7 pins the order — and the caller's remedy is a different identity
-    string, not a different path.
+    *"A grant unreadable **only** because a `peers` value decodes as a peer-id
+    in a form §1.5 does not admit is `400 unsupported_key_type`; with any other
+    defect present, `400 invalid_request`."*
+
+    So the `peers` value-form refusal keeps §1.5's key-type code **only when it
+    is the sole cause**. A grant that is *also* missing `operations` answers
+    `invalid_request` — the caller has a structural problem and telling them
+    *"unsupported key type"* points at the wrong field.
+
+    ⚠ **Ordering against the subset bound is normative and was free to get
+    wrong**: an unreadable grant is trivially not a subset of anything, so a
+    seat that bounds first answers `403 scope_exceeds_authority` to a caller
+    whose grant was merely malformed, and the two remedies are different
+    (*write less* vs *write it correctly*).
     """
     if not isinstance(grants, list):
-        return None
-    for grant in grants:
-        if not isinstance(grant, dict):
+        return _error(
+            400, "invalid_request",
+            f"{operation} requires `grants` as an array of grant entries "
+            "(§3.6 item 1, 0.8.3.24): absent or non-array holds no grants.",
+        )
+    for index, grant in enumerate(grants):
+        if grant_readable(grant):
             continue
-        peers_scope = grant.get("peers")
-        if not isinstance(peers_scope, dict):
-            continue
-        for position in ("include", "exclude"):
-            entry = peers_scope.get(position)
-            if not isinstance(entry, list):
-                continue
-            for value in entry:
-                if value == "*":
-                    continue
-                if isinstance(value, str) and is_canonical_peer_id(value):
-                    continue
-                return _error(
-                    400, "unsupported_key_type",
-                    f"grant `peers.{position}` value {value!r} is not a "
-                    "peer-id: §3.6 rule 2 admits `*` or a flat peer-id, and "
-                    "§1.5 admits exactly one `hash_type` per `key_type`, so a "
-                    "value decoding with any other — the SHA-256 form of an "
-                    "Ed25519 key, for instance — is not a peer-id at all "
-                    "(0.8.3.21). Refused at the mint, which is the only "
-                    "moment the granter can be told.",
-                )
+        peers_defect = _peers_form_defect(grant) if isinstance(grant, dict) else None
+        # "...only because": re-test the grant with `peers` removed. If it is
+        # readable without it, the `peers` value really was the sole cause.
+        sole_cause = False
+        if peers_defect is not None:
+            without_peers = {k: v for k, v in grant.items() if k != "peers"}
+            sole_cause = grant_readable(without_peers)
+        if sole_cause:
+            return _error(
+                400, "unsupported_key_type",
+                f"grant[{index}] {peers_defect} is not a peer-id: §3.6 rule 2 "
+                "admits `*` or a flat peer-id, and §1.5 admits exactly one "
+                "`hash_type` per `key_type` with one digest length, so a value "
+                "decoding with any other — the SHA-256 form of an Ed25519 key, "
+                "for instance — is not a peer-id at all (0.8.3.21, 0.8.3.24). "
+                "Refused at the mint, which is the only moment the granter can "
+                "be told.",
+            )
+        return _error(
+            400, "invalid_request",
+            f"grant[{index}] is not readable (§3.6, §5.2 `grant_readable`, "
+            "0.8.3.24): it must be a map with `handlers`, `resources` and "
+            "`operations` each present and each a map whose `include` is an "
+            "array of text strings; `peers`, if present and not null, likewise "
+            "and holding only `*` and peer-ids; `constraints` and `allowances`, "
+            "if present and not null, maps. A grant the verifier cannot read "
+            "grants nothing, so it is refused here rather than signed — and "
+            "this test runs BEFORE the subset bound, which keeps "
+            "`403 scope_exceeds_authority` for real excess.",
+        )
     return None
 
 
@@ -516,90 +548,139 @@ def _canonicalize_policy_entry(
         pass
 
 
-def _valid_peer_pattern(pattern: str) -> bool:
-    """V7 §6.2 v7.64 §2.4: ``peer_pattern`` is one of —
-      - the canonical content_hash hex (hex form), or
-      - a Base58 PeerID per V7 §1.5 (pre-configuration affordance), or
-      - the literal segment ``default``.
+#: §6.2 / §4.5a item 1a — the hex `peer_pattern`'s width, in characters.
+#:
+#: ⭐ **This is the FLOOR's width, not the active format's, and go's `U-2` is
+#: right about why** (`ROUTING-2026-10-05-a` §3 item 8, sent to arch as
+#: *unsure*). §6.2 sizes the hex form to *"the active `content_hash_format`"*,
+#: but the value is an **identity** hash, and §4.5a **item 1a** authors the
+#: `system/peer` identity entity *"under ECFv1-SHA-256 (`0x00`)
+#: unconditionally — on every connection, whatever the active format, and
+#: whatever the peer's home format"*, calling itself *"the single exception to
+#: §1.2's 'a peer's persistent state is uniformly its home format'"*. §1.2
+#: names the same exception, and §6.9a stores the entry at
+#: `policy/{self_identity_hash_hex}`. So the pattern is **always** 33 bytes of
+#: floor hash = 66 characters, and §6.2's width clause is wrong on a non-floor
+#: home rather than merely imprecise.
+#:
+#: ⛔ **This repo accepted ANY structurally valid content-hash width**, which is
+#: wrong under *both* readings: on a SHA-256 home §6.2 wants only the active
+#: width (66) and item 1a wants only the floor's (66), and we took 98 as well.
+#: The old rationale — *"a SHA-384 home peer's canonical peer hash is 98 hex, so
+#: a hardcoded 66 would reject it"* — is the premise item 1a deletes: that
+#: peer's identity entity is at the floor too.
+_POLICY_HEX_PATTERN_CHARS = 66
 
-    The hex width is **format-relative** (V7 §3.5 invariant pointer,
-    v7.70 §1.2): 66 hex for ECFv1-SHA-256 (33 bytes), 98 for ECFv1-SHA-384
-    (49 bytes), etc. A SHA-384 home peer's canonical peer hash is 98 hex,
-    so a hardcoded 66 would reject it. We accept any lowercase hex that
-    decodes to a structurally valid content_hash (supported format byte +
-    matching digest width).
 
-    Forms are unambiguously distinguishable by length+charset (§2.4
-    pattern disjointness)."""
+class _PatternVerdict:
+    """How `configure` must answer a `peer_pattern` (P-8, 0.8.3.24).
+
+    Three outcomes, because §6.2 and §1.5 give this surface **two** refusal
+    codes and `invalid_peer_pattern` — which this repo minted — is in neither:
+
+    * ``OK`` — one of the three §6.2 forms.
+    * ``UNSUPPORTED_KEY_TYPE`` — it **decodes as a peer-id** in a form §1.5
+      does not admit. §1.5: *"as the Base58 form of a policy `peer_pattern` at
+      `configure` (§6.2) the refusal is `400 unsupported_key_type`."* A
+      key-type fact; the caller's remedy is a different identity string.
+    * ``INVALID_REQUEST`` — *"none of the three forms"*. §6.2: *"a partial
+      prefix, a value carrying a `/`, the empty string, or a hex string of any
+      length other than the active `content_hash_format`'s … **No other code is
+      defined for these refusals; an implementation MUST NOT mint one.**"*
+    """
+
+    OK = "ok"
+    UNSUPPORTED_KEY_TYPE = "unsupported_key_type"
+    INVALID_REQUEST = "invalid_request"
+
+
+#: §1.5's Base58 alphabet. A value carrying anything outside it was never an
+#: attempt at the Base58 form, so it cannot be *"a peer-id in a form §1.5 does
+#: not admit"* — it is §6.2's *"none of the three forms"*. This is the
+#: discriminator between go's `garbage` / `wildcard` cells (`invalid_request`,
+#: a `/` and a `*` respectively) and its `sha256_form` cell
+#: (`unsupported_key_type`, a clean Base58 peer-id spelled wrong).
+_BASE58_ALPHABET = frozenset(
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+)
+
+
+def classify_peer_pattern(pattern: Any) -> str:
+    """§6.2 `peer_pattern` → a :class:`_PatternVerdict` (P-8, 0.8.3.24).
+
+    Resolution order is §6.2's own — *"hex, then Base58, then `default`"* — and
+    the refusal **code** is chosen last, from what the value turned out to be.
+
+    .. rubric:: ⛔ `invalid_peer_pattern` is a code in no specification
+
+    It was this handler's answer to all three refusal classes, and P-8 names it
+    a synonym of `invalid_request`, which §4.7 forbids minting. go emitted it
+    too until `3422235` and tightened its own check to the ruled codes — which
+    is why both rust and py saw **3 new reds against a `0F` baseline**: the
+    check moved, not the peers (`ROUTING-2026-10-03-b` §2).
+    """
+    if not isinstance(pattern, str) or not pattern:
+        # The empty string is named by §6.2 as a *"none of the three forms"*
+        # input. A non-string never had a form at all.
+        return _PatternVerdict.INVALID_REQUEST
     if pattern == "default":
-        return True
-    # Hex form: lowercase canonical content_hash hex, width format-relative.
-    if pattern == pattern.lower() and len(pattern) % 2 == 0:
+        return _PatternVerdict.OK
+
+    # §6.2 form 1 — the canonical identity-hash hex, at the floor width.
+    is_hex_shaped = all(c in "0123456789abcdef" for c in pattern)
+    if is_hex_shaped and len(pattern) == _POLICY_HEX_PATTERN_CHARS:
         try:
             validate_hash(bytes.fromhex(pattern))
-            return True
+            return _PatternVerdict.OK
         except ValueError:
-            pass
-    # Base58 PeerID: must decode to a valid V7 §1.5 framing
-    # (varint(key_type) || varint(hash_type) || digest) with a recognized
-    # key_type, recognized hash_type, and matching digest length.
-    # Rejects arbitrary Base58 garbage per §2.4 MUST-validate.
+            # The right width and not a valid content_hash: still a hex-form
+            # attempt, so §6.2's hex clause governs.
+            return _PatternVerdict.INVALID_REQUEST
+
+    # §6.2 form 2 — a Base58 peer-id, in the one form §1.5 admits.
+    if is_canonical_peer_id(pattern):
+        return _PatternVerdict.OK
+
+    # A refusal. Which code depends on whether this was a peer-id at all.
     #
-    # ⭐ **0.8.3.21 reaches this surface, and the cohort's check set is what
-    # settled it.** §1.5 says a peer-id must be refused *"wherever a peer-id
-    # is presented"* and then enumerates four surfaces, none of which is the
-    # §6.2 policy table — so we **held** when `entity-core-go` routed their
-    # fail-closed reading to arch for confirmation (their `-c` §3.1; their
-    # `-d` §2 offered *"hold your own decision … or match go's fail-closed
-    # choice"*).
-    #
-    # ⛔ Holding was wrong, and `validate-complete.sh python` said so:
-    # `policy_dual_form.poldf_configure_sha256_form_peer_pattern_rejected`
-    # **FAILED** — *"a SHA-256-form peer_pattern was accepted at configure; it
-    # MUST be refused 400 invalid_peer_pattern — the second peer-id spelling
-    # is gone (§1.5/§3.6)"*. The reading is already **in the check set**, which
-    # is the contract; an unruled packet and an asserted check are not the same
-    # weight of evidence, and we had only read the former.
-    #
-    # ⚠ **This is not py's `peer_hex` vs Base58 dual-form axis**, which is a
-    # different question (a content-hash hex form vs a peer-id form) and is
-    # untouched. The rule here is about the `hash_type` *inside* the Base58
-    # form. Note the function's own docstring above still calls the Base58
-    # branch an affordance *"typical for SHA-256-form peers"* — a rationale
-    # whose first half `.21` deletes, which is how this surface stayed
-    # unexamined.
+    # ⚠ The hex branch is tested BEFORE this and a hex-shaped value of the
+    # wrong width lands here only if it is also Base58-decodable — so the
+    # ordering below keeps §6.2's *"a partial prefix … or a hex string of any
+    # length other than"* clause answering `invalid_request`, which is what it
+    # names.
+    if is_hex_shaped:
+        return _PatternVerdict.INVALID_REQUEST
+    if not set(pattern) <= _BASE58_ALPHABET:
+        # A `/`, a `*`, an uppercase `O`/`I`, a space: never a Base58 attempt.
+        return _PatternVerdict.INVALID_REQUEST
     try:
         import base58
+
         raw = base58.b58decode(pattern)
     except Exception:
-        return False
+        return _PatternVerdict.INVALID_REQUEST
     if len(raw) < 3:
-        return False
-    key_type = raw[0]
-    hash_type = raw[1]
-    digest = raw[2:]
-    # Recognized key types: Ed25519 (0x01) for production; 0xFE
-    # test/synthetic for PIM-5 length-agnostic decoder vectors.
-    if key_type not in (0x01, 0xFE):
-        return False
-    # §1.5 (0.8.3.21) — ONE `hash_type` per `key_type`. A `peer_pattern` in
-    # the other form is not a peer-id, so it is not a valid pattern.
-    from entity_core.crypto.identity import canonical_hash_type
+        # §7.4 — *"if either varint is malformed, or digest is empty: return
+        # does-not-decode."* Nothing decoded as a peer-id, so no key-type fact.
+        return _PatternVerdict.INVALID_REQUEST
+    # It decodes as a `(key_type, hash_type, digest)` triple and
+    # `is_canonical_peer_id` has already refused it, so it is a peer-id in a
+    # form §1.5 does not admit — go's `sha256_form` cell, and *"or an
+    # unallocated key_type"*, which gets the same code because an unknown
+    # algorithm is precisely what `unsupported_key_type` says.
+    return _PatternVerdict.UNSUPPORTED_KEY_TYPE
 
-    if hash_type != canonical_hash_type(key_type):
-        return False
-    if hash_type == 0x00:
-        # identity-multihash: digest length is key-type-dependent.
-        if key_type == 0x01 and len(digest) != 32:
-            return False
-        # 0xFE test/synthetic: any digest length accepted (PIM-5).
-    elif hash_type == 0x01:
-        # SHA-256 fingerprint: always 32 bytes.
-        if len(digest) != 32:
-            return False
-    else:
-        return False
-    return True
+
+def _valid_peer_pattern(pattern: str) -> bool:
+    """§6.2 — is ``pattern`` one of the three forms? (the boolean view)
+
+    ONE derivation with :func:`classify_peer_pattern`, which is the function
+    `configure` calls: it needs the refusal **code**, and a second
+    correct-looking copy of the form rules is how this file's `peer_pattern`
+    surface drifted from §1.5 for a whole release line. Kept as a predicate
+    because callers that only ask *"is this a pattern"* read better for it.
+    """
+    return classify_peer_pattern(pattern) == _PatternVerdict.OK
 
 
 # ---------------------------------------------------------------------------
@@ -622,9 +703,14 @@ async def _handle_request(
     unmatchable = _reject_unmatchable_scope(grants)
     if unmatchable is not None:
         return unmatchable
-    noncanonical_peer = _reject_noncanonical_peers_scope(grants)
-    if noncanonical_peer is not None:
-        return noncanonical_peer
+    # §3.6 item 1 / P-2 (0.8.3.24) — readability BEFORE the subset bound
+    # below, so `403 scope_exceeds_authority` stays reserved for real excess.
+    # Subsumes the `.21` `peers`-only gate this call used to make: `peers` is
+    # now one dimension of `grant_readable`, and P-2 adds the code precedence
+    # (`unsupported_key_type` only when the `peers` value is the SOLE cause).
+    unreadable = _reject_unreadable_grants(grants, "mint")
+    if unreadable is not None:
+        return unreadable
 
     caller_cap = _caller_cap_data(ctx)
     if caller_cap is None:
@@ -733,9 +819,14 @@ async def _handle_delegate(
     unmatchable = _reject_unmatchable_scope(grants)
     if unmatchable is not None:
         return unmatchable
-    noncanonical_peer = _reject_noncanonical_peers_scope(grants)
-    if noncanonical_peer is not None:
-        return noncanonical_peer
+    # §3.6 item 1 / P-2 (0.8.3.24) — readability BEFORE the subset bound
+    # below, so `403 scope_exceeds_authority` stays reserved for real excess.
+    # Subsumes the `.21` `peers`-only gate this call used to make: `peers` is
+    # now one dimension of `grant_readable`, and P-2 adds the code precedence
+    # (`unsupported_key_type` only when the `peers` value is the SOLE cause).
+    unreadable = _reject_unreadable_grants(grants, "mint")
+    if unreadable is not None:
+        return unreadable
 
     data = _params_data(params)
     parent_hash = data.get("parent")
@@ -866,30 +957,63 @@ async def _handle_revoke(
 async def _handle_configure(
     params: dict[str, Any], ctx: HandlerContext,
 ) -> dict[str, Any]:
-    """V7 §6.2 (v7.64): write a policy entry at
-    ``system/capability/policy/{peer_pattern}``. ``peer_pattern`` is one
-    of — the canonical content_hash hex (format-relative width: 66 for
-    SHA-256, 98 for SHA-384), Base58 PeerID (pre-configuration affordance
-    per PROPOSAL-V7-POLICY-DUAL-FORM-PRE-CONFIGURATION), or the literal
-    segment ``default``. MUST reject any other shape with
-    ``400 invalid_peer_pattern``.
+    """§6.2: write a policy entry at ``system/capability/policy/{peer_pattern}``.
+
+    ``peer_pattern`` is one of §6.2's **three forms** — the canonical
+    identity-hash hex (**66 characters**: the identity entity is floor-authored
+    unconditionally, §4.5a item 1a), a canonical Base58 peer-id (the
+    pre-contact affordance, §6.2 / CAP-7), or the literal segment ``default``.
+
+    Two refusal codes, chosen by what the value turned out to be (P-8,
+    0.8.3.24) — `400 unsupported_key_type` when it decodes as a peer-id in a
+    form §1.5 does not admit, `400 invalid_request` when it is none of the
+    three forms. See :func:`classify_peer_pattern`.
+
+    Then §3.6 item 1: the `grants` must be readable, **before** any bound.
     """
     data = _params_data(params)
     peer_pattern = data.get("peer_pattern")
-    if not isinstance(peer_pattern, str) or not peer_pattern:
-        return _error(400, "invalid_peer_pattern",
-                      "configure requires `peer_pattern` (canonical identity "
-                      "hash hex, Base58 PeerID, or 'default')")
-    if not _valid_peer_pattern(peer_pattern):
-        return _error(400, "invalid_peer_pattern",
-                      "peer_pattern must be a canonical identity hash hex "
-                      "(format-relative width), a Base58 PeerID, or the "
-                      "literal 'default'")
+
+    # §6.2 / §1.5 P-8 (0.8.3.24) — the refusal CODE is chosen by what the value
+    # turned out to be, and `invalid_peer_pattern` is in no specification.
+    verdict = classify_peer_pattern(peer_pattern)
+    if verdict == _PatternVerdict.UNSUPPORTED_KEY_TYPE:
+        return _error(
+            400, "unsupported_key_type",
+            f"peer_pattern {peer_pattern!r} decodes as a peer-id in a form "
+            "§1.5 does not admit — §1.5 allocates exactly one `hash_type` per "
+            "`key_type` with one digest length, so the SHA-256 spelling of an "
+            "Ed25519 key (or an unallocated `key_type`) names no peer "
+            "(0.8.3.21, 0.8.3.24). The remedy is a different identity string, "
+            "which is why this is a key-type refusal and not a shape one.",
+        )
+    if verdict == _PatternVerdict.INVALID_REQUEST:
+        return _error(
+            400, "invalid_request",
+            "peer_pattern must be one of §6.2's three forms: the canonical "
+            f"identity-hash hex ({_POLICY_HEX_PATTERN_CHARS} characters — the "
+            "identity entity is floor-authored unconditionally, §4.5a item "
+            "1a), a canonical Base58 peer-id, or the literal 'default'. A "
+            "partial prefix, a value carrying a `/`, a wildcard, the empty "
+            "string and a hex string of another length are none of them, and "
+            "§6.2 defines no other code for these refusals (0.8.3.24).",
+        )
 
     grants = data.get("grants")
     if not isinstance(grants, list):
         return _error(400, "invalid_request",
                       "configure requires `grants` (array of grant entries)")
+
+    # §3.6 item 1 / P-2 (0.8.3.24) — **`configure` had no readability check at
+    # all.** go reports its own `configure` the same way, and keystone's §5
+    # found all five of their peers storing ill-typed grants
+    # (`ROUTING-2026-10-05-a` §3 item 4). The cost is specific: *"an unreadable
+    # stored policy is a ceiling every later mint is bounded by."* A policy
+    # entry is consulted at every authenticate-response (§6.9a.2), so an
+    # unreadable grant written here silently bounds the authority of every
+    # connection that matches the pattern — and nothing on the wire says so.
+    if (refusal := _reject_unreadable_grants(grants, "configure")) is not None:
+        return refusal
 
     entry_data: dict[str, Any] = {
         "peer_pattern": peer_pattern,

@@ -607,12 +607,19 @@ async def test_configure_rejects_legacy_wildcard(peer) -> None:
         CAPABILITY_HANDLER_PATTERN, "configure", {"data": entry}, ctx,
     )
     assert result["status"] == 400
-    assert result["result"]["data"]["code"] == "invalid_peer_pattern"
+    # P-8 (0.8.3.24): `*` is none of §6.2's three forms and does not decode as
+    # a peer-id, so `400 invalid_request`. The retired `invalid_peer_pattern`
+    # was a code in no specification — see `test_v764_policy_dual_form.py`.
+    assert result["result"]["data"]["code"] == "invalid_request"
 
 
 @pytest.mark.asyncio
 async def test_configure_rejects_partial_prefix(peer) -> None:
-    """Partial-prefix patterns are not valid (§6.2 baseline policy surface)."""
+    """Partial-prefix patterns are not valid (§6.2 baseline policy surface).
+
+    §6.2 names this input: *"a partial prefix … No other code is defined for
+    these refusals"* → `400 invalid_request` (P-8, 0.8.3.24).
+    """
     entry = {
         "peer_pattern": "00abc*",
         "grants": [],
@@ -622,7 +629,7 @@ async def test_configure_rejects_partial_prefix(peer) -> None:
         CAPABILITY_HANDLER_PATTERN, "configure", {"data": entry}, ctx,
     )
     assert result["status"] == 400
-    assert result["result"]["data"]["code"] == "invalid_peer_pattern"
+    assert result["result"]["data"]["code"] == "invalid_request"
 
 
 @pytest.mark.asyncio

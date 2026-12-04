@@ -13,7 +13,10 @@ import logging
 import struct
 from typing import Any
 
-from entity_core.conformance.strict import canonical_ecf_violation
+from entity_core.conformance.strict import (
+    canonical_ecf_violation,
+    nesting_depth_violation,
+)
 from entity_core.protocol.envelope import Envelope
 from entity_core.utils.ecf import (
     Hash,
@@ -133,6 +136,27 @@ class FrameTruncatedError(FramingError):
     status = 400
     code = "invalid_request"
     stream_synchronized = False
+
+
+class FrameTooDeepError(FramingError):
+    """The received frame nests past the declared bound (§4.10(d), 0.8.3.24).
+
+    **400** ``invalid_request``: *"the frame may be well-formed, but the
+    responder cannot act on it as a request"* (§4.7). §4.11 arm **(3a)**
+    governs its emission and adds the observable that makes the arm testable —
+    *"and a following request on the same peer succeeds"* — so the stream stays
+    synchronized and the close is not forced.
+
+    ``request_id`` is deliberately **absent**. §4.10(d): *"A `request_id` the
+    walk could reach only by passing the bound is not available, so the refusal
+    is then the best-effort uncorrelated frame."* Reaching for the id here
+    would mean performing the walk the bound exists to refuse, which is the
+    whole defect wearing the costume of good manners.
+    """
+
+    status = 400
+    code = "invalid_request"
+    stream_synchronized = True
 
 
 class NonCanonicalEcfError(FramingError):
@@ -628,12 +652,19 @@ async def recv_envelope(
             f"payload truncated: got {len(e.partial)} of {length} bytes",
         ) from e
 
+    # §4.10(d) (P-7, 0.8.3.24) — BEFORE `ecf_decode`, whose C decoder
+    # recurses, and before every other walk. See `enforce_receive_depth_bound`.
+    enforce_receive_depth_bound(payload)
+
     try:
         data = ecf_decode(payload)
     except Exception as e:
         logger.error("[wire] <- recv CBOR decode error: %s (payload %d bytes: %s...)",
                      e, len(payload), payload.hex()[:64])
-        raise FramingError(f"Invalid CBOR payload: {e}") from e
+        # §4.7's well-formedness line (P-6, 0.8.3.24): the decoder refuses a
+        # SUPERSET of "not well-formed", and the overflow is a
+        # `non_canonical_ecf` member. One derivation, all three ingresses.
+        raise classify_undecodable_frame(payload, str(e)) from e
 
     # Debug logging similar to Go/Rust peers
     if logger.isEnabledFor(logging.DEBUG):
@@ -680,6 +711,114 @@ def _correlation_id(data: Any) -> str | None:
         return None
     candidate = root_data.get("request_id")
     return candidate if isinstance(candidate, str) else None
+
+
+def enforce_receive_depth_bound(payload: bytes) -> None:
+    """§4.10(d) `[MUST]` (0.8.3.24) — the bound, **before the first walk**.
+
+    *"A peer MUST enforce a finite, declared bound on the nesting depth of a
+    received frame, and MUST enforce it at or before every walk of the received
+    bytes — the decode, the canonical-form check (§1.11, `ENTITY-CBOR-ENCODING`
+    §9.2), and any other — so that no walk's cost or stack depth is chosen by
+    the sender."*
+
+    ⭐ **"At or before EVERY walk" is satisfied by running first, and that is
+    the only way to satisfy it that survives the next walk being added.** This
+    peer walks a received frame at least four times — `cbor2`'s decoder (which
+    recurses, in C), `canonical_ecf_violation`, `contains_cbor_tag` (which
+    recurses over the decoded object), and `_attach_raw_entity_data` — and a
+    per-walk bound would have to be argued for again at each. One gate ahead of
+    all of them is a property of the boundary rather than of any walker.
+
+    ⛔ **The provenance lesson this generalizes was paid for in full at
+    0.8.3.23.** Moving a *recursive* byte validator onto the receive path put
+    caller-chosen nesting depth on the interpreter stack: ~20 KB on the wire
+    raised `RecursionError`, which propagated **past** the §4.11 refusal path
+    and killed the connection with no coded frame — a remote DoS introduced by
+    the fix for a different remote DoS. The rewrite made that one walker
+    iterative. §4.10(d) is the rule that stops the next walker having to
+    re-learn it, and this function is where it binds.
+
+    Raises :class:`FrameTooDeepError`; returns ``None`` when the frame is
+    within the bound or is malformed in a way the decoder owns.
+    """
+    violation = nesting_depth_violation(payload)
+    if violation is not None:
+        raise FrameTooDeepError(violation)
+
+
+def _best_effort_correlation_id(payload: bytes) -> str | None:
+    """The `request_id` of a frame the STRICT decoder refused, or ``None``.
+
+    §4.11 / §5.2a ask for a refusal *"correlated by `request_id` where
+    available, and otherwise best-effort"*. For a frame that is well-formed
+    CBOR and merely not canonical, the id **is** available — it is sitting in
+    the bytes — and the only reason the strict decoder cannot hand it over is
+    the defect somewhere else in the frame.
+
+    ⚠ **This is a lenient decode used for ONE purpose and it admits nothing.**
+    Its result never becomes an `Envelope`, is never hashed and never reaches a
+    handler; the caller has already decided to refuse. `cbor2`'s C decoder
+    ignores ``str_errors``, so the pure-Python decoder is used explicitly.
+
+    The alternative is the failure 0.8.3.23 taught this file: a correct refusal
+    the caller cannot receive, which it experiences as a `TimeoutError` and
+    §4.11 counts as a drop.
+    """
+    try:
+        from cbor2 import _decoder as _py_decoder
+
+        return _correlation_id(_py_decoder.loads(payload, str_errors="replace"))
+    except Exception:
+        return None
+
+
+def classify_undecodable_frame(payload: bytes, reason: str) -> FramingError:
+    """The §4.11 refusal a frame the decoder rejected actually owes.
+
+    ⭐ **P-6 (0.8.3.24) — `cbor2` is not the authority on the partition, only
+    on one side of it.** §4.7:
+
+        *"'Decodes' is RFC 8949 §3 well-formedness. Bytes that are not
+        well-formed — truncated (including after a tag head), a reserved
+        additional-information value (28–30), a two-byte simple value below 32
+        — are `invalid_request`. Bytes that are well-formed and not ECF are
+        `non_canonical_ecf`: a tag, an indefinite length, a non-minimal head, a
+        non-shortest float, a non-canonical NaN, keys out of order, duplicate
+        keys, **invalid UTF-8 in a text string**, `undefined`, and any
+        unassigned simple value."*
+
+    ⛔ **`cbor2` refuses a superset of "not well-formed", and the overflow is
+    exactly a `non_canonical_ecf` member.** Invalid UTF-8 is a §5.3.2
+    *validity* failure, not a §3 well-formedness one — the heads and lengths
+    are all correct — but a strict decoder raises on it, so the frame arrived
+    at the boundary as *"does not decode"* and took arm (a1):
+    `400 invalid_request`, i.e. *"your bytes are truncated"* about bytes that
+    were not. That was go's `merge_p6_invalid_utf8_refused` red at this seat,
+    and rust's.
+
+    So the decoder's verdict is **re-adjudicated by the walker**, which answers
+    the canonical-form question on the raw bytes and is silent on
+    well-formedness. Walker says *non-canonical* → `NonCanonicalEcfError`;
+    walker is silent → the decoder was right and it is `FramingError`.
+
+    ⚠ **The walker could not be consulted before 0.8.3.24 even though it
+    existed**, because it was reached only from `admit_decoded_frame`, which
+    takes an already-decoded frame. A validator positioned after the decode
+    cannot correct the decode. One more instance of the standing *"the rule was
+    not un-implemented, it was unreached"* class — the fourth or fifth in this
+    file alone.
+    """
+    violation = canonical_ecf_violation(payload)
+    if violation is not None:
+        return NonCanonicalEcfError(
+            f"frame is well-formed CBOR and is not canonical ECF: {violation} "
+            "(ENTITY-CBOR-ENCODING §9.2 / ENTITY-CORE-PROTOCOL §1.11, §4.7's "
+            "well-formedness line, 0.8.3.24) — re-encode canonically. The "
+            f"strict decoder reported: {reason}",
+            request_id=_best_effort_correlation_id(payload),
+        )
+    return FramingError(f"Invalid CBOR payload: {reason}")
 
 
 def admit_decoded_frame(

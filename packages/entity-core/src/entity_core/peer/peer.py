@@ -228,7 +228,49 @@ def _pre_establishment_refusal(
     is the same fix applied before the divergence rather than after it.
     """
     if uri and local_peer_id:
-        from entity_core.capability.checking import extract_peer
+        from entity_core.capability.checking import canonicalize, extract_peer
+        from entity_core.utils.path import validate_absolute_path
+
+        # ⭐ **P-5 (0.8.3.24) — the PATH arm comes FIRST, and it is a third arm
+        # rather than a relabelling.** §4.7's refusal order, drawn explicitly at
+        # `.24` under *"Connection not established?"*:
+        #
+        #     +- path fails validate_absolute_path (§5.4) → 400 invalid_path
+        #     +- foreign namespace (§1.4)                → 400 invalid_request
+        #     +- otherwise                               → 401 authentication_failed
+        #
+        # ⛔ **The order is the whole fix, because the two lower arms both
+        # SWALLOW this input.** A first segment that is not a peer-id, and a
+        # peer segment in a form §1.5 does not admit, each `extract_peer` to
+        # something that is not `local_peer_id` — so the foreign-namespace arm
+        # fired and answered `400 invalid_request`. That is a claim about the
+        # *address* (*"this frame is not a request to me"*) made about a path
+        # that names no peer at all, and it sends the caller to fix their
+        # routing when what is wrong is their syntax. go measured exactly this
+        # at this seat on both of its rows
+        # (`execute_{noncanonical_peer,non_peer}_segment_before_established_invalid_path`,
+        # `ROUTING-2026-10-05-a` §2).
+        #
+        # ⚠ §4.7's own note says this is *"drawn here 0.8.3.24; not a new
+        # rule"* — the established branch has owed `invalid_path` since
+        # 0.8.2.20, and the pre-establishment branch simply never had the step.
+        # The rule was not un-implemented, it was **unreached on one arm**:
+        # whichever path check the established branch runs, a frame refused
+        # before the handshake never gets there.
+        canonical = canonicalize(uri, local_peer_id)
+        if validate_absolute_path(canonical) is not None:
+            return ExecuteResponse.bad_request(
+                request_id=request_id,
+                message=(
+                    f"EXECUTE uri {uri!r} canonicalizes to {canonical!r}, "
+                    "which fails validate_absolute_path (§5.4) — it names no "
+                    "peer, so there is no address to route it to and no "
+                    "authentication state that would change the answer. The "
+                    "address is evaluated before authentication (§4.7, "
+                    "0.8.3.24)."
+                ),
+                code="invalid_path",
+            )
 
         target_peer = extract_peer(uri, local_peer_id)
         if target_peer != local_peer_id:

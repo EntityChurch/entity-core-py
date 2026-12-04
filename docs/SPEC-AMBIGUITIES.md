@@ -11,10 +11,166 @@ commit that adopted it.
 
 ---
 
+## SA-PY-71 — the mis-keyed-RESOLVED-`included` check cannot select a resolved entry, so it is a coin against mechanism (b)
+
+**Status:** 🟡 **Open — filed 2026-10-05. A harness finding against
+`entity-core-go`'s `preadmission_refusal.preadmission_miskeyed_included_refused`, plus the
+one-sentence §1.8 note arch still owes.** Measured, not argued: **2 FAIL / 3 PASS in five
+consecutive runs against an unchanged py peer** (`validate-peer -category
+preadmission_refusal`).
+
+**Sections:** `ENTITY-CORE-PROTOCOL` §1.8 item 1 (the two conformant `included` mechanisms),
+§5.2a (no uniform verdict required for an unreferenced mis-keyed entry), §5.8 (the chain rides
+in `included`)
+
+**The ask, in one sentence:** the check selects its forgery target as the **minimum hash bytes**
+over the *prober's own* `included` map, and go's client appends **everything** from the
+authenticate response — a superset of what a mechanism-(b) peer resolves — so the selected entry
+is sometimes one the target never looks up, which is precisely the **unreferenced** case §5.2a
+exempts; the check's own comment says it targets a resolved entry *"on purpose"*, and min-hash
+selection cannot deliver that.
+
+### ⛔ Why this is a cohort-record problem and not a nit
+
+go measured this seat on 10-03 and reported `FAIL (status=200)`. It measured the same seat on
+10-05 and reported *"your §1.8 mis-keyed-`included` 200 from 10-03 is now a PASS. **Whatever you
+landed closed it.**"* **Nothing was landed for it.** Two draws of one die, entered into the
+cohort record as a before and an after — and the second draw closed a row nobody then
+re-examined.
+
+### What py actually does, driven against EVERY entry
+
+`tests/integration/test_miskeyed_resolved_included_census_1_8.py` replaces the die roll with a
+census. Substituting a well-formed `test/x` for each entry of py's own authenticated envelope:
+
+| # | type | status | reason |
+|---|---|---|---|
+| 0 | `system/peer` | 401 | Identity entity not found in included |
+| 1 | `system/signature` | 401 | Signature for execute not found in included |
+| 2 | `system/capability/token` | 403 | Capability entity not found in included |
+| 3 | `system/signature` | 403 | chain invalid: Signature for capability (depth 0) |
+| 4 | `system/peer` | 403 | chain invalid: Granter identity (depth 0) |
+
+**Every resolved entry refuses.** The first hypothesis — that the genuine entry is recovered
+from the content store, so some entries admit — is **refuted** by that table; there is no store
+fallback on this path. So the `200` cannot come from an entry py resolves.
+
+The remaining explanation is the prober's envelope, and it reproduces: appending one genuinely
+unreferenced entry and substituting *it* yields `200`, which is conformant.
+
+### The mechanism, stated as a general hazard
+
+An `included` entry's "resolvedness" is a property of the **target's** verification graph, not
+of the prober's envelope. A prober that selects by hash is selecting blind to the only fact that
+matters. This is the standing *"a probe family's blind spot is the seat the prober sits in"* law
+in a new shape — the blind spot here is the prober's **own** `included` set, which it controls
+and does not inspect.
+
+### What we want
+
+1. **To go, a harness fix:** select the target by **logical role** — the granter identity or the
+   capability signature, which the chain walk provably resolves — or drive **every** entry and
+   require that at least one refuses. Either makes the check deterministic against both
+   mechanisms.
+2. **To arch, the owed sentence:** §1.8's note for the unreferenced case (go's
+   `ROUTING-2026-09-16-a` records it as still owed) should say explicitly that *resolvedness is
+   assessed at the receiving peer*, so a check set cannot assert it from the sender's side.
+
+**Not claimed:** that py is insecure here. Under (b) authority resolves by validated
+`content_hash` and never by position, so a substituted entity is only ever *unreachable* — and
+that is measured too: a substituted capability granting `/*/*` on every dimension does not
+authorize a foreign-namespace write.
+
+---
+
+## SA-PY-70 — §6.2 sizes the policy `peer_pattern` hex to the ACTIVE format; §4.5a item 1a pins it to the FLOOR
+
+**Status:** 🟡 **Open — filed 2026-10-05. `entity-core-go` reached the same reading
+independently and routed it to `entity-system-architecture` tagged *unsure* (its
+`ROUTING-2026-10-05-a` §3 item 8, `U-2`, *"tell us if yours differs"*). We concur with go, and
+this entry is py's input to that ask.** On a SHA-256 home the two readings agree on every
+input, so nothing in the cohort can currently measure the divergence.
+
+**Sections:** `ENTITY-CORE-PROTOCOL` §6.2 (`configure`'s three `peer_pattern` forms, 0.8.3.24)
+vs §4.5a **item 1a** (the identity entity is floor-authored unconditionally, v7.77), §1.2
+(peer home format) and §6.9a (`policy/{self_identity_hash_hex}`)
+
+**The ask, in one sentence:** §6.2's refusal clause sizes the hex `peer_pattern` to *"the active
+`content_hash_format`'s"* width, but a `peer_pattern` is an **identity** hash and §4.5a item 1a
+authors identity entities *"under ECFv1-SHA-256 (`0x00`) **unconditionally** — on every
+connection, whatever the active format, and whatever the peer's home format"* — so the width is
+always **66 characters** and §6.2's clause is wrong on a non-floor home rather than merely
+imprecise.
+
+### Why the two cannot both be right
+
+§6.2 (0.8.3.24): *"`configure` MUST refuse a `peer_pattern` that is none of the three forms
+`400 invalid_request` — a partial prefix, a value carrying a `/`, the empty string, or **a hex
+string of any length other than the active `content_hash_format`'s** (§4.5a keeps one per peer,
+so an entry of another length could never match)."*
+
+§4.5a item 1a: *"The identity entity a peer presents (§4.6's `peer_entity`) is authored under
+**ECFv1-SHA-256 (`0x00`) unconditionally** … This is the single exception to §1.2's 'a peer's
+persistent state is uniformly its home format'."* §1.2 names the same exception; §577 adds
+*"the authored form and the floor-derived form are **the same bytes on every connection**"*.
+
+And §6.9a stores the entry at `system/capability/policy/{self_identity_hash_hex}` — the hex of
+that identity hash. So on a SHA-384 home:
+
+- **item 1a's reading:** the identity hash is 33 bytes of floor hash → the pattern is 66 hex.
+- **§6.2's reading:** the active format is SHA-384 → the pattern is 98 hex.
+
+Item 1a is a named exception stated three times in normative text and §6.2's clause is a
+parenthetical justification attached to a refusal list, so item 1a governs — but the clause as
+written is a `[MUST]` about which inputs to refuse, and a peer that follows it on a SHA-384 home
+refuses the only pattern that can ever match.
+
+### ⛔ py's previous behaviour was wrong under BOTH readings
+
+`_valid_peer_pattern` accepted **any** lowercase hex that decoded to a structurally valid
+`content_hash` — any supported format byte with a matching digest width. So on a SHA-256 home it
+accepted 98-hex SHA-384 patterns, where §6.2 wants only the active width (66) and item 1a wants
+only the floor's (66). The old rationale is recorded in the retired test and was the premise
+item 1a deletes: *"a SHA-384 home peer's canonical peer hash is 98 hex, so a hardcoded 66 would
+reject it."* That peer's identity entity is at the floor too.
+
+### What we did
+
+`classify_peer_pattern` accepts exactly 66 characters of valid floor-format content hash, and
+refuses every other hex width `400 invalid_request` per §6.2's own clause with the length fixed
+by item 1a. Held in `tests/integration/test_v764_policy_dual_form.py::
+test_the_hex_peer_pattern_width_is_the_FLOORS_not_the_active_formats`, which states the
+contradiction in the docstring so the next session does not re-derive it.
+
+**What we want ruled:** either §6.2's width clause is corrected to name the floor (and cite item
+1a), or item 1a is scoped so that the policy surface really does follow the active format — in
+which case the `{peer_id_hex}` path segment and `signature.signer` need the same treatment and
+item 1a's *"one value instead of two that coincide"* argument needs revisiting. The first is
+almost certainly intended; the point of filing is that a `[MUST]` refusal list disagreeing with
+a named exception is a cross-peer-observable divergence on a non-floor home, and nobody in the
+cohort runs one by default.
+
+---
+
 ## SA-PY-69 — §5.4's `.21` path arm, read literally, makes §1.4's universal address space unaddressable
 
-**Status:** 🟡 **Open — found by the cohort gate, 2026-10-02. py implements the narrow reading;
-8 of the 15 validator failures came from the wide one.**
+**Status:** ✅ **CLOSED — ruled in py's shape at `0.8.3.24`, adopted at `9b7ca88`.** The fold
+names the predicate we had implemented and goes one notch wider than our reading: the guard
+fires where the `key_type` **has a declared form** in §1.5's canonical-form table
+(`has_declared_form`), and *"a `key_type` with no declared form is left addressable, because the
+universal address space addresses identities this peer cannot verify (§1.4)"* — the exact
+sentence this entry asked for. The widening is that §1.5's table declares **eleven** codes
+including the Reserved `0x03`–`0x0A`, where our narrow reading keyed on the three this peer can
+sign with, so every non-canonical spelling under `0x03`–`0x0A` had stayed addressable.
+`entity-core-go` found the identical gap in its own guard and routed it as item 5 of what
+building `.24` taught it. `0.8.3.24` also adds the digest-**length** half (`in_declared_form`),
+which neither seat had. Left in place rather than deleted because the entry records a reading
+the pseudocode still admits if read without the new predicate.
+
+*(Original filing below, unchanged.)*
+
+**Status when filed:** 🟡 **Open — found by the cohort gate, 2026-10-02. py implements the
+narrow reading; 8 of the 15 validator failures came from the wide one.**
 
 **Sections:** `ENTITY-CORE-PROTOCOL` §5.4 `validate_absolute_path` (0.8.3.21 arm) vs §1.4
 (universal address space) and §1.5 (one form per `key_type`)

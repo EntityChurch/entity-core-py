@@ -97,6 +97,61 @@ CANONICAL_HASH_TYPE_FOR_KEY_TYPE: dict[int, int] = {
     KEY_TYPE_TEST_SYNTHETIC: HASH_TYPE_SHA256,  # (0xFE, 0x01) — SHA-256-form (size-forced)
 }
 
+#: §1.5's **canonical-form table**, entire — ``key_type -> (hash_type, digest
+#: length in bytes)`` (0.8.3.24).
+#:
+#: ⛔ **This is a fact about the PROTOCOL VERSION, not about which algorithms
+#: this peer can sign or verify**, and conflating the two is the defect
+#: 0.8.3.24 names. §1.5: *"`has_declared_form` is true exactly for the codes in
+#: §1.5's canonical-form table of the protocol version implemented — reserved
+#: codes included, since the table fixes their form in advance."*
+#:
+#: ``CANONICAL_HASH_TYPE_FOR_KEY_TYPE`` above is the **implementable** set (three
+#: rows); this is the **declared** set (eleven). The two were one table until
+#: 0.8.3.24, and the §5.4 path guard read the short one — so a non-canonical
+#: spelling under `0x03`–`0x0A` had no declared form to depart from and stayed
+#: addressable. `entity-core-go` found the identical gap in its own guard and
+#: routed it (`ROUTING-2026-10-05-a` §3 item 5).
+#:
+#: The digest length is what the row's `hash_type` fixes (§1.5, 0.8.3.24): the
+#: **public-key size** for identity-multihash (`0x00`), and **32 bytes** for
+#: SHA-256-form (`0x01`) whatever the key's own size. So Ed448 declares 32 and
+#: not 57 — its raw key is 57 B, which is exactly why the table forces it to
+#: the hash form.
+DECLARED_FORM_FOR_KEY_TYPE: dict[int, tuple[int, int]] = {
+    0x01: (HASH_TYPE_IDENTITY, 32),  # Ed25519            — pubkey 32 B
+    0x02: (HASH_TYPE_SHA256, 32),    # Ed448              — pubkey 57 B, hashed
+    0x03: (HASH_TYPE_SHA256, 32),    # ML-DSA-65          — pubkey 1952 B, hashed
+    0x04: (HASH_TYPE_IDENTITY, 32),  # SLH-DSA-SHA2-128s  — pubkey 32 B
+    0x05: (HASH_TYPE_SHA256, 32),    # ML-DSA-44          — pubkey 1312 B, hashed
+    0x06: (HASH_TYPE_SHA256, 32),    # ML-DSA-87          — pubkey 2592 B, hashed
+    0x07: (HASH_TYPE_SHA256, 32),    # FALCON-512         — pubkey 897 B, hashed
+    0x08: (HASH_TYPE_SHA256, 32),    # SLH-DSA-SHA2-192s  — pubkey 48 B, hashed
+    0x09: (HASH_TYPE_IDENTITY, 33),  # secp256k1          — compressed pubkey 33 B
+    0x0A: (HASH_TYPE_IDENTITY, 33),  # P-256 (secp256r1)  — compressed pubkey 33 B
+    0xFE: (HASH_TYPE_SHA256, 32),    # experimental-test  — synthetic pubkey 64 B, hashed
+}
+
+#: §1.5's seed table, restricted to **ALLOCATED** codes — *"listed in §1.5's
+#: seed table with a status other than Reserved, so experimental codes, `0xFE`
+#: included, are allocated; a peer that does not implement one still refuses
+#: it"* (0.8.3.24).
+#:
+#: ⚠ **Allocated and declared-form are different questions and they gate
+#: different rules.** `is_canonical_peer_id` needs *allocated* — an unallocated
+#: `key_type` names no peer at all. The §5.4 path guard needs *declared form* —
+#: a code whose form the table fixes is refused when spelled wrong, and one
+#: with no declared form is left addressable, because §1.4's universal address
+#: space addresses identities this peer cannot verify. `0x04`–`0x0A` are
+#: Reserved: they have a declared form and are not allocated, which is the pair
+#: that makes the two sets observably different.
+ALLOCATED_KEY_TYPES: frozenset[int] = frozenset({
+    0x01,  # Ed25519           — Production
+    0x02,  # Ed448             — Validated
+    0x03,  # ML-DSA-65         — Allocated (cross-impl validation deferred)
+    0xFE,  # experimental-test — Experimental
+})
+
 # V7 v7.67 §3.3 — entity-data `system/peer.data.key_type` field is a
 # primitive/string. This table maps the canonical lowercase ASCII name to
 # the binary wire-format prefix byte. Allocated entries (per v7.67 §3.3):
@@ -171,6 +226,60 @@ def canonical_hash_type(key_type: int) -> int | None:
     return CANONICAL_HASH_TYPE_FOR_KEY_TYPE.get(key_type)
 
 
+def has_declared_form(key_type: int) -> bool:
+    """§1.5 `has_declared_form` — does §1.5's table fix a form for this code?
+
+    *"True exactly for the codes in §1.5's canonical-form table of the protocol
+    version implemented — reserved codes included, since the table fixes their
+    form in advance. A fact about the protocol version, not about which
+    algorithms this peer can sign or verify."* (0.8.3.24)
+
+    This is the **§5.4 path guard's** predicate, and it is deliberately wider
+    than :data:`CANONICAL_HASH_TYPE_FOR_KEY_TYPE`. A guard keyed on the key
+    types this peer implements leaves a non-canonical spelling under
+    `0x03`–`0x0A` addressable — the gap `entity-core-go` found in its own guard
+    and routed in `ROUTING-2026-10-05-a` §3 item 5.
+    """
+    return key_type in DECLARED_FORM_FOR_KEY_TYPE
+
+
+def declared_digest_length(key_type: int) -> int | None:
+    """The digest length §1.5's table fixes for ``key_type``, or ``None``.
+
+    *"The public-key size for identity-multihash (`0x00`), 32 bytes for
+    SHA-256-form (`0x01`)."* (0.8.3.24) ``None`` for a code the table does not
+    list.
+    """
+    row = DECLARED_FORM_FOR_KEY_TYPE.get(key_type)
+    return None if row is None else row[1]
+
+
+def in_declared_form(key_type: int, hash_type: int, digest: bytes) -> bool:
+    """§1.5 / §5.2 `in_declared_form` — the one form §1.5 declares (0.8.3.24).
+
+    *"The one form §1.5's canonical-form table declares for `key_type`: its
+    canonical `hash_type`, and the digest length that `hash_type` fixes. A
+    digest of any other length names no key."*
+
+    .. rubric:: ⛔ The LENGTH half is new at 0.8.3.24 and it was a real hole
+
+    `0.8.3.21` made the `hash_type` the whole question, so a value carrying the
+    **right** `hash_type` and a digest of any length it liked was a peer-id
+    here: a 1-byte or 200-byte "Ed25519 identity-form" digest decoded, passed
+    the form check, and was then compared by byte equality against real
+    peer-ids — matching nothing, which is fail-closed at the matcher and
+    fail-**open** through an `exclude`, since an exclude that matches nothing
+    carves out nothing. That is the same mechanism `.21` closed on the
+    `hash_type` axis, surviving on the axis `.21` did not name. This is go's
+    **U-1**, and the table is the fix (`DECLARED_FORM_FOR_KEY_TYPE`).
+    """
+    row = DECLARED_FORM_FOR_KEY_TYPE.get(key_type)
+    if row is None:
+        return False
+    declared_hash_type, declared_length = row
+    return hash_type == declared_hash_type and len(digest) == declared_length
+
+
 def is_canonical_peer_id(peer_id: str) -> bool:
     """§1.5 / §5.2 `is_canonical_peer_id` — is this string a peer-id at all?
 
@@ -198,6 +307,20 @@ def is_canonical_peer_id(peer_id: str) -> bool:
     What remains is this predicate and byte equality. Each identity has
     exactly one peer-id string, so equal identities are equal strings and **no
     comparison needs a public key**.
+
+    .. rubric:: 0.8.3.24 split the question in two, and the split is the fix
+
+    §5.2's pseudocode is now ``if p does not decode, or key_type is not
+    allocated: return false`` then ``return in_declared_form(...)``:
+
+    * **allocated** (:data:`ALLOCATED_KEY_TYPES`) — §1.5's seed table with a
+      status other than Reserved. `0xFE` is allocated; `0x04`–`0x0A` are not.
+    * **in declared form** (:func:`in_declared_form`) — the canonical
+      `hash_type` **and** the digest length that `hash_type` fixes.
+
+    The predicate read ``canonical_hash_type(key_type) is not None``, which
+    conflated *allocated* with *this peer implements it* (the three-row table)
+    and checked no length at all.
     """
     try:
         key_type, hash_type, digest = decode_peer_id(peer_id)
@@ -208,8 +331,9 @@ def is_canonical_peer_id(peer_id: str) -> bool:
         # does-not-decode". `decode_peer_id` is length-agnostic (PIM-5) and
         # answers the empty digest structurally rather than by raising.
         return False
-    canonical = canonical_hash_type(key_type)
-    return canonical is not None and canonical == hash_type
+    if key_type not in ALLOCATED_KEY_TYPES:
+        return False
+    return in_declared_form(key_type, hash_type, digest)
 
 
 def validate_supported_hash_type(hash_type: int, key_type: int) -> None:

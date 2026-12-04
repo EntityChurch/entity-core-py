@@ -161,8 +161,11 @@ class TestTheEvaluationLayer:
     def test_matches_scope_the_widest_site(self, bad):
         """Site 1 — reached by **every dimension of every grant**, so it is
         the widest of the arms."""
+        # §5.2's path-scope frame is a required argument since 0.8.3.24:
+        # `matches_scope` canonicalizes both sides, and a frame-less call was
+        # the `handlers` fail-open.
         assert matches_scope({"include": ["*"], "exclude": [bad]},
-                             f"/{PEER}/secret") is False
+                             f"/{PEER}/secret", PEER) is False
 
     def test_the_include_side_is_UNCHANGED(self):
         """The direction that was already fail-closed stays fail-closed, and

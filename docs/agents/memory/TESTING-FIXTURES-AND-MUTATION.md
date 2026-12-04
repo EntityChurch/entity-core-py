@@ -10,6 +10,54 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A CHECK THAT FLIPS RUN TO RUN WILL BE READ AS A CODE CHANGE, AND THE COHORT RECORD KEEPS
+  THE SECOND DRAW.**
+  *2026-10-05, `SA-PY-71`. Enforcement point:
+  `tests/integration/test_miskeyed_resolved_included_census_1_8.py`.*
+  go's `preadmission_miskeyed_included_refused` reported `FAIL (status=200)` against this seat on
+  10-03 and, on 10-05, *"now a PASS. **Whatever you landed closed it.**"* **Nothing was landed
+  for it.** Driving the category alone five times against an **unchanged** peer: **2 FAIL, 3
+  PASS.** Two draws of one die, entered as a before and an after — and the second closed a row
+  nobody re-examined.
+  ⭐ **The remedy that generalizes: when a counterpart reports a row FIXED and you did not fix
+  it, re-run the row N times before accepting the credit.** A congratulatory result is exactly
+  the one nobody audits. Same for the inverse — we have twice accepted a red that was a timing
+  artifact.
+  ⭐ **And root-cause by CENSUS, not by theory.** The first hypothesis here (a content-store
+  fallback admitting some entries) was plausible, explained the symptom, and was **wrong**;
+  driving the forgery against *every* entry in turn refuted it in one run and produced the real
+  mechanism. A census is cheap, it is the permanent check, and it leaves a table the next
+  session reads instead of a coin.
+
+- ⛔ **"RESOLVEDNESS" IS A PROPERTY OF THE RECEIVER'S GRAPH, SO A PROBER CANNOT SELECT FOR IT.**
+  *2026-10-05, `SA-PY-71`.*
+  go's check targets *"a RESOLVED included entry … NOT an unreferenced one"* and selects it as
+  `min(hash bytes)` over the **prober's own** `included` map — which its client fills with
+  *everything* from the authenticate response, a superset of what a mechanism-(b) peer consults.
+  So the pick sometimes lands on an entry the target never resolves, which is the
+  **unreferenced** case §1.8 item 1 / §5.2a already exempt. **The property asserted belongs to
+  the target; the set selected from belongs to the prober, and they coincide only
+  peer-to-peer.**
+  This is *"a probe family's blind spot is the seat the prober sits in"* in a new shape: the
+  blind spot is the prober's **own** envelope, which it controls and does not inspect. ⚠ **When
+  writing a probe, ask which side owns each fact in its selection criterion.**
+
+- ⛔ **A FIXTURE ONLY ONE OF TWO SIBLING GATES CAN SEE IS ONE THE MIGRATION CANNOT FIND.**
+  *2026-10-05, `0.8.3.24`.*
+  `.21`'s placeholder-peer-id migration fixed 26 tests and left two —
+  `test_id_scope_in_the_delegation_path.py`'s `LOCAL` and `OTHER`. Not carelessness: the only
+  gate reading `peers` for readability then was `grant_allows_peer`, on the **dispatch** path,
+  and that file drives `grant_subset` on the **delegation** path. They broke the moment `.24`
+  made `grant_readable` a precondition of both. ⚠ **So a fixture sweep is scoped by the set of
+  gates that exist when you run it** — when a predicate reaches a second site, re-run the sweep
+  rather than assuming the first one was complete.
+  Same shape, different surface, the same day: `test_pre_establishment_execute_ce1.py`'s three
+  *foreign-namespace* rows addressed `entity://someone-elses-peer-id/…`, which **is not a
+  peer-id** — too short for §5.4's 46-character floor, and hyphens are outside Base58. They
+  reached the foreign arm only because the path arm did not exist yet. ⭐ **Two answers for
+  three inputs reads identically to two answers for two inputs**, so the discriminator row
+  passed while an arm was missing; it is now three-wide.
+
 - ⛔⭐ **MINTING A FIXTURE TO MAKE A TEST PASS CAN HIDE THE DEFECT THE TEST WAS ABOUT.**
   *2026-10-02. The most expensive lesson of the `.23` build.*
   `test_dispatch_foreign_namespace_pd1.py::test_a_foreign_handler_uri_is_refused_400_invalid_request`

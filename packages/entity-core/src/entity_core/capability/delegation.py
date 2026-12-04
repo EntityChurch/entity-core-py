@@ -1199,7 +1199,31 @@ def grant_subset(
     Returns:
         True if child is a proper subset of parent.
     """
-    from entity_core.capability.checking import canonicalize, matches_pattern
+    from entity_core.capability.checking import (
+        canonicalize,
+        grant_readable,
+        matches_pattern,
+    )
+
+    # §5.6 `grant_subset` `[MUST]` (0.8.3.24) — readability is **PER GRANT
+    # PAIR**, and it is the first thing checked:
+    #
+    #   *"An unreadable child grant is covered by nothing, so its link fails;
+    #   an unreadable parent grant covers nothing, but a readable sibling
+    #   parent grant may still cover the child — the dispatch rule, applied
+    #   unchanged (§3.6)."*
+    #
+    # ⭐ **This is go's G-5, and the asymmetry is the whole point.** Refusing
+    # the whole token on one ill-typed scope is fail-closed and still wrong: it
+    # voids a readable sibling parent grant that really does cover the child.
+    # go had exactly that — its decoder rejected the entire capability — and
+    # reports that a seat which keeps it will fail `C-11`'s *"readable sibling
+    # still covers the child"* arm (`ROUTING-2026-10-05-a` §3 item 2). Putting
+    # the predicate **here**, at the pair, rather than in a validation pass
+    # over the token, is what makes the sibling survive: `grant_covered_by`
+    # loops the parents and only this pair returns False.
+    if not grant_readable(child_grant) or not grant_readable(parent_grant):
+        return False
 
     if child_granter_peer_id is None:
         child_granter_peer_id = local_peer_id

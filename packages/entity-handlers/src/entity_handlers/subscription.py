@@ -554,6 +554,7 @@ async def _handle_subscribe(
         token_entity,
         request.deliver_to.uri,
         request.deliver_to.operation,
+        ctx.local_peer_id,
     )
     if not token_valid:
         return _error_response(
@@ -701,6 +702,7 @@ def _validate_deliver_token(
     token_entity: Entity,
     deliver_uri: str,
     deliver_operation: str,
+    local_peer_id: str,
 ) -> bool:
     """Validate that a delivery token grants access to an inbox URI.
 
@@ -712,6 +714,11 @@ def _validate_deliver_token(
         token_entity: The capability token entity.
         deliver_uri: The inbox URI to validate.
         deliver_operation: The operation to validate (receive/notify).
+        local_peer_id: §5.2's canonicalization frame for the two **path-scope**
+            dimensions. Required rather than defaulted (0.8.3.24): `handlers`
+            and `resources` canonicalize both sides, and a frame-less call
+            compares a peer-relative pattern against an absolute one, where an
+            `exclude` carves out nothing.
 
     Returns:
         True if token grants access, False otherwise.
@@ -730,12 +737,12 @@ def _validate_deliver_token(
             grant = Grant.from_dict(grant_data)
 
             # Check handler scope — must cover system/inbox.
-            if not matches_scope(grant.handlers, "system/inbox"):
+            if not matches_scope(grant.handlers, "system/inbox", local_peer_id):
                 continue
 
             # Check resource scope — uses spec §5.4 pattern matching
             # which handles entity:// normalization, wildcards, subtree matching.
-            if not matches_scope(grant.resources, deliver_uri):
+            if not matches_scope(grant.resources, deliver_uri, local_peer_id):
                 continue
 
             # Check operation scope. `operations` is an ID-SCOPE dimension

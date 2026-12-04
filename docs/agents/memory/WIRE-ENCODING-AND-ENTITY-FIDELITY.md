@@ -10,6 +10,62 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⭐⭐ **`cbor2` REFUSES A SUPERSET OF "NOT WELL-FORMED", AND THE OVERFLOW IS A
+  `non_canonical_ecf` MEMBER.**
+  *2026-10-05, `0.8.3.24` P-6. Enforcement point:
+  `protocol.framing.classify_undecodable_frame`, driven by
+  `tests/integration/test_ecf_members_and_depth_bound_0_8_3_24.py`.*
+  §4.7 partitions the input by **RFC 8949 §3 well-formedness**: not well-formed →
+  `invalid_request`; well-formed and not ECF → `non_canonical_ecf`. **Invalid UTF-8 is a §5.3.2
+  *validity* failure, not a §3 well-formedness one** — every head and length is correct — but a
+  strict decoder raises on it, so the frame arrived at the boundary as *"does not decode"* and
+  took arm (a1). That was go's `merge_p6_invalid_utf8_refused` red at this seat and at rust's.
+  ⛔ **So the decoder's verdict has to be RE-ADJUDICATED by the walker.** Walker says
+  non-canonical → `non_canonical_ecf`; walker silent → the decoder was right.
+  ⚠ **And the walker could not be consulted even though it existed**, because its only caller
+  took an already-**decoded** frame: *a validator positioned after the decode cannot correct the
+  decode.* Fifth instance of *"the rule was not un-implemented, it was unreached"* in
+  `framing.py` alone. **When a rule looks implemented, check what it is DOWNSTREAM of.**
+  Two more classification fixes from the same line: a **two-byte simple value below 32** is
+  MALFORMED (§4.7 names it as one of the three well-formedness members) where we said
+  *"re-encode"* about bytes no decoder may accept; and the **non-canonical f16 NaN**, which this
+  module's own docstring had claimed and no code checked — f32/f64 NaNs were caught incidentally
+  by minimization, so only the f16 spelling slipped through.
+
+- ⭐ **A REFUSAL THE CALLER CANNOT RECEIVE IS A DROP, AND FOR A MERELY NON-CANONICAL FRAME THE
+  `request_id` IS IN THE BYTES.**
+  *2026-10-05, `0.8.3.24`. Enforcement point:
+  `framing._best_effort_correlation_id` + `test_the_refusal_IS_CORRELATED_so_the_caller_can_receive_it`.*
+  `.23` already paid for this once — a correct refusal the caller experienced as a
+  `TimeoutError`. The new P-6 member arrives on a frame that is **well-formed**, so the id is
+  recoverable: `cbor2`'s C decoder ignores `str_errors`, but `cbor2._decoder.loads(payload,
+  str_errors="replace")` honours it. ⚠ **The lenient decode admits NOTHING** — its result never
+  becomes an `Envelope`, is never hashed and never reaches a handler; the caller has already
+  decided to refuse. **A lenient parse used only to address a refusal is not a lenient
+  boundary**, and the distinction is worth stating because it looks like one at a glance.
+
+- ⛔ **A DEPTH BOUND MUST RUN BEFORE THE *FIRST* WALK, NOT PER WALK.**
+  *2026-10-05, `0.8.3.24` P-7 / §4.10(d). Enforcement point:
+  `framing.enforce_receive_depth_bound`, with a SOURCE-ORDER assertion in
+  `TestTheGateRunsBeforeEveryWalk`.*
+  §4.10(d) requires a finite declared bound *"at or before every walk of the received bytes"*.
+  This peer had **none**, and `.23`'s iterative rewrite of one walker is not a substitute: a
+  received frame is walked at least four times here (`cbor2`'s decoder — **which recurses in
+  C** — `canonical_ecf_violation`, `contains_cbor_tag`, `_attach_raw_entity_data`), and a
+  per-walk bound has to be re-argued every time a walk is added. One gate ahead of all of them
+  is a property of the **boundary**.
+  ⚠ **The ordering needs a SOURCE assertion, because no behavioural test can see it.** A frame
+  within the bound behaves identically either way and a frame past it is refused either way —
+  until the walk that runs first is the one that overflows a C stack. An ordering regression
+  here is a **segfault, not a failed assertion.**
+  ⚠ **Assert §4.11 arm (3a)'s own observable** — *"a following request on the same peer
+  succeeds"*. That is what distinguishes a bound from a crash: from outside, *"refused
+  correctly"* and *"died quietly"* differ only in whether the next request works.
+  ⭐ **And the hostile fixture cannot go through our own encoder.** `cbor2.dumps` raises
+  `RecursionError` building a 20 000-deep value; the attacker writes `b"\x81" * 20000`. **A
+  fixture built through our encoder cannot express the input the rule is about** — write the
+  bytes.
+
 - ⛔ **MOVING A VALIDATOR ONTO THE RECEIVE PATH MADE IT A REMOTE DoS — a recursive walk over
   caller-controlled nesting.** *2026-10-02, `0.8.3.23` / ECF 1.10.*
   `conformance/strict.py` is a complete six-arm canonical-ECF validator and had exactly one

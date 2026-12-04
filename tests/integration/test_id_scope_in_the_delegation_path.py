@@ -59,13 +59,21 @@ from entity_core.capability.checking import (
 from entity_core.capability.delegation import grant_subset, is_attenuated
 from tests.peer_ids import fixture_peer_id
 
-LOCAL = "1LocalPeerRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
-# §1.5 (0.8.3.21) — a minted foreign peer. The typed placeholder was
-# not a peer-id: it decodes to a non-canonical pair, so the dispatch
-# target predicate denied before the dimension under test was reached.
-
+# §1.5 (0.8.3.21) — minted, not typed. A placeholder is not a peer-id: it
+# decodes to a non-canonical pair, so a readability or target predicate denies
+# before the dimension under test is reached.
+#
+# ⚠ **`LOCAL` and `OTHER` were still placeholders until 0.8.3.24**, and they
+# survived the `.21` migration for a reason worth recording: the only gate that
+# read `peers` for readability then was `grant_allows_peer`, on the **dispatch**
+# path, and this file drives `grant_subset` on the **delegation** path. `.24`
+# makes `grant_readable` a precondition of `grant_subset` too (per grant pair),
+# so the same unreadable value is now refused at both — and these two fixtures
+# started failing the moment the two paths agreed. **A fixture that only one of
+# two sibling gates can see is a fixture the migration cannot find.**
+LOCAL = fixture_peer_id("id-scope-delegation-path-local")
 FOREIGN = fixture_peer_id("id-scope-delegation-path")
-OTHER = "1OtherPeerRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
+OTHER = fixture_peer_id("id-scope-delegation-path-other")
 
 
 def _grant(**dims):

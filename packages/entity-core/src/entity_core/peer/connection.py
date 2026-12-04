@@ -76,8 +76,9 @@ from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import (
     ConnectError,
     connect_refusal,
-    create_connect_hello_execute,
     create_connect_authenticate_execute,
+    create_connect_hello_execute,
+    hello_membership_defect,
     verify_connect_authenticate_response,
 )
 from entity_core.peer.session import Session
@@ -810,8 +811,40 @@ class Connection:
             their_peer_id = their_hello_result_data.get("peer_id", "")
             their_nonce = their_hello_result_data.get("nonce", "")
 
-            if not their_peer_id or not their_nonce:
-                raise ConnectError("Missing peer_id or nonce in hello response")
+            # ⭐ **P-4 (0.8.3.24) — the INITIATOR checks the response `hello`
+            # against §3.8 too.**
+            #
+            #   *"Both legs of `hello` are `hello` entities and §3.8 binds
+            #   each, so the responder's `hello` carries every member §3.8
+            #   declares without `optional: true`, `timestamp` included. An
+            #   initiator that receives a `hello` response failing §3.8's
+            #   declarations MUST treat the handshake as failed and close."*
+            #
+            # ⛔ **The reason this is a rule at all is in its last sentence:**
+            # *"A rule only one end of a handshake checks lets two permissive
+            # peers agree on a defect."* This initiator checked `peer_id` and
+            # `nonce` — the two values it needed for its own next step — and
+            # nothing else. `timestamp` in particular: `0.8.3.22` found the
+            # **responder** defaulting an absent `timestamp` to `0`, fixed that
+            # leg, and the initiator leg had no check of any kind, so a
+            # responder omitting it was still never told by us.
+            #
+            # ⚠ **No coded frame is owed and none is sent** — §4.7: *"it is
+            # answering no request."* The initiator raises and the `finally`
+            # below closes the socket. Emitting an EXECUTE_RESPONSE here would
+            # be a response to a response.
+            #
+            # Membership lives in `connect.hello_membership_defect`, shared
+            # with the responder's step-4 arms, so the two legs cannot drift on
+            # *which* members §3.8 requires.
+            defect = hello_membership_defect(their_hello_result_data)
+            if defect is not None:
+                raise ConnectError(
+                    f"responder's hello fails §3.8: {defect} — the handshake "
+                    "is failed and the connection closed, with no coded frame "
+                    "(§4.7, 0.8.3.24: a rule only one end checks lets two "
+                    "permissive peers agree on a defect)",
+                )
 
             # Verify expected peer ID if provided
             if expected_peer_id and their_peer_id != expected_peer_id:

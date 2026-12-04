@@ -46,12 +46,26 @@ derived from the text, and three cells are where the derivation is not obvious:
   conformance defect"*: a peer that canonicalized would read `/*/get` as a
   peer-wildcard and **allow `get`**. These two cells are the ones that separate
   the two readings, and they are why the operand is in the table at all.
-* **`HAN-*-Sinterior`** — `/*/interior` on `handlers` matches only an
-  **absolute-path-shaped** `handler_pattern`, because `matches_pattern`'s
-  `/*/ ` arm requires a leading `/` on the value. Real handler patterns are
-  `system/tree`, not `/{peer}/system/tree`. So such a grant authorizes nothing
-  and such an **exclude carves out nothing** — the fail-open shape, one
-  dimension over from the ones 0.8.2.21 ruled. Reported, not papered over.
+* **`HAN-*-Sinterior`** — ⭐ **these two cells asserted a defect, and at
+  0.8.3.24 they move.** They recorded that `/*/interior` on `handlers` matched
+  only an **absolute-path-shaped** `handler_pattern`, because
+  `matches_pattern`'s `/*/ ` arm requires a leading `/` on the value while real
+  handler patterns are `system/tree` — so such a grant authorized nothing and
+  such an **exclude carved out nothing**, the fail-open shape one dimension
+  over from the ones 0.8.2.21 ruled. We reported it rather than papering over
+  it, and `entity-system-architecture` read the same thing off this tree at
+  `dev` @ `79883d5` and routed it back through go's `ROUTING-2026-10-03-b` §2
+  as a live py fail-open, saying in terms: *"Your `L2-HAN-*-Sinterior` cells
+  assert the defect, so they move too."*
+
+  The cause was the **frame**, not the matcher: §5.2's `matches_scope`
+  canonicalizes **both sides** for a path-scope, and this implementation
+  pattern-matched the raw strings. With the frame applied, `system/tree`
+  canonicalizes to `/{local}/system/tree`, `/*/system/tree` matches it, and the
+  include grants and the exclude carves. The contrast `L2-RES-IN-Sinterior`
+  records — *"same operand, opposite outcome"* — **dissolves**, which is the
+  tell that the asymmetry was never semantic: `resources` was canonicalized at
+  its call sites and `handlers` was not.
 * **`RES-*-bareS`** — a bare `*` resource operand canonicalizes to
   `/{peer}/*`, so it is **peer-scoped, not universal**. The control arm is a
   path in a *foreign* namespace, which a peer reading `*` as universal would
@@ -233,12 +247,17 @@ HAN_CELLS = [
     Cell(
         "L2-HAN-IN-Sinterior", "handlers", "include", "/*/interior",
         scope={"include": ["/*/system/tree"]},
-        # `matches_pattern`'s `/*/` arm requires a leading `/` on the VALUE.
-        allow={"handler_pattern": f"/{LOCAL}/system/tree"},
-        deny={"handler_pattern": "system/tree"},
-        note="⭐ a `/*/interior` handlers operand matches only an "
-             "absolute-path-shaped handler_pattern, which no real call site "
-             "produces — so the grant authorizes nothing. Reported",
+        # §5.2 canonicalizes BOTH sides for a path-scope (0.8.3.24), so the
+        # handler pattern a real dispatch carries becomes
+        # `/{local}/system/tree` and the universal-namespace operand matches it.
+        allow={"handler_pattern": "system/tree"},
+        deny={"handler_pattern": "other/tree"},
+        note="⭐ MOVED at 0.8.3.24. This cell asserted that a `/*/interior` "
+             "handlers operand matched only an absolute-path-shaped "
+             "handler_pattern — so the grant authorized nothing — which was "
+             "the frame missing from `matches_scope`, not a property of the "
+             "operand. Both sides canonicalize now, and the cell is the "
+             "mirror of `L2-RES-IN-Sinterior` rather than its counterexample",
     ),
     Cell(
         "L2-HAN-IN-bareS", "handlers", "include", "bare *",
@@ -271,16 +290,19 @@ HAN_CELLS = [
     Cell(
         "L2-HAN-GX-Sinterior", "handlers", "grant-exclude", "/*/interior",
         scope={"include": ["*"], "exclude": ["/*/system/tree"]},
-        # The exclude fires only against an absolute-path-shaped value...
-        deny={"handler_pattern": f"/{LOCAL}/system/tree"},
-        # ...and NOT against the handler pattern a real dispatch carries.
-        allow={"handler_pattern": "system/tree"},
-        note="⭐⭐ the fail-OPEN direction of the same operand: a granter "
-             "writing `exclude: [/*/system/tree]` for *not the tree handler, "
-             "in any namespace* carves out NOTHING on a real handler pattern. "
-             "`canonicalize` passes an already-absolute pattern through, so "
-             "it is not the NEVER_MATCH sentinel either and 0.8.2.21's "
-             "unmatchable-exclude rule does not reach it. Reported",
+        # The exclude now fires against the handler pattern a real dispatch
+        # carries — which is the security half of the 0.8.3.24 fix.
+        deny={"handler_pattern": "system/tree"},
+        allow={"handler_pattern": "other/tree"},
+        note="⭐⭐ MOVED at 0.8.3.24, and this is the arm that was a live "
+             "FAIL-OPEN. A granter writing `exclude: [/*/system/tree]` for "
+             "*not the tree handler, in any namespace* carved out NOTHING on a "
+             "real handler pattern, and 0.8.2.21's unmatchable-exclude rule "
+             "could not reach it either — an already-absolute pattern is not "
+             "the NEVER_MATCH sentinel, so nothing anywhere flagged it. The "
+             "exclude loop was present and correct the whole time and was "
+             "being handed a value it could never match: the defect was in the "
+             "frame, which is a place no exclude-specific check looks",
     ),
     Cell(
         "L2-HAN-GX-bareS", "handlers", "grant-exclude", "bare *",

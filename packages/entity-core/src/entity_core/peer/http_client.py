@@ -35,6 +35,8 @@ from entity_core.handlers.connect import (
 from entity_core.peer.session import Session
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import (
+    classify_undecodable_frame,
+    enforce_receive_depth_bound,
     FramingError,
     MAX_MESSAGE_SIZE,
     admit_decoded_frame,
@@ -204,10 +206,15 @@ def _body_to_envelope(body: bytes) -> Envelope:
     """Decode an HTTP response body into a validated envelope."""
     if not body:
         raise FramingError("empty HTTP response body")
+    # §4.10(d) (P-7, 0.8.3.24) — the same gate, ahead of the same decode.
+    enforce_receive_depth_bound(body)
+
     try:
         data = ecf_decode(body)
     except Exception as exc:
-        raise FramingError(f"invalid CBOR payload: {exc}") from exc
+        # P-6 (0.8.3.24) — the THIRD copy, and §1.8 is symmetric: a response
+        # is received bytes exactly as a request is.
+        raise classify_undecodable_frame(body, str(exc)) from exc
 
     # THE THIRD COPY. §1.8 validate-on-receipt is symmetric — a RESPONSE
     # from a remote peer is received bytes exactly as a request is, and this

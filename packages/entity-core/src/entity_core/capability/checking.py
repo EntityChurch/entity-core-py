@@ -440,27 +440,68 @@ def unmatchable_scope_pattern(grants: Any) -> tuple[str, str, str] | None:
     return None
 
 
-def matches_scope(scope: CapabilityScope | dict[str, Any], value: str) -> bool:
-    """Check if a value matches a capability scope.
+def matches_scope(
+    scope: CapabilityScope | dict[str, Any],
+    value: str,
+    local_peer_id: str,
+) -> bool:
+    """Check if a value matches a **path-scope** capability scope — §5.2
+    `matches_scope`.
 
-    Per spec §5.2 matches_scope. A value matches if:
-    1. At least one include pattern matches the value
-    2. No exclude pattern matches the value
+    A value matches if at least one `include` pattern matches it and no
+    `exclude` pattern does.
 
-    Args:
-        scope: The CapabilityScope or dict with include/exclude.
-        value: The value to check.
+    .. rubric:: ⛔ BOTH SIDES CANONICALIZE, and omitting it was a live fail-open
 
-    Returns:
-        True if the value matches the scope.
+    §5.2's `matches_scope` dispatches on the dimension's §3.6 scope type, and
+    for a **path-scope** the normative pseudocode is explicit::
+
+        ; path-scope: canonicalize both sides, then pattern-match (§1.4, §5.4).
+        return matches_pattern(canonicalize(value, local_peer_id),
+                               canonicalize(pattern, local_peer_id))
+
+    This function pattern-matched the **raw** strings. The `handlers` dimension
+    is a path-scope and `handler_pattern` arrives peer-relative
+    (``system/tree``), so an **absolute** `handlers` exclude could not fire:
+    ``exclude: ["/{local}/system/tree"]`` was compared against
+    ``"system/tree"``, did not match, and carved out **nothing** — a grant
+    written to deny a handler authorized it.
+
+    ⚠ **An exclude that silently carves out nothing is this repo's most
+    repeated defect shape** (§2.4 `exclude`, the `peers` dimension, the
+    resolver ceiling, the advertisement filter, the listing filter). Here it
+    arrived through the *frame* rather than through a missing check: the
+    exclude loop was present and correct and was being handed values it could
+    never match. `entity-system-architecture` read it off this tree at
+    `dev` @ `79883d5` and routed it through go's `ROUTING-2026-10-03-b` §2.
+
+    The `include` side was wrong in the safe direction — an absolute include
+    matched nothing, so the grant was narrower than written rather than
+    wider — which is why nothing failed and why only the exclude half is a
+    security finding.
+
+    .. rubric:: ``local_peer_id`` is REQUIRED and has no default
+
+    Same discipline as §6.3's `handler_pattern` (0.8.2.23): a frame with a
+    permissive default is a wire decision with no call site to review it, and
+    *"a call site that cannot name its frame"* is the bug. Passing ``""``
+    reproduces the old raw-string behaviour, so it is spelled out at the one
+    call site that genuinely has no peer context rather than hidden in a
+    signature.
+
+    ⚠ **Path-scope ONLY.** `operations` and `peers` are id-scope and take
+    :func:`matches_id_scope`; routing an id-scope value here is the 0.8.2.24 N2
+    defect, and canonicalizing an operation name would turn it into an address.
     """
     if isinstance(scope, dict):
         scope = CapabilityScope.from_dict(scope)
 
+    canonical_value = canonicalize(value, local_peer_id)
+
     # Check if any include pattern matches
     matched = False
     for pattern in scope.include:
-        if matches_pattern(pattern, value):
+        if matches_pattern(canonicalize(pattern, local_peer_id), canonical_value):
             matched = True
             break
 
@@ -469,7 +510,8 @@ def matches_scope(scope: CapabilityScope | dict[str, Any], value: str) -> bool:
 
     # Check if any exclude pattern matches
     if scope.exclude:
-        for pattern in scope.exclude:
+        for raw_pattern in scope.exclude:
+            pattern = canonicalize(raw_pattern, local_peer_id)
             # AN UNMATCHABLE EXCLUDE EXCLUDES EVERYTHING (§5.2, 0.8.2.21;
             # SCOPED TO PATH-SCOPE 0.8.2.24 N2). A granter writing
             # `exclude: ["*/secret"]` for *not `secret`, in any peer's
@@ -490,9 +532,14 @@ def matches_scope(scope: CapabilityScope | dict[str, Any], value: str) -> bool:
             # canonicalizer. The guard is correct HERE; what was wrong was who
             # was calling here. Keep it path-scope-only by keeping the call
             # sites honest, not by adding a dimension parameter.
-            if is_unmatchable_pattern(pattern):
+            #
+            # ⚠ On the RAW pattern: `is_unmatchable_pattern` canonicalizes
+            # internally (against its own `_ANY_FRAME`), so handing it an
+            # already-canonical value would canonicalize twice and can change
+            # the verdict.
+            if is_unmatchable_pattern(raw_pattern):
                 return False
-            if matches_pattern(pattern, value):
+            if matches_pattern(pattern, canonical_value):
                 return False
 
     return True
@@ -589,24 +636,153 @@ def peers_scope_readable(peers_scope: dict[str, Any] | Any) -> bool:
     authority is never computed from a scope the verifier cannot read. The
     fail-open closes *structurally* — there is no "unresolvable exclude admits
     the peer" path left to guard, which is why no tri-state is needed here.
+
+    .. rubric:: 0.8.3.24 — this is now ONE DIMENSION of :func:`grant_readable`
+
+    `.21` wrote the rule for `peers` alone, because `peers` was the dimension
+    whose values could be unreadable. `.24` generalizes it to the whole grant
+    and to every dimension, and :func:`grant_readable` is the predicate every
+    authority decision runs. This function survives as the ``is_peers=True``
+    arm of :func:`scope_readable`; it is **not** an authority gate on its own
+    any more.
     """
-    if not isinstance(peers_scope, dict):
-        # Not a scope at all; nothing readable to compute authority from.
+    return scope_readable(peers_scope, is_peers=True)
+
+
+def scope_readable(scope: Any, *, is_peers: bool) -> bool:
+    """§5.2 `scope_readable` — can the verifier read this one scope? (0.8.3.24)
+
+    *"A scope is readable when it is a map whose `include` is an array of text
+    strings and whose `exclude`, if present and not null, is too. On `peers`
+    every value is also `*` or a peer-id (§3.6). An absent scope is not a
+    map."*
+
+    ⚠ **`include` must be PRESENT and an array**, which is not the same as
+    *"if present, an array"*. :meth:`CapabilityScope.from_dict` defaults a
+    missing `include` to ``[]`` — fine for a mint-side constructor, fatal as a
+    readability test, because an absent `include` then reads as *"grants
+    nothing"* where the rule is *"this grant satisfies nothing"*. The two agree
+    on an `include` and disagree on an `exclude`.
+    """
+    if not isinstance(scope, dict):
         return False
-    values: list[Any] = []
-    for position in ("include", "exclude"):
-        entry = peers_scope.get(position)
-        if entry is None:
-            continue
-        if not isinstance(entry, list):
+    include = scope.get("include")
+    if not isinstance(include, list):
+        return False
+    exclude = scope.get("exclude")
+    if exclude is not None and not isinstance(exclude, list):
+        return False
+    for value in [*include, *(exclude or [])]:
+        if not isinstance(value, str):
             return False
-        values.extend(entry)
-    for value in values:
-        if value == "*":
-            continue
-        if not isinstance(value, str) or not is_canonical_peer_id(value):
+        if is_peers and value != "*" and not is_canonical_peer_id(value):
             return False
     return True
+
+
+def grant_readable(grant: Any) -> bool:
+    """§3.6 / §5.2 `grant_readable` — **a grant the verifier cannot read grants
+    nothing** `[MUST]` (0.8.3.24).
+
+    A precondition on the grant, *"checked before any dimension is matched, by
+    every algorithm that decides authority from a grant"*: `check_permission`,
+    `check_grant_covers`, `check_path_permission` and through it every listing
+    (§6.3), `grant_subset` (§5.6), and any extension algorithm that filters by
+    grant.
+
+    Readable means: a map; `handlers`, `resources` and `operations` each
+    present and readable; `peers`, if present and not null, readable and
+    holding only ``*`` and peer-ids; `constraints` and `allowances`, if present
+    and not null, maps.
+
+    .. rubric:: ⛔ The MISSING-DIMENSION arm is the live security hole, and a
+       matcher-level test cannot see it
+
+    §3.6: *"a missing required dimension must not be skipped — `resources` is
+    consulted only when a resource is present, so a matcher-level test never
+    sees it on a resource-less request."*
+
+    That is the whole mechanism. :func:`get_scope` turns a missing or ill-typed
+    dimension into ``CapabilityScope(include=[])`` with **no error**, and a
+    ``null`` does the same. Where the dimension is consulted that empty scope
+    fails closed and looks correct; where it is **not** consulted — a
+    `system/tree` `get` carrying no `resource` never reads `resources` at all —
+    it is skipped, and a grant missing `resources` entirely authorizes the
+    request. Every test written about the resources matcher passes.
+
+    ⛔ **This was LIVE at `entity-core-go` and is keystone's mechanism exactly**
+    (`ROUTING-2026-10-05-a` §1). go's typed decoder turned a missing
+    `resources` into an empty scope, the dimension was consulted only when a
+    resource was named, and the result was a **fail-open**. This seat answered
+    `403` on go's G-2 probe rather than `200`, so it did not have go's defect on
+    that input — but it had the same `get_scope` leniency underneath, and *"the
+    probe happened to hit a dimension we do match"* is not a property. The
+    predicate is the property.
+
+    .. rubric:: Filtering and continuing is wrong in BOTH directions
+
+    §3.6: *"Filtering an unreadable value and continuing narrows an `include`
+    but widens through an `exclude`, and treating a missing dimension as empty
+    fails closed where the dimension is consulted and open where it is not.
+    Both directions are closed by refusing to compute authority from a grant
+    the verifier cannot read."*
+
+    A received capability is **signed and is not repaired**.
+
+    .. rubric:: ⚠ Each grant is judged ALONE — and that is a bound on strictness
+
+    §3.6 item 2: *"one unreadable grant does not void a readable sibling in the
+    same token, at dispatch or as a delegation parent."* Refusing the whole
+    token is fail-closed and **still wrong**: `.24` makes attenuation per grant
+    *pair* (§5.6), so voiding the token voids a readable sibling that really
+    does cover the child. go hit this building its own share and says so
+    (`ROUTING-2026-10-05-a` §3 item 2). Hence a predicate called per grant
+    inside each loop, never a validation pass over the token.
+
+    ⛔ **And an unreadable grant is never re-encoded** (go's item 3): marking it
+    rather than rejecting it means any path that re-emits it would publish a
+    well-formed grant the granter never signed. Nothing here writes grants;
+    this predicate only ever answers *"no"*.
+    """
+    if not isinstance(grant, dict):
+        return False
+    # Required, no default — `in` rather than `.get() is not None` would admit
+    # an explicit `null`, which §3.6 calls unreadable on a required dimension
+    # ("a present CBOR null on an OPTIONAL field is absent"). `scope_readable`
+    # answers both: `None` is not a map.
+    for dimension in ("handlers", "resources", "operations"):
+        if not scope_readable(grant.get(dimension), is_peers=False):
+            return False
+    peers = grant.get("peers")
+    if peers is not None and not scope_readable(peers, is_peers=True):
+        return False
+    # §3.6: *"a non-map `constraints`/`allowances` makes the grant
+    # unreadable."* This is the arm go found in its own query handler, where an
+    # unreadable `constraints` meant to RESTRICT `type_scope` silently dropped
+    # the narrowing and leaked every type (P-1, `ROUTING-2026-10-03-b` §1).
+    # Closing it here closes it for every consumer at once, including the ones
+    # that read `constraints` raw.
+    for narrowing in ("constraints", "allowances"):
+        value = grant.get(narrowing)
+        if value is not None and not isinstance(value, dict):
+            return False
+    return True
+
+
+def readable_grants(capability_data: Any) -> list[dict[str, Any]]:
+    """The grants of ``capability_data`` that satisfy :func:`grant_readable`.
+
+    §3.6: *"A received token whose `grants` is absent or not an array holds no
+    grants."* Used by the grant loops that iterate rather than index, so the
+    precondition is applied **per grant** and a readable sibling survives an
+    unreadable one.
+    """
+    if not isinstance(capability_data, dict):
+        return []
+    grants = capability_data.get("grants")
+    if not isinstance(grants, list):
+        return []
+    return [g for g in grants if grant_readable(g)]
 
 
 def grant_allows_peer(
@@ -713,7 +889,11 @@ def check_handler_scope(
     # a bypass.
     peer = target_peer if target_peer is not None else local_peer_id
 
-    for grant in capability_data.get("grants", []):
+    # §3.6 / §5.2 `grant_readable` (0.8.3.24) — BEFORE any dimension is
+    # matched. This is `check_permission`'s precondition; see
+    # :func:`grant_readable` for why a matcher-level test cannot see the hole
+    # it closes.
+    for grant in readable_grants(capability_data):
         # V6.0: operations is now a CapabilityScope
         operations_scope = get_scope(grant, "operations")
         if not matches_id_scope(operations_scope, operation):
@@ -727,7 +907,7 @@ def check_handler_scope(
 
         # V6.0: handlers is now a CapabilityScope
         handlers_scope = get_scope(grant, "handlers")
-        if matches_scope(handlers_scope, handler_pattern):
+        if matches_scope(handlers_scope, handler_pattern, local_peer_id):
             return True
 
     return False
@@ -908,10 +1088,12 @@ def check_resource_scope(
             if validate_absolute_path(canonical_target) is not None:
                 return False
 
-        for grant in capability_data.get("grants", []):
+        # §3.6 / §5.2 `grant_readable` (0.8.3.24) — `check_grant_covers`'s
+        # precondition, before any dimension.
+        for grant in readable_grants(capability_data):
             # Check handler scope
             handlers_scope = get_scope(grant, "handlers")
-            if not matches_scope(handlers_scope, handler_pattern):
+            if not matches_scope(handlers_scope, handler_pattern, local_peer_id):
                 continue
 
             # Check operation scope
@@ -1119,7 +1301,11 @@ def check_path_permission(
 
     canonical_path = canonicalize(path, local_peer_id)
 
-    for grant in capability_data.get("grants", []):
+    # §3.6 / §5.2 `grant_readable` (0.8.3.24) — `check_path_permission`'s
+    # precondition, **and through it every listing** (§6.3): §3.6 names this
+    # site and the listing filter in one breath, because the filter calls this
+    # per entry.
+    for grant in readable_grants(capability_data):
         # V6.0: operations is now a CapabilityScope
         operations_scope = get_scope(grant, "operations")
         if not matches_id_scope(operations_scope, operation):
@@ -1129,7 +1315,7 @@ def check_path_permission(
         # provided" until the frame became mandatory, and "not provided" was
         # the widest possible reading of a dimension the caller never wrote.
         handlers_scope = get_scope(grant, "handlers")
-        if not matches_scope(handlers_scope, handler_pattern):
+        if not matches_scope(handlers_scope, handler_pattern, local_peer_id):
             continue
 
         # V6.0: resources is now a CapabilityScope with include/exclude
@@ -1236,13 +1422,17 @@ def find_matching_grant(
     if not temporal_validity(capability_data, now)[0]:
         return None
 
-    for grant in capability_data.get("grants", []):
+    # §3.6 / §5.2 `grant_readable` (0.8.3.24) — this answers *"which grant
+    # authorized this"*, so it decides authority and takes the precondition
+    # too. Returning an unreadable grant would hand a caller the narrowing
+    # fields of a grant that satisfies nothing.
+    for grant in readable_grants(capability_data):
         operations_scope = get_scope(grant, "operations")
         if not matches_id_scope(operations_scope, operation):
             continue
 
         handlers_scope = get_scope(grant, "handlers")
-        if not matches_scope(handlers_scope, handler_pattern):
+        if not matches_scope(handlers_scope, handler_pattern, local_peer_id):
             continue
 
         return grant

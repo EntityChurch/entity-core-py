@@ -10,6 +10,85 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A DIMENSION THAT IS *MISSING* IS A FAIL-OPEN WHEREVER THE DIMENSION IS NOT
+  CONSULTED — AND NO MATCHER-LEVEL TEST CAN SEE IT.**
+  *2026-10-05, `0.8.3.24` G-2. Enforcement point:
+  `tests/unit/test_grant_readable_0_8_3_24.py::TestTheFailOpenAtEverySite`.*
+  `get_scope` turned a missing **or** ill-typed **or** `null` grant dimension into
+  `CapabilityScope(include=[])`, silently. Where the dimension is consulted that empty scope
+  fails closed and looks right; `resources` is consulted **only when the request names a
+  resource**, so on a resource-less dispatch the missing dimension was *skipped* and the grant
+  authorized the request. ⛔ **This was LIVE at `entity-core-go`** and is keystone's mechanism
+  exactly. **Every test written about the resources matcher passes under the defect**, which is
+  the whole reason §3.6 makes readability a **precondition on the grant** rather than an outcome
+  of the matchers.
+  ⚠ **py answered `403` on go's G-2 probe and still had the leniency.** The probe refused
+  because that child's `handlers` did not match. *"The probe happened to hit a dimension we do
+  match"* is a coincidence, not a property — and a 403 on the one input anybody drove is exactly
+  what makes this class survive a cross-impl run. **When a sibling reports a fail-open you do
+  not have, grep for the mechanism anyway; the verdict and the mechanism are different
+  claims.**
+  `grant_readable` is now the precondition at **five** sites — `check_permission`,
+  `check_grant_covers`, `check_path_permission` (so every §6.3 listing), `find_matching_grant`,
+  and `grant_subset`. A predicate wired at four of five is one the fifth site's callers bypass.
+
+- ⛔ **READABILITY IS PER GRANT *PAIR*. REFUSING THE WHOLE TOKEN IS FAIL-CLOSED AND STILL
+  WRONG.**
+  *2026-10-05, `0.8.3.24` G-5. Enforcement point:
+  `TestG5PerPairAttenuation::test_a_readable_sibling_parent_still_covers_the_child`, both
+  orderings.*
+  §3.6: *"Each grant is judged alone: one unreadable grant does not void a readable sibling in
+  the same token, at dispatch or as a delegation parent."* go had the stricter shape — its
+  decoder rejected the **entire capability** on one ill-typed scope — and reports that a seat
+  which keeps it fails `C-11`'s *"readable sibling still covers the child"* arm. So the
+  predicate belongs **inside each loop, per grant**, never in a validation pass over the token.
+  ⚠ **Assert both orderings.** A loop that aborted on the first unreadable parent passes
+  *"a readable sibling covers the child"* when the readable one comes first.
+  ⚠ **And never re-encode an unreadable grant** (go's item 3): once you mark rather than
+  reject, any path that re-emits it publishes a well-formed grant the granter never signed.
+
+- ⭐ **AN EXCLUDE CAN CARVE OUT NOTHING BECAUSE OF THE *FRAME*, AND NO EXCLUDE-SPECIFIC CHECK
+  LOOKS THERE.**
+  *2026-10-05, `0.8.3.24`, py-only. Enforcement point:
+  `TestTheHandlersDimensionCanonicalizes`.*
+  §5.2's `matches_scope` must **canonicalize both sides** for a path-scope; ours pattern-matched
+  the raw strings. `handler_pattern` arrives peer-relative (`system/tree`), so an **absolute**
+  `handlers` exclude — `/*/system/tree`, `/{local}/system/tree` — was compared against a bare
+  pattern, did not match, and carved out **nothing**: a grant written to deny a handler
+  authorized it.
+  ⛔ **Nothing in the tree could have caught it.** `0.8.2.21`'s unmatchable-exclude rule does
+  not reach an already-absolute pattern (`canonicalize` passes it through, so it is not the
+  `NEVER_MATCH` sentinel), and **the exclude loop was present and correct the whole time** — it
+  was being handed a value it could never match. This is the sixth instance of the
+  carves-out-nothing class and the first where the defect is in the *frame*. **Add the frame to
+  the list of places to look**, beside *"is there an exclude arm"* and *"does the sentinel
+  reach it"*.
+  ⚠ **The include side was wrong in the SAFE direction** (an absolute include matched nothing →
+  narrower than written), which is why nothing failed and why only the exclude half is a
+  security finding. A dimension can be half-broken in each direction at once.
+  ⭐ **`matches_scope`'s `local_peer_id` is a required positional with no default**, per §6.3's
+  `handler_pattern` lesson: an un-updated call site is a `TypeError`, not a silent fail-open.
+  **And `resources` vs `handlers` disagreeing on one operand was the visible symptom for three
+  days** — `tests/integration/test_tranche_a_l2_scope_cells.py` carried it as a note, *"same
+  operand, opposite outcome"*. §3.6 makes both dimensions path-scope, so **two path-scope
+  dimensions disagreeing about one operand is never semantic — it is a frame or a call site.**
+
+- **AT MINT, READABILITY RUNS BEFORE THE SUBSET BOUND, AND THE CODE PRECEDENCE IS NORMATIVE.**
+  *2026-10-05, `0.8.3.24` P-2. Enforcement point: `TestP2TheMintSideGate`.*
+  §3.6 item 1: `configure`, `request` and `delegate` refuse an unreadable grant
+  `400 invalid_request`, **before** the bound, *"so `403 scope_exceeds_authority` is reserved
+  for real excess"* — an unreadable grant is trivially not a subset of anything, so a seat that
+  bounds first tells a caller *"write less"* when the answer is *"write it correctly"*.
+  ⛔ **`configure` had no readability check at all**, here or at go, and keystone's §5 found all
+  five of their peers storing ill-typed grants. The cost is specific: a policy entry is
+  consulted at **every** authenticate-response (§6.9a.2), so an unreadable grant written there
+  **silently bounds the authority of every connection that matches the pattern**, and nothing on
+  the wire says so.
+  The precedence: `unsupported_key_type` **only** when an unreadable `peers` *value* is the sole
+  cause; any other defect present → `invalid_request`. A `peers` **shape** defect (not a map, a
+  non-array `include`) is "any other defect" — only a *value* that fails the peer-id test is the
+  key-type fact §1.5 gives a code to.
+
 - ⭐ **THE `peers` EXCLUDE FAIL-OPEN CLOSED STRUCTURALLY, AND THE TRI-STATE WAS THE BUG.**
   *2026-10-02, `0.8.3.21`.*
   Every `peers` defect ruled since `0.8.2.29` came from one permission: §1.5 used to admit a

@@ -53,6 +53,132 @@ from __future__ import annotations
 import struct
 
 
+#: §4.10(d) `[MUST]` (0.8.3.24) — the declared bound on a received frame's
+#: nesting depth. §4.10's recommendation is **64**, explicitly non-normative;
+#: what is normative is that the bound be *finite and declared*.
+#:
+#: *"A peer MUST enforce a finite, declared bound on the nesting depth of a
+#: received frame, and MUST enforce it at or before every walk of the received
+#: bytes — the decode, the canonical-form check (§1.11, ECF §9.2), and any
+#: other — so that no walk's cost or stack depth is chosen by the sender."*
+#:
+#: ⛔ **This repo had NO such bound**, and the §1.11 walk being iterative is
+#: not a substitute. `0.8.3.23` landed that iterative rewrite after a recursive
+#: validator on the receive path turned into a remote stack-overflow DoS — 20
+#: 000 levels is ~20 KB on the wire — and the lesson recorded then was about
+#: *the input's provenance*, not about one module. §4.10(d) is the general form
+#: of it: `cbor2`'s decoder recurses in C, `contains_cbor_tag` recurses over
+#: the decoded object, and each new walk re-opens the question. A bound checked
+#: **first** closes it for every walk at once, including walks not yet written.
+MAX_RECEIVE_NESTING_DEPTH = 64
+
+
+def nesting_depth_violation(
+    data: bytes, limit: int = MAX_RECEIVE_NESTING_DEPTH,
+) -> str | None:
+    """The §4.10(d) bound, measured on raw bytes, or ``None`` (0.8.3.24).
+
+    *"Depth counts each array, map and tag head, the outermost item being
+    depth 1."* A frame exceeding the bound is **`400 invalid_request`**: *"the
+    frame may be well-formed, but the responder cannot act on it as a
+    request."*
+
+    .. rubric:: ⚠ Why this is its own scanner and not a flag on ``_scan``
+
+    It must be **tolerant of everything except depth**. `_scan` refuses a tag
+    on sight (`non_canonical_ecf`) and refuses non-minimal heads, so a frame
+    that is both over-deep and tagged would take the *other* code — and the
+    ordering is fixed the other way: the depth bound runs *"at or before every
+    walk"*, so it decides first. This walk therefore counts a tag head as a
+    level, exactly as §4.10(d) says, and judges nothing else.
+
+    It also stops the moment the bound is passed, so the cost of answering is
+    bounded by the bound rather than by the frame — which is the point.
+    ``None`` on malformed bytes: well-formedness is the decoder's verdict, and
+    answering *"too deep"* about a truncated frame would be the same
+    wrong-remedy error §4.11 partitions the codes to avoid.
+    """
+    too_deep = (
+        f"received nesting depth exceeds the declared bound of {limit} "
+        "(§4.10(d)); depth counts each array, map and tag head, the outermost "
+        "item being depth 1"
+    )
+    #: Items still owed by each open container, innermost last. ``None`` marks
+    #: an indefinite-length container, which only a break closes. The list's
+    #: length is the current depth.
+    pending: list[int | None] = []
+    pos = 0
+    try:
+        while True:
+            if pos >= len(data):
+                return None
+            initial = data[pos]
+            pos += 1
+            major, info = initial >> 5, initial & 0x1F
+
+            if info == 31:
+                if major == 7:
+                    # Break: closes the innermost indefinite container. A bare
+                    # break is not well-formed; the decoder answers that.
+                    if not pending or pending[-1] is not None:
+                        return None
+                    pending.pop()
+                    _settle(pending)
+                    if not pending:
+                        return None
+                    continue
+                # An indefinite-length container: a level, with no item count.
+                pending.append(None)
+                if len(pending) > limit:
+                    return too_deep
+                continue
+            if info >= 28:
+                return None  # reserved 28-30: not well-formed, not ours
+
+            arg = info
+            if info >= 24:
+                width = {24: 1, 25: 2, 26: 4, 27: 8}[info]
+                arg = int.from_bytes(data[pos : pos + width], "big")
+                if pos + width > len(data):
+                    return None
+                pos += width
+
+            if major in (4, 5, 6):
+                # §4.10(d) counts a tag head as a level, exactly like a
+                # container — a tag owes one item.
+                owed = 1 if major == 6 else (arg * 2 if major == 5 else arg)
+                if owed:
+                    pending.append(owed)
+                    if len(pending) > limit:
+                        return too_deep
+                    continue
+                # An empty container is a complete item; fall through.
+            elif major in (2, 3):
+                pos += arg  # string payload
+            elif major == 7 and info in (25, 26, 27):
+                pass  # the float payload was consumed as `arg` above
+
+            _settle(pending)
+            if not pending:
+                return None
+    except IndexError:
+        # Truncated. The decoder owns that verdict (§4.7 well-formedness).
+        return None
+
+
+def _settle(pending: list[int | None]) -> None:
+    """Account one complete item against the open containers, closing any that
+    this item filled. Indefinite containers are left for their break."""
+    while pending:
+        owed = pending[-1]
+        if owed is None:
+            return
+        pending[-1] = owed - 1
+        if pending[-1]:
+            return
+        pending.pop()
+
+
 def is_canonical_ecf(data: bytes) -> bool:
     """Return True iff ``data`` is a single valid canonical-ECF CBOR item.
 
@@ -201,6 +327,30 @@ def _read_one(data: bytes, pos: int) -> tuple[int, tuple[str, int] | None]:
         end = pos + arg
         if end > len(data):
             raise _MalformedError("text string truncated")
+        # ⭐ **P-6 (0.8.3.24) — invalid UTF-8 is a NON-CANONICAL member, not a
+        # well-formedness failure, and the distinction is the whole row.**
+        #
+        # §4.7: *"Bytes that are not RFC 8949 well-formed — truncated, a
+        # reserved additional-information value (28–30), a two-byte simple
+        # value below 32 — are `invalid_request`. Bytes that are well-formed
+        # and not ECF are `non_canonical_ecf`: … **invalid UTF-8 in a text
+        # string** …"* RFC 8949 §3 well-formedness is a question about *heads
+        # and lengths*; UTF-8 validity is a §5.3.2 **validity** question, one
+        # layer up. A text string with a bad continuation byte is perfectly
+        # well-formed CBOR.
+        #
+        # ⛔ **This walker never looked at the bytes, so `cbor2` answered
+        # instead — and `cbor2` raises.** That made the frame undecodable, so
+        # the receive boundary took §4.11 arm (a1) and answered
+        # `400 invalid_request`: go's `merge_p6_invalid_utf8_refused` red at
+        # this seat, and rust's too. The remedy codes differ (*re-encode*
+        # vs *your bytes are truncated*), so this is not cosmetic.
+        try:
+            data[pos:end].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _NonCanonicalError(
+                f"invalid UTF-8 in a text string ({exc.reason})",
+            ) from exc
         return end, None
     if major == 4:
         return pos, ("A", arg)
@@ -279,13 +429,44 @@ def _validate_primitive(data: bytes, pos: int, info: int) -> int:
             raise _MalformedError("truncated simple value")
         val = data[pos]
         if val < 32:
-            raise _NonCanonicalError("non-minimal simple value encoding")
-        # simple values 32..255 reserved / unassigned; reject conservatively
-        raise _NonCanonicalError(f"simple value {val} not allowed in ECF")
+            # ⭐ **P-6 (0.8.3.24) — this is NOT WELL-FORMED, so it is
+            # `invalid_request`, not `non_canonical_ecf`.** §4.7 names it among
+            # the three well-formedness members: *"truncated …, a reserved
+            # additional-information value (28–30), **a two-byte simple value
+            # below 32**"*. RFC 8949 §3 forbids the two-byte encoding of a
+            # value that has a one-byte form, at the well-formedness layer
+            # rather than the canonical-form one.
+            #
+            # It was `_NonCanonicalError` here, i.e. *"re-encode canonically"*
+            # about bytes no decoder may accept at all.
+            raise _MalformedError(
+                f"two-byte simple value {val} is below 32 and is not "
+                "well-formed CBOR (RFC 8949 §3)",
+            )
+        # Simple values 32..255 are unassigned: well-formed, and not ECF.
+        raise _NonCanonicalError(f"unassigned simple value {val} not allowed in ECF")
     if info == 25:
-        # f16 — already the shortest form, nothing to minimize.
+        # f16 — already the shortest form, so nothing to minimize, but the NaN
+        # PAYLOAD still has one canonical spelling.
         if pos + 2 > len(data):
             raise _MalformedError("truncated f16")
+        # §4.7 lists *"a non-canonical NaN"* as a member of the class
+        # (0.8.3.24). An f16 NaN is any value with exponent all-ones and a
+        # non-zero mantissa — `0x7e00` is the canonical one, and `0x7e01`,
+        # `0xfe00` and the rest are the same NaN spelled differently.
+        #
+        # ⚠ The module docstring already claimed this (*"with the canonical
+        # f16 NaN being 0x7e00"*) and no code checked it. A documented rule
+        # with no enforcement point is the standing shape; here the enforcement
+        # point was one branch away the whole time, and f32/f64 NaNs were
+        # already refused by minimization (both fit f16), so only the f16
+        # spelling slipped through.
+        raw = data[pos : pos + 2]
+        if raw[0] & 0x7C == 0x7C and (raw[0] & 0x03 or raw[1]):
+            if raw != b"\x7e\x00":
+                raise _NonCanonicalError(
+                    f"non-canonical f16 NaN {raw.hex()} (canonical is 7e00)",
+                )
         return pos + 2
     if info == 26:
         # f32 — must NOT be representable as a shorter f16
