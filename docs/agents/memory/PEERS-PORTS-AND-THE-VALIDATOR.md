@@ -10,6 +10,23 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⭐⭐ **RUN SHA-384 WHENEVER YOU CITE A NUMBER, AND A FAILURE "BISECTED PRE-EXISTING" IS STILL A DEFECT: A BISECT SAYS
+  WHEN, NOT WHY.**
+  *2026-11-22, the go `98527c7d` freeze. Enforcement point: none mechanical yet. The candidate is one make target that
+  runs `validate-complete.sh python` at both formats against a frozen copy, so a packet's numbers cannot omit one.
+  The rows: `tests/integration/test_session_cap_idempotent.py::test_repeat_handshake_reuses_the_cap_under_sha384`,
+  `tests/integration/test_v7_69_negotiation.py::test_a_held_handshake_token_is_reused_only_under_the_negotiated_format`,
+  `tests/unit/test_http_poll_client_verified.py`.*
+  The last SHA-384 run here was 2026-10-12. The first one since found **five** failures. Two were the `peer_issued`
+  pair, reported in every SHA-384 line since 10-09 as *"pre-existing, bisected"*. It was a **§1.8 violation**:
+  `HttpPollClient._verified` decoded a verified body without its hash, so a SHA-384 home recomputed it. The other
+  three were **new** and invisible at SHA-256. Since 0.8.3.26 the format is negotiated *inside*
+  `handle_connect_authenticate`, but the peer read `active_hash_format` *before* calling it, so it saw the SHA-256
+  default. At the floor that stale value happens to be right. ⚠ **A value read before the function that sets it is
+  correct exactly when the default is the answer**, which is what a single-format suite always tests.
+  ⚠ **Trace with a spy test, not by reading.** Two readings were wrong before a monkeypatched spy showed
+  `held_capability` was never passed, and then that the active format read `0`.
+
 - ⭐⭐ **"A SKIP COUNTS AS A FAILURE" HAS EXACTLY ONE EXCEPTION, THE EXCEPTION EXISTS BECAUSE
   WE FILED FOR IT, AND WE STILL CALLED IT A DEBT.**
   *2026-11-05, `connectivity.handler_not_found_on_unregistered_path`. Enforcement point: the

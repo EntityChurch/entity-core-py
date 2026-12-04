@@ -52,7 +52,7 @@ from __future__ import annotations
 import hashlib
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
@@ -761,6 +761,7 @@ def collect_trie_entities_except(
     content_store: ContentStore,
     collected: dict[bytes, dict],
     declared_by: bytes | None = None,
+    serves: Callable[[bytes], bool] | None = None,
 ) -> None:
     """Collect trie-node + leaf-binding entities reachable from ``node_hash``,
     skipping any hash in ``skip``.
@@ -775,11 +776,14 @@ def collect_trie_entities_except(
     **A trie node it must ship and cannot resolve raises**
     :class:`IncompleteWalk` (§3.8 R1): a bundle missing a node of its own
     root is a shorter answer that verifies. It returned early here, which
-    shipped the bundle without the subtree. A missing LEAF entity is still
-    omitted, as go's ``CollectTrieEntitiesExcept`` omits it — §6.2 has the
-    bundle carry *"what is locally available"*; whether §3.8's
-    ``TREE-WALK-VALUE-1`` overrides that for a bundle is open (it is not
-    settled here).
+    shipped the bundle without the subtree. **So does a missing LEAF
+    entity** (SA-PY-135, ruled 2026-11-21: ``TREE-WALK-VALUE-1`` reaches a
+    bundle, and an unheld leaf is ``502 incomplete_walk``, never omitted),
+    declared by the node whose bucket names it.
+
+    ``serves`` is the responder's per-path filter (core -L Amendment 3 item
+    6): a leaf it refuses is neither carried nor checked, so a ``502`` never
+    names a hash bound only where the principal may not read.
     """
     if node_hash in skip or node_hash in collected:
         return
@@ -793,17 +797,20 @@ def collect_trie_entities_except(
         entry = data_list[i]
         if isinstance(entry, (bytes, bytearray)):
             collect_trie_entities_except(
-                bytes(entry), skip, content_store, collected, node_hash
+                bytes(entry), skip, content_store, collected, node_hash, serves
             )
         else:
-            # Bucket — include leaf data entities at value_hashes (if local).
+            # Bucket — every leaf data entity it names, or the walk fails.
             for pair in entry:
                 value_hash = bytes(pair[1])
                 if value_hash in skip or value_hash in collected:
                     continue
+                if serves is not None and not serves(value_hash):
+                    continue
                 bind_ent = content_store.get(value_hash)
-                if bind_ent is not None:
-                    collected[value_hash] = bind_ent.to_dict()
+                if bind_ent is None:
+                    raise IncompleteWalk(value_hash, node_hash)
+                collected[value_hash] = bind_ent.to_dict()
 
 
 # ---------------------------------------------------------------------------

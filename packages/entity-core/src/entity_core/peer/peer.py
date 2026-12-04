@@ -5431,12 +5431,14 @@ class Peer:
                     ) if remote_identity_hash else None
                 )
                 # V7 v7.69 §4.5a item 5 — a persistent cap cache does NOT
-                # traverse a format downgrade. The connection's active format
-                # was negotiated at hello; a cached cap authored under a
-                # different format MUST NOT be reused (its chain is
-                # format-self-consistent and cannot ride a connection whose
-                # active value differs). Mint fresh under the active format.
-                active_format = conn_state.connect.active_hash_format
+                # traverse a format downgrade: a cached cap authored under a
+                # format other than the connection's active one MUST NOT be
+                # reused. ⛔ **That guard is decided in
+                # `handle_connect_authenticate`, not here.** Since 0.8.3.26 the
+                # format is negotiated inside it (`check_declarations`), so
+                # `conn_state.connect.active_hash_format` read here is still
+                # the SHA-256 default: every SHA-384 reconnect minted fresh,
+                # and R3a held only at the floor.
                 if cached is not None:
                     cap_entity_c, _chain_c, _session_c = cached
                     cached_format = cap_entity_c.compute_hash()[0]
@@ -5451,17 +5453,18 @@ class Peer:
                         cap_fp = _grants_fingerprint(cap_grant_objs)
                     except Exception:
                         cap_fp = None
-                    if cap_fp == grants_fp and cached_format == active_format:
+                    if cap_fp == grants_fp:
                         # V7 v7.65 §2: system/peer data = (public_key, key_type) only.
                         # The cap signature is reconstructed under the cap's
-                        # (== active) format; the granter identity is not —
-                        # §4.5a item 1a floor-pins it whatever the active value.
+                        # own format (reused only if that is the active one);
+                        # the granter identity is not — §4.5a item 1a
+                        # floor-pins it whatever the active value.
                         granter_id_c = create_identity_entity(self.keypair)
                         cap_sig_c = create_signature_entity(
                             self.keypair,
                             cap_entity_c.compute_hash(),
                             granter_id_c.compute_hash(),
-                            algorithm=active_format,
+                            algorithm=cached_format,
                         )
                         held_capability_arg = (cap_entity_c, granter_id_c, cap_sig_c)
 

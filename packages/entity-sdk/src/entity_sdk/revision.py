@@ -994,7 +994,8 @@ class RevisionClient:
         """Create branch ``name`` at ``start`` (default: current HEAD).
 
         ``start`` may be a version hash or another branch/tag name. Returns the
-        version the branch points at.
+        version the branch points at, or ``None`` when the caller cannot `get`
+        the prefix: the peer omits it rather than disclose the history's head.
 
         Branches are handler state at ``system/revision/{H}/branches/{name}``,
         where ``{H}`` is the prefix hash — **not** the unhashed
@@ -1073,7 +1074,10 @@ class RevisionClient:
         )
 
     async def create_tag(self, name: str, *, version: bytes | None = None) -> bytes | None:
-        """Tag ``version`` (default: current HEAD) as ``name``."""
+        """Tag ``version`` (default: current HEAD) as ``name``.
+
+        Returns the tagged version, or ``None`` for a caller that cannot `get`
+        the prefix (see `create_branch`)."""
         data: dict[str, Any] = {"prefix": self._prefix, "action": "create", "name": name}
         if version is not None:
             data["version"] = bytes(version)

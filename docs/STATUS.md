@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-22 at `6542 passed, 81 skipped in 167.99s`, exit 0.** The skips are
+measured 2026-11-22 at `6556 passed, 81 skipped in 167.96s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,24 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Measured at both hash formats: a reference write stops disclosing the head, and SHA-384 sessions and reads are fixed (2026-11-22, later)
+
+Measured against the cohort's frozen conformance check set at **both** content-hash formats. Every pass that runs here
+has the check-set digest the other implementations measured, and there are no failures at either format except the
+two rows that need carried admission.
+
+| area | what changed here |
+|---|---|
+| **REVISION `create`** | `branch`/`tag` `create` with no source answers `version` only to a caller that may read the history. It returned the head to anyone |
+| **TREE `extract`, REVISION `fetch-diff`** | a leaf entity this peer does not hold is `502 incomplete_walk`, never left out of the bundle. `fetch-diff` checks only leaves it would carry |
+| **SHA-384 sessions** | a SHA-384 peer reuses a connection's capability on reconnect, as SHA-256 peers already did |
+| **SHA-384 http-poll reads** | a fetched entity keeps the hash it was verified by, in that hash's format, so a SHA-384 peer resolves peer-issued registry names |
+
+**Still open here:** carried admission (INBOX §3.2a); an incomplete `pull` keeps the pages it received; a REVISION
+mixed node is not yet withheld whole; a subscription ended by a failed liveness check binds no `lost` marker; REVISION
+`config` and `merge-config` do not yet refuse an operation that serves no principal; and three readers treat an absent
+capability as the peer's own act, pending an audit.
 
 ## A grant is read one way: four confidentiality holes close, and a stored subscription is re-decided at restart (2026-11-22)
 

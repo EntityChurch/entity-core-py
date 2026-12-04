@@ -1825,6 +1825,17 @@ def _history_refusal(ctx: HandlerContext, prefix: str) -> dict[str, Any] | None:
     )
 
 
+def _created(
+    ctx: HandlerContext, prefix: str, named: dict[str, str], version: bytes | None,
+) -> dict[str, Any]:
+    """A `branch`/`tag` `create` result: `version` only for a caller the
+    history gate admits (go `-22-c` §1, REVISION §4.3.10)."""
+    data: dict[str, Any] = {"status": "created", **named}
+    if _history_refusal(ctx, prefix) is None:
+        data["version"] = version
+    return data
+
+
 def _readable_bindings(
     ctx: HandlerContext, prefix: str, bindings: dict[str, bytes],
 ) -> dict[str, bytes]:
@@ -3101,8 +3112,11 @@ async def _handle_branch(
     if name and action == "list":
         action = "create"
 
-    # §15.3: `list` discloses version hashes, so it reads the history; a
-    # `create` returns no hash and is governed by its own grant (G-22a-2).
+    # §15.3: `list` discloses version hashes, so it reads the history. A
+    # `create` is governed by its own grant and is not read-gated, but it
+    # answers `version` only to a reader (go `-22-c` §1 corrected G-22a-2,
+    # whose "returns no hash" was false here too: a no-source `create`
+    # handed any caller the head).
     if action == "list" and (refused := _history_refusal(ctx, prefix)) is not None:
         return refused
 
@@ -3150,7 +3164,7 @@ async def _handle_branch(
             "status": 200,
             "result": {
                 "type": "system/revision/branch-result",
-                "data": {"status": "created", "branch": name, "version": start_hash},
+                "data": _created(ctx, prefix, {"branch": name}, start_hash),
             },
         }
 
@@ -3375,8 +3389,11 @@ async def _handle_tag(
     if name and action == "list":
         action = "create"
 
-    # §15.3: `list` discloses version hashes, so it reads the history; a
-    # `create` returns no hash and is governed by its own grant (G-22a-2).
+    # §15.3: `list` discloses version hashes, so it reads the history. A
+    # `create` is governed by its own grant and is not read-gated, but it
+    # answers `version` only to a reader (go `-22-c` §1 corrected G-22a-2,
+    # whose "returns no hash" was false here too: a no-source `create`
+    # handed any caller the head).
     if action == "list" and (refused := _history_refusal(ctx, prefix)) is not None:
         return refused
 
@@ -3427,7 +3444,7 @@ async def _handle_tag(
             "status": 200,
             "result": {
                 "type": "system/revision/tag-result",
-                "data": {"status": "created", "tag": name, "version": target_hash},
+                "data": _created(ctx, prefix, {"tag": name}, target_hash),
             },
         }
 
@@ -4065,14 +4082,20 @@ async def _handle_fetch_diff(
     # those (content-addressed equality skips shared subtrees + leaves).
     included: dict[bytes, dict[str, Any]] = {}
     if target_root is not None:
-        collect_trie_entities_except(target_root, skip, cs, included)
         # Readable is per path (core -L Amendment 3 item 6), with a base and
         # without one: a leaf the principal may not `get` at any path it is
         # bound at in the target trie is not carried, nor a node whose whole
-        # subtree is bound under such paths.
+        # subtree is bound under such paths. The reader walks first so that
+        # an unheld leaf answers `502 incomplete_walk` (SA-PY-135) only where
+        # it would have been carried — never naming an unreadable one.
         reader = _PathReader(ctx, prefix)
         if not reader.all:
             reader.walk(target_root)
+        collect_trie_entities_except(
+            target_root, skip, cs, included,
+            serves=None if reader.all else reader.serves,
+        )
+        if not reader.all:
             included = {h: e for h, e in included.items() if reader.serves(h)}
 
     snapshot = Entity(type="system/tree/snapshot", data={"root": target_root})

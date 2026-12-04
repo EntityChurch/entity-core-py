@@ -45,7 +45,13 @@ from entity_core.peer.published_root import PublishedRootError, verify_published
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.trie import IncompleteWalk, collect_all_bindings
-from entity_core.utils.ecf import ecf_decode
+from entity_core.utils.ecf import (
+    ALG_ECFV1_SHA256,
+    ALG_ECFV1_SHA384,
+    UnsupportedContentHashFormatError,
+    ecf_decode,
+    validate_content_hash_format_code,
+)
 
 TRIE_NODE_TYPE = "system/tree/snapshot/node"
 
@@ -62,11 +68,18 @@ class HttpPollError(Exception):
         self.declared_by: bytes | None = None
 
 
-def _rehash(body: bytes) -> bytes:
-    """``0x00 ‖ SHA-256(body)`` — Mechanism A content verification (default
-    ECFv1-SHA256 format). Multi-hash formats are a follow-on; the C2 gate
-    uses the default format."""
-    return bytes([0x00]) + hashlib.sha256(body).digest()
+def _rehash(body: bytes, fmt: int) -> bytes:
+    """``fmt ‖ DIGEST(body)`` — Mechanism A content verification, under the
+    format the requested name carries (never this peer's home format: a
+    SHA-384 peer reads SHA-256-addressed content too). The raw body is
+    hashed, not a re-encoding of it, so a non-canonical body never verifies.
+    An unsupported format raises rather than being guessed."""
+    validate_content_hash_format_code(fmt)
+    if fmt == ALG_ECFV1_SHA256:
+        return bytes([fmt]) + hashlib.sha256(body).digest()
+    if fmt == ALG_ECFV1_SHA384:
+        return bytes([fmt]) + hashlib.sha384(body).digest()
+    raise HttpPollError("unsupported_hash_format", f"no digest for content_hash_format {fmt:#x}")
 
 
 class HttpPollClient:
@@ -109,13 +122,24 @@ class HttpPollClient:
         return self._verified(h, body)
 
     def _verified(self, h: bytes, body: bytes) -> Entity:
-        """Mechanism A, then decode and cache. Fails closed on mismatch."""
-        if _rehash(body) != h:
+        """Mechanism A, then decode and cache. Fails closed on mismatch.
+
+        ⛔ §1.8: the verified hash is carried on the entity and trusted from
+        here on. Decoded without it, the next ``compute_hash()`` recomputed
+        under this peer's default format, so at a SHA-384 home a
+        SHA-256-addressed entity was cached and bound under a name its own
+        signatures never target."""
+        try:
+            rehashed = _rehash(body, h[0]) if h else b""
+        except UnsupportedContentHashFormatError as exc:
+            raise HttpPollError("unsupported_hash_format", str(exc)) from exc
+        if rehashed != h:
             raise HttpPollError(
                 "content_hash_mismatch",
                 f"CONTENT_GET body does not rehash to {h.hex()} (hostile-CDN guard)",
             )
         entity = Entity.from_dict(ecf_decode(body))
+        entity.content_hash = h
         self.cs.put(entity)
         return entity
 

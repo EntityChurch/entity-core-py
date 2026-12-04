@@ -374,3 +374,45 @@ async def test_sha256_baseline_active_is_sha256():
             await conn.wait_closed()
     finally:
         await peer.stop()
+
+
+@pytest.mark.parametrize("held_format,reused", [
+    (ALG_ECFV1_SHA256, True),   # control: a held token of the active format is reused
+    (ALG_ECFV1_SHA384, False),  # §4.5a item 5: never across a format change
+])
+def test_a_held_handshake_token_is_reused_only_under_the_negotiated_format(held_format, reused):
+    """§4.5a item 5, decided where the format is negotiated. The peer read the
+    connection's active format before `handle_connect_authenticate` had
+    negotiated it — the SHA-256 default — so a SHA-384 connection never
+    reused its own token (the cohort's R3a rows at SHA-384). The guard now
+    sits inside the handler; this row pins its downgrade side."""
+    from entity_core.capability.grant import create_capability_token, create_full_access_grant
+    from entity_core.handlers.connect import (
+        DEFAULT_HANDSHAKE_TTL_MS,
+        create_connect_authenticate_execute,
+        handle_connect_authenticate,
+    )
+    from entity_core.protocol.auth import create_peer_entity
+    from entity_core.protocol.envelope import Envelope
+
+    with _default_format(ALG_ECFV1_SHA384):
+        responder, client = Keypair.generate(), Keypair.generate()
+        state = ConnectState(binding=bytes(32))
+        auth_exec, proof_included = create_connect_authenticate_execute(
+            client, state.binding, algorithm=ALG_ECFV1_SHA256, hash_formats=["ecfv1-sha256"],
+        )
+        grants = create_full_access_grant()
+        held = create_capability_token(
+            responder, create_peer_entity(client.public_key_bytes(), client.key_type),
+            grants, DEFAULT_HANDSHAKE_TTL_MS, algorithm=held_format,
+        )
+        _s, _r, _e, (cap, _g, _sig), minted = handle_connect_authenticate(
+            state, auth_exec.params,
+            Envelope(root=auth_exec.to_entity(), included=proof_included),
+            responder, grants, held_capability=held,
+            holds_issuance_record=lambda _h: True, record_issuance=lambda _t: None,
+        )
+        assert state.active_hash_format == ALG_ECFV1_SHA256
+        assert minted is (not reused)
+        assert (cap.compute_hash() == held[0].compute_hash()) is reused
+        assert cap.compute_hash()[0] == ALG_ECFV1_SHA256

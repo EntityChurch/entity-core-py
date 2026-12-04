@@ -1007,8 +1007,12 @@ def _collect_trie_entities(
     node_hash: bytes,
     collected: dict[bytes, dict[str, Any]],
     declared_by: bytes | None = None,
+    leaves: dict[bytes, bytes] | None = None,
 ) -> None:
     """Recursively collect trie node entities for extract envelope.
+
+    ``leaves``, when given, records each bucket leaf's declaring node, so a
+    leaf that does not resolve can name its R3 cut point.
 
     Per TREE §6.2: extract envelope MUST include all reachable trie nodes
     so the receiver can walk the trie to resolve bindings. v4.0 walks the
@@ -1035,7 +1039,10 @@ def _collect_trie_entities(
     # sub-node hash — recurse.
     for entry in ent.data.get("data", []):
         if isinstance(entry, (bytes, bytearray)):
-            _collect_trie_entities(content_store, bytes(entry), collected, node_hash)
+            _collect_trie_entities(content_store, bytes(entry), collected, node_hash, leaves)
+        elif leaves is not None:
+            for pair in entry:
+                leaves.setdefault(bytes(pair[1]), node_hash)
 
 
 # ---------------------------------------------------------------------------
@@ -1939,16 +1946,20 @@ async def _handle_extract(
 
     cs = ctx.emit_pathway.content_store
     included: dict[bytes, dict[str, Any]] = {}
+    declarers: dict[bytes, bytes] = {}
     try:
-        _collect_trie_entities(cs, trie_root, included)
+        _collect_trie_entities(cs, trie_root, included, leaves=declarers)
     except IncompleteWalk as walk:
         return _incomplete_walk_response(walk, trie_root, snapshot.compute_hash())
 
-    # Bundle data entities from bindings.
+    # Bundle data entities from bindings. §6.2 *"included MUST contain … all
+    # data entities referenced by leaf bindings"*: one not held is `502
+    # incomplete_walk` (`TREE-WALK-VALUE-1`, SA-PY-135), never omitted.
     for h in bindings.values():
         entity = cs.get(h)
-        if entity:
-            included[h] = entity.to_dict()
+        if entity is None:
+            return _incomplete_walk_response(IncompleteWalk(h, declarers.get(h)))
+        included[h] = entity.to_dict()
 
     # extract's contract is intentionally the system/envelope wrapper
     # shape (the operation IS the bundle — that's its purpose). The

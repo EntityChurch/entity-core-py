@@ -312,6 +312,24 @@ class TestTheResponderServesPerPath:
         assert x2 not in carried, "a leaf C2 may not `get` is not carried"
 
     @pytest.mark.asyncio
+    async def test_fetch_diff_an_unheld_leaf_is_502_only_where_it_would_be_carried(self, rig):
+        """SA-PY-135 (ruled 2026-11-21): an unheld leaf is `502
+        incomplete_walk`, never omitted — and only a leaf the responder
+        serves is checked, so the `502` never names one the caller cannot
+        `get`."""
+        cs = rig.emit.content_store
+        x2 = dict(collect_all_bindings(rig.other_root, "", cs))["x"]
+        held = cs._store.pop(x2)
+        c2 = await _op(_ctx(rig.emit, C2), "fetch-diff", {"prefix": "other/"})
+        assert c2["status"] == 200, "x is not C2's to read: it is not carried, so not checked"
+        owner = await _op(rig.owner, "fetch-diff", {"prefix": "other/"})
+        assert owner["status"] == 502, owner
+        err = owner["result"]["data"]
+        assert (err["code"], err["missing_hash"]) == ("incomplete_walk", x2)
+        cs._store[x2] = held
+        assert (await _op(rig.owner, "fetch-diff", {"prefix": "other/"}))["status"] == 200
+
+    @pytest.mark.asyncio
     async def test_fetch_diff_takes_a_carried_base_trie_from_what_was_carried(self, rig):
         """SUPPLIED: a base the caller carried is read only from what it
         carried — the skip set says nothing about what this peer holds."""
@@ -489,12 +507,24 @@ class TestAHistoryIsReadableOnlyUnderGetOfItsPrefix:
         r = await _op(_ctx(rig.emit, C2), operation, {"prefix": "other/", **data})
         assert r["status"] != 403, r
 
+    @pytest.mark.parametrize("operation", ["branch", "tag"])
     @pytest.mark.asyncio
-    async def test_a_branch_create_is_not_read_gated(self, rig):
-        """G-22a-2: `create` returns no hash; its own grant governs it."""
-        c3 = _ctx(rig.emit, C3)
-        r = await _op(c3, "branch", {"prefix": "other/", "action": "create", "name": "b1"})
+    async def test_create_is_not_read_gated_and_discloses_no_head_to_a_non_reader(
+        self, rig, operation,
+    ):
+        """go `-22-c` §1 (G-22c-1): `create` with no source stays ungated, but
+        its `version` is the head, and a caller the history gate refuses
+        learns no hash from it. A reader still gets it, so a peer that never
+        returns `version` cannot pass. A named source cannot leak: a non-reader
+        resolves no name (`_resolve_ref`), and a hash it supplied is its own."""
+        reader = await _op(_ctx(rig.emit, C2), operation,
+                           {"prefix": "other/", "action": "create", "name": "r1"})
+        assert reader["status"] == 200, reader
+        assert reader["result"]["data"]["version"] == rig.other_v2, reader
+        r = await _op(_ctx(rig.emit, C3), operation,
+                      {"prefix": "other/", "action": "create", "name": "n1"})
         assert r["status"] == 200, r
+        assert "version" not in r["result"]["data"], r
 
 
 class TestDiffAndStatusAnswerPerPath:

@@ -24,7 +24,10 @@ def snapshot_envelope(bindings: dict[str, bytes], carried: list[Entity]) -> dict
     root = build_trie(sorted(bindings.items()), scratch)
     snapshot = Entity(type="system/tree/snapshot", data={"root": root})
     nodes: dict[bytes, dict] = {}
-    collect_trie_entities_except(root, set(), scratch, nodes)
+    # Nodes only: ``scratch`` never held the leaves, which ride in ``carried``
+    # (or are the receiver's own). A refused leaf is neither carried nor
+    # checked; without that the walk is a strict bundle and fails on them.
+    collect_trie_entities_except(root, set(), scratch, nodes, serves=lambda _h: False)
     included = {h.hex(): node for h, node in nodes.items()}
     included.update({e.compute_hash().hex(): e.to_dict(include_hash=True) for e in carried})
     return {"root": snapshot.to_dict(include_hash=True), "included": included}

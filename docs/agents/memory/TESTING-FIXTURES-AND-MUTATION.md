@@ -10,6 +10,17 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐ **A FIXTURE THAT BORROWS A PRODUCTION WALKER INHERITS ITS TOLERANCE. TIGHTEN THE WALKER AND ROWS ABOUT SOMETHING
+  ELSE GO RED, SO STATE THE BORROWED PURPOSE AT THE CALL.**
+  *2026-11-22, SA-PY-135. Enforcement point: `tests/trie_envelopes.py` calls `collect_trie_entities_except` with
+  `serves=lambda _h: False`, i.e. nodes only.*
+  Making the bundle collector fail on an unheld leaf reddened **35 rows** across the companion and identity suites, and
+  none of them was about bundles. `snapshot_envelope` used the collector to gather trie **nodes** from a scratch store
+  that never held the leaves, because they ride in `carried`. That worked only because a missing leaf used to be
+  skipped. ⚠ **Bisect a mass red to the shared helper before reading any one row**: every traceback ran through
+  `trie_envelopes.py:27`. ⚠ **Run it in a worktree outside the sibling layout and 25 rows skip**, the sibling-vector
+  ones. That is the location, not the change: compare against base `dev` in the same worktree.
+
 - ⭐⭐ **A FIXTURE THAT REACHES ITS STATE THROUGH A DEFECT GOES RED WHEN THE DEFECT IS FIXED — AND THE
   FIX IS A HISTORY THE TEXT ALLOWS, NOT A WEAKER ASSERTION.**
   *2026-11-10 (cut F, repair set §7.11). Enforcement point: the precondition asserts in

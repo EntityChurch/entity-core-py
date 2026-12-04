@@ -1396,8 +1396,13 @@ def handle_connect_authenticate(
     # -K §4.2: a previously minted token is handed back only while **its
     # issuance record is held** — after a restart under the same key the
     # session entity may name a token this peer no longer honors.
+    #
+    # §4.5a item 5: a held token authored under another format is never
+    # reused. Decided here because `active_format` is negotiated in this
+    # function; the caller cannot know it yet.
     if (
         held_capability is not None
+        and held_capability[0].compute_hash()[0] == active_format
         and holds_issuance_record(held_capability[0].compute_hash())
         and _handshake_token_is_reusable(
             held_capability[0], now_for_mint, hash_is_revoked, expires_in_ms,

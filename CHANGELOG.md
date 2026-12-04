@@ -73,6 +73,9 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   counted and named excluded paths. Both now answer per path. `log`, `fetch`, `fetch-diff`, `diff`, `find-ancestor`,
   `status` and `branch`/`tag` `list` refuse `403 capability_denied` to a caller without `get` on the prefix itself,
   before reading anything.
+- ⛔ **SECURITY. REVISION `branch` and `tag` `create` with no source returned the history's head to any caller**, so a
+  caller refused `branch list` and `status` could still learn the head by creating a reference. `create` is still not
+  read-gated, but it answers `version` only to a caller with `get` on the prefix.
 - ⛔ **SECURITY. A LOCAL-FILES content-mode `write` reassembled any blob this peer held**, so `write` could copy another
   principal's content into a readable file. The blob and each chunk it lists are now admitted only when supplied or
   bound in `system/content` where the caller may `get`; otherwise `404 content_not_found`.
@@ -91,6 +94,17 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
   when a page adds nothing.
 - **REVISION codes:** a re-resolve is `404 no_conflict` (was `conflict_not_found`, and was asked after `resolved`); a
   name in a version slot that resolves to nothing is `404 version_not_found` (was `ref_not_found`, not a defined code).
+- **A SHA-384 peer reuses its connection capability on reconnect.** It minted a fresh one on every handshake, because
+  the check for a cached capability's hash format ran before the connection's format had been negotiated, and so saw
+  SHA-256. A cached capability is still never reused across a format change.
+- **A SHA-384 peer reads http-poll content addressed in another format.** An entity fetched by its SHA-256 hash was
+  re-hashed under SHA-384 after verification, so a registry binding's signature was never found and a peer-issued name
+  did not resolve. A fetched entity now keeps the hash it was verified by, and a body addressed under SHA-384 can be
+  verified at all.
+- **An unheld leaf entity at TREE `extract` or REVISION `fetch-diff` is `502 incomplete_walk`**, carrying the leaf as
+  `missing_hash` and the trie node that names it as `declared_by`. Both used to omit it and return a shorter bundle
+  that still verified. `fetch-diff` checks only the leaves it would carry, so the error never names a hash bound only
+  where the caller may not `get`.
 
 **A hash the caller names is authority to nothing (`-L`), a merge is one version, and a revoked token stays revoked across a restart (`-K` DRAFT 3):**
 

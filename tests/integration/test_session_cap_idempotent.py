@@ -101,7 +101,6 @@ async def test_session_entity_persists_in_tree_after_handshake(server_peer):
         read_session,
         session_path,
     )
-
     from entity_core.protocol.auth import create_identity_entity
 
     client_keypair = Keypair.generate()
@@ -140,3 +139,53 @@ async def test_session_entity_persists_in_tree_after_handshake(server_peer):
     finally:
         conn.close()
         await conn.wait_closed()
+
+
+@pytest.fixture
+async def server_peer_sha384():
+    """A peer booted as ``--hash-type sha384`` boots it: the process-global
+    default is the home format, and the handshake negotiates SHA-384."""
+    from entity_core.utils.ecf import (
+        ALG_ECFV1_SHA384,
+        get_default_hash_algorithm,
+        set_default_hash_algorithm,
+    )
+
+    previous = get_default_hash_algorithm()
+    set_default_hash_algorithm(ALG_ECFV1_SHA384)
+    peer = (
+        PeerBuilder()
+        .with_keypair(Keypair.generate())
+        .with_default_handlers()
+        .debug_mode(True)
+        .build()
+    )
+    await peer.start("127.0.0.1", 19118)
+    try:
+        yield peer
+    finally:
+        await peer.stop()
+        set_default_hash_algorithm(previous)
+
+
+@pytest.mark.asyncio
+async def test_repeat_handshake_reuses_the_cap_under_sha384(server_peer_sha384):
+    """The cohort gate's `session_persists_across_redial` and
+    `r3a_cap_hash_stable_across_reconnect`, at a SHA-384 home: R3a holds
+    whatever the format, so the second handshake hands back the first cap."""
+    client_keypair = Keypair.generate()
+    caps = []
+    for _ in range(2):
+        conn = await Connection.connect(
+            "127.0.0.1", 19118, client_keypair,
+            expected_peer_id=server_peer_sha384.peer_id,
+        )
+        assert conn.capability is not None
+        caps.append(conn.capability)
+        conn.close()
+        await conn.wait_closed()
+        await asyncio.sleep(0.05)
+    assert len(caps[0]["content_hash"]) == 49, "rig: the handshake did not run at SHA-384"
+    assert caps[1]["content_hash"] == caps[0]["content_hash"], (
+        "second handshake minted a NEW cap at SHA-384; R3a requires reuse"
+    )

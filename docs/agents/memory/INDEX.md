@@ -12,14 +12,14 @@ index, on demand.
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 27 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 33 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 45 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 96 |
-| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 75 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 97 |
+| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 76 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 22 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 14 |
-| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 22 |
+| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 23 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 15 |
 
-⚠ **Measured, 2026-11-20 after the -L round** (**349** total, +3 — routed-claims, testing, build; after -K DRAFT 2: 346, +1 — build; after -K: 345, +2 — authorization, dispatch; after item 5: 343, +3 — authorization, testing, filing; after the `-H` review: 340, +1 — authorization; after cut H: 339, +1 — authorization; after cut G: 338, +1 — authorization; after cut F: 337, +1 — testing; after cut E: 336, +1 — testing; after cut D: 335, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,
+⚠ **Measured, 2026-11-22 after G-22c-1, SA-PY-135 and the SHA-384 pair** (**352** total, +3 — authorization, testing, validator; after the -L round: 349, +3 — routed-claims, testing, build; after -K DRAFT 2: 346, +1 — build; after -K: 345, +2 — authorization, dispatch; after item 5: 343, +3 — authorization, testing, filing; after the `-H` review: 340, +1 — authorization; after cut H: 339, +1 — authorization; after cut G: 338, +1 — authorization; after cut F: 337, +1 — testing; after cut E: 336, +1 — testing; after cut D: 335, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,
 one spec-reading; after T8's cut: 329, +3 — authorization, testing, build; 2026-11-05: 326, +8 — two spec-reading, two testing, two routed-claims, two validator; none could go to `AGENTS.md`, which is at its 30 KiB cap), one
 count per top-level entry and reproducible in one command — **and the command has to exclude
 this file**:

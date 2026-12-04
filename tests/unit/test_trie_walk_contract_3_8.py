@@ -158,6 +158,26 @@ class TestTheWalkersFailRatherThanShorten:
             collect_trie_entities_except(root, set(), cs, {})
         _want(exc, interior, root)
 
+    def test_a_bundle_never_ships_without_a_leaf_entity_it_names(self):
+        """SA-PY-135 (ruled 2026-11-21): ``TREE-WALK-VALUE-1`` reaches a
+        bundle — an unheld leaf is the walk failing, declared by its node."""
+        cs = ContentStore()
+        leaves = [cs.put(Entity(type="test/doc", data={"leaf": i})) for i in range(3)]
+        root = build_trie([(f"k{i}", h) for i, h in enumerate(leaves)], cs)
+        assert not _links(root, cs), "one node: the root declares every leaf"
+        collect_trie_entities_except(root, set(), cs, {})  # control
+        _withhold(cs, leaves[1])
+        with pytest.raises(IncompleteWalk) as exc:
+            collect_trie_entities_except(root, set(), cs, {})
+        _want(exc, leaves[1], root)
+
+        got: dict[bytes, dict] = {}
+        collect_trie_entities_except(root, set(), cs, got, serves=lambda h: h != leaves[1])
+        assert leaves[1] not in got and {leaves[0], leaves[2]} <= set(got), (
+            "a leaf the responder does not serve is neither carried nor checked"
+        )
+        collect_trie_entities_except(root, {leaves[1]}, cs, {})  # in the skip set
+
     def test_the_one_tolerant_walk_is_the_skip_and_serve_set(self):
         """R4's opt-in: ``collect_trie_hashes`` comes back SMALLER and raises
         nothing, because every caller uses it as a set where smaller is the
@@ -229,6 +249,36 @@ class TestTheOperationsAnswer502:
         err = got["result"]["data"]
         assert err["missing_hash"] == root
         assert err["declared_by"] == target, "R3: a root is declared by its snapshot"
+
+    def test_extract_withheld_leaf_entity(self):
+        """§6.2: *"included MUST contain … all data entities referenced by
+        leaf bindings"* — one not held is `502`, never a shorter bundle."""
+        cs = ContentStore()
+        pathway = EmitPathway(cs, EntityTree("p1"))
+        hs = [pathway.emit(f"src/k{i}", Entity(type="test/doc", data={"x": i})).hash
+              for i in range(3)]
+
+        wide = {"grants": [{
+            "handlers": {"include": ["*"]}, "operations": {"include": ["*"]},
+            "resources": {"include": ["*"]},
+        }]}
+        ctx = HandlerContext(
+            local_peer_id="p1", remote_peer_id="p1", handler_grant=wide,
+            caller_capability=wide, emit_pathway=pathway, handler_pattern="system/tree",
+        )
+
+        def extract():
+            return asyncio.run(tree_handler(
+                "system/tree", "extract", {"data": {"prefix": "src/"}}, ctx,
+            ))
+
+        assert extract()["status"] == 200  # control
+        _withhold(cs, hs[1])
+        got = extract()
+        assert got["status"] == 502, got
+        err = got["result"]["data"]
+        assert (err["code"], err["missing_hash"]) == ("incomplete_walk", hs[1])
+        assert err["declared_by"] is not None, "R3: the node whose bucket names the leaf"
 
     def test_merge_binds_nothing_from_a_trie_with_a_withheld_node(self):
         cs, pathway, root, _base, _target = self._rig()

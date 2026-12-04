@@ -86,15 +86,15 @@ optimisation rather than authority; name the member; mark `uri` optional.
 
 ## SA-PY-135 — a missing LEAF entity: TREE-WALK-VALUE-1 fails the walk, and go omits it
 
-**Status:** ✅ **RULED 2026-11-21, against our build** (= G-20d-8): an unheld leaf at `extract`/`fetch-diff` is `502 incomplete_walk`, never omitted. ⚠ **Not yet built at py.** arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet). Found building EXTENSION-TREE §3.8 R1.
+**Status:** ✅ **RULED 2026-11-21, against our build** (= G-20d-8): an unheld leaf at `extract`/`fetch-diff` is `502 incomplete_walk`, never omitted. **Built** at py `f51f178` (`fetch-diff` checks only a leaf it would carry, so the `502` never names an unreadable one). arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (same packet). Found building EXTENSION-TREE §3.8 R1.
 
 **The text.** Appendix A `TREE-WALK-VALUE-1`: *"a withheld bucket value entity, not a link, also fails"*. R2: a node's
 children are *"every bucket tuple's `value_hash` and every link"*. §6.2 says both *"`included` contains what is locally
 available"* and *"included MUST contain … all data entities referenced by leaf bindings"*. go's
 `CollectTrieEntitiesExcept`: *"A missing LEAF entity is still omitted."*
 
-**What we do meanwhile.** A missing **node** is `502 incomplete_walk` everywhere; a missing **leaf entity** is omitted
-in `extract` and `collect_trie_entities_except`, as go does. VALUE-1 is not ported.
+**What we did meanwhile** (until `f51f178`). A missing **node** was `502 incomplete_walk` everywhere; a missing **leaf
+entity** was omitted in `extract` and `collect_trie_entities_except`, as go did. VALUE-1 was not ported.
 
 **Proposed edit.** Say whether R1 reaches leaf entities, and reconcile §6.2's two sentences.
 

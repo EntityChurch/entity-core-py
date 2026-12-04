@@ -10,6 +10,19 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐ **A WRITE THAT ANSWERS A HASH IS A READ. GATING THE READS AND NOT THE WRITES THAT ECHO WHAT THEY READ LEAVES THE
+  READ OPEN BY ANOTHER NAME.**
+  *2026-11-22, go `-22-c` §1 (G-22c-1). Enforcement point:
+  `tests/unit/test_revision_a67_admission.py::TestAHistoryIsReadableOnlyUnderGetOfItsPrefix::test_create_is_not_read_gated_and_discloses_no_head_to_a_non_reader`,
+  red before `3f1f034`.*
+  §15.3 gated `branch`/`tag` `list` and `status`, and left `create` ungated on G-22a-2's premise that it *"returns no
+  hash"*. It returned `version: <head>` on the no-source arm, so a caller refused the head by `list` learned it from
+  `create`. **Our own comment beside the gate stated the false premise**, and so did go's decision at its seat. Rust
+  found it by reading the response, not the rule. Two seats taking one premise on trust is still one check, not two.
+  ⚠ **When a read gate lands, grep every operation's result for the value the gate protects**, not only the
+  operations the rule names. The named-source arm could not leak: a non-reader resolves no name, and a hash it
+  supplied is its own.
+
 - ⭐⭐ **-K TURNS EVERY HAND-SIGNED LOCAL ROOT IN THE SUITE INTO A REFUSAL, AND THE REFUSAL IS RIGHT.
   RECORD IT IN THE FIXTURE, NEVER BY RELAXING THE CHECK.**
   *2026-11-17, -K. Enforcement points: `tests/integration/test_k_issuance_records.py` (the §8 rows, mutation-checked
