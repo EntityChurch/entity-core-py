@@ -10,6 +10,91 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **A QUOTA CHARGED PER THING CARRIED, NOT PER THING WRITTEN, EXHAUSTS ITSELF ON THE
+  ENTITIES EVERY REQUEST RE-CARRIES — AND THE SYMPTOM IS FOUR REVOCATION ROWS RED.**
+  *2026-10-08, core post-0.8.3.25 rev 7 R-1. Enforcement point: the slot read in
+  `Peer._bind_envelope_signatures` (charge only when the slot does not already hold this
+  signature), plus `tests/unit/test_rev6_rev7_the_rest.py::test_the_quota_count_rebuilds_
+  from_charged_to`.*
+  S-7's durable-write bound counts each binding against the chosen party's quota. The first
+  build charged **per signature in `included`**, before looking at anything — and every
+  request on a connection re-carries the same entities (the connect capability's own
+  signature, the granter identity's). One operator-chosen harness burned its whole 1,024-write
+  quota inside a few hundred checks, after which **every case-(b) revoke answered `429
+  rate_limited`**: `revocation_by_granter_without_revoke_cap`, `_of_expired_link`,
+  `_of_widened_link`, `revocation_case_b_marker_charged_to_root_grantee`. Four rows about
+  revocation, none about quotas, and the local suite could not see any of it — a quota only
+  empties under traffic.
+  ⭐ **go had already written the rule down and we read it as being about something else**
+  (`-08-b` §4.1): *"decide what to persist from the durable state."* We applied it to the
+  *what*, not to the *accounting*. **A charge is a write, so it obeys the same rule**: read
+  the slot, and a signature already bound is not a durable write and not a charge.
+  **The general shape:** a bound whose unit is *"things presented"* rather than *"state
+  added"* is not a bound on growth, and on a long-lived connection the two differ by orders of
+  magnitude. When a quota exists, ask what one unit of it buys and whether the caller can make
+  the same purchase twice.
+
+- ⭐⭐ **"HAS THIS PEER ALREADY COMMITTED TO X" READ FROM DURABLE STATE ALONE IS CIRCULAR WHEN
+  THE COMMIT IS WHAT THE PREDICATE GATES.**
+  *2026-10-08, core post-0.8.3.25 rev 7 R-1/S-7. Enforcement point:
+  `capability.durable_write._signed_here_for_request` vs `_signed_by_local` — two functions,
+  deliberately, so the two questions cannot be confused.*
+  S-7 makes a constituent of *"a multi-granter root whose group this peer holds, **or whose
+  root this peer has signed**"* an operator-chosen party. We read *"has signed"* from the tree
+  only, which is right for the **acceptance** condition and **fatal** for the
+  **chosen** one: not bound → not chosen → R-1 does not ingest → never bound. Four
+  `multisig.withdrawal_*` rows red against a root this peer had signed and admitted, because
+  the only record of the signature was the request that carried it.
+  **The break is which question is being asked.** *"Did we sign it"* is answerable from the
+  request — only our key can produce that signature, and S-11 (1) lets a co-sign path produce
+  one only for a group we held, so its existence is the record. *"Have we already committed
+  to it"* is not, and must read the store (that is go's trap, the one above). The two are one
+  sentence in the spec and two functions in the code.
+  **The general shape:** a predicate that gates a write and is also answered *by* that write
+  is circular, and the circle is invisible in-process — in a unit test the install and the
+  read share one store. Ask of every *"have we already"*: can the thing it gates be the only
+  way the answer becomes true?
+
+- ⭐ **A THRESHOLD COUNT USED AS A SIGNATURE CHECK REFUSES THE PRE-THRESHOLD CASE A LATER ARM
+  EXISTS TO SERVE.**
+  *2026-10-08, S-7 rev 6 #2 (`SA-PY-78`, taken). Enforcement point:
+  `capability.revoke_authority.case_b_authority` — the withdrawal is decided **before** check
+  1 — plus `tests/unit/test_s7_case_b_revoke.py`'s five withdrawal rows.*
+  Case (b)'s check 1 is *"every link's signature verifies against its `granter`"*, and for a
+  multi-granter root the natural reading is the threshold count. S-7 then says *"a withdrawal
+  does not wait for the root to reach `threshold`"* — so the generic check refused the
+  specific case, and the specific case is the one the feature exists for: *"a constituent who
+  signed during the approval window and then learns the coordinator is compromised must be
+  able to withdraw before the last signature arrives."*
+  We filed the refusal as `SA-PY-78` and go reported the identical behaviour for the identical
+  reason. **Two seats converging on a refusal was not agreement that the clause was wrong** —
+  arch gave the clause a referent and the count had to move out of the way.
+  **The general shape:** when a spec has a general rule and a named exception, check that the
+  general rule's *implementation site* is not upstream of where the exception is decided.
+  Ordering, not logic, is what makes an exception unreachable.
+
+- ⭐ **A SCOPE CHECK THAT ALSO REFUSES AN EXPIRED CAPABILITY MAKES EVERY EXPIRY A SCOPE
+  DENIAL, AND THE BELT-AND-BRACES IS WHAT DOES IT.**
+  *2026-10-08, core post-0.8.3.25 rev 7 G-1. Enforcement point: the four
+  `temporal_validity(...)` gates in `capability/checking.py` now refuse `malformed:` only.*
+  Four scope predicates (`check_handler_scope`, `check_resource_scope`,
+  `check_path_permission`, `find_matching_grant`) opened with *"temporal validity:
+  representability, then bounds … fail closed here, and refuse with the §5.2 disposition at
+  the chain walk."* Defensible as defence in depth, and **it pre-empted the code**: with
+  S-5's order split into *chain → scope → validity → revocation*, an expired capability that
+  **does** cover its target was refused by the scope step as `403 capability_denied` before
+  the validity step could call it `capability_expired`. go measured both halves
+  (`authz_expired_1`, `validity_empty_interval_expired`) and the deferral we had just built
+  for G-1 was invisible behind them.
+  **Representability stayed.** CAP-6a makes an unrepresentable timestamp *malformed*, which is
+  not a validity verdict — a token no conformant peer could have encoded grants nothing at any
+  step. That is the line: a scope check may refuse what is **unreadable**, never what is
+  **untimely**.
+  **The general shape:** a redundant check is free only while it agrees with the
+  authoritative one. The day an order is pinned, every duplicate upstream of the pinned step
+  is a wrong answer waiting for the right input — so when a spec pins an order, grep for the
+  predicate at every site, not just the one the order names.
+
 - ⭐⭐ **DELETING A SECOND REVOCATION AUTHORITY TURNS EVERY WRITE PATH THAT RELIED ON IT INTO A
   SILENT NO-OP. GREP FOR AN UNBIND WITH NO MARKER WRITE.**
   *2026-10-07, S-7 (post-`0.8.3.25`). Enforcement point:

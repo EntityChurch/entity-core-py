@@ -106,13 +106,21 @@ async def test_cross_peer_dispatch_uses_scoped_cap_and_bundles_chain(peer_b):
 
         # Capture what B ingests off the wire.
         captured = []
-        orig = peer_b._store_included_entities
+        # ⚠ **The spy hangs off the INGESTION seam, and the seam moved.**
+        # It used to wrap `_store_included_entities`, which ran on every
+        # inbound frame; under core rev 7 R-1 an inbound EXECUTE's `included`
+        # is request-scoped and that method is not called for one at all — so
+        # the spy captured nothing and the row failed with *"no EXECUTE
+        # envelope captured"*, which reads like the wire dropping the frame
+        # rather than an instrument pointing at a method the path no longer
+        # takes. `ingest_inbound_execute` is the EXECUTE path's own seam.
+        orig = peer_b.ingest_inbound_execute
 
-        def _spy(env):
+        def _spy(env, **kwargs):
             captured.append(env)
-            return orig(env)
+            return orig(env, **kwargs)
 
-        peer_b._store_included_entities = _spy
+        peer_b.ingest_inbound_execute = _spy
 
         resp = await conn.execute(
             uri=f"entity://{peer_b.peer_id}/system/inbox",
@@ -233,13 +241,21 @@ async def test_chain_depth_rides_the_cross_peer_wire(peer_b):
     conn = await Connection.connect("127.0.0.1", 19077, kp_a)
     try:
         captured = []
-        orig = peer_b._store_included_entities
+        # ⚠ **The spy hangs off the INGESTION seam, and the seam moved.**
+        # It used to wrap `_store_included_entities`, which ran on every
+        # inbound frame; under core rev 7 R-1 an inbound EXECUTE's `included`
+        # is request-scoped and that method is not called for one at all — so
+        # the spy captured nothing and the row failed with *"no EXECUTE
+        # envelope captured"*, which reads like the wire dropping the frame
+        # rather than an instrument pointing at a method the path no longer
+        # takes. `ingest_inbound_execute` is the EXECUTE path's own seam.
+        orig = peer_b.ingest_inbound_execute
 
-        def _spy(env):
+        def _spy(env, **kwargs):
             captured.append(env)
-            return orig(env)
+            return orig(env, **kwargs)
 
-        peer_b._store_included_entities = _spy
+        peer_b.ingest_inbound_execute = _spy
 
         await conn.execute(
             uri=f"entity://{peer_b.peer_id}/system/tree",

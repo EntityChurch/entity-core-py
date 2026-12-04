@@ -151,21 +151,44 @@ class _QuorumEventHook:
         ctx = _HookCtx(self._extension._emit_pathway)
         try:
             process_quorum_attestation(entity, ctx)
-        except Exception:
+        except Exception as exc:
             # Validation failures from missing prerequisites (signatures
             # not yet present, predecessor missing) are non-fatal at
             # the hook layer — cache stays untouched per §4.2.1
             # NON-trigger #1.
-            pass
+            #
+            # ⛔ **But it used to swallow them SILENTLY, and that hid a
+            # defect of a different kind.** When the validators widened to
+            # read the request's view (core rev 7 R-1), `_HookCtx` had no
+            # `included` attribute, the read raised `AttributeError`, and
+            # this arm reported it as *"validation failed"* — so the cache
+            # simply stopped invalidating. One unit row caught it, and its
+            # message said *"cache not invalidated"*, which is the symptom
+            # and not the cause. A bare `pass` here cannot tell *"the
+            # signature is not there yet"* from *"this code raised"*; the
+            # log line is what makes the second one findable.
+            logger.debug(
+                "quorum sync hook: inline validation of %s did not accept: "
+                "%s: %s", event.uri, type(exc).__name__, exc,
+            )
         return None
 
 
 class _HookCtx:
     """Minimal HandlerContext shim for hook-driven validation.
-    Carries only the emit_pathway used by validators."""
+
+    ⚠ **A shim is a contract, and this one has to carry every field the
+    validators read.** It carried `emit_pathway` alone, and when the
+    attestation validators widened to read a request's view (core rev 7
+    R-1's request-scoped `included`) the missing attribute raised inside the
+    hook's catch-all and the cache quietly stopped invalidating. There is no
+    request here, so the view is **empty** — which is the honest value: a
+    hook write is not a request and carries nothing request-scoped.
+    """
 
     def __init__(self, emit_pathway) -> None:
         self.emit_pathway = emit_pathway
+        self.included: dict = {}
 
 
 class QuorumExtension(Extension):

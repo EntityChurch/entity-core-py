@@ -63,6 +63,10 @@ from entity_handlers.conformance import (
     DispatchOutboundHandler,
     ECHO_HANDLER_PATTERN,
     DISPATCH_OUTBOUND_HANDLER_PATTERN,
+    VALIDATE_CLOCK_HANDLER_PATTERN,
+    VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
+    ValidateClockHandler,
+    ValidateDiscoveryDialHandler,
     dispatch_outbound_narrow_grant,
 )
 from entity_handlers.query import (
@@ -272,6 +276,10 @@ __all__ = [
     # Conformance test handlers (GUIDE-CONFORMANCE §7a — opt-in only)
     "EchoHandler",
     "DispatchOutboundHandler",
+    "VALIDATE_CLOCK_HANDLER_PATTERN",
+    "VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN",
+    "ValidateClockHandler",
+    "ValidateDiscoveryDialHandler",
     "ECHO_HANDLER_PATTERN",
     "DISPATCH_OUTBOUND_HANDLER_PATTERN",
     "dispatch_outbound_narrow_grant",

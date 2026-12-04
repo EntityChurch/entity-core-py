@@ -85,6 +85,35 @@ FindAuthorizingFn = Callable[[bytes, HandlerContext], "Entity | None"]
 # =============================================================================
 
 
+def _request_view(ctx: HandlerContext) -> dict[bytes, dict[str, Any]]:
+    """This request's `included` map, or ``{}`` for a caller that has none.
+
+    ``getattr``, not attribute access, and the reason is a measured one: the
+    quorum sync hook passes a **shim** carrying only `emit_pathway`, and when
+    these validators widened to read a request's view the missing attribute
+    raised inside that hook's catch-all — reported as *"validation failed"*,
+    so the cache silently stopped invalidating. A hook write is not a request
+    and has nothing request-scoped to offer; ``{}`` is the honest answer for
+    it, not an exception.
+    """
+    return getattr(ctx, "included", None) or {}
+
+
+def _request_entity(ctx: HandlerContext, h: bytes) -> Entity | None:
+    """An entity by hash: this **request's view** first, then the store.
+
+    Core rev 7 R-1: an inbound EXECUTE's `included` is request-scoped, so the
+    content store no longer answers *"did the caller supply this"*.
+    """
+    carried = _request_view(ctx).get(bytes(h))
+    if isinstance(carried, dict):
+        try:
+            return Entity.from_dict(carried)
+        except Exception:
+            pass
+    return ctx.emit_pathway.content_store.get(bytes(h))
+
+
 def _build_identity_index(ctx: HandlerContext) -> dict[bytes, dict[str, Any]]:
     """Build a hash→data map of V7 peer-keypair entities (`system/peer`)
     for the Ed25519 resolver.
@@ -98,12 +127,24 @@ def _build_identity_index(ctx: HandlerContext) -> dict[bytes, dict[str, Any]]:
     peer-keypair entities even before any tree binding exists for them.
     """
     out: dict[bytes, dict[str, Any]] = {}
+    # ⭐ **This request's own view first** (core rev 7 R-1). An inbound
+    # EXECUTE's `included` is request-scoped: verified, resolvable for this
+    # dispatch, and persisted **nowhere** unless the chain's root grantee is
+    # operator-chosen. The two store passes below were the whole index while
+    # ingestion persisted every inbound entity; now a caller's own
+    # `system/peer` is in neither, and the resolver would answer *"unknown
+    # signer"* for a signature it is holding.
+    for h, raw in _request_view(ctx).items():
+        if isinstance(raw, dict) and raw.get("type") == "system/peer":
+            data = raw.get("data")
+            if isinstance(data, dict):
+                out[bytes(h)] = data
     # Tree-bound peer-keypair entities.
     for _uri, h in ctx.emit_pathway.entity_tree.all_bindings():
         entity = ctx.emit_pathway.content_store.get(h)
         if entity is None or entity.type != "system/peer":
             continue
-        out[h] = entity.data
+        out.setdefault(h, entity.data)
     # Content-store-only peer-keypair entities (dispatcher-ingested per SI-11).
     # iter_all yields (hash, entity) pairs.
     for h, entity in ctx.emit_pathway.content_store.iter_all():
@@ -133,18 +174,42 @@ def make_peer_resolver(ctx: HandlerContext) -> PeerResolver:
 def collect_signatures_for(
     ctx: HandlerContext, target_hash: bytes,
 ) -> list[dict[str, Any]]:
-    """Scan tree-bound `system/signature` entities targeting
-    `target_hash`. Per V7, signatures live at signer-relative paths
-    matching the invariant pointer pattern; we accept any bound
-    signature entity targeting `target_hash`."""
+    """Every `system/signature` over ``target_hash`` this dispatch can see.
+
+    **The request's `included` and the tree-bound slots**, in that order.
+    Per V7 signatures live at signer-relative paths matching the invariant
+    pointer pattern; any bound signature entity targeting ``target_hash``
+    counts, and the caller re-verifies each one against the signer's own
+    resolved identity — so widening where they are *found* widens nothing
+    about what is *believed*.
+
+    ⭐ **The `included` half is core rev 7 R-1, and it is what makes the rule
+    usable.** *"Request-scoped means a handler in the same request still
+    finds them at the pointer (through `ctx`)"* — and that is landed §6.5's
+    own promise, which R-1 keeps while removing the permanent binding. A
+    tree-only scan answers *"no signature supplied"* for a signature the
+    request is carrying, and the caller sees an attestation it just signed
+    reported invalid.
+    """
     sigs: list[dict[str, Any]] = []
+    seen: set[bytes] = set()
+    for h, raw in _request_view(ctx).items():
+        if not isinstance(raw, dict) or raw.get("type") != "system/signature":
+            continue
+        sig_target = (raw.get("data") or {}).get("target")
+        if isinstance(sig_target, (bytes, bytearray)) and bytes(sig_target) == target_hash:
+            sigs.append(raw)
+            seen.add(bytes(h))
     for _uri, h in ctx.emit_pathway.entity_tree.all_bindings():
+        if h in seen:
+            continue
         entity = ctx.emit_pathway.content_store.get(h)
         if entity is None or entity.type != "system/signature":
             continue
         sig_target = entity.data.get("target")
         if isinstance(sig_target, bytes) and sig_target == target_hash:
             sigs.append(entity.to_dict())
+            seen.add(h)
     return sigs
 
 
@@ -782,7 +847,11 @@ async def _handle_verify(
     if att_hash is None:
         return _error(400, "invalid_params", "attestation_hash is required")
 
-    att = ctx.emit_pathway.content_store.get(att_hash)
+    # This request's view, then the store (core rev 7 R-1): an attestation
+    # carried in `included` alone is no longer persisted on receipt, so a
+    # store-only read answers `404 attestation_not_found` for one the request
+    # is holding. §4.0 makes the context a contract surface for exactly this.
+    att = _request_entity(ctx, att_hash)
     if att is None or att.type != ATTESTATION_TYPE:
         return _error(404, "attestation_not_found", "attestation not found")
 

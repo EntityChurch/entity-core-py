@@ -253,14 +253,35 @@ def test_the_withdrawal_result_is_the_withdrawal_record():
 
     result = _write_withdrawal(ctx, root.compute_hash(), now=1_234)
     assert result["status"] == 200
-    assert result["result"]["type"] == "system/capability/withdrawal", (
+    # Rev 7 G-3 moved the result one level out: `revoke` answers a
+    # `system/capability/revoke-result {path?, record?, cached}` and **carries
+    # the record in `included`**, because a caller also cannot tell a marker
+    # from a withdrawal, or a bound record from a cached one, from the record
+    # alone. The obligation this row exists for is unchanged — the record's
+    # own fields must reach the caller — and it is now checked where they
+    # actually travel.
+    assert result["result"]["type"] == "system/capability/revoke-result"
+    record_hash = result["result"]["data"]["record"]
+    carried = {
+        e["content_hash"]: e for e in result["envelope_included"]
+    }
+    assert record_hash in carried, (
+        "the result names a record the response's `included` must carry, or "
+        "the caller cannot resolve it"
+    )
+    record = carried[record_hash]
+    assert record["type"] == "system/capability/withdrawal", (
         "rev 5 types the record `system/capability/withdrawal {token, "
         "signer, revoked_at, expires_at?}`; a status carrying the same "
         "values is the shape go measured red"
     )
-    data = result["result"]["data"]
+    data = record["data"]
     assert data["token"] == root.compute_hash()
     assert data["signer"] == ctx.author_identity_hash
+    assert data["charged_to"] == ctx.author_identity_hash, (
+        "rev 7 R-4: a withdrawal is charged to the withdrawing constituent, "
+        "always — the withdrawer never picks its payer"
+    )
     assert data["revoked_at"] == 1_234
     assert data["expires_at"] == 9_000, (
         "the root's `expires_at` is copied by the handler, and it is the "

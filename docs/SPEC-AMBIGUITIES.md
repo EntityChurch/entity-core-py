@@ -9,12 +9,237 @@ guess.
 Format: newest first. An entry stays until upstream rules, then records the ruling and the
 commit that adopted it.
 
+⭐ **`SA-PY-74`…`SA-PY-78` were all ruled on 2026-10-08 and all five are built**, which is
+this file's highest adoption round. The pattern is worth naming: **four of the five proposed
+the smallest edit that would close the gap** — type it `system/hash`, reach inside the value,
+add `charged_to` to the records, type and locate the group — and each was adopted roughly as
+proposed. `SA-PY-76` was taken as the *other* reading we offered, on the vacuity argument
+rather than on preference. A filing that names a concrete edit gets ruled; one that only
+names the gap waits.
+
+---
+
+## SA-PY-81 — R-1 makes AUTHZ-GRANTEE-1's 401 collide with S-7's 403, and only one of the two is normative
+
+**Status:** 🟡 **Open — filed 2026-10-08. A landed vector and a revision's prose want
+different codes for the same request, and the collision became ordinary under R-1.**
+
+**Sections:** landed §5.2 / PR-3 (AUTHZ-GRANTEE-1, *"grantee RESOLUTION precedes
+grantee/author matching"*) · proposal `POST-0.8.3.25` rev 5/6, S-7 *What a constituent may
+revoke* (*"one whose target is below the root is **403 `capability_denied`**"*) · rev 7 R-1.
+
+### The collision
+
+PR-3's carve-out is landed and we hold a row for it: a leaf capability whose `grantee` does
+not resolve to an identity entity is **`401 unresolvable_grantee`**, and that test runs
+*before* the grantee/author comparison — deliberately, so an unresolvable grantee is not
+collapsed into a generic 403.
+
+S-7 names a different code for a request that is a member of that set: a multi-granter
+constituent revoking a link **below** the group root *"is `403 capability_denied`"*. Under
+arch's rev-6 ruling that request falls through to case (a), where the first thing it meets is
+PR-3's resolution test — and the link below the root was granted to somebody else, so the
+grantee resolves only if that party's identity happens to be in `included`.
+
+### Why R-1 is what surfaced it
+
+Before R-1, every identity any caller had ever carried was in the content store, so almost
+every grantee resolved and the two rules agreed in practice. **With an inbound EXECUTE's
+`included` request-scoped, a chain presented without some other party's identity is
+ordinary** — and the answer flips from *"you are not the grantee"* to *"we cannot resolve
+this"*, which is a different claim about whose fault it is. go measures it as a WARN:
+*"refused, and the link below survives, but answered 401 `unresolvable_grantee`; S-7 names
+403 `capability_denied`."*
+
+### What we did
+
+**Kept the landed order, and did not reorder on the strength of prose.** We tried the
+reorder — resolve the grantee only when it claims to be the author — and it broke
+`test_authz_error_codes_v7_71.py::test_unresolvable_grantee_is_401_not_403`, which holds
+AUTHZ-GRANTEE-1 exactly. A reorder that makes a prose sentence green by making a landed
+vector red is the shape that leaves a seat non-conformant on the row nobody re-ran, so the
+behaviour stands and the collision is filed. The reasoning is at the call site in
+`protocol/auth.py`.
+
+### What upstream could rule
+
+1. **Narrow PR-3.** The carve-out exists for a capability with **no real recipient** — a zero
+   or malformed grantee, the bearer-cap surface SEC-18 surfaced. Say so: *"an absent, zero or
+   malformed `grantee` is `401 unresolvable_grantee`; a well-formed `grantee` that is not the
+   author is the 403 mismatch, and no resolution is attempted."* That makes both rules true,
+   and it is also the better answer on its own terms — resolving a grantee we are about to
+   reject for not being the author is work with no verdict attached.
+2. **Or say S-7 means "refused", not "refused with this code"**, and let the 401 stand for
+   this member. We would rather have (1): a code that says *"we cannot authenticate this"*
+   for a request that authenticated perfectly is the kind of answer a caller debugs in the
+   wrong place.
+
+We would adopt (1) same-hour.
+
+---
+
+## SA-PY-80 — "a root this peer bound by an act of its operator" and rev 6 #4's definition of *bound* disagree, so an authorized tree writer can make anyone operator-chosen
+
+**Status:** 🔴 **Open — filed 2026-10-08 while building revision 7's durable-write bound.
+A privilege escalation with a concrete path, from two sentences that are each fine alone.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 7, S-7 *The durable-write bound* (*"a party the
+operator chose"*, second kind) · rev 6 #4, S-9 (*"a stored capability link"*).
+
+### The two sentences
+
+Revision 7 names the second kind of operator-chosen grantee:
+
+> *"an **operator-chosen grantee**: a key named by an exact-match
+> `system/capability/policy/{peer}` entry whose `grants` are non-empty, or **the grantee of a
+> root link this peer bound by an act of its operator**."*
+
+Revision 6 #4 defines what *bound* means, for S-9's retention tiers:
+
+> *"**A stored capability link** is one this peer has bound in its own tree, **by its own act
+> or an authorized caller's**: §5.1's `capability_path_for` … returns a path for it."*
+
+Each is sensible in its own place. Together they are a contradiction: revision 7 asks for *an
+act of its **operator***, and the only definition of *bound* the proposal gives explicitly
+admits **an authorized caller's** act.
+
+### The escalation, concretely
+
+A caller holding `tree:put` on `system/capability/grants/` — a narrower grant than operator
+authority, and a perfectly ordinary one to delegate to a provisioning service — binds a root
+link of its own choosing there. Under rev 6 #4's definition that link is now *bound*, so under
+rev 7 its grantee is **operator-chosen**, and that grantee can:
+
+* bind signatures over targets of its choosing, permanently, charged to its own fresh quota
+  (R-1's second arm);
+* have its case-(b) revokes written as permanent markers rather than cached (R-2);
+* have a peer revocation naming it bound in the grow-only subtree rather than cached (S-9
+  tier 2);
+* **reach the declared seams** (R-3), including `system/validate/clock`, which moves this
+  peer's `F` — the one operation the proposal calls *"a remote clock attack"*.
+
+So a delegated write on one subtree composes into every durable store revision 7 was written
+to bound, plus the clock. **The bound holds against a fresh identity and leaks against a
+delegated writer**, which is the opposite of the ordering any of the other three kinds have.
+
+### Why no probe would find it
+
+`chain_payer` and S-9's retention are read-only predicates, and the escalation needs a grant
+nobody's check set issues: every cohort harness is either the floor or the operator. It is
+reachable only by reading the two definitions side by side, which is why it is filed rather
+than measured.
+
+### What we did
+
+Implemented revision 7 as written, with rev 6 #4's definition behind it
+(`durable_write.root_bound_by_operator` → `capability_path_for`), and recorded the gap here.
+We did **not** narrow it locally: `capability_path_for` is the only *"bound"* predicate the
+proposal gives, and inventing a second one — *"bound, and by us"* — would be inventing the
+rule rather than implementing it. The practical exposure at this seat is small because the
+floor does not reach `system/capability/grants/`.
+
+### What upstream could rule
+
+1. **Say which act.** Either revision 7 means rev 6 #4's definition — in which case delete
+   *"by an act of its operator"*, and state that a write capability on the grants directory
+   confers the power to make a grantee chosen — or it means something narrower, and the
+   narrower thing needs a name. The obvious one: *a root whose binding was made under a
+   capability rooted at an exact-match policy entry* — which is the first kind, applied
+   recursively, and collapses the second kind into it.
+2. **Or drop the second kind.** The first kind (an exact-match policy entry with non-empty
+   grants) is already the operator's unambiguous statement, and it is what every harness
+   actually uses. The second kind exists for a deployment that grants by binding rather than
+   by policy; if that is real, (1) is needed anyway.
+
+We would adopt (2) same-hour and (1)'s collapse same-day.
+
+---
+
+## SA-PY-79 — §6.5's "both routes produce identical post-state" cannot survive R-1, because a handler's authorized effect is now part of the post-state
+
+**Status:** 🟡 **Open — filed 2026-10-08 while building revision 7's R-1. A sentence the
+revision keeps and its own fix contradicts; routed because a cohort byte-comparison rests on
+it.**
+
+**Sections:** proposal `POST-0.8.3.25` rev 7, S-10's edit to §6.5 (*Envelope.included
+signature ingestion*) · landed §6.5 (*"Both routes produce identical post-state"*) ·
+`EXTENSION-CONTINUATION` CA-12.
+
+### The sentence, and what revision 7 says about it
+
+> *"The landed sentence **"Both routes produce identical post-state"** holds for the solicited
+> surfaces; for an inbound EXECUTE the post-state is **a function of the envelope and the
+> chain's root**, which every peer computes the same way."*
+
+That is the claim this entry disputes. Revision 7's own §4-level guidance — and go's build
+note, and ours — is that a **continuation install must persist the chain's signatures and the
+`system/peer` entities they name, as its own authorized effect**, because CA-12 persists only
+the links and a deferred authority verifies its chain long after the install request is gone.
+
+So for one and the same envelope:
+
+* dispatched at `system/continuation:install`, the post-state contains the chain's signatures;
+* dispatched at `system/tree:get`, it contains none of them.
+
+The post-state is therefore a function of the envelope, the chain's root, **and which
+operation ran** — and across seats, **which handlers that seat implements**. A peer with no
+continuation extension holds a different post-state for a byte-identical envelope than one
+that has it, with both conformant.
+
+### Why it matters beyond tidiness
+
+The sentence is load-bearing for cohort comparison. Keystone's *"bind only what a handler
+dereferences"* was declined precisely because *"it makes post-state a function of handler
+internals"* — and the accepted fix makes it a function of handler internals anyway, one level
+out: not of what a handler *reads*, but of what it *keeps*. If a check set ever compares
+post-state across seats for an inbound EXECUTE (nothing does today), it has to know the
+operation and the seat's extension set.
+
+### What we did
+
+Built it as revision 7 directs, including the install's persistence, and left the sentence
+alone. `continuation._persist_chain_proof` carries the reasoning at the call site.
+
+### What upstream could rule
+
+1. **Narrow the sentence.** *"For an inbound EXECUTE, **ingestion's** post-state is a
+   function of the envelope and the chain's root; what a handler persists as its own
+   authorized effect is the operation's, and is not part of this rule."* One clause, and it
+   makes the claim true.
+2. **And say the install's obligation out loud.** Every seat will hit it — go's gate caught
+   it the moment R-1 landed and ours would not have — so `EXTENSION-CONTINUATION` CA-12
+   should name the signatures and the `system/peer` entities alongside the links, rather than
+   leaving each seat to rediscover that a deferred authority needs them. go routed the same
+   request (`-08-a` T-5).
+
+We would adopt both as written.
+
 ---
 
 ## SA-PY-78 — S-7's pre-threshold withdrawal rests on a "group definition the local peer holds" that the core neither types nor locates, so the clause cannot be built
 
-**Status:** 🔴 **Open — filed 2026-10-07. Two independent seats are non-conformant on this
-clause, with the same cause, and neither invented a location.**
+**Status:** ✅ **RULED and ADOPTED — 2026-10-08, proposal revision 6 §12 item #2. Built at
+`36d3933`.**
+
+> **The ruling.** *"A held group is the existing `system/capability/multi-granter` type, bound
+> at `system/capability/multi-granters/{hex}`, `signers` sorted, found from a root by one
+> hash. A pre-threshold withdrawal is charged to its constituent. **py's new type is not
+> taken as proposed**: its `approval_window_ms` is consulted only by the signer, so it is
+> local policy, and a field inside the hashed entity would make the group impossible to find
+> from a root. **Dropping the condition is not taken**: it is the bound."*
+>
+> Our option (1) in the shape that works, and the correction is the useful part: we had put
+> the approval window **inside** the hashed entity, which would have made the group
+> unfindable from a root — the lookup is *"sort the root's `signers` the same way and hash
+> `{signers, threshold}`"*, and any per-group field varies the hash.
+>
+> ⛔ **And the clause was unreachable for a reason none of the three of us had named**: the
+> threshold count sits in the **chain predicate**, upstream of the withdrawal handler, so a
+> faithful implementation of the four conditions still fails every pre-threshold row.
+> `entity-core-rust` found and stated that (`ROUTING-2026-10-08-a` §1.1) and asked arch for
+> the sentence; we had the same shape and had described the symptom without the mechanism.
+> Revision 7 then made the condition apply to **every** withdrawal (R-4), not only a
+> pre-threshold one.
 
 **Sections:** proposal `POST-0.8.3.25` rev 5, S-7 *What a constituent may revoke*; S-11 (1);
 §3.6 `system/capability/multi-granter`.
@@ -70,8 +295,20 @@ gives up is the one the feature exists for.
 
 ## SA-PY-77 — a quota charged to the chain's root grantee cannot be rebuilt after a restart, because no record says who was charged
 
-**Status:** 🟡 **Open — filed 2026-10-07. A concrete fix is proposed; both seats have the
-same limitation.**
+**Status:** ✅ **RULED and ADOPTED — 2026-10-08, proposal revision 6 §12 item #5. Built at
+`36d3933`.**
+
+> **The ruling.** *"The count is durable private state. `charged_to` is added to the marker
+> and the withdrawal, so their share is rebuilt from the subtree. **Not on
+> `system/peer/revocation`**: that is the revoked key's own signed statement, and it cannot
+> carry a field its signer did not sign."*
+>
+> Taken as proposed on two of the three types we named, and the exclusion is the half we had
+> wrong: we had asked for the field on `system/peer/revocation` too, which cannot have it —
+> a key's self-revocation carries only what the key signed. So **a peer revocation's charge
+> stays per-process**, as does a signature binding's, and `entity-core-rust` filed that
+> residue as `ARCH-A6`. The direction it errs in is the safe one: a lost count refuses
+> **later**, never earlier.
 
 **Sections:** proposal `POST-0.8.3.25` rev 5, S-7 *Case-(b) growth is charged to the chain's
 root grantee*; S-9's retention tiers.
@@ -113,8 +350,24 @@ resolving each chain"* reconstruction logic from every seat.
 
 ## SA-PY-76 — §4.7's discovery-dial MUST is vacuous under the reading one seat built, and both readings are available
 
-**Status:** 🟡 **Open — filed 2026-10-07. A live two-reading divergence on a security
-posture, not a defect at either seat.**
+**Status:** ✅ **RULED and ADOPTED — 2026-10-08, proposal revision 6 §12 item #6. Built at
+`c8c1e66`.**
+
+> **The ruling: reading B.** *"**Sequential.** The decision is made on the received `peer_id`,
+> by a callback or predicate the caller supplies. Accepting every identity is permitted, and
+> its cost is stated. **The MUST stays, and is no longer vacuous**: an implementation that
+> decides before the hello now breaks it, and K-17 drives both branches."*
+>
+> ⭐ **The vacuity argument is what carried it.** We did not argue that reading B was nicer;
+> we argued that under reading A *"MUST NOT send `authenticate` until the caller has accepted
+> that identity"* **constrains nothing**, because acceptance preceded the identity — and that
+> a MUST no input can break is not a requirement. Arch kept the MUST and made it breakable,
+> which is the outcome that argument asks for rather than the one we preferred.
+>
+> **Built from nothing**: this seat had no discovery dial at all, so there was no state the
+> MUST governed. `Connection.connect` now takes `accept_identity`, evaluates it after the
+> hello's own checks and before `authenticate`, and a refusal ends the session with no frame.
+> Driven through `system/validate/discovery-dial`, both branches.
 
 **Sections:** proposal `POST-0.8.3.25` rev 5, S-2 *Dialing names the peer* (edit to §4.7).
 
@@ -163,7 +416,23 @@ that the explicit request IS the acceptance. If B: say the acceptance is a decis
 
 ## SA-PY-75 — S-13 keys fail-closed on "the container", and `constraints` holds nested containers the rule does not reach
 
-**Status:** 🟡 **Open — filed 2026-10-07 while building S-13.**
+**Status:** ✅ **RULED and ADOPTED — 2026-10-08, proposal revision 6 §12 item #12. Built at
+`c8c1e66`.**
+
+> **The ruling.** *"A constraint value is fail-closed all the way down. A handler that
+> declares a key whose value is structured declares that it understands every field of that
+> value. A field inside it that the handler does not understand makes the entry unreadable
+> for that handler, exactly as an undeclared key does."* Plus the two things we had not asked
+> for and needed: *"the declaration ships with the handler's code"* — compiled from the peer,
+> installed from its stored `system/handler`, **never from the request** — and the named
+> extension keys (`EXTENSION-QUERY`'s `max_results` and `type_scope`, `EXTENSION-COMPUTE`'s
+> `system/compute`).
+>
+> ⚠ **Arch also stated the inverted default, which we had not thought about:** before S-13 an
+> unknown constraint key was ignored and the grant worked; after it, the same grant is
+> unusable at a handler that has not declared the key — so *"every handler that reads
+> `constraints` owes a declaration, and a missing one shows up as `403 capability_denied` on
+> a capability that looks right."*
 
 **Sections:** proposal `POST-0.8.3.25` rev 5, S-13 (*the rule is keyed on the container*);
 §5.6 *Constraints*; `EXTENSION-COMPUTE` §7.2.
@@ -216,7 +485,26 @@ lived.
 
 ## SA-PY-74 — §3.6's multi-granter `audience` is a peer-id and `signers` are hashes, so "a member of `signers`" needs a key lookup that `0.8.3.21` deleted the machinery for
 
-**Status:** 🟡 **Open — filed 2026-10-07 while building §5.5 M6.**
+**Status:** ✅ **RULED and ADOPTED — 2026-10-08, proposal revision 6 §12 item #13. Built at
+`36d3933`.**
+
+> **The ruling.** *"**`system/hash`.** Its membership check is against `signers`, which are
+> hashes, and a listed signer that has not signed supplies no key from which to derive a
+> `peer_id`. EXECUTE's `audience` stays `system/peer-id`: it is compared with `local_peer_id`
+> at the address gate."*
+>
+> Taken exactly as proposed, and the consequence is bigger than the type: **the membership
+> test moved to the M3 shape gate**, which is the whole value of it. Under the peer-id typing
+> it needed a lookup the shape gate does not have, so M3 could not answer the whole of
+> itself; as a byte compare `validate` can run it too. `entity-core-rust` reports the same
+> (*"your M6-only check becomes a byte compare that `validate` can do too"*).
+>
+> ⛔ **One thing the ruling creates, and all three seats worked around it the same way:** rev
+> 4 made `audience` **required** on this type, and a *held group* is this type with
+> `audience` absent — so the published declaration and the group's shape contradict each
+> other. All three of us declare it required (keeping the census row green) and validate a
+> group by a separate predicate that requires `audience` absent. `entity-core-rust` filed it
+> as `ARCH-A1` and we confirmed it; the ruling is still owed.
 
 **Sections:** proposal `POST-0.8.3.25` rev 4/5, S-7 *A multi-granter root*; §3.6
 `system/capability/multi-granter`; §5.5 M6; landed `0.8.3.21` (`canonicalize_peer_id`

@@ -46,12 +46,17 @@ from entity_core.utils.ecf import ALG_ECFV1_SHA256, ecf_decode, ecf_encode
 
 
 #: A stand-in `audience` for vectors that test the multi-granter struct's
-#: SHAPE only. `validate_multi_granter` checks that the field is present and
-#: is a string; membership in `signers` needs each signer's identity resolved
-#: and is therefore the root check's (SA-PY-74). A shape vector that passed a
-#: real peer-id would imply the shape gate checks membership, which it
-#: deliberately does not.
-_SHAPE_AUDIENCE = "shape-vector-audience-not-a-real-peer-id"
+#: SHAPE only.
+#:
+#: ⭐ **It used to be a string that could not be a member of anything**, with
+#: a comment saying membership *"needs each signer's identity resolved and is
+#: therefore the root check's (SA-PY-74)."* Arch took `SA-PY-74` (rev 6 #13):
+#: `audience` is a `system/hash`, so the shape gate answers membership by a
+#: byte compare and the whole of M3 is decided there. A shape vector now has
+#: to name a real member, so these vectors pass ``signers[0]``.
+def _shape_audience(signers: list[bytes]) -> bytes:
+    """A conformant `audience` for a shape-only vector: its first signer."""
+    return signers[0]
 
 
 def _make_peer(seed: bytes) -> tuple[Keypair, dict[str, Any], bytes]:
@@ -76,16 +81,19 @@ def _multi_sig_root_cap(
     grants: list[Grant] | None = None,
     expires_at: int | None = None,
     created_at: int = 1_700_000_000_000,
-    audience: str | None = None,
+    audience: bytes | None = None,
 ) -> dict[str, Any]:
     """Build a multi-sig root cap entity dict (with content_hash).
 
-    ``audience`` is **required on the wire** (S-7 / §3.6, rev 4) and defaults
-    here to the verifying peer in each vector, because every vector below was
-    written before the field existed and each one's intent is *"a root valid
-    at the peer that verifies it"*. A vector that means something else — a
-    root for another constituent, or one with no `audience` at all — passes
-    it explicitly, and those are the two new rows in `TestM6RootTrust`.
+    ``audience`` is **required on the wire** (S-7 / §3.6) and defaults here to
+    the verifying peer's own `system/peer` **content hash** in each vector,
+    because every vector below was written before the field existed and each
+    one's intent is *"a root valid at the peer that verifies it"*. A vector
+    that means something else — a root for another constituent, or one with no
+    `audience` at all — passes it explicitly, and those are the two new rows
+    in `TestM6RootTrust`.
+
+    ⚠ It is a **hash**, not a peer-id (rev 6 #13): see `_shape_audience`.
     """
     token = CapabilityToken(
         grants=grants or [Grant.create(handlers=["*"], resources=["*"], operations=["*"])],
@@ -273,7 +281,7 @@ class TestSite1ThresholdCounting:
         signer_hashes = [peers["alice"][2], peers["bob"][2], peers["carol"][2]]
         cap = _multi_sig_root_cap(
             signers=signer_hashes, threshold=2, grantee=peers["dave"][2],
-            audience=peers[local][0].peer_id,
+            audience=peers[local][2],
         )
         sigs = [
             _sign_cap_by(cap["content_hash"], peers[name][0], peers[name][2])
@@ -342,7 +350,7 @@ class TestSite1ThresholdCounting:
         signer_hashes = [peers["alice"][2], peers["bob"][2], peers["carol"][2]]
         cap = _multi_sig_root_cap(
             signers=signer_hashes, threshold=3, grantee=peers["dave"][2],
-            audience=peers["alice"][0].peer_id,
+            audience=peers["alice"][2],
         )
         sigs = [
             _sign_cap_by(cap["content_hash"], peers[n][0], peers[n][2])
@@ -476,13 +484,13 @@ class TestM3ContentValidation:
         """N > 32 rejected by default (M9)."""
         signers = [bytes([ALG_ECFV1_SHA256, i]) + b"\x00" * 31 for i in range(33)]
         ok, err = validate_multi_granter(
-            MultiGranter(signers=signers, threshold=2, audience=_SHAPE_AUDIENCE),
+            MultiGranter(signers=signers, threshold=2, audience=_shape_audience(signers)),
         )
         assert not ok
         assert "ceiling" in err.lower() or "32" in err
         # MAY accept if ceiling override.
         ok2, _ = validate_multi_granter(
-            MultiGranter(signers=signers, threshold=2, audience=_SHAPE_AUDIENCE),
+            MultiGranter(signers=signers, threshold=2, audience=_shape_audience(signers)),
             enforce_n_ceiling=False,
         )
         assert ok2
@@ -504,13 +512,13 @@ class TestM6RootTrust:
         local: str,
         signers: list[str],
         signed_by: list[str],
-        audience: str | None = None,
+        audience: bytes | None = None,
     ):
         peers = {n: _make_peer(_seeded(n.encode())) for n in (*signers, "dave", local, "outside")}
         signer_hashes = [peers[n][2] for n in signers]
         cap = _multi_sig_root_cap(
             signers=signer_hashes, threshold=2, grantee=peers["dave"][2],
-            audience=audience if audience is not None else peers[local][0].peer_id,
+            audience=audience if audience is not None else peers[local][2],
         )
         sigs = [
             _sign_cap_by(cap["content_hash"], peers[n][0], peers[n][2])
@@ -560,7 +568,7 @@ class TestM6RootTrust:
             local="alice",
             signers=["alice", "bob", "carol"],
             signed_by=["alice", "bob"],
-            audience=Keypair.from_seed(_seeded(b"bob")).peer_id,
+            audience=_make_peer(_seeded(b"bob"))[2],
         )
         alice_pid = Keypair.from_seed(_seeded(b"alice")).peer_id
         result = verify_capability_chain(
@@ -678,7 +686,7 @@ class TestM7StrictWithSignature:
 
         cap = _multi_sig_root_cap(
             signers=[alice_hash, bob_hash, carol_hash], threshold=2,
-            grantee=dave_hash, audience=kp_alice.peer_id,
+            grantee=dave_hash, audience=alice_hash,
         )
         sig_alice = _sign_cap_by(cap["content_hash"], kp_alice, alice_hash)
         sig_bob = _sign_cap_by(cap["content_hash"], kp_bob, bob_hash)
@@ -701,7 +709,7 @@ class TestM7StrictWithSignature:
 
         cap = _multi_sig_root_cap(
             signers=[alice_hash, bob_hash, carol_hash], threshold=2,
-            grantee=dave_hash, audience=kp_alice.peer_id,
+            grantee=dave_hash, audience=alice_hash,
         )
         # carol didn't sign; bob + alice signed.
         sig_alice = _sign_cap_by(cap["content_hash"], kp_alice, alice_hash)
@@ -723,7 +731,7 @@ class TestM7StrictWithSignature:
         kp_bob, bob_id, bob_hash = _make_peer(_seeded(b"bob"))
         cap = _multi_sig_root_cap(
             signers=[alice_hash, bob_hash], threshold=2, grantee=alice_hash,
-            audience=kp_alice.peer_id,
+            audience=alice_hash,
         )
         result = check_creator_authority(cap, alice_hash, lambda h: None)
         # Without a finder, multi-sig granters are skipped → not found.
@@ -828,7 +836,7 @@ class TestM10AttenuationAcrossDepth:
         # authority roots here and downstream §5.5a resource frames line up.
         root = _multi_sig_root_cap(
             signers=[alice_hash, bob_hash, carol_hash], threshold=2,
-            grantee=alice_hash, audience=kp_alice.peer_id,
+            grantee=alice_hash, audience=alice_hash,
         )
         sig_a = _sign_cap_by(root["content_hash"], kp_alice, alice_hash)
         sig_b = _sign_cap_by(root["content_hash"], kp_bob, bob_hash)
@@ -871,7 +879,7 @@ class TestM10AttenuationAcrossDepth:
         alice_pid = peers["alice"][0].peer_id
         root = _multi_sig_root_cap(
             signers=signer_hashes, threshold=2, grantee=peers["alice"][2],
-            audience=alice_pid,
+            audience=peers["alice"][2],
         )
         sig_a = _sign_cap_by(root["content_hash"], peers["alice"][0], peers["alice"][2])
         sig_b = _sign_cap_by(root["content_hash"], peers["bob"][0], peers["bob"][2])
@@ -967,7 +975,7 @@ class TestM3PrecedenceOverSignatures:
         signer_hashes = [peers["a"][2], peers["b"][2], peers["c"][2]]
         cap = _multi_sig_root_cap(
             signers=signer_hashes, threshold=threshold,
-            grantee=peers["d"][2], audience=peers["a"][0].peer_id,
+            grantee=peers["d"][2], audience=peers["a"][2],
         )
         # Identity entities only — no signatures.
         included = _included_map(
@@ -1004,7 +1012,7 @@ class TestM3PrecedenceOverSignatures:
         signer_hashes = [peers["a"][2], peers["b"][2], peers["c"][2]]
         cap = _multi_sig_root_cap(
             signers=signer_hashes, threshold=4, grantee=peers["d"][2],  # K > N
-            audience=peers["a"][0].peer_id,
+            audience=peers["a"][2],
         )
 
         # Forged signature entities — claim to sign cap but bytes are wrong.
@@ -1047,7 +1055,7 @@ class TestM3PrecedenceOverSignatures:
         signer_hashes = [peers["a"][2], peers["b"][2], peers["c"][2]]
         cap = _multi_sig_root_cap(
             signers=signer_hashes, threshold=2, grantee=peers["d"][2],
-            audience=peers["a"][0].peer_id,
+            audience=peers["a"][2],
         )
         # No signatures attached.
         included = _included_map(
@@ -1229,15 +1237,16 @@ class TestHelpers:
         assert find_sig_by_signer_helper(other_target, signer_a, included) is None
 
     def test_validate_multi_granter_accepts_valid(self):
+        signers = [
+            bytes([ALG_ECFV1_SHA256]) + b"a" + b"\x00" * 31,
+            bytes([ALG_ECFV1_SHA256]) + b"b" + b"\x00" * 31,
+            bytes([ALG_ECFV1_SHA256]) + b"c" + b"\x00" * 31,
+        ]
         ok, err = validate_multi_granter(
             MultiGranter(
-                signers=[
-                    bytes([ALG_ECFV1_SHA256]) + b"a" + b"\x00" * 31,
-                    bytes([ALG_ECFV1_SHA256]) + b"b" + b"\x00" * 31,
-                    bytes([ALG_ECFV1_SHA256]) + b"c" + b"\x00" * 31,
-                ],
+                signers=signers,
                 threshold=2,
-                audience=_SHAPE_AUDIENCE,
+                audience=_shape_audience(signers),
             ),
         )
         assert ok

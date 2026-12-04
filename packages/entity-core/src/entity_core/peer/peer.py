@@ -949,8 +949,31 @@ class Peer:
         # that index, and the absence is invisible — the hook can be written,
         # pass review, and end nothing.
         from entity_core.capability.key_revocation import RevokedKeyCache
+        from entity_core.capability.revocation import MarkerCache
 
         peer.revoked_key_cache = RevokedKeyCache()
+        # S-7 (rev 7 R-2) — the same shape, one store over: a case-(b) revoke
+        # on a **floor-rooted** chain is held here rather than bound, because
+        # the floor and the `default` entry name no one, so that chain's root
+        # grantee is whoever authenticated and each fresh identity would
+        # otherwise get its own fresh quota of permanent markers.
+        peer.marker_cache = MarkerCache()
+        # S-7's durable-write bound: the per-chosen-party count of durable
+        # writes a request causes beyond its operation's own effect. Durable
+        # **private** state (rev 6 #3) — never in the tree, where every
+        # charged write would move the published root (K-33).
+        from entity_core.capability.durable_write import QuotaLedger
+
+        peer.durable_write_quota = QuotaLedger()
+        # S-5's three clocks (`F`, `R`, `D`) as one object. Every site that
+        # judges a capability's interval reads `F` from here rather than
+        # calling `time.time()` — which is what makes K-24's boundary arms
+        # drivable through the rev-6 seam at all, and `entity_core.capability.
+        # clock` says plainly which of the three are real here and which are
+        # honestly zero.
+        from entity_core.capability.clock import ValidityClock
+
+        peer.validity_clock = ValidityClock()
         peer._live_sessions: dict[int, tuple[Any, Any]] = {}
         # Per V7 v7.48 §4.8 (A.2): bounds concurrent inbound handler
         # tasks per peer process. The reader is never blocked by this
@@ -1998,10 +2021,18 @@ class Peer:
         from entity_core.protocol.messages import Execute, ExecuteResponse
         from entity_core.utils.path import extract_handler_path
 
-        self._store_included_entities(envelope)
-        self._bind_envelope_signatures(envelope)
-
         msg_type = envelope.root.get("type", "")
+        # Rev 7 R-1, as on the TCP path: an inbound EXECUTE's `included` is
+        # request-scoped until the chain's root grantee is known to be
+        # operator-chosen. Only the carried peer revocations are taken here.
+        if msg_type == Execute.TYPE:
+            self._ingest_peer_revocations(
+                envelope, self._identity_index_for(envelope),
+            )
+        else:
+            self._store_included_entities(envelope)
+            self._bind_envelope_signatures(envelope)
+
         if msg_type != Execute.TYPE:
             # HTTP transport accepts only EXECUTE; respond with a clean error.
             logger.debug("HTTP: ignoring non-EXECUTE message type %s", msg_type)
@@ -2545,7 +2576,68 @@ class Peer:
                     "skipping malformed included entity during ingestion: %s", e
                 )
 
-    def _bind_envelope_signatures(self, envelope: Envelope) -> None:
+    def _identity_index_for(self, envelope: Envelope) -> dict[bytes, dict[str, Any]]:
+        """hash → `system/peer` data, from this envelope's ``included``."""
+        index: dict[bytes, dict[str, Any]] = {}
+        for entity_dict in envelope.included:
+            if entity_dict.get("type") != "system/peer":
+                continue
+            try:
+                entity = Entity.from_dict(entity_dict)
+            except (KeyError, TypeError):
+                continue
+            index[entity.compute_hash()] = entity.data
+        return index
+
+    def ingest_inbound_execute(
+        self, envelope: Envelope, *, chosen: bool, payer: bytes | None,
+    ) -> None:
+        """§6.5 ingestion for an **inbound EXECUTE** — S-7/S-10, rev 7 R-1.
+
+        > *"An inbound EXECUTE's signatures are ingested durably **only when
+        > the request's capability chain is rooted at an operator-chosen
+        > grantee**, after `verify_request`, and each binding counts against
+        > that grantee's quota. Otherwise they are **request-scoped**:
+        > verified, and visible at their invariant pointer through `ctx` for
+        > this request's dispatch alone, and written to neither the content
+        > store nor the tree."*
+
+        ⛔ **This was unconditional, and had been since `0.8.3.18`.** Landed
+        §6.5 binds every `system/signature` in any received envelope's
+        `included` other than the envelope's own, *"before any handler is
+        selected"* — which on an inbound EXECUTE is **a durable write per
+        signature for any authenticated caller**. A fresh identity signs N
+        targets of its choosing, carries them on a floor `type:get`, and N
+        bindings are permanent, with no quota, the published root moved N
+        times (K-33 broken), and nothing in revisions 5 or 6 able to remove
+        them. It also **undid revision 6's held group**: the attacker whose
+        withdrawal revision 6 had just refused had its signature on its own
+        root bound at unwrap anyway.
+
+        Keystone found it adversarially (R-1), and it reproduces from the
+        text — *"a seat built to landed text has the R-1 hole"*.
+
+        **Carried peer revocations are ingested either way** (S-9's open
+        acceptance: *"a revocation is accepted from the `included` of ANY
+        envelope, including one whose request is then refused"*). Their
+        retention is the tiering's question, not this one's — a revocation
+        beside a floor-rooted chain lands in the bounded cache.
+        """
+        if chosen:
+            self._store_included_entities(envelope)
+            self._bind_envelope_signatures(envelope, payer=payer)
+            return
+        # Request-scoped. Nothing reaches the content store or the tree; the
+        # request's own view (`ctx.included`) is what the dispatch resolves
+        # from, and `verify_request` already read the chain out of the
+        # envelope rather than the store.
+        self._ingest_peer_revocations(envelope, self._identity_index_for(envelope))
+
+    def _bind_envelope_signatures(
+        self, envelope: Envelope, *,
+        ingest_revocations: bool = True,
+        payer: bytes | None = None,
+    ) -> None:
         """Per EXTENSION-IDENTITY v3.3 §6.2 (SI-11): bind signatures
         from envelope.included at V7 invariant pointer paths
         `/{signer_peer_id}/system/signature/{target_hash_hex}` BEFORE
@@ -2646,6 +2738,50 @@ class Peer:
                 if not signer_peer_id:
                     continue
 
+                # ⛔ **THE CHARGE IS PER NEW BINDING, AND READING THE SLOT
+                # FIRST IS WHAT MAKES THAT TRUE — go's second trap, and it
+                # cost us a validator run too.**
+                #
+                # The first build charged the quota **per signature carried**,
+                # before looking at anything. Every request on a connection
+                # re-carries the same entities — the connect capability's own
+                # signature, the granter identity's — so one operator-chosen
+                # harness burned its entire 1,024-write quota within a few
+                # hundred checks, and from then on every case-(b) revoke
+                # answered `429 rate_limited`. Four rows red, all of them
+                # about revocation, none of them about quotas.
+                #
+                # go wrote the rule down (`-08-b` §4.1): *"decide what to
+                # persist from the durable state."* A signature whose slot
+                # already holds it is not a durable write, so it is not a
+                # charge. The slot read is **accounting only** — binding
+                # itself is still verify-then-slot inside
+                # `bind_verified_signature`, so S-10's order is untouched.
+                from entity_core.utils.path import invariant_signature_path
+
+                slot = self.entity_tree.get(
+                    invariant_signature_path(signer_peer_id, target),
+                )
+                already = (
+                    isinstance(slot, (bytes, bytearray))
+                    and bytes(slot) == sig_entity.compute_hash()
+                )
+                if (
+                    not already
+                    and payer is not None
+                    and self.durable_write_quota is not None
+                ):
+                    self.durable_write_quota.rebuild(
+                        self.entity_tree, self.content_store,
+                    )
+                    if not self.durable_write_quota.charge(bytes(payer)):
+                        logger.warning(
+                            "S-7: signature ingestion past the declared quota "
+                            "for %s; the rest of this envelope's signatures "
+                            "are not bound", bytes(payer).hex()[:16],
+                        )
+                        break
+
                 outcome = bind_verified_signature(
                     sig_entity,
                     signer_peer_id,
@@ -2666,7 +2802,8 @@ class Peer:
         # envelope, including one whose request is then refused.** Run after
         # the signature bindings, because a revocation counts only when its
         # signature does and the signature has to be resolvable.
-        self._ingest_peer_revocations(envelope, identity_index)
+        if ingest_revocations:
+            self._ingest_peer_revocations(envelope, identity_index)
 
     def _ingest_peer_revocations(
         self,
@@ -2746,17 +2883,40 @@ class Peer:
         record"*, both of which revision 4 allowed and which any identity
         manufactures on demand.
 
-        What counts: a **policy entry**, a **deny entry**, or a **stored
-        capability link** it granted or holds. Each is something this peer's
-        operator or this peer's own grant decided.
+        What counts: an **exact-match policy entry with non-empty grants**, a
+        **deny entry**, or a **stored capability link** it granted or holds
+        **that is not floor-minted**. Each is something this peer's operator
+        or this peer's own grant decided.
+
+        .. rubric:: Two rev-7 tightenings, and both close an overlap
+
+        * **The `default` entry names no one**, and an entry whose `grants`
+          are empty is a withdrawal of authority rather than a choice — so
+          the policy limb is `policy_chosen`, not *"a path exists"*.
+        * **A floor-minted link does not count.** Revision 6 said a stored
+          link made a key's revocation *"authority that expires"* (tier 2)
+          **and** said a floor-only key's revocation is cached (tier 3), so
+          for a key holding only a floor-minted link the two tiers
+          overlapped and the answer depended on which was read first.
+          Revision 7 settles it toward the cache: *"a floor-rooted link
+          confers only what any fresh identity gets by authenticating."*
         """
+        from entity_core.capability.durable_write import (
+            chain_payer,
+            policy_chosen,
+        )
         from entity_core.capability.key_revocation import PEER_DENY_ROOT
 
         hex_key = peer_hash.hex()
         if self.entity_tree.get(f"{PEER_DENY_ROOT}/{hex_key}") is not None:
             return True
-        if self.entity_tree.get(f"system/capability/policy/{hex_key}") is not None:
+        if policy_chosen(self.entity_tree, self.content_store, peer_hash):
             return True
+
+        def _stored_lookup(h: bytes) -> dict[str, Any] | None:
+            stored = self.content_store.get(bytes(h))
+            return stored.to_dict() if stored is not None else None
+
         # A stored capability link naming the key as granter or grantee. The
         # scan is over bound grants only — the content store is deliberately
         # not consulted, for the reason in the docstring.
@@ -2765,6 +2925,16 @@ class Peer:
                 continue
             stored = self.content_store.get(cap_hash)
             if stored is None or stored.type != "system/capability/token":
+                continue
+            # Rev 7: a **floor-minted** link is tier 3, not tier 2.
+            _, chosen = chain_payer(
+                stored.to_dict(), _stored_lookup,
+                entity_tree=self.entity_tree,
+                content_store=self.content_store,
+                local_peer_id=self.peer_id,
+                local_identity_hash=self._get_local_identity_hash(),
+            )
+            if not chosen:
                 continue
             # Named `key_field`, not `field`: `field` is `dataclasses.field`
             # at module scope here, and shadowing it inside a loop is the
@@ -2937,18 +3107,35 @@ class Peer:
                 # Recover with an error response and keep serving (a graceful
                 # reject, not a broken pipe).
                 try:
-                    # Store all included entities in content store for provenance
-                    # Per spec §1.5, this preserves signatures and identities for
-                    # later verification. Content store is safe (inert, no events).
-                    self._store_included_entities(envelope)
-                    # Per EXTENSION-IDENTITY v3.3 §6.2 (SI-11): bind any
-                    # envelope-included signatures at V7 invariant pointer
-                    # paths BEFORE handler dispatch. Required so substrate
-                    # ops (system/attestation:verify, system/quorum:verify)
-                    # see signatures bound regardless of arrival path.
-                    self._bind_envelope_signatures(envelope)
-
                     msg_type = envelope.root.get("type", "")
+
+                    # ⭐ **An inbound EXECUTE is NOT ingested here any more**
+                    # (rev 7 R-1). Its `included` is request-scoped until
+                    # `verify_request` has shown the chain is rooted at a
+                    # party the operator chose; the dispatcher then ingests
+                    # it durably, charged to that party
+                    # (`ingest_inbound_execute`). Only the carried peer
+                    # revocations are taken here, because S-9's acceptance is
+                    # open by design and must survive a request this peer
+                    # then refuses.
+                    #
+                    # Everything else — an `EXECUTE_RESPONSE` to our own
+                    # request, a notification on our own subscription — is an
+                    # envelope **this peer solicited**, and is ingested as
+                    # landed: those are the surfaces the generalization in
+                    # `0.8.2.19` was written for, a target-minted credential
+                    # that must later verify locally.
+                    if msg_type == Execute.TYPE:
+                        self._ingest_peer_revocations(
+                            envelope, self._identity_index_for(envelope),
+                        )
+                    else:
+                        # Store all included entities in content store for
+                        # provenance (§1.5), then bind any envelope-included
+                        # signatures at V7 invariant pointer paths so
+                        # substrate ops see them regardless of arrival path.
+                        self._store_included_entities(envelope)
+                        self._bind_envelope_signatures(envelope)
 
                     if msg_type == Execute.TYPE:
                         data = envelope.root.get("data", {})
@@ -4269,12 +4456,20 @@ class Peer:
         writer = endpoint.writer
 
         async def _serve(envelope: Envelope) -> None:
-            # Same pre-dispatch processing the accepted path runs: an
-            # origination carries its own authority chain in `included`,
-            # and the verifier resolves it from the store (§1.5 provenance,
-            # EXTENSION-IDENTITY §6.2 signature binding).
-            self._store_included_entities(envelope)
-            self._bind_envelope_signatures(envelope)
+            # Same pre-dispatch processing the accepted path runs — which
+            # since rev 7 R-1 means: an inbound EXECUTE's `included` is
+            # **request-scoped** and is ingested (if at all) by the
+            # dispatcher once the chain's root grantee is known, and only a
+            # carried peer revocation is taken here. The verifier resolves
+            # the origination's own authority chain out of the envelope, not
+            # out of the store.
+            if envelope.root.get("type", "") == Execute.TYPE:
+                self._ingest_peer_revocations(
+                    envelope, self._identity_index_for(envelope),
+                )
+            else:
+                self._store_included_entities(envelope)
+                self._bind_envelope_signatures(envelope)
             await self._run_handler_task(envelope, conn_state, writer)
 
         endpoint.inbound_dispatcher = _serve
@@ -5096,6 +5291,7 @@ class Peer:
                     self.revoked_key_cache,
                 ),
                 revoked_key_cache=self.revoked_key_cache,
+                marker_cache=self.marker_cache,
             ),
         ):
             logger.debug("[dispatch:outbound] presented capability is revoked")
@@ -5149,12 +5345,126 @@ class Peer:
         framing. Returns a dict carrying `data` (what peer_id_from_identity_entity
         consumes), or None if the hash is not in the content store.
 
-        The granter identity is stored at dispatch via _store_included_entities
-        (and chain verification already required it resolvable), so a lookup
-        here is hot-path cheap and present whenever the chain verified.
+        ⚠ **The content store alone is no longer enough on the wire path**
+        (rev 7 R-1): an inbound EXECUTE's `included` is request-scoped, so a
+        foreign granter's identity is not there. Use
+        :meth:`_identity_resolver_for` wherever a request's view is in reach;
+        this remains the resolver for the paths that have none (an in-process
+        self-dispatch, an already-persisted chain).
         """
         ent = self.content_store.get(h)
         return {"data": ent.data} if ent is not None else None
+
+    #: Every pattern the conformance surface owns (GUIDE-CONFORMANCE §7a).
+    #: The refusals below are keyed on this **prefix** rather than on a list
+    #: of patterns, so a seam added later is covered without a second edit —
+    #: the shape rev 7 asks for when it states the durable-write bound once
+    #: *"so that a store added later is covered by it"*.
+    VALIDATE_PREFIX = "system/validate/"
+
+    def _conformance_seams_loaded(self) -> bool:
+        """Is **any** `system/validate/` handler registered on this peer?
+
+        The one definition of *"conformance mode is on"*, read from the
+        registry rather than from a flag, because the flag and the
+        registration can disagree and the wire only ever sees the
+        registration.
+        """
+        return any(
+            h.pattern.startswith(self.VALIDATE_PREFIX)
+            for h in self.handlers.list_handlers()
+        )
+
+    def _refuse_unloaded_or_unchosen_seam(
+        self, path: str, chain_root_is_chosen: bool,
+    ) -> tuple[int, str] | None:
+        """R-3's two refusals for a `system/validate/` path, or ``None``.
+
+        ``(404, message)`` with the mode off, ``(403, message)`` for a caller
+        the operator did not choose. See the call site for why both are
+        decided here and not at resolution.
+        """
+        if not path.startswith(self.VALIDATE_PREFIX):
+            return None
+        if not self._conformance_seams_loaded():
+            return (
+                404,
+                f"no handler is registered at {path}: the conformance "
+                "surface is off, and every operation under "
+                f"{self.VALIDATE_PREFIX} answers 404 in a build that does "
+                "not load it (GUIDE-CONFORMANCE §7a, rev 7 R-3)",
+            )
+        if not chain_root_is_chosen:
+            return (
+                403,
+                f"{path} is authorized by a capability covering "
+                f"{self.VALIDATE_PREFIX}*, which neither the floor (§4.4) "
+                "nor the `default` policy entry may confer: this request's "
+                "chain is rooted at no party the operator chose (rev 7 R-3)",
+            )
+        return None
+
+    async def discovery_dial(
+        self, host: str, port: int, decide: Any,
+    ) -> tuple[str, bool]:
+        """One **discovery dial** to ``host:port`` (S-2, rev 6 #6).
+
+        A dial by address alone authenticates *a* key, not a peer the caller
+        chose, so the caller supplies ``decide`` — a predicate over the
+        `peer_id` the responder proves — and it is evaluated **after** the
+        hello's own checks pass and **before** `authenticate` is sent.
+        Returns ``(peer_id, accepted)``.
+
+        ⚠ **A refused dial sends no frame**, which is K-17's whole
+        observable: the check set's responder sees the exchange and then
+        nothing. That is why the refusal travels as
+        :class:`DiscoveryDialRefusedError` rather than as a status — there is no
+        session on which to answer.
+        """
+        from entity_core.handlers.connect import DiscoveryDialRefusedError
+        from entity_core.peer.connection import Connection
+
+        seen: dict[str, str] = {}
+
+        def _accept(peer_id: str) -> bool:
+            seen["peer_id"] = peer_id
+            return bool(decide(peer_id))
+
+        try:
+            conn = await Connection.connect(
+                host, port, self.keypair,
+                accept_identity=_accept,
+                envelope_ingest=self.ingest_received_envelope,
+            )
+        except DiscoveryDialRefusedError as refused:
+            return refused.peer_id, False
+        conn.close()
+        await conn.wait_closed()
+        return seen.get("peer_id", ""), True
+
+    def _identity_resolver_for(
+        self, included: dict[bytes, dict[str, Any]] | None,
+    ) -> Any:
+        """:meth:`_resolve_identity_entity` over a request's view first.
+
+        The request's own `included` **then** the content store, because
+        under rev 7 R-1 a request's entities may exist in no other place —
+        and because a store lookup would otherwise resolve a *stale* key for
+        a peer whose entity arrived in this very envelope.
+        """
+
+        def resolve(h: bytes) -> dict[str, Any] | None:
+            if included:
+                carried = included.get(bytes(h))
+                if (
+                    isinstance(carried, dict)
+                    and carried.get("type") == "system/peer"
+                    and isinstance(carried.get("data"), dict)
+                ):
+                    return {"data": carried["data"]}
+            return self._resolve_identity_entity(h)
+
+        return resolve
 
     def _bind_chain_rejected_marker(
         self,
@@ -5572,11 +5882,32 @@ class Peer:
             # link.py` asserts the peer's contexts carry it.
             any_key_revoked=default_key_revocation_check(self.revoked_key_cache),
             revoked_key_cache=self.revoked_key_cache,
+            # Rev 7 R-2: the cache is *"consulted wherever the marker subtree
+            # is"*, and this is the site that matters most — a revoke that
+            # answers `200` and is never read is the shape S-7 deletes
+            # `supports_revocation` for.
+            marker_cache=self.marker_cache,
         )
         verification = verify_request_integrity(
             envelope,
+            # **`F`, not `time.time()`** (S-5). The chain walk judges every
+            # link's interval against this, so the rev-6 clock seam moving
+            # `F` is what makes K-24's boundary arms observable on the wire
+            # instead of in a unit test.
+            now=self.validity_clock.f(),
             local_peer_id=self.peer_id,
             revocation_ctx=revocation_ctx,
+            local_identity_hash=self._get_local_identity_hash(),
+            # S-5's order is pinned and total (rev 7 G-1): **chain → scope →
+            # validity → revocation.** Scope is checked below, so the chain's
+            # validity and revocation verdicts come back deferred and are
+            # applied once the scope checks have passed — see
+            # `_apply_deferred_verdict`. Revision 3 wrote *"chain, scope and
+            # expiry"* as one step carrying three codes, which is why an
+            # expired capability presented outside its scope answered
+            # `capability_expired` here and `capability_denied` at a seat
+            # that happened to check the other way round.
+            defer_validity_and_revocation=True,
         )
         if not verification.valid:
             logger.warning("[dispatch] auth failed: %s", verification.error)
@@ -5720,6 +6051,31 @@ class Peer:
             capability_data = verification.capability_entity.data
             capability_hash = verification.capability_entity.compute_hash()
 
+        # ⭐ **The request's VIEW, and under rev 7 R-1 it is load-bearing.**
+        #
+        # Everything an inbound EXECUTE carries is request-scoped until the
+        # chain's root grantee turns out to be operator-chosen, so this map
+        # is the only place the request's own entities exist. go wrote down
+        # exactly what that covers (`-08-b` §4.2): *"every entity in
+        # `included`, keyed by its own hash, resolvable by hash for that
+        # request, and none of it persisted."*
+        #
+        # ⛔ **And forgetting one site is a FAIL-OPEN, not a lookup miss.**
+        # §PR-8 frames a presented capability's bare `*` on **its granter's**
+        # namespace, resolved by `_resolve_identity_entity` — which read the
+        # content store, where ingestion used to have put the granter's
+        # identity. With nothing stored, a foreign granter stopped resolving,
+        # the frame fell back to *this* peer, and a bare `*` on a
+        # foreign-granted cap authorized our whole namespace. Two integration
+        # rows caught it; both exist because go found the same shape on the
+        # wire months ago.
+        envelope_included: dict[bytes, dict[str, Any]] = {
+            ent["content_hash"]: ent
+            for ent in envelope.included
+            if isinstance(ent, dict) and "content_hash" in ent
+        }
+        resolve_identity = self._identity_resolver_for(envelope_included)
+
         # The cryptographically-verified author of THIS EXECUTE
         # (`ctx.execute.data.author`, V7 §5.2). Distinct from the
         # connect-time session identity for cross-peer flows where the
@@ -5765,8 +6121,102 @@ class Peer:
         # targets stay framed on self.peer_id. For self-issued caps the two are
         # identical, so this is a no-op except in the foreign-granter case.
         granter_frame = granter_frame_peer_id(
-            capability_data, self.peer_id, self._resolve_identity_entity
+            capability_data, self.peer_id, resolve_identity
         )
+
+        # S-7's durable-write bound (rev 7): **is this request's chain rooted
+        # at a party the operator chose?**
+        #
+        # Decided here, once, from the chain — the handler holds no envelope
+        # and cannot resolve the chain's root itself. `False` means
+        # *floor-minted*: the floor (§4.4) and the `default` entry name no
+        # one, so the root grantee is whoever authenticated, and a chain
+        # rooted there **makes no durable write**. Revision 5 bounded
+        # case-(b) growth on the opposite premise and keystone found it
+        # (R-2): each fresh identity got its own fresh quota of permanent
+        # markers.
+        chain_root_is_chosen = False
+        if verification.capability_entity is not None:
+            from entity_core.capability.durable_write import chain_payer
+
+            envelope_included = {
+                ent["content_hash"]: ent
+                for ent in envelope.included
+                if isinstance(ent, dict) and "content_hash" in ent
+            }
+
+            def _chain_lookup(h: bytes) -> dict[str, Any] | None:
+                carried = envelope_included.get(bytes(h))
+                if isinstance(carried, dict):
+                    return carried
+                stored = self.content_store.get(bytes(h))
+                return stored.to_dict() if stored is not None else None
+
+            chain_payer_hash, chain_root_is_chosen = chain_payer(
+                verification.capability_entity,
+                _chain_lookup,
+                entity_tree=self.entity_tree,
+                content_store=self.content_store,
+                local_peer_id=self.peer_id,
+                local_identity_hash=self._get_local_identity_hash(),
+                included=envelope_included,
+            )
+            # §6.5 ingestion, rev 7 R-1 — **after `verify_request`, and only
+            # for a chain the operator chose.** Everything this envelope
+            # carries stays request-scoped otherwise: verified, resolvable
+            # through `ctx` for this dispatch, and persisted nowhere.
+            self.ingest_inbound_execute(
+                envelope,
+                chosen=chain_root_is_chosen,
+                payer=chain_payer_hash if chain_root_is_chosen else None,
+            )
+
+        # ⭐ **The declared seams are refused HERE, before resolution** (rev 7
+        # R-3). Two refusals, and which one fires is a property of the build:
+        #
+        # * **mode off → `404 handler_not_found`.** That is the testable form
+        #   of *"off by default and never in a production build"* — a
+        #   property *"the wire cannot show"* any other way. It has to be
+        #   explicit, because this peer registers a `*` catch-all and a
+        #   `system/*` handler and either matches `system/validate/clock` and
+        #   answers `501 unsupported_operation`. go measured exactly that
+        #   here: *"your catch-all answers 501 for all four, so with the mode
+        #   off they are not 404."*
+        # * **mode on, a caller the operator did not choose → `403
+        #   capability_denied`.** A seam operation is authorized by a
+        #   capability covering `system/validate/*`, which neither the floor
+        #   (§4.4) nor the `default` entry may confer. Enforced at **dispatch
+        #   and not at the mint**: go excluded it from the floor's grants at
+        #   the mint and broke every child delegated from a floor capability,
+        #   because a child must inherit every exclude its parent carries
+        #   (go `-08-b` §4.4).
+        #
+        # Keyed on the request **path**, not on the resolved handler, so the
+        # refusal beats the `501` a resolved-but-unsupported operation would
+        # otherwise produce — which is the shape rust is measured on.
+        seam_refusal = self._refuse_unloaded_or_unchosen_seam(
+            path, chain_root_is_chosen,
+        )
+        if seam_refusal is not None:
+            status, message = seam_refusal
+            logger.debug("[dispatch] -> response status=%d (seam)", status)
+            if status == 404:
+                response = ExecuteResponse.handler_not_found(
+                    request_id=request_id, message=message,
+                )
+            else:
+                marker_hash = self._bind_chain_rejected_marker(
+                    bounds=bounds, request_id=request_id, message=message,
+                    requesting_peer_id=conn_state.session.remote_peer_id,
+                    attempted_uri=path,
+                )
+                response = _forbidden_with_rejected_marker(
+                    request_id, message, marker_hash,
+                )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
 
         # Steps 1-2: resolve handler (V7 §6.6) + handler-scope check (shared).
         resolved = self._resolve_for_dispatch(
@@ -5902,6 +6352,43 @@ class Peer:
                 resource_targets = effective_resource_targets(
                     resource_targets, resource_exclude, self.peer_id,
                 )
+
+        # ⭐ **Step 3 and step 4 of S-5's pinned order: VALIDITY, then
+        # REVOCATION — and they come HERE, after scope** (rev 7 G-1).
+        #
+        # The four steps are *chain → scope → validity → revocation*, each
+        # its own step with its own codes. Revision 3 pinned the order with
+        # *"chain, scope and expiry"* as **one** step carrying three codes,
+        # and never split it — so an expired capability presented outside its
+        # scope got a different code at different seats. go measured ours:
+        # `authz_expired_out_of_scope_denied`, where this peer answered
+        # `capability_expired` and the answer is `capability_denied`.
+        #
+        # Scope precedes validity for the same reason landed §6.5 puts
+        # permission before operation-existence: **the answer to a request
+        # the grant does not cover is the grant's refusal**, whatever else is
+        # true of the capability.
+        if verification.deferred_error_code is not None:
+            code = verification.deferred_error_code
+            msg = verification.deferred_error or "Capability not valid"
+            if code == "revoked":
+                code = "capability_revoked"
+                msg = verification.deferred_error or "Capability revoked"
+            logger.debug("[dispatch] -> response status=403 code=%s", code)
+            marker_hash = self._bind_chain_rejected_marker(
+                bounds=bounds, request_id=request_id, message=msg,
+                requesting_peer_id=conn_state.session.remote_peer_id,
+                attempted_uri=path,
+            )
+            response = _forbidden_with_rejected_marker(
+                request_id, msg, marker_hash,
+            )
+            if isinstance(response.result, dict):
+                response.result["code"] = code
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+            )
+            return
 
         # V7.8: Extract and validate deliver_to/deliver_token for async delivery
         from entity_core.protocol.delivery import DeliverySpec
@@ -6080,6 +6567,13 @@ class Peer:
             # that has to write the right record.
             case_b_kind=verification.case_b_kind,
             case_b_root_grantee=verification.case_b_root_grantee,
+            case_b_charged_to=verification.case_b_charged_to,
+            # S-7's durable-write bound (rev 7): decided HERE, from the
+            # chain, and handed to the handler — because the handler holds no
+            # envelope and cannot resolve the chain's root itself.
+            case_b_chosen=chain_root_is_chosen,
+            marker_cache=self.marker_cache,
+            durable_write_quota=self.durable_write_quota,
             caller_capability_hash=capability_hash,
             caller_capability_granter_peer_id=granter_frame,  # V7 §PR-8
             remote_identity_hash=conn_state.session.remote_identity_hash,

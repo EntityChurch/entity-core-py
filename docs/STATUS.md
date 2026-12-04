@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-10-07 · public: v0.8.0 (master)_
+_Updated: 2026-10-08 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-10-01 at `4810 passed, 58 skipped in 118.74s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
+measured 2026-10-08 at `5422 passed, 58 skipped in 124.75s`, 0 failures.** The 58 skips are `tests/interop/`, which need a live peer from another
 implementation and skip cleanly without one — and `v0.8.0` ("Genesis") is cut as the initial public research-preview release.
 The next release is **0.9.0** — this package set's own version, which since 0.9.0 is deliberately
 **not** the protocol version it implements (0.8.3); at Genesis the two coincided because the
@@ -48,6 +48,89 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
 ## Where we left off
+
+> **py built revisions 6 and 7 of the post-`0.8.3.25` proposal, and the cohort gate is green
+> (2026-10-08).** Five commits, `36d3933`..`386b9c3`. The proposal is `entity-core-protocol`
+> `dev` @ `c030106`; relayed as go's `ROUTING-2026-10-08-b`.
+>
+> **THE CITABLE NUMBER IS A GATE THIS TIME, NOT A DELTA.**
+> `../entity-core-go/scripts/validate-complete.sh python`, check set at core-go `dev` @
+> `067ba3c`, ports `POLL_PORT=18451 PI_PORT=18401`:
+>
+> | | |
+> |---|---|
+> | pass 1 | **`1744 · 1725 P · 18 W · 0 F · 1 S`** |
+> | `REAL_EXIT` | **0** |
+> | passes | 0, 0b, 1, 1b, 2, 3, 4 ran and exited 0 — **seven of nine**; 5 and 6 are go-only |
+> | the one skip | the declared §3.3 total-handler row (0.8.2.8) — this peer registers a catch-all, so the 404 row is unconstructible |
+>
+> ⚠ **Quote it as "seven of nine passes ran and exited 0", never as all nine.** And the
+> number is of `386b9c3`: both runs were preceded by `make build`, because **the py peer runs
+> as a podman container** and a validator run after an edit otherwise measures the last build.
+>
+> **All 22 of go's failures and both new warnings are closed; the warn count went 20 → 18 and
+> the two that went ARE attributed** (the `capability/revocation` and `capability/withdrawal`
+> census rows — `charged_to`, go's own type moving). Local suite **5418 passed**, ruff delta
+> −1.
+>
+> **What landed.** Revision 6: `audience` as a `system/hash` (`SA-PY-74`), the held group at
+> `system/capability/multi-granters/{hex}` (`SA-PY-78`), fail-closed **inside** a structured
+> constraint value (`SA-PY-75`), `charged_to` on the marker and the withdrawal (`SA-PY-77`),
+> the sequential discovery decision (`SA-PY-76`), private state, every reserved subtree
+> surviving a revision operation, `now`/`bound` on `system/protocol/error`. **All five of our
+> filings from the previous round were taken and all five are built.** Revision 7: R-1's
+> request-scoped signature ingestion, R-2's bounded marker cache, R-3's two declared seams,
+> R-4's always-the-constituent charge, G-1's total order, G-2, G-3's `revoke-result`, G-4,
+> G-6.
+>
+> ⛔ **THE FIRST GATE RUN AFTER A 5,418-GREEN LOCAL SUITE WAS 15 F, AND THREE OF THE FOUR
+> CAUSES WERE ORDERING OR ACCOUNTING RATHER THAN LOGIC.** A quota charged per signature
+> **carried** rather than per binding **written** — it empties itself on the entities every
+> request re-carries, and the symptom was four revocation rows answering `429`. *"Has this
+> peer signed the root"* read from durable state **only**, which is circular when the binding
+> is what the predicate gates. The threshold count used as case (b)'s signature check, which
+> refuses the pre-threshold withdrawal the later arm exists to serve. And **four scope checks
+> that also refused an expired capability**, which made every expiry a `capability_denied` and
+> hid the G-1 deferral we had just built. None of the four is reachable from a local suite.
+>
+> ⛔ **AND R-1's BLAST RADIUS INCLUDED ONE FAIL-OPEN.** §PR-8 frames a presented capability's
+> bare `*` on **its granter's** namespace, resolved from the content store — so with nothing
+> stored a foreign granter stopped resolving, the frame fell back to this peer, and **a bare
+> `*` on a foreign-granted capability authorized our whole namespace.** Six sites needed the
+> request's view; that is the only one that failed open. Both the rows that caught it exist
+> because go found the same shape on the wire months ago.
+>
+> **Three filings, one of them an escalation.** `SA-PY-80` 🔴: rev 7's *"a root this peer
+> bound by an act of its **operator**"* and rev 6 #4's *"by its own act **or an authorized
+> caller's**"* disagree, so a caller with `tree:put` on `system/capability/grants/` can make
+> anyone operator-chosen — and reach `system/validate/clock`. `SA-PY-79`: §6.5's *"both routes
+> produce identical post-state"* cannot survive R-1. `SA-PY-81`: a landed vector and S-7's
+> prose want different codes, and we reverted the repair rather than redden
+> AUTHZ-GRANTEE-1.
+>
+> ⭐ **rust published their own revision-6/7 packet the same day and it is the most useful
+> thing a sibling has sent this seat.** They named the `threshold`-in-the-chain-predicate
+> shape and **bet on us having it** (we did), and they named the trap inside the fix for the
+> multi-granter deadlock: reading the request's `included` is an **escalation** unless it
+> verifies, and go's rows pass either way. Our fix verifies, and we could check that because
+> rust said what to check for. Six of their eight arch readings are now confirmed by a second
+> independent build.
+>
+> ⛔ **STILL NOT BUILT, AND NAMED SO A GREEN GATE DOES NOT IMPLY OTHERWISE.** S-5's record
+> store, and therefore rev 6 #9's record bounds and any `stale_request` emission (the fields
+> are published and nothing writes them). K-21's discard, restart and crash-loop arms — the
+> clock seam's `F` is real and `discard` answers an honest `(0, R)`. §7.8's floor mechanism.
+> **And the SHA-384 gate was not re-measured this round**: 45 F at `a977b8f`, bisected
+> pre-existing, and rust now exits 0 on both formats, which makes us the outlier.
+>
+> ⛔ **THE SESSION IS STILL NOT BUILT, AND THE BLOCKER IS UNCHANGED.** S-1 defines exactly one
+> mandatory suite and **no ML-KEM-768 is reachable from this stack**. Arch has now ruled
+> (`-08-a` §4.3) that a clean-room build is allowed and that *"a third independent
+> implementation strengthens the vector set"* — so the route is open and unstarted. Passes 5
+> and 6 remain NOT RUN against us.
+
+## Where we left off before that (2026-10-07)
+
 
 > **py built step 1 of the post-`0.8.3.25` proposal under revision 5 — twenty validator rows
 > closed, zero new (2026-10-07).** Nine commits, `efdcb8c`..`76f0eac`. Baseline `f298bb5`.
@@ -1602,6 +1685,26 @@ STANDING-MODEL work now on `dev`; those handoffs are the current record for it.)
 
 </details>
 
+## Next
+
+1. ⛔ **Re-measure the SHA-384 gate.** `HASH_TYPE=sha384 validate-complete.sh python`. The
+   last number is 45 F at `a977b8f`, bisected pre-existing, 35 of them one root (a `403` on
+   every continuation install) — and **rust now exits 0 on both formats**, which makes this
+   seat the outlier. Nothing this round touched it and nothing this round measured it.
+2. ⛔ **S-5's record store**, which unblocks four things at once: the `(author, request_id)`
+   replay records, rev 6 #9's recommended bounds, every `stale_request` emission (the
+   `now`/`bound` fields are already published and nothing writes them), and **K-21's discard,
+   restart and crash-loop arms** — the clock seam is built and `discard` honestly answers
+   `(0, R)` because there is nothing to give up.
+3. **ML-KEM-768, clean-room from FIPS 203.** Arch ruled it allowed and said a third
+   independent implementation strengthens the vector set; no ML-KEM is reachable from this
+   stack at all, so it is the gate on S-1 and therefore on passes 5 and 6 ever running
+   against us.
+4. **§7.8's floor mechanism** (rev 6 #11). Neither seat has it.
+5. **Hold for the three filings.** `SA-PY-80` is a security hole in the text rather than in
+   anyone's code and we deliberately did not narrow it locally; `SA-PY-79` and `SA-PY-81`
+   each want one clause.
+
 ## Backlog
 
 - Track the upstream spec as it lands and fold changes in. Per the **no-legacy policy**,
@@ -1673,9 +1776,15 @@ STANDING-MODEL work now on `dev`; those handoffs are the current record for it.)
   negotiation, format-relative deletion markers and content paths, and identity loading
   that always re-derives the canonical peer id rather than trusting the file.
 
-## Next
+## Standing, not next
 
-1. Run the conformance + interop suites live against a current reference peer to confirm
-   green at HEAD — cross-impl reports lag, so trust a live run, not a dated report.
-2. Continue tracking upstream spec changes; fold landings in and prune confirmed-legacy
-   paths as the spec settles.
+These two have been true since Genesis and stay true; they are not a plan.
+
+- Run the conformance + interop suites live against a current reference peer to confirm
+  green at HEAD — cross-impl reports lag, so trust a live run, not a dated report.
+- Continue tracking upstream spec changes; fold landings in and prune confirmed-legacy
+  paths as the spec settles.
+
+⚠ **There were two `## Next` sections**, the one above the backlog and this one, and the
+lower one was the older. A second section under the same heading is a second plan nobody is
+reading — the actionable list is the single `## Next` above.

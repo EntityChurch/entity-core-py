@@ -52,6 +52,7 @@ implementation keeps none, so there is nothing to invalidate.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -87,6 +88,65 @@ class RevocationContext(Protocol):
 
     @property
     def entity_tree(self) -> EntityTree: ...
+
+
+#: The declared size of :class:`MarkerCache`. Declared and finite is the MUST
+#: (S-7, rev 7 R-2); the number is ours.
+DEFAULT_MARKER_CACHE_SIZE = 4096
+
+
+class MarkerCache:
+    """Case-(b) revokes on a **floor-rooted** chain — bounded, LRU (rev 7 R-2).
+
+    > *"A chain whose root is floor-minted makes no durable write: a case-(b)
+    > revoke on it is held in a bounded cache of declared size, consulted
+    > wherever the marker subtree is, and answered `200` with a result that
+    > says it was not bound."*
+
+    Revision 5 bounded case-(b) growth by the root grantee's quota, on the
+    premise that *"every chain rooted at this peer starts with a link this
+    peer granted to a grantee it chose."* **For a floor-rooted chain that
+    premise is false**: the floor and the `default` entry name no one, so the
+    root grantee is whoever authenticated, and each fresh identity got its own
+    fresh quota. Keystone found it as R-2.
+
+    ⚠ Eviction is a real, stated loss, and the sentence that bounds it is the
+    same one S-9 uses for its third tier: *"nothing is lost by that — a
+    floor-rooted link confers only what any fresh identity gets by
+    authenticating."* It is true **only** of this case, which is why the
+    tiers above must not use this class.
+    """
+
+    def __init__(self, size: int = DEFAULT_MARKER_CACHE_SIZE) -> None:
+        self._size = size
+        self._entries: OrderedDict[bytes, dict[str, Any]] = OrderedDict()
+
+    @property
+    def declared_size(self) -> int:
+        return self._size
+
+    def add(self, link_hash: bytes, record: dict[str, Any]) -> None:
+        key = bytes(link_hash)
+        self._entries[key] = record
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._size:
+            self._entries.popitem(last=False)
+
+    def get(self, link_hash: bytes) -> dict[str, Any] | None:
+        key = bytes(link_hash)
+        entry = self._entries.get(key)
+        if entry is not None:
+            self._entries.move_to_end(key)
+        return entry
+
+    def __contains__(self, link_hash: object) -> bool:
+        return (
+            isinstance(link_hash, (bytes, bytearray))
+            and bytes(link_hash) in self._entries
+        )
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 def capability_path_for(
@@ -149,6 +209,11 @@ class DefaultRevocationContext:
     #: floor-only key's revocation**: that is the one tier that lives in the
     #: cache alone.
     revoked_key_cache: Any = None
+    #: S-7's bounded `MarkerCache` (rev 7 R-2) — a floor-rooted chain's
+    #: case-(b) revokes, which are held rather than bound. A context without
+    #: one cannot see them, so a peer's own contexts MUST carry it: the
+    #: alternative is a `revoke` that answers `200` and cancels nothing.
+    marker_cache: Any = None
 
     def capability_path_for(self, cap_hash: bytes) -> str | None:
         return capability_path_for(self.entity_tree, cap_hash)
@@ -201,9 +266,24 @@ def _hash_of(link: dict[str, Any]) -> bytes | None:
         return None
 
 
-def marker_exists(entity_tree: EntityTree, link_hash: bytes) -> bool:
-    """S-7 ``marker_exists``: is there a revocation marker for this hash?"""
-    return entity_tree.get(f"{REVOCATIONS_ROOT}/{link_hash.hex()}") is not None
+def marker_exists(
+    entity_tree: EntityTree,
+    link_hash: bytes,
+    marker_cache: Any = None,
+) -> bool:
+    """S-7 ``marker_exists``: is there a revocation marker for this hash?
+
+    ⭐ **The bounded cache is consulted here, beside the subtree** (rev 7
+    R-2). A floor-rooted chain's case-(b) revoke is cached rather than bound,
+    and the sentence that authorizes the cache also obliges this: it is
+    *"consulted wherever the marker subtree is."* A cache the write path
+    fills and the read path ignores is a revoke that answers `200` and
+    cancels nothing — which is the shape S-7 deletes
+    ``supports_revocation`` for.
+    """
+    if entity_tree.get(f"{REVOCATIONS_ROOT}/{link_hash.hex()}") is not None:
+        return True
+    return marker_cache is not None and link_hash in marker_cache
 
 
 def is_revoked(
@@ -249,7 +329,9 @@ def is_revoked(
             return True
         visited.add(current_hash)
 
-        if marker_exists(entity_tree, current_hash):
+        if marker_exists(
+            entity_tree, current_hash, getattr(ctx, "marker_cache", None),
+        ):
             return True
         if any_key_revoked(current, ctx):
             return True

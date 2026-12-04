@@ -10,6 +10,60 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A CONTEXT SHIM IS WHERE A WIDENED READ FAILS SILENTLY, AND A CATCH-ALL TURNS THE
+  ATTRIBUTE ERROR INTO A WRONG VERDICT.**
+  *2026-10-08, core post-0.8.3.25 rev 7 R-1. Enforcement points:
+  `entity_handlers.quorum._HookCtx` now carries `included`;
+  `attestation._request_view` reads it with `getattr`; the quorum hook's `except` logs what it
+  swallowed.*
+  R-1 made an inbound EXECUTE's `included` request-scoped, so the attestation validators had
+  to widen from *"the store"* to *"this request's view, then the store"*. The quorum
+  cache-invalidation hook passes a **shim** — `_HookCtx`, carrying `emit_pathway` and nothing
+  else — so the widened read raised `AttributeError` **inside the hook's bare `except
+  Exception: pass`**, which exists for the legitimate case *"the signature is not there
+  yet"*. The hook reported it as *"validation failed"* and the cache silently stopped
+  invalidating. One unit row caught it, and its message was **"cache not invalidated"** — the
+  symptom, three layers from the cause.
+  **Three lessons, and the third is the one that generalizes.** A shim is a contract and has
+  to carry every field its consumers read. A widened read should degrade (`getattr(ctx,
+  "included", None) or {}`) rather than raise, because its callers may be shims. And **a bare
+  `except: pass` cannot tell "the precondition is not met" from "this code is broken"** — the
+  log line is the whole difference between a findable defect and a quiet one.
+  **Where to look next time:** after widening anything a handler reads off `ctx`, grep for
+  classes that construct a context by hand. Here that was one; it will not always be.
+
+- ⭐ **A TEST THAT SPIES ON AN IMPLEMENTATION SEAM FAILS WITH THE WRONG STORY WHEN THE SEAM
+  MOVES.**
+  *2026-10-08. Enforcement point: `tests/integration/test_continuation_cross_peer.py` now
+  wraps `ingest_inbound_execute`, the EXECUTE path's own seam.*
+  Two cross-peer rows captured the inbound envelope by wrapping
+  `Peer._store_included_entities`, which ran on every frame. R-1 stopped calling it for an
+  inbound EXECUTE, and both rows failed with **"no EXECUTE envelope captured at B"** — which
+  reads as *the wire dropped the frame*, not as *the instrument is pointing at a method this
+  path no longer takes*. The rows are about bounds surviving the wire and had nothing to do
+  with ingestion.
+  **The general shape:** a spy is a dependency on an internal name, and its failure message
+  describes the **subject** rather than the instrument. When a refactor moves a seam, expect
+  one or two tests to fail with a story about the thing they were watching.
+
+- ⭐ **A PROSE SENTENCE IN A PROPOSAL IS NOT A LICENCE TO BREAK A LANDED VECTOR, AND THE TELL
+  IS THAT THE "FIX" TURNS A ROW RED.**
+  *2026-10-08, `SA-PY-81`. Enforcement point:
+  `tests/integration/test_authz_error_codes_v7_71.py::test_unresolvable_grantee_is_401_not_403`
+  — which is what stopped it.*
+  go reported a WARN: a constituent revoking below a group root is refused `401
+  unresolvable_grantee` where S-7's prose names `403 capability_denied`. The obvious repair —
+  resolve the grantee only when it claims to be the author — made the WARN green and made
+  **AUTHZ-GRANTEE-1** red, a landed PR-3 vector this repo holds a row for. We reverted, kept
+  the landed order, and filed the collision.
+  **The judgement, stated:** a revision's prose and a landed vector are not the same kind of
+  claim. Where they collide, the landed one wins locally and the collision is routed — because
+  a seat that reorders on prose ends up non-conformant on the vector nobody thought to re-run,
+  and *that* failure is invisible until a cohort run finds it.
+  ⭐ **And the row did its job.** It existed, it was specific about the ordering, and it fired
+  within one test run. That is what a vector row is *for*, and it is worth noticing when one
+  pays for itself.
+
 - ⭐⭐ **A UNIT TEST OF A PREDICATE CANNOT SEE A SECOND PREDICATE DOWNSTREAM OF IT, AND THAT IS
   THE SHAPE OF THE QUESTION RATHER THAN A GAP IN THE TESTS.**
   *2026-10-07, step 1 under post-`0.8.3.25` rev 5. Enforcement point:

@@ -130,10 +130,13 @@ make check     # lint + test — the green gate
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-09-17: `4758 passed, 58 skipped in 120.96s`, 2m09s wall.**
-A cold run adds the image build. 4,816 tests are collected; **the 58 skips are `tests/interop/`
+**Measured on a warm image, 2026-10-08: `5422 passed, 58 skipped in 124.75s`.**
+A cold run adds the image build. 5,480 tests are collected; **the 58 skips are `tests/interop/`
 with no sibling peer running** — that is the expected state for a plain `make test`, and it is
 the one place a skip here is not a failure.
+
+⚠ **It goes stale silently** — it read `4758 @ 2026-09-17` while the suite grew by 664 tests.
+Re-measure in the same session as anything that adds tests.
 
 Local dev, once `uv sync` has run:
 

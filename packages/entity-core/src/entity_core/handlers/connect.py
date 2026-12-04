@@ -187,6 +187,26 @@ class ConnectError(Exception):
         self.status = status
 
 
+class DiscoveryDialRefusedError(ConnectError):
+    """A discovery dial's decision refused the `peer_id` it received.
+
+    S-2 (rev 6 #6): *"a refusal ends the session with no frame."* It is a
+    `ConnectError` so every existing caller's handling still applies, and a
+    **distinct type** because it is the one connect failure that is not a
+    failure at all — the caller's own policy declined an identity, and a
+    caller doing trust-on-first-use needs to tell that apart from a handshake
+    that went wrong. ``peer_id`` is carried so the caller can offer it (SSH's
+    fingerprint prompt is the shape).
+    """
+
+    def __init__(self, peer_id: str) -> None:
+        super().__init__(
+            f"discovery dial: the caller's decision refused the responder's "
+            f"`peer_id` {peer_id!r}; the session ends with no frame (S-2)",
+        )
+        self.peer_id = peer_id
+
+
 #: §3.8's `system/protocol/connect/hello` members declared **without**
 #: ``optional: true`` — `peer_id`, `nonce`, `protocols`, `timestamp`.
 #: `hash_formats`, `key_types`, `compression` and `encryption` all carry

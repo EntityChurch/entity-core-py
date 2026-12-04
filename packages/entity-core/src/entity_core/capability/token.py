@@ -243,7 +243,22 @@ class MultiGranter:
         signers: Identity hashes of the K-of-N constituent peers.
         threshold: K — how many of `signers` must sign the cap (M2).
         audience: The **one** peer at which this root is valid (S-7, rev 4).
-            A `system/peer-id` string, required, and a member of `signers`.
+            A ``system/hash`` — the content hash of that peer's
+            `system/peer` — required, and a member of `signers` (rev 6).
+
+    .. rubric:: `audience` is a hash, and that is not cosmetic (rev 6 #13)
+
+    Revision 4 typed it `system/peer-id`. The membership rule *"it MUST be a
+    member of `signers`"* then compared a peer-id with a list of identity
+    **hashes**, so testing it needed each signer's public key resolved to
+    derive a peer-id from — and **a listed signer that has not signed
+    supplies no key**, so the test could not be made for the signer that
+    mattered. We filed that as `SA-PY-74` and arch took it: the field is the
+    `system/peer`'s content hash, the membership test is a byte compare over
+    `signers`, and §5.5 M6's *"valid only where this peer is the audience"*
+    becomes a byte compare against the local peer's own `system/peer` hash.
+    EXECUTE's `audience` stays a `system/peer-id` — that one is compared with
+    `local_peer_id` at the address gate.
 
     .. rubric:: `audience` and the exposure it closes
 
@@ -263,7 +278,7 @@ class MultiGranter:
 
     signers: list[Hash]
     threshold: int
-    audience: str | None = None
+    audience: Hash | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to entity-data form.
@@ -288,7 +303,48 @@ class MultiGranter:
         return cls(
             signers=signers,
             threshold=threshold,
-            audience=audience if isinstance(audience, str) else None,
+            audience=(
+                bytes(audience)
+                if isinstance(audience, (bytes, bytearray)) and audience
+                else None
+            ),
+        )
+
+    def group_form(self) -> MultiGranter:
+        """This root's **held-group** shape (S-7, rev 6): ``{signers, threshold}``.
+
+        `signers` sorted bytewise ascending and **no `audience`** — a root
+        names its set *and* its audience; the group is only the set, so one
+        group serves every root the operator approved for it. Sorting is done
+        on a copy; this instance is unchanged.
+        """
+        return MultiGranter(
+            signers=sorted(bytes(s) for s in self.signers),
+            threshold=self.threshold,
+        )
+
+    def is_valid_group(self) -> bool:
+        """Is this a well-formed held group? (rev 7, *"the lookup re-checks"*)
+
+        No `audience`, `signers` sorted bytewise ascending **and distinct**,
+        and §5.5 M3 (N ≥ 2, K ∈ [2, N]). The lookup re-checks what it found
+        because the path is hex of a content hash and nothing stops the
+        operator — or a caller holding a capability on the path — from
+        binding some *other* entity there; an entity whose hash is not its
+        path's is no group.
+        """
+        if self.audience is not None:
+            return False
+        signers = [s for s in self.signers if isinstance(s, (bytes, bytearray))]
+        if len(signers) != len(self.signers) or len(signers) < 2:
+            return False
+        if isinstance(self.threshold, bool) or not isinstance(self.threshold, int):
+            return False
+        if self.threshold < 2 or self.threshold > len(signers):
+            return False
+        return all(
+            bytes(signers[i - 1]) < bytes(signers[i])
+            for i in range(1, len(signers))
         )
 
 
@@ -381,21 +437,30 @@ def validate_multi_granter(
     # absence is refused here at the shape gate — before any signature work,
     # like the rest of M3 — and not left to the root check to notice.
     #
-    # Membership in `signers` is NOT tested here: `audience` is a peer-id
-    # string and `signers` are identity hashes, so the comparison needs each
-    # signer's identity entity resolved, which this function has no lookup
-    # for. It is tested at the root check, where the lookup exists. Filed as
-    # `SA-PY-74`: the cross-representation comparison reintroduces the
-    # "comparison needs a public key" pattern 0.8.3.21 deleted
-    # `canonicalize_peer_id` for.
+    # ⭐ **Membership in `signers` IS tested here now (rev 6, `SA-PY-74`
+    # taken).** Under revision 4's `system/peer-id` typing it could not be:
+    # the comparison needed every signer's identity entity resolved to derive
+    # a peer-id, this function has no lookup, and a listed signer that never
+    # signed supplies no key at all. As a `system/hash` it is a byte compare
+    # over `signers` — so the shape gate answers the whole of M3, and
+    # `validate` can run it too.
     if multi.audience is None or not multi.audience:
         return False, (
             "multi-granter is missing `audience`; §3.6 (rev 4) requires the "
-            "one peer-id at which the root is valid — a root without it is "
+            "one peer at which the root is valid — a root without it is "
             "valid at every constituent"
         )
-    if not isinstance(multi.audience, str):
-        return False, "multi-granter `audience` must be a peer-id string"
+    if not isinstance(multi.audience, (bytes, bytearray)):
+        return False, (
+            "multi-granter `audience` must be a `system/hash` — the "
+            "`system/peer` content hash of the one peer at which the root is "
+            "valid (§3.6, rev 6)"
+        )
+    if bytes(multi.audience) not in seen:
+        return False, (
+            "multi-granter `audience` is not a member of `signers`; §3.6 "
+            "requires it to be one"
+        )
 
     return True, None
 

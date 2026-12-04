@@ -261,10 +261,25 @@ def test_store_presence_is_not_authority():
             "not authority — any caller can put its own key there"
         )
     # And the three conditions that ARE authority are each present.
-    for required in ("PEER_DENY_ROOT", "capability/policy", "capability/grants/"):
+    #
+    # ⚠ **`policy_chosen`, not the path literal** (core rev 7). The policy
+    # limb used to be *"a path under `system/capability/policy/` exists"*,
+    # and revision 7 tightened it twice: the `default` entry **names no one**,
+    # and an entry whose `grants` are empty is a withdrawal of authority
+    # rather than a choice. Both now live in one predicate shared with S-7's
+    # durable-write bound, so the two cannot drift on what *chosen* means.
+    #
+    # ⚠ **`chain_payer`** is the other tightening: a stored link that is
+    # **floor-minted** is S-9's third tier, not its second. Revision 6 let
+    # both tiers claim a key holding only a floor-minted link, so the answer
+    # depended on which was read first.
+    for required in (
+        "PEER_DENY_ROOT", "policy_chosen", "capability/grants/", "chain_payer",
+    ):
         assert required in body, (
             f"the retention predicate no longer reads `{required}`; S-9's "
-            "durable tier is a policy entry, a deny entry, or a stored link"
+            "durable tier is an exact-match policy entry with non-empty "
+            "grants, a deny entry, or a stored link that is not floor-minted"
         )
 
 

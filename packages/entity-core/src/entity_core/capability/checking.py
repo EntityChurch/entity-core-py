@@ -852,6 +852,52 @@ def grant_allows_peer(
 UNRESOLVED_CONSTRAINT_KEYS: None = None
 
 
+#: S-13 **inside** a structured constraint value (rev 6, `SA-PY-75` taken).
+#:
+#: > *"A handler that declares a key whose value is structured declares that
+#: > it understands every field of that value. A field inside it that the
+#: > handler does not understand makes the entry unreadable for that handler,
+#: > exactly as an undeclared key does."*
+#:
+#: ⛔ **The rule was keyed on the container, and a structured value is a
+#: container too.** `system/compute`'s value is a map and `type_scope`'s is an
+#: id-scope, and an unknown field inside either **failed open at all three
+#: seats** — we filed it as `SA-PY-75` and arch took it at the handler. The
+#: outer-key check is not a bound on a value that carries its own fields.
+#:
+#: Each row is *"this key's value may carry exactly these fields"*. A key
+#: absent from this mapping is **scalar** — nothing to look inside — and a
+#: key present with an unknown field inside makes its entry unreadable.
+#:
+#: ⚠ **The declaration ships with the CODE, which is why this is a literal
+#: here and not read from the wire** (rev 6: *"never from the request"*). The
+#: wire `constraint_keys` carries key *names* only, which is what go's type
+#: definition says and what the cohort's census compares; the shapes are the
+#: implementation's own statement about what it enforces. The enforcement
+#: point for keeping the two in step is
+#: `test_s13_restrictions_fail_closed.py`, which walks every manifest's
+#: declared keys and fails on one that is neither listed here nor asserted
+#: scalar — so an extension adding a structured key cannot forget this file.
+CONSTRAINT_VALUE_FIELDS: dict[str, frozenset[str]] = {
+    # `EXTENSION-QUERY` §5.5 — an id-scope (`system/capability/id-scope`).
+    "type_scope": frozenset({"include", "exclude"}),
+    # `EXTENSION-COMPUTE` §5.5 — the two bounds the compute handler reads.
+    "system/compute": frozenset({
+        "max_compute_operations", "max_compute_depth",
+    }),
+}
+
+#: Declared keys whose value is a **scalar** and therefore has nothing to look
+#: inside. Listed rather than inferred so that the gate can tell *"scalar"*
+#: from *"nobody thought about it"* — the distinction a `dict.get(key, {})`
+#: default erases.
+SCALAR_CONSTRAINT_KEYS: frozenset[str] = frozenset({
+    "max_results",       # EXTENSION-QUERY: a uint
+    "source_peer_id",    # EXTENSION-SUBSTITUTE: a peer-id / hash
+    "substitute_types",  # EXTENSION-SUBSTITUTE: an array of type names
+})
+
+
 def _entry_has_undeclared_constraint(
     grant: dict[str, Any],
     declared_constraint_keys: frozenset[str] | None,
@@ -864,13 +910,27 @@ def _entry_has_undeclared_constraint(
 
     ``None`` declarations skip the test; see
     :data:`UNRESOLVED_CONSTRAINT_KEYS`.
+
+    **Two tests, not one** (rev 6): an undeclared key, *and* an unknown field
+    inside a declared key whose value is structured
+    (:data:`CONSTRAINT_VALUE_FIELDS`). Both make the entry unreadable here,
+    and the entry is then skipped — the request is admitted if another entry
+    authorizes it, and `403 capability_denied` otherwise.
     """
     if declared_constraint_keys is None:
         return False
     constraints = grant.get("constraints")
     if not isinstance(constraints, dict) or not constraints:
         return False
-    return bool(set(constraints) - declared_constraint_keys)
+    if set(constraints) - declared_constraint_keys:
+        return True
+    for key, value in constraints.items():
+        known = CONSTRAINT_VALUE_FIELDS.get(key)
+        if known is None or not isinstance(value, dict):
+            continue
+        if set(value) - known:
+            return True
+    return False
 
 
 def check_handler_scope(
@@ -918,11 +978,26 @@ def check_handler_scope(
     if now is None:
         now = int(time.time() * 1000)
 
-    # Temporal validity: representability, then bounds. §6.2 CAP-6a makes an
-    # unrepresentable expires_at / not_before / created_at *malformed*, and a
-    # malformed token grants nothing — fail closed here, and refuse with the
-    # §5.2 disposition at the chain walk, which is the site that has one.
-    if not temporal_validity(capability_data, now)[0]:
+    # ⭐ **REPRESENTABILITY only — the SCOPE step does not judge validity**
+    # (core post-0.8.3.25 rev 7 G-1).
+    #
+    # §6.2 CAP-6a makes an unrepresentable `expires_at` / `not_before` /
+    # `created_at` **malformed**, and a malformed token grants nothing, so
+    # that stays fail-closed here. **Expiry, not-yet-valid and an empty
+    # interval do not**: S-5's order is *chain → scope → validity →
+    # revocation*, each its own step with its own code, and a scope check
+    # that also refuses an expired capability makes it `403
+    # capability_denied` — the code of a scope denial — before the validity
+    # step can give it its own.
+    #
+    # ⛔ **This was a belt-and-braces fail-closed and it became a wrong
+    # answer.** go measured both halves: `authz_expired_1` (an expired cap
+    # that DOES cover its target → `capability_denied`, want
+    # `capability_expired`) and `validity_empty_interval_expired`. The
+    # deferred validity verdict the dispatcher applies after this check is
+    # what replaces it, and `authz_expired_out_of_scope_denied` is the row
+    # that proves the two orders are distinguishable.
+    if (temporal_validity(capability_data, now)[1] or "").startswith("malformed:"):
         return False
 
     # §5.2: `target_peer = extract_peer(execute.uri, local)`. A caller that
@@ -1123,11 +1198,26 @@ def check_resource_scope(
     # the two identical (latent), foreign-granter caps make them differ.
     grant_frame = granter_peer_id if granter_peer_id is not None else local_peer_id
 
-    # Temporal validity: representability, then bounds. §6.2 CAP-6a makes an
-    # unrepresentable expires_at / not_before / created_at *malformed*, and a
-    # malformed token grants nothing — fail closed here, and refuse with the
-    # §5.2 disposition at the chain walk, which is the site that has one.
-    if not temporal_validity(capability_data, now)[0]:
+    # ⭐ **REPRESENTABILITY only — the SCOPE step does not judge validity**
+    # (core post-0.8.3.25 rev 7 G-1).
+    #
+    # §6.2 CAP-6a makes an unrepresentable `expires_at` / `not_before` /
+    # `created_at` **malformed**, and a malformed token grants nothing, so
+    # that stays fail-closed here. **Expiry, not-yet-valid and an empty
+    # interval do not**: S-5's order is *chain → scope → validity →
+    # revocation*, each its own step with its own code, and a scope check
+    # that also refuses an expired capability makes it `403
+    # capability_denied` — the code of a scope denial — before the validity
+    # step can give it its own.
+    #
+    # ⛔ **This was a belt-and-braces fail-closed and it became a wrong
+    # answer.** go measured both halves: `authz_expired_1` (an expired cap
+    # that DOES cover its target → `capability_denied`, want
+    # `capability_expired`) and `validity_empty_interval_expired`. The
+    # deferred validity verdict the dispatcher applies after this check is
+    # what replaces it, and `authz_expired_out_of_scope_denied` is the row
+    # that proves the two orders are distinguishable.
+    if (temporal_validity(capability_data, now)[1] or "").startswith("malformed:"):
         return False
 
     # Each resource target must be covered by some grant that also matches
@@ -1351,11 +1441,26 @@ def check_path_permission(
     # namespace; the request path against the verifier's.
     grant_frame = granter_peer_id if granter_peer_id is not None else local_peer_id
 
-    # Temporal validity: representability, then bounds. §6.2 CAP-6a makes an
-    # unrepresentable expires_at / not_before / created_at *malformed*, and a
-    # malformed token grants nothing — fail closed here, and refuse with the
-    # §5.2 disposition at the chain walk, which is the site that has one.
-    if not temporal_validity(capability_data, now)[0]:
+    # ⭐ **REPRESENTABILITY only — the SCOPE step does not judge validity**
+    # (core post-0.8.3.25 rev 7 G-1).
+    #
+    # §6.2 CAP-6a makes an unrepresentable `expires_at` / `not_before` /
+    # `created_at` **malformed**, and a malformed token grants nothing, so
+    # that stays fail-closed here. **Expiry, not-yet-valid and an empty
+    # interval do not**: S-5's order is *chain → scope → validity →
+    # revocation*, each its own step with its own code, and a scope check
+    # that also refuses an expired capability makes it `403
+    # capability_denied` — the code of a scope denial — before the validity
+    # step can give it its own.
+    #
+    # ⛔ **This was a belt-and-braces fail-closed and it became a wrong
+    # answer.** go measured both halves: `authz_expired_1` (an expired cap
+    # that DOES cover its target → `capability_denied`, want
+    # `capability_expired`) and `validity_empty_interval_expired`. The
+    # deferred validity verdict the dispatcher applies after this check is
+    # what replaces it, and `authz_expired_out_of_scope_denied` is the row
+    # that proves the two orders are distinguishable.
+    if (temporal_validity(capability_data, now)[1] or "").startswith("malformed:"):
         return False
 
     # §6.3 (0.8.2.23) — the frame is REQUIRED and fail-closed. An absent, null
@@ -1485,9 +1590,9 @@ def find_matching_grant(
     if now is None:
         now = int(time.time() * 1000)
 
-    # Temporal validity: representability, then bounds (§6.2 CAP-6a — see the
-    # note at the first call site above).
-    if not temporal_validity(capability_data, now)[0]:
+    # Representability only — the scope step does not judge validity (rev 7
+    # G-1; see the note at the first call site above).
+    if (temporal_validity(capability_data, now)[1] or "").startswith("malformed:"):
         return None
 
     # §3.6 / §5.2 `grant_readable` (0.8.3.24) — this answers *"which grant

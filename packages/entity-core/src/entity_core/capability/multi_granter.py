@@ -39,7 +39,12 @@ from entity_core.utils.path import invariant_signature_path
 
 __all__ = [
     "WITHDRAWALS_ROOT",
+    "MULTI_GRANTERS_ROOT",
+    "included_index",
     "withdrawal_path",
+    "group_path",
+    "group_entity_for",
+    "peer_holds_group",
     "is_signature_withdrawn",
     "live_signature_count",
     "root_signature_count_is_met",
@@ -47,10 +52,80 @@ __all__ = [
 
 WITHDRAWALS_ROOT = "system/capability/withdrawals"
 
+#: Where a peer binds the multi-granter groups it **holds** (S-7, rev 6).
+#:
+#: It is the **only** referent of *"a group definition the local peer holds"*
+#: (S-11 (1), (3)) — a clause revision 5 used in a MUST and never defined, so
+#: two seats could not build it (`SA-PY-78`). Without it, any identity mints a
+#: root that names itself a signer and this peer the `audience`, signs it, and
+#: withdraws: **one durable write per fresh identity**, which is the bound
+#: revision 5 thought it had.
+MULTI_GRANTERS_ROOT = "system/capability/multi-granters"
+
 
 def withdrawal_path(token_hash: bytes, signer_hash: bytes) -> str:
     """``system/capability/withdrawals/{hex(token)}/{hex(signer)}`` (S-7)."""
     return f"{WITHDRAWALS_ROOT}/{token_hash.hex()}/{signer_hash.hex()}"
+
+
+def group_path(group_hash: bytes) -> str:
+    """``system/capability/multi-granters/{hex(content_hash)}`` (S-7, rev 6)."""
+    return f"{MULTI_GRANTERS_ROOT}/{bytes(group_hash).hex()}"
+
+
+def group_entity_for(multi: Any) -> Entity | None:
+    """The held-group entity of ``multi``, or ``None`` if it has no group shape.
+
+    A `system/capability/multi-granter` — the **existing** §3.6 type, not a
+    new one — carrying `{signers sorted bytewise ascending, threshold}` and
+    no `audience`. A root's group is found by sorting the root's `signers` the
+    same way and hashing: **one lookup, no scan**.
+
+    ⚠ **Hashed under the local peer's own content-hash format.** The group is
+    local configuration, so the root issuer's format does not apply (rev 7,
+    the minor ruling) — which is why this builds an `Entity` and lets the
+    process's authoring format decide, rather than copying a format off the
+    root.
+    """
+    from entity_core.capability.token import get_multi_granter
+
+    parsed = get_multi_granter(multi)
+    if parsed is None:
+        return None
+    group = parsed.group_form()
+    if not group.is_valid_group():
+        return None
+    return Entity(type="system/capability/multi-granter", data=group.to_dict())
+
+
+def peer_holds_group(entity_tree: EntityTree, multi: Any) -> bool:
+    """Does this peer **hold** ``multi``'s group? (S-7, rev 6)
+
+    The binding is the operator's, written by a caller holding a capability
+    on the path, and may be removed by the operator.
+
+    .. rubric:: The lookup re-checks what it found (rev 7)
+
+    The path is hex of a content hash and nothing stops some *other* entity
+    being bound there, so the entity found is the root's group only if its
+    content hash **is** the path's, its `signers` are sorted and distinct, and
+    it satisfies §5.5 M3. Anything else is no group — go's validator binds a
+    different group at the right path for exactly this arm.
+    """
+    expected = group_entity_for(multi)
+    if expected is None:
+        return False
+    expected_hash = expected.compute_hash()
+    bound = entity_tree.get(group_path(expected_hash))
+    if not isinstance(bound, (bytes, bytearray)) or not bound:
+        return False
+    # The whole of the re-check, in one comparison, and content-addressing is
+    # what makes it one: a path that binds the hash we computed binds **the
+    # entity we built**, so `signers` sorted and distinct, no `audience`, and
+    # §5.5 M3 all come with it (`group_entity_for` refused otherwise). A path
+    # binding anything else is no group, which is the arm go's validator
+    # drives by putting a *different* group at the right path.
+    return bytes(bound) == expected_hash
 
 
 def is_signature_withdrawn(
@@ -60,19 +135,56 @@ def is_signature_withdrawn(
     return entity_tree.get(withdrawal_path(token_hash, signer_hash)) is not None
 
 
+def included_index(included: Any) -> dict[bytes, dict[str, Any]]:
+    """``included`` as a hash → entity-dict map, whatever shape it arrived in."""
+    if isinstance(included, dict):
+        out: dict[bytes, dict[str, Any]] = {}
+        for key, value in included.items():
+            if isinstance(value, dict) and isinstance(key, (bytes, bytearray)):
+                out[bytes(key)] = value
+        return out
+    if isinstance(included, (list, tuple)):
+        out = {}
+        for value in included:
+            if not isinstance(value, dict):
+                continue
+            h = value.get("content_hash")
+            if isinstance(h, (bytes, bytearray)):
+                out[bytes(h)] = value
+        return out
+    return {}
+
+
 def _verify_signer_signature(
     root_hash: bytes,
     signer_hash: bytes,
     entity_tree: EntityTree,
     content_store: ContentStore,
+    included: dict[bytes, dict[str, Any]] | None = None,
 ) -> bool:
     """Does a signature by ``signer_hash`` over ``root_hash`` verify?
 
-    Read from the signer's **invariant pointer** (§3.5), which is where
-    envelope ingest binds a carried signature and where S-10 guarantees the
-    binding was verified before it landed. Reading it from a caller-supplied
-    `included` here would make the count depend on what the presenter chose
-    to attach, which is the opposite of a stored fact.
+    .. rubric:: Where the signature is looked for, and why that moved (rev 6)
+
+    ``included`` **first**, then the signer's invariant pointer (§3.5). This
+    read the pointer and nothing else, with a docstring arguing that reading
+    a caller-supplied `included` *"would make the count depend on what the
+    presenter chose to attach, which is the opposite of a stored fact."*
+
+    That argument is wrong in both directions, and rust found the first half:
+    **a count that reads only bound signatures refuses a valid root on its
+    first use**, because an envelope's signatures are bound *after*
+    `verify_request`, not before. Revision 6 rules the count to be over *"the
+    signatures §5.5 M4 verified for this request"*, located as
+    `find_signature_by_signer` locates them. And revision 7's R-1 settles the
+    second half: on an inbound EXECUTE from a caller the operator did not
+    choose, **nothing binds at all**, so a pointer-only count is permanently
+    zero.
+
+    Nothing is trusted on the presenter's word: each candidate is re-verified
+    against the signer's own resolved identity below, and the *liveness*
+    facts the presenter would never attach — withdrawals and key revocations
+    — are still read from this peer's own tree by the caller.
     """
     from entity_core.crypto.identity import (
         key_type_byte_from_entity_data,
@@ -80,19 +192,31 @@ def _verify_signer_signature(
     )
     from entity_core.crypto.signing import verify_for_key_type
 
+    inc = included or {}
+
     identity = content_store.get(signer_hash)
     if identity is None or identity.type != "system/peer":
-        return False
+        carried = inc.get(bytes(signer_hash))
+        if not isinstance(carried, dict) or carried.get("type") != "system/peer":
+            return False
+        identity = Entity.from_dict(carried)
     signer_peer_id = peer_id_from_identity_entity({"data": identity.data})
     if not signer_peer_id:
         return False
 
+    signature: Entity | None = None
     bound = entity_tree.get(invariant_signature_path(signer_peer_id, root_hash))
-    if not isinstance(bound, (bytes, bytearray)) or not bound:
-        return False
-    signature = content_store.get(bytes(bound))
-    if signature is None or signature.type != "system/signature":
-        return False
+    if isinstance(bound, (bytes, bytearray)) and bound:
+        candidate = content_store.get(bytes(bound))
+        if candidate is not None and candidate.type == "system/signature":
+            signature = candidate
+    if signature is None:
+        from entity_core.capability.delegation import find_signature_by_signer
+
+        carried_sig = find_signature_by_signer(root_hash, signer_hash, inc)
+        if not isinstance(carried_sig, dict):
+            return False
+        signature = Entity.from_dict(carried_sig)
 
     sig_data = signature.data
     target = sig_data.get("target")
@@ -124,6 +248,7 @@ def live_signature_count(
     entity_tree: EntityTree,
     content_store: ContentStore,
     cache: Any = None,
+    included: Any = None,
 ) -> int:
     """How many of the root's constituent signatures still count.
 
@@ -157,6 +282,7 @@ def live_signature_count(
         else None
     )
 
+    inc = included_index(included)
     counted = 0
     seen: set[bytes] = set()
     for signer in signers:
@@ -174,7 +300,7 @@ def live_signature_count(
         if state.refuses_statement_at(created_at):
             continue
         if _verify_signer_signature(
-            root_hash, signer_hash, entity_tree, content_store,
+            root_hash, signer_hash, entity_tree, content_store, inc,
         ):
             counted += 1
     return counted
@@ -185,21 +311,25 @@ def root_signature_count_is_met(
     entity_tree: EntityTree,
     content_store: ContentStore,
     cache: Any = None,
+    included: Any = None,
 ) -> bool:
     """Whether a multi-granter root still has ``threshold`` live signatures.
 
-    ⚠ **This is the revocation-side count, read from the TREE**, and it is
-    not the same question as the chain walk's *"did `threshold` signatures
-    verify"* (`verify_capability_chain`'s M4 inner loop, which reads the
-    presented envelope). Both must pass. The chain walk answers *"was this
-    root properly issued"* from what the presenter showed; this answers *"is
-    it still live"* from what this peer has stored — withdrawals and key
-    revocations the presenter would never attach.
+    ⚠ **This is the revocation-side count** and it is not the same question
+    as the chain walk's *"did `threshold` signatures verify"*
+    (`verify_capability_chain`'s M4 inner loop). Both must pass. The chain
+    walk answers *"was this root properly issued"*; this answers *"is it
+    still **live**"* — which is about withdrawals and key revocations, and
+    those are read from **this peer's own tree**, never from `included`,
+    because they are exactly the facts a presenter would omit.
 
-    A root whose signatures this peer has not stored counts **zero** here, so
-    a peer that has never ingested the root's signatures refuses it. That is
-    fail-closed and deliberate: the alternative is trusting the presenter's
-    attachments for a liveness question.
+    ⛔ **It used to read the signatures from the tree too, and that refused
+    every valid root on its first use.** An envelope's signatures bind after
+    `verify_request`, not before, so on the first presentation the pointer is
+    empty and the count is zero — rust reported it, and revision 6 ruled the
+    count to be over the signatures M4 verified **for this request** (S-7).
+    Revision 7's R-1 makes it unconditional: for a caller the operator did
+    not choose, nothing ever binds, so a pointer-only count never rises.
     """
     data = root.get("data") or {}
     granter = data.get("granter")
@@ -209,5 +339,5 @@ def root_signature_count_is_met(
     if isinstance(threshold, bool) or not isinstance(threshold, int):
         return False
     return live_signature_count(
-        root, entity_tree, content_store, cache,
+        root, entity_tree, content_store, cache, included,
     ) >= threshold

@@ -25,7 +25,7 @@ from enum import Enum
 from typing import Any
 
 from entity_core.capability.checking import matches_pattern, unmatchable_scope_pattern
-from entity_core.capability.temporal import temporal_validity
+from entity_core.capability.temporal import DEFAULT_SKEW_MS, temporal_validity
 from entity_core.capability.token import (
     CapabilityScope,
     get_multi_granter,
@@ -56,6 +56,14 @@ class DelegationResult:
     # need a specific status code at the dispatch layer (e.g. 401
     # `unresolvable_grantee`). None falls back to the generic 403.
     error_code: str | None = None
+    # S-5's pinned order, rev 7 G-1: *chain → scope → validity → revocation*.
+    # Set only under `defer_validity`, and then `valid` is the **chain's**
+    # verdict alone: a validity refusal is carried here for the caller to
+    # apply **after** its scope check. Revision 3 wrote *"chain, scope and
+    # expiry"* as one step carrying three codes, so an expired capability
+    # presented outside its scope got a different code at different seats.
+    deferred_error: str | None = None
+    deferred_error_code: str | None = None
 
 
 # Type alias for entity lookup function
@@ -562,6 +570,8 @@ def verify_capability_chain(
     local_peer_id: str,
     now: int | None = None,
     find_signature_by_signer: SignatureBySignerFinder | None = None,
+    local_identity_hash: bytes | None = None,
+    defer_validity: bool = False,
 ) -> DelegationResult:
     """Verify a capability's full chain per V7 §5.5.
 
@@ -603,6 +613,19 @@ def verify_capability_chain(
             target and signer matched (V7.35 §4.0). Required when any chain
             entry uses a multi-granter; if None and the path needs it, the
             chain is rejected.
+        local_identity_hash: This peer's own `system/peer` content hash —
+            §5.5 M6's `audience` compare (rev 6). Derived from `signers` when
+            absent, which works because M6 also requires this peer to have
+            signed; passing it is what lets the compare refuse a root naming
+            another constituent *without* resolving anyone's key.
+        defer_validity: **Order, not policy (rev 7 G-1).** The pinned order
+            is *chain → scope → validity → revocation*, and scope is checked
+            by the dispatcher, outside this walk. With this set the walk runs
+            every chain check and **carries the first validity verdict out**
+            in ``deferred_error``/``deferred_error_code`` instead of
+            returning it, so the caller can apply it after the scope check.
+            Default off: a caller that does not know about the deferral must
+            not be handed a chain whose validity was never judged.
 
     Returns:
         DelegationResult indicating chain validity.
@@ -611,6 +634,9 @@ def verify_capability_chain(
 
     if now is None:
         now = int(time.time() * 1000)
+
+    deferred_error: str | None = None
+    deferred_error_code: str | None = None
 
     # Phase 1: collect the full chain via the unified walker. Reachability
     # and max-depth are handled here — we never look at signatures or
@@ -658,6 +684,32 @@ def verify_capability_chain(
     chain_format_check = _check_chain_format_code_freeze(chain)
     if chain_format_check is not None:
         return chain_format_check
+
+    # §5.5 M6's `audience` compare needs this peer's own `system/peer` hash
+    # (rev 6). A caller that knows it passes it; otherwise it is derived from
+    # the root's `signers` by resolving each to a peer-id — which works
+    # because M6 **also** requires this peer to have signed, so the local
+    # signer's identity is resolvable whenever the root could be valid here.
+    # The derivation is the last use of the resolve-to-peer-id pattern on this
+    # path, and it is a fallback rather than the rule for the reason
+    # `SA-PY-74` gives.
+    local_system_peer_hash = _normalize_hash(local_identity_hash)
+    if local_system_peer_hash is None:
+        root_multi = get_multi_granter((chain[-1].get("data") or {}).get("granter"))
+        if root_multi is not None:
+            for candidate in root_multi.signers:
+                candidate_hash = _normalize_hash(candidate)
+                if candidate_hash is None:
+                    continue
+                candidate_identity = lookup(candidate_hash)
+                if candidate_identity is None:
+                    continue
+                try:
+                    if _peer_id_from_identity_entity(candidate_identity) == local_peer_id:
+                        local_system_peer_hash = candidate_hash
+                        break
+                except Exception:
+                    continue
 
     # §5.4 (0.8.2.21): a capability any of whose scope patterns canonicalizes
     # to NEVER_MATCH is INVALID — at mint, at delegation, AND here at chain
@@ -884,6 +936,10 @@ def verify_capability_chain(
         if not ok:
             if reason and reason.startswith("malformed:"):
                 field = reason.split(":", 1)[1]
+                # Malformed is **not** a validity verdict and is never
+                # deferred: a token that cannot be decoded is a wire-shape
+                # refusal, and deferring it would mean matching a scope
+                # against fields no conformant peer could have encoded.
                 return DelegationResult(
                     valid=False,
                     error=(
@@ -906,32 +962,80 @@ def verify_capability_chain(
             # go measured `authz.authz_expired_1` red here for exactly this
             # (*"unchanged: `capability_denied`"*).
             #
-            # An **empty interval** (`ttl_ms: 0`, CAP-6 rule 2) is neither:
-            # it is valid at no instant, so neither remedy applies and it
-            # keeps the generic denial.
+            # ⭐ **Every validity refusal has exactly one code (rev 7).**
+            # Three arms, and two of them had no code of their own:
+            #
+            # * `expired` / `not_yet_valid` — as before (S-6/S-8).
+            # * **an empty interval** (`ttl_ms: 0`, `start ≥ end`) is `403
+            #   capability_expired` (G-6). This kept the generic denial on
+            #   the argument that *"neither remedy applies"* — but the
+            #   caller's remedy for a token valid at no instant is the same
+            #   as for an expired one, a new token, so it takes the same
+            #   code. go measured ours: `validity_empty_interval_expired`.
+            # * **a future-dated link** (`created_at` later than `F + S`) is
+            #   `403 capability_not_yet_valid` (G-2), and is checked below
+            #   rather than here because `temporal_validity` judges
+            #   `not_before`, not `created_at`.
             if reason == "expired":
-                return DelegationResult(
-                    valid=False,
-                    error=f"Capability expired (depth {depth})",
-                    chain_depth=depth,
-                    error_code="capability_expired",
+                verdict_error = f"Capability expired (depth {depth})"
+                verdict_code = "capability_expired"
+            elif reason == "not_yet_valid":
+                verdict_error = f"Capability not yet valid (depth {depth})"
+                verdict_code = "capability_not_yet_valid"
+            else:
+                verdict_error = (
+                    f"Capability interval is empty — `start < end` fails "
+                    f"(depth {depth}); it is valid at no instant and never "
+                    f"will be, so the remedy is a new one, as for an "
+                    f"expired one (rev 7 G-6)"
                 )
-            if reason == "not_yet_valid":
+                verdict_code = "capability_expired"
+            if not defer_validity:
                 return DelegationResult(
                     valid=False,
-                    error=f"Capability not yet valid (depth {depth})",
+                    error=verdict_error,
+                    chain_depth=depth,
+                    error_code=verdict_code,
+                )
+            if deferred_error is None:
+                deferred_error, deferred_error_code = verdict_error, verdict_code
+
+        # **A future-dated link is `403 capability_not_yet_valid`** (rev 7
+        # G-2): `created_at` later than `F + S`. It is the predicate's own
+        # not-yet-valid inequality applied to `created_at` — the same
+        # comparison — and the link becomes acceptable as `F` advances, which
+        # is what that code tells a caller and `capability_denied` does not.
+        #
+        # ⛔ **This check did not exist here at all**, and a comment two
+        # hundred lines down in `check_caveats` asserted it did (*"the
+        # separate future-dating refusal in `validate_delegation`"*). Nothing
+        # refused a future-dated link outside a `max_delegation_ttl` caveat,
+        # so go measured a link stamped ten minutes ahead admitted `200`
+        # (`validity_future_dated_link_not_yet_valid`). The clamp in
+        # `check_caveats` is the *other* half and neither alone is enough:
+        # that one measures a slightly-future stamp correctly, this one
+        # refuses it outright.
+        created_at_value = current_data.get("created_at")
+        if (
+            isinstance(created_at_value, int)
+            and not isinstance(created_at_value, bool)
+            and created_at_value > now + DEFAULT_SKEW_MS
+        ):
+            future_error = (
+                f"Capability is future-dated (depth {depth}): created_at "
+                f"{created_at_value} is later than F + S = "
+                f"{now + DEFAULT_SKEW_MS} (rev 7 G-2)"
+            )
+            if not defer_validity:
+                return DelegationResult(
+                    valid=False,
+                    error=future_error,
                     chain_depth=depth,
                     error_code="capability_not_yet_valid",
                 )
-            return DelegationResult(
-                valid=False,
-                error=(
-                    f"Capability interval is empty — `start < end` fails "
-                    f"(depth {depth}); valid at no instant, so neither "
-                    f"renewing nor waiting is the remedy (CAP-6 rule 2)"
-                ),
-                chain_depth=depth,
-            )
+            if deferred_error is None:
+                deferred_error = future_error
+                deferred_error_code = "capability_not_yet_valid"
 
         if depth == last_index:
             # Root level. M6 — the root granter must "be" the local peer.
@@ -963,63 +1067,80 @@ def verify_capability_chain(
                         chain_depth=depth,
                     )
 
-                # (1) `audience` is this peer. Peer-id to peer-id, byte
-                #     equality, no key lookup — the comparison discipline
-                #     0.8.3.21 left in place.
-                if multi.audience != local_peer_id:
+                # (1) `audience` is the content hash of **this peer's**
+                #     `system/peer` (§5.5 M6, rev 6). A byte compare, and the
+                #     reason it is one: as a `system/peer-id` string this
+                #     needed a cross-representation comparison against
+                #     `signers`, which are hashes — `SA-PY-74`, taken.
+                local_identity_hash = local_system_peer_hash
+                if local_identity_hash is None:
+                    # No caller-supplied hash and no resolvable signer whose
+                    # peer-id is ours: this peer is not in `signers`, which
+                    # is check (2)'s refusal and is reported as such.
+                    return DelegationResult(
+                        valid=False,
+                        error=(
+                            "Multi-granter root does not name this peer in "
+                            "`signers`, so it cannot be its `audience` "
+                            "either (§3.6, §5.5 M6)"
+                        ),
+                        chain_depth=depth,
+                    )
+                audience_hash = _normalize_hash(multi.audience)
+                if audience_hash is None or not hash_equals(
+                    audience_hash, local_identity_hash,
+                ):
                     return DelegationResult(
                         valid=False,
                         error=(
                             f"Multi-granter root is valid only at its "
-                            f"`audience`: audience={multi.audience}, "
-                            f"local={local_peer_id} (§5.5 M6, rev 4)"
+                            f"`audience`: audience="
+                            f"{hash_to_display(audience_hash) if audience_hash else 'None'}"
+                            f", local="
+                            f"{hash_to_display(local_identity_hash)} "
+                            f"(§5.5 M6, rev 6)"
                         ),
                         chain_depth=depth,
                     )
 
-                # (2) `audience` is a member of `signers`. This is the
-                #     cross-representation comparison SA-PY-74 names: the
-                #     field is a peer-id and `signers` are identity hashes, so
-                #     membership needs every signer's identity entity
-                #     resolved. A signer that does not resolve cannot be the
-                #     audience *as far as this peer can tell*, so the loop
-                #     fails closed — and since (1) already pinned the audience
-                #     to the local peer, this is the same loop that answers
-                #     (3), run once.
-                local_is_a_signer = False
-                local_in_validated_signers = False
-                for candidate in multi.signers:
-                    candidate_hash = _normalize_hash(candidate)
-                    if candidate_hash is None:
-                        continue
-                    candidate_identity = lookup(candidate_hash)
-                    if candidate_identity is None:
-                        continue
-                    # v7.65 §2: peer_id no longer in entity data — derive
-                    candidate_peer_id = _peer_id_from_identity_entity(candidate_identity)
-                    if candidate_peer_id != local_peer_id:
-                        continue
-                    local_is_a_signer = True
-                    sig = find_signature_by_signer(current_hash, candidate_hash) if current_hash else None
-                    if sig is None:
-                        continue
-                    if _verify_signer_signed_target(
-                        current_hash, candidate_hash, sig, candidate_identity,
-                    ):
-                        local_in_validated_signers = True
-                        break
-                if not local_is_a_signer:
+                # (2) `audience` is a member of `signers` — now a byte
+                #     compare, with no identity lookup and no key needed, so
+                #     a listed signer that never signed no longer makes the
+                #     test unanswerable.
+                signer_hashes = [
+                    h for h in (_normalize_hash(s) for s in multi.signers)
+                    if h is not None
+                ]
+                if not any(
+                    hash_equals(h, local_identity_hash) for h in signer_hashes
+                ):
                     return DelegationResult(
                         valid=False,
                         error=(
-                            f"Multi-granter `audience` {multi.audience} is not "
-                            "a member of `signers`; §3.6 (rev 4) requires it "
-                            "to be one"
+                            f"Multi-granter `audience` "
+                            f"{hash_to_display(local_identity_hash)} is not a "
+                            "member of `signers`; §3.6 requires it to be one"
                         ),
                         chain_depth=depth,
                     )
-                # (3) And the local peer has signed.
-                if not local_in_validated_signers:
+
+                # (3) And the local peer has signed. Not redundant with (1):
+                #     `audience` says which peer the group chose, this says
+                #     this peer took part. Keystone's C-2 is the row for
+                #     dropping it — otherwise a coordinator mints authority at
+                #     a victim by naming it.
+                local_identity = lookup(local_identity_hash)
+                sig = (
+                    find_signature_by_signer(current_hash, local_identity_hash)
+                    if current_hash else None
+                )
+                if (
+                    local_identity is None
+                    or sig is None
+                    or not _verify_signer_signed_target(
+                        current_hash, local_identity_hash, sig, local_identity,
+                    )
+                ):
                     return DelegationResult(
                         valid=False,
                         error=(
@@ -1123,7 +1244,12 @@ def verify_capability_chain(
                 error_code=caveat_result.error_code,
             )
 
-    return DelegationResult(valid=True, chain_depth=last_index)
+    return DelegationResult(
+        valid=True,
+        chain_depth=last_index,
+        deferred_error=deferred_error,
+        deferred_error_code=deferred_error_code,
+    )
 
 
 @dataclass

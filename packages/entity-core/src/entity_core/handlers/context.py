@@ -166,6 +166,28 @@ class HandlerContext:
     #: capability can mint links to fresh keys offline without limit, so a
     #: per-revoker quota bounds nothing.
     case_b_root_grantee: bytes | None = None
+    #: S-7 (rev 6/7): whose quota this write counts against and whose
+    #: ``charged_to`` the record carries. A **marker** charges the chain's
+    #: root grantee; a **withdrawal** charges the withdrawing constituent,
+    #: always — the withdrawer never picks its payer (rev 7 R-4).
+    case_b_charged_to: bytes | None = None
+    #: S-7's durable-write bound (rev 7): is this chain rooted at a party the
+    #: **operator chose**? ``False`` means *floor-minted* — the floor and the
+    #: `default` entry name no one — and **no durable write is made**: a
+    #: case-(b) revoke is held in :attr:`marker_cache` and answered `200`
+    #: with ``cached: true``.
+    #:
+    #: ⚠ It is a **separate field from `case_b_charged_to`**, deliberately. A
+    #: handler that inferred *"not chosen"* from *"no payer"* would also treat
+    #: an unresolvable chain as floor-rooted, and those two need different
+    #: answers.
+    case_b_chosen: bool = False
+    #: S-7's bounded `MarkerCache` (rev 7 R-2) — where a floor-rooted chain's
+    #: case-(b) revokes are held. The same object the dispatcher reads through
+    #: `is_revoked`, so a cached revoke refuses the link it cancels.
+    marker_cache: Any = None
+    #: S-7's :class:`~entity_core.capability.durable_write.QuotaLedger`.
+    durable_write_quota: Any = None
     # PROPOSAL-CONTINUATION-STANDING-MODEL §3 (arch ruling 2026-07-18, MUST) —
     # the explicit reactive-trigger marker. Set True by a *delivery mechanism*
     # (the inbox route, a subscription poke) on the ONE advance it initiates as
@@ -496,6 +518,18 @@ class HandlerContext:
         §6.8's dispatch-time validation means a handler with no valid grant
         does not run, so the default is always there and *"Both MUST pass"*
         always binds.
+
+        .. rubric:: An empty own grant admits nothing (rev 6, rust's RZ-J)
+
+        Falling back to the own grant means a handler whose own grant is
+        **empty** has an empty ceiling, and *"both MUST pass"* then refuses
+        every caller-directed path. That is the conformant answer and it is
+        this code's behaviour already, but §6.8's *"Empty grants are valid"*
+        read alone suggests the opposite — so arch folded the sentence rust
+        asked for: *"such a handler's serve bound admits nothing, so it
+        serves no caller-directed path; a handler that must serve one
+        declares `max_scope` (§6.3)."* The flip of a vector from served to
+        refused is the conformant direction.
 
         It is a shape, not a credential, and the shape is deliberate: a
         serve bound is **only ever intersected with a principal's

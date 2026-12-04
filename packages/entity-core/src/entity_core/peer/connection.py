@@ -67,6 +67,7 @@ always and no dialer-side; so did we.)*
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -75,6 +76,7 @@ from typing import Any
 from entity_core.crypto.identity import Keypair, is_canonical_peer_id
 from entity_core.handlers.connect import (
     ConnectError,
+    DiscoveryDialRefusedError,
     connect_refusal,
     create_connect_authenticate_execute,
     create_connect_hello_execute,
@@ -731,6 +733,7 @@ class Connection:
         *,
         established_via_rendezvous_key: bool = False,
         envelope_ingest: "Callable[[Envelope], None] | None" = None,
+        accept_identity: Callable[[str], Any] | None = None,
     ) -> Connection:
         """Connect to a peer and complete EXECUTE-based connect handshake.
 
@@ -751,6 +754,16 @@ class Connection:
                 The caller that drove the establishment classifies; it is never
                 read from the wire. True makes this a *symmetric* establishment
                 and the handshake's tail mints the acceptor's reciprocal grant.
+            accept_identity: **A discovery dial's decision** (S-2, rev 6 #6).
+                A predicate over the responder's `peer_id`, evaluated
+                **after** the hello's own checks pass and **before**
+                `authenticate` is sent. ``None`` means this is not a
+                discovery dial — the caller named its peer, by
+                ``expected_peer_id`` or by knowing the address — and no
+                decision is owed. A predicate that accepts every identity is
+                the caller's choice and is permitted; its cost is that the
+                initiator's identity goes to any active party that terminates
+                the exchange, which is what trust on first use costs.
             envelope_ingest: §6.5 ingestion sink (0.8.2.19) for every envelope
                 received here, **including the handshake's own two responses**.
                 It is a parameter rather than a post-construction assignment
@@ -883,6 +896,42 @@ class Connection:
                 raise ConnectError(
                     f"Expected peer {expected_peer_id}, got {their_peer_id}"
                 )
+
+            # ⭐ **A DISCOVERY DIAL decides here, on the `peer_id` it
+            # received** (S-2, rev 6 #6 — arch's ruling on `SA-PY-76`).
+            #
+            # > *"The decision is made on the `peer_id` received, after the
+            # > checks above pass `[MUST]`: a discovery dial carries a
+            # > decision the caller supplies — a callback, or a predicate
+            # > over `peer_id` — and an implementation evaluates it then,
+            # > never before the hello arrives. A refusal ends the session
+            # > with no frame."*
+            #
+            # We filed the two readings as `SA-PY-76` and argued that go's —
+            # acceptance given up front, as `AllowDiscovery` — makes the
+            # final MUST **vacuous**: *"MUST NOT send `authenticate` until
+            # the caller has accepted that identity"* constrains nothing if
+            # acceptance preceded the identity. Arch took the sequential
+            # reading and kept the MUST, so there is now a state in which it
+            # can be violated, and K-17 drives both branches.
+            #
+            # ⚠ **The decision sits here and not one line earlier.** Every
+            # check above is about whether the responder's hello is
+            # *well-formed* — §3.8 membership, §1.5's peer-id form, the hash
+            # format — and a caller asked to trust a malformed hello's
+            # `peer_id` is being asked about a value no conformant peer
+            # produced. *"After the checks above pass"* is the ruling's own
+            # ordering.
+            #
+            # A refusal raises and the `finally` closes the socket: **no
+            # frame**, which is exactly what K-17 observes at the responder
+            # (the absence of `authenticate` within a declared bound).
+            if accept_identity is not None:
+                decision = accept_identity(their_peer_id)
+                if inspect.isawaitable(decision):
+                    decision = await decision
+                if not decision:
+                    raise DiscoveryDialRefusedError(their_peer_id)
 
             # V7 v7.69 §4.5 — compute the connection's active content_hash_format
             # from the responder's advertised hello sets. We run the same

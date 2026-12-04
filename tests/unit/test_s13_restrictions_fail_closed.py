@@ -379,3 +379,108 @@ def test_register_carries_constraint_keys_into_the_stored_handler():
     stored = store.get(tree.get("local/withkeys"))
     assert stored is not None and stored.type == "system/handler"
     assert stored.data.get("constraint_keys") == ["my_key"]
+
+
+# ---------------------------------------------------------------------------
+# Rev 6: fail-closed reaches INSIDE a structured constraint value
+# ---------------------------------------------------------------------------
+
+
+def _query_entry(constraints: dict | None) -> dict:
+    """A `system/query:find` grant entry, optionally carrying `constraints`."""
+    return _grant(constraints, ops=["find"])
+
+
+_QUERY_KEYS = frozenset({"type_scope", "max_results"})
+
+
+def _query_admits(entries: list[dict]) -> bool:
+    return check_handler_scope(
+        _cap(*entries),
+        "system/query",
+        "find",
+        LOCAL,
+        declared_constraint_keys=_QUERY_KEYS,
+    )
+
+
+def test_an_unknown_field_inside_a_declared_structured_value_skips_the_entry():
+    """Rev 6 / `SA-PY-75`: *"a constraint value is fail-closed all the way
+    down."*
+
+    `type_scope`'s value is an **id-scope**, which is a container, and the
+    rule was keyed on the outer container only — so an unknown field inside
+    it failed open at **all three seats**. We filed it and arch took it: a
+    handler that declares a structured key declares it understands every
+    field of that value, and a field it does not understand makes the entry
+    unreadable exactly as an undeclared key does.
+
+    `type_scope` is *declared* here, so the old check passed the entry and
+    the narrowing inside it simply stopped applying — which is the shape of
+    every S-13 defect: a restriction that silently widens.
+    """
+    nested = _query_entry({
+        "type_scope": {"include": ["*"], "k29_rev6_unknown": "x"},
+    })
+    assert not _query_admits([nested]), (
+        "an entry whose `type_scope` carries a field the handler does not "
+        "understand is unreadable, so a lone one authorizes nothing"
+    )
+
+
+def test_the_same_structured_value_without_the_unknown_field_authorizes():
+    """The positive control. Without it a check that refused every
+    `type_scope` entry — the over-correction — would pass the row above."""
+    assert _query_admits([
+        _query_entry({"type_scope": {"include": ["*"]}}),
+    ])
+
+
+def test_a_readable_sibling_still_authorizes_past_a_nested_unknown_field():
+    """It is an **entry** skip, not a link denial.
+
+    Same distinction as for an undeclared key: a caveat binds the link, an
+    entry is one term of a union. go's row drives exactly this pair — `403`
+    alone, admitted beside a readable sibling.
+    """
+    nested = _query_entry({
+        "type_scope": {"include": ["*"], "k29_rev6_unknown": "x"},
+    })
+    assert _query_admits([nested, _query_entry(None)])
+
+
+def test_a_scalar_constraint_value_is_not_looked_inside():
+    """`max_results` is a uint. A declared key with no structured shape has
+    nothing to look inside, and reading one as a container would refuse every
+    entry that carries it."""
+    assert _query_admits([_query_entry({"max_results": 10})])
+
+
+def test_every_declared_constraint_key_states_whether_it_is_structured():
+    """The enforcement point that keeps the shapes in step with the keys.
+
+    The field sets ship with the **code** (rev 6: *"never from the
+    request"*), so they live in `checking.py` rather than on the wire — and a
+    literal in one file is exactly the thing a later extension forgets. This
+    walks every manifest's declared keys and fails on one that is neither
+    listed as structured nor asserted scalar, so *"nobody thought about it"*
+    cannot read as *"scalar"*.
+    """
+    from entity_core.capability.checking import (
+        CONSTRAINT_VALUE_FIELDS,
+        SCALAR_CONSTRAINT_KEYS,
+    )
+    from entity_handlers.manifest import ALL_HANDLER_MANIFESTS
+
+    unclassified: list[tuple[str, str]] = []
+    for manifest in ALL_HANDLER_MANIFESTS:
+        name = manifest.data.get("name", "?")
+        for key in manifest.data.get("constraint_keys") or []:
+            if key in CONSTRAINT_VALUE_FIELDS or key in SCALAR_CONSTRAINT_KEYS:
+                continue
+            unclassified.append((name, key))
+    assert not unclassified, (
+        "these declared constraint keys say nothing about their value's "
+        "shape, so S-13's fail-closed rule cannot reach inside them: "
+        f"{unclassified}"
+    )

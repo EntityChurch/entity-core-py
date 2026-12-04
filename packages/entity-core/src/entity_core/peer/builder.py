@@ -947,11 +947,21 @@ class PeerBuilder:
         Returns:
             Self for method chaining.
         """
+        # ⚠ **ONE import statement, and that is a ratchet, not a style
+        # preference.** `test_package_layering.py` ledgers the upward imports
+        # in this file and the ledger *"may shrink, never grow"* — so the two
+        # declared seams join the statement that is already here rather than
+        # adding a thirty-sixth. Each entry names the build-order step that
+        # retires it; a new one would need arguing for.
         from entity_handlers import (
-            EchoHandler,
-            DispatchOutboundHandler,
-            ECHO_HANDLER_PATTERN,
             DISPATCH_OUTBOUND_HANDLER_PATTERN,
+            ECHO_HANDLER_PATTERN,
+            VALIDATE_CLOCK_HANDLER_PATTERN,
+            VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
+            DispatchOutboundHandler,
+            EchoHandler,
+            ValidateClockHandler,
+            ValidateDiscoveryDialHandler,
             dispatch_outbound_narrow_grant,
         )
 
@@ -983,7 +993,58 @@ class PeerBuilder:
                 max_scope=dispatch_outbound_narrow_grant(),
                 internal_scope=dispatch_outbound_narrow_grant(),
             )
+
+        # ⭐ **The two DECLARED SEAMS** (core post-0.8.3.25 rev 6 §7, rev 7
+        # R-3), and they are here rather than in a separate opt-in because
+        # the proposal puts them on the same surface and under the same
+        # switch: *"each is off by default and loaded only in conformance
+        # mode, never in a production build — an operation that moves `F`
+        # from the wire is a remote clock attack."*
+        #
+        # They exist because **unit tests are evidence for a seat and never
+        # satisfaction for a row**: K-21 and K-24's boundary arms are about
+        # where this peer's own `F` sits relative to a capability's interval,
+        # and no black-box probe can drive a wall clock; K-17 is about what a
+        # discovery dial sends *before* the caller accepts an identity, and
+        # no probe can make a peer dial. Until a seat builds them *"its K-17,
+        # K-21 and K-24 are not driven"*.
+        if VALIDATE_CLOCK_HANDLER_PATTERN not in patterns:
+            self.with_handler(
+                VALIDATE_CLOCK_HANDLER_PATTERN,
+                # Resolved per call, so the clock can be the peer's own
+                # object and the handler can be built before the peer is.
+                ValidateClockHandler(lambda: self._built_peer_clock()),
+                priority=111, name="validate/clock",
+            )
+        if VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN not in patterns:
+            self.with_handler(
+                VALIDATE_DISCOVERY_DIAL_HANDLER_PATTERN,
+                ValidateDiscoveryDialHandler(lambda: self._built_peer_dialer()),
+                priority=111, name="validate/discovery-dial",
+            )
         return self
+
+    def _built_peer_clock(self) -> Any:
+        """The built peer's :class:`ValidityClock`, or ``None``.
+
+        A late binding on purpose: the seam handler is constructed while the
+        builder runs and the clock belongs to the peer the builder has not
+        made yet. Returning ``None`` makes the handler answer `503`, which is
+        the honest answer for a seam wired over nothing.
+        """
+        peer = getattr(self, "_peer", None)
+        return getattr(peer, "validity_clock", None) if peer is not None else None
+
+    def _built_peer_dialer(self) -> Any:
+        """The built peer's discovery dialer, or ``None``. See above."""
+        peer = getattr(self, "_peer", None)
+        if peer is None:
+            return None
+
+        async def _dial(host: str, port: int, decide: Any) -> tuple[str, bool]:
+            return await peer.discovery_dial(host, port, decide)
+
+        return _dial
 
     def with_type_handler(self) -> PeerBuilder:
         """Register EXTENSION-TYPE v1.1 handlers.
@@ -1975,4 +2036,10 @@ class PeerBuilder:
         # Import here to avoid circular imports
         from entity_core.peer.peer import Peer
 
-        return Peer._from_builder(self._state)
+        peer = Peer._from_builder(self._state)
+        # The late binding the two declared seams need: a handler built
+        # while this builder ran has to reach the peer the builder then
+        # made. Set unconditionally, so a future seam does not have to
+        # discover that it was only set under one opt-in.
+        self._peer = peer
+        return peer

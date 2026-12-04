@@ -635,6 +635,31 @@ def type_system_protocol_error() -> Entity:
                 # rejected-marker hash mirrored into the 403 response so the
                 # sender can bind a paired lost-marker. Additive optional.
                 "rejected_marker": {"type_ref": "system/hash", "optional": True},
+                # S-5 (rev 6 #1, our §2.1): the two values a `401
+                # stale_request` carries, both in **milliseconds** since the
+                # Unix epoch / in milliseconds of lifetime.
+                #
+                # ⭐ **We asked for the field names and the unit, and that is
+                # the whole item.** Revision 5 said the refusal *"carries the
+                # receiver's `now`"* and *"carries that bound"* and named no
+                # field and no unit — so a sender could not read either
+                # without guessing, and S-5's own *sender's offset* remedy
+                # (adjust my clock from an authenticated refusal's `now`) was
+                # unimplementable. Arch's rule: **every `stale_request`
+                # carries `now`; one refused for its lifetime also carries
+                # `bound`**, so a sender tells the two refusals apart by
+                # `bound`'s presence.
+                #
+                # ⚠ **The fields are declared here and emitted nowhere yet**,
+                # and that is honest rather than tidy: this seat has no
+                # request-freshness surface at all (S-5's `(author,
+                # request_id)` records are the session work, step 2). The
+                # type is the cohort's shared vocabulary and a type census
+                # compares definitions, so publishing it now is what lets
+                # another seat's `stale_request` be read here the day one
+                # arrives.
+                "now": {"type_ref": "primitive/uint", "optional": True},
+                "bound": {"type_ref": "primitive/uint", "optional": True},
             },
         },
     )
@@ -855,7 +880,16 @@ def type_system_capability_multi_granter() -> Entity:
                 # Required — landed §5.5 accepted a K-of-N root at every
                 # constituent that signed it, which is the exposure the
                 # field closes.
-                "audience": {"type_ref": "system/peer-id"},
+                #
+                # ⭐ **A `system/hash`, not a `system/peer-id` (rev 6 #13 /
+                # `SA-PY-74`).** Revision 4 typed it as a peer-id, so the
+                # membership test against `signers` — which are
+                # `system/hash`es — needed each signer's public key to derive
+                # a peer-id from, and **a listed signer that has not signed
+                # supplies none**. The field is the `system/peer` entity's
+                # content hash and the test is a byte compare, which
+                # `validate` can do too.
+                "audience": {"type_ref": "system/hash"},
             },
         },
     )
@@ -1701,6 +1735,15 @@ def type_system_capability_revocation() -> Entity:
                 "revoked_at": {"type_ref": "primitive/uint"},
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
                 "revoked_by": {"type_ref": "system/hash", "optional": True},
+                # S-7 (rev 6): whose quota a case-(b) marker counts against —
+                # the chain's root grantee when that grantee is
+                # operator-chosen (rev 7). Absent on a marker no quota
+                # charged, which is every case-(a) revoke. **The field exists
+                # so the count survives a restart**: a per-process counter is
+                # rebuilt by reading the subtree, and a marker that recorded
+                # only `revoked_by` could not say which chain's root grantee
+                # paid for it.
+                "charged_to": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -1735,6 +1778,50 @@ def type_system_capability_withdrawal() -> Entity:
                 "signer": {"type_ref": "system/hash"},
                 "revoked_at": {"type_ref": "primitive/uint"},
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
+                # S-7 (rev 6/7): always the withdrawing constituent, so it
+                # equals `signer`. Revision 6 charged a withdrawal to the
+                # constituent only *"before `threshold`"*, and revision 7
+                # found that let the **withdrawer choose the payer** — the
+                # count is over the signatures in its own `included`, so it
+                # could omit them and pay, or include them and drain the root
+                # grantee's quota, turning that grantee's legitimate
+                # case-(b) revokes into `429`.
+                "charged_to": {"type_ref": "system/hash", "optional": True},
+            },
+        },
+    )
+
+
+def type_system_capability_revoke_result() -> Entity:
+    """What ``system/capability:revoke`` answers (S-7, rev 7 G-3).
+
+    Landed §3.6 types `revoke`'s **input** and nothing it returns, and the
+    peer decides which record a revoke writes — case (a) or case (b), a
+    marker or a withdrawal — and whom it charges. **The caller cannot
+    otherwise learn either**: a case-(b) revoker typically holds no read on
+    `system/capability/`, which is the whole point of case (b) needing no
+    capability.
+
+    * ``path`` — where the record is bound; absent when nothing was bound.
+    * ``record`` — the bound marker or withdrawal, also carried in the
+      response's ``included`` so the caller can read its ``expires_at`` and
+      know when the record may be discarded.
+    * ``cached`` — true when the revoke was held in the bounded cache rather
+      than bound, which is what a **floor-rooted** chain gets (rev 7 R-2): a
+      chain whose root is floor-minted makes no durable write, because its
+      root grantee is whoever authenticated and the floor names no one.
+
+    A revoke whose record is already bound answers with the **existing** one:
+    the record is never overwritten, so a repeat is idempotent and says so.
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/capability/revoke-result",
+            "fields": {
+                "path": {"type_ref": "primitive/string", "optional": True},
+                "record": {"type_ref": "system/hash", "optional": True},
+                "cached": {"type_ref": "primitive/bool"},
             },
         },
     )
@@ -7354,6 +7441,7 @@ ALL_TYPE_DEFINITIONS = [
     type_system_capability_request,
     type_system_capability_revocation,
     type_system_capability_withdrawal,
+    type_system_capability_revoke_result,
     type_system_capability_revoke_request,
     type_system_capability_delegate_request,
     type_system_capability_policy_entry,

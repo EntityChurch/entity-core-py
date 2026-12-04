@@ -566,22 +566,40 @@ class TestThe404Row:
         correct-looking call site cannot see that the branch guarding it is the
         no-handler one — the same reason `test_peers_dimension_outbound_gap`
         reads source rather than behaviour. So this reads `peer.py` and asserts
-        the row's constructor appears exactly once, inside the `resolved.status
-        == 404` arm, which is the arm `_resolve_handler` returning None
-        produces.
+        each call site sits in a branch this row names.
+
+        ⭐ **The count is TWO now, and the second one was argued for.** This
+        asserted exactly one, with the right reason: *"a second one is a new
+        404 surface to argue for, not a convenience."* Core rev 7 R-3 argues
+        for it. *"With conformance mode off, every operation under
+        `system/validate/` answers `404 handler_not_found` — the handler is
+        not registered, so the advertisement rule keeps it out of every
+        grant. That is the testable form of 'never in a production build',
+        and the check set drives it."* It cannot come through the
+        `resolved.status == 404` arm, because this peer registers a `*`
+        catch-all that matches the path and answers `501` — which is exactly
+        what go measured here. So the surface is real, it is spec-named, and
+        each arm is pinned below by the branch that guards it.
         """
         source = (
             PACKAGES
             / "entity-core/src/entity_core/peer/peer.py"
         ).read_text()
-        assert source.count("ExecuteResponse.handler_not_found(") == 1, (
-            "the row has exactly one call site in this tree; a second one is a "
-            "new 404 surface to argue for, not a convenience"
+        assert source.count("ExecuteResponse.handler_not_found(") == 2, (
+            "the row has exactly two call sites in this tree — the no-handler "
+            "branch and rev 7 R-3's unloaded seam; a third is a new 404 "
+            "surface to argue for, not a convenience"
         )
         arm = source.split("if resolved.status == 404:", 1)
         assert len(arm) == 2, "the no-handler branch moved; re-point this row"
         assert "ExecuteResponse.handler_not_found(" in arm[1][:800], (
             "the no-handler branch must emit the row's own constructor"
+        )
+        seam = source.split("seam_refusal = self._refuse", 1)
+        assert len(seam) == 2, "the seam refusal moved; re-point this row"
+        assert "ExecuteResponse.handler_not_found(" in seam[1][:1200], (
+            "the unloaded-seam branch must emit the row's own constructor "
+            "(rev 7 R-3: 404, never the catch-all's 501)"
         )
 
     @pytest.mark.asyncio

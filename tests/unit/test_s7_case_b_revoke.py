@@ -322,6 +322,22 @@ def test_an_unresolvable_parent_is_refused():
 # ---------------------------------------------------------------------------
 
 
+class _FakeTree:
+    """The smallest thing `peer_holds_group` needs: a path → **hash** map.
+
+    ⚠ A path binds a *hash*, not an entity — `EntityTree.get` returns bytes
+    and the entity comes from the content store. A stub that returned the
+    entity would make `peer_holds_group` read as *"nothing bound"* and every
+    withdrawal row would go green for the wrong reason.
+    """
+
+    def __init__(self, entries: dict | None = None):
+        self.entries = dict(entries or {})
+
+    def get(self, path: str):
+        return self.entries.get(path)
+
+
 class _GroupWorld:
     """A K-of-2 root at `audience` = alice, plus a link delegated below it."""
 
@@ -342,7 +358,8 @@ class _GroupWorld:
             granter=MultiGranter(
                 signers=[self.a[2], self.b[2]],
                 threshold=2,
-                audience=self.a[0].peer_id,
+                # A `system/hash`, not a peer-id (rev 6 #13 / `SA-PY-74`).
+                audience=self.a[2],
             ),
             grantee=self.c[2],
             created_at=1_700_000_000_000,
@@ -381,6 +398,31 @@ class _GroupWorld:
     def local(self) -> str:
         return self.a[0].peer_id
 
+    @property
+    def group_tree(self) -> _FakeTree:
+        """A tree in which this peer **holds** the root's group (rev 6)."""
+        from entity_core.capability.multi_granter import (
+            group_entity_for,
+            group_path,
+        )
+
+        granter = (self.root.get("data") or {}).get("granter")
+        group = group_entity_for(granter)
+        group_hash = group.compute_hash()
+        return _FakeTree({group_path(group_hash): group_hash})
+
+    def withdraw(self, target, author_hash, *, tree=None, local_hash=None):
+        """`case_b_authority` with the rev-6/7 arguments wired."""
+        return case_b_authority(
+            target,
+            author_hash,
+            self.local,
+            self.lookup,
+            self.find_signature_by_signer,
+            local_identity_hash=self.a[2] if local_hash is None else local_hash,
+            entity_tree=tree,
+        )
+
 
 def test_a_constituent_targeting_the_root_writes_a_withdrawal():
     """*"A constituent's case-(b) revoke whose target is the root writes a
@@ -392,45 +434,109 @@ def test_a_constituent_targeting_the_root_writes_a_withdrawal():
     still valid, which is what go did at revision 4.
     """
     w = _GroupWorld()
-    verdict = case_b_authority(
-        w.root, w.b[2], w.local, w.lookup, w.find_signature_by_signer,
-    )
+    verdict = w.withdraw(w.root, w.b[2], tree=w.group_tree)
     assert verdict.authorized, verdict.reason
     assert verdict.kind == "withdrawal"
 
 
-def test_a_constituent_may_not_revoke_a_link_below_the_group_root():
-    """`multisig.constituent_revoke_below_root_denied` — WARN at both
-    ground-up seats (*"the revoke is refused and the link survives, but the
-    code is not `403 capability_denied`"*).
+def test_a_withdrawal_is_charged_to_the_constituent_not_the_root_grantee():
+    """Rev 7 R-4: *"always the constituent."*
 
-    *"Alone it conferred nothing, and letting one of N revoke below a K-of-N
-    root gives one of N a veto the threshold exists to deny."*
+    Revision 6 charged a withdrawal to the constituent only *before*
+    `threshold`, and that let the **withdrawer choose the payer**: the count
+    is over the signatures in its own `included`, so it could include them
+    and drain the root grantee's quota until that grantee's own case-(b)
+    revokes answered `429`.
     """
     w = _GroupWorld()
-    verdict = case_b_authority(
-        w.below, w.b[2], w.local, w.lookup, w.find_signature_by_signer,
-    )
+    verdict = w.withdraw(w.root, w.b[2], tree=w.group_tree)
+    assert verdict.authorized, verdict.reason
+    assert verdict.charged_to == w.b[2]
+    # The root grantee is carol, and she is NOT who pays.
+    assert verdict.root_grantee == w.c[2]
+    assert verdict.charged_to != verdict.root_grantee
+
+
+def test_a_withdrawal_with_no_group_held_and_no_local_signature_is_refused():
+    """Rev 6 #2 / rev 7 R-4: the condition on **every** withdrawal.
+
+    Without it, any identity mints a root naming itself a signer and this
+    peer the `audience`, signs it, and withdraws — **one durable write per
+    fresh identity**, which is the bound revision 5 believed its root-grantee
+    quota provided. Before `threshold` the attacker writes the root, so the
+    attacker picks the grantee.
+
+    Here the group is not bound and this peer's own signature over the root
+    is not resolvable (no tree, no content store), so the withdrawal is
+    refused.
+    """
+    w = _GroupWorld()
+    verdict = w.withdraw(w.root, w.b[2], tree=_FakeTree())
     assert not verdict.authorized
-    assert "below" in (verdict.reason or "")
+    assert "group" in (verdict.reason or "")
+
+
+def test_a_different_group_bound_at_the_groups_path_is_no_group():
+    """Rev 7, the minor ruling: *"the lookup re-checks what it found."*
+
+    The path is hex of a content hash, and a caller holding a capability on
+    the path can bind something else there. An entity whose hash is not its
+    path's is **no group**.
+    """
+    from entity_core.capability.multi_granter import (
+        group_entity_for,
+        group_path,
+    )
+    from entity_core.capability.token import MultiGranter
+
+    w = _GroupWorld()
+    granter = (w.root.get("data") or {}).get("granter")
+    real = group_entity_for(granter)
+    other = group_entity_for(
+        MultiGranter(signers=[w.a[2], w.b[2], w.c[2]], threshold=2),
+    )
+    tree = _FakeTree({group_path(real.compute_hash()): other.compute_hash()})
+    assert not w.withdraw(w.root, w.b[2], tree=tree).authorized
+
+
+def test_a_constituent_below_the_root_falls_through_to_case_a():
+    """`multisig.constituent_revoke_below_root_denied`, **as arch ruled it**.
+
+    ⛔ This asserted a case-(b) **refusal**, and we argued for one (`-07-a`
+    §3 (2)): letting a constituent's revoke of a link below the root fall
+    through to case (a) looked like handing one of N the veto the threshold
+    denies. Arch did not take it. *"Case (a) authorizes only the presented
+    token's **grantee**, so the fall-through confers nothing a constituent
+    does not already hold. Refusing it refuses the one legitimate case, a
+    constituent that holds the link."*
+
+    So the predicate answers *not authorized by case (b)* with no special
+    reason, and the request is decided as case (a) — where bob, who is not
+    the link's grantee, is refused anyway.
+    """
+    w = _GroupWorld()
+    verdict = w.withdraw(w.below, w.b[2], tree=w.group_tree)
+    assert not verdict.authorized
+    assert "granter of any link" in (verdict.reason or "")
 
 
 def test_a_non_constituent_cannot_withdraw_from_the_root():
     """Dave is nobody's signer. The membership test is `signers`, not
     *"anyone who can name the root"*."""
     w = _GroupWorld()
-    verdict = case_b_authority(
-        w.root, w.d[2], w.local, w.lookup, w.find_signature_by_signer,
-    )
+    verdict = w.withdraw(w.root, w.d[2], tree=w.group_tree)
     assert not verdict.authorized
 
 
 def test_a_group_root_for_another_audience_is_not_ours_to_touch():
     """Check 3 again, through the multi-granter arm: *"a multi-granter root is
-    rooted here iff this peer is its `audience`"* (§5.5 M6, rev 4)."""
+    rooted here iff this peer is its `audience`"* (§5.5 M6) — now a byte
+    compare against this peer's own `system/peer` hash (rev 6)."""
     w = _GroupWorld()
     verdict = case_b_authority(
         w.root, w.b[2], w.b[0].peer_id, w.lookup, w.find_signature_by_signer,
+        local_identity_hash=w.b[2],
+        entity_tree=w.group_tree,
     )
     assert not verdict.authorized
     assert "audience" in (verdict.reason or "")

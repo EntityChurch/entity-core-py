@@ -97,6 +97,20 @@ class CaseBVerdict:
     kind: str | None = None
     root_grantee: bytes | None = None
     reason: str | None = None
+    #: Whose quota the durable write counts against, and whose `charged_to`
+    #: the record carries (S-7, rev 6 #5 / rev 7 R-4). For a **marker** that
+    #: is the chain's root grantee — when the operator chose it; for a
+    #: **withdrawal** it is the withdrawing constituent, **always**.
+    #:
+    #: ⛔ Revision 6 charged a withdrawal to the constituent only *"before
+    #: `threshold`"*, and revision 7 found that let the **withdrawer choose
+    #: its payer**: the count is over the signatures in its own `included`,
+    #: so it could omit them and pay, or include them and drain the root
+    #: grantee's quota until that grantee's own case-(b) revokes answered
+    #: `429`. And a count of `threshold` was never validity here anyway — M6
+    #: also needs this peer's signature — so *"after `threshold`"* did not
+    #: even mean the root conferred anything.
+    charged_to: bytes | None = None
 
 
 def has_case_b_form(execute_dict: dict[str, Any]) -> bool:
@@ -180,18 +194,79 @@ def resolve_and_rehash_chain(
         current = parent
 
 
+def _withdrawal_condition_met(
+    root: dict[str, Any],
+    local_identity_hash: bytes | None,
+    entity_tree: Any,
+    content_store: Any,
+    included: Any,
+) -> bool:
+    """S-7's condition on a withdrawal: **group held, or root signed here.**
+
+    Revision 5 accepted a pre-threshold withdrawal when *"`signers` and
+    `threshold` equal a group definition the local peer holds"*, and the core
+    never said what holding one **is** — two seats could not build the MUST,
+    which we filed as `SA-PY-78`. It was worse than a gap: revision 5 bounded
+    every chain-made durable write by the root grantee's quota on the premise
+    that *"every chain rooted at this peer starts with a link this peer
+    granted to a grantee it chose"*, and **before `threshold` that premise is
+    false** — the attacker writes the root, so the attacker picks the
+    grantee. One fresh grantee per root, one withdrawal per root, no bound.
+
+    Revision 6 gave the clause a referent: the existing
+    `system/capability/multi-granter` type bound at a fixed path. Revision 7
+    then made the condition apply to **every** withdrawal and added the
+    second limb: a peer signs only a held group (S-11 (1)), **so its own
+    signature stands for the group** even if the operator later unbinds it.
+
+    ⚠ **The local signature is read from the DURABLE state, not from the
+    request's view.** This is go's second trap, and it cost them a run
+    (`-08-b` §4.1): a question about what this peer has *already* committed to
+    cannot be answered through an overlay in which the request's own
+    request-scoped entities read as committed. ``included`` is accepted and
+    deliberately unused for this limb, so that the asymmetry is visible at
+    the call site rather than implied by an omitted argument.
+    """
+    from entity_core.capability.durable_write import _signed_by_local
+    from entity_core.capability.multi_granter import peer_holds_group
+    from entity_core.capability.token import get_multi_granter
+
+    multi = get_multi_granter((root.get("data") or {}).get("granter"))
+    if multi is None:
+        return False
+
+    if entity_tree is not None and peer_holds_group(entity_tree, multi):
+        return True
+
+    if entity_tree is None or content_store is None:
+        return False
+    return _signed_by_local(
+        entity_tree, content_store, root, local_identity_hash,
+    )
+
+
 def case_b_authority(
     target: dict[str, Any],
     author_hash: bytes,
     local_peer_id: str,
     lookup: Any,
     find_signature_by_signer: Any,
+    local_identity_hash: bytes | None = None,
+    entity_tree: Any = None,
+    content_store: Any = None,
+    included: Any = None,
 ) -> CaseBVerdict:
     """Does case (b) authorize ``author_hash`` to revoke ``target``?
 
     The three checks, in order, and **nothing else**. See the module
     docstring for why attenuation, caveats, expiry and revocation are absent
     rather than merely unmentioned.
+
+    ``local_identity_hash`` is this peer's own `system/peer` content hash —
+    a multi-granter root's `audience` is compared against it by byte equality
+    (rev 6). ``entity_tree`` is this peer's tree, read for the **held group**
+    (S-7, rev 6): a withdrawal is accepted only where this peer holds the
+    root's group or has itself signed the root (rev 7 R-4/G-5).
     """
     from entity_core.capability.delegation import _verify_signer_signed_target
     from entity_core.capability.token import get_multi_granter
@@ -216,14 +291,24 @@ def case_b_authority(
     multi = get_multi_granter(root_granter)
     if multi is not None:
         # A multi-granter root is rooted here iff this peer is its `audience`
-        # (§5.5 M6, rev 4). Reusing the audience test keeps one answer to
-        # *"whose chain is this"*.
-        if multi.audience != local_peer_id:
+        # (§5.5 M6). Reusing the audience test keeps one answer to *"whose
+        # chain is this"*. **A byte compare against this peer's own
+        # `system/peer` hash** since rev 6 — the field is a `system/hash`.
+        audience_hash = (
+            bytes(multi.audience)
+            if isinstance(multi.audience, (bytes, bytearray)) and multi.audience
+            else None
+        )
+        if (
+            local_identity_hash is None
+            or audience_hash is None
+            or audience_hash != bytes(local_identity_hash)
+        ):
             return CaseBVerdict(
                 False,
                 reason=(
-                    f"multi-granter root's audience is {multi.audience}, not "
-                    f"this peer"
+                    "multi-granter root's audience is not this peer's "
+                    "`system/peer` (§5.5 M6, rev 6)"
                 ),
             )
     else:
@@ -236,6 +321,77 @@ def case_b_authority(
             return CaseBVerdict(
                 False, reason="chain is not rooted at this peer",
             )
+
+    # ⭐ **A WITHDRAWAL IS DECIDED HERE, BEFORE THE THRESHOLD COUNT** — S-7:
+    # *"a withdrawal does not wait for the root to reach `threshold`."*
+    #
+    # ⛔ **The threshold count was check 1's signature test for a
+    # multi-granter root, so a pre-threshold withdrawal was refused before
+    # the withdrawal arm was ever reached.** We filed that as `SA-PY-78`
+    # (*"our case-(b) predicate runs the threshold count as its signature
+    # check, so a root below `threshold` fails before the withdrawal arm is
+    # reached"*) and go reported the identical behaviour for the identical
+    # reason. Arch's answer was to give the fourth condition a referent, not
+    # to accept the refusal — so the count has to move out of the way, and
+    # the rationale is specific: *"a constituent who signed during the
+    # approval window and then learns the coordinator is compromised must be
+    # able to withdraw before the last signature arrives."* That is the
+    # window the feature exists for.
+    #
+    # S-7's four conditions, and **nothing about `threshold`**: `audience` is
+    # the local peer (checked above), the author is in `signers`, the
+    # author's own signature on the root verifies, and this peer holds the
+    # root's group or has itself signed it (rev 6 #2 / rev 7 R-4).
+    if multi is not None and len(links) == 1 and any(
+        isinstance(s, (bytes, bytearray)) and bytes(s) == author_hash
+        for s in multi.signers
+    ):
+        author_sig = find_signature_by_signer(root["content_hash"], author_hash)
+        author_identity = lookup(author_hash)
+        if author_sig is None or author_identity is None:
+            return CaseBVerdict(
+                False,
+                reason=(
+                    "a withdrawal needs the withdrawing constituent's own "
+                    "signature on the root to verify (S-7)"
+                ),
+            )
+        if not _verify_signer_signed_target(
+            root["content_hash"], author_hash, author_sig, author_identity,
+        ):
+            return CaseBVerdict(
+                False,
+                reason=(
+                    "the withdrawing constituent's signature on the root does "
+                    "not verify (S-7)"
+                ),
+            )
+        if not _withdrawal_condition_met(
+            root, local_identity_hash, entity_tree, content_store, included,
+        ):
+            return CaseBVerdict(
+                False,
+                reason=(
+                    "a withdrawal needs this peer to hold the root's group "
+                    "(bound at `system/capability/multi-granters/{hex}`) or "
+                    "to have signed the root itself; a root with neither "
+                    "confers nothing here (S-7, rev 6/7)"
+                ),
+            )
+        return CaseBVerdict(
+            True,
+            kind="withdrawal",
+            root_grantee=(
+                bytes(root_data["grantee"])
+                if isinstance(root_data.get("grantee"), (bytes, bytearray))
+                and root_data.get("grantee")
+                else None
+            ),
+            # **Always the withdrawing constituent** (rev 7 R-4), never the
+            # root grantee: the withdrawer must not get to choose who pays
+            # for its durable write.
+            charged_to=bytes(author_hash),
+        )
 
     # ----- check 1: every link's signature verifies against its `granter` --
     # ----- check 2: each link's `granter` is its parent's `grantee` ---------
@@ -327,30 +483,22 @@ def case_b_authority(
 
         if link_multi is not None:
             # **A constituent is a granter of the root only to withdraw its
-            # own signature** (rev 5, Q-11). Alone it conferred nothing, and
-            # letting one of N revoke below a K-of-N root gives one of N a
-            # veto the threshold exists to deny.
-            if not any(
-                isinstance(s, (bytes, bytearray)) and bytes(s) == author_hash
-                for s in link_multi.signers
-            ):
-                continue
-            if len(links) != 1:
-                # The author is a constituent of the group root and the
-                # target is **below** it (``links[0]`` is the target, so the
-                # target IS the root only on a one-link chain):
-                # `403 capability_denied`.
-                return CaseBVerdict(
-                    False,
-                    reason=(
-                        "a constituent may withdraw its own signature from "
-                        "the group root and may not revoke a link below it "
-                        "(S-7, rev 5)"
-                    ),
-                )
-            return CaseBVerdict(
-                True, kind="withdrawal", root_grantee=root_grantee_bytes,
-            )
+            # own signature** (rev 5, Q-11), and the withdrawal is decided
+            # **above**, before the threshold count — see the block headed
+            # *"a withdrawal is decided here"*. Reaching this point means
+            # either the author is not a constituent, or the target is
+            # **below** the root.
+            #
+            # ⛔ **The second case returned a refusal, and arch did not take
+            # it.** We argued (our `-07-a` §3 (2)) that the fall-through to
+            # case (a) would hand one of N the veto the threshold denies. The
+            # ruling: *"case (a) authorizes only the presented token's
+            # **grantee**, so the fall-through confers nothing a constituent
+            # does not already hold. Refusing it refuses the one legitimate
+            # case, a constituent that holds the link."* So it falls through
+            # — and a constituent that is not the link's grantee is still
+            # refused, by case (a).
+            continue
 
         if isinstance(granter, (bytes, bytearray)) and bytes(granter) == author_hash:
             # ⚠ A holder presenting its **own** token has the same *form* and
@@ -359,7 +507,10 @@ def case_b_authority(
             # to case (a) and is authorized by the token's own scope, which
             # is Q-31's ruling and landed §6.2's own allowance.
             return CaseBVerdict(
-                True, kind="marker", root_grantee=root_grantee_bytes,
+                True,
+                kind="marker",
+                root_grantee=root_grantee_bytes,
+                charged_to=root_grantee_bytes,
             )
 
     return CaseBVerdict(

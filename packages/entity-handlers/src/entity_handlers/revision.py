@@ -691,6 +691,33 @@ def _get_version_bindings(
     return dict(flat)
 
 
+def _is_reserved(uri: str) -> bool:
+    """Is ``uri`` in a subtree a revision operation must leave alone?
+
+    ⭐ **Core post-0.8.3.25 rev 6 #10 (rust's A-1, widened by arch).**
+    Checkout, revert and merge exclude **every** reserved subtree — the
+    revocation markers, the withdrawals, the peer revocations, the
+    successions **and the signature slots** — and leave each as it is, in
+    both directions.
+
+    > *"A revision snapshot is not a delivery path for a statement. A
+    > signature arrives through §3.5's verify-then-bind, and a checkout that
+    > restored an older slot would displace a verified binding (S-10)."*
+
+    Rust proposed scoping this to the signature slots; arch widened it to all
+    five and said why *"(a) alone is not enough"*: routing these writes
+    through the tree handler instead would let **a merge bind the other
+    branch's signatures**, and two peers would then hold different slots
+    after the same merge. The reservation's own choke point already refuses
+    an overwrite, so without this skip a checkout across a marker would
+    **fail the whole operation** rather than leave the subtree alone — the
+    difference between "excluded" and "refused".
+    """
+    from entity_core.storage.reserved import is_grow_only
+
+    return is_grow_only(uri)
+
+
 def _apply_bindings_to_tree(
     ctx: HandlerContext,
     bindings: dict[str, bytes],
@@ -734,8 +761,15 @@ def _apply_bindings_to_tree(
 
     applied = 0
     marker_unbinds = 0
+    reserved_skipped = 0
     for relative, h in bindings.items():
         uri = tree.normalize_uri(prefix + relative)
+        # Rev 6 #10: every reserved subtree is left as it is — see
+        # `_is_reserved` for why arch widened rust's A-1 from the signature
+        # slots to all five.
+        if _is_reserved(uri):
+            reserved_skipped += 1
+            continue
         if is_deletion_marker(h):
             # §4.4.4 Amendment 3: marker bindings translate to live-tree
             # unbinds at apply time. Idempotent — `delete` on an absent
@@ -769,6 +803,9 @@ def _apply_bindings_to_tree(
     if not preserve_unknown:
         for relative in current_data_paths - set(bindings.keys()):
             uri = tree.normalize_uri(prefix + relative)
+            if _is_reserved(uri):
+                reserved_skipped += 1
+                continue
             result = emit.delete(uri, emit_ctx)
             if result.status == 207 and result.consumers_halted:
                 cascade_warnings.append({
@@ -781,6 +818,7 @@ def _apply_bindings_to_tree(
     return {
         "applied": applied,
         "removed": removed + marker_unbinds,
+        "reserved_skipped": reserved_skipped,
         "cascade_warnings": cascade_warnings,
     }
 
@@ -2645,6 +2683,17 @@ async def _handle_cherry_pick(
     applied = 0
     for path, h in diff["added"].items():
         uri = emit.entity_tree.normalize_uri(prefix + path)
+        # Rev 6 #10 — checkout, revert, cherry-pick and merge leave
+        # **every reserved subtree** as it is (rust's A-1, widened by
+        # arch). This operation writes the live tree directly rather than
+        # through `_apply_bindings_to_tree`, so the skip is owed here too:
+        # **six loops across three functions, one predicate**, and a skip
+        # added to only some of them is the five-copies-of-one-check shape
+        # this repo keeps finding. The reservation's own choke point would
+        # turn the gap into a FAILED operation rather than a bypass, which
+        # is the difference between *excluded* and *refused*.
+        if _is_reserved(uri):
+            continue
         if is_deletion_marker(h):
             # Adding a marker at a path means the cherry-picked version
             # deletes a path that didn't exist in the local base. Idempotent
@@ -2664,6 +2713,8 @@ async def _handle_cherry_pick(
         applied += 1
     for path, change in diff["changed"].items():
         uri = emit.entity_tree.normalize_uri(prefix + path)
+        if _is_reserved(uri):
+            continue
         target_h = change["target_hash"]
         if is_deletion_marker(target_h):
             r = emit.delete(uri, emit_ctx)
@@ -2677,6 +2728,8 @@ async def _handle_cherry_pick(
         applied += 1
     for path in diff["removed"]:
         uri = emit.entity_tree.normalize_uri(prefix + path)
+        if _is_reserved(uri):
+            continue
         r = emit.delete(uri, emit_ctx)
         if r.status == 207 and r.consumers_halted:
             cp_cascade_warnings.append({
@@ -2790,6 +2843,8 @@ async def _handle_revert(
     applied = 0
     for path, h in diff["added"].items():
         uri = emit.entity_tree.normalize_uri(prefix + path)
+        if _is_reserved(uri):
+            continue
         if is_deletion_marker(h):
             if emit.entity_tree.get(uri) is not None:
                 r = emit.delete(uri, emit_ctx)
@@ -2806,6 +2861,8 @@ async def _handle_revert(
         applied += 1
     for path, change in diff["changed"].items():
         uri = emit.entity_tree.normalize_uri(prefix + path)
+        if _is_reserved(uri):
+            continue
         target_h = change["target_hash"]
         if is_deletion_marker(target_h):
             r = emit.delete(uri, emit_ctx)
@@ -2819,6 +2876,8 @@ async def _handle_revert(
         applied += 1
     for path in diff["removed"]:
         uri = emit.entity_tree.normalize_uri(prefix + path)
+        if _is_reserved(uri):
+            continue
         r = emit.delete(uri, emit_ctx)
         if r.status == 207 and r.consumers_halted:
             rv_cascade_warnings.append({

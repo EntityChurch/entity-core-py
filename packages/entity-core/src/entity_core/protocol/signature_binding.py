@@ -160,6 +160,18 @@ def bind_verified_signature(
     slot first and verifying only on conflict would bind an unverified
     signature into an empty slot, which is the whole defect — the junk
     arrives first precisely because the attacker chooses when to send it.
+
+    .. rubric:: A binding carries its signer with it (rev 7 R-1)
+
+    On a successful bind the signature **and its signer's `system/peer`** go
+    into the content store. Before R-1 that was redundant: envelope ingestion
+    had stored every included entity a moment earlier. Now it is not — an
+    inbound EXECUTE's `included` is request-scoped, so a handler that binds a
+    signature as its own authorized effect is the only thing putting it
+    anywhere, and **a bound signature whose signer cannot be resolved later
+    verifies at nobody.** That is the second half of go's R-1 fix, and the
+    reason it belongs here rather than at each handler is that the rule is
+    *"any signature bound through a handler"*.
     """
     path = invariant_signature_path(signer_peer_id, target_hash)
 
@@ -174,11 +186,28 @@ def bind_verified_signature(
     full = entity_tree.normalize_uri(path)
     existing = entity_tree.get(full)
 
+    def _persist() -> None:
+        if not content_store.has(sig_hash):
+            content_store.put(signature)
+        signer = (signature.data or {}).get("signer")
+        if not isinstance(signer, (bytes, bytearray)) or not signer:
+            return
+        if content_store.has(bytes(signer)):
+            return
+        identity = identity_for(bytes(signer))
+        if not isinstance(identity, dict):
+            return
+        identity_data = identity.get("data") if "data" in identity else identity
+        if isinstance(identity_data, dict):
+            content_store.put(Entity(type="system/peer", data=identity_data))
+
     if existing is None:
         entity_tree.set_reclaiming_reserved(full, sig_hash)
+        _persist()
         return SignatureBindOutcome(bound=True, reason="first binding", path=path)
 
     if bytes(existing) == sig_hash:
+        _persist()
         return SignatureBindOutcome(bound=True, reason="idempotent", path=path)
 
     # Conflict. S-10: verified beats unverified, and a verified binding is
@@ -210,6 +239,7 @@ def bind_verified_signature(
         sig_hash.hex()[:16],
     )
     entity_tree.set_reclaiming_reserved(full, sig_hash)
+    _persist()
     return SignatureBindOutcome(
         bound=True, reason="reclaimed a slot holding an unverified signature",
         path=path,

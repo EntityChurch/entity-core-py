@@ -58,6 +58,47 @@ from entity_handlers.conformance import (
 REENTRY_OUT_OF_SCOPE_OP = "reentry-oos-probe"
 
 
+def make_operator_chosen(peer, keypair: Keypair) -> None:
+    """Write an **exact-match** policy entry with non-empty grants for
+    ``keypair`` — an operator act, performed directly on the peer's tree.
+
+    ⭐ **Needed since core rev 7 R-3, and the fixture's comment used to say
+    the opposite.** It said *"open access so the validator's connection cap
+    covers the validate handlers (the authorization concern is orthogonal to
+    §7a)"*. It is not orthogonal any more: a seam operation is authorized by
+    a capability covering `system/validate/*`, *"which neither the floor
+    (§4.4) nor the `default` entry may cover"*, and **being connected with
+    maximal grants in debug mode is not being chosen**. The floor names no
+    one. So every row that drives a `system/validate/` operation now has to
+    say who the operator picked, which is what go's own harness does
+    (`ensureOperatorChosen`) before its seam rows.
+
+    Written through `emit_pathway` rather than over the wire because that is
+    what an *operator* act is — no capability is presented, and the entry is
+    the thing that confers one.
+    """
+    from entity_core.storage.emit import EmitContext
+
+    identity_hash = create_identity_entity(keypair).compute_hash()
+    entry = Entity(
+        type="system/capability/policy-entry",
+        data={
+            "peer_pattern": identity_hash.hex(),
+            "grants": [
+                Grant.create(
+                    handlers=["*"], resources=["*", "/*/*"], operations=["*"],
+                    peers=["*"],
+                ).to_dict(),
+            ],
+        },
+    )
+    peer.emit_pathway.emit(
+        f"system/capability/policy/{identity_hash.hex()}",
+        entry,
+        EmitContext.bootstrap(),
+    )
+
+
 class RawValidator:
     """B-role validator on a real Connection with the demux reader disabled.
 
@@ -79,7 +120,11 @@ class RawValidator:
         self._cosigner = Keypair.generate()
 
     @classmethod
-    async def connect(cls, host: str, port: int, keypair: Keypair) -> "RawValidator":
+    async def connect(
+        cls, host: str, port: int, keypair: Keypair, peer=None,
+    ) -> "RawValidator":
+        if peer is not None:
+            make_operator_chosen(peer, keypair)
         conn = await Connection.connect(host, port, keypair)
         # Disable the demux reader so we own the read side (the reentry leg
         # delivers an inbound EXECUTE this side must serve — the demux reader
@@ -305,7 +350,9 @@ async def target_peer():
         .with_all_handlers()
         .with_conformance_handlers()
         # Open access so the validator's connection cap covers the validate
-        # handlers (the authorization concern is orthogonal to §7a).
+        # handlers. ⚠ It is **not sufficient** since core rev 7 R-3 — the
+        # floor names no one, so each row also makes its validator
+        # operator-chosen (see `make_operator_chosen`).
         .debug_mode(True)
         .build()
     )
@@ -320,7 +367,7 @@ async def target_peer():
 async def test_echo_verbatim(target_peer):
     """§7a.1: result.data byte-equals params.data."""
     peer, p_kp, host, port = target_peer
-    v = await RawValidator.connect(host, port, Keypair.generate())
+    v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
     try:
         resp = await v.echo({"hello": "world", "n": 42})
         assert resp.status == 200
@@ -337,7 +384,7 @@ async def test_echo_verbatim(target_peer):
 async def test_echo_unsupported_operation(target_peer):
     """A non-echo operation on the echo handler returns 501."""
     peer, p_kp, host, port = target_peer
-    v = await RawValidator.connect(host, port, Keypair.generate())
+    v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
     try:
         resp = await v.echo("x", operation="bogus")
         assert resp.status == 501
@@ -352,7 +399,7 @@ async def test_echo_unsupported_operation(target_peer):
 async def test_dispatch_outbound_reentry(target_peer):
     """§7a.2a: P originates exactly one reentry EXECUTE over the inbound wire."""
     peer, p_kp, host, port = target_peer
-    v = await RawValidator.connect(host, port, Keypair.generate())
+    v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
     try:
         resp, hits = await v.dispatch_outbound("reentry-payload", p_kp)
         assert resp.status == 200, f"dispatch-outbound status {resp.status}: {resp.result}"
@@ -392,7 +439,7 @@ async def test_dispatch_outbound_ambient_at_a_foreign_peer_is_refused(target_pee
     same thing to both inputs has one gate, not two.
     """
     peer, p_kp, host, port = target_peer
-    v = await RawValidator.connect(host, port, Keypair.generate())
+    v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
     try:
         data = {
             "target": f"entity://{v.peer_id}/{ECHO_HANDLER_PATTERN}",
@@ -434,7 +481,7 @@ async def test_dispatch_outbound_rejects_a_partial_credential(target_peer, drop)
     happens to type.
     """
     peer, p_kp, host, port = target_peer
-    v = await RawValidator.connect(host, port, Keypair.generate())
+    v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
     try:
         cap_ent, granter_ent, sig_ent = v._mint_reentry_cap(p_kp)
         data = {
@@ -469,7 +516,7 @@ async def test_dispatch_outbound_accepts_an_empty_array_as_absent(target_peer):
     ambient arm was widened to avoid in the first place.
     """
     peer, p_kp, host, port = target_peer
-    v = await RawValidator.connect(host, port, Keypair.generate())
+    v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
     try:
         cap_ent, _g, sig_ent = v._mint_reentry_cap(p_kp)
         data = {
@@ -525,7 +572,7 @@ class TestTheNarrowGrantDiscriminator:
         having measured nothing at all.
         """
         peer, p_kp, host, port = target_peer
-        v = await RawValidator.connect(host, port, Keypair.generate())
+        v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
         try:
             both = ["echo", REENTRY_OUT_OF_SCOPE_OP]
 
@@ -677,7 +724,7 @@ class TestTheMultiSigRootIsRefusedOnTheWire:
         is valid and covering at this seat.
         """
         peer, p_kp, host, port = target_peer
-        v = await RawValidator.connect(host, port, Keypair.generate())
+        v = await RawValidator.connect(host, port, Keypair.generate(), peer=peer)
         try:
             # ANTECEDENT — single-signature, target-minted, covering.
             resp_single, hits_single = await v.dispatch_outbound(

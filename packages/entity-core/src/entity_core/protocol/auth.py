@@ -311,6 +311,18 @@ class VerificationResult:
     #: each fresh key is a granter of its own children, so a per-revoker
     #: quota bounds nothing.
     case_b_root_grantee: bytes | None = None
+    #: S-7 (rev 6/7): whose quota this case-(b) write counts against and
+    #: whose `charged_to` the record carries. A **marker** charges the
+    #: chain's root grantee; a **withdrawal** charges the withdrawing
+    #: constituent, always — the withdrawer never picks its payer.
+    case_b_charged_to: bytes | None = None
+    #: S-5's pinned order, rev 7 G-1: *chain → scope → validity →
+    #: revocation*. Set only when the caller asked for the deferral, and then
+    #: ``valid`` means **the chain is sound**, nothing more: the caller MUST
+    #: apply this after its own scope check, and a refusal here is still a
+    #: `403` with this code.
+    deferred_error: str | None = None
+    deferred_error_code: str | None = None
 
 
 # Type alias for entity lookup function (for delegation chain verification)
@@ -323,6 +335,8 @@ def verify_request_integrity(
     entity_lookup: EntityLookup | None = None,
     local_peer_id: str = "",
     revocation_ctx: RevocationContext | None = None,
+    local_identity_hash: bytes | None = None,
+    defer_validity_and_revocation: bool = False,
 ) -> VerificationResult:
     """Verify request integrity per V7 §5.2.
 
@@ -350,6 +364,21 @@ def verify_request_integrity(
             no tree, which is true only of wire-shape verification with no
             peer behind it; a peer that passes ``None`` has switched its
             revocation check off.
+        local_identity_hash: This peer's own `system/peer` content hash —
+            §5.5 M6's `audience` compare and case (b)'s *"rooted here"* test
+            (rev 6: `audience` is a `system/hash`).
+        defer_validity_and_revocation: **S-5's pinned order (rev 7 G-1):**
+            *chain → scope → validity → revocation*, four steps, each with
+            its own codes. Scope is the dispatcher's step, so with this set
+            the chain's validity and revocation verdicts are carried out in
+            ``deferred_error``/``deferred_error_code`` instead of returned,
+            and the dispatcher applies them **after** its scope check.
+
+            ⚠ **Default off, and the default is the safe one.** A caller
+            that does not apply the deferred verdict would admit an expired
+            or revoked chain, so the behaviour is opt-in and the one caller
+            that opts in is covered by a test that an expired, out-of-scope
+            capability answers `capability_denied`.
 
     Returns:
         VerificationResult indicating validity. Rejection by ``is_revoked``
@@ -536,6 +565,14 @@ def verify_request_integrity(
             local_peer_id,
             _lookup,
             envelope.find_signature_by_signer,
+            local_identity_hash=local_identity_hash,
+            entity_tree=(
+                revocation_ctx.entity_tree if revocation_ctx is not None else None
+            ),
+            content_store=(
+                revocation_ctx.content_store if revocation_ctx is not None else None
+            ),
+            included=envelope.included,
         )
         if verdict.authorized:
             return VerificationResult(
@@ -544,17 +581,16 @@ def verify_request_integrity(
                 capability_entity=capability_entity,
                 case_b_kind=verdict.kind,
                 case_b_root_grantee=verdict.root_grantee,
+                case_b_charged_to=verdict.charged_to,
             )
-        if verdict.kind is None and verdict.reason and "constituent" in verdict.reason:
-            # The one case-(b) failure that must NOT fall through to case (a):
-            # a constituent aiming below its group root. Falling through would
-            # let the token's own scope authorize it, which is the veto the
-            # threshold exists to deny.
-            return VerificationResult(
-                valid=False,
-                error=verdict.reason,
-                error_code="capability_denied",
-            )
+        # ⛔ **There is no longer a case-(b) failure that short-circuits.**
+        # A constituent aiming below its group root used to be refused here,
+        # on the argument that falling through would hand one of N the veto
+        # the threshold denies. Arch did not take it (rev 6): case (a)
+        # authorizes only the presented token's **grantee**, so the
+        # fall-through confers nothing a constituent does not already hold,
+        # and refusing it refused *"the one legitimate case, a constituent
+        # that holds the link."*
 
     # Verify capability grantee matches author
     cap_data = capability_dict.get("data", {})
@@ -569,6 +605,21 @@ def verify_request_integrity(
     # check verify_capability_chain runs over interior links; the leaf cap's
     # grantee was previously only seen by the == author test below, which
     # collapsed an unresolvable grantee into a generic 403. (AUTHZ-GRANTEE-1.)
+    #
+    # ⚠ **R-1 makes this carve-out reach much further than it used to, and we
+    # left it alone.** With an inbound EXECUTE's `included` request-scoped, a
+    # chain presented without some *other* party's identity is ordinary — so
+    # a constituent aiming below a group root now gets `401
+    # unresolvable_grantee` where S-7's prose names `403 capability_denied`
+    # (go measures it as a WARN: *"refused, and the link below survives, but
+    # answered 401"*). Resolving the grantee only when it claims to be the
+    # author would fix that and **contradict a landed vector**:
+    # AUTHZ-GRANTEE-1 / Class B-Python-1 says resolution precedes matching,
+    # and `test_authz_error_codes_v7_71.py::test_unresolvable_grantee_is_401_
+    # not_403` holds it. Two rules collide and only one of them is normative,
+    # so the landed one wins here and the collision is routed as
+    # `SA-PY-81` — reordering on the strength of a prose sentence is how a
+    # seat ends up non-conformant on the vector nobody re-ran.
     grantee_lookup = entity_lookup if entity_lookup else envelope.find_included
     if grantee_hash is None or grantee_lookup(grantee_hash) is None:
         return VerificationResult(
@@ -611,6 +662,8 @@ def verify_request_integrity(
         local_peer_id,
         now,
         find_signature_by_signer=find_signature_by_signer,
+        local_identity_hash=local_identity_hash,
+        defer_validity=defer_validity_and_revocation,
     )
     if not chain_result.valid:
         return VerificationResult(
@@ -618,6 +671,8 @@ def verify_request_integrity(
             error=f"Capability chain invalid: {chain_result.error}",
             error_code=chain_result.error_code,
         )
+    deferred_error = chain_result.deferred_error
+    deferred_error_code = chain_result.deferred_error_code
 
     # S-7 (proposal POST-0.8.3.25): **every peer checks every link, and there
     # is no flag.** This was gated on `revocation_ctx.supports_revocation`,
@@ -630,16 +685,25 @@ def verify_request_integrity(
     if revocation_ctx is not None:
         from entity_core.capability.revocation import is_revoked
         if is_revoked(capability_dict, revocation_ctx):
-            return VerificationResult(
-                valid=False,
-                error="Capability revoked",
-                error_code="revoked",
-            )
+            # **Revocation is the LAST step** (rev 7 G-1), after validity, so
+            # a chain that is both expired and revoked answers
+            # `capability_expired` and the deferred validity verdict wins.
+            if not defer_validity_and_revocation:
+                return VerificationResult(
+                    valid=False,
+                    error="Capability revoked",
+                    error_code="revoked",
+                )
+            if deferred_error is None:
+                deferred_error = "Capability revoked"
+                deferred_error_code = "revoked"
 
     return VerificationResult(
         valid=True,
         identity_entity=identity_entity,
         capability_entity=capability_entity,
+        deferred_error=deferred_error,
+        deferred_error_code=deferred_error_code,
     )
 
 

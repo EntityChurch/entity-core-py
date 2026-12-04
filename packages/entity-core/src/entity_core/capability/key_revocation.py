@@ -343,12 +343,18 @@ def any_key_revoked_for_link(
     entity_tree: EntityTree,
     content_store: ContentStore,
     cache: RevokedKeyCache | None = None,
+    included: Any = None,
 ) -> bool:
     """S-7's ``any_key_revoked`` for one link.
 
     A multi-granter root is answered by the **threshold count** rather than by
     *"any signer revoked"* — see
     :func:`entity_core.capability.multi_granter.root_signature_count_is_met`.
+
+    ``included`` is the request's envelope map, passed through because the
+    count is over *"the signatures §5.5 M4 verified for this request"*
+    (rev 6): the withdrawals and key revocations it weighs come from this
+    peer's tree, but the signatures themselves may exist nowhere else.
     """
     data = link.get("data") or {}
     granter = data.get("granter")
@@ -358,7 +364,7 @@ def any_key_revoked_for_link(
         )
 
         return not root_signature_count_is_met(
-            link, entity_tree, content_store, cache,
+            link, entity_tree, content_store, cache, included,
         )
 
     created_at = data.get("created_at")
@@ -383,6 +389,7 @@ def default_key_revocation_check(
     def check(link: dict[str, Any], ctx: Any) -> bool:
         return any_key_revoked_for_link(
             link, ctx.entity_tree, ctx.content_store, cache,
+            getattr(ctx, "included", None),
         )
 
     return check
