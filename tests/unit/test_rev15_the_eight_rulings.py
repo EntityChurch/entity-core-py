@@ -80,6 +80,16 @@ _CONFIGURE_POLICY = [Grant.create(
 )]
 
 
+def _record_issued(peer, token) -> None:
+    """This peer minted ``token``, so it holds its issuance record (-K) —
+    which `-41-C` F9's dispatch check re-reads at the root."""
+    from entity_core.capability.issuance import record_issuance
+    from entity_core.storage.emit import EmitContext
+
+    record_issuance(peer.emit_pathway, token, EmitContext.bootstrap())
+
+
+
 def _world() -> tuple[Keypair, ContentStore, EntityTree, EmitPathway]:
     kp = Keypair.generate()
     store = ContentStore()
@@ -371,6 +381,7 @@ def test_a_failed_parent_is_permission_denied() -> None:
         .build()
     )
     caller = _caller_token(peer.keypair, peer.content_store, _NARROW)
+    _record_issued(peer, caller)
     grant_entity, sig_entity, identity = build_signed_handler_grant(
         peer.keypair,
         [g.to_dict() for g in _NARROW],
@@ -442,6 +453,7 @@ def test_a_stored_grants_parent_is_not_a_chain_link() -> None:
         .build()
     )
     narrow_parent = _caller_token(peer.keypair, peer.content_store, _NARROW)
+    _record_issued(peer, narrow_parent)
     wider = [Grant.create(
         handlers=["*"], operations=["*"], resources=["/*/*"],
     )]

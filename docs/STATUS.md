@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-30 at `6897 passed, 81 skipped in 201.05s`, exit 0.** The skips are
+measured 2026-11-30 at `6904 passed, 81 skipped in 197.16s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -50,7 +50,20 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A request is judged on what it carries, and restrictions no reading drops (2026-11-30, latest)
+## Every listed signer is checked, a storage failure ends no subscription, and a registered handler's whole chain is re-read (2026-11-30, latest)
+
+- **A multi-signature root is judged on every signer it lists.** A signer under a hash format this peer does not run
+  is refused wherever it appears in the list. It was admitted when listed after enough valid signatures.
+- **A subscription survives a storage failure.** If the liveness check cannot read what it needs, that one
+  notification is withheld and recorded as lost, and the next one is checked again. Only a revoked, expired or
+  no-longer-held capability ends a subscription.
+- **A handler registered under a caller's token stops when any link of that token's chain expires**, or when the
+  record of its root's issuance is gone. Only the token itself used to be checked.
+
+The containerized suite is green: 6904 passed, 81 expected skips. The cohort's conformance validator passes this peer
+at both hash formats, with no failures.
+
+## A request is judged on what it carries, and restrictions no reading drops (2026-11-30)
 
 - **A request's capability chain is read only from the request.** A peer that holds a link or a signature no longer
   admits a request that did not carry it, and no refusal depends on what the store holds. The same applies where an

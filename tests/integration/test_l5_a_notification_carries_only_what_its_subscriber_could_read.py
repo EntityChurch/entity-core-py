@@ -354,7 +354,53 @@ class TestLivenessAtEachDelivery:
         ))
 
     @pytest.mark.asyncio
-    async def test_a_failed_read_is_not_live(self, h):
+    async def test_a_failed_read_withholds_and_ends_nothing(self, h):
+        """⛔ R-28f-1 (arch `-30-n` §1 item 1, binding-admits §18 Amendment 5):
+        only a verdict ends a subscription. A failed read withholds that
+        notification, binds `lost` with `storage_error`, keeps the
+        subscription, and the next delivery checks again.
+
+        Mutation-red: send ``_liveness_unanswered`` arms to the ending branch
+        (the build before this one) and the subscription is gone after the
+        failed read.
+        """
+        cap, sid = await _subscribed(h, [grant(["/*/*"])])
+        real_get = h.store.get
+        lost: list[tuple[str, int]] = []
+        real_bind = h.extension._bind_delivery_lost_marker
+
+        def spy_bind(sub, event, code, status, chain_id):
+            lost.append((code, status))
+            return real_bind(sub, event, code, status, chain_id)
+
+        h.extension._bind_delivery_lost_marker = spy_bind
+
+        def failing_get(key):
+            if bytes(key) == cap.compute_hash():
+                raise OSError("store read failed")
+            return real_get(key)
+
+        bind(h, "data/x", {"v": 1})
+        await settle()
+        assert len(h.deliveries) == 1, "control: delivered while live"
+
+        h.store.get = failing_get
+        bind(h, "data/x", {"v": 2})
+        await settle()
+        assert len(h.deliveries) == 1, "delivered while liveness could not be read"
+        assert lost == [("storage_error", 500)], lost
+        assert h.extension.get_subscription(sid) is not None, "a failed read ended the subscription"
+        assert h.tree.get(h.tree.normalize_uri(f"system/subscription/{sid}")) is not None
+
+        h.store.get = real_get
+        bind(h, "data/x", {"v": 3})
+        await settle()
+        assert len(h.deliveries) == 2, "the next delivery did not check again"
+
+    @pytest.mark.asyncio
+    async def test_a_failed_read_at_load_arms_nothing_and_destroys_nothing(self, h):
+        """R-28f-1 at load: not armed, not destroyed — and one record's failed
+        read does not abort the loop."""
         cap, sid = await _subscribed(h, [grant(["/*/*"])])
         real_get = h.store.get
 
@@ -363,7 +409,17 @@ class TestLivenessAtEachDelivery:
                 raise OSError("store read failed")
             return real_get(key)
 
-        await self._first_then(h, sid, lambda: setattr(h.store, "get", failing_get))
+        h.store.get = failing_get
+        ext = TestLoadReDecides._restart(h)
+        assert ext.get_subscription(sid) is None, "armed on a failed read"
+        assert h.tree.get(h.tree.normalize_uri(f"system/subscription/{sid}")) is not None
+
+        h.store.get = real_get
+        execute = ext._ctx.execute
+        ext.shutdown()
+        again = SubscriptionExtension()
+        again.initialize(ExtensionContext(keypair=h.engine, emit_pathway=h.emit, execute=execute))
+        assert again.get_subscription(sid) is not None, "the kept record did not re-arm once readable"
 
     @pytest.mark.asyncio
     async def test_an_expired_capability_delivers_nothing(self, h):

@@ -51,14 +51,14 @@ DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's
 proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (issuance records; the record checked after
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
-**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built), **`0.8.3.41`** (its folded items were already built here), and four drafts built ahead of their fold: **`POST-0.8.3.41-A`** DRAFT 4 (the zero hash has one spelling; a present `expected_hash` never writes unconditionally; a zero value is a value), **`POST-0.8.3.41-B`** DRAFT 6 (G1, G2, G4 and G7; G6 waits), **`POST-0.8.3.41-C`** DRAFT 4 (F1, F2, F8, G9 to G12), and **`PROPOSAL-AN-EMBEDDED-CAPABILITY-IS-WHAT-THE-REQUEST-CARRIES-AND-CREATOR-AUTHORITY-READS-NO-STORE`** DRAFT 1,
+**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built), **`0.8.3.41`** (its folded items were already built here), and four drafts built ahead of their fold: **`POST-0.8.3.41-A`** DRAFT 5 (the zero hash has one spelling; a present `expected_hash` never writes unconditionally; a zero value is a value; a value outside an enumerated set is not a default), **`POST-0.8.3.41-B`** DRAFT 7 (G1, G2, G4 and G7, G14's dial bound declared at 10 s; G6 waits), **`POST-0.8.3.41-C`** DRAFT 5 (F1, F2, F8, F9, G9 to G12), and **`PROPOSAL-AN-EMBEDDED-CAPABILITY-IS-WHAT-THE-REQUEST-CARRIES-AND-CREATOR-AUTHORITY-READS-NO-STORE`** DRAFT 1,
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
 chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 3 (D-1 through D-5, callers and responders), the type-block proposal DRAFT 1's `authorized_data_hashes` rule, the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
 **L-1 and L-2** (with `APP-CONVENTION-FILES` F-2 and F-3) and
 **`-L`** Amendment 3's first pass with
-**`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 (a hash the caller
-names is authority to nothing; Amendments 2 and 3 in part, see below), REVISION 3.17's H-9, H-11 and H-12, the kept-version
+**`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 and 5 (a hash the caller
+names is authority to nothing; Amendments 2 and 3 in part, see below; a failed liveness read ends nothing), REVISION 3.17's H-9, H-11 and H-12, the kept-version
 proposal's §3f.4 and §3g.1 (a `fetch` cursor), and the live-`http` fence; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
@@ -96,6 +96,15 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 - **Outbound dials are bounded.** A dial gives up after 10 seconds from connect to a verified `authenticate`, and
   several requests waiting on one dial share its result. Before, one silent peer could hold every new outbound
   connection indefinitely. Closing a connection no longer waits forever on a peer that stopped reading.
+- **Every signer a multi-signature root lists is checked**, whether or not enough signatures have already been counted.
+  A root listing a signer under a hash format this peer does not run is `400 unsupported_content_hash_format`
+  wherever that signer appears in the list. Before, it was refused when listed first and admitted when listed last.
+- **A subscription is not ended by a storage failure.** When the check that its capability is still live cannot read
+  what it needs, that notification is withheld, a `lost` marker with `storage_error` is recorded, and the next
+  notification is checked again. Before, the subscription was ended. Only a revoked, expired or no-longer-held
+  capability ends one. At startup, a subscription whose record cannot be read is not armed and is not deleted.
+- **A handler registered under a caller's token stops when any link of that token's chain expires, or when the
+  record of its root's issuance is gone.** Before, only the caller's token itself was checked for expiry.
 
 **`once` is no longer part of the protocol (2026-11-28)**
 

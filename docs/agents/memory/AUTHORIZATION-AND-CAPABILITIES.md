@@ -10,6 +10,30 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⛔ **A PER-MEMBER REFUSAL INSIDE A LOOP THAT EXITS EARLY ANSWERS BY LIST ORDER. TEST EVERY MEMBER BEFORE YOU COUNT.**
+  *2026-11-30, `-41-B` G4-a (h), `99e0b1f`. Enforcement point:
+  `tests/unit/test_g4a_h_every_listed_signer_is_tested.py` (signer first and last; `last` red on the old code).*
+  `verify_capability_chain`'s K-of-N arm ran `_address_refusal` per signer **inside** the counting loop, which
+  `break`s at the threshold. An unrun-format signer listed first was `400`; listed last, the threshold was already
+  met and the same root was admitted. go had the identical defect. Our own G4 commit (`19b2bb8`) claimed the signer
+  arm and shipped no row for it, so nothing here could see the order. **Any refusal about a member of a list that
+  is scanned with `break`/early-return gets a row with the bad member first AND last.**
+
+- ⛔ **"CONFIRM X IS COMPLETE" IS ANSWERED FROM THE CODE, ONE NAMED FACT AT A TIME, NEVER FROM OUR OWN PACKET.**
+  *2026-11-30, `-41-C` F9 (P-30l-2), `432fcd3`. Enforcement point:
+  `tests/unit/test_s15_mints_are_bounded_by_the_caller.py::test_f9_*` (expired ancestor, dropped root record).*
+  Arch ruled *"F9 is complete at py if…"* from our `-30-a` §4, which said only signature re-verification was missing.
+  Walking the four facts F9 names against `_get_handler_grant`: revocation and held were read across the chain, but
+  the interval of the `minted_under` link **only**, and the root's issuance record **never**. Our description of
+  the gap was wrong, and a ruling was built on it. **When a ruling enumerates what a check reads, map each item to
+  a line of ours before replying, and say which line.**
+
+- ⚠ **WHEN A NEW READ JOINS A CHECK, FIXTURES THAT HAND-MINT "OUR" TOKEN BREAK — RECORD ITS ISSUANCE, DON'T WEAKEN
+  THE CHECK.**
+  *2026-11-30, F9. Enforcement point: the `_record_issued` helper in the three S-15/rev15/SA-PY-92 test files.*
+  Four rows built a caller token with `store.put` alone, which a real mint never does (-K writes the record). Adding
+  the root-record read reddened them correctly.
+
 - ⚠ **WHEN A RULE NARROWS WHAT A RECEIVER READS, OUR OWN SENDERS OF THAT OPERATION BREAK FIRST. GREP THEM BEFORE
   READING THE RED AS FIXTURES.**
   *2026-11-30, `-41-B` G7 (a request's chain is what it carries). Enforcement point:

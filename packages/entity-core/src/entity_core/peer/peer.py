@@ -1915,14 +1915,46 @@ class Peer:
                     handler_pattern,
                 )
                 return None, "permission_denied"
-            ok, _reason = temporal_validity(
-                parent_entity.data, int(time.time() * 1000),
+            # ⛔ `-41-C` F9 (DRAFT 5): the check re-reads every fact about the
+            # kept chain that can change after the mint — still held, EVERY
+            # link's revocation (above), EVERY link's interval, and the root's
+            # issuance record (§5.5 *Root trust*). This read the `minted_under`
+            # link's own interval only and no issuance record, so a grant
+            # minted under a token whose ancestor had expired, or whose root's
+            # record was dropped, kept dispatching. Signatures and linkage are
+            # named by content hash and cannot change; they are not re-read.
+            from entity_core.capability.issuance import holds_issuance_record
+            from entity_core.capability.revocation import resolve_chain_links
+
+            links = resolve_chain_links(
+                parent_entity.to_dict(include_hash=True),
+                self.entity_tree, self.content_store,
             )
-            if not ok:
+            if not links:
                 logger.warning(
-                    "Handler grant for %s: the capability it was minted "
-                    "under is expired or not yet valid (S-15 rule 3; F99 "
-                    "`permission_denied`)", handler_pattern,
+                    "Handler grant for %s: the chain it was minted under is "
+                    "no longer held (F9 `permission_denied`)", handler_pattern,
+                )
+                return None, "permission_denied"
+            now_ms = int(time.time() * 1000)
+            for link in links:
+                ok, _reason = temporal_validity(link.get("data") or {}, now_ms)
+                if not ok:
+                    logger.warning(
+                        "Handler grant for %s: a link of the capability it "
+                        "was minted under is expired or not yet valid (S-15 "
+                        "rule 3; F9 `permission_denied`)", handler_pattern,
+                    )
+                    return None, "permission_denied"
+            root = links[-1]
+            if not holds_issuance_record(
+                self.entity_tree,
+                root.get("content_hash") or Entity.from_dict(root).compute_hash(),
+            ):
+                logger.warning(
+                    "Handler grant for %s: no issuance record of the root it "
+                    "was minted under (§5.5; F9 `permission_denied`)",
+                    handler_pattern,
                 )
                 return None, "permission_denied"
 

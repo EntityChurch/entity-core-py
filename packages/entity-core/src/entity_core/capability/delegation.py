@@ -1055,6 +1055,19 @@ def verify_capability_chain(
         # Branch on granter shape; multi-sig path runs the K-of-N inner loop.
         if current_hash:
             if multi is not None:
+                # ⛔ G4-a (h), `-41-B` G4 (arch `-30-n` §1 item 6): EVERY
+                # listed signer is tested, threshold met or not, BEFORE any
+                # count. The test sat inside the counting loop, which `break`s
+                # at the threshold — so a root whose `0x02` signer was listed
+                # first was `400` and the same root with it listed last was
+                # admitted. One input, two answers, chosen by list order.
+                for candidate in multi.signers:
+                    candidate_hash = _normalize_hash(candidate)
+                    if candidate_hash is None:
+                        continue
+                    signer_judged = _address_refusal(candidate_hash, depth, "signer")
+                    if signer_judged is not None:
+                        return signer_judged
                 seen: set[bytes] = set()
                 valid_count = 0
                 for candidate in multi.signers:
@@ -1064,9 +1077,6 @@ def verify_capability_chain(
                     if candidate_hash in seen:
                         continue  # defensive dedupe
                     seen.add(candidate_hash)
-                    signer_judged = _address_refusal(candidate_hash, depth, "signer")
-                    if signer_judged is not None:
-                        return signer_judged
                     candidate_identity = lookup(candidate_hash)
                     if candidate_identity is None:
                         continue

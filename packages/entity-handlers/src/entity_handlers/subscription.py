@@ -1271,11 +1271,18 @@ class SubscriptionExtension(Extension):
             slot = self._slot_of(uri)
             if slot is None:
                 continue
-            h = emit.entity_tree.get(uri)
-            if h is None:
+            # R-28f-1, at load: a read that fails arms nothing and destroys
+            # nothing, and it is one record's — it must not end the loop and
+            # leave every later subscription unarmed with it.
+            try:
+                h = emit.entity_tree.get(uri)
+                if h is None:
+                    continue
+                sub = self._record_at(slot, emit.content_store.get(h))
+                refused = "not a record subscribe wrote" if sub is None else self._not_rearmable(sub)
+            except Exception as exc:  # noqa: BLE001 — a failed read is no verdict
+                logger.warning("Not arming the record at %s: read failed: %s", uri, exc)
                 continue
-            sub = self._record_at(slot, emit.content_store.get(h))
-            refused = "not a record subscribe wrote" if sub is None else self._not_rearmable(sub)
             if refused is not None:
                 logger.debug("Not arming the record at %s: %s", uri, refused)
                 continue
@@ -1649,6 +1656,24 @@ class SubscriptionExtension(Extension):
                 # created, so the send-order chain `_deliver_one` documents
                 # gains no yield.
                 not_live = self._subscriber_not_live(entry.subscription)
+                if not_live is not None and _liveness_unanswered(not_live):
+                    # ⛔ R-28f-1 (arch `-30-n` §1 item 1; binding-admits §18,
+                    # Amendment 5): **only a verdict ends a subscription.** A
+                    # check that could not be completed is no answer about the
+                    # capability — withhold THIS notification, payload
+                    # included, bind `lost` with `storage_error`, and keep the
+                    # subscription; the next delivery checks again. It ended
+                    # the subscription here, which reads a store failure as a
+                    # refusal (the mirror of core §5.1's *"never read as a
+                    # marker that is absent"*).
+                    logger.warning(
+                        "Subscription %s: liveness not decided (%s); withheld",
+                        subscription_id, not_live,
+                    )
+                    self._bind_delivery_lost_marker(
+                        entry.subscription, event, "storage_error", 500, chain_id,
+                    )
+                    continue
                 if not_live is not None:
                     logger.info(
                         "Subscription %s: subscriber capability not live (%s)",
@@ -1737,7 +1762,11 @@ class SubscriptionExtension(Extension):
         chain's root bound in its issuance record (-K K2).
 
         ⛔ **A read that fails is not live** — never *"not revoked"* or
-        *"held"* (core -K DRAFT 3 §3.3).
+        *"held"* (core -K DRAFT 3 §3.3). **Nor is it a verdict**: the caller
+        withholds on it and keeps the subscription (:func:`_liveness_unanswered`,
+        R-28f-1). Every read below raises on a store failure rather than
+        answering, so a failure reaches the ``read failed`` arm and never reads
+        as *"not held"* or *"revoked"*.
         """
         from entity_core.capability.issuance import holds_issuance_record
         from entity_core.capability.revocation import (
@@ -2114,6 +2143,13 @@ class SubscriptionExtension(Extension):
             )
             ctx = EmitContext.protocol(author=self._ctx.peer_id)
             self._ctx.emit_pathway.delete(uri, ctx)
+
+
+def _liveness_unanswered(not_live: str) -> bool:
+    """The §13.1 check could not be completed: a read it needs failed, or
+    there is no store to read. No answer about the capability, so it ends
+    nothing (R-28f-1)."""
+    return not_live.startswith("read failed") or not_live == "no store to read it from"
 
 
 def _liveness_code(not_live: str) -> str:

@@ -59,6 +59,16 @@ async def _noop(path, operation, params, ctx):  # pragma: no cover - never run
     return {"status": 200, "result": {}}
 
 
+def _record_issued(peer, token) -> None:
+    """This peer minted ``token``, so it holds its issuance record (-K) —
+    which `-41-C` F9's dispatch check re-reads at the root."""
+    from entity_core.capability.issuance import record_issuance
+    from entity_core.storage.emit import EmitContext
+
+    record_issuance(peer.emit_pathway, token, EmitContext.bootstrap())
+
+
+
 @pytest.fixture
 def peer():
     return (
@@ -159,6 +169,7 @@ def test_an_entity_native_handler_with_its_grant_dispatches(peer) -> None:
         },
     )
     peer.content_store.put(token)
+    _record_issued(peer, token)
     grant_entity, sig_entity, identity = build_signed_handler_grant(
         peer.keypair,
         [],  # an empty scope is legitimate; §6.8's pure-functional handler

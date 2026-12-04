@@ -58,6 +58,16 @@ from entity_handlers.capability import capability_handler
 from entity_handlers.handlers import HANDLERS_HANDLER_PATTERN, handlers_handler
 
 
+def _record_issued(peer, token) -> None:
+    """This peer minted ``token``, so it holds its issuance record (-K) —
+    which `-41-C` F9's dispatch check re-reads at the root."""
+    from entity_core.capability.issuance import record_issuance
+    from entity_core.storage.emit import EmitContext
+
+    record_issuance(peer.emit_pathway, token, EmitContext.bootstrap())
+
+
+
 def _world():
     kp = Keypair.generate()
     store = ContentStore()
@@ -336,6 +346,7 @@ def test_a_handler_grant_whose_parent_is_revoked_is_refused() -> None:
     )
     # A caller token, persisted, and a handler grant minted under it.
     caller = _caller_token(peer.keypair, peer.content_store, _NARROW)
+    _record_issued(peer, caller)
     grant_entity, sig_entity, identity = build_signed_handler_grant(
         peer.keypair,
         [g.to_dict() for g in _NARROW],
@@ -538,3 +549,80 @@ async def test_register_persists_the_callers_chain_so_parent_resolves_later(
         "as will not resolve at the next dispatch — S-15 rule 3 would refuse "
         "the handler forever instead of only after a revoke"
     )
+
+
+# ---------------------------------------------------------------------------
+# -41-C F9 (DRAFT 5) — the dispatch check re-reads every mutable fact
+# ---------------------------------------------------------------------------
+
+
+def _f9_peer_with_grant_under(build_chain):
+    """A peer with a handler grant minted under the leaf ``build_chain`` returns."""
+    from entity_core.capability.grant_signing import grant_signature_path
+    from entity_core.peer import PeerBuilder
+
+    async def _noop(path, operation, params, ctx):  # pragma: no cover
+        return {"status": 200, "result": {}}
+
+    peer = (
+        PeerBuilder().with_keypair(Keypair.generate())
+        .with_handler("app/f9", _noop)
+        .build()
+    )
+    root, leaf = build_chain(peer)
+    grant_entity, sig_entity, identity = build_signed_handler_grant(
+        peer.keypair, [g.to_dict() for g in _NARROW], minted_under=leaf.compute_hash(),
+    )
+    emit_ctx = EmitContext.bootstrap()
+    peer.content_store.put(identity)
+    peer.emit_pathway.emit("system/capability/grants/app/f9", grant_entity, emit_ctx)
+    peer.emit_pathway.emit(
+        grant_signature_path(grant_entity.compute_hash()), sig_entity, emit_ctx,
+    )
+    return peer, root
+
+
+def _two_link_chain(peer, *, root_expires_at: int | None = None):
+    """An issued root and a leaf delegated from it; the leaf's own interval is open."""
+    root = _caller_token(peer.keypair, peer.content_store, _NARROW, expires_at=root_expires_at)
+    _record_issued(peer, root)
+    leaf = Entity(type="system/capability/token", data={
+        **root.data,
+        "parent": root.compute_hash(),
+        "created_at": int(time.time() * 1000) - 500,
+    })
+    leaf.data.pop("expires_at", None)
+    peer.content_store.put(leaf)
+    return root, leaf
+
+
+def test_f9_control_a_live_two_link_chain_dispatches() -> None:
+    peer, _root = _f9_peer_with_grant_under(_two_link_chain)
+    assert peer._get_handler_grant("app/f9") is not None
+
+
+def test_f9_an_expired_ancestor_refuses_the_grant() -> None:
+    """Every link's interval, not only the `minted_under` link's own.
+
+    Mutation-red: read `temporal_validity` of the leaf alone (the build before
+    F9) and this grant dispatches under an expired root.
+    """
+    peer, _root = _f9_peer_with_grant_under(
+        lambda p: _two_link_chain(p, root_expires_at=int(time.time() * 1000) - 600_000),
+    )
+    assert peer._get_handler_grant("app/f9") is None
+
+
+def test_f9_a_dropped_root_issuance_record_refuses_the_grant() -> None:
+    """The root's issuance record (§5.5 *Root trust*) is re-read at dispatch.
+
+    Mutation-red: drop the `holds_issuance_record` arm and this dispatches.
+    """
+    from entity_core.capability.issuance import issuance_record_path
+
+    peer, root = _f9_peer_with_grant_under(_two_link_chain)
+    assert peer._get_handler_grant("app/f9") is not None, "control"
+    peer.entity_tree.remove(
+        peer.entity_tree.normalize_uri(issuance_record_path(root.compute_hash())),
+    )
+    assert peer._get_handler_grant("app/f9") is None
