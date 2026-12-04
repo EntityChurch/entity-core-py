@@ -158,7 +158,7 @@ class TestSingleSigRegression:
         lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sigs, kp_alice.peer_id,
+            cap, lookup, find_sigs, kp_alice.peer_id, holds_issuance_record=None,
         )
         assert result.valid, result.error
 
@@ -186,7 +186,7 @@ class TestPR3UnresolvableGrantee:
         lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sigs, kp_alice.peer_id,
+            cap, lookup, find_sigs, kp_alice.peer_id, holds_issuance_record=None,
         )
         assert not result.valid
         assert result.error_code == "unresolvable_grantee", result
@@ -212,7 +212,7 @@ class TestPR3UnresolvableGrantee:
         lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sigs, kp_alice.peer_id,
+            cap, lookup, find_sigs, kp_alice.peer_id, holds_issuance_record=None,
         )
         assert result.valid, result.error
 
@@ -232,7 +232,7 @@ class TestPR3UnresolvableGrantee:
         included = _included_map(cap, alice_id, sig)
         lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sigs, kp_alice.peer_id,
+            cap, lookup, find_sigs, kp_alice.peer_id, holds_issuance_record=None,
         )
         assert result.valid, result.error
 
@@ -272,7 +272,7 @@ class TestSite1ThresholdCounting:
             signed_by=["alice", "bob"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert result.valid, result.error
 
@@ -282,7 +282,7 @@ class TestSite1ThresholdCounting:
             signed_by=["alice"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert not result.valid
         assert "threshold" in result.error.lower()
@@ -293,7 +293,7 @@ class TestSite1ThresholdCounting:
             signed_by=["alice", "bob", "carol"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert result.valid
 
@@ -304,7 +304,7 @@ class TestSite1ThresholdCounting:
             signed_by=["bob", "alice"]
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert result.valid
 
@@ -329,7 +329,7 @@ class TestSite1ThresholdCounting:
         )
         lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sigs, peers["alice"][0].peer_id,
+            cap, lookup, find_sigs, peers["alice"][0].peer_id, holds_issuance_record=None,
         )
         assert result.valid
 
@@ -368,7 +368,7 @@ class TestM3ContentValidation:
         # (DENY); we assert the cap doesn't verify, not the specific error.
         lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sigs, peers["a"][0].peer_id,
+            cap, lookup, find_sigs, peers["a"][0].peer_id, holds_issuance_record=None,
         )
         assert not result.valid
 
@@ -401,7 +401,7 @@ class TestM3ContentValidation:
         )
         lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            child, lookup, find_sigs, peers["a"][0].peer_id,
+            child, lookup, find_sigs, peers["a"][0].peer_id, holds_issuance_record=None,
         )
         assert not result.valid
         assert "root" in result.error.lower() or "parent" in result.error.lower()
@@ -499,7 +499,7 @@ class TestM6RootTrust:
             local="outside", signers=["alice", "bob", "carol"], signed_by=["alice", "bob"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert not result.valid
         assert "signers" in result.error.lower()
@@ -530,7 +530,7 @@ class TestM6RootTrust:
                 signed_by=["alice", "bob"],
             )
             result = verify_capability_chain(
-                cap, lookup, find_sigs, pid,
+                cap, lookup, find_sigs, pid, holds_issuance_record=None,
             )
             assert result.valid, f"refused at {who}: {result.error}"
 
@@ -549,7 +549,7 @@ class TestM6RootTrust:
             signed_by=["bob", "carol"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, alice_pid,
+            cap, lookup, find_sigs, alice_pid, holds_issuance_record=None,
         )
         assert not result.valid
         assert "not signed" in result.error.lower()
@@ -561,7 +561,7 @@ class TestM6RootTrust:
             local="alice", signers=["alice", "bob", "carol"], signed_by=["bob", "carol"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert not result.valid
 
@@ -573,7 +573,7 @@ class TestM6RootTrust:
             local="alice", signers=["alice", "bob", "carol"], signed_by=["alice", "bob"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert result.valid
 
@@ -583,7 +583,7 @@ class TestM6RootTrust:
             local="alice", signers=["alice", "bob", "carol"], signed_by=["bob", "carol"],
         )
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert not result.valid
 
@@ -796,7 +796,7 @@ class TestM10AttenuationAcrossDepth:
         lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            child, lookup, find_sigs, kp_alice.peer_id,
+            child, lookup, find_sigs, kp_alice.peer_id, holds_issuance_record=None,
         )
         assert result.valid, result.error
 
@@ -848,7 +848,7 @@ class TestM10AttenuationAcrossDepth:
         )
         lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            link3, lookup, find_sigs, alice_pid,
+            link3, lookup, find_sigs, alice_pid, holds_issuance_record=None,
         )
         assert result.valid, result.error
 
@@ -916,7 +916,7 @@ class TestM3PrecedenceOverSignatures:
         """K > N AND no signatures attached → M3 surfaces, not sig-failure."""
         cap, lookup, find_sigs, local_pid = self._malformed_cap(threshold=4)
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local_pid,
+            cap, lookup, find_sigs, local_pid, holds_issuance_record=None,
         )
         assert not result.valid
         # Error must indicate M3 (multi-granter validity), not below-threshold.
@@ -959,7 +959,7 @@ class TestM3PrecedenceOverSignatures:
         lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sigs, peers["a"][0].peer_id,
+            cap, lookup, find_sigs, peers["a"][0].peer_id, holds_issuance_record=None,
         )
         assert not result.valid
         err = result.error.lower()
@@ -988,7 +988,7 @@ class TestM3PrecedenceOverSignatures:
         lookup, find_sigs = _make_finders(included)
 
         result = verify_capability_chain(
-            cap, lookup, find_sigs, peers["a"][0].peer_id,
+            cap, lookup, find_sigs, peers["a"][0].peer_id, holds_issuance_record=None,
         )
         assert not result.valid
         err = result.error.lower()
@@ -1039,7 +1039,7 @@ class TestM3PhaseOrdering:
         )
         lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            child, lookup, find_sigs, peers["a"][0].peer_id,
+            child, lookup, find_sigs, peers["a"][0].peer_id, holds_issuance_record=None,
         )
         assert not result.valid
         # The M3 root-only violation must surface, not "signature missing".
@@ -1097,7 +1097,7 @@ class TestM3StatusNormalization:
         )
         lookup, find_sigs = _make_finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sigs, peers["p0"][0].peer_id,
+            cap, lookup, find_sigs, peers["p0"][0].peer_id, holds_issuance_record=None,
         )
         assert not result.valid, f"M3 case {name} unexpectedly accepted"
         # Whatever the specific error string, the dispatcher returns 403.

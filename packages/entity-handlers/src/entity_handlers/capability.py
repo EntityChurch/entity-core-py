@@ -875,6 +875,14 @@ async def _handle_request(
         expires_at=expires_at,
         now=now,
     )
+    # -K §6.2 `request` step 4: *"The handler writes the token's issuance
+    # record (§5.1) before it returns it."* A failed write delivers nothing.
+    from entity_core.capability.issuance import IssuanceRecordError, record_issuance
+
+    try:
+        record_issuance(ctx.emit_pathway, token)
+    except IssuanceRecordError as exc:
+        return _error(exc.status, exc.code, str(exc))
     return _build_grant_result(ctx, token, signature, identity_entity)
 
 

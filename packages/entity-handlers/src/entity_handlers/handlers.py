@@ -442,6 +442,22 @@ async def _handle_register(
     # (B-2 as split). §6.2's own count moves with it, and so do the counts at
     # step 4's comment, §6.13 (a) and §9's `register` floor row.
     if grant_entity is not None and signature_entity is not None:
+        # -K §5.1: an own handler's grant carries no `minted_under`, is
+        # presented by this seat, and so is a root this peer would honor —
+        # recorded FIRST, so a failed record write leaves nothing written and
+        # nothing returned. A grant minted at a caller's request carries
+        # `minted_under` and is refused if ever presented (C-10), so it is
+        # not a root this peer honors and has no record.
+        if not at_a_callers_request:
+            from entity_core.capability.issuance import (
+                IssuanceRecordError,
+                record_issuance,
+            )
+
+            try:
+                record_issuance(ep, grant_entity, emit_ctx)
+            except IssuanceRecordError as exc:
+                return _error(exc.status, exc.code, str(exc))
         ep.emit(grant_path, grant_entity, emit_ctx)
         ep.emit(
             grant_signature_path(grant_entity.compute_hash()),

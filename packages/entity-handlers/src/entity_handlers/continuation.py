@@ -3029,6 +3029,16 @@ def _servicing_delivery(
     signature = create_signature_entity(
         ctx.keypair, token.compute_hash(), host.compute_hash(),
     )
+    # -K §5.1: the servicing peer presents this root back at `deliver_to`,
+    # this host's inbox, so it is recorded before it rides the dispatch. A
+    # failed write mints nothing for the servicing peer: `None` keeps the
+    # host's own delivery, which presents no token of this peer's at all.
+    from entity_core.capability.issuance import IssuanceRecordError, record_issuance
+
+    try:
+        record_issuance(ctx.emit_pathway, token)
+    except IssuanceRecordError:
+        return None
     return {
         "deliver_to": deliver_to.to_dict(),
         "token": token.to_dict(include_hash=True),

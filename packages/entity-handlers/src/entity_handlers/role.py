@@ -1078,6 +1078,14 @@ def _issue_role_derived_token_pathway(
     )
 
     pathway.content_store.put(granter_identity)
+    # -K §5.1: a role-derived ROOT is presented back to this peer by its
+    # assignee, so it is recorded before it is bound or returned. Raises
+    # `IssuanceRecordError` on a failed write, and nothing is issued. A
+    # child (`ROLE` delegate) is not recorded: its chain's root is.
+    if parent_hash is None:
+        from entity_core.capability.issuance import record_issuance
+
+        record_issuance(pathway, cap_entity, emit_ctx)
     pathway.emit(storage_path, cap_entity, emit_ctx)
     # V7 §3.5 (v7.44, normative) + PROPOSAL Amendment 5/7: a role-derived
     # cap is a plain V7 root cap (ROLE PR-1) that can be the root of a

@@ -912,7 +912,7 @@ class TestCollectAuthorityChain:
             lambda h: loop if h == self_hash else None,
             lambda target, signer: [],
             "local-peer",
-            int(time.time() * 1000),
+            int(time.time() * 1000), holds_issuance_record=None,
         )
         assert result.valid is False
         assert result.error_code == "chain_depth_exceeded"

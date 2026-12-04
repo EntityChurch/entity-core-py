@@ -374,6 +374,8 @@ def verify_request_integrity(
     local_identity_hash: bytes | None = None,
     defer_validity_and_revocation: bool = False,
     author_deadline: Callable[[], str | None] | None = None,
+    *,
+    holds_issuance_record: Callable[[bytes], bool] | None,
 ) -> VerificationResult:
     """Verify request integrity per V7 §5.2.
 
@@ -755,6 +757,10 @@ def verify_request_integrity(
         now,
         local_identity_hash=local_identity_hash,
         defer_validity=defer_validity_and_revocation,
+        # -K §5.5: required at the chain walk, so required here — see
+        # `verify_capability_chain`'s parameter. The wire path passes the
+        # local tree's reader; `None` is relaxed root trust.
+        holds_issuance_record=holds_issuance_record,
     )
     if not chain_result.valid:
         return VerificationResult(

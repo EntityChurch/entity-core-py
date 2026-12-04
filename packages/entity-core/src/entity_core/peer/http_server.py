@@ -418,18 +418,10 @@ class HttpServer:
         # V7 v7.64 §1.4: self-publish at `system/peer/transport/{peer_id_hex}/...`.
         local_peer_id_hex = self.peer.peer_id_hex
         local_public_key = self.peer.keypair.public_key_bytes()
-        if self.url_path is not None:
-            advertised = self.base_url or f"http://{bound_host}:{bound_port}{self.url_path}"
-            self_uri = self.peer.entity_tree.normalize_uri(
-                f"system/peer/transport/{local_peer_id_hex}/primary-http"
-            )
-            if self.peer.entity_tree.get(self_uri) is None:
-                self.peer._publish_http_profile(
-                    self.peer.peer_id, advertised,
-                    public_key=local_public_key,
-                    profile_id="primary-http",
-                )
-
+        # ⛔ **No live `http` profile is advertised** (the fence, arch `-16-h`
+        # via go `-16-i` §2): every POST to the live route answers `501
+        # unsupported_operation`, so a profile would advertise a surface that
+        # serves nothing. The http-poll profile below is untouched.
         if self.poll_prefix is not None:
             poll_advertised = (
                 self.poll_base_url

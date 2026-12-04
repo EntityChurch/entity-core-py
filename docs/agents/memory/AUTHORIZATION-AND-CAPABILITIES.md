@@ -10,6 +10,21 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⭐⭐ **-K TURNS EVERY HAND-SIGNED LOCAL ROOT IN THE SUITE INTO A REFUSAL, AND THE REFUSAL IS RIGHT.
+  RECORD IT IN THE FIXTURE, NEVER BY RELAXING THE CHECK.**
+  *2026-11-17, -K. Enforcement points: `tests/integration/test_k_issuance_records.py` (the §8 rows, mutation-checked
+  red with the check off), its `TestRootTrustIsRelaxedAtOneSiteOnly` (the only `holds_issuance_record=None` in
+  `packages/` is the -I presented arm), and the keyword itself, which has no default.*
+  Wiring the record check reddened **58 rows**, every one a fixture that signs a root with the peer's own key and
+  presents it to that peer: `tests/continuation_caps.put_signed_cap`, T8's `_cap`, item 5's `_signed_cap`,
+  `tests/signed_capability.local_signed_capability` and compute's F4 fixture. That is go's R2. The fixture stands in
+  for the operation that mints, so it writes the record (go's `recordLocalRoots`).
+  ⛔ **The tempting fix is a default of `None`** so the 40 direct callers of the chain walk keep compiling. That makes the
+  next production caller skip -K by not knowing it exists. They pass `holds_issuance_record=None` explicitly instead,
+  and the gate keeps `None` out of `packages/`.
+  ⚠ **A record holds its root** (§6.2 *held* is "bound at a path"), so a continuation's removal no longer releases a
+  root this peer issued. Cut B's release row was narrowed to say so; routed as P-K-1.
+
 - ⭐⭐ **A NARROWING STRICTER THAN THE TEXT HIDES TWO THINGS: THE DEFECT IT CAUSES, AND THE HOLE THE
   TEXT HAS. WIDEN TO THE TEXT ONLY WITH THE WIDENED SET ENUMERATED, ONE KIND AT A TIME.**
   *2026-11-10, cut H. Enforcement point: `tests/integration/test_identity_r82_cut_h.py::TestARetirementAuthorizesNothing`,

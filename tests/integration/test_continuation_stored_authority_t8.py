@@ -32,6 +32,7 @@ import time
 
 import pytest
 
+from entity_core.capability.issuance import issuance_record_path
 from entity_core.capability.revocation import write_revocation_marker
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
@@ -61,10 +62,16 @@ def _now() -> int:
     return int(time.time() * 1000)
 
 
+#: Each peer this module builds, by its key's peer id, so `_cap` can write a
+#: root's issuance record at its issuer (-K §5.1; go's `recordLocalRoots`).
+_PEERS: dict[str, object] = {}
+
+
 def _peer() -> tuple[object, Keypair]:
     kp = Keypair.generate()
     peer = PeerBuilder().with_keypair(kp).with_all_handlers().build()
     peer.content_store.put(create_identity_entity(kp))
+    _PEERS[kp.peer_id] = peer
     return peer, kp
 
 
@@ -94,6 +101,13 @@ def _cap(
         data["expires_at"] = expires_at
     cap = Entity(type="system/capability/token", data=data)
     sig = create_signature_entity(signer, cap.compute_hash(), _id_hash(signer))
+    issuer = _PEERS.get(signer.peer_id)
+    if parent is None and issuer is not None:
+        # -K §5.1: the operation that signs a root records it at the issuer;
+        # this fixture stands in for that operation.
+        tree = issuer.entity_tree
+        h = cap.compute_hash()
+        tree.set(tree.normalize_uri(issuance_record_path(h)), h)
     return cap, sig
 
 
@@ -697,7 +711,17 @@ class TestOneHoldContinuousAcrossTheBind:
         peer, _h, _i, path, root, leaf = await self._installed("b8-removed")
         peer.emit_pathway.delete(path, EmitContext.bootstrap())
         assert not peer.emit_pathway.is_held(leaf.compute_hash())
-        assert not peer.emit_pathway.is_held(root.compute_hash())
+        # ⚠ **-K: the root stays held, by its issuance record and nothing
+        # else.** The record binds the token itself (-K §3.2), and a bound
+        # entity is held (§6.2), so the continuation's release no longer
+        # releases a root this peer issued. Routed: -K gives a record no end
+        # but a MAY, so issued roots accumulate without a drop policy.
+        root_hash = root.compute_hash()
+        tree = peer.entity_tree
+        assert tree.paths_for_hash(root_hash) == [
+            tree.normalize_uri(issuance_record_path(root_hash)),
+        ]
+        assert not peer.emit_pathway.retentions.is_retained(root_hash)
 
     @pytest.mark.asyncio
     async def test_a_replacement_by_another_entity_releases_the_chain(self):

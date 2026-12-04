@@ -56,6 +56,7 @@ def verify_standing_capability(
     An ended interval never heals and always refuses.
     """
     from entity_core.capability.delegation import verify_capability_chain
+    from entity_core.capability.issuance import holds_issuance_record
     from entity_core.capability.revocation import (
         DefaultRevocationContext,
         is_revoked,
@@ -107,6 +108,9 @@ def verify_standing_capability(
 
     chain = verify_capability_chain(
         capability, _lookup, _signatures, local_peer_id, defer_validity=True,
+        # -K §5.5: a held capability is checked in this peer's frame, so its
+        # root needs this peer's issuance record.
+        holds_issuance_record=lambda h: holds_issuance_record(entity_tree, h),
     )
     if not chain.valid:
         return "capability_denied", f"the capability does not verify: {chain.error}"

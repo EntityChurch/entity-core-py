@@ -94,11 +94,6 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
-from entity_core.peer.http_client import (
-    _body_to_envelope,
-    _envelope_to_body,
-    http_post,
-)
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
@@ -243,40 +238,6 @@ class TestTheRuledPair:
         assert response.result["data"]["code"] != "capability_denied", (
             "an authz code under an auth status is the half-fix"
         )
-
-    @pytest.mark.asyncio
-    async def test_the_http_boundary_answers_the_same_pair(
-        self, server_peer: Peer
-    ) -> None:
-        """The boundary no probe in the cohort can reach.
-
-        Every conformance probe dials TCP, so this refusal — the HTTP
-        transport's own copy — is unmeasurable from outside and would have
-        stayed at 403 through any number of green cross-impl runs. It is the
-        second of the two hand-rolled copies §4.7 row 10 taught us to look for,
-        found by grepping the *gate* (`is_connected`) rather than the site the
-        relay named.
-        """
-        server = server_peer
-        http_server = await server.start_http("127.0.0.1", 0)
-        bind = http_server.bound_socket()
-        assert bind is not None
-        url = f"http://{bind[0]}:{bind[1]}/entity"
-
-        envelope = Envelope(root=_non_connect_execute(server.peer_id).to_entity())
-        status, _headers, body = await http_post(
-            url, _envelope_to_body(envelope),
-            headers={"content-type": "application/cbor"},
-        )
-        assert status == 200, (
-            "the refusal rides in the EXECUTE_RESPONSE body; a non-200 HTTP "
-            "status would mean the transport refused before the peer saw it"
-        )
-        response = ExecuteResponse.from_entity(_body_to_envelope(body).root)
-        assert _pair(response) == RULED_PAIR, (
-            f"the HTTP boundary must not diverge from the TCP one: {_pair(response)}"
-        )
-
 
 class TestTheTwoStatesAgree:
     @pytest.mark.asyncio
@@ -537,45 +498,6 @@ class TestTheTwoRowsNobodyDrove:
         assert _pair(local) == RULED_PAIR
 
     @pytest.mark.asyncio
-    async def test_the_http_boundary_answers_the_foreign_arm_too(
-        self, server_peer: Peer
-    ) -> None:
-        """The gap the mutation run found in this file's own coverage.
-
-        Disarming the address gate reds two rows; removing `uri=` from the
-        **HTTP** call site reds nothing, because the existing HTTP row uses the
-        responder's own namespace and this class's foreign rows are TCP-only.
-        That is precisely the two-hand-rolled-copies shape `_pre_establishment_
-        refusal`'s docstring exists to prevent, reappearing as a **test-side**
-        asymmetry one commit after the code-side one was closed: the refusal is
-        shared, and the coverage of it was not.
-
-        No cohort probe dials HTTP, so without this row the HTTP boundary could
-        drift back to a 401 through any number of green cross-impl runs.
-        """
-        http_server = await server_peer.start_http("127.0.0.1", 0)
-        bind = http_server.bound_socket()
-        assert bind is not None
-        url = f"http://{bind[0]}:{bind[1]}/entity"
-
-        envelope = Envelope(
-            root=Execute.create(
-                uri=f"entity://{FOREIGN_PEER_ID}/system/status",
-                operation="get",
-            ).to_entity()
-        )
-        status, _headers, body = await http_post(
-            url, _envelope_to_body(envelope),
-            headers={"content-type": "application/cbor"},
-        )
-        assert status == 200, "the refusal rides in the EXECUTE_RESPONSE body"
-        response = ExecuteResponse.from_entity(_body_to_envelope(body).root)
-        assert _pair(response) == (400, "invalid_request"), (
-            "the HTTP boundary must order address-before-auth exactly as the "
-            f"TCP one does: {_pair(response)}"
-        )
-
-    @pytest.mark.asyncio
     async def test_a_pre_establishment_bad_PATH_is_400_invalid_path(
         self, server_peer: Peer
     ) -> None:
@@ -679,38 +601,6 @@ class TestTheTwoRowsNobodyDrove:
         assert _pair(bad_path) == PATH_ARM_PAIR
         assert _pair(foreign) == FOREIGN_ARM_PAIR
         assert _pair(local) == RULED_PAIR
-
-    @pytest.mark.asyncio
-    async def test_the_http_boundary_answers_the_path_arm_too(
-        self, server_peer: Peer
-    ) -> None:
-        """The HTTP copy, for the same reason the foreign row has one.
-
-        No cohort probe dials HTTP, so an arm present only on TCP can drift
-        back through any number of green cross-impl runs. The refusal is one
-        shared helper, and this row is what keeps the *coverage* shared too.
-        """
-        http_server = await server_peer.start_http("127.0.0.1", 0)
-        bind = http_server.bound_socket()
-        assert bind is not None
-        url = f"http://{bind[0]}:{bind[1]}/entity"
-
-        envelope = Envelope(
-            root=Execute.create(
-                uri=f"entity://{NOT_A_PEER_SEGMENT}/system/status",
-                operation="get",
-            ).to_entity()
-        )
-        status, _headers, body = await http_post(
-            url, _envelope_to_body(envelope),
-            headers={"content-type": "application/cbor"},
-        )
-        assert status == 200, "the refusal rides in the EXECUTE_RESPONSE body"
-        response = ExecuteResponse.from_entity(_body_to_envelope(body).root)
-        assert _pair(response) == PATH_ARM_PAIR, (
-            "the HTTP boundary must order path-before-address-before-auth "
-            f"exactly as the TCP one does: {_pair(response)}"
-        )
 
     @pytest.mark.asyncio
     async def test_an_unsigned_ping_on_an_established_connection_is_SERVED(

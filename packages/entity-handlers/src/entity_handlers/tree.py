@@ -127,6 +127,39 @@ def caller_can_read(ctx: HandlerContext, request_prefix: str, relative: str) -> 
     )
 
 
+def _cascade_halt_response(emit_result: Any) -> dict[str, Any]:
+    """The ``207`` for a commit whose Phase 1 cascade halted.
+
+    The binding change landed and stays; the body says which consumer stopped
+    the chain and which never ran. One builder for a write and a removal.
+    """
+    halted_list = []
+    if emit_result.consumers_halted:
+        halted_list.append({
+            "name": emit_result.consumers_halted.name,
+            "error": {
+                "type": "system/protocol/error",
+                "data": {
+                    "code": "cascade_halt",
+                    "message": f"Consumer returned status {emit_result.consumers_halted.status}",
+                },
+            },
+        })
+    return {
+        "status": 207,
+        "result": {
+            "type": "system/tree/partial-result",
+            "data": {
+                "binding_committed": True,
+                "consumers_completed": list(emit_result.consumers_completed),
+                "consumers_halted": halted_list,
+                "consumers_skipped": list(emit_result.consumers_skipped),
+                "cascade_depth": emit_result.cascade_depth,
+            },
+        },
+    }
+
+
 async def tree_handler(
     path: str,
     operation: str,
@@ -728,9 +761,15 @@ async def _handle_put(
                 f"no binding at {request_path}, so the removal removed "
                 f"nothing and the tree is unchanged (§6.3)",
             )
-        ctx.emit_pathway.delete(
+        # ⛔ **A halted removal is a 207, as a halted write is** (go `-17-c`
+        # G-17c-3, arch S-17c-2). The unbind is the commit; a consumer is a
+        # step after it. This discarded the result and answered `200
+        # removed: true` over a halt, claiming every consumer ran.
+        removal = ctx.emit_pathway.delete(
             full_uri, EmitContext.from_handler_context(ctx, "put")
         )
+        if removal.status == 207:
+            return _cascade_halt_response(removal)
         return {
             "status": 200,
             "result": {
@@ -793,31 +832,7 @@ async def _handle_put(
         )
 
     if emit_result.status == 207:
-        halted_list = []
-        if emit_result.consumers_halted:
-            halted_list.append({
-                "name": emit_result.consumers_halted.name,
-                "error": {
-                    "type": "system/protocol/error",
-                    "data": {
-                        "code": "cascade_halt",
-                        "message": f"Consumer returned status {emit_result.consumers_halted.status}",
-                    },
-                },
-            })
-        return {
-            "status": 207,
-            "result": {
-                "type": "system/tree/partial-result",
-                "data": {
-                    "binding_committed": True,
-                    "consumers_completed": list(emit_result.consumers_completed),
-                    "consumers_halted": halted_list,
-                    "consumers_skipped": list(emit_result.consumers_skipped),
-                    "cascade_depth": emit_result.cascade_depth,
-                },
-            },
-        }
+        return _cascade_halt_response(emit_result)
 
     # ⭐ **R-5: a remote `put` IS an arrival** — repair set §7.3, ruled from
     # §6.3's *"regardless of source"*. This seat built the merge half and left

@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 
+from entity_core.capability.issuance import issuance_record_path
 from entity_core.capability.revocation import write_revocation_marker
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import ExecuteResult, HandlerContext
@@ -86,6 +87,11 @@ def _signed_cap(peer, *, expires_at: int | None = None) -> Entity:
     peer.entity_tree.set(
         peer.entity_tree.normalize_uri(invariant_signature_path(peer.peer_id, cap_hash)),
         sig_hash,
+    )
+    # -K §5.1: the operation that signs a root records it; this fixture
+    # stands in for that operation (go's `recordLocalRoots`).
+    peer.entity_tree.set(
+        peer.entity_tree.normalize_uri(issuance_record_path(cap_hash)), cap_hash,
     )
     return cap
 

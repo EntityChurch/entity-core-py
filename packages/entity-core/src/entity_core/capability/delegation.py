@@ -653,6 +653,8 @@ def verify_capability_chain(
     now: int | None = None,
     local_identity_hash: bytes | None = None,
     defer_validity: bool = False,
+    *,
+    holds_issuance_record: Callable[[bytes], bool] | None,
 ) -> DelegationResult:
     """Verify a capability's full chain per V7 §5.5.
 
@@ -707,6 +709,15 @@ def verify_capability_chain(
             returning it, so the caller can apply it after the scope check.
             Default off: a caller that does not know about the deferral must
             not be handed a chain whose validity was never judged.
+        holds_issuance_record: **Required, and deliberately without a
+            default** (core -K §5.5 *Root trust*). Answers whether this peer
+            holds its issuance record of the root's content hash; a root with
+            none is refused ``403 capability_denied``. ``None`` means the
+            record check is **relaxed with root trust**, which is legal only
+            where the chain is checked in another peer's frame (§1.4's
+            presented-authority arm, under -I): the record is the issuer's.
+            Every other caller states its frame — a default would let the
+            next caller skip the check by not knowing it exists.
 
     Returns:
         DelegationResult indicating chain validity.
@@ -1263,6 +1274,23 @@ def verify_capability_chain(
                         ),
                         chain_depth=depth,
                     )
+            # -K §5.5 (both branches): **and the local peer holds its
+            # issuance record of the root.** Checked here, in the chain step,
+            # so it runs before revocation — which is why nothing may unbind a
+            # record on `revoke` (go's R3: a revoked root then answers
+            # `capability_denied`, not `capability_revoked`).
+            if holds_issuance_record is not None and (
+                not current_hash or not holds_issuance_record(bytes(current_hash))
+            ):
+                return DelegationResult(
+                    valid=False,
+                    error=(
+                        "Root capability has no issuance record at this peer "
+                        "(-K §5.1): it was issued before a restart, or its "
+                        "record was dropped. The holder re-establishes"
+                    ),
+                    chain_depth=depth,
+                )
             continue
 
         # Non-root level — verify delegation against parent at chain[depth+1].

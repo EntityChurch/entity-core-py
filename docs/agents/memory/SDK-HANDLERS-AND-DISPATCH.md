@@ -10,6 +10,20 @@
 
 ---
 
+- ⭐⭐ **A RESULT NARROWED AT A CONVERSION SEAM: THREE IN ONE ROUND, EACH A DIFFERENT FIELD.** *Candidate.*
+  *2026-11-17, -I/-K. Enforcement points: `tests/unit/test_tree_removal_cascade_halt.py`,
+  `tests/integration/test_k_issuance_records.py::TestAFailedRecordWriteDeliversNothing` (the status on the wire), and
+  `tests/integration/test_pd2_connects_then_gates.py`'s refused twin (the remote code).*
+  - `tree:put`'s removal arm **discarded** `EmitPathway.delete`'s result, so a halted cascade answered `200`.
+  - The connect refusal arm sent every status but 401/409 as **`400`**, so `403 capability_revoked` arrived as
+    `400 capability_revoked`.
+  - Both remote-response conversions set **no `code`**, and read `message` where a `system/protocol/error` does not keep
+    it, so a remote `403 capability_denied` arrived as `(403, None, '')`.
+  None was visible until a new rule made the dropped field the verdict (-K's failure status, -I's target refusal).
+  ⭐ **The check, when a change moves a verdict to another component: find every place that verdict is converted
+  between shapes, and assert the field the change relies on survives it.** Not yet a gate; three shapes in one round
+  is the promotion ladder's evidence, but there is no single grep for "a seam that drops a field".
+
 - ⭐⭐⭐ **WHEN INGESTION STOPS PERSISTING WHAT A REQUEST CARRIES, EVERY HANDLER THAT READ A
   CALLER-SUPPLIED HASH FROM THE CONTENT STORE BREAKS — AND THE LOCAL SUITE CANNOT SEE IT,
   BECAUSE OUR OWN TESTS BUILD THE HANDLER CONTEXT DIRECTLY.**

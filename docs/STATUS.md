@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-15 · public: v0.8.0 (master)_
+_Updated: 2026-11-17 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-15 (0.8.3.33) at `6293 passed, 81 skipped in 155.87s`, exit 0.** The skips are
+measured 2026-11-17 at `6310 passed, 81 skipped in 222.34s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,29 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## A root is honored only while its issuer holds its record, the sender stops judging the target's credential, and live `http` is fenced (2026-11-17)
+
+Three post-0.8.3.33 proposals, built ahead of their fold. The cohort's conformance gate passes against this build
+with **0 failures in every scored pass**, including all 15 multi-signature rows.
+
+| item | what changed here |
+|---|---|
+| **-K**, losing state never widens authority | every root this peer signs is recorded at `system/capability/issued/{hex(h)}` before it leaves the peer, and root trust refuses a root with no record (`403 capability_denied`) |
+| **-I**, the sender checks provenance only | on an outbound sub-dispatch, a credential the target minted is no longer judged at the sender on its own scope, expiry or revocation. The target decides on arrival |
+| **the live-`http` fence** | every POST to the live endpoint answers `501 unsupported_operation`, and no live profile is advertised. `http-poll` is unchanged |
+
+⛔ **Why -K matters at this peer.** It runs on an in-memory store with a key that persists. Before -K, a restart under
+the same key lost every revocation marker and kept every signature valid, so **a token revoked before the restart was
+honored after it**. Now nothing issued before a restart is honored, and its holder re-authenticates.
+
+Defects found and fixed while building them:
+- **A removal whose change cascade halted answered `200`.** It now answers `207`, as a halted write always did.
+- **A connection refusal with any status but 401 or 409 was sent as `400`.** That included the handshake's
+  `403 capability_revoked`. It now carries the status the refusal named.
+- **A remote peer's error code was dropped** on the way back to the caller of a sub-dispatch.
+
+Open: a recorded root stays held by its record, and the proposal gives a record no end beyond a MAY. Raised upstream.
 
 ## Stabilized on 0.8.3.33: five landed-text defects fixed, and a capability a handler holds is verified before it is spent (2026-11-15)
 

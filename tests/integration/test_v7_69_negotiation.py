@@ -325,6 +325,7 @@ def test_sha384_home_responder_authors_downgraded_handshake_under_sha256():
         _state2, _resp, _resp_env, (cap, granter_id, cap_sig), minted = (
             handle_connect_authenticate(
                 state, params, env, responder, create_full_access_grant(),
+                holds_issuance_record=lambda _h: False, record_issuance=lambda _t: None,
             )
         )
         assert minted is True

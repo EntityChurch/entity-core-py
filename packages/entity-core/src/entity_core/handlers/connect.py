@@ -811,6 +811,22 @@ def _handshake_token_is_reusable(
     return True
 
 
+def _record_or_fail(record_issuance: Callable[[_Entity], Any], token: _Entity) -> None:
+    """Write a handshake token's issuance record, or fail the exchange.
+
+    -K §3.2: *"If the write fails, the mint fails … and nothing is
+    delivered."* The two callers answer a :class:`ConnectError` with its own
+    status and code, so the failure reaches the wire as ``500 storage_error``
+    (or ``507 storage_full``) and the token never does.
+    """
+    from entity_core.capability.issuance import IssuanceRecordError
+
+    try:
+        record_issuance(token)
+    except IssuanceRecordError as exc:
+        raise ConnectError(str(exc), code=exc.code, status=exc.status) from exc
+
+
 def _mint_unrevoked(
     local_keypair: Keypair,
     grantee_identity: _Entity,
@@ -876,6 +892,8 @@ def handle_connect_authenticate(
     held_capability: tuple[_Entity, _Entity, _Entity] | None = None,
     now_ms: int | None = None,
     hash_is_revoked: Callable[[bytes], bool] | None = None,
+    holds_issuance_record: Callable[[bytes], bool],
+    record_issuance: Callable[[_Entity], Any],
 ) -> tuple[ConnectState, ExecuteResponse, Envelope, tuple[_Entity, _Entity, _Entity], bool]:
     """Handle a connect authenticate from the remote peer (responder side).
 
@@ -1383,8 +1401,16 @@ def handle_connect_authenticate(
     # millisecond stamp), so it is already revoked the moment it is minted.
     now_for_mint = int(time.time() * 1000) if now_ms is None else now_ms
     minted_fresh = False
-    if held_capability is not None and _handshake_token_is_reusable(
-        held_capability[0], now_for_mint, hash_is_revoked, expires_in_ms,
+    #
+    # -K §4.2: a previously minted token is handed back only while **its
+    # issuance record is held** — after a restart under the same key the
+    # session entity may name a token this peer no longer honors.
+    if (
+        held_capability is not None
+        and holds_issuance_record(held_capability[0].compute_hash())
+        and _handshake_token_is_reusable(
+            held_capability[0], now_for_mint, hash_is_revoked, expires_in_ms,
+        )
     ):
         capability_entity, granter_identity, cap_signature = held_capability
     else:
@@ -1397,6 +1423,7 @@ def handle_connect_authenticate(
             now_ms=now_for_mint,
             hash_is_revoked=hash_is_revoked,
         )
+        _record_or_fail(record_issuance, capability_entity)
         minted_fresh = True
 
     cap_hash = capability_entity.compute_hash()
@@ -1455,6 +1482,7 @@ def handle_connect_renew(
     expires_in_ms: int | None,
     now_ms: int,
     hash_is_revoked: Callable[[bytes], bool] | None = None,
+    record_issuance: Callable[[_Entity], Any],
 ) -> tuple[ExecuteResponse, list[dict[str, Any]], _Entity]:
     """S-6 — `connect:renew` on an established session `[MUST]`.
 
@@ -1502,6 +1530,9 @@ def handle_connect_renew(
         now_ms=now_ms,
         hash_is_revoked=hash_is_revoked,
     )
+    # -K §4.2: *"The token it mints, at `authenticate` or `renew`, is
+    # recorded before the response is sent."*
+    _record_or_fail(record_issuance, capability_entity)
     grant_result = Entity(
         type="system/capability/grant",
         data={"token": capability_entity.compute_hash()},

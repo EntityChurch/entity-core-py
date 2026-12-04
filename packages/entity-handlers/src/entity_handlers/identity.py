@@ -49,6 +49,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from entity_core.capability.issuance import holds_issuance_record, record_issuance
 from entity_core.capability.delegation import mint_within_presented
 from entity_core.capability.revocation import (
     REVOCATIONS_ROOT,
@@ -2841,7 +2842,12 @@ def _issue_local_peer_to_controller_cap(
     # expiry ever ends — leaves one more live cap in the index.
     for g in granted:
         same = {k: v for k, v in g.cap.data.items() if k != "created_at"}
-        if g.link == link and same == terms and not marker_exists(tree, g.cap_hash):
+        # -K §5.1: and only while its issuance record is held — a cap this
+        # peer no longer honors is not "the cap already granted".
+        if (
+            g.link == link and same == terms and not marker_exists(tree, g.cap_hash)
+            and holds_issuance_record(tree, g.cap_hash)
+        ):
             ctx.emit_pathway.emit(
                 _local_peer_to_controller_cap_path(controller_hash), g.cap,
                 EmitContext.from_handler_grant(ctx, operation),
@@ -2868,6 +2874,12 @@ def _issue_local_peer_to_controller_cap(
         created_at += 1
     signature_entity = create_signature_entity(
         ctx.keypair, cap_hash, granter_hash,
+    )
+    # -K §5.1: the controller presents this root back to this peer, so it is
+    # recorded before it is bound. A failed write raises
+    # `IssuanceRecordError`, which the dispatcher answers `500 storage_error`.
+    record_issuance(
+        ctx.emit_pathway, cap_entity, EmitContext.from_handler_grant(ctx, operation),
     )
     emitted = _emit_signed_cap(
         ctx, cap_entity, granter_identity, signature_entity,

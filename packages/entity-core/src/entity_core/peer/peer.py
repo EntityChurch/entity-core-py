@@ -22,6 +22,7 @@ from entity_core.capability.grant import (
     create_connect_grants,
     create_full_access_grant,
 )
+from entity_core.capability.issuance import holds_issuance_record
 
 if TYPE_CHECKING:
     from entity_core.handlers.registry import RegisteredHandler
@@ -1044,6 +1045,26 @@ class ReentryChannel:
         return response
 
 
+def _remote_execute_result(response: Any) -> ExecuteResult:
+    """A remote peer's ``EXECUTE_RESPONSE`` as this peer's ``ExecuteResult``.
+
+    ⛔ **The remote's error code is carried, not dropped.** Under core -I the
+    target judges a presented credential on arrival, so the target's refusal
+    is the verdict a sub-dispatch's caller sees. Both sites that built this
+    by hand set no ``code`` and read ``message`` from the top of the result,
+    where a ``system/protocol/error`` carries it under ``data``: a remote
+    ``403 capability_denied`` arrived as ``(403, None, '')``.
+    """
+    result = response.result if isinstance(response.result, dict) else None
+    error = code = None
+    if response.status >= 400 and result is not None:
+        body = result.get("data") if isinstance(result.get("data"), dict) else result
+        error = body.get("message", body.get("error", ""))
+        raw_code = body.get("code")
+        code = raw_code if isinstance(raw_code, str) else None
+    return ExecuteResult(status=response.status, result=result, code=code, error=error)
+
+
 class Peer:
     """Entity Core peer implementation.
 
@@ -1597,6 +1618,11 @@ class Peer:
                 grant_signature_path(grant_entity.compute_hash()),
                 signature_entity, ctx,
             )
+            # -K §5.1, by subject (go's R1): this seat PRESENTS handler
+            # grants — network's lifecycle and release-peer dispatches, and
+            # compute's evaluation capability — so each is a root this peer
+            # would honor if presented, and is recorded.
+            self._record_issuance(grant_entity)
 
     def _bootstrap_peer_authority(
         self,
@@ -2915,70 +2941,44 @@ class Peer:
         conn_state: PeerConnectionState,
         writer: asyncio.StreamWriter,
     ) -> None:
-        """Dispatch a single envelope received over an HTTP POST.
+        """Answer one envelope POSTed to the live ``http`` endpoint: always
+        ``501 unsupported_operation``.
 
-        Mirrors the per-iteration body of ``_handle_connection``'s frame
-        loop, but awaits any spawned handler task inline so the HTTP
-        response is ready before the function returns. ``writer`` is a
-        ``_CollectingWriter`` from the HTTP layer; bytes written here
-        become the response body.
+        ⛔ **Live ``http`` is fenced until NETWORK's redesign** (arch `-16-h`,
+        relayed by go `-16-i` §2). Core §4.0 runs every session over an
+        ordered byte stream, and NETWORK §6.5.2c never says how a binding's
+        flights cross separate POSTs, so landed text gives live ``http`` no
+        handshake. One behaviour at all three seats: **every POST, whatever
+        its operation, is answered with an envelope carrying ``501
+        unsupported_operation``**, nothing is dispatched, and no live profile
+        is advertised. The client half is :class:`HttpConnection`'s refusal.
+
+        This ran connect and answered a sessionless EXECUTE ``401
+        authentication_failed``, so the fence row read *hello 501, EXECUTE
+        401*: two answers for one fenced surface. ``http-poll`` is untouched.
+
+        ``writer`` is the HTTP layer's ``_CollectingWriter``; the signed
+        response written here becomes the response body.
         """
         from entity_core.protocol.messages import Execute, ExecuteResponse
-        from entity_core.utils.path import extract_handler_path
-
-        msg_type = envelope.root.get("type", "")
-        # Rev 9, as on the TCP path: an inbound EXECUTE's `included` is
-        # request-scoped, for every caller — carriage persists nothing. With
-        # S-9 withdrawn (revision 12) there is no longer a carried peer
-        # revocation to take here either, so an EXECUTE's `included` is
-        # request-scoped and **nothing** is ingested from it.
-        if msg_type != Execute.TYPE:
-            self._store_included_entities(envelope)
-            self._keep_received_capability_chains(envelope)
-
-        if msg_type != Execute.TYPE:
-            # HTTP transport accepts only EXECUTE; respond with a clean error.
-            logger.debug("HTTP: ignoring non-EXECUTE message type %s", msg_type)
-            response = ExecuteResponse.error(
-                request_id="",
-                message=f"http transport accepts only EXECUTE, got {msg_type}",
-            )
-            # §3a: signed, like every other response. `request_hash=None` is
-            # §4.11's uncorrelated refusal — this frame is not an EXECUTE, so
-            # there is no request to name.
-            await self._send_locked(
-                writer, conn_state, Envelope(root=response.to_entity()),
-            )
-            return
 
         data = envelope.root.get("data", {})
-        path = extract_handler_path(data.get("uri", ""))
-
-        if path == CONNECT_URI and not conn_state.is_connected:
-            await self._handle_connect(envelope, conn_state, writer)
-            return
-
-        if not conn_state.is_connected:
-            # V7 §4.2 bullet 3 / §5.2a — 401 `authentication_failed`. The HTTP
-            # half of the pair; see `_pre_establishment_refusal`. No cohort
-            # probe can reach this boundary (they all dial TCP), which is
-            # exactly why it shares the TCP one's refusal rather than its own.
-            request_id = data.get("request_id", "")
-            response = _pre_establishment_refusal(
-                request_id,
-                uri=data.get("uri", ""),
-                local_peer_id=self.peer_id,
-            )
-            await self._send_locked(
-                writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=envelope.name,
-            )
-            return
-
-        # Authenticated EXECUTE — await inline so the HTTP response carries
-        # the result. (TCP spawns this as a task for read-loop concurrency;
-        # HTTP is one-envelope-per-request so we keep it serial.)
-        await self._run_handler_task(envelope, conn_state, writer)
+        is_execute = envelope.root.get("type", "") == Execute.TYPE
+        request_id = data.get("request_id", "") if is_execute and isinstance(data, dict) else ""
+        response = ExecuteResponse.unsupported_operation(
+            request_id=request_id if isinstance(request_id, str) else "",
+            message=(
+                "live `http` carries no session and is fenced: no handshake "
+                "is defined for it (core §4.0, EXTENSION-NETWORK §6.5.2c). "
+                "Use TCP or WebSocket, or the http-poll fetch surface."
+            ),
+        )
+        # §3a: signed, like every other response. An EXECUTE's refusal names
+        # its request; anything else is §4.11's uncorrelated refusal.
+        await self._send_locked(
+            writer, conn_state, Envelope(root=response.to_entity()),
+            request_hash=envelope.name if is_execute else None,
+        )
 
     def _is_remote_uri(self, uri: str) -> bool:
         """Check if a URI targets a different peer.
@@ -3132,15 +3132,7 @@ class Peer:
                         status=502, code="bad_gateway",
                         error=f"Reentry execute failed: {re}",
                     )
-                result = response.result
-                error = None
-                if response.status >= 400 and isinstance(result, dict):
-                    error = result.get("message", result.get("error", ""))
-                return ExecuteResult(
-                    status=response.status,
-                    result=result if isinstance(result, dict) else None,
-                    error=error,
-                )
+                return _remote_execute_result(response)
             logger.warning(
                 "Remote execute to %s failed (no route): %s", peer_id[:16], e,
             )
@@ -3164,18 +3156,10 @@ class Peer:
                 deliver_token_entity=(result_delivery or {}).get("token"),
                 deliver_token_chain=(result_delivery or {}).get("chain"),
             )
-            result = response.result
-            error = None
-            if response.status >= 400 and isinstance(result, dict):
-                error = result.get("message", result.get("error", ""))
             # §5.4 adaptive suppression: a successful exchange counts as
             # liveness — keepalive pings are skipped while active.
             self._remote_pool.note_activity(peer_id)
-            return ExecuteResult(
-                status=response.status,
-                result=result if isinstance(result, dict) else None,
-                error=error,
-            )
+            return _remote_execute_result(response)
         except Exception as e:
             # Amendment 12 §A1: transport error on a connection believed
             # active — the §10-step-1 direct-dispatch seam. Evict the dead
@@ -4908,6 +4892,17 @@ class Peer:
     # are deleted, and the predicate goes with them rather than staying as a
     # named `False` nothing reads.
 
+    def _record_issuance(self, token: Any) -> bytes:
+        """Write the issuance record of a root this peer just signed (-K §5.1).
+
+        The one recorder every kernel mint site calls before the root leaves
+        the peer. Raises :class:`~entity_core.capability.issuance.IssuanceRecordError`
+        when the write does not land; the site then delivers nothing.
+        """
+        from entity_core.capability.issuance import record_issuance
+
+        return record_issuance(self.emit_pathway, token)
+
     def _capability_hash_is_revoked(self, link_hash: bytes) -> bool:
         """Does a marker or the bounded cache name ``link_hash``? (S-7, rev 9)
 
@@ -5490,6 +5485,9 @@ class Peer:
                     # defect, not a configuration.
                     now_ms=int(time.time() * 1000),
                     hash_is_revoked=self._capability_hash_is_revoked,
+                    # -K: reuse needs the record; a fresh mint writes it.
+                    holds_issuance_record=lambda h: holds_issuance_record(self.entity_tree, h),
+                    record_issuance=self._record_issuance,
                     # ⭐ **S-7 rev 10 — a stranger's authority expires, and a
                     # named key's lifetime is its policy entry's.** A lookup
                     # by key, never a reading of the grants assembled above:
@@ -5747,9 +5745,19 @@ class Peer:
                 response = ExecuteResponse.conflict(
                     request_id=request_id, message=str(e), code=code,
                 )
-            else:
+            elif status == 400:
                 response = ExecuteResponse.bad_request(
                     request_id=request_id, message=str(e), code=code,
+                )
+            else:
+                # ⛔ **Any other status the raise named is the status sent.**
+                # This arm answered everything that was not 401/409 as `400`,
+                # so `_mint_unrevoked`'s `403 capability_revoked` went out as
+                # `400 capability_revoked`, and -K's failed record write as
+                # `400 storage_error` where §3.3 says `500` (or `507`).
+                response = ExecuteResponse(
+                    request_id=request_id, status=Uint(status),
+                    result={"code": code, "message": str(e)},
                 )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
                 request_hash=request_hash,
@@ -6367,6 +6375,11 @@ class Peer:
             for entity_dict in envelope.included:
                 stored, _ = Entity.from_wire_dict(entity_dict)
                 self.content_store.put(stored)
+                # -K §5.1: the acceptor presents this root back to us, so it
+                # is recorded before it leaves. A failed write raises, the
+                # best-effort arm below logs it, and nothing is sent.
+                if stored.type == "system/capability/token":
+                    self._record_issuance(stored)
             async with conn.get_write_lock():
                 await send_envelope(conn.writer, envelope)
             logger.debug(
@@ -6756,6 +6769,7 @@ class Peer:
                 # seam is that the token it mints is valid on that clock.
                 now_ms=int(time.time() * 1000),
                 hash_is_revoked=self._capability_hash_is_revoked,
+                record_issuance=self._record_issuance,
             )
         except ConnectError as exc:
             response = ExecuteResponse(
@@ -7291,15 +7305,22 @@ class Peer:
         §1.4: *"The presented credential MUST be verified as follows, or it is
         forgeable."* Every check already existed; this composes them.
 
-        1. The chain's **ROOT** ``granter`` resolves to the **target peer's**
-           identity.
+        1. The chain's **ROOT** is a single-signature root whose ``granter``
+           resolves to the **target peer's** identity.
         2. The **leaf's** ``grantee`` resolves to the **local peer's**
            identity.
-        3. It is **valid** — chain-verified, unexpired, unrevoked.
-        4. Its own four dimensions authorize the request.
+        3. Its **chain** verifies: signatures, linkage, attenuation.
 
         A credential failing any of these relaxes nothing, and the handler's
         grant gates unrelaxed.
+
+        ⛔ **The sender does not judge what the credential covers** (core -I,
+        arch `-16-h` §4, relayed by go `-16-i` §1). Its own ``handlers``,
+        ``operations``, ``peers`` and ``resources``, its validity interval and
+        its revocation are the **target's** to decide on arrival. This arm
+        judged all of them, and refused the V4a pair (an unreadable ``peers``,
+        ``constraints: 7``) at the sender. The handler's own grant still
+        decides all four dimensions at the gate.
 
         .. rubric:: Root, not leaf — and the asymmetry with `grantee` is
            deliberate (0.8.2.18)
@@ -7315,10 +7336,6 @@ class Peer:
         what the chain verification below already enforces in the target's
         frame.
         """
-        from entity_core.capability.checking import (
-            check_handler_scope,
-            check_resource_scope,
-        )
         from entity_core.capability.delegation import (
             collect_authority_chain,
             verify_capability_chain,
@@ -7393,9 +7410,11 @@ class Peer:
         if peer_of(cap_data.get("grantee")) != self.peer_id:
             return False
 
-        # (3) valid: chain-verified in the TARGET's frame (the target is the
-        # root authority for a credential it minted), unexpired — which
-        # verify_capability_chain checks per level — and unrevoked.
+        # (3) the chain verifies in the TARGET's frame (the target is the root
+        # authority for a credential it minted): signatures, linkage and
+        # attenuation. `defer_validity` carries the expiry verdict out of the
+        # walk, and it is dropped here on purpose: under -I the target judges
+        # expiry on arrival, not the sender.
         # F159 (§5.2 `signature_verifies`, 0.8.3.29): EVERY signature over
         # the target by the named signer, not the first one found. This
         # bundle is assembled from a presented credential, so a party able
@@ -7411,6 +7430,11 @@ class Peer:
 
         chain_result = verify_capability_chain(
             capability, lookup, find_signatures_by_signer, target_peer,
+            defer_validity=True,
+            # -K §5.5: *"where root trust is relaxed, the record check goes
+            # with it."* The root is the TARGET's, and so is its record; the
+            # target checks it on arrival.
+            holds_issuance_record=None,
         )
         if not chain_result.valid:
             logger.debug(
@@ -7456,62 +7480,6 @@ class Peer:
                 "root that is not the target itself; it relaxes nothing "
                 "(§1.4, 0.8.2.19)",
             )
-            return False
-
-        # Revocation, on the same terms the wire path uses (F2: a peer that
-        # writes the marker on `revoke` and does not read it here fails open).
-        from entity_core.capability.revocation import (
-            DefaultRevocationContext,
-            is_revoked,
-        )
-
-        if is_revoked(
-            capability,
-            DefaultRevocationContext(
-                entity_tree=self.entity_tree,
-                content_store=self.content_store,
-                included=bundle,
-            ),
-        ):
-            logger.debug("[dispatch:outbound] presented capability is revoked")
-            return False
-
-        # (4) its own four dimensions authorize the request — evaluated in the
-        # **target's** frame, i.e. `local_peer_id = target_peer`.
-        #
-        # This is the second interpretive call in this function and it is
-        # forced rather than chosen. §5.2's Dimension 4 default for an absent
-        # `peers` field is `{include: [local_peer_id]}`, and a target-minted
-        # credential normally carries no `peers` field at all. Evaluated in
-        # OUR frame that default is `{include: [us]}` against a target of
-        # `them` — so the presented arm would refuse every credential it
-        # exists to accept, including the one `t1_2_concurrent_reentry`
-        # drives. Evaluated in the target's frame the default is
-        # `{include: [them]}` and it authorizes, which is also what happens
-        # when the credential arrives at the target and is checked there.
-        #
-        # That is the whole reasoning of the ruling restated as a frame: the
-        # question this arm asks is *would the target authorize this?*, and
-        # the target has already answered by minting it. It is the same frame
-        # check (3) verifies the chain in, so the two do not disagree about
-        # who the root authority is.
-        if not check_handler_scope(
-            cap_data, handler_path, operation, target_peer,
-            target_peer=target_peer,
-            # S-13 at the OUTBOUND gate too. This arm evaluates in the
-            # target's frame, and the declarations it reads are **this
-            # peer's** — which is the only set available and is stated as a
-            # limit rather than papered over: a target handler declaring a
-            # key we do not have is a key we cannot enforce either.
-            declared_constraint_keys=self._declared_constraint_keys(handler_path),
-        ):
-            return False
-        if resource_targets and not check_resource_scope(
-            cap_data, handler_path, operation, resource_targets,
-            None, target_peer,
-            granter_peer_id=target_peer,
-            target_peer=target_peer,
-        ):
             return False
 
         # Verified. The ONLY thing this buys is Dimension 4 at the gate — the
@@ -8551,6 +8519,10 @@ class Peer:
             local_peer_id=self.peer_id,
             revocation_ctx=revocation_ctx,
             local_identity_hash=self._get_local_identity_hash(),
+            # -K §5.5: a root this peer signed is honored only while it holds
+            # the root's issuance record. The issuer's frame, so the issuer's
+            # tree.
+            holds_issuance_record=lambda h: holds_issuance_record(self.entity_tree, h),
             # S-5's order is pinned and total (rev 7 G-1): **chain → scope →
             # validity → revocation.** Scope is checked below, so the chain's
             # validity and revocation verdicts come back deferred and are
@@ -9695,12 +9667,25 @@ class Peer:
                 durability=_honest(durability_field, status),
             )
         except Exception as e:
+            from entity_core.capability.issuance import IssuanceRecordError
+
             logger.exception("[dispatch] handler error: %s", e)
-            logger.debug("[dispatch] -> response status=500 code=internal_error")
-            response = ExecuteResponse.error(
-                request_id=request_id,
-                message=str(e),
-            )
+            if isinstance(e, IssuanceRecordError):
+                # -K §3.2 / §3.3: a mint whose issuance record did not land
+                # fails as the store failure it is — `500 storage_error` or
+                # `507 storage_full` — and delivers nothing, at whichever
+                # handler raised it. Never `internal_error`.
+                response = ExecuteResponse(
+                    request_id=request_id,
+                    status=Uint(e.status),
+                    result={"code": e.code, "message": str(e)},
+                )
+            else:
+                logger.debug("[dispatch] -> response status=500 code=internal_error")
+                response = ExecuteResponse.error(
+                    request_id=request_id,
+                    message=str(e),
+                )
             response.durability = _honest(durability_field, 500)
             # On the exception path `result` was never assigned. Skip
             # the envelope-include drain (an error response has no

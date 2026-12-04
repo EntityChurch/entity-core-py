@@ -146,9 +146,13 @@ class TestProfileResolver:
 
 
 class TestHttpServerSelfPublication:
-    """§6.5.1a D1: `Peer.start_http()` SHOULD self-publish own profile."""
+    """The live-http fence (arch `-16-h`, go `-16-i` §2): **no live `http`
+    profile is advertised**, because every POST to the live route answers
+    `501 unsupported_operation`. This class asserted D1's self-publication
+    of `primary-http` until the fence; the TCP and http-poll profiles are
+    untouched."""
 
-    def test_start_http_writes_own_http_profile(self):
+    def test_start_http_advertises_no_live_profile(self):
         import asyncio
 
         kp = Keypair.generate()
@@ -158,42 +162,13 @@ class TestHttpServerSelfPublication:
             server = await peer.start_http("127.0.0.1", 0)
             try:
                 self_path = f"system/peer/transport/{peer.peer_id_hex}/primary-http"
-                full_uri = peer.entity_tree.normalize_uri(self_path)
-                h = peer.entity_tree.get(full_uri)
-                assert h is not None
-                ent = peer.content_store.get(h)
-                assert ent.type == "system/peer/transport/http"
-                assert ent.data["transport_type"] == "http"
-                # URL was derived from bind (no base_url given).
-                assert ent.data["endpoint"]["url"].startswith("http://127.0.0.1:")
+                assert peer.entity_tree.get(peer.entity_tree.normalize_uri(self_path)) is None
             finally:
                 await server.stop()
 
         asyncio.run(run())
 
-    def test_start_http_with_base_url_advertises_public_url(self):
-        import asyncio
-
-        kp = Keypair.generate()
-        peer = PeerBuilder().with_keypair(kp).with_all_handlers().build()
-
-        async def run():
-            server = await peer.start_http(
-                "127.0.0.1", 0, base_url="https://public.example.com/entity"
-            )
-            try:
-                self_path = f"system/peer/transport/{peer.peer_id_hex}/primary-http"
-                ent = peer.content_store.get(
-                    peer.entity_tree.get(peer.entity_tree.normalize_uri(self_path))
-                )
-                assert ent.data["endpoint"]["url"] == "https://public.example.com/entity"
-            finally:
-                await server.stop()
-
-        asyncio.run(run())
-
-    def test_start_http_coexists_with_start_tcp(self):
-        """A peer MAY publish both tcp + http profiles (D1 multi-transport)."""
+    def test_start_http_beside_start_tcp_advertises_only_tcp(self):
         import asyncio
 
         kp = Keypair.generate()
@@ -206,7 +181,7 @@ class TestHttpServerSelfPublication:
                 tcp_path = f"system/peer/transport/{peer.peer_id_hex}/primary"
                 http_path = f"system/peer/transport/{peer.peer_id_hex}/primary-http"
                 assert peer.entity_tree.get(peer.entity_tree.normalize_uri(tcp_path)) is not None
-                assert peer.entity_tree.get(peer.entity_tree.normalize_uri(http_path)) is not None
+                assert peer.entity_tree.get(peer.entity_tree.normalize_uri(http_path)) is None
             finally:
                 await server.stop()
                 await peer.stop()

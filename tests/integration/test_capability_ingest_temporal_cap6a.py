@@ -154,7 +154,7 @@ def _present(peer, cap: dict, chain: list[dict]):
         keypair=peer.keypair, execute=execute,
         capability_dict=cap, capability_chain=chain,
     )
-    return verify_request_integrity(auth.to_envelope(), local_peer_id=peer.peer_id)
+    return verify_request_integrity(auth.to_envelope(), local_peer_id=peer.peer_id, holds_issuance_record=None)
 
 
 class TestTheTeethControl:

@@ -13,6 +13,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from entity_core.capability.issuance import issuance_record_path
 from entity_core.crypto.identity import Keypair
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
@@ -46,4 +47,8 @@ def local_signed_capability(
     cap_hash = ctx.content_store.put(cap)
     sig = create_signature_entity(kp, cap_hash, identity_hash)
     ctx.included[sig.compute_hash()] = sig
+    # -K §5.1: a root is honored only while its issuer holds its record, and
+    # the operation that signs one writes it. This fixture is that operation.
+    tree = ctx.entity_tree
+    tree.set(tree.normalize_uri(issuance_record_path(cap_hash)), cap_hash)
     return cap_hash, cap, kp

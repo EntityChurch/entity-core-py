@@ -193,6 +193,13 @@ class TestTheGateRunsOnTheGrantTheTargetDelivered:
         §5's sentence (*"or that sends a handler's dispatch by a path that
         never reaches the gate"*). **Connecting first is only correct if the
         gate still runs after it.**
+
+        ⚠ **Under core -I the refusal is B's, not A's** (go `-16-i` §1). B's
+        credential is rooted at B and names A, so A relaxes Dimension 4 on it
+        without judging what it covers, and B refuses on arrival. The row
+        holds only because A carries B's code back: before
+        ``_remote_execute_result`` a remote refusal arrived as
+        ``(403, None)``.
         """
         h = await _two_peers([])
         try:

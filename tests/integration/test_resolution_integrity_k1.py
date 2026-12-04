@@ -353,7 +353,7 @@ class TestThePositiveControl:
     async def test_a_genuine_request_verifies(self, peer):
         envelope, _ = await _authenticated_envelope(peer, peer.keypair)
         received = await _through_the_wire(envelope)
-        result = verify_request_integrity(received, local_peer_id=peer.peer_id)
+        result = verify_request_integrity(received, local_peer_id=peer.peer_id, holds_issuance_record=None)
         assert result.valid is True, result.error
 
 
@@ -455,7 +455,7 @@ class TestTheAuthorForgery:
             "an address, which §1.8 calls non-conformant outright"
         )
 
-        result = verify_request_integrity(received, local_peer_id=peer.peer_id)
+        result = verify_request_integrity(received, local_peer_id=peer.peer_id, holds_issuance_record=None)
         assert result.valid is False, (
             "the author forgery was ACCEPTED at the resolution layer — with "
             "the boundary bypassed the peer resolved the author through a "
@@ -493,7 +493,7 @@ class TestTheSignerMismatchControl:
             tampered.append(ent)
         result = verify_request_integrity(
             Envelope(root=received.root, included=tampered),
-            local_peer_id=peer.peer_id,
+            local_peer_id=peer.peer_id, holds_issuance_record=None,
         )
         assert result.valid is False
 

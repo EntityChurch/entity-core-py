@@ -123,7 +123,7 @@ def _sig_entity_index(envelope) -> int:
 @pytest.mark.asyncio
 async def test_valid_request_still_passes(peer) -> None:
     envelope = await _valid_envelope(peer, peer.keypair)
-    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id)
+    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id, holds_issuance_record=None)
     assert result.valid is True, result.error
 
 
@@ -136,7 +136,7 @@ async def test_author_not_in_included_is_authentication_failed(peer) -> None:
     envelope.included = [
         e for e in envelope.included if e.get("content_hash") != author_hash
     ]
-    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id)
+    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id, holds_issuance_record=None)
     assert result.valid is False
     assert result.error_code == "authentication_failed", result.error
 
@@ -146,7 +146,7 @@ async def test_no_signature_is_authentication_failed(peer) -> None:
     envelope = await _valid_envelope(peer, peer.keypair)
     idx = _sig_entity_index(envelope)
     del envelope.included[idx]
-    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id)
+    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id, holds_issuance_record=None)
     assert result.valid is False
     assert result.error_code == "authentication_failed", result.error
 
@@ -160,7 +160,7 @@ async def test_tampered_signature_is_authentication_failed(peer) -> None:
     raw[0] ^= 0xFF  # flip a byte → signature no longer verifies
     sig["data"]["signature"] = bytes(raw)
     envelope.included[idx] = sig
-    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id)
+    result = verify_request_integrity(envelope, local_peer_id=peer.peer_id, holds_issuance_record=None)
     assert result.valid is False
     assert result.error_code == "authentication_failed", result.error
 
@@ -211,7 +211,7 @@ async def test_a_grantee_that_is_not_the_author_is_403_without_resolution(
         capability_dict=cap_dict2, capability_chain=chain,
     )
     result = verify_request_integrity(
-        auth.to_envelope(), local_peer_id=peer.peer_id,
+        auth.to_envelope(), local_peer_id=peer.peer_id, holds_issuance_record=None,
     )
     assert result.valid is False
     assert result.error_code == "capability_denied", result.error
@@ -245,7 +245,7 @@ async def test_an_absent_or_malformed_grantee_is_still_401(peer) -> None:
             capability_dict=cap_dict2, capability_chain=chain,
         )
         result = verify_request_integrity(
-            auth.to_envelope(), local_peer_id=peer.peer_id,
+            auth.to_envelope(), local_peer_id=peer.peer_id, holds_issuance_record=None,
         )
         assert result.valid is False
         assert result.error_code == "unresolvable_grantee", (

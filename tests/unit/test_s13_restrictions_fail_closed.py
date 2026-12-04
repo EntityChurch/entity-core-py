@@ -109,7 +109,7 @@ def test_a_leaf_with_an_unknown_caveat_is_denied_by_the_chain_walk():
     # read confers nothing and there is nothing to verify about it. If the
     # signature step won, the error below would name the signature.
     result = verify_capability_chain(
-        leaf, resolvable.get, lambda _t, _s: [], LOCAL,
+        leaf, resolvable.get, lambda _t, _s: [], LOCAL, holds_issuance_record=None,
     )
     assert not result.valid
     assert "does not understand" in (result.error or ""), result.error

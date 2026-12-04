@@ -195,7 +195,7 @@ class TestTheRequestsOwnSignature:
 
     def _verify(self, kp: Keypair, envelope: Envelope):
         return verify_request_integrity(
-            envelope, now=1_700_000_000_000, local_peer_id=kp.peer_id,
+            envelope, now=1_700_000_000_000, local_peer_id=kp.peer_id, holds_issuance_record=None,
         )
 
     def test_control_an_honest_request_verifies(self):
@@ -325,7 +325,7 @@ class TestTheSingleSignerChainLink:
         ).to_dict(include_hash=True)
         included = [identity, cap, sig]
         lookup, find_sigs = _finders(included)
-        assert verify_capability_chain(cap, lookup, find_sigs, kp.peer_id).valid
+        assert verify_capability_chain(cap, lookup, find_sigs, kp.peer_id, holds_issuance_record=None).valid
 
     def test_a_strangers_signature_over_the_link_does_not_deny_it(self):
         kp, identity, ih = _peer()
@@ -342,7 +342,7 @@ class TestTheSingleSignerChainLink:
             sig,
         ]
         lookup, find_sigs = _finders(included)
-        result = verify_capability_chain(cap, lookup, find_sigs, kp.peer_id)
+        result = verify_capability_chain(cap, lookup, find_sigs, kp.peer_id, holds_issuance_record=None)
         assert result.valid, result.error
 
     def test_a_forged_signature_naming_the_granter_does_not_deny_it(self):
@@ -356,7 +356,7 @@ class TestTheSingleSignerChainLink:
             base = [identity, cap, sig]
             included = [*decoys, *base] if order == "first" else [*base, *decoys]
             lookup, find_sigs = _finders(included)
-            result = verify_capability_chain(cap, lookup, find_sigs, kp.peer_id)
+            result = verify_capability_chain(cap, lookup, find_sigs, kp.peer_id, holds_issuance_record=None)
             assert result.valid, (order, result.error)
 
     def test_fail_closed_decoys_alone_refuse_the_chain(self):
@@ -368,7 +368,7 @@ class TestTheSingleSignerChainLink:
             *_decoys(cap["content_hash"], ih),
         ]
         lookup, find_sigs = _finders(included)
-        assert not verify_capability_chain(cap, lookup, find_sigs, kp.peer_id).valid
+        assert not verify_capability_chain(cap, lookup, find_sigs, kp.peer_id, holds_issuance_record=None).valid
 
 
 class TestTheMultiSignatureConstituents:
@@ -404,7 +404,7 @@ class TestTheMultiSignatureConstituents:
         included = [*identities, cap, *sigs]
         lookup, find_sigs = _finders(included)
         assert verify_capability_chain(
-            cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh,
+            cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh, holds_issuance_record=None,
         ).valid
 
     def test_a_decoy_by_a_real_constituent_does_not_hold_the_count_down(self):
@@ -429,7 +429,7 @@ class TestTheMultiSignatureConstituents:
             included = [*decoys, *base] if order == "first" else [*base, *decoys]
             lookup, find_sigs = _finders(included)
             result = verify_capability_chain(
-                cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh,
+                cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh, holds_issuance_record=None,
             )
             assert result.valid, (order, result.error)
 
@@ -444,7 +444,7 @@ class TestTheMultiSignatureConstituents:
         ]
         lookup, find_sigs = _finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh,
+            cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh, holds_issuance_record=None,
         )
         assert not result.valid
         assert "threshold" in (result.error or "").lower(), result.error
@@ -471,7 +471,7 @@ class TestTheMultiSignatureConstituents:
         ]
         lookup, find_sigs = _finders(included)
         result = verify_capability_chain(
-            cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh,
+            cap, lookup, find_sigs, local.peer_id, local_identity_hash=lh, holds_issuance_record=None,
         )
         assert result.valid, result.error
 

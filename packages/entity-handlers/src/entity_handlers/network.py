@@ -741,6 +741,14 @@ class NetworkExtension(Extension):
         # async delivery-time re-validation can resolve them by hash.
         for ent in (token_entity, granter_identity, sig_entity):
             ctx.emit_pathway.put_content_only(ent)
+        # -K §5.1: a delivery presents this self-granted root back at this
+        # peer's inbox, so it is recorded before the subscribe sends it.
+        from entity_core.capability.issuance import IssuanceRecordError, record_issuance
+
+        try:
+            record_issuance(ctx.emit_pathway, token_entity)
+        except IssuanceRecordError as exc:
+            return error_response(exc.status, exc.code, str(exc))
 
         status_path = liveness.peer_status_path(remote_hash)
         # Self-authored dispatch: pin the author to the LOCAL peer.

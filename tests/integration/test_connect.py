@@ -438,7 +438,10 @@ async def test_authenticate_rejects_peer_id_pubkey_spoof():
     )
 
     with pytest.raises(ConnectError, match="identity_mismatch"):
-        handle_connect_authenticate(state, params, envelope, server_keypair, grants=[])
+        handle_connect_authenticate(
+            state, params, envelope, server_keypair, grants=[],
+            holds_issuance_record=lambda _h: False, record_issuance=lambda _t: None,
+        )
 
 
 @pytest.mark.asyncio
@@ -465,7 +468,8 @@ async def test_authenticate_accepts_bound_peer_id():
 
     # Honest, properly-bound handshake completes without an identity_mismatch.
     state, _resp, _env, _cap, _fresh = handle_connect_authenticate(
-        state, params, envelope, server_keypair, grants=[]
+        state, params, envelope, server_keypair, grants=[],
+        holds_issuance_record=lambda _h: False, record_issuance=lambda _t: None,
     )
     assert state.is_complete
 

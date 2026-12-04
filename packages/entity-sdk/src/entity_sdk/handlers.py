@@ -433,6 +433,16 @@ async def register_handler(
         )
         # The granter hash has to resolve at validation time.
         emit.content_store.put(identity_entity)
+        # -K §5.1: a handler's grant is presented at this seat, so it is a
+        # root the peer honors only while it holds its record. Written first
+        # and rolled back with the rest; a failed write registers nothing.
+        from entity_core.capability.issuance import (
+            issuance_record_path,
+            record_issuance,
+        )
+
+        record_issuance(emit, grant_entity, ctx)
+        written.append(issuance_record_path(grant_entity.compute_hash()))
         sig_rel = grant_signature_path(grant_entity.compute_hash())
         emit.emit(grant_rel, grant_entity, ctx)
         written.append(grant_rel)

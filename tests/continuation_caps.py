@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from entity_core.capability.issuance import issuance_record_path
 from entity_core.crypto.identity import Keypair
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
@@ -74,6 +75,14 @@ def put_signed_cap(
         tree.normalize_uri(invariant_signature_path(signer.peer_id, cap_hash)),
         store.put(sig),
     )
+    if parent is None:
+        # -K §5.1: a root is honored only while its issuer holds its record,
+        # and the operation that signs it writes one. A fixture that signs a
+        # root by hand stands in for that operation, so it writes the record
+        # too (go's `recordLocalRoots`). A record of a root this peer did not
+        # sign authorizes nothing, so recording a foreign root here changes
+        # no verdict.
+        tree.set(tree.normalize_uri(issuance_record_path(cap_hash)), cap_hash)
     return cap_hash
 
 

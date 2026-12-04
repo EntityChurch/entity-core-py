@@ -47,12 +47,47 @@ set's §7.1–§7.9** (R-1 through R-6, §9.2's scoping, §7.6's stored `configu
 single chain walk with §9.2 as step 4a, §7.8's `create_quorum` and §7.9's controller-cap index), and that repair set's
 **§7.10–§7.15**, ruled and built ahead of their fold (cuts F, G and H; §7.10 and §7.11 as amended after cut F, §7.12
 as amended after cut G), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
-DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
+DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's E-14 ruling, and three post-`0.8.3.33`
+proposals built ahead of their fold: **`-K`** DRAFT 1 (issuance records), **`-I`** DRAFT 1 (the sender checks only that
+the target minted a presented credential) and the live-`http` fence; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**Losing state never widens authority (`-K`), the sender stops judging the target's credential (`-I`), and live `http` is fenced:**
+
+- ⛔ **SECURITY (authority). A token revoked before a restart was honored after it.** This peer keeps its key and,
+  by default, holds its tree in memory, so a restart lost every revocation marker while every signature still
+  verified. Every root this peer signs is now recorded at `system/capability/issued/{hex(h)}` before it is delivered,
+  and root trust refuses a root with no record `403 capability_denied`. Recorded:
+  - the handshake and `renew` tokens (a held token is reused only while its record is held);
+  - the reciprocal grant;
+  - `capability:request` tokens;
+  - CONTINUATION's servicing `deliver_token`;
+  - ROLE-derived roots;
+  - IDENTITY's controller capabilities;
+  - the network extension's lifecycle `deliver_token`;
+  - handler grants.
+
+  A record that cannot be written fails the mint with `500 storage_error` (or `507 storage_full`), and nothing is
+  delivered. A record never un-revokes: a revoked root stays `capability_revoked`.
+- **BREAKING (in-process API).** `verify_capability_chain` and `verify_request_integrity` take a required
+  `holds_issuance_record` keyword; `None` relaxes the record check and is legal only where the chain is checked in
+  another peer's frame. `handle_connect_authenticate` and `handle_connect_renew` take the recorder too.
+- **`-I`.** On an outbound sub-dispatch, a credential the target minted for this peer relaxes the peer-scope check
+  when its chain verifies, its root is the target's and its leaf names this peer. Its own scope, expiry and
+  revocation are no longer judged at the sender; the target judges them.
+- **A remote peer's error code reached the caller of a sub-dispatch as `None`**, and its message as empty. Both are
+  now carried.
+- **BREAKING.** **The live `http` endpoint is fenced.** Every POST answers `501 unsupported_operation`, whatever its
+  operation, and no live `http` profile is advertised. Landed text defines no handshake for it. `http-poll` is
+  unchanged.
+- **A `tree:put` removal whose change cascade halted answered `200 {removed: true}`.** It now answers `207` with the
+  binding change kept, as a halted write does.
+- **A connection refusal with any status but 401 or 409 was sent as `400`**, including the handshake's `403
+  capability_revoked`. The status the refusal names is now the status sent.
 
 **Stabilizing on 0.8.3.33 — five landed-text defects:**
 

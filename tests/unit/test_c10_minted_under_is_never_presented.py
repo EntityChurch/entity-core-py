@@ -121,7 +121,7 @@ def test_the_same_grant_without_minted_under_verifies() -> None:
         lookup,
         find_signatures,
         kp.peer_id,
-        local_identity_hash=identity.compute_hash(),
+        local_identity_hash=identity.compute_hash(), holds_issuance_record=None,
     )
     assert result.valid, (
         f"the control grant does not verify ({result.error!r}), so the rows "
@@ -146,7 +146,7 @@ def test_a_stored_grant_presented_as_a_token_is_refused() -> None:
         lookup,
         find_signatures,
         kp.peer_id,
-        local_identity_hash=identity.compute_hash(),
+        local_identity_hash=identity.compute_hash(), holds_issuance_record=None,
     )
     assert not result.valid, (
         "a stored handler grant verified as a presented capability: the "
@@ -212,7 +212,7 @@ def test_an_ancestor_carrying_minted_under_is_refused() -> None:
         lookup,
         find_signatures,
         kp.peer_id,
-        local_identity_hash=identity.compute_hash(),
+        local_identity_hash=identity.compute_hash(), holds_issuance_record=None,
     )
     assert not result.valid, (
         "a chain whose ANCESTOR is a stored grant verified: the refusal "

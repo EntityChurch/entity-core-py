@@ -530,14 +530,17 @@ class TestThePresentedArm:
         )
 
     @pytest.mark.asyncio
-    async def test_a_capability_whose_own_dimensions_refuse_is_not_authority(
+    async def test_the_sender_does_not_judge_what_the_credential_covers(
         self, peer, target_peer_id,
     ):
-        """Verification 4: its own four dimensions authorize THIS request.
+        """Core -I: the sender checks that the target minted the credential,
+        and the target decides what it covers.
 
         The target minted a credential for this peer, correctly signed, that
-        authorizes `put` and not `get`. Presented authority is scoped
-        authority.
+        authorizes `put` and not `get`. It is still rooted at the target and
+        names this peer, so it relaxes Dimension 4 and the `get` is SENT: the
+        target refuses it on arrival if it does not cover it. This row asserted
+        `403` here until -I (go `-16-i` §1), which is the sender arm -I removes.
         """
         cap, chain = _target_minted_capability(
             peer, target_peer_id,
@@ -551,10 +554,9 @@ class TestThePresentedArm:
             dispatch_capability_entity=cap,
             dispatch_capability_chain=chain,
         )
-        assert result.status == 403, (
-            "a target-minted capability scoped to `put` authorized a `get` — "
-            "the presented arm is checking that a credential exists rather "
-            "than what it says"
+        assert result.status == 502, (
+            "a target-minted credential was judged on its own dimensions at "
+            f"the sender (status {result.status}); under -I the target decides"
         )
 
     @pytest.mark.asyncio
@@ -1038,3 +1040,84 @@ class TestTheStructureOfTheCheck:
 
         src = inspect.getsource(Peer._authorize_outbound_sub_dispatch)
         assert "if resource_targets and not check_resource_scope(" in src
+
+
+def _raw_target_minted(peer, data_overrides=None, raw_grants=None):
+    """A target-minted credential for this peer, built field by field, so a
+    row can carry a value `Grant.create` will not produce (an unreadable
+    `peers`, `constraints: 7`) or an expiry already past. Signed as the
+    target, so its chain verifies."""
+    from entity_core.protocol.entity import Entity
+
+    granter_identity = create_identity_entity(FOREIGN_KEYPAIR)
+    granter_hash = granter_identity.compute_hash()
+    data = {
+        "grants": raw_grants or [Grant.create(
+            handlers=["*"], operations=["*"], resources=["/*/*"],
+        ).to_dict()],
+        "granter": granter_hash,
+        "grantee": create_identity_entity(peer.keypair).compute_hash(),
+        "created_at": int(time.time() * 1000) - 60_000,
+    }
+    data.update(data_overrides or {})
+    cap = Entity(type="system/capability/token", data=data)
+    signature = create_signature_entity(
+        FOREIGN_KEYPAIR, cap.compute_hash(), granter_hash,
+    )
+    return cap.to_dict(), [granter_identity.to_dict(), signature.to_dict()]
+
+
+class TestTheSenderDoesNotJudgeTheTargetsCredential:
+    """Core -I (arch `-16-h` §4, relayed by go `-16-i` §1): on an outbound
+    sub-dispatch the sender keeps the root, grantee and chain checks, and
+    MUST NOT refuse on the credential's own dimensions, its expiry or its
+    revocation. Each row is a credential that verification 3 or 4 refused
+    here before -I, and each now asserts `502`: the request was sent."""
+
+    async def _sent(self, peer, target_peer_id, cap, chain):
+        result = await _dispatch(
+            peer, target_peer_id, _default_scope_capability(),
+            dispatch_capability_entity=cap,
+            dispatch_capability_chain=chain,
+        )
+        assert result.status == 502, (
+            f"the sender judged a target-minted credential (status "
+            f"{result.status}); under -I the target decides"
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_expired_credential_is_sent(self, peer, target_peer_id):
+        now = int(time.time() * 1000)
+        cap, chain = _raw_target_minted(
+            peer, {"created_at": now - 120_000, "expires_at": now - 60_000},
+        )
+        await self._sent(peer, target_peer_id, cap, chain)
+
+    @pytest.mark.asyncio
+    async def test_a_credential_revoked_here_is_sent(self, peer, target_peer_id):
+        from entity_core.capability.revocation import write_revocation_marker
+        from entity_core.storage.emit import EmitContext
+        from entity_core.utils.ecf import normalize_hash
+
+        cap, chain = _raw_target_minted(peer)
+        write_revocation_marker(
+            peer.emit_pathway, bytes(normalize_hash(cap["content_hash"])),
+            emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
+        )
+        await self._sent(peer, target_peer_id, cap, chain)
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_peers_value_is_sent(self, peer, target_peer_id):
+        """go's `origination.dispatch_outbound_target_minted_unreadable_peers_is_sent`."""
+        grant = Grant.create(handlers=["*"], operations=["*"], resources=["/*/*"]).to_dict()
+        grant["peers"] = 7
+        cap, chain = _raw_target_minted(peer, raw_grants=[grant])
+        await self._sent(peer, target_peer_id, cap, chain)
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_constraints_value_is_sent(self, peer, target_peer_id):
+        """go's `origination.dispatch_outbound_target_minted_unreadable_constraints_is_sent`."""
+        grant = Grant.create(handlers=["*"], operations=["*"], resources=["/*/*"]).to_dict()
+        grant["constraints"] = 7
+        cap, chain = _raw_target_minted(peer, raw_grants=[grant])
+        await self._sent(peer, target_peer_id, cap, chain)

@@ -34,6 +34,7 @@ import time
 
 import pytest
 
+from entity_core.capability.issuance import issuance_record_path
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
@@ -112,6 +113,11 @@ def _build(peer, provided_resources: list[str]):
             invariant_signature_path(peer.peer_id, cap_hash),
         ),
         sig_hash,
+    )
+    # -K §5.1: a hand-signed local root carries the record its minting
+    # operation would have written.
+    peer.entity_tree.set(
+        peer.entity_tree.normalize_uri(issuance_record_path(cap_hash)), cap_hash,
     )
     res_hash = store.put(Entity(
         type="system/protocol/resource-target", data={"targets": [TARGET]},

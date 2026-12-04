@@ -103,7 +103,7 @@ async def test_verify_request_passes_without_revocation_ctx(peer) -> None:
     """Sanity baseline: with no revocation_ctx, verify still passes."""
     envelope, _ = await _mint_and_authenticate(peer, peer.keypair)
     result = verify_request_integrity(
-        envelope, local_peer_id=peer.peer_id, revocation_ctx=None,
+        envelope, local_peer_id=peer.peer_id, revocation_ctx=None, holds_issuance_record=None,
     )
     assert result.valid is True, result.error
 
@@ -149,7 +149,7 @@ async def test_there_is_no_opt_out_from_the_revocation_check(peer) -> None:
                   if isinstance(ent.get("content_hash"), bytes)},
     )
     result = verify_request_integrity(
-        envelope, local_peer_id=peer.peer_id, revocation_ctx=rev_ctx,
+        envelope, local_peer_id=peer.peer_id, revocation_ctx=rev_ctx, holds_issuance_record=None,
     )
     assert result.valid is False, "every peer checks every link (S-7)"
     assert result.error_code == "revoked", result.error_code
@@ -175,7 +175,7 @@ async def test_verify_request_rejects_revoked_cap(peer) -> None:
                   if isinstance(ent.get("content_hash"), bytes)},
     )
     result = verify_request_integrity(
-        envelope, local_peer_id=peer.peer_id, revocation_ctx=rev_ctx,
+        envelope, local_peer_id=peer.peer_id, revocation_ctx=rev_ctx, holds_issuance_record=None,
     )
     assert result.valid is False, "expected revoked cap to be rejected"
     assert result.error_code == "revoked", result.error_code
