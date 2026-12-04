@@ -587,6 +587,12 @@ class TestARecoveredTargetHoldsNothing:
         retired cert MUST leave `enumerate_live_*`, and nothing here read a
         retirement or a recovery when enumerating, so `:configure` **minted the
         cap again** after `process_attestation` had revoked it.
+
+        ⚠ **The recovery is processed first, and that is what ends C's cap**
+        (repair set §7.11 rule 2). This row used to configure straight after
+        binding it, and passed on configure's reconcile — which §7.9 rule 3
+        rules out: a configure withdraws nothing already granted. The second
+        configure is still the point of the row: it must not mint C again.
         """
         from entity_handlers.identity import (
             _local_peer_to_controller_cap_path,
@@ -597,6 +603,7 @@ class TestARecoveredTargetHoldsNothing:
             q_kp, q_h, q, c_kp, c, old, c2_kp, c2, recovery,
         ) = self._recovered(ctx, seed=16_211)
 
+        assert process(ctx, recovery)["status"] == 200
         assert configure(ctx, q)["status"] == 200
         tree = ctx.pathway.entity_tree
         assert tree.get(

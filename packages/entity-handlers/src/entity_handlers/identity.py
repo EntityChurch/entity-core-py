@@ -64,6 +64,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext, EmitPathway
 from entity_handlers._chain_proof import (
+    Effect,
     effect_at,
     keep_callers_chain,
     release_chain_proof,
@@ -551,20 +552,6 @@ def lookup_target_cert(
     if target_hash is None:
         return None
     return ctx.emit_pathway.content_store.get(target_hash)
-
-
-def _is_top_level_controller_cert(att: Entity, ctx: HandlerContext) -> bool:
-    """An identity-cert with function=controller whose `attesting` is a
-    `system/quorum` entity in the local tree."""
-    props = att.data.get("properties") or {}
-    if props.get("kind") != KIND_IDENTITY_CERT:
-        return False
-    if props.get("function") != FUNCTION_CONTROLLER:
-        return False
-    attesting = _normalize_hash(att.data.get("attesting"))
-    if attesting is None:
-        return False
-    return is_quorum_id(attesting, ctx)
 
 
 def identity_confers_function(
@@ -2076,23 +2063,39 @@ def _refused_by_op_confinement(att: Entity, ctx: HandlerContext) -> bool:
     )
 
 
-def _is_bound_under_public(att: Entity, ctx: HandlerContext) -> bool:
-    """Whether ``att``'s own tier is `system/identity/public/`.
+def _is_bound_under_public(
+    att: Entity, ctx: HandlerContext, *, _visited: frozenset[bytes] = frozenset(),
+) -> bool:
+    """IDENTITY 3.13 `identity_is_under_public`: whether step 4a places ``att``
+    under `public/`.
 
-    ⚠ **The tree first, then the declared mode** — the same order
-    :func:`_is_handle_bearing` reads item 60 in, and for the same reason: the
-    path is what a reader can see, and a statement bound nowhere has only its
-    own fields to go on. A lifecycle event's tier is its target's (item 60),
-    which :func:`canonical_storage_path` already resolves.
+    Its **tier path** decides: bound at `public/cert/{hex(h)}` → yes, at
+    `internal/cert/{hex(h)}` → no. A binding at any other path does not place
+    it. A statement at neither tier path is placed by its target if it is a
+    lifecycle event, else by its own `mode`.
+
+    ⛔ **This returned on the first binding it found, anywhere** (go
+    `-09-k` §2, F-4). A `mode: public` cert of a confined key, bound only
+    outside `system/identity/`, read as not under `public/`, and step 4a let
+    it — and the cert below it — verify here alone. A first-binding reading
+    also answers by iteration order for a statement bound twice.
     """
     tree = ctx.emit_pathway.entity_tree
     h = att.compute_hash()
-    for uri, bound in tree.all_bindings():
-        if bound != h:
-            continue
-        return _bare_path(ctx, uri).startswith(PUBLIC_ROOT + "/")
-    path = canonical_storage_path(att, ctx)
-    return isinstance(path, str) and path.startswith(PUBLIC_ROOT + "/")
+    seg = encode_hash_segment(h)
+    if tree.get(tree.normalize_uri(f"{PUBLIC_ROOT}/{CERT_SEGMENT}/{seg}")) == h:
+        return True
+    if tree.get(tree.normalize_uri(f"{INTERNAL_ROOT}/{CERT_SEGMENT}/{seg}")) == h:
+        return False
+    props = att.data.get("properties") or {}
+    if props.get("kind") in IDENTITY_LIFECYCLE_KINDS:
+        if h in _visited:
+            return False
+        target = lookup_target_cert(att, ctx)
+        return target is not None and _is_bound_under_public(
+            target, ctx, _visited=_visited | {h},
+        )
+    return props.get("mode") == MODE_PUBLIC
 
 
 # ---------------------------------------------------------------------------
@@ -2354,6 +2357,35 @@ def _peer_config_expiry(config: Entity) -> int | None:
     return None
 
 
+def _controller_cap_expiry(
+    record: int | None, live_certs: list[Entity], key: bytes,
+) -> int | None:
+    """Repair set §7.10: a controller cap ends no later than its record and no
+    later than the certs it was issued for.
+
+    One cap stands for every live statement conferring `controller` on ``key``
+    (phase 4's de-duplication), so the **latest** of their `expires_at` bounds
+    it, and a statement with none imposes none. ``None`` is no bound.
+
+    ⛔ **The cap took its `expires_at` from the record only** (go `-09-k` §3,
+    F-1). A cap minted as the peer's own act has none, so it stayed
+    presentable after the identity's own statement of when the key's
+    authority ends — the one end of a controller's three that never reached
+    its cap.
+    """
+    cert: int | None = None
+    for c in live_certs:
+        if _normalize_hash(c.data.get("attested")) != key:
+            continue
+        expires_at = c.data.get("expires_at")
+        if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+            return record
+        cert = expires_at if cert is None else max(cert, expires_at)
+    if cert is None or (record is not None and record <= cert):
+        return record
+    return cert
+
+
 def _load_peer_config(ctx: HandlerContext) -> Entity | None:
     full = ctx.emit_pathway.entity_tree.normalize_uri(PEER_CONFIG_PATH)
     h = ctx.emit_pathway.entity_tree.get(full)
@@ -2437,11 +2469,25 @@ def _issue_local_peer_to_controller_cap(
     *,
     operation: str = _OP_CONFIGURE,
     expires_at: int | None = None,
+    link: bytes | None = None,
 ) -> bytes:
     """Issue a V7 cap from this peer to the top-level controller.
 
     Repair set §7.6 rule 2: this peer's grant, so **no `parent` and no
     `minted_under`**, and `expires_at` no later than `peer_config`'s.
+    ``link`` is the record's `minted_under`; the cap is indexed under it
+    (§7.9 rule 1), or under `own` for the peer's own act.
+
+    ⛔ **§7.9 rule 4, and the case it does not name.** `created_at` is the mint
+    time, so a re-mint is new bytes — **except inside one millisecond**, where
+    the same terms reproduce the same cap. Measured here before cut E (row
+    `TestR79Lockout`): a marked cap was re-minted byte-identical, and the
+    controller was locked out exactly as go's `created_at: 0` locked it out.
+    And two records with the same terms in one millisecond minted **one** cap
+    under two links (`TestR79OverRevocation`, go `-09-g` §3), which either
+    link's revocation ends for both. So a mint that would reproduce a cap this
+    peer has marked, or one indexed under another link, takes a later
+    `created_at`.
     """
     if ctx.keypair is None:
         raise RuntimeError(
@@ -2449,23 +2495,53 @@ def _issue_local_peer_to_controller_cap(
         )
     granter_identity = create_identity_entity(ctx.keypair)
     granter_hash = granter_identity.compute_hash()
-    cap_data: dict[str, Any] = {
-        "grants": grants,
-        "granter": granter_hash,
-        "grantee": controller_hash,
-        "created_at": int(time.time() * 1000),
+    tree = ctx.emit_pathway.entity_tree
+    granted = _list_granted_caps(ctx.emit_pathway)
+    terms: dict[str, Any] = {
+        "grants": grants, "granter": granter_hash, "grantee": controller_hash,
     }
     if expires_at is not None:
-        cap_data["expires_at"] = expires_at
-    cap_entity = Entity(type="system/capability/token", data=cap_data)
-    cap_hash = cap_entity.compute_hash()
+        terms["expires_at"] = expires_at
+    # ⚠ **The same grant under the same link is the cap already granted** (go's
+    # reading, offered in `-09-g` §2). Without this every repeat of one
+    # configure — the startup ceremony's own act above all, which no link or
+    # expiry ever ends — leaves one more live cap in the index.
+    for g in granted:
+        same = {k: v for k, v in g.cap.data.items() if k != "created_at"}
+        if g.link == link and same == terms and not marker_exists(tree, g.cap_hash):
+            ctx.emit_pathway.emit(
+                _local_peer_to_controller_cap_path(controller_hash), g.cap,
+                EmitContext.from_handler_grant(ctx, operation),
+            )
+            return g.cap_hash
+    granted_under = {g.cap_hash: g.link for g in granted}
+    created_at = int(time.time() * 1000)
+    while True:
+        cap_data: dict[str, Any] = {
+            "grants": grants,
+            "granter": granter_hash,
+            "grantee": controller_hash,
+            "created_at": created_at,
+        }
+        if expires_at is not None:
+            cap_data["expires_at"] = expires_at
+        cap_entity = Entity(type="system/capability/token", data=cap_data)
+        cap_hash = cap_entity.compute_hash()
+        another_link = (
+            cap_hash in granted_under and granted_under[cap_hash] != link
+        )
+        if not another_link and not marker_exists(tree, cap_hash):
+            break
+        created_at += 1
     signature_entity = create_signature_entity(
         ctx.keypair, cap_hash, granter_hash,
     )
-    return _emit_signed_cap(
+    emitted = _emit_signed_cap(
         ctx, cap_entity, granter_identity, signature_entity,
         _local_peer_to_controller_cap_path(controller_hash), operation,
     )
+    _index_granted_cap(ctx, cap_entity, link, operation)
+    return emitted
 
 
 def _revoke_local_peer_to_controller_cap(
@@ -2524,6 +2600,142 @@ def _revoke_local_peer_to_controller_cap(
 _PEER_TO_CONTROLLER_PREFIX = (
     "system/capability/grants/identity/peer-to-controller/"
 )
+
+# ---------------------------------------------------------------------------
+# The controller caps this peer granted — repair set §7.9 (cut E, E-2)
+# ---------------------------------------------------------------------------
+#
+# ⛔ **A slot is where a controller's cap is bound, not the index of what this
+# peer granted** (§7.9 rule 1). A later mint for the same controller binds over
+# the earlier cap and does not revoke it (markers are the only revocation
+# authority, core §5.1), so every cascade that walked `peer-to-controller/*`
+# reached the last cap in each slot and no other. py measured the escape
+# (`A-PY-09a-1`): a replaced record's cap outlived its caller's revoked token.
+#
+# The index is go's layout, so a reader of either tree finds the same thing:
+#
+#     system/identity/granted-controller-caps/{link_hex}/{cap_hex}  → the cap
+#     system/identity/granted-controller-caps/own/{cap_hex}         → the cap
+#
+# `{link_hex}` is the `minted_under` of the record the cap was minted from
+# (§7.6 rule 1); `own` holds a cap minted from the peer's own act, which no
+# link ends. The cap names its grantee. A marked entry leaves the index
+# (*"granted and not marked"*).
+
+GRANTED_CONTROLLER_CAPS_PREFIX = "system/identity/granted-controller-caps"
+_GRANTED_OWN = "own"
+#: The retention an index entry holds on its link's chain. ⚠ Replacing
+#: `peer_config` ends the replaced record's retention (core C item 3c), and a
+#: link that cannot be read is revoked (core §5.5) — so an entry that did not
+#: hold its own link would, at any collecting peer, end the cap it names for a
+#: revocation that never happened.
+_GRANTED_EFFECT_KIND = "identity-granted-controller-cap"
+
+
+@dataclass(frozen=True)
+class _GrantedCap:
+    path: str
+    link: bytes | None
+    cap_hash: bytes
+    cap: Entity
+
+
+def _granted_cap_path(link: bytes | None, cap_hash: bytes) -> str:
+    seg = encode_hash_segment(link) if link else _GRANTED_OWN
+    return f"{GRANTED_CONTROLLER_CAPS_PREFIX}/{seg}/{encode_hash_segment(cap_hash)}"
+
+
+def _list_granted_caps(pathway: EmitPathway) -> list[_GrantedCap]:
+    """Rule 1's index, read from the tree."""
+    tree, store = pathway.entity_tree, pathway.content_store
+    full = tree.normalize_uri(GRANTED_CONTROLLER_CAPS_PREFIX) + "/"
+    out: list[_GrantedCap] = []
+    for uri in tree.list_prefix(GRANTED_CONTROLLER_CAPS_PREFIX):
+        if not uri.startswith(full):
+            continue
+        rest = uri[len(full):]
+        seg, _, leaf = rest.partition("/")
+        if not leaf or "/" in leaf:
+            continue
+        link: bytes | None = None
+        if seg != _GRANTED_OWN:
+            try:
+                link = bytes.fromhex(seg)
+            except ValueError:
+                continue
+        cap_hash = tree.get(uri)
+        cap = store.get(cap_hash) if cap_hash is not None else None
+        if cap is None or cap.type != "system/capability/token":
+            continue
+        out.append(_GrantedCap(
+            path=f"{GRANTED_CONTROLLER_CAPS_PREFIX}/{rest}",
+            link=link, cap_hash=cap_hash, cap=cap,
+        ))
+    return out
+
+
+def _index_granted_cap(
+    ctx: HandlerContext, cap_entity: Entity, link: bytes | None, operation: str,
+) -> None:
+    """Name the cap in the index, and hold its link's chain for the entry."""
+    pathway = ctx.emit_pathway
+    path = _granted_cap_path(link, cap_entity.compute_hash())
+    pathway.emit(path, cap_entity, EmitContext.from_handler_grant(ctx, operation))
+    if not link:
+        return
+    effect = effect_at(ctx, _GRANTED_EFFECT_KIND, path)
+    retain_while_bound(ctx, _GRANTED_EFFECT_KIND)
+    if ctx.caller_capability_hash and bytes(ctx.caller_capability_hash) == link:
+        # The configure that minted it: the caller's chain is still only in
+        # this request's `included`, so it is kept from there — and BEFORE
+        # anything in this request can write a marker, because a link the
+        # store cannot read is a dead link to the cascade.
+        keep_callers_chain(ctx, effect)
+        return
+    # An arrival mint under the bound record: the record's own retention
+    # already put the chain in the store.
+    store, hashes, h = pathway.content_store, [], link
+    while isinstance(h, (bytes, bytearray)) and h and bytes(h) not in hashes:
+        ent = store.get(bytes(h))
+        if ent is None:
+            break
+        hashes.append(bytes(h))
+        h = (ent.data or {}).get("parent")
+    pathway.retentions.retain_all(hashes, effect)
+
+
+def _mark_granted(
+    pathway: EmitPathway,
+    emit_ctx: EmitContext,
+    revoked_by: bytes,
+    select: Callable[[_GrantedCap], bool],
+) -> list[bytes]:
+    """Mark every indexed cap ``select`` picks, and unindex it.
+
+    An entry already marked — by an earlier pass, or by any other road — is
+    unindexed and not counted, so a caller looping on *"marked anything?"*
+    reaches its fixed point. **Markers only**: the slot binding and the
+    signature stay (S-7, S-10).
+    """
+    tree = pathway.entity_tree
+    marked: list[bytes] = []
+    for g in _list_granted_caps(pathway):
+        if not marker_exists(tree, g.cap_hash):
+            if not select(g):
+                continue
+            write_revocation_marker(
+                pathway, g.cap_hash,
+                emit_ctx=emit_ctx,
+                revoked_at=_now_ms(),
+                content_store=pathway.content_store,
+                revoked_by=revoked_by,
+            )
+            marked.append(g.cap_hash)
+        pathway.delete(g.path, emit_ctx)
+        pathway.retentions.release(
+            Effect(_GRANTED_EFFECT_KIND, tree.normalize_uri(g.path)),
+        )
+    return marked
 
 
 def _cascade_revoke_caps_for_grantee(
@@ -2600,6 +2812,14 @@ def _cascade_revoke_caps_for_grantee(
         except Exception as e:
             errors.append(e)
 
+    # ⛔ **§7.9 rule 2: the slot walk above reaches the last cap minted for
+    # the grantee and no other.** A cap a replaced record minted was bound
+    # over, never marked, and outlived its controller's revocation.
+    try:
+        unbound.extend(_mark_granted_to(ctx, grantee_hash, operation))
+    except Exception as e:
+        errors.append(e)
+
     # Partial-failure tombstone: a recovery_signal event so the controller
     # knows the cascade left orphaned cap state.
     if errors:
@@ -2621,88 +2841,90 @@ def _cascade_revoke_caps_for_grantee(
     return unbound, errors
 
 
+def _mark_granted_to(
+    ctx: HandlerContext, grantee_hash: bytes, operation: str,
+) -> list[bytes]:
+    """§7.9 rule 2, §6.4's half: every indexed cap granted to ``grantee``,
+    bound or not. A marker written here re-enters item 4's cascade, so a
+    record minted under one of these caps ends with it."""
+    return _mark_granted(
+        ctx.emit_pathway,
+        EmitContext.from_handler_grant(ctx, operation),
+        _this_peer_hash(ctx),
+        lambda g: _normalize_hash(g.cap.data.get("grantee")) == grantee_hash,
+    )
+
+
 _OP_PEER_CONFIG_LINK_CASCADE = "peer_config_link_cascade"
 
 
 def _cascade_peer_config_link(
     pathway: EmitPathway, keypair: Any, local_peer_id: str,
 ) -> list[bytes]:
-    """Repair set §7.6 item 4, ruled 2026-11-09 `[MUST]` (cut D item D-4).
+    """Repair set §7.6 item 4 as §7.9 rule 2 restates it `[MUST]` (cut E).
 
-    > *"when `peer_config`'s `minted_under` is revoked, the controller caps
-    > minted from that record are revoked with it, by §6.4's cascade."*
+    > *"§7.6 item 4 marks every named cap minted under a link that no longer
+    > holds: expired, revoked, or below a revoked link. It does so **whichever
+    > record is bound now**."*
 
-    A caller with no `expires_at` gives the record none and its caps none
-    (core §6.2 rule 2), so time cannot bound them and revocation must. The
-    presented chain is rooted at this peer, so every marker that ends the
-    link binds here. Expiry needs no cascade: each cap expires no later than
-    the record (rule 2).
+    ⛔ **Cut D built this against the current record**, and matched a cap to
+    it by field. A cap a replaced record minted was therefore never reached:
+    caller 1 configures (K1), caller 2 configures (K1′, bound over K1),
+    caller 1's token is revoked — the current record's link is live, and K1
+    stays presentable for ever when caller 1's token has no `expires_at`.
 
-    Runs on any revocation marker bound in this peer's namespace, and acts
-    only once the record's link no longer holds — the reader §7.6 rule 3 uses
-    (:func:`_peer_config_mints`), so a revoked *ancestor* of the caller's
-    token ends it too. A record the peer wrote as its own act has no link and
-    is never cascaded.
+    The index (rule 1) names each cap with its link, so the question per entry
+    is only *"does that link hold?"*, read by the predicate §7.6 rule 3 uses
+    (:func:`~entity_core.capability.record_lifetime.policy_entry_is_live`). A
+    cap the peer minted as its own act has no link and is never reached here.
 
-    ⚠ **A cap is the record's when this peer granted it with the record's
-    `controller_grants` and `expires_at`.** go recomputes the cap's bytes,
-    which works there because go's caps carry `created_at: 0`; ours carry the
-    mint time, so the fields are compared instead. One consequence differs:
-    go's *"a revoked cap cannot be re-minted"* does not arise here, because a
-    later mint is different bytes.
-
-    **Markers only**, as go: the binding and the signature stay (S-7: a
-    marker is the revocation, S-10: a verified binding is not displaced). A
-    cap already marked is skipped, so the markers this writes re-enter the
-    hook and change nothing. Returns the caps it revoked.
+    ⭐ **A fixed point, not one pass.** A marker this writes is a revocation in
+    this namespace, so it can end another entry's link: a controller that
+    configures presenting its own cap K1 has a record minted under K1, and
+    K1's marker must end that record's cap too (§7.9's self-rooted shape). The
+    hook re-enters on each marker; the guard keeps it from recursing and the
+    loop here reaches the same set. Returns the caps it marked.
     """
-    tree, store = pathway.entity_tree, pathway.content_store
-    full = tree.normalize_uri(PEER_CONFIG_PATH)
-    h = tree.get(full)
-    config = store.get(h) if h is not None else None
-    if config is None or config.type != PEER_CONFIG_TYPE:
-        return []
-    if not config.data.get("minted_under"):
+    if getattr(pathway, _LINK_CASCADE_RUNNING, False):
         return []
     from entity_core.capability.record_lifetime import policy_entry_is_live
 
-    if policy_entry_is_live(config.data, tree, store):
-        return []
-    grants = config.data.get("controller_grants")
-    expiry = _peer_config_expiry(config)
+    tree, store = pathway.entity_tree, pathway.content_store
     me = create_identity_entity(keypair).compute_hash()
-    full_prefix = tree.normalize_uri(_PEER_TO_CONTROLLER_PREFIX)
     emit_ctx = EmitContext.handler(
         author=local_peer_id,
         handler_pattern=IDENTITY_HANDLER_PATTERN,
         operation=_OP_PEER_CONFIG_LINK_CASCADE,
     )
-    revoked: list[bytes] = []
-    for uri in tree.list_prefix(_PEER_TO_CONTROLLER_PREFIX):
-        if "/" in uri[len(full_prefix):]:
-            continue  # a legacy signature sibling
-        cap_hash = tree.get(uri)
-        cap = store.get(cap_hash) if cap_hash is not None else None
-        if cap is None or cap.type != "system/capability/token":
-            continue
-        if _normalize_hash(cap.data.get("granter")) != me:
-            continue
-        if cap.data.get("grants") != grants:
-            continue
-        cap_expiry = cap.data.get("expires_at")
-        if (cap_expiry if isinstance(cap_expiry, int) else None) != expiry:
-            continue
-        if marker_exists(tree, cap_hash):
-            continue
-        write_revocation_marker(
-            pathway, cap_hash,
-            emit_ctx=emit_ctx,
-            revoked_at=_now_ms(),
-            content_store=store,
-            revoked_by=me,
-        )
-        revoked.append(cap_hash)
-    return revoked
+    setattr(pathway, _LINK_CASCADE_RUNNING, True)
+    try:
+        revoked: list[bytes] = []
+        def _link_ended(g: _GrantedCap, dead: dict[bytes, bool]) -> bool:
+            if g.link is None:
+                return False
+            if g.link not in dead:
+                dead[g.link] = not policy_entry_is_live(
+                    {"minted_under": g.link}, tree, store,
+                )
+            return dead[g.link]
+
+        while True:
+            # One verdict per link per pass: a marker this pass writes can end
+            # a link, and the next pass reads it.
+            dead: dict[bytes, bool] = {}
+            marked = _mark_granted(
+                pathway, emit_ctx, me, lambda g, d=dead: _link_ended(g, d),
+            )
+            if not marked:
+                return revoked
+            revoked.extend(marked)
+    finally:
+        setattr(pathway, _LINK_CASCADE_RUNNING, False)
+
+
+#: Set on the pathway while item 4's cascade runs, so a marker it writes does
+#: not recurse into it through the hook (two peers in one process: two flags).
+_LINK_CASCADE_RUNNING = "_identity_link_cascade_running"
 
 
 class _PeerConfigLinkWatcher:
@@ -2759,46 +2981,6 @@ class IdentityExtension(Extension):
     def shutdown(self) -> None:
         if self._pathway is not None and self._link_watcher is not None:
             self._pathway._remove_internal_hook(self._link_watcher)
-
-
-def _reconcile_stale_peer_to_controller_caps(
-    ctx: HandlerContext, live_controller_hashes: set[bytes],
-) -> list[bytes]:
-    """Per IDENTITY §6 + P-10 (cross-impl supersede semantics): walk the
-    `peer-to-controller/{controller_hex}` subtree and revoke any cap
-    whose grantee is no longer a live controller. Returns the list of
-    controller hashes whose caps were revoked.
-
-    This is the centralized cleanup that runs during `:configure` to
-    keep peer-state consistent with current cert chains (rotation,
-    retirement, revocation).
-    """
-    pathway = ctx.emit_pathway
-    full_prefix = pathway.entity_tree.normalize_uri(_PEER_TO_CONTROLLER_PREFIX)
-    bound_uris = pathway.entity_tree.list_prefix(_PEER_TO_CONTROLLER_PREFIX)
-    revoked: list[bytes] = []
-    seen_controllers: set[bytes] = set()
-    for full_uri in bound_uris:
-        # Each cap lives at `.../peer-to-controller/{hex}`; its signature
-        # at `.../peer-to-controller/{hex}/signature`. Skip signature URIs
-        # (they get cleaned up alongside the cap by the revoker).
-        rest = full_uri[len(full_prefix):]
-        if "/" in rest:
-            continue  # sub-path (e.g., signature) — handled by revoker
-        try:
-            controller_hash = bytes.fromhex(rest)
-        except ValueError:
-            continue
-        if controller_hash in seen_controllers:
-            continue
-        seen_controllers.add(controller_hash)
-        if controller_hash in live_controller_hashes:
-            continue  # still live — leave the cap in place
-        if _revoke_local_peer_to_controller_cap(
-            ctx, controller_hash, operation=_OP_CONFIGURE,
-        ):
-            revoked.append(controller_hash)
-    return revoked
 
 
 # ---------------------------------------------------------------------------
@@ -3213,6 +3395,129 @@ _EFFECTS_ALL = "all"
 _EFFECT_CLASSES = frozenset({_EFFECTS_READS, _EFFECTS_CAPS, _EFFECTS_ALL})
 
 
+def _maybe_issue_local_controller_cap(
+    att: Entity, ctx: HandlerContext, *, operation: str,
+) -> None:
+    """§6.3's `maybe_issue_local_controller_cap`, and repair set §7.11 rule 1
+    says when the *maybe* holds: **exactly when `configure`'s phase 2 would
+    mint**. ``att`` must be one of the statements
+    :func:`_enumerate_live_controller_certs` returns under this peer's
+    `trusts_quorum` — a top-level controller cert or a recovery of one,
+    admissible, live, not ended.
+
+    ⛔ **This asked only whether `attesting` was *a* quorum in the local tree**
+    (go `-09-k` §1, driven at py `51cf6bc`). Phase 1 verifies a cert over its
+    own quorum, so a contact's public controller cert, synced in with its
+    quorum, was minted **this** peer's `controller_grants`. Landed §3.2's
+    `resolve_controller_for_grants` (*"attesting == trusted_quorum_id"*) never
+    allowed it. go and rust minted nothing.
+    """
+    config = _load_peer_config(ctx)
+    if config is None:
+        return
+    trusts_quorum = _normalize_hash(config.data.get("trusts_quorum"))
+    if trusts_quorum is None:
+        return
+    if _normalize_hash(att.data.get("attesting")) != trusts_quorum:
+        return
+    # Repair set §7.6 rule 3: a record whose link is dead mints nothing.
+    if not _peer_config_mints(config, ctx):
+        return
+    grants = config.data.get("controller_grants")
+    if not isinstance(grants, list) or not grants:
+        return
+    att_hash = att.compute_hash()
+    live_certs, _ = _enumerate_live_controller_certs(trusts_quorum, ctx)
+    if not any(c.compute_hash() == att_hash for c in live_certs):
+        return
+    controller_hash = _normalize_hash(att.data.get("attested"))
+    if controller_hash is None:
+        return
+    minted_under = config.data.get("minted_under")
+    try:
+        _issue_local_peer_to_controller_cap(
+            ctx, controller_hash, grants, operation=operation,
+            expires_at=_controller_cap_expiry(
+                _peer_config_expiry(config), live_certs, controller_hash,
+            ),
+            link=(
+                bytes(minted_under)
+                if isinstance(minted_under, (bytes, bytearray))
+                and minted_under else None
+            ),
+        )
+    except Exception as e:
+        # Cap-issue failure: cap not bound → consistent state.
+        _emit_controller_event(
+            ctx,
+            event_subkind=EVENT_SUBKIND_FAILURE_OBSERVATION,
+            handler_id=HANDLER_ID_MAYBE_ISSUE_LOCAL_CONTROLLER_CAP,
+            attestation_hash=att_hash,
+            attestation_kind=(att.data.get("properties") or {}).get("kind"),
+            error_code="cap_issue_failed",
+            error_detail=str(e),
+            operation=operation,
+        )
+
+
+def _revoke_local_caps_for_key(
+    ctx: HandlerContext, key: bytes, *, att: Entity, operation: str,
+) -> None:
+    """`revoke_local_caps_for_attested`: every cap this peer granted ``key``,
+    by grantee through the index (§7.9 rule 2) — the slot holds the last cap
+    only. A failure leaves a cap that still authorizes, which is the orphaned
+    state a `recovery_signal` is for."""
+    try:
+        _revoke_local_peer_to_controller_cap(ctx, key, operation=operation)
+        _mark_granted_to(ctx, key, operation)
+    except Exception as e:
+        _emit_controller_event(
+            ctx,
+            event_subkind=EVENT_SUBKIND_RECOVERY_SIGNAL,
+            handler_id=HANDLER_ID_REVOKE_LOCAL_CAPS_FOR_ATTESTED,
+            attestation_hash=att.compute_hash(),
+            attestation_kind=(att.data.get("properties") or {}).get("kind"),
+            error_code="cap_revoke_failed",
+            error_detail=str(e),
+            operation=operation,
+        )
+
+
+def _revoke_local_caps_for_recovered(
+    att: Entity, ctx: HandlerContext, *, operation: str,
+) -> None:
+    """Repair set §7.11 rule 2: a recovery is the claim that the superseded
+    key is compromised, so it ends every cap this peer granted that key.
+
+    Only a recovery **of a controller of this peer's anchor** reaches the
+    caps — `attesting == trusts_quorum`, the mint's own condition, because a
+    controller cap is this peer's grant to a live controller of its anchor. A
+    contact's recovery ends nothing here (go's reading, `-09-k` §3, given to
+    arch to confirm).
+
+    ⛔ **A recovery only moved the handle cache** (go `-09-k` §5, F-3): the
+    compromised key's cap stayed presentable — measured over the wire at py
+    `51cf6bc`, K_C still 200.
+    """
+    config = _load_peer_config(ctx)
+    if config is None:
+        return
+    trusts_quorum = _normalize_hash(config.data.get("trusts_quorum"))
+    if (
+        trusts_quorum is None
+        or _normalize_hash(att.data.get("attesting")) != trusts_quorum
+        or not identity_confers_function(att, FUNCTION_CONTROLLER, ctx)
+    ):
+        return
+    target = lookup_target_cert(att, ctx)
+    if target is None:
+        return
+    superseded = _normalize_hash(target.data.get("attested"))
+    if superseded is None or superseded == _normalize_hash(att.data.get("attested")):
+        return
+    _revoke_local_caps_for_key(ctx, superseded, att=att, operation=operation)
+
+
 def _apply_post_validation_side_effects(
     att: Entity, ctx: HandlerContext, *, operation: str,
     effects: str = _EFFECTS_ALL,
@@ -3269,39 +3574,8 @@ def _apply_post_validation_side_effects(
         # (identity-cert, controller) → maybe_issue_local_controller_cap.
         # A LOCAL CAP EFFECT: no verdict reads it, so the arrival loop defers
         # it to the fixed point (see this function's docstring).
-        if not caps:
-            return
-        if not _is_top_level_controller_cert(att, ctx):
-            return  # sub-controllers don't get peer→controller caps
-        config = _load_peer_config(ctx)
-        if config is None:
-            return
-        # Repair set §7.6 rule 3: a record whose link is dead mints nothing.
-        if not _peer_config_mints(config, ctx):
-            return
-        grants = config.data.get("controller_grants")
-        if not isinstance(grants, list) or not grants:
-            return
-        controller_hash = _normalize_hash(att.data.get("attested"))
-        if controller_hash is None:
-            return
-        try:
-            _issue_local_peer_to_controller_cap(
-                ctx, controller_hash, grants, operation=operation,
-                expires_at=_peer_config_expiry(config),
-            )
-        except Exception as e:
-            # Cap-issue failure: cap not bound → consistent state.
-            _emit_controller_event(
-                ctx,
-                event_subkind=EVENT_SUBKIND_FAILURE_OBSERVATION,
-                handler_id=HANDLER_ID_MAYBE_ISSUE_LOCAL_CONTROLLER_CAP,
-                attestation_hash=att_hash,
-                attestation_kind=kind,
-                error_code="cap_issue_failed",
-                error_detail=str(e),
-                operation=operation,
-            )
+        if caps:
+            _maybe_issue_local_controller_cap(att, ctx, operation=operation)
         return
 
     if kind in (KIND_ROTATION_HANDOFF, KIND_ROTATION_RECOVERY):
@@ -3311,21 +3585,29 @@ def _apply_post_validation_side_effects(
         #
         # ⚠ **This one IS read by another verdict** — item 55's anchor for the
         # new handle — so it runs during the iteration and is not deferrable.
-        if not reads:
-            return
-        try:
-            _move_handle_entry(att, ctx)
-        except Exception as e:
-            _emit_controller_event(
-                ctx,
-                event_subkind=EVENT_SUBKIND_FAILURE_OBSERVATION,
-                handler_id=HANDLER_ID_UPDATE_HANDLE_CACHE_TO,
-                attestation_hash=att_hash,
-                attestation_kind=kind,
-                error_code="handle_cache_move_failed",
-                error_detail=str(e),
-                operation=operation,
-            )
+        if reads:
+            try:
+                _move_handle_entry(att, ctx)
+            except Exception as e:
+                _emit_controller_event(
+                    ctx,
+                    event_subkind=EVENT_SUBKIND_FAILURE_OBSERVATION,
+                    handler_id=HANDLER_ID_UPDATE_HANDLE_CACHE_TO,
+                    attestation_hash=att_hash,
+                    attestation_kind=kind,
+                    error_code="handle_cache_move_failed",
+                    error_detail=str(e),
+                    operation=operation,
+                )
+        # (identity-rotation-recovery, *) → revoke_local_caps_for_attested
+        # for the superseded key, then maybe_issue_local_controller_cap for
+        # the new one (repair set §7.11 rules 1 and 2). Both are local cap
+        # effects, and neither's failure stops the other (PI-5). The old key
+        # is marked first, so the cap the new key is minted is never one the
+        # cascade reaches.
+        if caps and kind == KIND_ROTATION_RECOVERY:
+            _revoke_local_caps_for_recovered(att, ctx, operation=operation)
+            _maybe_issue_local_controller_cap(att, ctx, operation=operation)
         return
 
     if kind == KIND_RETIREMENT:
@@ -3347,23 +3629,7 @@ def _apply_post_validation_side_effects(
         retired = _normalize_hash(target.data.get("attested"))
         if retired is None:
             return
-        try:
-            _revoke_local_peer_to_controller_cap(
-                ctx, retired, operation=operation,
-            )
-        except Exception as e:
-            # Cap-revocation failure: cap MAY remain bound → potential
-            # orphan → recovery_signal (controller MUST act to clear).
-            _emit_controller_event(
-                ctx,
-                event_subkind=EVENT_SUBKIND_RECOVERY_SIGNAL,
-                handler_id=HANDLER_ID_REVOKE_LOCAL_CAPS_FOR_ATTESTED,
-                attestation_hash=att_hash,
-                attestation_kind=kind,
-                error_code="cap_revoke_failed",
-                error_detail=str(e),
-                operation=operation,
-            )
+        _revoke_local_caps_for_key(ctx, retired, att=att, operation=operation)
 
 
 # ---------------------------------------------------------------------------
@@ -3550,7 +3816,10 @@ async def handle_configure(
             try:
                 cap_hash = _issue_local_peer_to_controller_cap(
                     ctx, controller_hash, list(grants_raw),
-                    expires_at=link.get("expires_at"),
+                    expires_at=_controller_cap_expiry(
+                        link.get("expires_at"), live_certs, controller_hash,
+                    ),
+                    link=link.get("minted_under"),
                 )
             except RuntimeError as e:
                 return _error(500, "internal_error", str(e))
@@ -3561,10 +3830,13 @@ async def handle_configure(
                 "cap_path": ctx.emit_pathway.entity_tree.normalize_uri(cap_path),
             })
 
-    # Reconcile: revoke any peer→controller cap whose grantee is not a
-    # live controller. This handles supersede / retirement chains where
-    # the predecessor cap would otherwise persist past the rotation.
-    _reconcile_stale_peer_to_controller_caps(ctx, live_controller_hashes)
+    # ⛔ **A configure withdraws nothing already granted** (repair set §7.9
+    # rule 3, ruled after cut E). A reconcile here marked the slot cap of
+    # every controller not live under the new anchor — the slot's only, so
+    # what an old controller kept depended on how many configures it had
+    # seen. It came out with F-1 (go `-09-k` §2), which is what now bounds an
+    # expired controller's cap. Withdrawal is `system/capability:revoke` of
+    # what the index names (core §6.2 CAP-4).
 
     # ----- Phase 5: register_bindings (persist peer-config) ----
     metadata = data.get("metadata")

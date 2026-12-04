@@ -47,8 +47,8 @@ document version and it is *not* our release version — this line read `entity-
 
 **This repo's release version is its own. The protocol version is a different number and
 they are expected to disagree.** Released `entity-core` 0.10.0 implements Entity Core Protocol
-**0.8.2**; `dev` has since absorbed **0.8.3** through the folded **`0.8.3.31`** (B, C, D and
-the companion, in eighteen extensions), `POST-0.8.3.31-A` **DRAFT 3**, the identity
+**0.8.2**; `dev` has since absorbed **0.8.3** through the folded **`0.8.3.32`** (B, C, D, the
+companion, `-A` and `-B`), the identity
 repair set's **§7**, and the kept-version **DRAFT 3**, so the next release entry names 0.8.3 and the two numbers are three
 release-lines apart. Full reasoning: the *"What the version numbers here mean"* section
 at the top of `CHANGELOG.md` — that section is the canonical statement and this is the pointer
@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**335 entries** (measured 2026-11-09; `INDEX.md` carries the per-file counts and the command that
+**337 entries** (measured 2026-11-10; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured on a warm image, 2026-11-09 (cut D): `6205 passed, 81 skipped in 157.29s`,
-exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6224 passed`**.
+**Measured on a warm image, 2026-11-10 (cut F): `6231 passed, 81 skipped in 165.80s`,
+exit 0.** A local `uv run pytest tests/ --ignore=tests/interop` reads **`6250 passed`**.
 A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING

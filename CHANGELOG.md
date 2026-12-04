@@ -37,18 +37,50 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.31`** — the fold of the post-`0.8.3.30` B, C and
-D lines and the eighteen extension revisions that carry the signature companion's items 1–60, among them ATTESTATION
-1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30 — plus proposal **`POST-0.8.3.31-A` DRAFT 3** (X-12, X-2, X-10′,
-T-1b, and E7's ROLE code) and the **identity/attestation/quorum repair set's §7** (R-1 through R-6, §9.2's scoping,
-§7.6's stored `configure` record and its revocation cascade, §7.7's single chain walk and §7.8's `create_quorum`; its
-other findings still held), core §1.4's path classification as ruled (a path is absolute iff it begins with `/`), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
+_Protocol: Entity Core Protocol 0.8.3 (through revision **`0.8.3.32`** — `0.8.3.31`'s fold of the post-`0.8.3.30` B,
+C and D lines and the eighteen extension revisions that carry the signature companion's items 1–60, among them
+ATTESTATION 1.6, QUORUM 1.3, IDENTITY 3.12 and CONTINUATION 1.30; then `0.8.3.32`'s fold of **`POST-0.8.3.31-A`** (X-12,
+X-2, X-10′, T-1b, and E7's ROLE code, with ROLE 2.6, ATTESTATION 1.7 and QUORUM 1.4) and **`POST-0.8.3.31-B`** (a path
+is absolute iff it begins with `/`) — then **IDENTITY 3.13**, the fold of the **identity/attestation/quorum repair
+set's §7.1–§7.9** (R-1 through R-6, §9.2's scoping, §7.6's stored `configure` record and its revocation cascade, §7.7's
+single chain walk with §9.2 as step 4a, §7.8's `create_quorum` and §7.9's controller-cap index), and that repair set's
+**§7.10–§7.11**, ruled and built ahead of their fold (cut F; its other findings still held), plus **`PROPOSAL-A-KEPT-VERSION-KEEPS-EVERY-BYTE-IT-NAMES-AND-A-CONFIG-DELETE-NAMES-ITS-PREFIX`
 DRAFT 3** (H-1, H-2, H-5, H-6; H-3 and H-4 not built) and CONTINUATION's E-14 ruling; wire identifier `entity-core/1.0`,
 V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending are built (cut B, below)._
 
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**Cut F — a controller cap lives exactly as long as its controller (identity repair set §7.10, §7.11). Track T8:**
+
+- ⛔ **SECURITY (escalation). A contact's controller cert, synced in with its quorum, was minted this peer's
+  `controller_grants`.** The arrival mint checked only that the cert's `attesting` was *some* quorum the peer held, and
+  never compared it with `trusts_quorum` (IDENTITY §3.2). It now mints exactly when `configure` would: for a controller
+  cert, or a recovery of one, that is live under this peer's own anchor.
+- **A controller cap ends no later than its cert** (§7.10). Before, a cap minted as the peer's own act had no
+  `expires_at`, so it stayed presentable after the cert expired. Where one cap stands for several live certs of a
+  controller, the latest expiry bounds it.
+- **A recovery of the anchor's controller ends every cap the superseded key holds** and mints one for the new key
+  (§7.11). Before, the compromised key's cap stayed presentable.
+- **`configure` no longer revokes any cap** (§7.9 rule 3). It marked the slot cap of each controller that was not live
+  under the new anchor, which the text rules out. Withdrawal is `system/capability:revoke` (core §6.2 CAP-4).
+- §9.2's step 4a places a statement by its tier path, then a lifecycle event's target, then `mode` (IDENTITY 3.13).
+  Before, it took the first binding found anywhere, which let a `public` cert bound only off-tier through.
+
+**Cut E — the peer names every controller cap it granted (identity repair set §7.9). Track T8:**
+
+- ⛔ **SECURITY (revocation). A controller cap a replaced `peer_config` minted escaped every cascade** (repair set §7.9).
+  Both cascades found caps through the one-per-controller slot, and a later `configure` binds over the earlier cap
+  without revoking it. So revoking the earlier caller's token, or the controller's own cert, never reached that cap, and
+  a caller with no `expires_at` left it presentable for ever. Every controller cap is now also named in an index with
+  the link it was minted under. `revoke_attestation`, a retirement, and a revocation of a record's link all read that
+  index, whichever record is bound now.
+- **A controller cap minted in the same millisecond as one it would reproduce takes a later `created_at`.** Before, a
+  re-mint after a revocation in the same millisecond reproduced the revoked cap, which locked the controller out. Two
+  records with the same terms in one millisecond minted one cap, which either record's revocation ended for both.
+- A repeat of the same `configure` under the same capability rebinds the cap it already granted, rather than minting
+  another.
 
 **Cut D — the chain check, the trust anchor's one writer, the revocation cascade and the path rule (identity repair set
 §7.6 item 4, §7.7, §7.8; `POST-0.8.3.31-A` DRAFT 3 E7; core §1.4 as ruled). Track T8:**

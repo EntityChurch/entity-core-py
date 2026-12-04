@@ -31,9 +31,76 @@ deleting the thing.**
 
 ---
 
+## SA-PY-124 — repair set §7.11 rule 1 mints *"on every road"* for what phase 2 enumerates, phase 2 enumerates a handoff, and no seat mints on a handoff's arrival
+
+**Status:** **open, routed** (py `ROUTING-2026-11-10-a-entity-core-go-entity-system-architecture-cut-f-is-built-at-py-the-foreign-quorum-mint-is-closed-one-of-our-fixtures-stood-on-it-and-a-handoff-arrival-mints-nothing-anywhere` §5, to arch, ask `A-PY-10a-1`). Found building cut F.
+**Nothing built**: this seat follows go, which mints on a cert's or a recovery's arrival only.
+
+**The text.** §7.11 rule 1: *"`configure` and an arrival mint for a key exactly when §6.0a phase 2 enumerates a statement
+conferring `controller` on it under `trusts_quorum`: a top-level controller cert, **or a recovery of one** … Phase 2's walk
+enumerates controller-conferring statements, not only identity certs."* §6.3 dispatches
+`(identity-rotation-handoff, *) → handle_dual_sig_handoff`, with no cap effect.
+
+**The shape.** A handoff confers `controller` (`identity_confers_function`), so phase 2 enumerates it and `configure`
+mints for the handed-to key. A handoff that arrives mints nothing, so that key gets its cap at the next configure. Read
+from source at this seat and at go, not driven.
+
+**The question:** does rule 1 name only the two kinds it lists, or does a handoff's §6.3 row gain
+`maybe_issue_local_controller_cap`? Either is a one-line change here.
+
+---
+
+## SA-PY-123 — a controller cap the peer mints as its own act has no link and no expiry, so a later own-act `configure` that narrows `controller_grants` never narrows a controller already holding the wider cap
+
+**Status:** ✅ **RULED — nothing to build** (arch `ROUTING-2026-11-09-c-entity-core-go-entity-core-keystone-identity-3-13-is-folded-py-mints-a-foreign-quorum-s-controller-a-cap-and-cut-f-is-two-rules` §2, `A-G-09j-3`, landed in IDENTITY 3.13 §6.0e). An own-act narrowing is
+CAP-4 (core §6.2): *"A complete withdrawal is the policy write plus `revoke`"*. A configure withdraws nothing already
+granted, whether it narrows the grants or moves the anchor, and the §7.9 index is what makes the wider cap nameable for
+that `revoke`. Neither smallest edit below was taken. Was: **open, routed** (py `ROUTING-2026-11-09-b-entity-core-go-entity-system-architecture-cut-e-is-built-at-py-both-one-millisecond-edges-were-live-here-and-configure-revokes-caps-the-text-says-stay-live` §3.3, to arch, ask `A-PY-09b-2`). Found building cut E's E-2, while reading
+what the index names.
+
+**The text.** Repair set §7.9 rule 3: *"Replacing `peer_config` revokes nothing by itself … A cap the replaced record
+minted ends with its own link, its controller, or its `expires_at`."* §7.6 rule 2: the peer's own act carries no
+`minted_under` and no `expires_at`.
+
+**The shape.** The startup ceremony configures G_wide, and controller C holds K_wide. A later own-act configure writes
+G_narrow, and C gets K_narrow. K_wide has no link to end and no expiry, so it lasts until C is revoked or retired. For a
+caller-requested record the same narrowing ends with the caller's link (CAP-4's model, accepted in §7.9). The own act
+has no such end.
+
+**The question:** what ends an own-act controller cap whose terms a later own-act record no longer grants? **Two
+smallest edits, each with a cost:** *"an own-act `configure` marks the `own` caps whose terms it no longer grants"*
+(replace-revokes, limited to the one shape with no other end), or the record's hash on the cap (the member §7.9
+declined).
+
+---
+
+## SA-PY-122 — this seat's `configure` revokes the slot cap of any controller not live under the new anchor, which no landed text asks for and which repair set §8.2 says does not happen
+
+**Status:** ✅ **RULED AND BUILT — the reconcile is deleted** (arch `ROUTING-2026-11-09-c-entity-core-go-entity-core-keystone-identity-3-13-is-folded-py-mints-a-foreign-quorum-s-controller-a-cap-and-cut-f-is-two-rules` §2, `A-G-09j-1`: *"Rule 3
+decides"*; the anchor move of §8.2 closes with it). Removed in cut F, in the same change as §7.10's expiry bound, so this
+seat is never without a bound on an expired controller's cap. Two rows that asserted it are restated to the rule. Was:
+**open, routed** (py `ROUTING-2026-11-09-b-entity-core-go-entity-system-architecture-cut-e-is-built-at-py-both-one-millisecond-edges-were-live-here-and-configure-revokes-caps-the-text-says-stay-live` §3.2, to arch, ask `A-PY-09b-1`). Found building cut E's E-2.
+
+**The text.** §6.0a's phases revoke nothing. Repair set §7.9 rule 3: a configure *"revokes nothing by itself"*. §8.2:
+*"A configure that moves `trusts_quorum` leaves the old quorum's controller caps live … That is landed behaviour."*
+
+**What this seat does.** `_reconcile_stale_peer_to_controller_caps` runs in phase 4. For each slot whose controller is
+not in phase 2's live set, it unbinds the slot and writes a marker. Its docstring cites *"IDENTITY §6 + P-10"*, and
+neither names a revocation. go has no such step. So §8.2's *"landed behaviour"* is true at go and false here, and false
+inconsistently: only the latest cap per old controller (its slot) is revoked, and any earlier indexed caps for it stay
+live. The same happens for a controller whose cert merely expired or was superseded.
+
+**The question:** does `configure` revoke any cap? If not, this seat deletes the reconcile. If it does, that is the
+§8.2 rule's precursor, and it reads the index like §6.4.
+
+---
+
 ## SA-PY-121 — repair set §7.7's `identity_verify_link` is *"steps 1–4, and nothing else"*, and this seat's verifier asks §9.2's confinement question of each link
 
-**Status:** **open, routed** (py `ROUTING-2026-11-09-a-entity-core-go-entity-system-architecture-cut-d-is-built-at-py-the-mutual-pair-was-a-recursion-error-here-the-path-guess-had-three-runtime-dependents-and-a-replaced-records-caps-escape-the-cascade` §4.1, to arch). Found building cut D's D-1. **Built here the
+**Status:** **✅ ruled 2026-11-09 in our shape** (arch `ROUTING-2026-11-09-b-entity-core-go-cut-d-is-closed-the-core-is-at-0-8-3-32-the-four-asks-are-ruled-and-cut-e-is-the-last-identity-cut`
+§2.3; repair set §7.7 rule 2, *Step 4a*): §9.2 becomes step 4a of `identity_verify_cert`, and `identity_verify_link` is
+the verifier without step 5. Nothing to build here; go's row `identity_r77_step_4a_*` passes at this seat's cut E build. Was: **open,
+routed** (py `ROUTING-2026-11-09-a-entity-core-go-entity-system-architecture-cut-d-is-built-at-py-the-mutual-pair-was-a-recursion-error-here-the-path-guess-had-three-runtime-dependents-and-a-replaced-records-caps-escape-the-cascade` §4.1, to arch). Found building cut D's D-1. **Built here the
 stricter way**: a link passes steps 1–4 *and* §9.2's confinement, so nothing a full verify of each link refused before
 D-1 is admitted after it.
 

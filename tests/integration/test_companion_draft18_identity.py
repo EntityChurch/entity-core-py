@@ -1121,11 +1121,17 @@ class TestACapEffectWaitsForTheFixedPoint:
         pub_q = _seed(q, m_kp, m, h_kp, h, seed)        # anchor for h → Q
         _seed(q2, m2_kp, m2, c_kp, c, seed + 1)         # anchor for c → Q′
 
-        # The local cap for c, issued by an invoked convergence over Q's cert
-        # for c. ⚠ The cap effects need `peer-config` + `controller_grants`,
-        # which `configure(q0)` supplied; they do NOT consult the anchor.
-        from tests.identity_round_helpers import process
-        process(ctx, c_c)
+        # The local cap for c. ⛔ This came from an invoked convergence over
+        # Q's cert for c while the reader anchored Q0, and the comment here
+        # read *"they do NOT consult the anchor"*: the fixture stood on the
+        # hole repair set §7.11 rule 1 closes (go `-09-k` §1). A cap for c
+        # under a reader that anchors nothing of c's is still reachable by
+        # landed text: the reader was configured at Q, minted c's cap there,
+        # and moved to Q0 — and a configure withdraws nothing already granted
+        # (§7.9 rule 3). Q0 must stay unrelated to c, or item 55's step 1
+        # answers and no verdict can change mid-iteration.
+        assert configure(ctx, q)["status"] == 200
+        assert configure(ctx, q0)["status"] == 200
         cap_path = _local_peer_to_controller_cap_path(c)
         assert _bound(ctx, cap_path) is not None, (
             "fixture: no local peer→controller cap for c, so the effect this "

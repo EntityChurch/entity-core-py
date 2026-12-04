@@ -10,6 +10,47 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⭐⭐ **A FIXTURE THAT REACHES ITS STATE THROUGH A DEFECT GOES RED WHEN THE DEFECT IS FIXED — AND THE
+  FIX IS A HISTORY THE TEXT ALLOWS, NOT A WEAKER ASSERTION.**
+  *2026-11-10 (cut F, repair set §7.11). Enforcement point: the precondition asserts in
+  `tests/integration/test_companion_draft18_identity.py::TestACapEffectWaitsForTheFixedPoint` and
+  `tests/integration/test_identity_r80_cut_f.py::TestR80RecoveryEndsTheSupersededKey::test_a_contacts_recovery_ends_nothing_here`.*
+  Cut F closed a hole where any quorum's controller cert was minted this peer's controller cap. One older row went
+  red. **It needed that hole for its setup**: it gave key c a cap from **Q**'s cert while the reader trusted **Q0**,
+  and its comment said so in plain words, *"they do NOT consult the anchor."* The obvious repair, a cap under Q0,
+  made the reader an agent of c's identity, which changed the very verdict the row watches, and its own precondition
+  assert caught that. **The repair that held was a history the landed text allows**: configure at Q (c is minted),
+  then at Q0. A configure withdraws nothing already granted, so c keeps the cap and the reader anchors nothing of c's.
+  ⭐ **The rule: when a fix turns a fixture red, ask how the fixture got its state before you ask what it asserts.**
+  A comment that describes a mechanism as missing a check is a fixture standing on that gap.
+  ⚠ **Fourth instance of *assert the adversarial input's preconditions*, same round.** The new negative row
+  (*a contact's recovery ends no cap here*) first passed **with the anchor condition deleted**: the reader refused the
+  recovery outright, so no effect ever ran. It now seeds the contact's publish, so that the recovery is **accepted**,
+  and it asserts the 200 before asserting that nothing was marked. **A negative row about an effect has to prove the
+  effect's road was open.** The mutation found it; reading the row had not.
+
+- ⭐⭐ **"A LATER MINT IS DIFFERENT BYTES" IS TRUE ONLY ACROSS MILLISECONDS — AND WE ROUTED IT AS A
+  PROPERTY OF THE SEAT.**
+  *2026-11-09 (cut E, E-2). Enforcement point: the frozen-clock rows in
+  `tests/integration/test_identity_r79_controller_cap_index.py` — `TestR79Lockout`,
+  `TestR79OverRevocation`, `TestR79SelfRooted` (the `one_millisecond` fixture).*
+  Our cut D packet told go and arch that go's re-mint lockout *"does not arise here"*,
+  because our controller cap carries `created_at` = mint time. **It does arise, inside one
+  millisecond**: with the clock frozen, a re-mint after a revocation reproduced the marked cap
+  byte for byte (the lockout), and two records with the same terms minted **one** cap under
+  two links (revoking either ended both). Both rows were red before the fix. The unfrozen
+  in-process rows passed, and would have kept passing by timing.
+  ⭐ **The rule: a timestamp is not an identity.** A claim that two entities differ because
+  one field carries the time has to name the clock's resolution and survive two writes in
+  one tick. **A row that compares two mints freezes the clock**, because a row that relies on
+  the wall clock moving passes by timing, at the seats where it is most likely to fail.
+  ⚠ go found the same edge from the other side: its in-process arm *"failed in some runs and
+  passed in others"*. A flaky row about distinctness is that row telling you the tick matters.
+  ⛔ **And the rows written for this lesson broke it in their own fixture.** Each caller's
+  token was minted with `created_at = now − n`, so two tokens a millisecond apart could be
+  the same bytes, which is one link, and the peer correctly reused the cap. Caught once in a
+  full-suite run, never in the file alone. The fixture now pins its base time.
+
 - ⭐⭐ **SECOND INSTANCE, DIFFERENT SHAPE — PROMOTION TO A DISCIPLINE IS OWED, AND IT NEEDS A MECHANICAL CHECK FIRST: A FIXTURE THAT SETS UP THE DURABLE STATE A BEHAVIOUR DEPENDS ON
   CANNOT TEST WHETHER THE BEHAVIOUR ESTABLISHES IT.**
   *2026-11-07, B-7. First instance: K-38 (`keep_callers_chain`'s docstring). Enforcement point: every row that drives a

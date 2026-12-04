@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-09 · public: v0.8.0 (master)_
+_Updated: 2026-11-10 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-09 (cut D) at `6205 passed, 81 skipped in 157.29s`, exit 0.** The skips are
+measured 2026-11-10 (cut F) at `6231 passed, 81 skipped in 165.80s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -49,6 +49,62 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
+
+## Cut F: a controller cap lives exactly as long as its controller (2026-11-10, identity repair set §7.10–§7.11)
+
+**This seat's cut F is built**, the last IDENTITY cut, and all four of go's cut F rows pass here. Before the build, all four
+failed at this seat.
+
+| item | verdict here | state |
+|---|---|---|
+| §7.11 rule 1: mint only for a live controller of this peer's anchor | ⛔ **a contact's controller cert, arriving by sync, was minted this peer's `controller_grants`**: the arrival mint asked whether `attesting` was any quorum held here | built — the arrival mints exactly when `configure`'s phase 2 would, for a cert or a recovery |
+| §7.10: a cap ends no later than its cert | ⛔ a cap minted as the peer's own act had no `expires_at` | built — the latest expiry among the controller's live certs bounds the cap |
+| §7.11 rule 2: a recovery ends the superseded key's caps | ⛔ the compromised key's cap stayed presentable | built — every cap the old key holds is marked, through the index, then the new key is minted |
+| §7.9 rule 3: a configure withdraws nothing | ⛔ this seat's configure revoked caps (`SA-PY-122`) | built — the reconcile is deleted |
+| 3.13 step 4a placement | ⛔ the first binding anywhere decided | built — tier path, then the target, then `mode` |
+
+**Measured** (go's cohort gate, run against this build from a frozen copy of go's tree): exit 0, **0 F in every pass that
+ran** (nine of eleven, as at cut E): pass 1 `1865 · 1848 P · 16 W · 0 F · 1 S`, the core profile `953 · 0 F`, the plain
+channel `1859 · 0 F`, multi-peer `273 · 271 P · 1 W · 0 F · 1 S`, role gating `5 · 5 P`. Each skip is §3.3's declared
+total-handler skip (`SA-PY-36`).
+
+**Routed, not built:** a handoff confers `controller`, and `configure` mints for one, but a handoff's arrival mints
+nothing at this seat or at go. That is narrower than §7.11 rule 1's *"on every road"*, so it went upstream as a
+question.
+
+**Seen, not fixed (outside this cut):** `tests/integration/test_peer_max_lifetime.py::TestSigtermIsHonored::test_sigint_still_shuts_down_cleanly`
+fails about one run in six when run alone, with exit `-2`. The row sends SIGINT as soon as the port opens, and the peer
+can be listening before its signal handler is installed, so the default action kills it. It passed in both full runs
+this round. Owed: install the handlers before the listener binds, or have the row wait on a readiness signal.
+
+⭐ **The round's lesson: a fixture that reaches its state through a defect goes red when the defect is fixed.** One of
+this seat's own rows got its controller cap from the very hole this cut closes. The fix was a history the text allows,
+not a weaker assertion.
+
+## Cut E: the peer names every controller cap it granted (2026-11-09, identity repair set §7.9)
+
+**This seat's cut E is built**, the last IDENTITY cut, as go relayed it from arch's rulings, and every cut E row in go's
+gate passes here. E-1 (§9.2 as step 4a of `identity_verify_cert`) and E-3 (ROLE `define`'s code) were already this
+seat's behaviour. E-2 was owed.
+
+| item | verdict here | state |
+|---|---|---|
+| E-2 rule 1: name every controller cap granted and not marked, with its link | ⛔ **nothing named them**: a slot holds the last cap per controller, and a cap bound over was reachable by no cascade | built — an index under `system/identity/granted-controller-caps/`, the same layout as go's. Each entry holds its link's chain |
+| E-2 rule 2: both cascades read the index | ⛔ **a replaced record's cap escaped both**, `revoke_attestation`'s and the link cascade, and a retirement too | built — the link cascade runs to a fixed point, so a record minted under a revoked controller cap ends with it |
+| E-2 rule 4: `created_at` is the mint time | ⛔ **inside one millisecond a re-mint reproduced the revoked cap** (a lockout), and two records minted one cap between them | built — a mint that would reproduce a marked cap, or one granted under another link, takes a later `created_at` |
+
+**Measured** (go's cohort gate, run against this build from a frozen copy of go's tree): exit 0, **0 F in every pass that
+ran** (nine of eleven, as at cut D): pass 1 `1865 · 1849 P · 15 W · 0 F · 1 S`, the core profile `953 · 0 F`, the plain
+channel `1859 · 0 F`, multi-peer `269 · 267 P · 1 W · 0 F · 1 S`, role gating `5 · 5 P`. Each skip is §3.3's declared
+total-handler skip (`SA-PY-36`).
+
+**Found, routed, not built:** this seat's `configure` revokes the slot cap of a controller no longer live under the
+anchor, which no text asks for (`SA-PY-122`). And a cap minted by the peer's own act has no link and no expiry, so a
+later own-act `configure` that narrows the grants cannot narrow a controller that holds the wider cap (`SA-PY-123`).
+
+⭐ **The round's lesson: a timestamp is not an identity.** Last round this seat told the cohort that a revoked cap
+could never be minted again here, because each cap carries its mint time. That holds across milliseconds only. Rows
+with the clock frozen were red, and rows on the wall clock passed by timing.
 
 ## Cut D: a chain is walked once, the trust anchor has one writer, revocation reaches the caps a record minted, and a path is absolute only by its slash (2026-11-09, identity repair set §7.6–§7.8 + `POST-0.8.3.31-A` DRAFT 3 E7 + core §1.4's ruled path rule)
 

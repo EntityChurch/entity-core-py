@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from entity_core.capability.revocation import marker_exists
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.extensions import ExtensionContext
@@ -2725,7 +2726,14 @@ class TestPublishAttestationResultShape:
 
 class TestConfigureSupersedeReconciliation:
     """P-10: post-supersede `:configure` MUST issue caps for the live tip
-    only AND revoke any cap whose grantee is no longer a live controller."""
+    only.
+
+    ⛔ **P-10's second half — revoke any cap whose grantee is no longer a live
+    controller — is withdrawn** (repair set §7.9 rule 3, ruled after cut E): a
+    configure withdraws nothing already granted. This row asserted the
+    reconcile that rule removes. A superseded controller's cap ends with its
+    link, its controller's revocation, retirement or recovery, or its
+    `expires_at` (§7.10, §7.11); withdrawal is `revoke` (core §6.2 CAP-4)."""
 
     def _setup(self, seed: int) -> tuple[Ctx, bytes, bytes, bytes, bytes]:
         ctx = _make_ctx()
@@ -2752,7 +2760,7 @@ class TestConfigureSupersedeReconciliation:
         )
         return ctx, quorum_id, q_id_hash, old_h, old_cert.compute_hash()
 
-    def test_configure_post_supersede_revokes_old_cap(self):
+    def test_configure_post_supersede_mints_the_tip_and_revokes_nothing(self):
         ctx, quorum_id, q_id_hash, old_h, old_cert_hash = self._setup(1)
         # Set up quorum signing keypair for the supersede path.
         q_kp = Keypair.from_seed((9001).to_bytes(32, "little"))
@@ -2813,8 +2821,11 @@ class TestConfigureSupersedeReconciliation:
             f"system/capability/grants/identity/peer-to-controller/{new_h.hex()}",
         )
         assert ctx.pathway.entity_tree.get(new_cap_full) is not None
-        # OLD controller cap is GONE (P-10: stale caps reconciled).
-        assert ctx.pathway.entity_tree.get(old_cap_full) is None
+        # The OLD controller's cap is not withdrawn by the configure (§7.9
+        # rule 3): still bound at its slot, and no marker for it.
+        old_cap = ctx.pathway.entity_tree.get(old_cap_full)
+        assert old_cap is not None
+        assert not marker_exists(ctx.pathway.entity_tree, old_cap)
 
 
 class TestRevokeAttestation:
