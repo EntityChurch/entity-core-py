@@ -38,9 +38,7 @@ wire by construction; ours are hand-written, so they do not.**
 It reads the **writer** — a dataclass's fields, or a literal `data={...}` key
 set at a known emission site — and requires every name to appear in the
 type's declaration. It is deliberately **one-directional**: a type may declare
-a member this peer never sets (the protocol's type is shared, and
-`once_max_ms` is exactly that case — in the type on both legs, set by this
-peer in neither). What it forbids is the other direction: **writing a field
+a member this peer never sets (the protocol's type is shared). What it forbids is the other direction: **writing a field
 the type does not admit.**
 
 ⚠ **It is a floor, not a census.** It covers the writers it can read
@@ -110,7 +108,7 @@ WRITERS: dict[str, tuple[str, frozenset[str]]] = {
         "protocol/messages.py::Execute.to_entity",
         frozenset({
             "request_id", "uri", "operation", "params", "bounds",
-            "author", "capability", "audience", "expires_at", "once",
+            "author", "capability", "audience", "expires_at",
             "resource", "deliver_to", "deliver_token",
         }),
     ),
@@ -135,9 +133,8 @@ def test_every_written_field_is_declared(type_name: str) -> None:
     """A field on the wire that the type does not admit is the whole defect.
 
     ⚠ **One direction only.** The type may declare members this peer never
-    sets — the type is the protocol's, not this peer's, and `once_max_ms` is
-    deliberately declared and never set. The reverse is what nothing else
-    catches.
+    sets — the type is the protocol's, not this peer's. The reverse is what
+    nothing else catches.
     """
     writer, written = WRITERS[type_name]
     undeclared = written - _declared(type_name)

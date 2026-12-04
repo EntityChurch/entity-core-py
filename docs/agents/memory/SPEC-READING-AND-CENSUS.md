@@ -1222,3 +1222,12 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
   first — the one trap the mirror introduces. **The other two members of this class are
   DR-5's ingress census and the `included` key-binding walk**: when a rule says *"the frame
   does not decode"*, ask what the typed seats get for free and write that.
+
+- **"FALLS BACK TO `params` WHEN ABSENT" DOES NOT TAKE AN OPERATION OUT OF §3.3's CARDINALITY WHEN THE RESOURCE IS PRESENT.**
+  *2026-11-28, go `-28-a` G-28a-1. Enforcement point: `tests/integration/test_tree_put_resource_cardinality.py`.*
+  The requires-resource census (`test_path_required_is_raised_by_the_handler.py`) deliberately left `tree:get`/`put`
+  out, because an absent `resource` falls to `params` and §6.3 does not require one. That was right about the absent
+  arm, and the census then read it as covering all three arms. It did not: `put` writes at a present resource, so two
+  targets and a pattern still owe `ambiguous_resource` and `malformed_resource`, and `put` answered `200` to both. **A
+  census row has three arms; leaving one out of the set says nothing about the other two.** `tree:get`'s present arms
+  are not settled: it has a set-valued absent case, and nothing ruled is sent to it.

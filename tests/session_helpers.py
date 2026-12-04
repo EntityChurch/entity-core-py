@@ -165,7 +165,7 @@ async def declare_over_the_wire(
     list to set the member explicitly (an *absent* member and an *empty* one
     are different inputs, and §4.5 answers them differently).
 
-    ``extra`` sets any other member §3.8 declares — `grant`, `once_max_ms` —
+    ``extra`` sets any other member §3.8 declares — `grant`, say —
     merged into the declaration **after** the named arguments, so a row can
     drive a member this helper has no parameter for without hand-building
     the frame and losing K-2's coverage.

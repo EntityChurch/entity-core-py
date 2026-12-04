@@ -1891,3 +1891,14 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   ⚠ **Open, routed as SA-PY-142:** `extension_execute` dispatches under a full-access grant. That grant is
   *presented*, so the origin does not apply, and the closure carries both the peer's own acts and acts for a
   subscriber. It states `REQUEST` and changes nothing until arch rules.
+
+- **A SAFETY PROPERTY THAT HOLDS BECAUSE NOTHING AWAITS IS UNENFORCED — MAKE THE SPAN A PLAIN `def` AND GATE IT.**
+  *2026-11-28, `-39-B` B1. Enforcement point: `tests/integration/test_b1_one_live_handshake_token.py` (not a coroutine;
+  an AST walk finds no other slot writer; B1-a over sockets).* go and rust left several live handshake tokens for one
+  identity because two sessions read the same slot prior across an `await`. py passed by accident: its read→revoke→
+  write had no `await` in it, and nothing said it must not. It is now `Peer._record_handshake_token`, one `def`, the
+  only caller of `_revoke_replaced_handshake_token` and of `write_session(minted_capability=…)`. **Ask the same of
+  any check-then-write on an asyncio peer: what stops an `await` from landing between the halves?**
+  ⚠ **Same round: `write_session` dropped the emit's status**, so a refused slot write delivered a token the slot (the
+  index a withdrawal names) did not name. It raises `SessionWriteRefusedError` now. A write whose result is ignored is
+  a write that is assumed to have landed.

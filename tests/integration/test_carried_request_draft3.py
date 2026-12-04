@@ -32,8 +32,8 @@ go had the deadline **and** the `501` before the signature step and moved both
 at DRAFT 3's F110; keystone's spike had placed them differently again. So
 three rows here assert *which refusal wins* rather than that a refusal
 happened: an expired request with a bad signature is `401`; an expired one
-outside its capability is `403 request_expired`; a `once` outside its
-capability is `403`, never `501`.
+outside its capability is `403 request_expired`. (A third, `once` outside its
+capability, left with §4.2b at 0.8.3.40.)
 """
 
 from __future__ import annotations
@@ -147,7 +147,6 @@ def _authored(
     capability_chain: list[dict] | None,
     *,
     expires_at: int | None = None,
-    once: bool | None = None,
     path: str = "data/probe",
     operation: str = "get",
     audience: str | None = None,
@@ -160,7 +159,6 @@ def _authored(
         params={"data": {"path": path}},
     )
     execute.expires_at = expires_at
-    execute.once = once
     auth = create_authenticated_request(
         author, execute, capability, capability_chain,
         audience=audience if audience is not None else peer.peer_id,
@@ -388,144 +386,6 @@ async def test_expired_and_outside_its_capability_answers_request_expired(
 
 
 # ---------------------------------------------------------------------------
-# §4.2b — `once`, which this peer refuses
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_once_is_refused_501_once_unsupported(server_peer) -> None:
-    """⭐ **§6 Q-5: the refusal is the floor.**
-
-    > *"A peer that does not offer `once` refuses the request (`501
-    > once_unsupported`). **It MUST NOT execute it as if the field were
-    > absent: an ignored `once` is a guarantee the author was told it had.**
-    > This is why the field is core and not an extension's: an unknown field
-    > is ignored (ADR-0002), so only a core field can oblige a refusal."*
-
-    So the row that matters is not that `once` works — it is that a peer which
-    does not offer it **says so** instead of silently succeeding.
-    """
-    kp = Keypair.generate()
-    session, cap, chain = await _established(kp)
-    try:
-        envelope = _authored(
-            server_peer, kp, cap, chain,
-            expires_at=int(time.time() * 1000) + WELL_PAST,
-            once=True,
-        )
-        assert (await _send(session, envelope))[:2] == (501, "once_unsupported")
-    finally:
-        await session.aclose()
-
-
-@pytest.mark.asyncio
-async def test_once_outside_its_capability_answers_403_not_501(
-    server_peer,
-) -> None:
-    """⭐ **The `once` step is LAST, and this row is why that is normative.**
-
-    > *"The `once` step comes last, after every refusal that could stop the
-    > handler. §3.3 makes every `501` reachable only after `check_permission`
-    > passes … **a record written for a request that is then refused would
-    > make a later `409` say "it was admitted" when it was not.**"*
-
-    A peer that refused `once` early would answer `501` here — telling the
-    caller *"I don't support this"* about a request it would have refused
-    anyway, and misdirecting the remedy.
-    """
-    kp_a = Keypair.generate()
-    session_a, cap_a, chain_a = await _established(kp_a)
-    kp_b = Keypair.generate()
-    session_b, _cap_b, _chain_b = await _established(kp_b)
-    try:
-        envelope = _authored(
-            server_peer, kp_b, cap_a, chain_a,   # not B's capability
-            expires_at=int(time.time() * 1000) + WELL_PAST,
-            once=True,
-        )
-        status, code, _ = await _send(session_a, envelope)
-        assert status == 403, (
-            f"a `once` request outside its capability answered {status}/"
-            f"{code!r}; the `once` step ran before the authority steps (F110)"
-        )
-    finally:
-        await session_a.aclose()
-        await session_b.aclose()
-
-
-@pytest.mark.asyncio
-async def test_once_with_no_deadline_is_400(server_peer) -> None:
-    """§4.2b item 1 — the record's lifetime is the author's deadline.
-
-    A `once` with no deadline asks for an unbounded record, which is exactly
-    the cost the whole proposal exists to remove.
-    """
-    kp = Keypair.generate()
-    session, cap, chain = await _established(kp)
-    try:
-        envelope = _authored(
-            server_peer, kp, cap, chain,
-            once=True,
-        )
-        assert (await _send(session, envelope))[:2] == (400, "invalid_request")
-    finally:
-        await session.aclose()
-
-
-@pytest.mark.asyncio
-async def test_once_with_no_author_is_400(server_peer) -> None:
-    """keystone O-7 — *"`once` on an EXECUTE with no `author` has no key."*
-
-    The record is keyed `(author, request_id)`. **This arm is only reachable
-    on an unauthored frame**, which is why the structure step is not gated on
-    `author`: a guard there would delete the row while reading as a
-    simplification.
-    """
-    kp = Keypair.generate()
-    session, cap, chain = await _established(kp)
-    try:
-        execute = Execute.create(
-            uri=f"entity://{server_peer.peer_id}/system/tree",
-            operation="get",
-            params={"data": {"path": "data/probe"}},
-        )
-        execute.once = True
-        execute.expires_at = int(time.time() * 1000) + WELL_PAST
-        status, code, _ = await _send(
-            session, Envelope(root=execute.to_entity()),
-        )
-        assert (status, code) == (400, "invalid_request"), (
-            f"an unauthored `once` answered {status}/{code!r}: with no key to "
-            f"record it under this is structure, not an authentication "
-            f"failure (O-7)"
-        )
-    finally:
-        await session.aclose()
-
-
-@pytest.mark.asyncio
-async def test_this_peer_declares_no_once_max_ms(server_peer) -> None:
-    """§4.2b item 7, the other half of the refusal above.
-
-    *"Present means offered"*, in **both** `hello` and `authenticate` because
-    the session is symmetric — so a peer that does not offer `once` says
-    nothing, and *"an author MUST NOT send `once` to a peer that has not
-    declared it"* (RP-2). The declaration and the refusal have to agree, and
-    this row is what makes that agreement checkable rather than assumed.
-    """
-    session = await open_channel("127.0.0.1", PORT)
-    try:
-        hello = session.first_frame.root.get("data") or {}
-        assert "once_max_ms" not in hello, (
-            "this peer declares `once_max_ms` and refuses `once` with `501 "
-            "once_unsupported` — a declaration that invites exactly the "
-            "request it then refuses"
-        )
-    finally:
-        await session.aclose()
-
-
-# ---------------------------------------------------------------------------
 # §3a — every response signed, naming its request
 # ---------------------------------------------------------------------------
 
@@ -630,8 +490,8 @@ def test_a_resend_is_a_new_request() -> None:
     """⭐ **F108, and at this seat it holds by construction.**
 
     > *"An author that sends a request again, after any answer or none, sends
-    > it under a **new `request_id`**, and so as new bytes, unless the request
-    > carries `once`. **Why:** a response names the bytes it answers (§3a), not
+    > it under a **new `request_id`**, and so as new bytes. **Why:** a
+    > response names the bytes it answers (§3a), not
     > which arrival of them. Two presentations of one request share every
     > answer, so a party that kept an answer to the first (a `503
     > session_closing`, a refusal, a result) can write it onto the second, and

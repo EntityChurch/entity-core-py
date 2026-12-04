@@ -807,9 +807,6 @@ class TestTypeFieldsContent:
                 "optional": True,
             },
             "skew_ms": {"type_ref": "primitive/uint", "optional": True},
-            # §4.2b item 7 — in the type on both legs; presence in an
-            # INSTANCE is the offer, and this peer sets it in neither.
-            "once_max_ms": {"type_ref": "primitive/uint", "optional": True},
         }
 
     def test_connect_authenticate_fields(self):
@@ -846,7 +843,6 @@ class TestTypeFieldsContent:
             "grant": {
                 "type_ref": "system/capability/grant", "optional": True,
             },
-            "once_max_ms": {"type_ref": "primitive/uint", "optional": True},
         }
 
     def test_connect_session_proof_fields(self):

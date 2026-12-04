@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING
 from entity_core.protocol.entity import Entity
 from entity_core.primitives import Uint
 from entity_core.storage.emit import EmitContext, EmitPathway
+from entity_core.storage.errors import StorageError
 
 if TYPE_CHECKING:
     from entity_core.storage.content_store import ContentStore
@@ -70,6 +71,15 @@ SESSION_PATH_PREFIX = "system/peer/session"
 
 #: Safety margin (ms) so we don't reuse an about-to-expire cap.
 EXPIRY_SAFETY_MARGIN_MS = 1_000
+
+
+class SessionWriteRefusedError(StorageError):
+    """The session record's write did not commit, so the slot is unchanged.
+
+    -39-B B1: the slot is the index a withdrawal names, so a granter that
+    delivered a token the slot does not name would hold a live token nothing
+    can find. The granter delivers nothing instead.
+    """
 
 
 def session_path(remote_identity_hash: bytes) -> str:
@@ -213,6 +223,11 @@ def write_session(
 
     Grants-change rule (§9.1 R6-e): the caller decides; this function
     overwrites the named field in place. One entity per peer, mutable.
+
+    Raises:
+        SessionWriteRefusedError: the write did not commit. ⛔ Until -39-B the
+            status was dropped, so a granter delivered a token its slot
+            did not name.
     """
     now_ms = int(time.time() * 1000)
 
@@ -283,4 +298,9 @@ def write_session(
     if ctx is None:
         ctx = EmitContext.bootstrap()
     result = emit_pathway.emit(session_path(remote_identity_hash), entity, ctx)
-    return result.hash if result.hash is not None else entity.compute_hash()
+    if result.hash is None or result.status >= 500:
+        raise SessionWriteRefusedError(
+            f"session record not written (emit status {result.status})",
+            status=503, code="service_unavailable",
+        )
+    return result.hash

@@ -167,6 +167,7 @@ from entity_core.peer.published_root import (
 from entity_core.peer.reciprocal import is_reentry_grant
 from entity_core.peer.session import Session
 from entity_core.peer.session_entity import (
+    SessionWriteRefusedError,
     read_minted_capability,
     write_session,
 )
@@ -2028,31 +2029,11 @@ class Peer:
             expires_at, bool,
         )
 
-        # ⭐ §4.2b item 1, both arms: *"`expires_at` is required with `once`.
-        # Without one: `400 invalid_request`. **`once` on an EXECUTE with no
-        # `author` has no key, and is `400 invalid_request`**"* (keystone
-        # O-7). The second arm is the reason this predicate is not gated on
-        # `author`: `once`'s record is keyed `(author, request_id)`, so an
-        # unauthored `once` asks for a guarantee with no key to record it
-        # under — a structural impossibility, not an authentication failure.
-        if data.get("once") is True:
-            if data.get("author") is None:
-                return (
-                    "`once` on an EXECUTE with no `author` has no key: the "
-                    "record is keyed `(author, request_id)` (§4.2b item 1, "
-                    "keystone O-7)"
-                )
-            if not has_expiry:
-                return (
-                    "`once` requires `expires_at` (§4.2b item 1): the record "
-                    "a peer that offers at-most-once keeps is bounded by the "
-                    "author's deadline, so a `once` with no deadline asks "
-                    "for an unbounded record"
-                )
-
+        # `once` left the core at 0.8.3.40 (§4.2b removed): `once: true` is an
+        # unknown member and is ignored (§2.10), so it has no structural arm.
         if data.get("author") is None:
-            # Unauthored and not a `once`: nothing structural here applies.
-            # §5.2's signature step is what an absent author fails (C-14).
+            # Unauthored: nothing structural here applies. §5.2's signature
+            # step is what an absent author fails (C-14).
             return None
 
         if self._request_is_unprotected(data, conn_state) and not has_expiry:
@@ -2091,48 +2072,6 @@ class Peer:
         if entity is None or entity.type != "system/handler":
             return False
         return entity.data.get("expression_path") is not None
-
-    def _operation_is_undeclared(
-        self, handler_pattern: str, operation: str,
-    ) -> bool:
-        """Does this handler's interface POSITIVELY say it lacks *operation*?
-
-        §6.2's operation-existence, read at dispatch so §5.2 can place it
-        **before** the `once` step. ``True`` only when the interface
-        resolves, declares an `operations` map, and *operation* is absent
-        from it.
-
-        ⚠ **Every other case is ``False``, and that asymmetry is the whole
-        correctness of this predicate.** An unresolvable interface — a
-        handler registered without a manifest, or one registered before the
-        tree was seeded — declares nothing readable. Reading that as *"the
-        operation does not exist"* would answer `501` to operations the
-        handler really serves, so *unknown* and *absent* must not be
-        spelled the same way. `advertised_served_scope` makes the same
-        distinction, in the same direction, for the same reason.
-
-        The handler remains the authority on its own operations; this only
-        tells the dispatcher what it will say, early enough for the order
-        to be right.
-        """
-        from entity_core.types.registry import get_handler_interface
-
-        pattern = (
-            handler_pattern.rstrip("/*")
-            if handler_pattern.endswith("/*") else handler_pattern
-        )
-        try:
-            interface = get_handler_interface(
-                pattern, self.content_store, self.entity_tree,
-            )
-        except Exception:  # noqa: BLE001 — a lookup failure is "unknown"
-            return False
-        if interface is None:
-            return False
-        declared = interface.data.get("operations")
-        if not isinstance(declared, dict) or not declared:
-            return False
-        return operation not in declared
 
     def _declared_grant_scope_from_tree(
         self, handler_pattern: str,
@@ -5653,13 +5592,16 @@ class Peer:
                     from entity_core.capability.revocation import RevocationMarkerError
 
                     try:
-                        self._revoke_replaced_handshake_token(
-                            remote_identity_hash, cap_hash_minted,
+                        self._record_handshake_token(
+                            remote_identity_hash, cap_entity,
+                            remote_peer_id=remote_peer_id,
+                            remote_public_key=conn_state.connect.remote_public_key_bytes,
                         )
-                    except RevocationMarkerError as exc:
+                    except (RevocationMarkerError, SessionWriteRefusedError) as exc:
                         logger.warning(
                             "authenticate: the token this mint replaces could "
-                            "not be revoked, so nothing is delivered: %s", exc,
+                            "not be revoked or the new one recorded, so nothing "
+                            "is delivered: %s", exc,
                         )
                         await self._send_locked(
                             writer, conn_state,
@@ -5667,21 +5609,13 @@ class Peer:
                                 request_id=request_id,
                                 message=(
                                     "the handshake token this mint replaces "
-                                    "could not be revoked (-P §4.2)"
+                                    "could not be revoked, or the new one "
+                                    "recorded (§4.2)"
                                 ),
                             ).to_entity()),
                             request_hash=request_hash,
                         )
                         return
-                    write_session(
-                        self.emit_pathway,
-                        self.content_store,
-                        self.entity_tree,
-                        remote_peer_id=remote_peer_id,
-                        remote_identity_hash=(remote_identity_hash or b""),
-                        remote_public_key=conn_state.connect.remote_public_key_bytes,
-                        minted_capability=(cap_entity, []),
-                    )
 
                 # Set request_id on the response
                 response.request_id = request_id
@@ -6521,19 +6455,12 @@ class Peer:
             # -P: revoke what this mint replaces, then the slot names the
             # new token. A marker that does not land raises, and the arm
             # below sends nothing.
-            self._revoke_replaced_handshake_token(
-                grantee_hash, minted.compute_hash(),
-            )
-            write_session(
-                self.emit_pathway,
-                self.content_store,
-                self.entity_tree,
+            self._record_handshake_token(
+                grantee_hash, minted,
                 remote_peer_id=who,
-                remote_identity_hash=grantee_hash,
                 remote_public_key=bytes(
                     (grantee_identity.data or {}).get("public_key") or b"",
                 ) or None,
-                minted_capability=(minted, []),
             )
         return envelope
 
@@ -7067,19 +6994,22 @@ class Peer:
             return
 
         response.request_id = request_id
-        # -P §4.2 [MUST]: *"When the authenticate exchange or `connect:renew`
-        # delivers a freshly minted token … the granter revokes the previous
-        # token when it records the new one."* A renewal still implies no
-        # revocation of anything else (§5.1); this is the marker -P has the
-        # granter write, at the one point it knows both hashes.
+        # §4.2 [MUST], as -39-B B1 keys it: recording a fresh token revokes,
+        # in the same step, every live one recorded for the identity. A
+        # renewal still implies no revocation of anything else (§5.1).
         from entity_core.capability.revocation import RevocationMarkerError
 
         try:
+            # R6 / §9.1 R6-a — the granter side records what it minted, so
+            # the next handshake's R3a lookup finds the token the holder is
+            # actually using. A held token is already what the slot names.
             if held is None:
-                self._revoke_replaced_handshake_token(
-                    identity_hash, cap_entity.compute_hash(),
+                self._record_handshake_token(
+                    identity_hash, cap_entity,
+                    remote_peer_id=remote_peer_id,
+                    remote_public_key=session.remote_public_key,
                 )
-        except RevocationMarkerError as exc:
+        except (RevocationMarkerError, SessionWriteRefusedError) as exc:
             response = ExecuteResponse(
                 request_id=request_id,
                 status=Uint(getattr(exc, "status", 500) or 500),
@@ -7087,7 +7017,8 @@ class Peer:
                     "code": getattr(exc, "code", "internal_error"),
                     "message": (
                         f"the token this renewal replaces could not be "
-                        f"revoked, so none is delivered (-P §4.2): {exc}"
+                        f"revoked, or the new one recorded, so none is "
+                        f"delivered (§4.2): {exc}"
                     ),
                 },
             )
@@ -7096,20 +7027,6 @@ class Peer:
                 request_hash=request_hash,
             )
             return
-        # R6 / §9.1 R6-a — the granter side records what it minted, so the
-        # next handshake's R3a lookup finds the token the holder is actually
-        # using rather than the one renewal replaced. A held token is already
-        # what the slot names.
-        if held is None:
-            write_session(
-                self.emit_pathway,
-                self.content_store,
-                self.entity_tree,
-                remote_peer_id=remote_peer_id,
-                remote_identity_hash=identity_hash,
-                remote_public_key=session.remote_public_key,
-                minted_capability=(cap_entity, []),
-            )
         await self._send_locked(
             writer, conn_state,
             Envelope(root=response.to_entity(), included=included),
@@ -7177,6 +7094,74 @@ class Peer:
             previous_hash.hex()[:16], remote_identity_hash.hex()[:16],
         )
         return previous_hash
+
+    def _record_handshake_token(
+        self,
+        remote_identity_hash: bytes | None,
+        token: Entity,
+        *,
+        remote_peer_id: str,
+        remote_public_key: bytes | None,
+    ) -> None:
+        """-39-B B1: record a freshly minted handshake token, in one step.
+
+        > *"When the granter records a freshly minted handshake token for a
+        > remote identity (at `authenticate` or `renew`), it revokes (§5.1),
+        > in the same step, every handshake token it has recorded for that
+        > identity that is unexpired and unrevoked."*
+
+        The slot (`minted_capability`) is the record every handshake mint
+        here writes, so it names the one live token, and revoking what it
+        names *now* is revoking every one recorded. Then the slot names the
+        new token. Every fresh mint at this peer (authenticate, renew, the
+        dialer's grant) records through here and nowhere else.
+
+        ⛔ **This is a plain ``def`` ON PURPOSE, and it must stay one.** The
+        read of the slot, the marker and the slot write are one step only
+        because nothing can run between them on the event loop. An ``await``
+        in here would let two sessions read the same prior and leave two live
+        tokens, which is the race go measured at go and rust (`-27-f`). go
+        holds a per-identity lock; py holds no await.
+        ``test_b1_one_live_handshake_token`` fails if this becomes a coroutine
+        or if a mint site writes the slot itself.
+
+        Raises :class:`RevocationMarkerError` or :class:`SessionWriteRefusedError`;
+        the caller delivers nothing. On a refused slot write the fresh token is
+        revoked too, because a token the slot does not name is one a withdrawal
+        cannot find.
+        """
+        from entity_core.capability.revocation import (
+            RevocationMarkerError,
+            write_revocation_marker,
+        )
+
+        self._revoke_replaced_handshake_token(
+            remote_identity_hash, token.compute_hash(),
+        )
+        try:
+            write_session(
+                self.emit_pathway,
+                self.content_store,
+                self.entity_tree,
+                remote_peer_id=remote_peer_id,
+                remote_identity_hash=(remote_identity_hash or b""),
+                remote_public_key=remote_public_key,
+                minted_capability=(token, []),
+            )
+        except SessionWriteRefusedError:
+            try:
+                write_revocation_marker(
+                    self.emit_pathway, token.compute_hash(),
+                    emit_ctx=EmitContext.bootstrap(),
+                    revoked_at=int(time.time() * 1000),
+                )
+            except RevocationMarkerError as exc:
+                logger.warning(
+                    "B1: the slot write was refused and the undelivered "
+                    "token %s could not be revoked either: %s",
+                    token.compute_hash().hex()[:16], exc,
+                )
+            raise
 
     def _reusable_handshake_token(
         self,
@@ -8498,22 +8483,17 @@ class Peer:
             # structural `400 invalid_request` members).
             #
             # > *address gate (`400`) → **structure** (`400 invalid_request`:
-            # > an unprotected request with no `expires_at`; `once` with no
-            # > `expires_at` or no `author`; at a peer that offers `once`, an
-            # > `expires_at` past its longest lifetime) → signature (`401`) →
-            # > the author's deadline (`403 request_expired`) → chain, scope,
-            # > validity, revocation → … → the `once` step, last → the
-            # > handler.*
+            # > an unprotected request with no `expires_at`) → signature
+            # > (`401`) → the author's deadline (`403 request_expired`) →
+            # > chain, scope, validity, revocation → … → the handler.*
+            # (DRAFT 3's `once` members left with §4.2b at 0.8.3.40.)
             #
             # **Structure needs no signature to judge**, which is why it sits
             # ahead of one: *"a request that fails it is refused at the same
             # step everywhere."* The deadline itself is the opposite case and
             # is judged after the signature — see the `request_expired` site.
             # --------------------------------------------------------------
-            # ⚠ **NOT gated on `author`.** `once` with no `author` has no key
-            # and is `400 invalid_request` (keystone O-7) — and that arm is
-            # only reachable on an **unauthored** frame, so a guard here would
-            # delete it. The `expires_at` arm reads `author` itself, inside the
+            # The `expires_at` arm reads `author` itself, inside the
             # predicate, where the rule it comes from is stated.
             structure_defect = self._unprotected_structure_defect(
                 data, conn_state,
@@ -8585,29 +8565,26 @@ class Peer:
                 )
                 return
 
-            # ⭐ **§4.7 STEP 4 — A CONNECT EXECUTE CARRIES NONE OF THE FIVE**
+            # ⭐ **§4.7 STEP 4 — A CONNECT EXECUTE CARRIES NONE OF THE FOUR**
             # (0.8.3.29, D-6; §4.2a states the sender's half).
             #
             # > *"A connect EXECUTE carries none of `author`, `capability`,
-            # > `audience` and `expires_at`, and no `once: true` `[MUST]`:
-            # > any of them is `400 invalid_request` at this step. Each binds
-            # > a request to an author, and a connect operation has no author
-            # > and no signature, so on one they are claims nobody signed;
+            # > `audience` and `expires_at` `[MUST]`: any of them is `400
+            # > invalid_request` at this step. Each binds a request to an
+            # > author, and a connect operation has no author and no
+            # > signature, so on one they are claims nobody signed;
             # > honouring one and ignoring it answer one input two ways."*
             #
-            # ⛔ **This peer IGNORED all five.** A connect EXECUTE carrying an
+            # ⛔ **This peer IGNORED all four.** A connect EXECUTE carrying an
             # `author` and a `capability` was served as the session's own —
             # the same input go served until it built D-6 — so the fields
             # were decoration on one seat and authority on another, and
             # nothing on the wire could tell which.
             #
-            # ⚠ **`once: true` is here rather than in the structure step.**
-            # §5.2 says structure *"covers every EXECUTE, the session's own
-            # `connect` operations included"*, and §4.7 step 4 is where the
-            # ORDER for a connect frame is stated — after `501` and `409`.
-            # Both give `400 invalid_request`; placing it here is what makes
-            # `once: true` on an **unimplemented** connect operation a `501`
-            # (D-7) rather than a `400`.
+            # ⚠ **`once: true` is NOT refused here any more.** It was the
+            # fifth member until 0.8.3.40 took `once` out of the core; it is
+            # now an unknown member, ignored (§2.10), and a `renew` carrying
+            # it is served.
             for forbidden in ("author", "capability", "audience", "expires_at"):
                 if data.get(forbidden) is not None:
                     response = ExecuteResponse.bad_request(
@@ -8626,21 +8603,6 @@ class Peer:
                         request_hash=request_hash,
                     )
                     return
-            if data.get("once") is True:
-                response = ExecuteResponse.bad_request(
-                    request_id=request_id,
-                    message=(
-                        "`once: true` on a connect operation has no author, "
-                        "so the record keyed `(author, request_id)` has no "
-                        "key (§4.7 step 4, §4.2b item 1)"
-                    ),
-                    code="invalid_request",
-                )
-                await self._send_locked(
-                    writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
-                )
-                return
 
             if operation == "ping":
                 # `EXTENSION-NETWORK` 1.15 ① — an inbound ping is one of the
@@ -9598,117 +9560,6 @@ class Peer:
             return
         handler_grant, handler_grant_hash = authorized
 
-        # ------------------------------------------------------------------
-        # ⭐ **§5.2's ORDER, LAST STEP — THE `once` STEP**, after every refusal
-        # that could stop the handler and immediately before it (§4.2b,
-        # DRAFT 3's F110).
-        #
-        # > *"The `once` step comes last, after every refusal that could stop
-        # > the handler. `0.8.3.26` §3.3 makes every `501` reachable only after
-        # > `check_permission` passes, and `once_unsupported` keeps that
-        # > one-line rule. **A record written for a request that is then
-        # > refused would make a later `409` say "it was admitted" when it was
-        # > not.**"*
-        #
-        # ⚠ **The second sentence is why the position is normative and not
-        # cosmetic**, even at a peer like this one that keeps no record: the
-        # row that measures it is
-        # `session_order_once_outside_capability_403_not_501` — a `once`
-        # request outside its capability answers `403`, never `501`. A peer
-        # that refused `once` early would tell a caller *"I don't support
-        # this"* about a request it would have refused anyway, which leaks
-        # nothing but misdirects every remedy.
-        #
-        # ⭐ **THIS PEER DOES NOT OFFER `once`, AND THE REFUSAL IS THE POINT.**
-        # §6 Q-5, ruled: *"a peer MAY offer it and MUST refuse it if it does
-        # not. Offering costs a bounded record and a restart rule … **The
-        # refusal is what keeps the guarantee honest, so the refusal is the
-        # floor.**"* And §4.2b item 2 says why it cannot simply be ignored:
-        # *"It MUST NOT execute it as if the field were absent: an ignored
-        # `once` is a guarantee the author was told it had. **This is why the
-        # field is core and not an extension's: an unknown field is ignored
-        # (ADR-0002), so only a core field can oblige a refusal.**"*
-        #
-        # ⚠ **We also declare no `once_max_ms`** in `hello`/`authenticate`
-        # (§4.2b item 7), which is the other half of the same answer: present
-        # means offered, so a peer that does not offer it says nothing — and
-        # *"an author MUST NOT send `once` to a peer that has not declared
-        # it"* (RP-2). The declaration and the refusal are consistent by
-        # construction rather than by a check keeping them in step.
-        # ⭐ **OPERATION-EXISTENCE, AND IT COMES BEFORE THE `once` STEP**
-        # (§5.2, §6.5; 0.8.3.27):
-        #
-        # > *"**So it comes after operation-existence too**, which §6.5 tests
-        # > inside the handler step: a `once` request naming an operation the
-        # > handler does not implement is `501 unsupported_operation` and is
-        # > not recorded."*
-        #
-        # ⛔ **This peer answered `501 once_unsupported` instead**, measured
-        # by go's `session_fold_once_after_operation_existence`: *"answered
-        # 501/once_unsupported, want 501/unsupported_operation."* Both are
-        # `501`, which is why no status-keyed check could see it — the two
-        # rows differ only in their code, and the codes select different
-        # remedies: *"this peer does not offer at-most-once"* versus *"that
-        # operation does not exist here."* A caller told the first will stop
-        # using `once`; the operation is still missing.
-        #
-        # ⚠ **Operation-existence is normally the HANDLER's answer**, and it
-        # still is — this gate does not replace it. What the gate adds is the
-        # **order**: the dispatcher has to know the answer *before* the once
-        # step, so it reads the handler's declared interface.
-        #
-        # ⚠ **An unresolvable interface is UNKNOWN, never "absent"**, which
-        # is the fail-safe direction here and the inverse of the usual one. A
-        # handler registered without a manifest, or before the tree is
-        # seeded, declares nothing readable — and reading that as *"the
-        # operation does not exist"* would answer `501` to every operation it
-        # really does serve. So the gate fires only on a POSITIVE reading:
-        # the interface resolved, it declares operations, and this one is not
-        # among them.
-        if data.get("once") is True and self._operation_is_undeclared(
-            handler_pattern, operation,
-        ):
-            logger.debug(
-                "[dispatch] -> response status=501 "
-                "code=unsupported_operation (before the `once` step)"
-            )
-            response = ExecuteResponse.unsupported_operation(
-                request_id=request_id,
-                message=(
-                    f"the handler at {handler_pattern} does not implement "
-                    f"{operation!r} (§6.2). Operation-existence precedes the "
-                    f"`once` step (§5.2, §6.5), so this is not recorded and "
-                    f"the answer is not `once_unsupported`"
-                ),
-            )
-            await self._send_locked(
-                writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
-            )
-            return
-
-        if data.get("once") is True:
-            logger.debug("[dispatch] -> response status=501 code=once_unsupported")
-            response = ExecuteResponse(
-                request_id=request_id,
-                status=Uint(501),
-                result={
-                    "code": "once_unsupported",
-                    "message": (
-                        "this peer does not offer at-most-once execution "
-                        "(§4.2b item 2): it declares no `once_max_ms` and "
-                        "refuses rather than running the request as if the "
-                        "field were absent, because an ignored `once` is a "
-                        "guarantee the author was told it had"
-                    ),
-                },
-            )
-            await self._send_locked(
-                writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
-            )
-            return
-
         # Step 3: Dispatch to handler (handler does path-level checks)
         # Extract chain_id/parent_chain_id from bounds for tracing
         chain_id = bounds.chain_id if bounds else None
@@ -9969,8 +9820,7 @@ class Peer:
 
         > *"Dispatch the EXECUTE as its author's, verified as the core verifies
         > a carried request: every step of §5.2's `verify_request` order, its
-        > own `expires_at` and, if it carries `once`, §4.2b's at-most-once step
-        > included. It runs under its own `capability` and never under the
+        > own `expires_at` included. It runs under its own `capability` and never under the
         > depositor's. Its response is delivered by the EXECUTE's `deliver_to`,
         > never on the depositor's session, **and a refusal is a response
         > `[MUST]`**."*

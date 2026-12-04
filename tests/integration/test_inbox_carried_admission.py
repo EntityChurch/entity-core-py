@@ -127,7 +127,6 @@ def _carried_put(
     inbox: str,
     *,
     expires_at: int | None,
-    once: bool | None = None,
     handler: str = "system/tree",
     with_deliver_to: bool = True,
 ) -> Envelope:
@@ -147,7 +146,6 @@ def _carried_put(
         deliver_token=token["content_hash"] if with_deliver_to else None,
         expires_at=expires_at,
     )
-    execute.once = once
     env = create_authenticated_request(
         author.kp, execute, author.cap, author.chain, audience=peer.peer_id,
     ).to_envelope()
@@ -420,17 +418,6 @@ async def test_a_carried_execute_past_its_own_expires_at_is_refused_and_delivere
     path, inbox = _row("inner-passed")
     inner = _carried_put(peer, author, path, inbox, expires_at=_now() - WELL_PAST)
     await _refused_at_dispatch(peer, author, inner, path, inbox, (403, "request_expired"))
-
-
-@pytest.mark.asyncio
-async def test_a_carried_once_is_refused_by_this_peer_and_the_refusal_delivered(
-    peer, author,
-):
-    """This peer offers no `once` (§4.2b item 2), so a carried `once` meets
-    the same refusal a direct one does — delivered, not dropped."""
-    path, inbox = _row("once")
-    inner = _carried_put(peer, author, path, inbox, expires_at=_now() + 3_000, once=True)
-    await _refused_at_dispatch(peer, author, inner, path, inbox, (501, "once_unsupported"))
 
 
 @pytest.mark.asyncio

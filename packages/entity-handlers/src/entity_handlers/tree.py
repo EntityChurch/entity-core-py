@@ -41,6 +41,9 @@ from entity_handlers._common import incomplete_walk_response as _incomplete_walk
 from entity_handlers._common import (
     refuse_an_emptied_resource as _refuse_an_emptied_resource,
 )
+from entity_handlers._common import (
+    require_single_resource_target as _require_single_resource_target,
+)
 from entity_handlers._common import unresolvable_tree_path as _unresolvable_tree_path
 from entity_handlers.attestation import keep_arriving_signatures
 from entity_handlers.manifest import error_response as _error_response
@@ -621,8 +624,21 @@ async def _handle_put(
     """
     # V7 §3.2: prefer the resource target; else the path rides in params
     # (sanctioned — the handler-side check below carries the auth obligation).
-    if ctx.resource_targets:
-        request_path = ctx.resource_targets[0]
+    #
+    # ⛔ **`put` writes at its resource, so §3.3's cardinality binds it**: more
+    # than one effective target is `ambiguous_resource` and a pattern is
+    # `malformed_resource`. This read `resource_targets[0]`, so two targets
+    # wrote the first and `…/card/*` bound a literal pattern key, `200` both
+    # times (go `-28-a`, K-27a-2's `core_effective_put_*` rows). An absent
+    # `resource` is `None` here and still falls to `params`; a present one
+    # emptied by `exclude` was refused in `handle`, above every operation.
+    if ctx.resource_targets is not None:
+        resolved, refusal = _require_single_resource_target(
+            ctx, "system/tree:put requires one concrete resource target (the path it writes)",
+        )
+        if refusal is not None:
+            return refusal
+        request_path = resolved or ""
     else:
         request_path = params.get("path", "")
     entity_data = params.get("entity")

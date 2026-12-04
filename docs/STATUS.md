@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-11-27 · public: v0.8.0 (master)_
+_Updated: 2026-11-28 · public: v0.8.0 (master)_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-11-27 at `6856 passed, 81 skipped in 194.06s`, exit 0.** The skips are
+measured 2026-11-28 at `6862 passed, 81 skipped in 226.50s`, exit 0.** The skips are
 `tests/interop/`, which need a live peer from another implementation and skip cleanly without
 one; the count moved 58 → 75 when the session landed, because live `http` is withdrawn by the
 cohort's ruling and the rows that only asserted that surface skip rather than lying — and
@@ -50,7 +50,28 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A response that reaches the frame budget defers the rest, and `missing` means only *not served* (2026-11-27, latest)
+## `once` is no longer part of the protocol (2026-11-28, latest)
+
+- Protocol 0.8.3.40 removed `once`. An EXECUTE carrying it is now executed like any other, and the same request sent
+  again is executed again. This peer used to refuse it (`501`, or `400` without a deadline or an author).
+- A `connect:renew` or `connect:ping` carrying `once: true` is served. It used to be refused `400`.
+- The published `execute`, `hello` and `authenticate` types no longer declare `once` or `once_max_ms`.
+
+The containerized suite is green: 6862 passed, 81 expected skips. The cohort's conformance validator passes this peer
+at both hash formats, with no failures.
+
+## One identity holds one live handshake token, however its sessions interleave (2026-11-28)
+
+- When this peer records a fresh handshake token for a remote identity, at `authenticate`, at `renew` or at a dialing
+  peer's grant, it revokes every live token it has recorded for that identity, in the same step. Two handshakes
+  racing for one identity cannot both end with a live token. This already held, but only because nothing in that code
+  path waited. A test now fails if that changes.
+- A handshake token whose record cannot be written is not delivered, and it is revoked.
+- `system/tree:put` refuses a resource with two targets or a pattern, which it used to write with `200`.
+
+The containerized suite is green: 6866 passed, 81 expected skips.
+
+## A response that reaches the frame budget defers the rest, and `missing` means only *not served* (2026-11-27)
 
 - Revision `fetch-entities` now stays within the connection's frame budget. Content `get` and `fetch-entities` list
   what did not fit as `deferred`, for the caller to ask for again. `missing` holds only hashes this peer does not serve.

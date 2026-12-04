@@ -99,7 +99,6 @@ _EXECUTE_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
     "capability": (bytes, bytearray),
     "audience": (str,),
     "expires_at": (int,),
-    "once": (bool,),
     "resource": (dict,),
     "deliver_to": (dict,),
 }
@@ -280,8 +279,6 @@ def execute_root_decode_defect(data: Any) -> str | None:
       :func:`_path_list_defect`;
     * it does **not** judge `params.data`, *"whose type is the operation's
       `input_type` and is the handler's to judge (`400 invalid_params`)"*;
-    * it does **not** judge `once`'s pairing with `author`/`expires_at` —
-      that is the **structure** step, after the address gate.
 
     ⚠ **`bool` is checked before `int`** by listing it in its own row: in
     Python `True` *is* an `int`, so an `expires_at` of `True` would pass an
@@ -479,7 +476,7 @@ class Execute:
     to appropriate handlers.
 
     Required fields: request_id, uri, operation, params
-    Optional fields: author, capability, audience, expires_at, once, resource,
+    Optional fields: author, capability, audience, expires_at, resource,
     deliver_to, deliver_token
 
     ⛔ **`stream` is GONE** (2026-10-15). It was declared on this dataclass and
@@ -550,25 +547,6 @@ class Execute:
     #: earlier it is a field anyone on the path could have set — *"a request
     #: that is both forged and expired is a forgery first."*
     expires_at: int | None = None
-
-    #: ⭐ **§4.2b — AT-MOST-ONCE, at the author's request.**
-    #:
-    #: > *"A request with `once: true` executes at most once at its `audience`
-    #: > before its `expires_at`, or is refused."*
-    #:
-    #: **The receiver cannot know which requests need it; the author can.** A
-    #: receiver-side guarantee has to record all of them, which is the cost
-    #: this proposal exists to remove. One signed field moves the choice to the
-    #: party that knows.
-    #:
-    #: ⚠ **This peer does NOT offer `once`** — it refuses it, `501
-    #: once_unsupported`, which §6 Q-5 makes the floor: *"a peer MAY offer it
-    #: and MUST refuse it if it does not. The refusal is what keeps the
-    #: guarantee honest."* The field is carried on this type so the refusal can
-    #: read it; nothing in this peer sets it, because *"an author MUST NOT send
-    #: `once` to a peer that has not declared it"* (RP-2) and we have no
-    #: counterpart declaring `once_max_ms` to send it to.
-    once: bool | None = None
 
     # Resource authorization
     resource: ResourceTarget | None = None  # Resource targets for dispatch-level auth
@@ -658,8 +636,6 @@ class Execute:
             data["audience"] = self.audience
         if self.expires_at is not None:
             data["expires_at"] = Uint(self.expires_at)
-        if self.once is not None:
-            data["once"] = self.once
         if self.resource is not None:
             data["resource"] = self.resource.to_dict()
         if self.deliver_to is not None:
@@ -700,7 +676,6 @@ class Execute:
             capability=data.get("capability"),
             audience=data.get("audience"),
             expires_at=data.get("expires_at"),
-            once=data.get("once"),
             resource=ResourceTarget.from_dict(resource_data) if resource_data else None,
             deliver_to=DeliverySpec.from_dict(deliver_to_data) if deliver_to_data else None,
             deliver_token=data.get("deliver_token"),

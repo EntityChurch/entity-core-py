@@ -3,8 +3,9 @@
 Three rules of `ENTITY-CORE-PROTOCOL` 0.8.3.29:
 
 * **§4.7 step 4 / D-6** — *"a connect EXECUTE carries none of `author`,
-  `capability`, `audience`, `expires_at` and no `once: true`"*, each `400
-  invalid_request`, **after** `501` and `409`;
+  `capability`, `audience` and `expires_at`"*, each `400 invalid_request`,
+  **after** `501` and `409` (a fifth, `once: true`, left with §4.2b at
+  0.8.3.40);
 * **§4.2a / D-6, the sender's half** — *"send them bare from every path"*;
 * **§6.8 item 1** — dispatch with no grant is only for a compiled handler
   *"whose `requested_scope` and `internal_scope` are each absent or empty"*;
@@ -149,37 +150,24 @@ class TestAConnectExecuteCarriesNoneOfTheFive:
         finally:
             session.close()
 
-    async def test_once_true_on_a_connect_operation_is_invalid_request(
-        self, server_peer,
+    @pytest.mark.parametrize("operation", ["ping", "renew"])
+    async def test_once_true_on_a_connect_operation_is_served(
+        self, server_peer, operation,
     ):
-        """*"`once: true` on `renew` or `ping` has no author"* (§5.2)."""
+        """0.8.3.40 took `once` out of the core: on a connect EXECUTE it is an
+        unknown member and ignored (§2.10), so the operation is served.
+
+        Until then step 4 refused it `400 invalid_request` as the fifth
+        member. go's `session_amend_d7_once_on_connect` drives `renew`.
+        """
         kp = Keypair.generate()
         session, cap = await _established(kp)
         try:
             pair = await _send(session, _connect_frame(
                 server_peer, kp, cap,
-                operation="ping", carrying={"once": True},
+                operation=operation, carrying={"once": True},
             ))
-            assert pair == (400, "invalid_request"), pair
-        finally:
-            session.close()
-
-    async def test_once_false_is_the_same_request_as_no_once(self, server_peer):
-        """§3.2: *"`once: false` is the same request as no `once`** and is
-        never refused for it."* (§4.2b, 0.8.3.27)
-
-        The row exists because `if data.get("once"):` and
-        `if data.get("once") is True:` are one character apart and only the
-        second is conformant.
-        """
-        kp = Keypair.generate()
-        session, cap = await _established(kp)
-        try:
-            status, code = await _send(session, _connect_frame(
-                server_peer, kp, cap,
-                operation="ping", carrying={"once": False},
-            ))
-            assert (status, code) == (200, ""), (status, code)
+            assert pair == (200, ""), pair
         finally:
             session.close()
 
@@ -214,10 +202,7 @@ class TestStepFourComesAfterStepsTwoAndThree:
             pair = await _send(session, _connect_frame(
                 server_peer, kp, cap,
                 operation="not-a-connect-operation",
-                carrying={
-                    **_all_four(server_peer, identity_hash, cap),
-                    "once": True,
-                },
+                carrying=_all_four(server_peer, identity_hash, cap),
             ))
             assert pair == (501, "unsupported_operation"), pair
         finally:
@@ -236,10 +221,7 @@ class TestStepFourComesAfterStepsTwoAndThree:
             pair = await _send(session, _connect_frame(
                 server_peer, kp, cap,
                 operation="authenticate",
-                carrying={
-                    **_all_four(server_peer, identity_hash, cap),
-                    "once": True,
-                },
+                carrying=_all_four(server_peer, identity_hash, cap),
             ))
             assert pair == (409, "connection_already_established"), pair
         finally:

@@ -51,6 +51,7 @@ DRAFT 4** (H-1, H-2, H-5, H-6 and H-7; H-3 and H-4 not built) and CONTINUATION's
 proposals built ahead of their fold: **`-K`** DRAFT 3 with Amendments 1–4 (issuance records; the record checked after
 revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender checks only that
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
+**`POST-0.8.3.39-B`** DRAFT 2's B1 (recording a fresh handshake token revokes every live one recorded for that identity; B2 left with `once`), **`0.8.3.40`'s removal of `once`** (§4.2b; `EXTENSION-ONCE` 0.1 is not built),
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
 chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the frame-budget `deferred` proposal DRAFT 3 (D-1 through D-5, callers and responders), the type-block proposal DRAFT 1's `authorized_data_hashes` rule, the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
@@ -64,6 +65,30 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**`once` is no longer part of the protocol (2026-11-28)**
+
+- **An EXECUTE carrying `once` is executed, and the same request sent again is executed again.** Protocol 0.8.3.40
+  removed `once`, so it is now an unknown field and ignored. This peer used to refuse it with `501 once_unsupported`,
+  and with `400 invalid_request` when it came without `expires_at` or without `author`. A `once` that is not a boolean
+  is ignored too, where it was refused `400`.
+- **A `connect:renew` or `connect:ping` carrying `once: true` is served.** It was refused `400 invalid_request`.
+  `author`, `capability`, `audience` and `expires_at` on a connect EXECUTE are still refused, as before.
+- **`system/protocol/execute` no longer declares `once`, and `system/protocol/connect/hello` and
+  `system/protocol/connect/authenticate` no longer declare `once_max_ms`.** This peer never sent `once_max_ms`.
+
+**One identity holds one live handshake token, however its sessions interleave (2026-11-28)**
+
+- **Recording a freshly minted handshake token revokes every live one recorded for that identity, in the same step**,
+  at `authenticate`, at `renew` and at a dialing peer's grant. Two `authenticate`s racing for one identity can no
+  longer both leave a live token. This already held at this peer, but only because nothing in that code path waited.
+  It is now one step that cannot wait, and a test fails if that changes.
+- **A handshake token is not delivered when the record of it cannot be written.** The write's refusal used to be
+  ignored, so the token went out while the record still named the one it replaced, where a withdrawal could not find
+  it. The authenticate or renew now fails, and the undelivered token is revoked.
+- **`system/tree:put` refuses a `resource` naming more than one target (`400 ambiguous_resource`) or a pattern (`400
+  malformed_resource`).** It wrote the first target, and bound a pattern such as `app/card/*` as a literal key, both
+  with `200`. A `put` with no `resource` still takes its path from `params`.
 
 **A response that reaches the frame budget defers the rest, and `missing` means only *not served* (2026-11-27)**
 

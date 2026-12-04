@@ -10,6 +10,18 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⛔ **TWO IMAGE BUILDS AT ONCE FIGHT OVER THE uv CACHE MOUNT, AND THE LOSER FAILS AS `Permission denied`.**
+  *2026-11-28. Enforcement point: none mechanical. The candidate is a `flock` around `make build`'s `podman build`.*
+  `make test` was started in the background and `validate-complete.sh python` right after it. Both build an image
+  against `--mount=type=cache,id=entity-core-py-uv`, and the validator's `uv sync` failed: *"Failed to write to the
+  distribution cache … `entity_sdk-0.10.0-py3-none-any.whl`: Permission denied (os error 13)"*. That pass's log reads
+  like a broken build and is not one: the next build, alone, succeeded. **That run is void, not a failure.**
+  **Run the validator after `make test` finishes, never alongside it**, because the validator calls `make build` in
+  this tree. The load costs you too: under the validator's load, `make test` failed
+  `test_result_delivery_spends_the_deliver_token.py::test_a_result_delivers_under_the_token_the_recipient_minted`,
+  whose `_eventually` gives an async inbox delivery 3 s of wall clock. The row passed 5/5 locally, and `make test`
+  passed when run alone. **A wall-clock row that fails only under load is the load, so re-run it alone before you bisect.**
+
 - ⛔ **`git add -A` IN THE MAIN TREE STAGES A RUNNING AGENT'S WORKTREE AS AN EMBEDDED
   GITLINK.** *2026-11-07. Enforcement point: `.gitignore` → `.claude/worktrees/`.*
   An `isolation: worktree` sub-agent checks out under `.claude/worktrees/agent-*`, inside this
@@ -375,9 +387,17 @@ if the declaration is right the fault is in the cache or the unpack, not in your
   identity from git config.
 
 - **NEVER MOVE THE WORKING TREE WHILE `make test` IS BUILDING ITS IMAGE — take a ruff delta with `make lint-delta`.**
-  *2026-11-25; recurred 2026-11-27. Enforcement point: `make lint-delta` / `lint-delta-native`
+  *2026-11-25; recurred 2026-11-27; **recurred 2026-11-28 in a new shape**: not a stash but an edit, a rename made to clear a ruff finding while the image was still at its `COPY` steps. Stopped and rerun. Enforcement point: `make lint-delta` / `lint-delta-native`
   (`scripts/ruff-delta.sh`), which reads the base through `git show` and exits non-zero if any changed file got worse.*
   Both times a `git stash` / `stash pop` to compare ruff counts ran while a background `make test` was at its `COPY`
   steps, so the image might have held either tree and the run had to be stopped and repeated. The second time this
   entry already said so: prose did not stop it, so the motive is removed instead. Once the log shows the dev stage's
   `COPY` steps done, the image is fixed and edits are safe; before that, read only.
+  ⛔ **Third time, second shape: this is a promotion candidate, and its real fix is not prose.** Owed: have `make test`
+  build from a snapshot of the working tree (e.g. a `tar` of `git ls-files -co --exclude-standard` into a temp
+  context), so an edit cannot race the image at all.
+
+- **The host's podman store fills with `entity-core-py:src-<sha>` tags that go's peer-manager builds and never
+  removes.** *2026-11-28: 98 tags; `/home` at 92%. Routed to go as P-28a-3.* `cmd/peer-manager/podman.go` tags every
+  tip it measures. Removing ours is safe when no container uses them: keep `:latest`, `-dev:latest` and the tip's tag,
+  `podman rmi` the rest. Shared layers mean that freed only ~3 GB; the bulk of the reclaimable space is other repos'.

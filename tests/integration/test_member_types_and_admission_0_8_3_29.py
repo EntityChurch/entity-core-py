@@ -326,6 +326,35 @@ class TestMemberTypesJudgesPresenceAndCardinality:
         finally:
             session.close()
 
+    @pytest.mark.parametrize("value", [True, 5])
+    async def test_once_is_an_unknown_member_and_is_ignored(
+        self, server_peer, value,
+    ):
+        """0.8.3.40 took `once` out of the core (§4.2b removed;
+        `EXTENSION-ONCE` 0.1 holds the analysis and no seat builds it).
+
+        So `once` is an unknown member, ignored (§2.10): the request executes,
+        and **the same envelope again executes again** — never `501
+        once_unsupported`, never `409 duplicate_request_id`. go's
+        `session_once_is_an_unknown_member` drives `True` twice; `5` is the
+        row that the core-typed `(bool,)` entry would have refused `400`.
+        """
+        kp = Keypair.generate()
+        session, cap, chain = await _established(kp)
+        try:
+            # A path every peer holds, so "executed" reads as `200`.
+            envelope = _raw_request(
+                server_peer, kp, cap, chain, once=value,
+                params=Entity(
+                    type="system/protocol/params", data={"path": "system"},
+                ).to_dict(include_hash=True),
+            )
+            for what in ("the first send", "the same envelope again"):
+                pair = await _send(session, envelope)
+                assert pair == (200, ""), (what, pair)
+        finally:
+            session.close()
+
 
 # ---------------------------------------------------------------------------
 # Resource admission — F157, both halves

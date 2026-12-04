@@ -72,14 +72,6 @@ class ConnectHello:
     the wire, and nothing checks it against the code that writes the wire."*
     The handshake worked throughout, on every seat, for the whole of the
     0.8.3 line.
-
-    ⚠ **`once_max_ms` is declared and this peer never sets it**, which is not
-    a contradiction: §4.2b item 7 puts the field in the type *"in both `hello`
-    and `authenticate`, because the session is symmetric"*, and **presence in
-    an instance is the offer** — *"present means offered"*. A peer that does
-    not offer `once` omits it from its hello and refuses `once` with `501`.
-    Leaving it out of the *type* would instead say the field does not exist,
-    which is a claim about the protocol rather than about this peer.
     """
 
     TYPE_NAME = "system/protocol/connect/hello"
@@ -90,7 +82,6 @@ class ConnectHello:
     hash_formats: list[str] | None = None
     key_types: list[str] | None = None
     skew_ms: Uint | None = None
-    once_max_ms: Uint | None = None
 
 
 @dataclass
@@ -786,12 +777,6 @@ def type_system_protocol_connect_authenticate() -> Entity:
                 "grant": {
                     "type_ref": "system/capability/grant", "optional": True,
                 },
-                # §4.2b item 7: `once_max_ms` is declared in **both** `hello`
-                # and `authenticate`, *"because the session is symmetric
-                # (§4.1): present means offered."* In the TYPE it is simply a
-                # member; **presence in an instance is the offer**, and this
-                # peer sets it in neither and refuses `once` with `501`.
-                "once_max_ms": {"type_ref": "primitive/uint", "optional": True},
             },
         },
     )
@@ -883,12 +868,6 @@ def type_system_protocol_execute() -> Entity:
                 # author's own session over a **secure** binding; required on
                 # every other authored request.
                 "expires_at": {"type_ref": "primitive/uint", "optional": True},
-                # ⭐ **At-most-once, at the author's request** (§4.2b). *"An
-                # unknown field is ignored (ADR-0002), so only a core field
-                # can oblige a refusal"* — which is why this is core and not
-                # an extension's: a peer that does not offer it MUST refuse
-                # the request rather than run it as if the field were absent.
-                "once": {"type_ref": "primitive/bool", "optional": True},
             },
         },
     )
