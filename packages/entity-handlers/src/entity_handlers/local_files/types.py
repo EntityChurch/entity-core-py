@@ -15,6 +15,10 @@ from __future__ import annotations
 from typing import Any
 
 TYPE_FILE: str = "local/files/file"
+#: The record bound at every path under a mapped prefix (DOMAIN-LOCAL-FILES
+#: v1.6 DRAFT 4 §11a L-1, APP-CONVENTION-FILES F-2). ``TYPE_FILE`` is the
+#: shape of a ``read`` and ``write`` RESULT only, and is never bound.
+TYPE_APP_FILE: str = "app/files/file"
 TYPE_DIRECTORY: str = "local/files/directory"
 TYPE_DIRECTORY_ENTRY: str = "local/files/directory/entry"
 TYPE_DELETED: str = "local/files/deleted"
@@ -131,6 +135,7 @@ __all__ = [
     "TYPE_DELETED",
     "TYPE_DIRECTORY",
     "TYPE_DIRECTORY_ENTRY",
+    "TYPE_APP_FILE",
     "TYPE_FILE",
     "TYPE_ROOT_CONFIG",
     "TYPE_WATCH_REQUEST",

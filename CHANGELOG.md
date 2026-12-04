@@ -53,7 +53,8 @@ revocation; a `nonce` on every runtime mint), **`-I`** DRAFT 1 (the sender check
 the target minted a presented credential), **`-P`** DRAFT 2 (a token a new mint replaces is revoked),
 **`PROPOSAL-THE-PUBLISHER-CHECKS-THAT-THE-INBOX-S-PEER-MINTED-THE-DELIVER-TOKEN-AND-THE-INBOX-DECIDES-WHAT-IT-COVERS`**
 DRAFT 2 with Amendment 1 (EXTENSION-SUBSCRIPTION 3.23, EXTENSION-INBOX 5.16), **`-M`** DRAFT 2 (a peer wildcard overlaps the peer it stands for), **`POST-0.8.3.37-A`** DRAFT 1 (at the sender, a
-chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4) and
+chain check that reads the clock is the target's), the content chunk-size proposal DRAFT 1 (C1, C3, C4), the `DOMAIN-LOCAL-FILES` v1.6 proposal DRAFT 4's §11a
+**L-1 and L-2** (with `APP-CONVENTION-FILES` F-2 and F-3) and
 **`-L`** Amendment 3's first pass with
 **`PROPOSAL-A-BINDING-ADMITS-ONLY-WHAT-ITS-CALLER-SUPPLIED-OR-COULD-ALREADY-READ`** DRAFT 3 Amendments 1–3 (a hash the caller
 names is authority to nothing; Amendments 2 and 3 in part, see below), REVISION 3.17's H-9, H-11 and H-12, the kept-version
@@ -63,6 +64,28 @@ V7 §8.4). **No named exceptions**: §3.6b and v1.30's third authority ending ar
 > ⚠ **This line names the fold, not the companion, for the first time.** DRAFT 18 and the core C/D lines are now folded
 > text, so citing them as drafts would claim this build targets something that no longer exists as a draft. The
 > repair set's §7 is still cited separately: it is built at three seats and **not** folded (arch `-06-a` §4).
+
+**A synced folder binds the person's file record, an unchanged file is not a write, and a continuation runs only on its armer's own authority (2026-11-25)**
+
+- **Local files bind `app/files/file`** at a mapped path: its bytes, its size, a media type only where the writer
+  declared one, and the writer's time. The record no longer carries the disk's path, a `written` flag or a media type
+  guessed from the file's extension, so one file has one record on every device that holds it. `local/files/file`
+  remains the shape of a `read` or `write` result and is never bound. A sync write is taken to disk from an
+  `app/files/file` only.
+- **A sync write that arrives just after a local save or read of the same file now lands.** For five seconds after
+  this peer's own `read` or `write` at a path, every incoming change there was skipped and never retried, so the
+  person's file kept its old bytes. Only the echo of this peer's own write is skipped now.
+- **A sync write of a file's own bytes, cut a different way, no longer rewrites the file.** The cached hash of a file
+  on disk is now used only under the chunking it was computed at.
+- **Reading or saving a file whose bytes have not changed binds nothing.** The comparison chunks the bytes the way the
+  bound record's own blob was chunked, never at a local default, so the record and its `modified_at` stay put and a
+  replica sees no change that nobody made.
+- **A continuation's `dispatch_capability` must be the armer's own**, or granted to this peer by the armer. A token
+  granted to anyone else is refused at install, `403 capability_denied`, whatever the target. It used to install when
+  its target was computed from the result or was a remote peer, or when someone the armer had delegated to granted it
+  to this peer.
+- **The armer's own token now installs at a local target.** It was refused there, on a reading of the continuation
+  extension's grantee rule that applies to a remote target only.
 
 **A forward step's own failure reaches its `on_error`, and `on_error` is delivered under the step's own authority (2026-11-25)**
 

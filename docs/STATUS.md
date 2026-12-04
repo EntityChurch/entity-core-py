@@ -50,7 +50,17 @@ rather than a scheme. See `CHANGELOG.md` and `AGENTS.md` §Versioning. This is
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A forward step's refusal reaches its `on_error`, under the step's own authority (2026-11-25, latest)
+## A synced folder binds the person's file record, and a continuation runs only on its armer's authority (2026-11-25, latest)
+
+- File sync (LOCAL-FILES L-1/L-2) is built. A mapped path binds `app/files/file`: its bytes, its size, a media type
+  only where the writer declared one, and the writer's time. Re-reading or re-saving unchanged bytes binds nothing.
+- A continuation installs only on a token granted to its armer, or to this peer by its armer. The armer's own token
+  now installs at a local target, and a third party's is refused at every target.
+
+The containerized suite is green: 6818 passed, 81 expected skips. What is left for the release is the cohort's full
+run at each seat's commit.
+
+## A forward step's refusal reaches its `on_error`, under the step's own authority (2026-11-25)
 
 - A forward continuation whose target refuses it now tells its `on_error`, where it used to tell nothing at all.
 - That delivery runs under the continuation's own `dispatch_capability`, not under the continuation handler's

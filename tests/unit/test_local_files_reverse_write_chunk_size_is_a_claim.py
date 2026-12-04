@@ -125,3 +125,50 @@ def test_cs_6_control_a_fixed_size_blob_of_other_bytes_is_written(tmp_path):
              included=_supplied(built.blob, *built.chunks))
         assert await _wait_for(lambda: path.read_bytes() == new, ticks=50)
     asyncio.run(go())
+
+
+def test_cs_3_as_the_wire_row_drives_it_a_remote_write_just_after_a_local_save_lands(tmp_path):
+    """go's CS-3 seeds B with the handler's own `write` and polls with `read`,
+    then binds B′. The recent-write tracker skipped EVERY change at a path for
+    five seconds after this peer's own bind there, so B′ was dropped with no
+    refire: live at py, *"after 10.077s the file still holds B"*. The rows
+    above seed the disk directly and never reached the tracker."""
+    from tests.unit.test_local_files_handler import _exec
+
+    async def go():
+        env = _make_env(tmp_path)
+        target = f"{env.prefix}x.txt"
+        resp = await _exec(env, "write", target=target, params={"bytes": b"B: the local save\n"})
+        assert resp["status"] == 200, resp
+        await _exec(env, "read", target=target)
+        new = b"B-prime: the sync that arrives within the window\n"
+        blob, chunks = _claiming(new, chunk_size=0)
+        path = _put(env, "x.txt", blob.compute_hash(), len(new), cap=_cap(env),
+                    included=_supplied(blob, *chunks))
+        assert await _wait_for(lambda: path.read_bytes() == new, ticks=100), (
+            "a remote write inside the tracker's window was dropped"
+        )
+    asyncio.run(go())
+
+
+def test_cs_6_as_the_wire_row_drives_it_a_cache_warmed_by_a_local_save_is_not_read_across_cuts(tmp_path):
+    """go's CS-6 seeds B with the handler's `write`, which warms the stat cache
+    with B's FastCDC hash. The cache held a bare hash, so the incoming
+    fixed-size blob of B hit it, compared unequal, and the file was rewritten:
+    live at py, *"modified_at … → …"*. The row above seeds the disk directly,
+    so its cache is cold and the recompute ran at the blob's own chunking."""
+    from tests.unit.test_local_files_handler import _exec
+
+    async def go():
+        env = _make_env(tmp_path)
+        body = b"CS-6: the file's bytes, and the remote write's, under fixed chunking"
+        resp = await _exec(env, "write", target=f"{env.prefix}x.txt", params={"bytes": body})
+        assert resp["status"] == 200, resp
+        path = Path(env.fs_root) / "x.txt"
+        inode = os.stat(path).st_ino
+        built = build_fixed_size(body, chunking.DEFAULT_CHUNK_SIZE)
+        _put(env, "x.txt", built.blob_hash, len(body), cap=_cap(env),
+             included=_supplied(built.blob, *built.chunks))
+        await _wait_for(lambda: os.stat(path).st_ino != inode, ticks=30)
+        assert os.stat(path).st_ino == inode, "rewritten: the cache answered across cuts"
+    asyncio.run(go())

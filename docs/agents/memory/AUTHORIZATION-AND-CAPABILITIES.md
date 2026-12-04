@@ -10,6 +10,19 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⛔ **A REFUSAL STRICTER THAN THE RULE CAN HIDE THE RULE'S HOLE: CHECK WHICH PATHS IT RUNS ON, NOT JUST WHAT IT REFUSES.**
+  *2026-11-25, arch A-25o-2. Enforcement point:
+  `tests/integration/test_continuation_stored_authority_t8.py::TestAThirdPartysTokenIsNeverArmed` (five arms, each red
+  with `_refuse_third_party_dispatch_capability` removed).*
+  py refused any `dispatch_capability` not granted to this host, reading CONTINUATION §4.2 (iii) as binding a local
+  target. It looked like the strongest posture in the cohort, and the go row's third-party arm would have read it as
+  correct. **It ran only inside the T8 static verify**, which skips a `target_extract` arm and a remote target, and it
+  admitted a leaf granted to this host by a delegate of the armer. So the third-party hole was open on three shapes
+  while the strict check refused the one shape the ruling admits (the armer's own token). The rule is one check at
+  install, ahead of every target branch: grantee is the armer, or grantee is this peer **and** granter is the armer.
+  ⚠ **When a security check sits inside a branch, list the branches it does not run on** before calling the property
+  held.
+
 - ⭐⭐ **A RULE THAT FIRES ON "A FRESH MINT" TURNS EVERY MINT SITE THAT SKIPS THE REUSE RULE INTO A REVOCATION OF A LIVE
   HOLDER. -P DID NOT BREAK RENEW. IT MADE RENEW'S MISSING REUSE STEP VISIBLE.**
   *2026-11-24, `8343f65`. Enforcement point:

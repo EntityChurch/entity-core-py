@@ -92,6 +92,9 @@ class StatKey:
 class _Entry:
     key: StatKey
     blob_hash: bytes
+    # The (chunking, chunk_size) the hash was computed under. A blob hash
+    # is a fact about the bytes AT those parameters only.
+    params: tuple[object, object]
     # Wall-clock ns at which we wrote this entry. The Git racy-clean
     # rule compares stat's mtime_ns against this; the smudge
     # discipline rewrites size=0 when mtime_ns >= cache_write_time_ns.
@@ -116,8 +119,17 @@ class StatCache:
     # Hit path — the hot read
     # ------------------------------------------------------------------
 
-    def lookup(self, fs_path: str, st: os.stat_result) -> "Hash | None":
+    def lookup(
+        self, fs_path: str, st: os.stat_result, *, chunking: object, chunk_size: object,
+    ) -> "Hash | None":
         """Return the cached blob hash if it's safe to skip a rechunk.
+
+        ⛔ **Only under the parameters it was computed at.** The entry held a
+        bare hash, so a FastCDC hash cached by a local `write` was compared
+        against an incoming fixed-size blob of the same bytes, read as
+        *differs*, and the file was rewritten (go's CS-6 row, chunk-size
+        proposal C4). Under other parameters this is a miss, and the caller
+        rechunks at the blob's own.
 
         Implements the Git racy-clean rule: all stat fields must match
         the cached entry AND the stat's ``mtime_ns`` must be strictly
@@ -130,7 +142,7 @@ class StatCache:
         if entry is None:
             return None
         observed = StatKey.from_stat(st)
-        if observed != entry.key:
+        if observed != entry.key or entry.params != (chunking, chunk_size):
             return None
         # Racy-clean rule: an mtime at-or-after our cache write time is
         # in the race window. We MUST rehash.
@@ -142,8 +154,12 @@ class StatCache:
     # Write path — the cold-miss restore
     # ------------------------------------------------------------------
 
-    def store(self, fs_path: str, st: os.stat_result, blob_hash: "Hash") -> None:
-        """Cache the blob hash for ``fs_path``.
+    def store(
+        self, fs_path: str, st: os.stat_result, blob_hash: "Hash", *,
+        chunking: object, chunk_size: object,
+    ) -> None:
+        """Cache the blob hash for ``fs_path``, computed at ``chunking`` /
+        ``chunk_size``.
 
         Implements Git's smudge-to-zero discipline: if the file's
         ``mtime_ns`` is at-or-after the cache write time (i.e., the
@@ -170,6 +186,7 @@ class StatCache:
         entry = _Entry(
             key=key,
             blob_hash=bytes(blob_hash),
+            params=(chunking, chunk_size),
             written_at_ns=cache_write_ns,
         )
         with self._lock:

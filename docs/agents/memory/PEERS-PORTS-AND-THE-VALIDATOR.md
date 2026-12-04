@@ -19,6 +19,10 @@ Nine instances of one class: a fixed port held by something that is not the peer
   go had written but not yet registered. That reads like a py failure and is not one. **The run is void**, and it broke
   the read-only rule for sibling trees. The fleet hook forbids `kill`, so a run started in the wrong place cannot be
   stopped by the agent. **Choose the place before you start the run.**
+  ⚠ **Copy `.git` too** (`tar -cf - .` in go's tree, extracted under `~/.cache/scratch/`, never `/tmp`, which is RAM
+  here). Since `d392a3ec` the script aborts with *"cannot read the git tree here … refusing to measure"* when the copy
+  has none, which reads like a failed run and is not one (2026-11-25). Set `ENTITY_PYTHON_DIR` to this repo: the
+  copy's `../entity-core-py` does not resolve.
 
 - ⭐⭐ **RUN SHA-384 WHENEVER YOU CITE A NUMBER, AND A FAILURE "BISECTED PRE-EXISTING" IS STILL A DEFECT: A BISECT SAYS
   WHEN, NOT WHY.**

@@ -51,7 +51,7 @@ from entity_handlers.local_files.operations import (
     atomic_write_file,
     atomic_write_file_stream,
 )
-from entity_handlers.local_files.types import TYPE_FILE
+from entity_handlers.local_files.types import TYPE_APP_FILE
 
 if TYPE_CHECKING:
     from entity_handlers.local_files.extension import LocalFilesExtension
@@ -63,7 +63,7 @@ _RECENT_WRITE_WINDOW_SECONDS: float = 5.0
 
 
 class RecentWriteTracker:
-    """Tracks recently-written tree paths for loop prevention.
+    """Tracks this peer's own recent binds, for loop prevention.
 
     The blob-hash circuit breaker in :func:`reverse_write` is the
     primary defense — when both sides chunk the same bytes with the
@@ -71,26 +71,38 @@ class RecentWriteTracker:
     is skipped. The tracker is a performance optimization that lets us
     skip the read-and-rechunk work entirely on the loop-back path
     (spec §5.5 MAY).
+
+    ⛔ **Keyed on the content bound, not the path alone.** It skipped
+    every change at a path for five seconds after this peer's own
+    `read` or `write` there, so a remote write landing in that window —
+    a sync arriving just after a local save, or while a reader polls the
+    file — was dropped, with no refire (go's CS-3 row, the first time it
+    could be read at py). An echo of our own bind carries the content we
+    bound; anything else is someone else's write. ``content`` is ``None``
+    for a delete.
     """
 
     def __init__(self, window_seconds: float = _RECENT_WRITE_WINDOW_SECONDS) -> None:
         self._window = window_seconds
         self._lock = threading.Lock()
-        self._written: dict[str, float] = {}
+        self._written: dict[str, tuple[float, bytes | None]] = {}
 
-    def mark_written(self, tree_path: str) -> None:
+    def mark_written(self, tree_path: str, content: bytes | None = None) -> None:
         with self._lock:
-            self._written[tree_path] = time.monotonic()
+            self._written[tree_path] = (
+                time.monotonic(), bytes(content) if content is not None else None,
+            )
 
-    def is_recently_written(self, tree_path: str) -> bool:
+    def is_recently_written(self, tree_path: str, content: bytes | None = None) -> bool:
         with self._lock:
-            t = self._written.get(tree_path)
-            if t is None:
+            entry = self._written.get(tree_path)
+            if entry is None:
                 return False
+            t, marked = entry
             if time.monotonic() - t > self._window:
                 del self._written[tree_path]
                 return False
-            return True
+            return marked == (bytes(content) if content is not None else None)
 
 
 class _ReverseWriteHook:
@@ -141,10 +153,10 @@ class _ReverseWriteHook:
         root = find_root_mapping(self._ext.roots, bare_path)
         if root is None or root.read_only:
             return False
-        if self._ext.reverse_tracker.is_recently_written(bare_path):
+        if self._ext.reverse_tracker.is_recently_written(bare_path, _event_content(event)):
             return False
         if event.kind != ChangeKind.DELETED:
-            if event.entity is None or event.entity.type != TYPE_FILE:
+            if event.entity is None or event.entity.type != TYPE_APP_FILE:
                 return False
         return True
 
@@ -162,24 +174,32 @@ class _ReverseWriteHook:
             return
         if root.read_only:
             return
-        if self._ext.reverse_tracker.is_recently_written(bare_path):
+        if self._ext.reverse_tracker.is_recently_written(bare_path, _event_content(event)):
             return
 
         if event.kind == ChangeKind.DELETED:
             _reverse_delete(root, bare_path, self._ext)
             return
 
-        # Only reverse-write file entities; other entities under the
-        # mapped prefix would be misuse and we let them ride in the tree
-        # without touching disk (the spec §5.2 "Only reverse-write file
-        # entities" guard).
-        if event.entity is None or event.entity.type != TYPE_FILE:
+        # Only reverse-write file records — `app/files/file`, the one record
+        # bound under a mapped prefix (v1.6 DRAFT 4 §11a L-1); other entities
+        # ride in the tree without touching disk (§5.2's guard).
+        if event.entity is None or event.entity.type != TYPE_APP_FILE:
             return
 
         _reverse_write(
             root, bare_path, event.entity, self._ext,
             admit=getattr(event.context, "admit", None),
         )
+
+
+def _event_content(event: ChangeEvent) -> bytes | None:
+    """The ``content`` an event's file record names; ``None`` for a delete
+    or a record that names none."""
+    if event.kind == ChangeKind.DELETED or event.entity is None:
+        return None
+    content = (event.entity.data or {}).get("content")
+    return bytes(content) if isinstance(content, (bytes, bytearray)) else None
 
 
 def install_reverse_write_hook(extension: "LocalFilesExtension") -> _ReverseWriteHook:
@@ -318,7 +338,9 @@ def _reverse_write(
         # (Git's discipline), so we only get hits when we can prove
         # the file hasn't been touched after the cache write.
         if st is not None:
-            cached = extension.stat_cache.lookup(fs_path, st)
+            cached = extension.stat_cache.lookup(
+                fs_path, st, chunking=incoming_chunking, chunk_size=incoming_chunk_size,
+            )
             if cached is not None:
                 if cached == blob_hash:
                     return
@@ -350,7 +372,10 @@ def _reverse_write(
                         # default parameters only by coincidence.
                         current = None
                     if current is not None:
-                        extension.stat_cache.store(fs_path, st, current.blob_hash)
+                        extension.stat_cache.store(
+                            fs_path, st, current.blob_hash,
+                            chunking=incoming_chunking, chunk_size=incoming_chunk_size,
+                        )
                         if current.blob_hash == blob_hash:
                             return
 
@@ -369,7 +394,7 @@ def _reverse_write(
     # payloads from the content store directly into the atomic-write
     # pipeline so peak memory stays ~max_chunk_size regardless of blob.
     total_size = int(blob_entity.data.get("total_size", 0) or 0)
-    extension.reverse_tracker.mark_written(tree_path)
+    extension.reverse_tracker.mark_written(tree_path, blob_hash)
     try:
         if total_size >= _STREAMING_THRESHOLD:
             stream = stream_reassemble(blob_hash, store)
@@ -399,7 +424,10 @@ def _reverse_write(
     # stored size is zeroed and the next lookup is a forced miss.
     try:
         new_st = os.stat(fs_path, follow_symlinks=False)
-        extension.stat_cache.store(fs_path, new_st, blob_hash)
+        extension.stat_cache.store(
+            fs_path, new_st, blob_hash,
+            chunking=incoming_chunking, chunk_size=incoming_chunk_size,
+        )
     except OSError:
         # Stat failed (race with delete?) — don't cache. Next event
         # pays a rechunk; correctness intact.

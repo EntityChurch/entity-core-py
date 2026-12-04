@@ -42,8 +42,10 @@ _BYTES_MODE_MAX_SIZE: int = MAX_MESSAGE_SIZE
 from entity_handlers._common import error_response, resource_target
 from entity_handlers.content.chunking import (
     CHUNK_TYPE,
+    CHUNKING_FASTCDC_NC2,
     DEFAULT_CHUNK_SIZE,
     MIN_CHUNK_SIZE,
+    build_blob,
     build_blob_streaming,
     build_fastcdc,
     reassemble_content,
@@ -57,6 +59,7 @@ from entity_handlers.local_files.config import (
     resolve_fs_path,
 )
 from entity_handlers.local_files.types import (
+    TYPE_APP_FILE,
     TYPE_DELETED,
     TYPE_DIRECTORY,
     TYPE_FILE,
@@ -483,6 +486,81 @@ def _envelope_response(
 
 
 # -----------------------------------------------------------------------------
+# The bound record (v1.6 DRAFT 4 §11a L-1, L-2)
+# -----------------------------------------------------------------------------
+
+
+def _unchanged_bytes(
+    ctx: HandlerContext, tree_path: str, raw_bytes: bytes | None, blob_hash: Hash,
+) -> bool:
+    """L-2 / F-3: the bytes hash, under the bound blob's OWN ``chunking`` and
+    ``chunk_size`` (never a local default), to the ``content`` of the
+    ``app/files/file`` already bound at ``tree_path``.
+
+    ``blob_hash`` is the bytes' blob at the local default. The bound blob's
+    own parameters are tried only when they differ from it, and only when
+    this peer holds that blob; a recompute that cannot run answers *changed*
+    (chunk-size proposal C3), so the bind goes ahead.
+    """
+    tree = ctx.emit_pathway.entity_tree
+    bound_hash = tree.get(tree.normalize_uri(tree_path))
+    if bound_hash is None:
+        return False
+    store = ctx.emit_pathway.content_store
+    bound = store.get(bound_hash)
+    if bound is None or bound.type != TYPE_APP_FILE:
+        return False
+    content = (bound.data or {}).get("content")
+    if not isinstance(content, (bytes, bytearray)):
+        return False
+    if bytes(content) == bytes(blob_hash):
+        return True
+    if raw_bytes is None:
+        return False
+    blob = store.get(bytes(content))
+    if blob is None or blob.type != "system/content/blob":
+        return False
+    chunk_size = blob.data.get("chunk_size")
+    chunking = blob.data.get("chunking")
+    if chunk_size == DEFAULT_CHUNK_SIZE and chunking in (None, CHUNKING_FASTCDC_NC2):
+        return False
+    try:
+        rebuilt = build_blob(raw_bytes, chunk_size=chunk_size, chunking=chunking)
+    except (ValueError, TypeError):
+        return False
+    return bytes(rebuilt.blob_hash) == bytes(content)
+
+
+def _bind_file_record(
+    ctx: HandlerContext,
+    tree_path: str,
+    *,
+    raw_bytes: bytes | None,
+    blob_hash: Hash,
+    size: int,
+    modified_at: int,
+    media_type: str | None,
+    emit_ctx: EmitContext,
+) -> None:
+    """L-1: bind F-2's ``app/files/file`` at ``tree_path`` — ``content``,
+    ``size``, a ``media_type`` only where the writer declared one, and the
+    writer's time — unless L-2 says these bytes are already bound there.
+
+    Nothing the disk observed goes in it: no root-relative path, no
+    ``written`` flag, no extension guess. ``modified_at`` is the disk's time
+    and is taken only for NEW bytes, so a replica of unchanged bytes never
+    carries a new one (F-2: *"once, at first index"*). The disk's
+    observations stay in the host-local stat cache.
+    """
+    if _unchanged_bytes(ctx, tree_path, raw_bytes, blob_hash):
+        return
+    data: dict[str, Any] = {"content": blob_hash, "size": size, "modified_at": modified_at}
+    if media_type is not None:
+        data["media_type"] = media_type
+    ctx.emit_pathway.emit(tree_path, Entity(type=TYPE_APP_FILE, data=data), emit_ctx)
+
+
+# -----------------------------------------------------------------------------
 # read (§4.1)
 # -----------------------------------------------------------------------------
 
@@ -554,6 +632,7 @@ async def handle_read(
         # blob (which only matters when total_size ≤ MIN_CHUNK_SIZE,
         # i.e. small files; ≥64 MiB files are far above that boundary).
         chunks = None
+        raw_bytes: bytes | None = None
     else:
         try:
             raw_bytes = _open_read_nofollow(fs_path)
@@ -572,7 +651,10 @@ async def handle_read(
     # reverse-write event for this path short-circuits the rechunk.
     # The cache's smudge-to-zero discipline handles the within-same-ns
     # race (file modified within the same nanosecond window we cache).
-    ext.stat_cache.store(fs_path, stat, blob_hash)
+    ext.stat_cache.store(
+        fs_path, stat, blob_hash,
+        chunking=CHUNKING_FASTCDC_NC2, chunk_size=DEFAULT_CHUNK_SIZE,
+    )
 
     # v1.3 §10.2 L8: NFC-normalize the relative_path before binding
     # into the tree. Non-UTF-8 (surrogate-escape) names → 400.
@@ -598,14 +680,16 @@ async def handle_read(
 
     file_entity = Entity(type=TYPE_FILE, data=file_data)
 
-    # Cache the read in the tree (§4.1: subsequent tree:get returns the
-    # cached entity without touching the filesystem). Marks the path as
-    # recently written so the reverse-write subscription's blob-hash
-    # circuit breaker is the primary defense — the recent-write tracker
-    # avoids the cost of re-reading and re-chunking the same bytes.
-    ext.reverse_tracker.mark_written(tree_path)
-    ctx.emit_pathway.emit(
-        tree_path, file_entity, EmitContext.from_handler_grant(ctx, "read")
+    # Index the read in the tree (§4.1). The RESULT above is
+    # `local/files/file`; the path binds `app/files/file` (L-1), and a read
+    # of bytes already bound there binds nothing (L-2). An extension guess is
+    # not a declaration, so a read binds no media_type. Marked as recently
+    # written so the reverse-write listener skips this peer's own bind.
+    ext.reverse_tracker.mark_written(tree_path, blob_hash)
+    _bind_file_record(
+        ctx, tree_path, raw_bytes=raw_bytes, blob_hash=blob_hash,
+        size=int(stat.st_size), modified_at=int(stat.st_mtime * 1000),
+        media_type=None, emit_ctx=EmitContext.from_handler_grant(ctx, "read"),
     )
 
     included = _build_included(blob_hash, blob, chunks, ctx=ctx)
@@ -780,7 +864,10 @@ async def handle_write(
     # event triggered by *our own* tree emit (the loop-back) doesn't
     # rechunk. The recent-write tracker also covers this within its
     # 5s window; the stat-cache covers it indefinitely.
-    ext.stat_cache.store(fs_path, stat, blob_hash)
+    ext.stat_cache.store(
+        fs_path, stat, blob_hash,
+        chunking=blob.data.get("chunking"), chunk_size=blob.data.get("chunk_size"),
+    )
 
     # v1.3 §10.2 L8: NFC-normalize before binding into the tree.
     normalized_path = _normalize_relative_path(relative_path)
@@ -806,12 +893,18 @@ async def handle_write(
 
     file_entity = Entity(type=TYPE_FILE, data=file_data)
 
-    # Mark before emit — the subscription hook fires synchronously from
-    # the emit, and the recent-write tracker is what short-circuits the
-    # reverse-write feedback loop on the local path.
-    ext.reverse_tracker.mark_written(tree_path)
-    ctx.emit_pathway.emit(
-        tree_path, file_entity, EmitContext.from_handler_context(ctx, "write")
+    # Mark before emit — the recent-write tracker is what short-circuits
+    # the reverse-write feedback loop on the local path. The disk write
+    # above always runs (the disk may differ from the bound record); only
+    # the REBIND of unchanged bytes is skipped (L-2), and the declared
+    # media_type is the only one bound (L-1).
+    ext.reverse_tracker.mark_written(tree_path, blob_hash)
+    declared = params.get("media_type")
+    _bind_file_record(
+        ctx, tree_path, raw_bytes=raw_bytes, blob_hash=blob_hash,
+        size=int(stat.st_size), modified_at=int(stat.st_mtime * 1000),
+        media_type=declared if isinstance(declared, str) and declared else None,
+        emit_ctx=EmitContext.from_handler_context(ctx, "write"),
     )
 
     included = _build_included(blob_hash, blob, chunks, ctx=ctx)

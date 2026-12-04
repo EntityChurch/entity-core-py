@@ -59,6 +59,7 @@ from entity_handlers.local_files import (
     LOCAL_FILES_TYPE_DEFS,
     TYPE_DELETED,
     TYPE_DIRECTORY,
+    TYPE_APP_FILE,
     TYPE_FILE,
 )
 
@@ -829,9 +830,8 @@ def test_reverse_write_uses_incoming_chunk_size_for_circuit_breaker(tmp_path):
         # MUST rechunk at non_default (256 KiB), produce the same
         # hash as result.blob_hash, and skip the rewrite.
         file_entity = Entity(
-            type=TYPE_FILE,
+            type=TYPE_APP_FILE,
             data={
-                "path": "shared.bin",
                 "size": len(body),
                 "content": result.blob_hash,
             },
@@ -897,9 +897,8 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
             _reverse_mod, "atomic_write_file_stream", side_effect=_spy
         ):
             file_entity = Entity(
-                type=TYPE_FILE,
+                type=TYPE_APP_FILE,
                 data={
-                    "path": "big.txt",
                     "size": len(body),
                     "content": result.blob_hash,
                 },
@@ -962,9 +961,8 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
 
         with _mock.patch.object(_reverse_mod, "build_blob", side_effect=_spy_build):
             file_entity = Entity(
-                type=TYPE_FILE,
+                type=TYPE_APP_FILE,
                 data={
-                    "path": "stable.txt",
                     "size": len(body),
                     "content": blob_hash,
                 },
@@ -1016,9 +1014,8 @@ def test_reverse_write_rejects_path_traversal(tmp_path):
         escape_target = f"{env.prefix}../outside-root.txt"
 
         file_entity = Entity(
-            type=TYPE_FILE,
+            type=TYPE_APP_FILE,
             data={
-                "path": "../outside-root.txt",
                 "size": len(body),
                 "content": result.blob_hash,
             },
@@ -1091,9 +1088,8 @@ def test_reverse_write_projects_tree_to_disk(tmp_path):
         # tree under the mapped prefix (not via the handler — this
         # models an external sync delivery, not a local write).
         file_entity = Entity(
-            type=TYPE_FILE,
+            type=TYPE_APP_FILE,
             data={
-                "path": "from-sync.txt",
                 "size": len(body),
                 "content": result.blob_hash,
             },

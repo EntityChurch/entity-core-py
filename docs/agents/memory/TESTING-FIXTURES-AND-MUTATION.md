@@ -10,6 +10,15 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **SEED A ROW'S STARTING STATE THE WAY THE WIRE ROW DOES. A FIXTURE THAT WRITES THE DISK DIRECTLY SKIPS THE GUARD THE
+  HANDLER'S OWN WRITE ARMS.**
+  *2026-11-25, go's CS-3 at py. Enforcement point:
+  `tests/unit/test_local_files_reverse_write_chunk_size_is_a_claim.py::test_cs_3_as_the_wire_row_drives_it_a_remote_write_just_after_a_local_save_lands`.*
+  py's CS-3 unit rows were green. The wire row was red: it seeds B with the handler's `write` and polls with `read`, and
+  each of those armed the recent-write tracker, which then dropped the remote write of B′ for five seconds with no
+  refire. The unit rows seeded B with `path.write_bytes`, so the tracker never ran. **Before calling a unit row the wire
+  row's twin, diff the two setups, not the two assertions.**
+
 - ⭐ **A HANDLER HARNESS CANNOT SEE A HOLE WHOSE GATE IS THE DISPATCHER. DRIVE `_dispatch_local_execute` FOR IT.**
   *2026-11-25, `-M` Amendment 1 (`2221f45`). Enforcement point: the dispatch-level row
   `TestTheRootWildcardAtDispatch` in `tests/integration/test_m_peer_wildcard_overlaps_the_peer_it_stands_for.py`.*
