@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured 2026-12-17 (`cc2ec76`): `8357 passed, 83 skipped, 2 xfailed
-in 228.38s`, exit 0.** (Local `--ignore=tests/interop` at the same tip: `8378 passed, 2 xfailed`.)
+**Measured 2026-12-19 (`5acae4c`): `8430 passed, 83 skipped, 2 xfailed
+in 223.27s`, exit 0.** (Local `--ignore=tests/interop` not re-measured at this tip.)
 A cold run adds the image build. **The 83 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and five `tests/conformance/` rows reading a vector file or spec text from a SIBLING

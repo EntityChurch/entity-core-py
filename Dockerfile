@@ -42,10 +42,18 @@ RUN --mount=type=cache,id=entity-core-py-uv,target=/root/.cache/uv \
 # Slim image with just the venv + entity-core CLI as the entrypoint.
 FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
 
+# `REVISION_PERFILE=1` builds the per-file merge's image (`make build
+# PERFILE=1`, tagged `entity-core-py-perfile`): the revision handler runs the
+# per-file draft by default. Empty builds exactly what it always built. The
+# label says which, so a per-file image is never scored as the default build.
+ARG REVISION_PERFILE=
+LABEL org.entity.revision.perfile="${REVISION_PERFILE}"
+
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    HOME=/home/entity
+    HOME=/home/entity \
+    ENTITY_REVISION_PERFILE="${REVISION_PERFILE}"
 
 RUN groupadd --system --gid 1000 entity && \
     useradd  --system --uid 1000 --gid entity --home-dir /home/entity --shell /bin/bash entity && \

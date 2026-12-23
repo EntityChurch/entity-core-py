@@ -11,15 +11,16 @@ index, on demand.
 |---|---|---|
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 32 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 34 |
-| [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 50 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 117 |
-| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 100 |
+| [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 51 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 120 |
+| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 101 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 25 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 22 |
-| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 33 |
-| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 24 |
+| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 35 |
+| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 25 |
 
-⚠ **Measured, 2026-12-17 (b) after FOLLOWING §28.2** (**437** total, ±0 — one validator entry amended: name a frozen
+⚠ **Measured, 2026-12-19 after per-file DRAFT 12 and own resolution** (**445** total, +3 — two testing (a mutation that matches twice; a stub behind a swallowing `except`), one authorization (a display a commit moves is the caller's write); the testing entry *a destructive branch no row drives* amended with its second shape, a promotion candidate); after per-file DRAFT 11 (442, +1 — one validator (built ahead of the oracle, a red row may be an arm the amendment retires)); after per-file DRAFT 10 (441, +2 — one spec-reading (porting the first kernel's function ports its readings), one build (ruff from the dev image: pipe, never mount)); after per-file DRAFT 9 (439, +2 — one testing (a remote that sends more than the
+minimum hides a receiver that fetches less), one validator (scoring the per-file build)); after FOLLOWING §28.2 (437, ±0 — one validator entry amended: name a frozen
 copy from the copy; the session's other lesson, *a published type that lags the spec while every behavior row passes*,
 is a check instead: `tests/conformance/test_revision_types_match_the_spec.py`, a census with a two-way ledger); after REVISION 3.21 and the direct-tree-write audit (437, ±0 — one spec-reading
 added (read a folded row from the landed table); the dispatch entry *a write a subscriber must see goes through the

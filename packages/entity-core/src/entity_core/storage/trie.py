@@ -651,6 +651,38 @@ def _collect_reachable_tuples(
 # ---------------------------------------------------------------------------
 
 
+def trie_lookup(
+    root_hash: Hash, relative_key: str, content_store: Any,
+) -> tuple[bytes | None, bytes]:
+    """``(value_hash, holder)``: the binding at ``relative_key`` — ``None``
+    where the trie binds nothing there — and the node whose bucket holds it,
+    or the last node the descent reached where it binds nothing.
+
+    The holder is §3.8 R3's ``declared_by`` for a read of the value that
+    cannot be made: the node that names it, never the root above it.
+
+    Raises:
+        IncompleteWalk: a node on the key's path did not resolve (R1).
+    """
+    routing = hash_bytes_of(relative_key)
+    node_hash = bytes(root_hash)
+    node = _load_declared(node_hash, content_store, None)
+    for level in range(MAX_LEVELS):
+        p = position_at_level(routing, level)
+        if not node.bitmap & (1 << p):
+            return None, node_hash
+        entry = node.data[_data_index(node.bitmap, p)]
+        if _is_bucket(entry):
+            for k, v in entry:
+                if k == relative_key:
+                    return v, node_hash
+            return None, node_hash
+        child = bytes(entry)
+        node = _load_declared(child, content_store, node_hash)
+        node_hash = child
+    return None, node_hash
+
+
 def collect_all_bindings(
     node_hash: Hash,
     path_prefix: str,

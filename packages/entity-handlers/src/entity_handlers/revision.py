@@ -43,6 +43,7 @@ from entity_core.storage.trie import (
     collect_all_bindings,
     collect_trie_entities_except,
     collect_trie_hashes,
+    trie_diff,
 )
 from entity_core.types.deletion_marker import (
     deletion_marker_hash,
@@ -75,6 +76,19 @@ VERSION_ENTRY_TYPE = "system/revision/entry"
 
 # Conflict entity type
 CONFLICT_TYPE = "system/revision/conflict"
+
+
+def _pf() -> Any:
+    """The per-file merge (`revision_perfile`), which imports this module."""
+    from entity_handlers import revision_perfile
+
+    return revision_perfile
+
+
+def _perfile(emit: Any) -> bool:
+    """Whether the peer whose pathway this is runs the per-file merge — a
+    switch, off on every peer not built with `RevisionPerFileExtension`."""
+    return _pf().enabled(emit)
 
 
 # =============================================================================
@@ -884,7 +898,14 @@ def _under(ctx: HandlerContext, version: bytes, memo: dict[bytes, set[bytes]]) -
         raise _ShallowHistoryError(version)
     parents = [p for p in (entity.data.get("parents") or []) if p]
     cover: set[bytes] = {version}
-    if len(parents) >= 2:
+    if len(parents) >= 2 and entity.data.get("derived") is True and _perfile(ctx.emit_pathway):
+        # Per-file §12.4, §14.3: a derived version's parents are its cover,
+        # so it is placed by them, as a cross-link is.
+        union: set[bytes] = set()
+        for p in parents:
+            union |= _under(ctx, p, memo)
+        cover = _maximal(ctx, union)
+    elif len(parents) >= 2:
         parent_entities = [_get_version_entity(ctx, p) for p in parents]
         missing = [p for p, e in zip(parents, parent_entities, strict=True) if e is None]
         if missing:
@@ -1260,12 +1281,25 @@ def _apply_bindings_on_pathway(
     Every reserved subtree is left as it is (Rev 6 #10, `_is_reserved`).
 
     Writes go through the emit pathway so cascade consumers fire. Returns the
-    counts and ``cascade_warnings`` for any write answered 207 or refused."""
+    counts and ``cascade_warnings`` for any write answered 207 or refused.
+
+    Under the per-file merge, records under `.conflicts/` are kept in step by
+    :func:`_pf_records` (§11.2), and a display the head being replaced shows
+    and the target does not (a kept copy) has ended: it is unbound where live
+    still holds that head's value (§11.3)."""
     tree = emit.entity_tree
     cascade_warnings: list[dict[str, Any]] = []
     applied = 0
     removed = 0
     reserved_skipped = 0
+    records: dict[str, bytes] | None = None
+    if _perfile(emit):
+        pf = _pf()
+        records = {k: v for k, v in bindings.items() if k.startswith(pf.CONFLICTS_DIR)}
+        bindings = {k: v for k, v in bindings.items() if not k.startswith(pf.CONFLICTS_DIR)}
+        for rel in from_bindings.keys() - bindings.keys():
+            if not rel.startswith(pf.CONFLICTS_DIR) and pf.kept_copy_owner(rel) is not None:
+                bindings[rel] = deletion_marker_hash()
     for relative, h in bindings.items():
         uri = tree.normalize_uri(prefix + relative)
         if _is_reserved(uri):
@@ -1280,12 +1314,79 @@ def _apply_bindings_on_pathway(
             removed += 1
         else:
             applied += 1
+    if records is not None:
+        _pf_records(emit, prefix, from_bindings, records, emit_ctx)
     return {
         "applied": applied,
         "removed": removed,
         "reserved_skipped": reserved_skipped,
         "cascade_warnings": cascade_warnings,
     }
+
+
+def _records_of(cs: Any, root: bytes | None) -> dict[str, bytes]:
+    """A version tree's bindings under `.conflicts/`."""
+    if root is None:
+        return {}
+    conflicts_dir = _pf().CONFLICTS_DIR
+    return {
+        k: h for k, h in collect_all_bindings(root, "", cs) if k.startswith(conflicts_dir)
+    }
+
+
+def _pf_records(
+    emit: EmitPathway,
+    prefix: str,
+    from_bindings: dict[str, bytes],
+    target: dict[str, bytes],
+    emit_ctx: EmitContext | None,
+) -> None:
+    """Per-file §11.2: bind :func:`_pf_record_steps`, which keep the live
+    tree's `.conflicts/` a transcription of the records the head binds."""
+    _pf_apply_record_steps(emit, _pf_record_steps(emit, prefix, from_bindings, target), emit_ctx)
+
+
+def _pf_record_steps(
+    emit: EmitPathway,
+    prefix: str,
+    from_bindings: dict[str, bytes],
+    target: dict[str, bytes],
+) -> list[tuple[str, str, bytes | None]]:
+    """Per-file §11.2: the writes that make the live tree's `.conflicts/`
+    a transcription of the records the head binds, as ``(rel, uri, hash)``,
+    ``None`` an unbind. A present record is replaced by the target's, or
+    unbound where the target binds none, without invariant (2)'s condition,
+    since no present record is anyone's write. An absent record where the
+    replaced head binds one is a person's accept, and is left alone.
+    ``target`` is the target's bindings under `.conflicts/`. Computed before
+    anything is written, so a caller-authorized operation can check each
+    one first (`EXTENSION-REVISION` §9.5: no partial writes)."""
+    conflicts_dir = _pf().CONFLICTS_DIR
+    tree = emit.entity_tree
+    live_dir = tree.normalize_uri(prefix + conflicts_dir)
+    cand = {k for k in from_bindings.keys() | target.keys() if k.startswith(conflicts_dir)}
+    cand |= {conflicts_dir + uri[len(live_dir):] for uri in tree.list_prefix(live_dir)}
+    steps: list[tuple[str, str, bytes | None]] = []
+    for rel in sorted(cand):
+        uri = tree.normalize_uri(prefix + rel)
+        cur = tree.get(uri)
+        t = target.get(rel)
+        t = None if t is None or is_deletion_marker(t) else t
+        f = from_bindings.get(rel)
+        f = None if f is None or is_deletion_marker(f) else f
+        if (cur is not None and cur != t) or (cur is None and f is None and t is not None):
+            steps.append((rel, uri, t))
+    return steps
+
+
+def _pf_apply_record_steps(
+    emit: EmitPathway, steps: list[tuple[str, str, bytes | None]], emit_ctx: EmitContext | None,
+) -> None:
+    for _rel, uri, h in steps:
+        if h is None:
+            emit.delete(uri, emit_ctx)
+        else:
+            emit.emit_hash(uri, h, emit_ctx)
 
 
 def _compute_snapshot_diff(
@@ -1436,7 +1537,6 @@ def _find_merge_strategy(
     one for everything else `fnmatch` can express.
     """
     cs = ctx.emit_pathway.content_store
-    tree = ctx.emit_pathway.entity_tree
 
     local_entity = cs.get(local_hash) if local_hash else None
     remote_entity = cs.get(remote_hash) if remote_hash else None
@@ -1447,7 +1547,18 @@ def _find_merge_strategy(
     if remote_entity and (not local_entity or remote_entity.type != local_entity.type):
         types_to_check.append(remote_entity.type)
 
-    for type_name in types_to_check:
+    return _peer_merge_config(ctx, path, types_to_check) or ("three-way", None)
+
+
+def _peer_merge_config(
+    ctx: HandlerContext, path: str, type_names: list[str],
+) -> tuple[str, str | None] | None:
+    """§5.1 steps 1 and 2 — the per-type config for the first of
+    ``type_names`` that has one, else the most specific per-path config —
+    as ``(strategy, handler_path)``; ``None`` where this peer configures
+    nothing at ``path``. The default three-way is no configuration, which is
+    what a peer's own resolution needs to know (per-file §9.3)."""
+    for type_name in type_names:
         config_path = f"system/revision/config/merge/type/{type_name}"
         config_entity = _get_entity_at_path(ctx, config_path)
         if config_entity and config_entity.data.get("strategy"):
@@ -1470,7 +1581,7 @@ def _find_merge_strategy(
     if best_strategy:
         return best_strategy, best_handler
 
-    return "three-way", None
+    return None
 
 
 def _matching_merge_configs(ctx: HandlerContext, path: str):
@@ -1534,6 +1645,14 @@ def _find_deletion_resolution(
     write time. Defensive read-time guard collapses any non-conforming
     value back to the default via `_effective_deletion_resolution`.
     """
+    return _peer_deletion_config(ctx, path) or DELETION_RESOLUTION_DEFAULT
+
+
+def _peer_deletion_config(ctx: HandlerContext, path: str) -> str | None:
+    """The `deletion_resolution` this peer configures at ``path``, most
+    specific match first; ``None`` where it configures none, or the winning
+    value is not one §2.3 admits (read as the default, which is no
+    configuration: per-file §9.3, §11.5)."""
     best_key: tuple[int, int, str, str] | None = None
     best_value: str | None = None
 
@@ -1546,7 +1665,7 @@ def _find_deletion_resolution(
             best_key = key
             best_value = dr
 
-    return _effective_deletion_resolution(best_value)
+    return best_value if best_value in DELETION_RESOLUTION_VALID else None
 
 
 async def _dispatch_merge_handler(
@@ -3123,6 +3242,17 @@ async def _handle_commit(
     # Build content-addressed trie
     trie_root = build_trie(sorted_bindings, content_store)
 
+    # Per-file §12.3, §15.2: a writing version's records are its base state's,
+    # less those of the units it writes, never what the live tree holds under
+    # `.conflicts/` (§11.2: nothing displayed is a write).
+    parent_root: bytes | None = None
+    perfile = _perfile(ctx.emit_pathway)
+    if perfile and head_hash is not None:
+        parent = content_store.get(head_hash)
+        if parent is not None and parent.type == VERSION_ENTRY_TYPE:
+            parent_root = parent.data.get("root")
+            trie_root = _pf().writer_records(content_store, parent_root, trie_root)
+
     # §6.2 no-op commit dedup: if the current head already describes the
     # freshly-computed trie root, return it without creating a redundant
     # entry. Mirrors the dedup in §6.1 auto-version.
@@ -3142,6 +3272,26 @@ async def _handle_commit(
                 "result": commit_result.to_dict(),
             }
 
+    # Per-file §11.2's `commit (records)` row: the live tree's records follow
+    # the new head, under the caller's capability or as the peer's own act. A
+    # commit that serves nobody binds nothing there. Each is checked before
+    # the first write, and one denied refuses the commit whole: §9.5's *"If
+    # any path is denied, the entire operation MUST fail — no partial
+    # writes"* (rust R-19a-1; arch -19-a §20.3).
+    record_steps: list[tuple[str, str, bytes | None]] = []
+    if perfile and not no_authority(ctx):
+        record_steps = _pf_record_steps(
+            ctx.emit_pathway, prefix,
+            _records_of(content_store, parent_root), _records_of(content_store, trie_root),
+        )
+        if not peer_own_act(ctx):
+            for rel, _uri, _h in record_steps:
+                if not ctx.check_caller_permission("put", prefix + rel, handler_pattern="system/tree"):
+                    return _error_response(
+                        403, "capability_denied",
+                        f"Capability doesn't grant put on {prefix + rel}, which this commit moves",
+                    )
+
     # Build parents list (sorted)
     parents: list[bytes] = []
     if head_hash:
@@ -3157,6 +3307,8 @@ async def _handle_commit(
 
     # Update HEAD and active branch
     _update_head_and_branch(ctx, ph,version_hash)
+
+    _pf_apply_record_steps(ctx.emit_pathway, record_steps, EmitContext.from_handler_grant(ctx, "commit"))
 
     logger.debug("[revision/commit] prefix=%r version=%s root=%s",
                  prefix, hash_to_display(version_hash), hash_to_display(trie_root))
@@ -3322,8 +3474,12 @@ async def _handle_status(
             if remote_hash:
                 remotes[peer_id_hex] = remote_hash
 
-    # Count conflicts
-    conflicts_prefix = f"system/revision/{ph}/conflicts/"
+    # Count conflicts: under the per-file merge, the records the live tree
+    # transcribes from the head (§4, §11.2); the peer-local store is retired.
+    conflicts_prefix = (
+        prefix + _pf().CONFLICTS_DIR if _perfile(ctx.emit_pathway)
+        else f"system/revision/{ph}/conflicts/"
+    )
     full_conflicts_prefix = tree.normalize_uri(conflicts_prefix)
     # §15.3: `pending`, `conflicts` and `keep_both_paths` answer per path
     # under the caller's grant; `head` and `remotes` are the history's
@@ -3513,6 +3669,9 @@ async def _handle_merge(
     if source_hash is None:
         return _version_not_found()
 
+    if _perfile(ctx.emit_pathway):
+        return await _pf_go_in(ctx, params, prefix, ph, source_hash, as_operation)
+
     # Get local HEAD
     head_entity = _get_entity_at_path(ctx, _head_path(ph))
     if head_entity is None:
@@ -3566,7 +3725,6 @@ async def _handle_merge(
                 "data": {
                     "prefix": prefix,
                     "status": "already_in_sync",
-                    "version": local_hash,
                     "dry_run": dry_run,
                 },
             },
@@ -3620,7 +3778,6 @@ async def _handle_merge(
                 "data": {
                     "prefix": prefix,
                     "status": "already_ahead",
-                    "version": local_hash,
                     "dry_run": dry_run,
                 },
             },
@@ -3765,6 +3922,128 @@ async def _handle_merge(
                 "data": result_data,
             },
         }
+
+
+#: A merge's per-call values: any one of them makes it a merge a person asks
+#: for (per-file §5). A follow carries none.
+_PER_CALL = ("strategy", "deletion_resolution", "keep_both_fields", "keep_both_order",
+             "keep_both_order_beside")
+
+
+async def _pf_go_in(
+    ctx: HandlerContext,
+    params: dict[str, Any],
+    prefix: str,
+    ph: str,
+    remote: bytes,
+    as_operation: str,
+) -> dict[str, Any]:
+    """Going in under the per-file merge: check the remote's history (§9.2,
+    §12.3), then fast-forward, or mint the sync merge of the cover (§3). A
+    per-call value makes it a merge a person asks for: the sync merge, then
+    the caller's decisions at what it leaves open (§5, §16.4). Without one,
+    what this peer's own configuration resolves of what is left open is its
+    own write, on top, in the same going-in (§9.3). A dry run computes the
+    same answer into a scratch store and applies nothing (§16.1)."""
+    pf = _pf()
+    emit = ctx.emit_pathway
+    cs = emit.content_store
+    dry = bool(params.get("dry_run", False))
+    cache = None if dry else pf.cache_of(emit)
+
+    def answer(status: str, version: bytes | None, conflicts: list[str] | None = None,
+               warnings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        # `version` is absent where nothing is named (`merge-result`):
+        # `already_in_sync` and `already_ahead` mint nothing and move nothing.
+        data: dict[str, Any] = {"prefix": prefix, "status": status, "dry_run": dry}
+        if version is not None:
+            data["version"] = version
+        if conflicts:
+            data["conflicts"] = conflicts
+        if warnings:
+            data["cascade_warnings"] = warnings
+        return {"status": 200, "result": {"type": "system/revision/merge-result", "data": data}}
+
+    def go_to(local: bytes | None, target: bytes, status: str, said: list[str]) -> dict[str, Any]:
+        """Transcribe ``target`` over the head ``local`` (H-11), after the
+        whole write set is `put`-checked (§9.5)."""
+        bindings = _get_version_bindings(ctx, target) or {}
+        if (refused := _binding_write_refusal(
+            ctx, prefix, as_operation, _binding_writes(emit, prefix, bindings),
+        )) is not None:
+            return refused
+        warnings = _transcribe_bindings(ctx, prefix, ph, target, "merge", bindings, from_head=local)
+        if warnings is STALE:
+            stale = _stale_head("system/revision/merge-result", prefix, dry_run=dry)
+            if said:
+                stale["result"]["data"]["conflicts"] = said
+            return stale
+        return answer(status, target, said, warnings)
+
+    bad = pf.PfWalk(pf.ScratchStore(cs), cache).check_history(remote)
+    if bad is not None:
+        return pf.derived_mismatch_response(bad)
+
+    head_entity = _get_entity_at_path(ctx, _head_path(ph))
+    local = head_entity.data.get("hash") if head_entity is not None else None
+    if local is None:
+        return answer("fast_forward", remote) if dry else go_to(None, remote, "fast_forward", [])
+    relationship, shallow = _check_relationship(ctx, local, remote)
+    if shallow is not None:
+        return _shallow_history(shallow)
+    if relationship == VersionRelationship.IN_SYNC:
+        return answer("already_in_sync", None)
+    if relationship == VersionRelationship.AHEAD:
+        return answer("already_ahead", None)
+    call = {k: params[k] for k in _PER_CALL if params.get(k) is not None}
+    if relationship == VersionRelationship.BEHIND and not call:
+        # A follow asks nothing (§5). An asked merge from behind goes on: the
+        # fast-forward is the sync merge of §3, and the caller decides what
+        # it leaves open (go -18-c G-18c-1).
+        return answer("fast_forward", remote) if dry else go_to(local, remote, "fast_forward", [])
+
+    # A dry run keeps nothing: no store, and no cache that would name what it
+    # computed by hash (§16.3).
+    store = pf.ScratchStore(cs) if dry else cs
+    walk = pf.PfWalk(store, cache)
+    try:
+        m = walk.sync_merge([local, remote])
+    except _ShallowHistoryError as at:
+        return _shallow_history(at.version)
+    if len(m.cover) == 1:
+        target = m.cover[0]
+    else:
+        target = store.put(Entity(type=VERSION_ENTRY_TYPE, data={
+            "root": m.root, "parents": sorted_parents(list(m.cover)), "derived": True,
+        }))
+        walk.mark_checked(target)  # a peer's own derived version is checked by being minted
+    open_paths = m.open
+    asked = False
+    if call and open_paths:
+        decided, still = walk.asked_merge(m, local, remote, call)
+        if decided is not None:
+            target, open_paths, asked = decided, still, True
+    if not asked and len(m.cover) > 1 and open_paths:
+        async def resolve(
+            _path: str, handler_path: str, base: bytes | None, lo: bytes, hi: bytes,
+        ) -> bytes | None:
+            return await _dispatch_merge_handler(ctx, handler_path, base, lo, hi)
+
+        own = await walk.own_resolutions(target, open_paths, pf.OwnConfig(
+            entry=lambda path, type_names: _peer_merge_config(ctx, path, type_names),
+            deletion=lambda path: _peer_deletion_config(ctx, path),
+            resolve=resolve,
+        ))
+        if own is not None:
+            target, open_paths = own, walk.open_at(own)
+    if target == local:
+        return answer("already_ahead", None)
+    said = m.said(open_paths)
+    if len(m.cover) == 1 and not asked:
+        return answer("fast_forward", target) if dry else go_to(local, target, "fast_forward", [])
+    if dry:
+        return answer("would_conflict", None, said) if said else answer("would_merge", None)
+    return go_to(local, target, "merged_with_conflicts" if said else "merged", said)
 
 
 def _merge_same_root(
@@ -3935,6 +4214,9 @@ async def _handle_resolve(
     if not ctx.check_caller_permission("resolve", prefix):
         return _error_response(403, "capability_denied", f"Capability doesn't grant resolve on: {prefix}")
 
+    if _perfile(ctx.emit_pathway):
+        return _pf_resolve(ctx, prefix, path, resolved)
+
     conflict_full_path = _conflict_path(ph,path)
     # The spec's order: the conflict's existence is asked first, so a
     # re-resolve answers `no_conflict` whatever `resolved` names.
@@ -3976,6 +4258,65 @@ async def _handle_resolve(
     full_conflicts_prefix = tree.normalize_uri(conflicts_prefix)
     remaining = len(list(tree.list_prefix(full_conflicts_prefix)))
 
+    return {
+        "status": 200,
+        "result": {
+            "type": "system/revision/resolve-result",
+            "data": {"path": path, "resolved": resolved, "remaining_conflicts": remaining},
+        },
+    }
+
+
+def _pf_resolve(
+    ctx: HandlerContext, prefix: str, path: str, resolved: Any,
+) -> dict[str, Any]:
+    """`resolve` under the per-file merge (§4, DRAFT 10 §18.1): one act that
+    writes the conflict unit — ``path`` bound to ``resolved`` (or unbound),
+    its record and its kept copies unbound in the live tree. The next version
+    records the write, and its marker at `.conflicts/{path}` closes the
+    conflict at every peer that receives it. The peer-local store is retired
+    (§6.1).
+
+    A kept copy is the unit's only while it binds the frontier entity its
+    name was made from. One a person edited is their write: it is neither
+    admitted as ``resolved`` nor unbound — `resolve` ends displays, never a
+    write (§18.1, arch -18-i A-18i-1)."""
+    pf = _pf()
+    emit = ctx.emit_pathway
+    tree, cs = emit.entity_tree, emit.content_store
+    record_rel = pf.CONFLICTS_DIR + path
+    record_uri = tree.normalize_uri(prefix + record_rel)
+    bound = tree.get(record_uri)
+    record = pf.record_from_entity(cs.get(bound)) if bound is not None else None
+    if record is None:
+        return _error_response(404, "no_conflict", f"No conflict at path: {path}")
+    copies = [
+        c for c, made_from in (
+            (pf.copy_name(path, m.entity), m.entity) for m in record.frontier
+            if m.entity is not None and m.entity != record.shown
+        )
+        if tree.get(tree.normalize_uri(prefix + c)) == made_from
+    ]
+    if resolved is not None and not any(
+        _get_hash_at_path(ctx, prefix + p) == resolved and _principal_may_get(ctx, prefix + p)
+        for p in (path, *copies)
+    ):
+        # A-67 §1's resolve row: what was shown, or a kept copy of it.
+        return _error_response(404, "resolved_not_found", "Resolved entity not found")
+    emit_ctx = EmitContext.from_handler_grant(ctx, "resolve")
+    uri = tree.normalize_uri(prefix + path)
+    if resolved is not None:
+        emit.emit_hash(uri, resolved, emit_ctx)
+    elif tree.get(uri) is not None:
+        emit.delete(uri, emit_ctx)
+    for rel in (*copies, record_rel):
+        emit.delete(tree.normalize_uri(prefix + rel), emit_ctx)
+    # §18.1: the records at the paths the principal may read, as `status` counts.
+    live_dir = tree.normalize_uri(prefix + pf.CONFLICTS_DIR)
+    remaining = sum(
+        1 for uri in tree.list_prefix(live_dir)
+        if _principal_may_get(ctx, prefix + uri[len(live_dir):])
+    )
     return {
         "status": 200,
         "result": {
@@ -4279,9 +4620,12 @@ async def _handle_checkout(
         ctx.emit_pathway, version_bindings, prefix, emit_ctx, from_bindings=source_bindings,
     )["cascade_warnings"]
     pathway = ctx.emit_pathway
+    records_kept = _perfile(pathway)
     for relative in source_bindings.keys() - version_bindings.keys():
         if is_deletion_marker(source_bindings[relative]):
             continue
+        if records_kept and relative.startswith(_pf().CONFLICTS_DIR):
+            continue  # per-file §11.2: `_pf_records` keeps them in step
         uri = pathway.entity_tree.normalize_uri(prefix + relative)
         if _is_reserved(uri):
             continue
@@ -4431,6 +4775,86 @@ async def _handle_tag(
         }
 
 
+def _pf_pick_strategy_error(ctx: HandlerContext, params: dict[str, Any]) -> dict[str, Any] | None:
+    """Per-file DRAFT 10 §18.3: a pick admits `source-wins` or `target-wins`,
+    validated as `merge`'s per-call value is (`400 invalid_strategy`)."""
+    strategy = params.get("strategy")
+    if not _perfile(ctx.emit_pathway) or strategy is None:
+        return None
+    if strategy not in _pf().PICK_STRATEGIES:
+        return _error_response(
+            400, "invalid_strategy",
+            f"a pick admits strategy {' or '.join(_pf().PICK_STRATEGIES)}, not {strategy!r}",
+        )
+    return None
+
+
+def _pf_pick(
+    ctx: HandlerContext,
+    prefix: str,
+    ph: str,
+    operation: str,
+    base: bytes,
+    theirs: bytes,
+    strategy: str | None,
+    result_type: str,
+    done: str,
+    named: dict[str, bytes],
+) -> dict[str, Any]:
+    """`cherry-pick` and `revert` under the per-file merge (DRAFT 10 §18.3):
+    one writing version on the local head, or none. A path the caller must
+    decide is decided by ``strategy``; without one the pick writes nothing and
+    answers `undecided`, naming the paths, in `stale_local_head_retry`'s
+    shape. No rule record is read, no handler runs, no record is bound and
+    the retired store is not written.
+
+    DRAFT 11: `undecided` names only the paths the principal may read, and
+    none at all where it may read none (§19.4); a pick that writes no path
+    mints no version and leaves the head where it is (§19.5)."""
+    pf = _pf()
+    emit = ctx.emit_pathway
+    cs = emit.content_store
+    head_entity = _get_entity_at_path(ctx, _head_path(ph))
+    head = head_entity.data.get("hash") if head_entity is not None else None
+    head_version = _get_version_entity(ctx, head) if head is not None else None
+    local_root = head_version.data.get("root") if head_version is not None else None
+    root, undecided, written = pf.pick_root(cs, base, theirs, local_root, strategy)
+    if undecided:
+        said: dict[str, Any] = {"prefix": prefix, "status": "undecided", **named}
+        if readable := [q for q in undecided if _principal_may_get(ctx, prefix + q)]:
+            said["conflicts"] = readable
+        return {"status": 200, "result": {"type": result_type, "data": said}}
+    if written == 0 or root is None:
+        return {"status": 200, "result": {"type": result_type, "data": {
+            "prefix": prefix, "status": done, "applied": 0, **named,
+        }}}
+    # §9.5: every path the version writes is `put`-checked before anything moves.
+    if local_root is None:
+        rels = [k for k, _ in collect_all_bindings(root, "", cs)]
+    else:
+        added, removed, changed = trie_diff(local_root, root, cs)
+        rels = [k for k, _ in added] + [k for k, _ in removed] + [k for k, _, _ in changed]
+    bindings = dict(collect_all_bindings(root, "", cs))
+    writes = _binding_writes(
+        emit, prefix, {k: bindings[k] for k in rels if k in bindings},
+        [k for k in rels if k not in bindings],
+    )
+    if (refused := _binding_write_refusal(ctx, prefix, operation, writes)) is not None:
+        return refused
+    version = cs.put(Entity(type=VERSION_ENTRY_TYPE, data={
+        "root": root, "parents": sorted_parents([head] if head is not None else []),
+    }))
+    warnings = _transcribe_bindings(ctx, prefix, ph, version, operation, bindings, from_head=head)
+    if warnings is STALE:
+        return _stale_head(result_type, prefix, **named)
+    data: dict[str, Any] = {
+        "prefix": prefix, "status": done, "version": version, "applied": written, **named,
+    }
+    if warnings:
+        data["cascade_warnings"] = warnings
+    return {"status": 200, "result": {"type": result_type, "data": data}}
+
+
 async def _handle_cherry_pick(
     params: dict[str, Any],
     ctx: HandlerContext,
@@ -4445,6 +4869,8 @@ async def _handle_cherry_pick(
 
     if not ctx.check_caller_permission("cherry-pick", prefix):
         return _error_response(403, "capability_denied", f"Capability doesn't grant cherry-pick on: {prefix}")
+    if (bad_strategy := _pf_pick_strategy_error(ctx, params)) is not None:
+        return bad_strategy
 
     # A-67 §1: the version is admitted first; the parent ladder below then
     # answers only about a version whose parents are history the principal
@@ -4473,6 +4899,17 @@ async def _handle_cherry_pick(
                                "Merge version has multiple parents -- specify which parent to diff against")
     else:
         parent_hash = parents[0]
+
+    # Per-file DRAFT 10 §18.3. A parent that does not load falls through to
+    # the refusal below.
+    if _perfile(ctx.emit_pathway) and (
+        parent_version := _get_version_entity(ctx, parent_hash)
+    ) is not None:
+        return _pf_pick(
+            ctx, prefix, ph, "cherry-pick", parent_version.data["root"], version.data["root"],
+            params.get("strategy"), "system/revision/cherry-pick-result", "cherry_picked",
+            {"source": version_hash},
+        )
 
     # Get bindings (flatten tries)
     version_bindings = _get_version_bindings(ctx, version_hash)
@@ -4567,6 +5004,8 @@ async def _handle_revert(
 
     if not ctx.check_caller_permission("revert", prefix):
         return _error_response(403, "capability_denied", f"Capability doesn't grant revert on: {prefix}")
+    if (bad_strategy := _pf_pick_strategy_error(ctx, params)) is not None:
+        return bad_strategy
 
     # A-67 §1: the version is admitted first; the parent ladder below then
     # answers only about a version whose parents are history the principal
@@ -4594,6 +5033,17 @@ async def _handle_revert(
                                "Merge version has multiple parents -- specify which parent to diff against")
     else:
         parent_hash = parents[0]
+
+    # Per-file DRAFT 10 §18.3. A parent that does not load falls through to
+    # the refusal below.
+    if _perfile(ctx.emit_pathway) and (
+        parent_version := _get_version_entity(ctx, parent_hash)
+    ) is not None:
+        return _pf_pick(
+            ctx, prefix, ph, "revert", version.data["root"], parent_version.data["root"],
+            params.get("strategy"), "system/revision/revert-result", "reverted",
+            {"reverted": version_hash},
+        )
 
     # Compute inverse diff (version -> parent)
     version_bindings = _get_version_bindings(ctx, version_hash)
@@ -5724,10 +6174,15 @@ async def _transfer(
     if params.get("depth") is not None and deepen is None:
         fetch_data["depth"] = params["depth"]
     # This prefix's history as it stood before any page lands: "in the local
-    # history" (§3f.4), and where the admission walk below stops.
-    local_history = set(
-        _walk_history(ctx, _version_anchors(ctx, _compute_prefix_hash(ctx, prefix)))
-    )
+    # history" (§3f.4), and where the admission walk below stops. ⛔ Only
+    # versions held: the walk also yields the unheld parent a boundary names,
+    # and counting it as history stopped a deepen's admission at that parent,
+    # so the versions the deepen brought had their entries and never their
+    # trees (go's REV-SHALLOW-REFUSES remote serves entries alone).
+    local_history = {
+        v for v in _walk_history(ctx, _version_anchors(ctx, _compute_prefix_hash(ctx, prefix)))
+        if _get_version_entity(ctx, v) is not None
+    }
     fetched, err = await _fetch_every_page(
         ctx, remote, remote_uri, fetch_data,
         ingest=ingest, included_out=out.included, all_pages=all_pages,
@@ -5832,12 +6287,31 @@ async def _transfer(
     # parent readable (P-25c-2). The walk follows parent links over the
     # version entries held now and stops at this prefix's own history.
     starts = deepen[2] if deepen is not None else head
+    perfile = _perfile(ctx.emit_pathway)
+    derived: list[bytes] = []
     for version_hash in _versions_to_admit(ctx, starts, local_history):
-        root = _get_version_entity(ctx, version_hash).data.get("root")
-        err = await make_whole(root, version_hash)
+        version = _get_version_entity(ctx, version_hash)
+        if perfile and version.data.get("derived") is True:
+            derived.append(version_hash)
+            continue
+        err = await make_whole(version.data.get("root"), version_hash)
         if err is not None:
             out.error = err
             return out
+    # Per-file §12.4 site 1, §13.1: a derived version's tree is computed from
+    # its parents, after every writing version's trie is in, and oldest first,
+    # since a writing version above it reads its tree as its base state. Only
+    # one whose parents are not held here is fetched (§10.3).
+    for version_hash in _pf_oldest_first(ctx, derived):
+        made, err = _pf_receive_derived(ctx, version_hash)
+        if err is None and made is None:
+            err = await make_whole(_get_version_entity(ctx, version_hash).data.get("root"), version_hash)
+        if err is not None:
+            out.error = err
+            return out
+        for h, entity in (made or {}).items():
+            cs.put(entity)
+            out.received.add(h)
 
     if deepen is not None:
         return out
@@ -5849,6 +6323,39 @@ async def _transfer(
         EmitContext.from_handler_grant(ctx, operation),
     )
     return out
+
+
+def _pf_oldest_first(ctx: HandlerContext, versions: list[bytes]) -> list[bytes]:
+    """``versions`` by generation, oldest first, where it can be read."""
+    if len(versions) < 2:
+        return versions
+    walk = _pf().PfWalk(ctx.emit_pathway.content_store)
+    try:
+        return sorted(versions, key=walk.gen)
+    except _ShallowHistoryError:
+        return versions
+
+
+def _pf_receive_derived(
+    ctx: HandlerContext, version: bytes,
+) -> tuple[dict[bytes, Entity] | None, dict[str, Any] | None]:
+    """Per-file §12.4 site 1: a receiver computes a derived version's tree
+    from its parents, which is §9.2's check made when the version is fetched.
+    ``(made, None)``: the entities the computation made, held nowhere yet.
+    ``(None, None)``: a parent or the history below one is not held (§10.3),
+    and the tree is fetched. ``(None, refusal)``: it does not recompute."""
+    pf = _pf()
+    emit = ctx.emit_pathway
+    scratch = pf.ScratchStore(emit.content_store)
+    walk = pf.PfWalk(scratch, pf.cache_of(emit))
+    try:
+        bad = walk.check_one(version)
+    except _ShallowHistoryError:
+        return None, None
+    if bad is not None:
+        return None, pf.derived_mismatch_response(bad)
+    walk.mark_checked(version)
+    return scratch.held, None
 
 
 async def _handle_push(

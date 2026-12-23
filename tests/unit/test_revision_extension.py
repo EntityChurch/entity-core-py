@@ -471,6 +471,8 @@ class TestMerge:
             handler_context,
         )
         assert result["result"]["data"]["status"] == "already_in_sync"
+        # `merge-result`: absent for `already_in_sync` (go -18-g G-18g-2).
+        assert "version" not in result["result"]["data"]
 
     @pytest.mark.asyncio
     async def test_merge_fast_forward(self, handler_context, sample_entities):

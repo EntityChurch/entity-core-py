@@ -231,7 +231,8 @@ class TestTheAnswer:
         # under x_all, so local is `ahead` (it was `diverged`, and went in by
         # §21.3 to the same head).
         answer = await _merge(pa, h.cross_link(v["a"], v["b0"]))
-        assert (answer["status"], answer["version"]) == ("already_ahead", x_all)
+        # `merge-result`: `version` is absent for `already_ahead` (go -18-g G-18g-2).
+        assert answer["status"] == "already_ahead" and "version" not in answer
         assert _head(pa) == x_all
         assert len(h.cs) == before + 1  # only the remote's own cross-link
 

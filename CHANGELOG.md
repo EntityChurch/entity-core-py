@@ -39,11 +39,12 @@ for added surface or a breaking change, and the patch for fixes.
 ## [Unreleased]
 
 _Protocol: Entity Core Protocol **0.8.4.16** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25**,
-`EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **3.21**
+`EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **3.22**
 and `EXTENSION-HOST-FILESYSTEM` **0.5** (3.20 and 0.5 each folding the amendment this peer built ahead of it: *two
 heads with one root go in by one cross-link*, and HOST-FILESYSTEM's Amendment 10; 3.21, FOLLOWING Amendments 11 to 15,
-built here after its fold). Built ahead of their fold: `EXTENSION-REVISION`'s following proposal Amendment 16
-(*`since` names what the caller holds, and a version asked for in `frontier` is served*), the `EXTENSION-TREE`
+built here after its fold; 3.22, FOLLOWING Amendment 16, *`since` names what the caller holds, and a version asked for
+in `frontier` is served*, built here ahead of its fold). Built ahead of their fold: `EXTENSION-REVISION`'s per-file
+draft DRAFT 12 (*each file is decided by its own writes*), behind a switch and off by default, the `EXTENSION-TREE`
 draft *a tracked root leaves out one set, on both roads*, and `APP-CONVENTION-FILES` Amendment 14 (*a file is a
 file-bundle entry*, links and empty directories with it). 0.8.4.10 folded the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to
 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the authority it
@@ -476,6 +477,15 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 
 ### Fixed
 
+- **A `merge` or `pull` answering `already_in_sync` or `already_ahead` names no `version`**, as `merge-result`
+  declares. It named the local head, though nothing was made and the head did not move.
+- **Under the per-file merge, `resolve`'s `remaining_conflicts` counts only the conflicts the caller may read**, as
+  `status` already did.
+- **A `pull` that deepens past a shallow history now fetches the trees of the versions the deepen brings.** It
+  fetched their version entries only: the walk that decides which versions to fetch counted the missing parent the
+  remote pointer names as already held, and stopped there. The remote pointer then reached versions whose files
+  this peer did not have, so a later `checkout` or `diff` of one failed. A remote that sends whole small trees with
+  its `fetch` page (as this peer does) hid it; one that sends version entries alone shows it.
 - **A version asked for in `fetch`'s `frontier` is served even when it is behind `since`**, and the walk
   from it still stops at `since`. It was withheld and the page came back empty, so a caller that held a version
   without its history could get one missing ancestor only by fetching the whole history again.
@@ -615,6 +625,43 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 
 ### Added
 
+- **The per-file merge, behind a switch** (`entity-core start --revision-perfile`, or `ENTITY_REVISION_PERFILE=1`;
+  `make build PERFILE=1` builds an image tagged `entity-core-py-perfile`). It is the `EXTENSION-REVISION` draft that
+  will fold as 4.0, *each file is decided by its own writes, a sync merge decides nothing, and a conflict travels in
+  the version*, built to its DRAFT 12. Off by default; with it off, nothing here changes. With it on:
+  - a file's state is decided by the writes to it that no later write to it supersedes. Going in decides nothing,
+    so peers that hold the same writes hold the same version, in any order of merging. Such a version is marked
+    `derived: true` and its parents are the writing versions under it;
+  - an open conflict is recorded **inside the version**, at `.conflicts/{path}` in the prefix, naming each
+    concurrent write. Every peer that holds the version shows it, and a person closes it by writing: accepting
+    what is shown, taking the other side, or editing. Removing the record and committing accepts what is shown;
+  - a merge asked for with a per-call strategy is the sync merge plus that person's decisions, recorded as an
+    ordinary write. This holds when the merge is a fast-forward too: a version that carries an open conflict,
+    merged into a head behind it with `source-wins`, is decided in a write on top of it;
+  - a receiver checks every derived version before it goes in, and refuses one that does not recompute with
+    `409 derived_mismatch`, naming the version and the first path where it differs. A `pull` computes a derived
+    version's tree from its parents and never fetches it;
+  - `resolve` acts on the record in the prefix; the per-peer conflict store is not used. It removes a kept copy
+    only while the copy still holds the entity it was named for: a copy someone edited is theirs, and stays;
+  - `cherry-pick` and `revert` record no conflict anywhere. Where the head has changed a path the pick would change,
+    or holds that path open, the call's `strategy` decides (`source-wins` takes the pick's side, `target-wins` keeps
+    the head's); without one the pick changes nothing and answers `200` with `status: "undecided"` and, in
+    `conflicts`, the paths the caller may read (none, and no `conflicts`, where it may read none). Any other
+    `strategy` answers `400 invalid_strategy`. A pick judges a path by what the head holds there, not by its
+    history: a head that changed a file and changed it back has lost nothing to the pick. A pick applies a change to
+    any file, a kept copy someone edited included; it skips only the conflict record and a kept copy still holding
+    the entity it was named for. With `source-wins` over an open conflict it ends the conflict's kept copies, as
+    `resolve` does. A pick that would change nothing makes no version and leaves the head where it is, answering
+    `cherry_picked` or `reverted` with no `version`.
+  - a peer's own merge configuration resolves what going in leaves open, in a write on top of the derived version,
+    only where no write in the conflict already resolved one. A configured built-in strategy decides as the
+    version's rule would with it in; a conflict holding a delete goes to the configured `deletion_resolution`, never
+    to a merge handler; a handler is asked only where the conflict holds exactly two different entities (two writes
+    of one entity are one value). A conflict it closes leaves no kept copies behind;
+  - `commit` keeps the live tree's conflict records in step with the new head, and a caller who may not `put` a
+    record the commit would change is refused whole, `403 capability_denied`, with no version made and the head
+    where it was. Auto-versioning leaves the live records alone; the next commit, merge or checkout brings them in
+    step.
 - **`host/filesystem:watch`: a root's file watcher** (HOST-FILESYSTEM §4.5, §6), on Linux. `{action: "start"}` on
   the resource `host/filesystem/{root}` binds what the root holds, then binds each change on disk within the debounce
   window (`debounce_ms`, default 2000). The watcher's state is at `system/config/host/filesystem/watch/{root}`. It

@@ -963,6 +963,13 @@ async def cmd_start(args: argparse.Namespace) -> None:
     if admin_peer_ids:
         builder.with_admin_peer_ids(admin_peer_ids)
 
+    if getattr(args, "revision_perfile", False):
+        from entity_handlers.revision_perfile import RevisionPerFileExtension
+
+        builder.with_extension(RevisionPerFileExtension())
+        print("Revision: the per-file merge is ON (a draft, not the landed "
+              "EXTENSION-REVISION 3.22).")
+
     # GUIDE-CONFORMANCE §7a: opt-in conformance test handlers. OFF by
     # default; flipped on for a validate-peer run. Do NOT enable in
     # production — dispatch-outbound originates outbound EXECUTEs from
@@ -1881,6 +1888,15 @@ def build_parser() -> argparse.ArgumentParser:
              "a validate-peer run. OFF by default. Conformance runs only — "
              "NOT for production (dispatch-outbound originates outbound "
              "EXECUTEs from caller params).",
+    )
+    start_parser.add_argument(
+        "--revision-perfile",
+        action="store_true",
+        default=os.environ.get("ENTITY_REVISION_PERFILE") == "1",
+        help="Run the revision handler's per-file merge (the draft that folds "
+             "as EXTENSION-REVISION 4.0; each file is decided by its own "
+             "writes, and a conflict travels in the version). OFF by default; "
+             "ENTITY_REVISION_PERFILE=1 turns it on, as a per-file image does.",
     )
     start_parser.add_argument(
         "--operator",

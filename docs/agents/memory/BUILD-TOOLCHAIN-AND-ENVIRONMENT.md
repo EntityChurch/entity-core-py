@@ -18,6 +18,13 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
   real `chmod`, and where the euid is 0 inject the kernel's `EACCES` for that one path. Normalize the path before
   comparing: `list` passes a trailing slash.
 
+- ⚠ **RUFF FROM THE DEV IMAGE: PIPE THE FILE ON STDIN. MOUNTING THE REPO RUNS `uv sync` INTO THE HOST'S `.venv`.**
+  *2026-12-18. Enforcement point: `scripts/ruff-delta.sh` already pipes; this is for the one-off.* `podman run -v
+  $PWD:/w -w /w entity-core-py-dev ruff check <f>` printed `Uninstalled 4 packages … Installed 4 packages`: the
+  image's entry rebuilt the four workspace packages into the mounted `.venv` before ruff ran. The next local `uv run`
+  re-synced it and nothing broke, but it was a write to the host's environment from a read. Use `podman run --rm -i
+  entity-core-py-dev ruff check --output-format concise --stdin-filename <f> - < <f>`.
+
 - ⚠ **`ruff check --fix` OVER A DIRECTORY FIXES EVERY FILE IN IT, NOT THE ONES YOU TOUCHED.** *2026-12-14.
   Enforcement point: `make lint-delta-native` names each file whose count moved; `git diff --stat` shows the rest.* A
   `--select I001,F401 --fix tests/`, run to sort the import a mechanical rewrite had added to 86 files, rewrote 191:

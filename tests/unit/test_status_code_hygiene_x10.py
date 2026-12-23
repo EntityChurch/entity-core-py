@@ -117,6 +117,10 @@ DEFINED = {
     # fold, as both kernels did): a merge, find-ancestor or pull's merge whose
     # walk has no answer across a shallow boundary, carrying `version`.
     "shallow_history": "EXTENSION-REVISION §3.3 (FOLLOWING R-3, DRAFT 2)",
+    # The per-file draft §9.2, §10.4, §12.3 (built ahead of its fold, behind a
+    # switch, as at go and rust): a part of a version that is computed does
+    # not recompute, carrying `version` and, where known, the first `path`.
+    "derived_mismatch": "EXTENSION-REVISION per-file draft §9.2 (folds as 4.0)",
     "config/concurrent-modification": "EXTENSION-REVISION §4.4 CAS row",
     "slot_already_filled": "EXTENSION-CONTINUATION",
     "bind_already_exists": "EXTENSION-REGISTRY",

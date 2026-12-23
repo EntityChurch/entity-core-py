@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-17 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-19 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-17 at `8357 passed, 83 skipped, 2 xfailed in 228.38s`, exit 0.** The
+measured 2026-12-19 at `8430 passed, 83 skipped, 2 xfailed in 223.27s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and five
 `tests/conformance/` rows read vectors or specification text from a sibling checkout the container cannot see.
@@ -48,7 +48,64 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A version asked for by name is served, and the revision types are checked against the specification (2026-12-17, latest)
+## A peer's own merge configuration resolves as the specification says, and a commit moves no record its caller may not write (2026-12-19, latest)
+
+- **A peer's own merge configuration now resolves what going in leaves open the way the per-file draft says.** A
+  configured built-in strategy decides as the version's rule would with it in. A conflict holding a delete goes to the
+  configured `deletion_resolution`, never to a merge handler. A handler is asked only where the conflict holds exactly
+  two different entities, so two writes of one entity count once. A conflict it closes leaves no kept copies behind.
+  Before this, only a configured handler resolved anything, writes were counted rather than entities, and closed
+  copies were left marked deleted instead of removed. The other two implementations' validator found it: one row
+  failed here and passes now.
+- **A commit that would change a conflict record its caller may not `put` is refused whole**: `403
+  capability_denied`, no version, the head where it was. It used to make the version and skip that record. The
+  specification's rule for caller-authorized writes is that a denied path fails the whole operation.
+- **Auto-versioning leaves the live conflict records alone**, as the draft's twelfth revision now says; this peer
+  already did, and a test now holds it.
+- **The rows behind these did not exist here.** This peer's own resolution had no test of its own. Five now drive
+  it, and a sixth closes a gap the same work found: nothing checked that a merge asked for with a strategy removes
+  the kept copies of a conflict it closes.
+
+## A pick under the per-file merge judges by value, never drops a file, and makes nothing when it changes nothing (2026-12-18)
+
+- **The specification's authors ruled all three questions about the pick rule (per-file DRAFT 11), the way this peer
+  proposed, and it is built.** A pick that would change nothing makes no version and leaves the head where it is. A
+  path is judged by what the head holds there, not by its history. A file named like a kept copy is picked like any
+  other unless it still is one.
+- **A pick that takes its own side over an open conflict now ends that conflict's kept copies**, as `resolve` does; a
+  copy someone edited stays.
+- **An `undecided` pick names only the paths the caller may read**, and none where it may read none.
+
+## A pick under the per-file merge is decided by its caller or not made, and an edited kept copy stays (2026-12-18)
+
+- **Under the per-file merge, `cherry-pick` and `revert` record no conflict.** Where the head has changed a path the
+  pick would change, or holds it open, the call's `strategy` decides (`source-wins` or `target-wins`); without one the
+  pick changes nothing and answers `undecided`, naming the paths.
+- **`resolve` leaves a kept copy someone edited.** A copy is part of the conflict only while it holds the entity it was
+  named for; once edited it is that person's file.
+- **A merge with nothing coming in names no version** (`already_in_sync`, `already_ahead`), with or without the switch.
+- Three questions about the pick rule are with the specification's authors: whether a pick that changes nothing
+  should make a version, whether "changed since" means a different value or any write, and whether a file named like
+  a kept copy can be picked (today it cannot).
+
+## Each file decided by its own writes, built behind a switch; a deepening pull fetches every tree it admits (2026-12-18)
+
+- **The per-file merge is built, off by default** (`entity-core start --revision-perfile`, or an image built with
+  `make build PERFILE=1`). It is the `EXTENSION-REVISION` draft that folds as 4.0: a file's state comes from the
+  writes to it that nothing later supersedes, so going in decides nothing and peers holding the same writes hold the
+  same version in any order. An open conflict is recorded inside the version, at `.conflicts/{path}`, so every peer
+  that holds the version shows it, and a person closes it by writing. A version that only merges is marked
+  `derived: true`, and a receiver checks it before going in, refusing one that does not recompute. With the switch
+  off, nothing changes: this peer runs `EXTENSION-REVISION` 3.22.
+- **A `pull` that deepens past a shallow history now fetches the trees of the versions it admits.** It fetched their
+  version entries only, so the remote pointer could reach versions whose files this peer did not have. A remote that
+  sends whole small trees with each `fetch` page hid it.
+- `revision.checkout()` in the SDK now says what 3.22 says: an uncommitted change is left as it is.
+- **Per-file: a merge asked for from behind decides too.** A head behind a version that carries an open conflict,
+  merged with a per-call strategy, fast-forwarded and decided nothing; it now writes that decision on top of the
+  version, as §5 reads.
+
+## A version asked for by name is served, and the revision types are checked against the specification (2026-12-17)
 
 - **`fetch` serves a version listed in `frontier` even when it is behind `since`** (the following proposal's
   Amendment 16, ahead of its fold), and the walk from it still stops at `since`. A follower that holds a version but

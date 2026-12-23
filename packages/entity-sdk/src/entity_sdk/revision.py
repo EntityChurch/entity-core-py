@@ -1059,8 +1059,11 @@ class RevisionClient:
         markers to translate to unbinds. A client-side batch write honours
         neither, so it reanimates deleted paths and drops in-flight writes.
 
-        Destructive: uncommitted changes under the prefix are overwritten
-        (§4.4.12) — commit first if they matter. Under ``auto_version: true``
+        An uncommitted change under the prefix is left as it is (REVISION
+        3.22 §4.4.12, *Uncommitted changes*): each path moves only while the
+        live tree still holds what the head being replaced binds there, so a
+        live write stands, and the next version records it. Checkout never
+        refuses for one. Under ``auto_version: true``
         the operation mints intermediate versions; see
         :attr:`CheckoutResult.created_intermediates`.
         """

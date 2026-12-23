@@ -45,6 +45,7 @@ help:
 	@echo "entity-core-py — make + podman (host needs only make + podman)"
 	@echo
 	@echo "  build    build the runtime image (the entity-core CLI; alias: image)"
+	@echo "           PERFILE=1 builds the per-file merge's image, tagged entity-core-py-perfile"
 	@echo "  test     build the dev image, then run pytest in-container"
 	@echo "  lint     ruff check . in the dev image (read-only)"
 	@echo "  lint-delta  ruff findings per changed file vs HEAD (BASE=<rev>); never moves the tree"
@@ -56,8 +57,18 @@ help:
 # the workspace into /opt/venv. `--target runtime` is REQUIRED — the Dockerfile's
 # `dev` stage comes last, so an untargeted build would tag the dev image
 # (ENTRYPOINT `uv run`) instead of the `entity-core` CLI. Green on a bare box.
+#
+# `make build PERFILE=1` builds the revision handler's per-file merge (the
+# draft that folds as EXTENSION-REVISION 4.0) for a sibling to score over the
+# wire: tagged apart (`$(IMAGE)-perfile`, never the default tag) and labelled
+# `org.entity.revision.perfile=1`.
+PERFILE ?=
 build:
+ifeq ($(PERFILE),1)
+	podman build $(PODMAN_BUILD_CAPS) --target runtime --build-arg REVISION_PERFILE=1 -t $(IMAGE)-perfile .
+else
 	podman build $(PODMAN_BUILD_CAPS) --target runtime -t $(IMAGE) .
+endif
 
 # `image` alias keeps the older name working; `build` is the Tier-1 entry point.
 image: build

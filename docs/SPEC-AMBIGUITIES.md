@@ -31,6 +31,105 @@ deleting the thing.**
 
 ---
 
+## SA-PY-190 — per-file DRAFT 10 §18.3: a pick skips every path shaped like a kept copy, including a file a person kept
+
+**Status:** ✅ **ruled** by per-file DRAFT 11 §19.2 (arch `-18-l`), as proposed: a pick does not apply a record or a
+kept copy of a unit open in the ancestor or the picked version, a copy being the unit's only while it binds the frontier
+entity its name was made from; every other path is applied. go built it first (`98ae147a`); **built** here in the commit
+after `4178096` (`PfWalk.is_unit_copy`). The strict xfail is now an ordinary row, `TestPickAppliesAnEditedCopy`, with a
+copy-shaped file that was never a copy and a live copy the picked change carries (not applied) beside it.
+Found 2026-12-18 building §18.3; routed in py `-18-c` (to go and arch; cc rust).
+
+**The text.** §18.3: *"A pick binds no record and writes no kept copy."* §4: *"a kept copy the person left is from
+then on an ordinary file they wrote"*; §18.1: *"A copy a person edited is that person's write."*
+
+**What the kernels do.** go's `pfPickRoot` (`ext/revision/perfile_pick.go`, go `34cd30ed`) skips every changed path for
+which `keptCopyOwner` answers, which is a test of the name's shape. py's `pick_root` was built to match. So a change to a
+kept file — a copy a person edited, now an ordinary file with no record beside it — is never picked, and the pick
+answers `cherry_picked` as if it had been. Pinned as a strict xfail:
+`TestPickOfAKeptFile` in `tests/unit/test_revision_perfile_rows.py`.
+
+**Proposed edit** (§18.3): *"A pick binds no record and writes no kept copy: a path under `.conflicts/`, or a kept copy
+of a unit open in the picked change's ancestor or in the picked version, is not applied. Any other path is, whatever
+its name."* Until it is ruled, py keeps go's reading, so the two kernels answer alike.
+
+---
+
+## SA-PY-189 — per-file DRAFT 10 §18.3: "has written it since" is read as a state, in a draft about writes
+
+**Status:** ✅ **ruled** by per-file DRAFT 11 §19.1 (arch `-18-l`): judged by value, as both kernels built it. No code
+change; `TestPickJudgedByValue` pins the case (green before and after, since py never walked history).
+Found 2026-12-18 building §18.3; routed in py `-18-c`.
+
+**The text.** §18.3: *"A path needs the caller's decision when the pick would write it and either the local head has
+written it since the picked change's ancestor, to an entity other than the one the pick would bind, or the local head
+holds an open conflict there."*
+
+**What the kernels do.** Both compare bindings: a decision is needed when the head's binding at `p` differs from the
+ancestor's and from what the pick binds (go `pfPickRoot`, py `pick_root`). A head that wrote `p` and then wrote it back
+to the ancestor's entity has, in this draft's own sense, written `p` since; both kernels apply the pick there with no
+decision. This is the reading we would choose — it is what a three-way pick has always done — but the sentence says
+*written*, and the rest of the draft decides by writes (§2.1), so a third kernel reading it literally would walk the
+head's history for a write to `p`.
+
+**Proposed edit:** *"…when the pick would write it and either the local head binds there an entity other than the
+picked change's ancestor binds and the pick would bind, or the local head holds an open conflict there."*
+
+---
+
+## SA-PY-188 — per-file DRAFT 10: a pick that writes nothing still mints a version, which §18.2 rules out for a merge
+
+**Status:** ✅ **ruled** by per-file DRAFT 11 §19.5 (arch `-18-l`), the first reading proposed: a pick that writes no
+path mints nothing, leaves head where it is, and answers its applied word with no `version`. **Built** here in the commit
+after `4178096` (`TestPickWritesNothing`); not yet at go or rust.
+Found 2026-12-18 building §18.3; routed in py `-18-c`.
+
+**The text.** §18.3: *"One act, one version (§4.4.4), or none."* §18.2, of an asked merge with nothing coming in: *"A
+`target-wins` that minted a version there would be a write the caller did not ask for."*
+
+**What the kernels do.** A pick whose every changed path the head already binds, or that `target-wins` decides at
+every path it would change, writes nothing. go mints a version anyway (`pfPick` puts `{root: <the head's root>,
+parents: [head]}` and moves head to it), and py does the same, answering `cherry_picked` or `reverted`. That is the
+version §18.2 calls a write the caller did not ask for. No status word fits the alternative: `undecided` says something
+is left to decide, and `already_in_sync` is a merge's.
+
+**Proposed edit** (§18.3): *"A pick that would write nothing mints nothing and leaves head where it is. It answers
+`cherry_picked` (or `reverted`) with no `version`."* Or rule that the empty version stands, and say why it differs from
+§18.2's. py builds whichever is ruled; until then it matches go.
+
+---
+
+## SA-PY-187 — per-file DRAFT 9: what `resolve` reads and writes once the peer-local store is retired
+
+**Status:** ✅ **ruled** by per-file DRAFT 10 §18.1 (arch `-18-i`): the reading proposed here, less one point — a kept
+copy is the unit's only while it binds the frontier entity its name was made from, so `resolve` leaves an edited copy
+bound (go's reading, G-18a-1). Built 2026-12-18; `rev_pf_resolve_edited_copy_stands` and `rev_pf_resolve_unit_only`
+pass over the wire at go `973baa68`. Found 2026-12-18 building per-file DRAFT 9; routed in py `-18-a`.
+
+**The text.** Per-file §4: *"`resolve` (§4.4.5) does one of these in one act"* (accept what is shown, take the other
+one, edit and keep the copy). §6.1 retires the peer-local conflict store (`system/revision/{H}/conflicts/`), and §9.3
+retires §9.5's `resolve` row that wrote it. Nothing says what `resolve` now reads to answer `404 no_conflict`, what it
+unbinds besides `p`, or under whose authority, and no row drives it.
+
+**Why it matters.** Measured 2026-12-18 at go `3a77f0b0`: go's per-file build kept the landed `resolve`, which still
+reads the retired store its own merge no longer writes, and fails seven landed `resolve` rows; py's per-file build
+reads the record the live tree transcribes and fails the two rows that plant a conflict at the retired store path
+(`resolve_null_delete`, `resolve_null_path_unbound`). Two kernels, two readings, and the check set has no per-file arm
+to choose between them.
+
+**What we do meanwhile.** Under per-file, `resolve` reads the record the live tree holds at `{prefix}.conflicts/{p}`
+(`404 no_conflict` where it holds none), admits `resolved` only where it is bound at `p` or at a kept copy of the
+unit, binds `p` (or unbinds it), and unbinds the record and the unit's kept copies, in one act under the operation's
+grant. The next version records the write, and its marker at `.conflicts/{p}` closes the conflict wherever it goes
+(`_pf_resolve`; `TestResolve` in `tests/unit/test_revision_perfile_rows.py`).
+
+**Proposed edit** (§4, at the fold): *"`resolve` reads the record the head binds at `.conflicts/{p}`, transcribed in
+the live tree (§11.2), and answers `404 no_conflict` where there is none. It binds `p` to `resolved`, or unbinds it,
+and unbinds the record and the unit's kept copies, each under the caller's capability (§9.5). The next version
+records the write."* And a per-file arm for §4.4.5's rows.
+
+---
+
 ## SA-PY-186 — REVISION 3.21 §11.2a: `REV-CRISS-CROSS` still asserts the smallest-hash base
 
 **Status:** ✅ **ruled 2026-12-17: taken as proposed** (arch `-17-d` §2; FOLLOWING Am. 16 §28.3). Folds as 3.22 with the

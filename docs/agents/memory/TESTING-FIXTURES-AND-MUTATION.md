@@ -10,6 +10,34 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **A MUTATION WHOSE PATTERN MATCHES TWICE IS TWO MUTATIONS. COUNT THE SITES, AND EACH ONE MUST TURN SOMETHING RED.**
+  *2026-12-19. Enforcement point: none (procedure); the gap it found is `TestAskedMergeUnbindsCopies`.*
+  The copies mutation of own resolution was a `sed` on `unbind.extend(c for c in u.members …)`. The line exists twice,
+  in `own_resolutions` and in `asked_merge`, and the `sed` changed both. Only the own-resolution row went red: **no
+  row anywhere checked that an asked merge unbinds the kept copies it closes** (776 revision tests green with the
+  marker bound there). Before applying a mutation, `grep -c` its pattern. If it is more than 1, either narrow it, or
+  keep it and read the result per site: a site that turns nothing red is an unguarded rule.
+
+- ⛔ **A STUB INSIDE A SWALLOWING `except` FAILS AS A SILENT "NO". A CALLABLE INSTANCE SET ON A CLASS IS NOT BOUND.**
+  *2026-12-19. Enforcement point: the `_Handler` docstring in `tests/unit/test_revision_perfile_rows.py`; no check.*
+  `monkeypatch.setattr(HandlerContext, "execute_with_capability", handler)` with `handler` an instance whose
+  `__call__(self, _ctx, uri, …)` expected the context: an instance on a class is not a descriptor, so it got the
+  arguments shifted by one and raised. `_dispatch_merge_handler` catches every exception as *the handler did not
+  resolve*, so the row read as *py never dispatches* rather than as *the stub is broken*. When a stub is reached
+  through a swallowing `except`, assert it was **called** before asserting what it returned, and trace a
+  surprising "never called" to the stub first.
+
+- ⛔ **A REMOTE THAT SENDS MORE THAN THE MINIMUM HIDES A RECEIVER THAT FETCHES LESS THAN IT MUST. DRIVE A RECEIVER
+  AGAINST A REMOTE THAT SENDS ONLY WHAT THE SPEC PROMISES.**
+  *2026-12-18. Enforcement point: `tests/unit/test_revision_perfile_rows.py::TestADeepenFetchesTheTrees`, its remote
+  `entries_only` (red with the fix reverted, at both builds).*
+  A deepening `pull` admitted the versions it brought by their entries and never fetched their trees: the admission
+  walk counted the unheld parent a remote pointer names as history and stopped there. Every in-process pull row used
+  a py responder as the remote, and py's `fetch` page ships each small tree whole in `included`, so the trees arrived
+  anyway and every row was green. go's scripted remote ships version entries alone; against it the per-file build's
+  pull answered `502 incomplete_walk`, and the default build silently held versions with no tree. When a row's
+  remote is our own responder, it measures the pair, not the receiver.
+
 - ⛔ **A DESTRUCTIVE BRANCH NO ROW DRIVES IS A BRANCH NOBODY KNOWS.**
   *2026-12-15. Enforcement point: `tests/unit/test_host_filesystem_disk_state.py` (red with the unlink restored).*
   py's reverse delete unlinked whatever file sat at a path a remote tree delete named, for every version of
@@ -17,6 +45,13 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   source for its path resolver. HOST-FILESYSTEM §5.4 forbids exactly that (*a deletion from elsewhere never unlinks*),
   and it went unnoticed because nothing exercised it. Before trusting a handler's destructive road, find the row that
   drives it end to end; if there is none, that is the first row to write.
+  **Second shape, 2026-12-19 — a promotion candidate.** `PfWalk.own_resolutions` (per-file §9.3) was ported from go
+  with no row here at all: no test in the tree reached it. go then fixed its own copy of three defects (writes
+  counted for entities, the marker bound at kept copies, a handler-only gate), and py kept all three until go's wire
+  row `rev_pf_own_entry_resolves` failed here. A port inherits the source's defects and none of its later fixes,
+  and with no row at home nothing says so. Enforcement point: `TestOwnEntryResolves`,
+  `TestOwnHandlerCountsEntities`, `TestOwnResolutionUnbindsCopies` (each red against the port). **When you port a
+  function, port or write the row that drives it in the same commit.**
 
 - ⚠ **A MUTATION APPLIED IN THE SAME SECOND AS THE RESTORE BEFORE IT CAN RUN THE OLD BYTECODE AND READ GREEN. RE-RUN
   A GREEN MUTATION BEFORE CONCLUDING THE ROW HAS NO TEETH.**

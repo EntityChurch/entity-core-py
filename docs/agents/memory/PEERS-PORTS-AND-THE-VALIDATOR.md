@@ -33,6 +33,16 @@ Nine instances of one class: a fixed port held by something that is not the peer
   never braked at the dispatch layer (go `-11-c`). Its skip text then read *"a SKIP until it is ruled"*, which made
   a py gap look like a row waiting on arch. Nothing in py's code was read before the red was assigned to go.
 
+- ⭐ **SCORING THE PER-FILE BUILD: A NATIVE PEER WITH `--revision-perfile`, AND `validate-peer -perfile`.**
+  *2026-12-18. Enforcement point: none; go's PASS 11 prints python NOT RUN until its peer-manager starts
+  `entity-core-py-perfile` (`make build PERFILE=1`), asked in py `-18-a`.*
+  `uv run entity-core start --listen 127.0.0.1:<free> -i <throwaway> --debug --validate --revision-perfile
+  --max-lifetime 900`, then from a frozen go copy `go run ./cmd/validate-peer -addr … -perfile -category
+  revision_perfile` (and `-category revision`, which a per-file build is not expected to pass whole: compare it with
+  go's own per-file build, `GOFLAGS=-tags=spike_perfile go run ./cmd/peer-manager start --type go --debug`, and read
+  the difference, never the count). Without `-perfile` the category is SKIP, not asked. ⚠ A peer you start to debug
+  keeps the code it imported: restoring the source after it starts does not change it, and a fix needs a new peer.
+
 - ⭐ **ONE CATEGORY, AGAINST THE WORKING TREE, IN MINUTES: `validate-peer -category <c>` BESIDE A `peer-manager` TARGET.**
   *2026-12-13.* A full gate is about 40 minutes per format; the revision category is about 2. Start a go reference and
   a py target from the frozen copy (`ENTITY_PYTHON_DIR` = this tree), with the pass-1 target's
@@ -641,3 +651,11 @@ Nine instances of one class: a fixed port held by something that is not the peer
   post-`0.8.3.30` B §3a item 3 forbids publishing an unspecified address — a `0.0.0.0` bind
   publishes **nothing** and the row then fails for a reason that has nothing to do with the
   listener.
+
+- **BUILT AHEAD OF THE ORACLE, A RED ROW MAY BE AN ARM THE AMENDMENT RETIRES: READ THE FAILURE TEXT, AND NAME IT IN THE
+  PACKET.** *Candidate, 2026-12-18, per-file DRAFT 11 at `58c3f52`. Enforcement point: the packet's §2 table, which
+  quotes each red's failure line against the clause that retires it (py `-18-d` P-18d-1).* §19.5 (*a pick that writes
+  nothing mints nothing*) turned two of go's §18.4 rows red at py, both at their `target-wins` arm, each saying *"want
+  one version"*. That is the arm §19.5 retires, and go had not yet built it. Before calling a red expected, check its
+  failure text names only the retired arm, so that the other arms of the same row are still shown passing, and route
+  the retarget to the oracle's owner. Reading the count alone would have shipped either a regression or a false alarm.

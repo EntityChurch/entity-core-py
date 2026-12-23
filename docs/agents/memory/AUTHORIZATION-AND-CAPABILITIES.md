@@ -10,6 +10,18 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⛔ **A WRITE NOBODY ASKED FOR IS STILL THE CALLER'S WRITE. A DISPLAY A COMMIT MOVES IS CHECKED BEFORE THE FIRST WRITE,
+  AND ONE DENIAL REFUSES THE COMMIT WHOLE.**
+  *2026-12-19. Enforcement point: `tests/unit/test_revision_perfile_rows.py::TestCommitWhoseCallerMayNotPutTheRecord`
+  (red against the skip: `(200, None)` for `(403, capability_denied)`).*
+  py's `commit` minted the version, moved the head, then bound the live `.conflicts/` records path by path, skipping
+  any the caller could not `put`, on the reasoning *"a record left decides nothing"* (per-file §11.2's first bullet).
+  That is true of the **state** and says nothing about **authority**: the records are a caller-capability row
+  (§11.2 `commit (records)`), and `EXTENSION-REVISION` §9.5's caller-authorized writes say *"If any path is denied,
+  the entire operation MUST fail — no partial writes"*. rust read it so, arch adopted rust's denial arm as a wire row
+  (arch `-19-a` A-19a-2). The fix computes the steps first (`_pf_record_steps`), checks each, then writes. A
+  harmlessness argument about what a skipped write leaves is not a licence to skip it.
+
 - ⚠ **MOVING A HOUSEKEEPING WRITE UNDER THE OWN-CODE JUDGE TURNS A REFUSAL INTO A RAISE. A SWEEP THAT RIDES SOMEONE
   ELSE'S REQUEST MUST CATCH IT, OR A NARROW GRANT FAILS THAT REQUEST.**
   *2026-12-13 (b). Enforcement point: `tests/integration/test_continuation_join_completion.py::TestSweepAll::

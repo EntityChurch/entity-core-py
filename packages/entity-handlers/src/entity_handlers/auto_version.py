@@ -39,6 +39,7 @@ from entity_core.storage.own_code import own_code_pathway
 from entity_core.storage.trie import build_trie, trie_diff, trie_put
 from entity_core.types.deletion_marker import deletion_marker_hash
 from entity_core.utils.ecf import compute_ecf_hash
+from entity_handlers import revision_perfile
 from entity_handlers.revision import (
     VERSION_ENTRY_TYPE,
     _active_branch_path,
@@ -523,6 +524,19 @@ class AutoVersionExtension(Extension):
                 version_root = trie_put(
                     version_root, key, deletion_marker_hash(), emit.content_store,
                 )
+
+        # Per-file §12.3, §15.2: a version's records are its base state's,
+        # less those of the units it writes, never what the live tree holds
+        # under `.conflicts/` (§11.2). Off on a peer not built per-file.
+        if (
+            revision_perfile.enabled(emit)
+            and parent_entity is not None
+            and parent_entity.type == VERSION_ENTRY_TYPE
+            and isinstance(parent_entity.data.get("root"), bytes)
+        ):
+            version_root = revision_perfile.writer_records(
+                emit.content_store, parent_entity.data["root"], version_root,
+            )
 
         # Dedup: suppress when the current head already describes this root.
         #

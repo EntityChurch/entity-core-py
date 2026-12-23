@@ -10,6 +10,14 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⛔ **PORTING THE FIRST KERNEL'S FUNCTION PORTS ITS READINGS. READ EVERY `continue` AGAINST THE TEXT BEFORE YOU
+  COPY IT.** *2026-12-18, per-file DRAFT 10 §18.3. Enforcement point: `TestPickOfAKeptFile` (strict xfail, SA-PY-190)
+  until it is ruled.* py's `pick_root` is go's `pfPickRoot` line for line, so the three readings go made without
+  saying so came with it: a copy-shaped path is skipped by its name (§4 makes an edited copy an ordinary file, so a
+  pick of a change to one is dropped and answered `cherry_picked`), *written since* is a state comparison, and a pick
+  that writes nothing still mints. None was visible in go's packet; each was visible in a guard. Matching go was right
+  for the cohort — **filing it was the part that was owed**: SA-PY-188..190, py `-18-c`.
+
 - ⛔ **READ A FOLDED ROW FROM THE LANDED TABLE, NEVER FROM ITS AMENDMENT: THE FOLD CAN WIDEN IT.**
   *2026-12-17, REVISION 3.21. Enforcement point: none mechanical; the rows file names the landed row it builds.*
   Two of 3.21's §11.2a rows say more than the amendment that proposed them: `REV-APPLY-CONDITION-IS-ATOMIC` adds
