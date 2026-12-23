@@ -105,6 +105,16 @@ Nine instances of one class: a fixed port held by something that is not the peer
   pinned to the ECFv1-SHA-256 floor … refusing to author it under 0x01"*: go's own entity builder
   refuses to make the row's input, so no request reaches py. go ran that oracle at SHA-256 only. Read
   the FAIL's detail line before reading py's code; route it to go with the line quoted.
+- ⛔ **A FROZEN GO COPY ONE LEVEL DOWN RUNS 12 OF 17 PASSES, NOT 14: PASSES 0 AND 0b NEED THE SPEC TREES BESIDE IT.**
+  *2026-12-23, the 0.12.0 gate at `b68823f`. Enforcement point: none mechanical; the script prints it in its last
+  line (`PASS 0 NOT RUN … · PASS 0b NOT RUN`) and in its "⚠ N of the 17 passes did NOT RUN" count.*
+  `validate-complete.sh` reads `../entity-core-protocol/specs` and `../entity-system-architecture/specs` relative to
+  the go tree. Under `~/.cache/scratch/py/gate-<sha>/` that is `~/.cache/scratch/py/`, where neither exists, so every
+  frozen gate this seat ran (`aee6d604`, `b8589af0`, `3a77f0b0`, the first `173e09fa` run) reported 12 of 17 while go's
+  own placement reads 14. Both passes are static, so no py number was wrong, but a "14 of 14 that run" claim beside
+  them would have been. **Put `tar` copies of both spec repos at `~/.cache/scratch/py/entity-core-protocol` and
+  `…/entity-system-architecture` before the run**, never symlinks to the live trees (the shared-scratch entry
+  above). Then read the last line for `PASS 0 exit 0 · PASS 0b exit 0`.
 - ⛔ **RUN `validate-complete.sh` FROM A `tar` COPY OF GO'S TREE, NEVER IN `../entity-core-go`. GO MAY BE EDITING THE
   VALIDATOR WHILE YOU MEASURE.**
   *2026-11-25. Enforcement point: none mechanical. The candidate is a make target that copies go's tree into `/tmp` and

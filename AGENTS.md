@@ -46,8 +46,8 @@ document version and it is *not* our release version — this line read `entity-
 ## Versioning — ours, and it is NOT the protocol version
 
 **This repo's release version is its own. The protocol version is a different number and
-they are expected to disagree.** `entity-core` **0.11.0** implements Entity Core Protocol
-**0.8.4** (0.10.0 implemented 0.8.2). The canonical statement is *"What the version numbers
+they are expected to disagree.** `entity-core` **0.12.0** implements Entity Core Protocol
+**0.8.5** (0.11.0 implemented 0.8.4). The canonical statement is *"What the version numbers
 here mean"* at the top of `CHANGELOG.md`; its newest `Protocol:` line is the level — re-read
 this against it whenever you absorb a revision, and move both.
 
@@ -135,8 +135,8 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured 2026-12-21 (`2f5fc03`): `8447 passed, 83 skipped, 2 xfailed
-in 242.61s`, exit 0.** (Local `--ignore=tests/interop` not re-measured at this tip.)
+**Measured 2026-12-23 (`b68823f`, a fresh clone): `8451 passed, 83 skipped, 2 xfailed
+in 235.50s`, exit 0.** (Local `--ignore=tests/interop` not re-measured at this tip.)
 A cold run adds the image build. **The 83 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
 rather than lie — **and five `tests/conformance/` rows reading a vector file or spec text from a SIBLING

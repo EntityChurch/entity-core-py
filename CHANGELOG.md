@@ -13,8 +13,8 @@ out-of-band, per [ADR-0002], which chose 3-field SemVer per implementation preci
 because a single string cannot carry both *which spec level an implementation targets*
 and *the implementation's own release* without conflating two different things.
 
-So: `entity-core` **0.11.0** implements Entity Core Protocol **0.8.4**, and 0.10.0 implemented
-**0.8.2**. Those are two
+So: `entity-core` **0.12.0** implements Entity Core Protocol **0.8.5**, 0.11.0 implemented **0.8.4**,
+and 0.10.0 implemented **0.8.2**. Those are two
 numbers about two subjects, and they are expected to disagree. They will drift further —
 a Python-side refactor bumps the left number and not the right one; a spec revision we
 already satisfy bumps the right and not the left.
@@ -38,7 +38,10 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4.20** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25**,
+## [0.12.0] — 2026-12-23
+
+_Protocol: Entity Core Protocol **0.8.5** (conformance suite **1.4**; 0.8.5 is the 0.8.4.20 text released under its own
+number, with nothing normative moved, so the 0.8.4.x folds named below are all in it), `EXTENSION-NETWORK` **1.25**,
 `EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **4.2**
 and `EXTENSION-HOST-FILESYSTEM` **0.5**. REVISION 4.0 is the per-file merge, *each file is decided by its own writes*,
 built here ahead of its fold behind a switch and now the only merge (3.20 and 0.5 each folding the amendment this peer built ahead of it: *two

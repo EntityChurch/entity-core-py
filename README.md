@@ -12,14 +12,14 @@ alone, so that **every place the text is unclear shows up as a bug here first**.
 happens the gap is logged and routed upstream rather than patched over locally.
 
 If you want to see the output of that, read
-[`docs/SPEC-AMBIGUITIES.md`](docs/SPEC-AMBIGUITIES.md) — 148 gaps and contradictions
+[`docs/SPEC-AMBIGUITIES.md`](docs/SPEC-AMBIGUITIES.md) — 189 gaps and contradictions
 found while implementing, each with what we did in the meantime and how it was ruled.
 
 It implements the wire protocol end to end — content-addressed entities, ECF/CBOR encoding,
 Ed25519 identity, capability delegation, the handler/peer runtime — plus an SDK and a CLI.
 
-**Status: 0.11.0, a research preview, implementing Entity Core Protocol 0.8.4.** 6,941 tests;
-zero failures against the cross-implementation conformance validator. Not a 1.0 API commitment. The release version is deliberately *not* the protocol version — see the
+**Status: 0.12.0, a research preview, implementing Entity Core Protocol 0.8.5** (wire identifier
+`entity-core/1.0`). 8,451 tests; zero failures against the cross-implementation conformance validator. Not a 1.0 API commitment. The release version is deliberately *not* the protocol version — see the
 top of [`CHANGELOG.md`](CHANGELOG.md) for why.
 
 ## Build and test
@@ -36,11 +36,11 @@ make check      # lint + test (lint is not clean yet: see below)
 make help       # every target
 ```
 
-**Measured from a fresh clone, 2026-12-03: `6941 passed, 81 skipped in 240.70s`**, exit 0. The
-image build adds a few minutes on a cold machine. **The 81 skips are expected:** `tests/interop/`
+**Measured from a fresh clone of 0.12.0, 2026-12-23: `8451 passed, 83 skipped, 2 xfailed in 235.50s`**, exit 0. The
+image build adds a few minutes on a cold machine. **The 83 skips are expected:** `tests/interop/`
 needs a peer from another implementation running, a few rows assert the withdrawn live `http`
-surface, and three `tests/conformance/` rows read vectors from a sibling checkout that the
-container cannot see. That is the one place a skip here is not a failure.
+surface, and five `tests/conformance/` rows read vectors or specification text from a sibling
+checkout that the container cannot see. That is the one place a skip here is not a failure.
 
 `make lint` is **not** clean: ruff reports several hundred findings of standing style debt, so
 `make check` stops at its first step. Judge a change by `make test` and by not adding findings
@@ -240,31 +240,36 @@ uv run pytest tests/interop/ -v
 
 ## Protocol Overview
 
-Entity Core Protocol v7 defines these core message types:
+Entity Core Protocol 0.8.5 (wire identifier `entity-core/1.0`) has **two wire message types**,
+and one other frame, the responder's first (core §3, §4.1):
 
-| Message | Purpose |
-|---------|---------|
-| `system/protocol/connect/hello` | Connection initiation, nonce exchange |
-| `system/protocol/connect/authenticate` | Cryptographic identity proof |
-| `system/capability/grant` | Authorization token exchange |
-| `system/protocol/execute` | Universal operation request |
-| `system/protocol/execute/response` | Operation result |
-| `system/protocol/error` | Protocol-level error |
+| Frame | Purpose |
+|-------|---------|
+| `system/protocol/connect/hello` | The responder's first frame: its declaration, its `system/peer` and a signed session proof |
+| `system/protocol/execute` | Every operation request, including `authenticate` on the `system/protocol/connect` handler |
+| `system/protocol/execute/response` | The result of an operation |
+
+A failed operation's `execute/response` carries a `system/protocol/error` as its result entity (core §3.3).
 
 ### Connection Flow
 
 ```
-Client                              Server
-  │                                   │
-  ├──── HELLO ────────────────────────>│
-  │<─────────────────────── HELLO ────┤
-  ├──── AUTHENTICATE ─────────────────>│
-  │<───────────────── AUTHENTICATE ───┤
-  │<───────────── CAPABILITY_GRANT ───┤
-  │                                   │
-  ├──── EXECUTE ──────────────────────>│
-  │<─────────────── EXECUTE_RESPONSE ──┤
+Initiator                                   Responder
+  │                                             │
+  ├──── the channel binding's exchange ────────>│
+  │<──────── hello · session-proof (first frame)┤
+  │  the initiator authenticates the responder  │
+  ├──── EXECUTE authenticate · session-proof ──>│
+  │<──── EXECUTE_RESPONSE: the session's grant ─┤
+  │                                             │
+  │            session established              │
+  │                                             │
+  ├──── EXECUTE ───────────────────────────────>│
+  │<─────────────────────────────── EXECUTE ────┤   either end
 ```
+
+Once the session is established it is symmetric: either peer may send an EXECUTE, and which end
+dialed confers no authority.
 
 ### Declared session bounds
 

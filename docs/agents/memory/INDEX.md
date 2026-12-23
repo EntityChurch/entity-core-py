@@ -16,10 +16,10 @@ index, on demand.
 | [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 101 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 25 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 22 |
-| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 36 |
+| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 37 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 25 |
 
-⚠ **Measured, 2026-12-21 (c), after G-21q-1** (**449** total, +1 — one testing (a context field set by hand in an in-process row says nothing about the wire road that fills it)); **2026-12-21 (b), after rule 3 at every hop, 4.2 §4.4.4's word and §3.5's shallow boundary** (448
+⚠ **Measured, 2026-12-23, after the 0.12.0 gate** (**450** total, +1 — one validator (a frozen go copy one level down runs passes 0 and 0b only with the spec trees beside it)); **2026-12-21 (c), after G-21q-1** (449 total, +1 — one testing (a context field set by hand in an in-process row says nothing about the wire road that fills it)); **2026-12-21 (b), after rule 3 at every hop, 4.2 §4.4.4's word and §3.5's shallow boundary** (448
 total, +1 — one validator (a gate red attributed to a tree was a stale image under a retired switch); the session's
 other lessons are checks instead: *two walks over one authority graph, one transitive and one not* is
 `tests/unit/test_a21h1_rule3_reads_every_minted_under_hop.py`, and *a proxy predicate in place of the pseudocode's*

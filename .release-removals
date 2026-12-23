@@ -38,6 +38,10 @@ tests/integration/test_si11_dispatcher.py
 # tests/unit/test_host_filesystem_*.py files. See CHANGELOG.md, 0.12.0.
 packages/entity-handlers/src/entity_handlers/local_files/
 tests/unit/test_local_files_bound_record_l1_l2.py
+tests/unit/test_local_files_content_mode_admits_by_l.py
+tests/unit/test_local_files_handler.py
+tests/unit/test_local_files_reverse_write_admits_for_the_writer.py
+tests/unit/test_local_files_reverse_write_chunk_size_is_a_claim.py
 
 # ── 0.12.0 — the CONTENT v3.5 vectors are superseded ─────────────────────────────
 # EXTENSION-CONTENT v3.9 changed the blob (it carries its sizes) and every producer's

@@ -1,10 +1,10 @@
 # entity-core-py — status
 
-_Updated: 2026-12-21 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.20 (suite 1.4), `EXTENSION-REVISION` 4.2 and `EXTENSION-CONTENT` v3.9, with the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-23 · release: **0.12.0**, implementing Entity Core Protocol **0.8.5** (conformance suite 1.4), with `EXTENSION-REVISION` 4.2 and `EXTENSION-CONTENT` v3.9, and the COMPUTE and CONTINUATION drafts built ahead of their fold_
 
 ## Where it is
 
-Python reference implementation of the Entity Core Protocol, at **0.8.4** (wire identifier `entity-core/1.0`).
+Python reference implementation of the Entity Core Protocol, at **0.8.5** (wire identifier `entity-core/1.0`).
 It is built clean-room — directly from the specification, with no shared code with the
 other implementations — so its real job is to prove the spec is clear and complete
 enough to build a compatible peer from scratch, and to act as an interoperability peer
@@ -37,18 +37,36 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-21 at `8420 passed, 83 skipped, 2 xfailed in 233.23s`, exit 0.** The
+measured 2026-12-23 from a fresh clone of 0.12.0 at `8451 passed, 83 skipped, 2 xfailed in 235.50s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and five
 `tests/conformance/` rows read vectors or specification text from a sibling checkout the container cannot see.
-The current public release is **0.11.0**, which implements Entity Core Protocol **0.8.4** and is
-breaking at the wire: a 0.10.0 peer cannot connect to it (see `CHANGELOG.md`). The release number is this package set's own and is
+This release is **0.12.0**, which implements Entity Core Protocol **0.8.5**. Some of its changes can
+break an existing caller; `CHANGELOG.md` lists each under *Changed in ways that can break an existing
+caller*. (The previous release, 0.11.0 of 2026-12-03, implemented protocol 0.8.4.) The release number is this package set's own and is
 deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## Every peer runs the revision 4.0 merge, and a token minted under a chain that forbids delegation cannot be delegated (2026-12-21, latest)
+## 0.12.0 implements Entity Core Protocol 0.8.5, measured at the release's own code (2026-12-23, latest)
+
+- **Entity Core Protocol 0.8.5 is the 0.8.4.20 text released under its own number**: nothing normative moved
+  between them, so what the sections below built and measured against 0.8.4.20 holds at 0.8.5. Everything in them
+  since 2026-12-03 ships in 0.12.0; `CHANGELOG.md` lists it, the changes that can break an existing caller first.
+- **`make test` from a fresh clone: `8451 passed, 83 skipped, 2 xfailed`, exit 0.**
+- **Measured with the Go implementation's cross-implementation validator at both content-hash formats: exit 0 on
+  every pass that ran.** The all-surfaces pass reads **`2106 · 2089 P · 16 W · 0 F · 1 S @
+  sha256:24aa1379…cdfe769`** (the check-set digest) at SHA-256 and `2090 P · 15 W · 0 F · 1 S` at SHA-384, on the
+  same check set the Go implementation gates itself on; one row moves between pass and warning from run to run. The one skip is the declared §3.3 row: this peer registers a catch-all handler,
+  so the `404` on an unregistered path cannot be constructed against it (`SA-PY-36`). Every `entity_native` row
+  passes, the new row for a handler's `max_scope` among them. Not run against this peer: the `tls13` pass (not
+  built here, `SA-PY-97`), the `host/process` pass (not built here), and a pass that needs a flag only the Go
+  implementation has.
+- An earlier reading of the per-file revision pass, on 2026-12-21, scored a stale build of this peer instead of
+  its tree. That was the validator's harness, since fixed there; at this release the pass reads 36 of 36.
+
+## Every peer runs the revision 4.0 merge, and a token minted under a chain that forbids delegation cannot be delegated (2026-12-21)
 
 - **The per-file merge is the only merge.** `EXTENSION-REVISION` 4.0 folded it: each file is decided by its own
   writes, two peers holding the same writes hold one version whatever order they met them in, and an open conflict
