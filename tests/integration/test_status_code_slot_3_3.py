@@ -71,6 +71,7 @@ from entity_core.capability.grant import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.messages import ExecuteResponse
+from tests.dial import accept_any_peer
 from tests.source_index import cached_walk, source_ast, source_nodes
 
 PACKAGES = Path(__file__).resolve().parents[2] / "packages"
@@ -206,7 +207,7 @@ class TestThe501RowOnTheWire:
     async def _pair(self, server, path: str, operation: str) -> tuple[int, str]:
         from entity_core.peer.connection import Connection
 
-        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             result = await conn.execute(
                 f"entity://{server.peer_id}/{path}",

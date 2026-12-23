@@ -1535,7 +1535,23 @@ class Peer:
             register_types(peer.emit_pathway)
             # Register handler manifests (decomposed into interface + handler entities)
             from entity_handlers import ALL_HANDLER_MANIFESTS
-            register_handlers(peer.emit_pathway, ALL_HANDLER_MANIFESTS)
+
+            # ⛔ **Never a manifest that declares a grant scope for a handler
+            # this peer does not run** (§6.8 item 1; go `-13-e` §2 item 2). Such
+            # a manifest holds no grant, so it is a broken install, refused
+            # `403 permission_denied` — or, while `_handler_is_installed`
+            # counted only a bound grant, served by the `*` catch-all, whose
+            # `501` said the operation does not exist. `system/signaling` was
+            # the one: its manifest was written on every peer, running the
+            # node or not. Not written, its path falls to the catch-all as it
+            # did, and the peer no longer advertises a handler it does not run.
+            built = {pattern for pattern, _own in handler_grants_to_create}
+            register_handlers(peer.emit_pathway, [
+                m for m in ALL_HANDLER_MANIFESTS
+                if m.data.get("pattern") in built or not any(
+                    m.data.get(member) for member in ("requested_scope", "internal_scope")
+                )
+            ])
 
         # Process TypeProvider protocols - register custom types
         from entity_core.types.registry import TypeRegistry
@@ -2334,15 +2350,16 @@ class Peer:
         pattern, and is never served by a shorter-prefix fallback
         (:meth:`_resolve_handler`). Read from the tree.
 
-        ⚠ A declared grant scope with NO grant is not counted, though §6.8
-        item 1 refuses it: this peer writes a manifest for every standard
-        handler, `system/signaling` included, whether or not it runs that
-        handler, and such a manifest declares a scope and holds no grant. It
-        falls through as it did; see ``test_no_built_in_manifest_loses_its_
-        wildcard_body``."""
+        **A declared grant scope with NO grant counts too** (§6.8 item 1: such
+        a handler is a broken install, `403 permission_denied`; go `-13-e` §2
+        item 2). It did not, because this peer wrote a manifest for every
+        standard handler, `system/signaling` included, whether or not it ran
+        it, and the catch-all then served that slot `501`. ``build`` no longer
+        writes a scope-declaring manifest for a handler it does not run; see
+        ``test_no_built_in_manifest_loses_its_wildcard_body``."""
         tree = self.entity_tree
         grant_uri = tree.normalize_uri(f"system/capability/grants/{handler_pattern}")
-        return bool(tree.get(grant_uri))
+        return bool(tree.get(grant_uri)) or self._handler_declares_grant_scope(handler_pattern)
 
     def _handler_declares_grant_scope(self, handler_pattern: str) -> bool:
         """Does the stored handler declare a non-empty **grant** scope?

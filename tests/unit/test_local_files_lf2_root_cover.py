@@ -41,6 +41,7 @@ def test_add_root_refuses_an_uncovered_prefix_and_persists_nothing(tmp_path):
     pathway = EmitPathway(ContentStore(), EntityTree(kp.peer_id))
     ext = _ext(pathway, kp)
     with pytest.raises(ValueError, match=UNCOVERED):
+        ext.declare_own_state([])  # L-10: an in-memory peer keeps nothing on disk
         ext.add_root("app", prefix=UNCOVERED, filesystem_root=str(tmp_path / "fs"))
     assert "app" not in ext.roots
     tree = pathway.entity_tree

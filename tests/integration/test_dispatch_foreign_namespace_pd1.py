@@ -50,6 +50,7 @@ import pytest
 from entity_core.capability.token import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
+from tests.dial import accept_any_peer
 from tests.peer_ids import fixture_peer_id
 
 #: Syntactic but unowned — 46 Base58 chars, the shape every implementation's
@@ -79,7 +80,7 @@ class _Peer:
             .debug_mode(True).build()
         )
         await self.server.start("127.0.0.1", PORT)
-        self.conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        self.conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         return self
 
     async def __aexit__(self, *exc):

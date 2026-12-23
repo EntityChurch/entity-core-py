@@ -28,6 +28,7 @@ from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity
 from entity_handlers.network import _upstream_error
+from tests.dial import accept_any_peer
 
 
 def _cli_peer(kp: Keypair) -> Peer:
@@ -77,7 +78,7 @@ class TestRemoteDrivenMaintainPeer:
             await third.start("127.0.0.1", 0)
             try:
                 conn = await Connection.connect(
-                    "127.0.0.1", _bound_port(target), Keypair.generate()
+                    "127.0.0.1", _bound_port(target), Keypair.generate(), accept_identity=accept_any_peer
                 )
                 try:
                     resp = await conn.execute(

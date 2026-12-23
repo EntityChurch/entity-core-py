@@ -65,6 +65,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 #: Seeded bindings. `SEEDED_A` is the one the absent-case rows look for, and
 #: the one the emptied-case rows name and then exclude.
@@ -105,7 +106,7 @@ async def _drive(peer, port: int, operation: str, params: dict, resource):
     """One EXECUTE over a real connection. ``resource=None`` sends no field."""
     from entity_core.peer.connection import Connection
 
-    conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         kwargs = {} if resource is None else {"resource": resource}
         result = await conn.execute(

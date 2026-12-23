@@ -2420,10 +2420,22 @@ class TestAuditStoreBuiltin:
 class TestBudgetInfinity:
     def test_no_request_budget_uses_capability_limit(self):
         cap = {"constraints": {"system/compute": {
-            "max_compute_operations": 200_000,
+            "max_compute_operations": 50_000,
         }}}
         b = init_budget({}, cap, bounds_budget=500_000)
-        assert b.operations == 200_000
+        assert b.operations == 50_000
+
+    def test_a_limit_above_the_default_reads_as_the_default(self):
+        """Core `-P` DRAFT 4 §1a, COMPUTE 3.42 §5.5 (row C-P-4): a present
+        limit above the peer's default is the default — a constraint key's
+        presence never admits more than its absence. This test asserted
+        200,000 under a 100,000 default: the escalation C-P-4 retires."""
+        cap = {"constraints": {"system/compute": {
+            "max_compute_operations": 200_000, "max_compute_depth": 4096,
+        }}}
+        b = init_budget({"max_depth": 2000}, cap, bounds_budget=500_000)
+        assert b.operations == 100_000
+        assert b.depth == 1024
 
     def test_request_budget_overrides_when_lower(self):
         cap = {"constraints": {"system/compute": {
@@ -2529,9 +2541,12 @@ class TestHandleEval:
 
         # content_store_access lets the inline child literals resolve so the
         # index actually evaluates (and overruns) rather than failing not_found.
+        # COMPUTE 3.42 §5.5: the eval NAMES the content-store tier; the
+        # entry's allowance alone no longer runs it.
         cap = CONTENT_STORE_CAP
         ctx = self._make_handler_ctx(ep, capability=cap, resource_targets=["test/oor"])
-        result = await handler("system/compute/eval", "eval", {"data": {}}, ctx)
+        result = await handler("system/compute/eval", "eval",
+                               {"data": {"content_store_access": True}}, ctx)
         assert result["status"] == 200
         assert result["result"]["type"] == "compute/error"
         assert result["result"]["data"]["code"] == ERR_INDEX_OUT_OF_RANGE
@@ -3342,8 +3357,9 @@ class TestResultWrapping:
         ctx.resource_targets = ["test/expr"]
         ctx.bounds = None
 
+        # COMPUTE 3.42 §5.5: Tier 0 runs only when the eval names it.
         result = await handler("system/compute/eval", "eval",
-                               {"data": {}}, ctx)
+                               {"data": {"content_store_access": True}}, ctx)
         assert result["status"] == 200
         assert result["result"]["type"] == "app/user"
 

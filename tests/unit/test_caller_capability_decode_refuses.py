@@ -249,23 +249,27 @@ class TestEverySiteRefusesAPresentUndecodableCapability:
 
     @pytest.mark.parametrize("cap", UNAUTHORIZED)
     def test_query_constraints(self, peer, cap) -> None:
-        from entity_handlers.query import _resolve_grant_fields
+        from entity_handlers.query import _authorizing_entry
 
-        _c, _a, refusal = _resolve_grant_fields(_ctx(peer, cap, pattern="system/query"), "find")
+        expr = {"type_filter": "app/x"}
+        _e, refusal = _authorizing_entry(_ctx(peer, cap, pattern="system/query"), "find", expr)
         assert _status(refusal) == 403
-        assert _resolve_grant_fields(
-            _ctx(peer, None, pattern="system/query", origin=PEER), "find",
-        ) == ({}, {}, None)
+        entry, refusal = _authorizing_entry(
+            _ctx(peer, None, pattern="system/query", origin=PEER), "find", expr,
+        )
+        assert refusal is None and entry.constraints == {} and entry.type_scope is None
 
     def test_query_an_undecodable_constraints_refuses(self, peer) -> None:
         """Constraints narrow; one that does not decode is not *none*."""
-        from entity_handlers.query import _resolve_grant_fields
+        from entity_handlers.query import _authorizing_entry
 
         cap = {"grants": [{
             "handlers": {"include": ["system/query"]}, "resources": {"include": ["*"]},
             "operations": {"include": ["find"]}, "constraints": "type_scope",
         }]}
-        _c, _a, refusal = _resolve_grant_fields(_ctx(peer, cap, pattern="system/query"), "find")
+        _e, refusal = _authorizing_entry(
+            _ctx(peer, cap, pattern="system/query"), "find", {"type_filter": "app/x"},
+        )
         assert _status(refusal) == 403
 
     def test_register_at_a_callers_request(self, peer) -> None:
@@ -313,9 +317,9 @@ ABSENT_CAP_ALLOWED: dict[str, str] = {
         "absent one authorizes nothing in the scope it reaches",
     "packages/entity-handlers/src/entity_handlers/compute.py:_handle_eval":
         "`or {}` normalization: an absent capability evaluates with no grants",
-    "packages/entity-handlers/src/entity_handlers/compute.py:_dispatch_matched_compute_entry":
-        "an absent capability applies no entry (-G G4): no allowances, the peer's "
-        "default limits, as `_handle_eval`'s `or {}`; authorizes nothing",
+    "packages/entity-handlers/src/entity_handlers/compute.py:_authorizing_compute_entry":
+        "an absent capability applies no entry (core -P §1): no allowances, the "
+        "peer's default limits; a named content_store_access is refused",
     "packages/entity-handlers/src/entity_handlers/compute.py:entity_native_handler":
         "`or {}` normalization of the scope binding; authorizes nothing",
     "packages/entity-handlers/src/entity_handlers/history.py:on_change_sync":

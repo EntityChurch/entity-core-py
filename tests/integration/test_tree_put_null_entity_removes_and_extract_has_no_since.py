@@ -32,6 +32,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.utils.ecf import compute_ecf_hash, get_default_hash_algorithm
+from tests.dial import accept_any_peer
 from tests.source_index import source_nodes
 
 BASE = "system/validate/tree-remove"
@@ -59,7 +60,7 @@ async def server():
     )
     await peer.start("127.0.0.1", 0)
     host, port = peer._server.sockets[0].getsockname()[:2]  # type: ignore[union-attr]
-    conn = await Connection.connect(host, port, Keypair.generate())
+    conn = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         yield peer, conn
     finally:

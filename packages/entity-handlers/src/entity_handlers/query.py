@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from entity_core.capability.checking import (
-    find_matching_grant,
-    get_scope,
+    find_passing_grants,
+    id_scope_pattern_matches,
     matches_id_scope,
 )
 from entity_core.handlers.context import constraint_keys_declared
@@ -121,22 +121,12 @@ def _handle_find(
     if err:
         return err
 
-    # §5.2 Step 1: Resolve query constraints and allowances (v7.14)
-    constraints, allowances, err = _resolve_grant_fields(ctx, "find")
+    # §5.2 Step 1 (QUERY 1.13 as the companion states it): the authorizing
+    # entry, and its terms whole. Steps 2 and 3 are decided inside it.
+    entry, err = _authorizing_entry(ctx, "find", expr)
     if err:
         return err
-    scope = allowances.get("scope", "tree")  # scope is an allowance (expands access)
-    type_scope = constraints.get("type_scope")  # type_scope is a constraint (narrows)
-
-    # §5.2 Step 2: Content store scope requires type_scope
-    if scope == "content_store" and type_scope is None:
-        return _error(403, "content_store_requires_type_scope",
-                      "content_store scope requires type_scope on grant constraints")
-
-    # §5.2 Step 3: Validate type_filter against type_scope
-    err = _check_type_scope(expr.get("type_filter"), type_scope, ctx)
-    if err:
-        return err
+    constraints = entry.constraints
 
     # Execute query against indexes
     matches = _execute_query(expr, ctx, index_manager, constraints)
@@ -148,11 +138,11 @@ def _handle_find(
 
     total = len(matches)
 
-    # §5.2 Step 8: Cap limit by grant constraints
+    # §5.2 Step 8: Cap limit by the authorizing entry's `max_results`, a
+    # present one above MAX_QUERY_LIMIT read as MAX_QUERY_LIMIT (core `-P`
+    # §1a: a constraint never admits more than its absence; row Q-P-8).
     effective_limit = min(
-        expr.get("limit") or DEFAULT_QUERY_LIMIT,
-        constraints.get("max_results") or MAX_QUERY_LIMIT,
-        MAX_QUERY_LIMIT,
+        expr.get("limit") or DEFAULT_QUERY_LIMIT, entry.max_results,
     )
 
     # Pagination
@@ -226,21 +216,13 @@ def _handle_count(
     if err:
         return err
 
-    constraints, allowances, err = _resolve_grant_fields(ctx, "count")
-    if err:
-        return err
-    scope = allowances.get("scope", "tree")
-    type_scope = constraints.get("type_scope")
-
-    if scope == "content_store" and type_scope is None:
-        return _error(403, "content_store_requires_type_scope",
-                      "content_store scope requires type_scope on grant constraints")
-
-    err = _check_type_scope(expr.get("type_filter"), type_scope, ctx)
+    # `count` asks no count: it returns a number and ignores `limit` (§5.3),
+    # so `max_results` neither admits nor narrows it (companion §1.2).
+    entry, err = _authorizing_entry(ctx, "count", expr)
     if err:
         return err
 
-    matches = _execute_query(expr, ctx, index_manager, constraints)
+    matches = _execute_query(expr, ctx, index_manager, entry.constraints)
 
     return {
         "status": 200,
@@ -346,97 +328,203 @@ _VALID_OPERATORS = {
 # Constraint resolution (§5.2 steps 1-3)
 # ---------------------------------------------------------------------------
 
-def _resolve_grant_fields(
-    ctx: "HandlerContext", operation: str,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
-    """Extract query constraints and allowances from the matching grant.
+@dataclass
+class _QueryEntry:
+    """One grant entry's query terms, read (QUERY 1.13 §5.5's table).
 
-    V7.14 / EXTENSION-QUERY v1.1: constraints and allowances are separate
-    fields on the grant entry. Constraints narrow access (absent = unconstrained).
-    Allowances expand access (absent = most restricted).
+    ``constraints`` is the entry's mapping, whole (step 6a reads its
+    ``type_scope``); ``max_results`` is step 8's cap, already read as core
+    `-P` §1a requires; ``content_store`` and ``content_store_types`` are the
+    two allowances a content-store query needs.
+    """
 
-    Returns ``(constraints, allowances, refusal)``; the dicts may be empty.
+    constraints: dict[str, Any]
+    max_results: int
+    type_scope: dict[str, Any] | None
+    content_store: bool
+    content_store_types: dict[str, Any] | None
+
+
+#: The peer's own act: no caller, so no entry and nothing narrows it.
+_UNCONSTRAINED = _QueryEntry({}, MAX_QUERY_LIMIT, None, True, {"include": ["*"]})
+
+
+def _id_scope_readable(value: Any) -> bool:
+    """An id-scope whose every field QUERY understands: ``include`` and
+    ``exclude``, each a list of strings. An unknown field may narrow, so a
+    reader that dropped it would read wider than the granter wrote."""
+    if not isinstance(value, dict):
+        return False
+    for field, v in value.items():
+        if field not in ("include", "exclude"):
+            return False
+        if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
+            return False
+    return True
+
+
+def _read_query_entry(grant: dict[str, Any]) -> _QueryEntry | None:
+    """Read one passing entry's terms, or ``None`` when it is unreadable here.
+
+    ⛔ **Constraints and allowances fail differently** (core `-P` DRAFT 4
+    Am. 1, §1a's last sentence; row P-11). An unreadable **constraint** makes
+    the entry unreadable — an absent constraint is the widest reading, so
+    reading an undecodable one as none drops a narrowing. An unreadable
+    **allowance** is absent for that key only — absence is its narrowest
+    reading — and the entry's other terms still grant what they grant.
+    """
+    constraints = grant.get("constraints")
+    if constraints is None:
+        constraints = {}
+    if not isinstance(constraints, dict):
+        return None
+    type_scope = constraints.get("type_scope")
+    if type_scope is not None and not _id_scope_readable(type_scope):
+        return None
+    max_results = constraints.get("max_results")
+    if max_results is not None and (
+        isinstance(max_results, bool) or not isinstance(max_results, int)
+        or max_results < 0
+    ):
+        return None
+    # Step 8: absent, or present above MAX_QUERY_LIMIT, reads as
+    # MAX_QUERY_LIMIT (core `-P` §1a: present never admits more than absent).
+    cap = MAX_QUERY_LIMIT if not max_results else min(max_results, MAX_QUERY_LIMIT)
+
+    allowances = grant.get("allowances")
+    if not isinstance(allowances, dict):
+        allowances = {}  # not a map: absent in every key
+    content_store = allowances.get("scope") == "content_store"
+    cs_types = allowances.get("content_store_types")
+    if not _id_scope_readable(cs_types):
+        cs_types = None
+    return _QueryEntry(constraints, cap, type_scope, content_store, cs_types)
+
+
+def _covers_filter(scope: dict[str, Any], type_filter: str) -> bool:
+    """Does an id-scope cover EVERY type ``type_filter`` matches?
+
+    QUERY 1.13 §1.2: a named glob that the scope covers only in part is
+    refused, not filtered (row Q-P-9) — so an exclude that names any type the
+    filter matches fails it, as does one the filter falls inside.
+    """
+    include = scope.get("include", ["*"])
+    if not any(id_scope_pattern_matches(p, type_filter) for p in include):
+        return False
+    for ex in scope.get("exclude") or []:
+        if id_scope_pattern_matches(ex, type_filter) or id_scope_pattern_matches(
+            type_filter, ex,
+        ):
+            return False
+    return True
+
+
+def _admits_scope(e: _QueryEntry, scope: str) -> bool:
+    """``"tree"``: every passing entry. ``"content_store"``: only an entry
+    carrying ``allowances.scope: "content_store"`` AND
+    ``allowances.content_store_types``. Refuses. It was ``type_scope``'s
+    presence — a constraint, which a delegate may add (row Q-P-7)."""
+    return scope == "tree" or (e.content_store and e.content_store_types is not None)
+
+
+def _admits_types(e: _QueryEntry, scope: str, type_filter: str) -> bool:
+    """``type_scope`` covers every type asked; for a content-store query
+    ``content_store_types`` must cover them too (companion Am. 1, Q-P-10)."""
+    if e.type_scope is not None and not _covers_filter(e.type_scope, type_filter):
+        return False
+    if scope == "content_store" and (
+        e.content_store_types is None
+        or not _covers_filter(e.content_store_types, type_filter)
+    ):
+        return False
+    return True
+
+
+def _refusal_of(first: dict[str, Any], scope: str) -> dict[str, Any]:
+    """The answer the FIRST passing entry gives a query no entry admits, in
+    §5.5's order (core `-P` §1: *"refused, with the answer the first passing
+    entry gives"*)."""
+    e = _read_query_entry(first)
+    if e is None:
+        return _error(403, "capability_denied",
+                      "the grant entry's query constraints are unreadable "
+                      "here, so it authorizes nothing")
+    if not _admits_scope(e, scope):
+        if not e.content_store:
+            return _error(403, "scope_not_authorized",
+                          "a content_store query needs an entry carrying "
+                          "allowances.scope \"content_store\"")
+        return _error(403, "content_store_requires_types",
+                      "content_store scope requires "
+                      "allowances.content_store_types on the grant entry")
+    return _error(403, "type_not_authorized",
+                  "type_filter is not covered by the grant entry's type_scope")
+
+
+def _authorizing_entry(
+    ctx: "HandlerContext", operation: str, expr: dict[str, Any],
+) -> tuple[_QueryEntry, dict[str, Any] | None]:
+    """§5.2 step 1: the authorizing entry (core `-P` DRAFT 4 §1; QUERY 1.13).
+
+    The query asks for its ``scope`` (``"tree"`` when it names none), its
+    types (``type_filter``, every type when none) and, for ``find``, its count
+    (``limit`` or ``DEFAULT_QUERY_LIMIT``). The authorizing entry is **the
+    first passing entry that admits all of it**; when none does, the first
+    that admits the scope and — only if a ``type_filter`` is named — the
+    types, whose terms then narrow (types filter at step 6a, the count clamps
+    at step 8). Otherwise the first passing entry's refusal. The entry's terms
+    apply whole: one entry's ``type_scope`` and ``max_results``, never one of
+    each (P-4).
+
+    ⛔ **The scope is the REQUEST's.** It was ``allowances.scope`` of the
+    first entry, so the entry decided what the query meant, and py's
+    open-access grant — a content-store query entry ahead of the general one
+    — made every query a content-store query (`-P` §9 item 4).
 
     ⛔ **A capability that is present and does not decode refuses** (go
-    ``ROUTING-2026-11-20-c-…`` §3 item 4). A non-dict capability, or one with
-    no `grants` list, returned ``{}, {}`` here — *unconstrained* — which is
-    the widest answer for the input that authorizes least. Only an ABSENT one
-    (the peer's own act) is unconstrained. So is a `constraints` that is
-    present and not a mapping: constraints narrow, and reading an undecodable
-    narrowing as none drops it. A malformed `allowances` stays most-restricted.
+    ``ROUTING-2026-11-20-c-…`` §3 item 4); only an ABSENT one, the peer's own
+    act, is unconstrained.
     """
+    scope = expr.get("scope")
+    if scope is None:
+        scope = "tree"
+    if scope not in ("tree", "content_store"):
+        return _UNCONSTRAINED, _error(
+            400, "invalid_scope", "scope is \"tree\" or \"content_store\"",
+        )
     if not at_a_callers_request(ctx):
-        return {}, {}, None
+        return _UNCONSTRAINED, None
     refusal = caller_authority_refusal(ctx, f"a query {operation}")
     if refusal is not None:
-        return {}, {}, refusal
+        return _UNCONSTRAINED, refusal
 
-    # `-G` G4: the entry dispatch matched — the first in `grants` order that
-    # passes every test of `check_permission`'s loop, the request's resource
-    # included (read in the granter's frame, as dispatch reads it).
-    grant = find_matching_grant(
+    passing = find_passing_grants(
         ctx.caller_capability, operation, QUERY_HANDLER_PATTERN, ctx.local_peer_id,
         declared_constraint_keys=constraint_keys_declared(ctx, QUERY_HANDLER_PATTERN),
         resource_targets=ctx.resource_targets,
         granter_peer_id=ctx.caller_capability_granter_peer_id,
     )
-    if grant is None:
-        # A present capability with no READABLE grant for this operation
-        # (`readable_grants` drops one whose narrowing fields do not decode)
-        # is not unconstrained: it authorizes nothing here.
-        return {}, {}, _error(
+    if not passing:
+        return _UNCONSTRAINED, _error(
             403, "capability_denied",
             f"the presented capability holds no readable grant for "
             f"{QUERY_HANDLER_PATTERN}:{operation}",
         )
 
-    constraints = grant.get("constraints")
-    if constraints is None:
-        constraints = {}
-    if not isinstance(constraints, dict):
-        return {}, {}, _error(
-            403, "capability_denied",
-            "the matching grant's `constraints` does not decode as a mapping, "
-            "so what it narrows is unknown — refused, never read as none",
-        )
-    allowances = grant.get("allowances") or {}
-    if not isinstance(allowances, dict):
-        allowances = {}
-
-    return constraints, allowances, None
-
-
-def _check_type_scope(
-    type_filter: str | None,
-    type_scope: dict[str, Any] | None,
-    ctx: "HandlerContext",
-) -> dict[str, Any] | None:
-    """Validate type_filter against type_scope constraint (§5.2 step 3).
-
-    Returns error response if type_filter is outside type_scope, or None if OK.
-    """
-    if type_scope is None or type_filter is None:
-        return None
-
-    # type_scope is an id-scope: {include: [...], exclude: [...]}
-    from entity_core.capability.token import CapabilityScope
-    scope = CapabilityScope(
-        include=type_scope.get("include", ["*"]),
-        exclude=type_scope.get("exclude"),
-    )
-
-    # EXTENSION-QUERY §5.2 step 3 names the arm outright: *"Both steps use
-    # `matches_scope` … the same function that evaluates `id-scope`
-    # include/exclude patterns for operations and peers dimensions."* The
-    # comment above has said `type_scope` is an id-scope since it was written;
-    # the call under it reached the PATH matcher, which canonicalizes — and
-    # since 0.8.2.21 a `type_scope` exclude that canonicalizes to NEVER_MATCH
-    # denied every type (0.8.2.24 N2).
-    if not matches_id_scope(scope, type_filter):
-        return _error(403, "type_not_authorized",
-                      f"type_filter '{type_filter}' not authorized by type_scope")
-
-    return None
+    type_filter = expr.get("type_filter")
+    asked_types = type_filter or "*"
+    asked_count = (expr.get("limit") or DEFAULT_QUERY_LIMIT) if operation == "find" else 0
+    read = [_read_query_entry(g) for g in passing]
+    for e in read:
+        if (e is not None and _admits_scope(e, scope)
+                and _admits_types(e, scope, asked_types)
+                and asked_count <= e.max_results):
+            return e, None
+    for e in read:
+        if (e is not None and _admits_scope(e, scope)
+                and (type_filter is None or _admits_types(e, scope, asked_types))):
+            return e, None
+    return _UNCONSTRAINED, _refusal_of(passing[0], scope)
 
 
 def _type_authorized_by_scope(

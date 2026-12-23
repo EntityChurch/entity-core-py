@@ -127,6 +127,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import compute_ecf_hash, get_default_hash_algorithm
+from tests.dial import accept_any_peer
 from tests.source_index import cached_walk, source_ast
 
 BASE = "system/validate/tree-put-errcodes"
@@ -183,7 +184,7 @@ class _WirePeer:
         """
         from entity_core.peer.connection import Connection
 
-        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             data: dict[str, Any] = {"path": path, "entity": entity}
             data.update(extra)
@@ -560,7 +561,7 @@ class TestTheSecondCopyIsGuardedToo(_WirePeer):
     ) -> None:
         from entity_core.peer.connection import Connection
 
-        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             result = await conn.execute(
                 f"entity://{server.peer_id}/system/tree",

@@ -37,6 +37,7 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 
 SERVER_PORT_MULTIPLEX = 19410
@@ -100,7 +101,7 @@ async def test_concurrent_executes_are_multiplexed(slow_server_peer):
     """
     client_kp = Keypair.generate()
     conn = await Connection.connect(
-        "127.0.0.1", SERVER_PORT_MULTIPLEX, client_kp,
+        "127.0.0.1", SERVER_PORT_MULTIPLEX, client_kp, accept_identity=accept_any_peer,
     )
     try:
         per_call_sleep = 0.2
@@ -234,11 +235,11 @@ async def test_reentrant_cross_peer_does_not_deadlock():
     # Outside caller's connection to B (drives the test).
     caller_kp = Keypair.generate()
     conn_to_b = await Connection.connect(
-        "127.0.0.1", SERVER_PORT_REENTRANT_B, caller_kp,
+        "127.0.0.1", SERVER_PORT_REENTRANT_B, caller_kp, accept_identity=accept_any_peer,
     )
     # B's own outbound connection back to A — used inside b_handler.
     conn_b_to_a = await Connection.connect(
-        "127.0.0.1", SERVER_PORT_REENTRANT_A, kp_b,
+        "127.0.0.1", SERVER_PORT_REENTRANT_A, kp_b, accept_identity=accept_any_peer,
     )
     a_handle[0] = conn_b_to_a
 

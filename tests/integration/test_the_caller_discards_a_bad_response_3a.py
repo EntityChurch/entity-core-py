@@ -46,6 +46,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import ExecuteResponse
 from entity_core.protocol.signed_response import sign_response_envelope
+from tests.dial import accept_any_peer
 
 PORT = 19518
 
@@ -96,7 +97,7 @@ async def test_a_sound_response_resolves_the_wait(server_peer) -> None:
     handshake proved — so this is the exact shape the peer emits, and every
     refusal below is attributable to the one thing each row changes.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         request_hash = b"\x00" + b"\x5a" * 32
         request_id, future = _outstanding(conn, request_hash)
@@ -126,7 +127,7 @@ async def test_a_forged_response_does_not_end_the_wait(server_peer) -> None:
     that can tell the two apart: `request_id` and `request` are both values
     the attacker can read off the wire.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         request_hash = b"\x00" + b"\x5a" * 32
         request_id, future = _outstanding(conn, request_hash)
@@ -165,7 +166,7 @@ async def test_a_response_naming_another_request_is_discarded(
     one session and choose the same `request_id`, so this is a reachable
     *honest* state as well as an attack, and either way it is not our answer.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         request_id, future = _outstanding(conn, b"\x00" + b"\x5a" * 32)
         signed = sign_response_envelope(
@@ -190,7 +191,7 @@ async def test_a_discarded_response_is_counted(server_peer) -> None:
     what makes *"someone on the path is writing responses"* a thing an
     operator can see.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         stranger = Keypair.generate()
         from entity_core.protocol.auth import create_identity_entity
@@ -247,7 +248,7 @@ async def test_an_unsigned_response_is_discarded_on_every_binding(
         "arm rather than setting it"
     )
 
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         before = conn.discarded_responses
         request_id, future = _outstanding(conn, b"\x00" + b"\x5a" * 32)
@@ -293,7 +294,7 @@ async def test_an_unnamed_refusal_does_not_end_the_wait_even_on_a_session(
     ⚠ **And the discard is counted**, which is the half that keeps this
     distinguishable from the peer having sent nothing at all.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         request_id, future = _outstanding(conn, b"\x00" + b"\x5a" * 32)
         refusal = Envelope(
@@ -339,7 +340,7 @@ async def test_an_unnamed_response_claiming_success_is_discarded_too(
     the thing to notice — if someone restores the id-only arm, the row above
     fails and this one does not, which says which half came back.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         request_id, future = _outstanding(conn, b"\x00" + b"\x5a" * 32)
         signed = sign_response_envelope(

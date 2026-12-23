@@ -53,6 +53,7 @@ from entity_handlers.continuation import (
     _synthesized_step_key,
     continuation_handler,
 )
+from tests.dial import accept_any_peer
 
 EXPR = "app/resume-bounds/expr"
 
@@ -74,7 +75,7 @@ async def wire():
     bind(EXPR, Entity(type="compute/arithmetic", data={"op": "add", "left": one, "right": two}))
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
-    conn = await Connection.connect("127.0.0.1", port, peer.keypair)
+    conn = await Connection.connect("127.0.0.1", port, peer.keypair, accept_identity=accept_any_peer)
     try:
         yield peer, conn
     finally:

@@ -44,6 +44,7 @@ from entity_handlers.continuation import (
     CONTINUATION_SUSPENDED_TYPE,
     continuation_handler,
 )
+from tests.dial import accept_any_peer
 
 TARGET = "probe/resume-target"
 
@@ -80,7 +81,7 @@ async def wire():
     )
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
-    conn = await Connection.connect("127.0.0.1", port, peer.keypair)
+    conn = await Connection.connect("127.0.0.1", port, peer.keypair, accept_identity=accept_any_peer)
     try:
         yield peer, conn, recorder
     finally:
@@ -838,7 +839,7 @@ class TestResumeAuthor1ADepthBrakeSuspensionCarriesItsOriginalAuthor:
         await peer.start("127.0.0.1", 0)
         client = Keypair.generate()
         port = peer._server.sockets[0].getsockname()[1]
-        conn = await Connection.connect("127.0.0.1", port, client)
+        conn = await Connection.connect("127.0.0.1", port, client, accept_identity=accept_any_peer)
         try:
             await self._drive(peer, conn, client)
         finally:

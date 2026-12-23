@@ -30,6 +30,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.utils.path import invariant_signature_path
+from tests.dial import accept_any_peer
 
 _PORT = 19411
 _STRICT_PORT = 19412
@@ -63,7 +64,7 @@ async def peer():
 
 
 async def _connect() -> Connection:
-    return await Connection.connect("127.0.0.1", _PORT, Keypair.generate())
+    return await Connection.connect("127.0.0.1", _PORT, Keypair.generate(), accept_identity=accept_any_peer)
 
 
 async def _tree_put(conn, peer, path, entity=None, *, expected_hash=None):
@@ -173,7 +174,7 @@ async def test_the_path_check_comes_first_so_an_unwritable_path_is_403(
     read.
     """
     conn = await Connection.connect(
-        "127.0.0.1", _STRICT_PORT, Keypair.generate(),
+        "127.0.0.1", _STRICT_PORT, Keypair.generate(), accept_identity=accept_any_peer,
     )
     try:
         path = "app/d/not-mine"
@@ -288,7 +289,7 @@ async def _keep(conn, peer, signature, identity, path: str | None):
 async def _connect_as() -> tuple[Connection, Keypair]:
     """The caller's own key, because a remote `keep`'s signer is its author."""
     kp = Keypair.generate()
-    return await Connection.connect("127.0.0.1", _PORT, kp), kp
+    return await Connection.connect("127.0.0.1", _PORT, kp, accept_identity=accept_any_peer), kp
 
 
 def _signed_by(kp: Keypair, target: Entity) -> tuple[Entity, Entity]:

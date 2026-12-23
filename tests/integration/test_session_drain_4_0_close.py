@@ -33,6 +33,7 @@ from entity_core.protocol.auth import create_authenticated_request
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.dial import accept_any_peer
 from tests.session_helpers import open_established
 
 
@@ -113,7 +114,7 @@ async def test_a_draining_session_refuses_a_new_execute_503_session_closing(gate
     resolves only a response that passes §3.3's caller test, so a `503` that
     reaches the assertion was accepted under the session's key."""
     peer, gate, host, port = gated
-    conn = await Connection.connect(host, port, Keypair.generate())
+    conn = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         admitted = asyncio.create_task(conn.execute(
             f"/{peer.peer_id}/test/gate", "get", {}, resource={"targets": ["test/gate"]},
@@ -143,7 +144,7 @@ async def test_a_draining_session_refuses_a_new_execute_503_session_closing(gate
 @pytest.mark.asyncio
 async def test_control_the_same_execute_is_admitted_on_a_session_not_draining(gated):
     peer, _gate, host, port = gated
-    conn = await Connection.connect(host, port, Keypair.generate())
+    conn = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         response = await asyncio.wait_for(
             conn.execute(f"/{peer.peer_id}/system/status", "get", {}), 5,

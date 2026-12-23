@@ -833,7 +833,9 @@ class TestFetch:
             "system/revision", "fetch", {"data": {"prefix": ""}}, handler_context,
         )
         unwrapped = _unwrap_envelope(result)
-        assert unwrapped["result"]["data"]["head"] is None
+        # REVISION 3.18 `fetch-result.head`: *"Absent if no versions"* — it
+        # was sent as `null`, which is no `system/hash`.
+        assert "head" not in unwrapped["result"]["data"]
         assert unwrapped["result"]["data"]["versions"] == []
 
     @pytest.mark.asyncio

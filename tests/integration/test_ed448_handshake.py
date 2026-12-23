@@ -22,6 +22,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 
 def _make_keypair(kind: str):
@@ -100,7 +101,7 @@ async def test_handshake_cross_key_matrix(server_kind, client_kind, port):
         assert decode_peer_id(server_kp.peer_id)[0] == expected_byte
 
         client_kp = _make_keypair(client_kind)
-        conn = await Connection.connect("127.0.0.1", port, client_kp)
+        conn = await Connection.connect("127.0.0.1", port, client_kp, accept_identity=accept_any_peer)
         try:
             # Handshake completed both directions (server verified the client's
             # signature with the client's algorithm; client verified the
@@ -137,7 +138,7 @@ async def test_ed448_server_self_serves_authenticated_execute(server_kind):
     )
     await server.start("127.0.0.1", port)
     try:
-        conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             write = await conn.execute(
                 uri=f"entity://{server.peer_id}/data/ed448-check",

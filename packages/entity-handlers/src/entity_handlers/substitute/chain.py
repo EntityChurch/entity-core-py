@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from entity_core.capability.checking import find_matching_grant
+from entity_core.capability.checking import find_passing_grants
 from entity_core.capability.temporal import temporal_validity
 from entity_core.handlers.context import HandlerContext, constraint_keys_declared
 from entity_core.utils.ecf import Hash, compute_ecf_hash, hash_equals
@@ -151,14 +151,13 @@ async def consult_substitute_chain(
         substitute_type = source_entity["data"].get("substitute_type")
         if not substitute_type:
             continue
-        # Per-entry `substitute_types` constraint (RULING §4), read off the
-        # ONE entry the consult matched (`-G` G4) — never a union of several.
-        # A type it does not permit skips the source; if it permits none of
-        # them, the chain returns a clean miss.
-        if not any(
-            _grant_permits_substitute_type(g, substitute_type)
-            for g in matching_grants
-        ):
+        # ⭐ SUBSTITUTE 1.6 §8 (companion to core `-P`): **each source the
+        # chain consults is its own access**, asking for the claimed
+        # publisher and this source's `substitute_type`. Its authorizing entry
+        # is the first passing entry that admits both, and its terms apply
+        # whole — never one entry's `source_peer_id` and another's
+        # `substitute_types`. A source no entry admits is not consulted.
+        if _consult_entry(matching_grants, claimed_source_peer_id, substitute_type) is None:
             outcome.last_error = "substitute_type_not_permitted"
             continue
         handler_uri = f"system/substitute/{substitute_type}"
@@ -223,35 +222,29 @@ def _find_consult_grants(
     *,
     now_ms: int,
 ) -> list[dict[str, Any]]:
-    """The grant entry that permits the consult, as a list of zero or one.
+    """The passing entries that admit a consult of ``claimed_source_peer_id``'s
+    sources, in ``grants`` order — before any source's type is known.
 
-    ⭐ **Core `-G` Amendment 1 §10.2 G4 `[MUST]`:** *"Any further decision a
-    handler makes from the caller's grants — … a secondary operation such as
-    a consult — is made by `check_permission`, `check_grant_covers` or
-    `check_path_permission`, never by matching grant fields itself."* So the
-    entry is the one ``check_permission``'s loop matches for
-    ``(system/substitute/sources, consult, ctx.resource_targets)`` — the
-    first in ``grants`` order, every target covered by that one entry, read in
-    the granter's frame — which is
-    :func:`~entity_core.capability.checking.find_matching_grant`. Its
-    constraints are then applied to it:
+    ⭐ **Core `-P` DRAFT 4 §1; SUBSTITUTE 1.6 §8.** An entry *passes* when
+    ``check_permission``'s loop passes it for ``(system/substitute/sources,
+    consult, ctx.resource_targets)`` — every target covered by that one entry,
+    read in the granter's frame — which is
+    :func:`~entity_core.capability.checking.find_passing_grants`. It *admits*
+    a source when its ``source_peer_id`` is absent or names the claimed
+    publisher, and its ``substitute_types`` is absent or holds the source's
+    type (:func:`_consult_entry`). Both REFUSE.
 
-      - ``source_peer_id``, if present, byte-equal to the claimed source
-        (V7 §5.6 delegation byte-equality; a mal-typed value fails closed);
-      - ``substitute_types`` is per source entry, applied by the caller
-        through :func:`_grant_permits_substitute_type`.
-
-    ⛔ **Until 2026-12-07 this re-implemented the match**: it returned EVERY
-    matching entry, selected entries by their ``source_peer_id`` constraint
-    instead of applying the matched entry's, canonicalized resources in the
-    local frame rather than the granter's, and the caller unioned their
-    ``substitute_types``. Two entries could each supply half of an authority
-    no granter signed — core ``-G``'s defect at a consult.
+    ⛔ **Until `-P` this kept only the FIRST passing entry**, so under
+    ``[{consult, source_peer_id: A}, {consult, source_peer_id: B}]`` a consult
+    for B's content was refused: A passed first and named another publisher,
+    and B — which grants exactly the consult — was never reached (row
+    SUB-P-1). Before `-G` G4 it erred the other way, unioning several entries'
+    ``substitute_types`` into an authority no granter signed; the selection is
+    still per source and one entry's terms apply whole.
 
     Returns ``[]`` (no consultation, fail closed per §6) when the capability
     does not decode, is outside its bounds, the request names no resource
-    target, no entry authorizes the consult, or the matched entry's
-    ``source_peer_id`` does not name the claimed source.
+    target, or no passing entry names the claimed publisher.
     """
     cap = ctx.caller_capability or {}
     cap_data = cap.get("data") if isinstance(cap, dict) else None
@@ -274,26 +267,41 @@ def _find_consult_grants(
     if not targets:
         return []
 
-    entry = find_matching_grant(
+    passing = find_passing_grants(
         cap_data, CONSULT_OPERATION, SUBSTITUTE_SOURCES_HANDLER, ctx.local_peer_id,
         now=now_ms,
         declared_constraint_keys=constraint_keys_declared(ctx, SUBSTITUTE_SOURCES_HANDLER),
         resource_targets=list(targets),
         granter_peer_id=ctx.caller_capability_granter_peer_id,
     )
-    if entry is None:
-        return []
+    return [e for e in passing if _entry_admits_publisher(e, claimed_source_peer_id)]
 
+
+def _entry_admits_publisher(entry: dict[str, Any], claimed_source_peer_id: Hash) -> bool:
+    """``constraints.source_peer_id`` absent, or byte-equal to the claimed
+    publisher (§8; `system/hash`). A mal-typed value admits nothing: a
+    constraint that cannot be read never reads as none."""
     constraints = entry.get("constraints") or {}
+    if not isinstance(constraints, dict):
+        return False
     constraint_peer = constraints.get("source_peer_id")
-    if constraint_peer is not None:
-        if not isinstance(constraint_peer, (bytes, bytearray)):
-            # Mal-typed constraint → fail closed; do not promote a
-            # malformed grant into a permissive one.
-            return []
-        if not hash_equals(bytes(constraint_peer), bytes(claimed_source_peer_id)):
-            return []
-    return [entry]
+    if constraint_peer is None:
+        return True
+    if not isinstance(constraint_peer, (bytes, bytearray)):
+        return False
+    return hash_equals(bytes(constraint_peer), bytes(claimed_source_peer_id))
+
+
+def _consult_entry(
+    passing: list[dict[str, Any]], claimed_source_peer_id: Hash, substitute_type: str,
+) -> dict[str, Any] | None:
+    """The authorizing entry for consulting ONE source: the first passing
+    entry that admits its publisher and its type, or ``None``."""
+    for entry in passing:
+        if (_entry_admits_publisher(entry, claimed_source_peer_id)
+                and _grant_permits_substitute_type(entry, substitute_type)):
+            return entry
+    return None
 
 
 def _grant_permits_substitute_type(
@@ -307,6 +315,8 @@ def _grant_permits_substitute_type(
     fail closed.
     """
     constraints = grant.get("constraints") or {}
+    if not isinstance(constraints, dict):
+        return False
     allowed = constraints.get("substitute_types")
     if allowed is None:
         return True

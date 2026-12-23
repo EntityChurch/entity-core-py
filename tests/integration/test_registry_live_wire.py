@@ -20,6 +20,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 
 def _emit(peer, path, entity):
@@ -74,7 +75,7 @@ def _register_request(publisher_kp, name):
 @pytest.mark.asyncio
 async def test_live_register_over_wire_then_resolve(registry_peer: Peer):
     publisher_kp = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19050, publisher_kp)
+    conn = await Connection.connect("127.0.0.1", 19050, publisher_kp, accept_identity=accept_any_peer)
     try:
         data, included = _register_request(publisher_kp, "billslab.com")
         resp = await conn.execute(
@@ -116,7 +117,7 @@ async def test_live_register_wire_proof_failure(registry_peer: Peer):
     rejected at layer-1, even delivered over the wire."""
     publisher_kp = Keypair.generate()
     attacker_kp = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19050, publisher_kp)
+    conn = await Connection.connect("127.0.0.1", 19050, publisher_kp, accept_identity=accept_any_peer)
     try:
         # Claim publisher's peer-id but sign with the attacker's key.
         data = {

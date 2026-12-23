@@ -98,6 +98,7 @@ from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.dial import accept_any_peer
 from tests.peer_ids import fixture_peer_id
 from tests.session_helpers import open_channel, open_established
 
@@ -258,7 +259,7 @@ class TestTheTwoStatesAgree:
             _non_connect_execute(server_peer.peer_id)
         )
 
-        client = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        client = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             await client.send(
                 Envelope(root=_non_connect_execute(server_peer.peer_id).to_entity())
@@ -354,8 +355,8 @@ class TestTheChangeDidNotSmear:
         collapse it exists to rule out, while looking like a passing 401.
         """
         a_kp, b_kp = Keypair.generate(), Keypair.generate()
-        a = await Connection.connect("127.0.0.1", PORT, a_kp)
-        b = await Connection.connect("127.0.0.1", PORT, b_kp)
+        a = await Connection.connect("127.0.0.1", PORT, a_kp, accept_identity=accept_any_peer)
+        b = await Connection.connect("127.0.0.1", PORT, b_kp, accept_identity=accept_any_peer)
         try:
             assert b.capability is not None
             response = await a.execute(
@@ -636,7 +637,7 @@ class TestTheTwoRowsNobodyDrove:
         both. The standing *"open the ruling, not the packet that tabulates
         it"* rule, reaching a summary arch wrote about its own ruling.
         """
-        client = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        client = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             assert client.remote_peer_id == server_peer.peer_id, (
                 "control: `Connection.connect` completes hello AND "

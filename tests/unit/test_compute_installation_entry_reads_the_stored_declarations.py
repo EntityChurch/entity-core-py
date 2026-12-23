@@ -32,7 +32,7 @@ from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.types.registry import register_handlers
-from entity_handlers.compute import ERR_BUDGET_EXHAUSTED, ComputeExtension
+from entity_handlers.compute import ComputeExtension
 from entity_handlers.manifest import COMPUTE_HANDLER_MANIFEST, build_handler_manifest
 
 #: The bare name compute's own operations are addressed to, and the pattern its
@@ -130,7 +130,11 @@ async def _install_then_change(peer) -> Entity:
         constraint_keys_for=peer._declared_constraint_keys,
     )
     ext = next(e for e in peer._extensions if isinstance(e, ComputeExtension))
-    answer = await ext.handler()(COMPUTE, "install", {"data": {}}, ctx)
+    # COMPUTE 3.42 §5.5: the by-hash children resolve at Tier 0 only when
+    # install names the ask; it is recorded for every re-evaluation.
+    answer = await ext.handler()(
+        COMPUTE, "install", {"data": {"content_store_access": True}}, ctx,
+    )
     assert answer["status"] == 200, answer
     _emit(peer, "app/data", Entity(type="compute/literal", data={"value": 2}))
     written = _read(peer, answer["result"]["data"]["result_path"])
@@ -147,11 +151,21 @@ def test_a_stock_peer_stores_the_manifests_declaration(peer) -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_install_and_re_evaluation_both_match_the_budgeted_entry(peer) -> None:
-    """Stock declarations: A is readable, matched at install and on every
-    re-evaluation, and its budget of 10 runs out."""
+async def test_control_a_budgeted_entry_does_not_hide_an_unbudgeted_one(peer) -> None:
+    """Stock declarations: A is readable, and its budget of 10 does not admit
+    install's ask (the peer's default), while B does — so B authorizes, at
+    install and on every re-evaluation, and the re-evaluation completes (core
+    `-P` §1; COMPUTE 3.42 C-P-1, on the reactive road).
+
+    ⚠ This was the control *"A matched at install and on every
+    re-evaluation, and its budget of 10 runs out"* — first-wins, which `-P`
+    retires. With it goes this shape's power to tell the stored declarations
+    from the manifest literal: A no longer decides whether or not it is
+    readable. The mutation the file guards needs an entry that ADMITS and is
+    unreadable under the stored declarations; through ``system/compute``'s one
+    declared key, no such entry is also unreadable-free for B."""
     written = await _install_then_change(peer)
-    assert written.data == {"code": ERR_BUDGET_EXHAUSTED}, written.data
+    assert written.type != "compute/error", written.data
 
 
 @pytest.mark.asyncio

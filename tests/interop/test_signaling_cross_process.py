@@ -37,6 +37,7 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.peer.connection import Connection
 from entity_handlers.signaling import tag_key
+from tests.dial import accept_any_peer
 from tests.interop.signaling_meet import derive_key
 
 NODE_A_PORT = int(os.environ.get("SIGNALING_NODE_A_PORT", "4050"))
@@ -60,7 +61,7 @@ async def _node_admits_strangers(port: int) -> bool:
     try:
         conn = await asyncio.wait_for(
             Connection.connect(
-                "127.0.0.1", port, Keypair.generate(), wait_for_capability=True
+                "127.0.0.1", port, Keypair.generate(), wait_for_capability=True, accept_identity=accept_any_peer
             ),
             timeout=2.0,
         )

@@ -37,6 +37,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.liveness import KeepaliveConfig, detection_bound_ms
 from entity_core.peer.peer import PeerConnectionState
 from entity_core.protocol.framing import recv_envelope
+from tests.dial import accept_any_peer
 
 
 async def _become_client_style(client) -> None:
@@ -314,7 +315,7 @@ class TestTheAcceptingEndWaitsForTheInitiator:
         )
         await server.start("127.0.0.1", 0)
         host, port = server._server.sockets[0].getsockname()[:2]
-        client = await Connection.connect(host, port, Keypair.generate())
+        client = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
         await _become_client_style(client)
         try:
             # ~20 keepalive intervals of doing absolutely nothing.
@@ -358,7 +359,7 @@ class TestTheAcceptingEndWaitsForTheInitiator:
         )
         await server.start("127.0.0.1", 0)
         host, port = server._server.sockets[0].getsockname()[:2]
-        client = await Connection.connect(host, port, Keypair.generate())
+        client = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
         await _become_client_style(client)
         try:
             ping = Execute.create(

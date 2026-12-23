@@ -87,13 +87,17 @@ class _Rig:
         self.store.put(token)
         return token
 
-    async def install(self, token: Entity, root: str = "app/expr") -> dict[str, Any]:
-        result = await self.install_answer(token, root)
+    async def install(self, token: Entity, root: str = "app/expr", *,
+                      asks_cs: bool = False) -> dict[str, Any]:
+        result = await self.install_answer(token, root, asks_cs=asks_cs)
         assert result["status"] == 200, result
         return result["result"]["data"]
 
-    async def install_answer(self, token: Entity, root: str = "app/expr") -> dict[str, Any]:
-        """``install``'s whole answer, refusals included."""
+    async def install_answer(self, token: Entity, root: str = "app/expr", *,
+                             asks_cs: bool = False) -> dict[str, Any]:
+        """``install``'s whole answer, refusals included. ``asks_cs`` names
+        ``content_store_access: true`` — COMPUTE 3.42 §5.5: the content-store
+        tier runs only when install asks for it, and the ask is recorded."""
         ctx = HandlerContext(
             local_peer_id=self.kp.peer_id,
             remote_peer_id=self.kp.peer_id,
@@ -109,7 +113,8 @@ class _Rig:
             author_identity_hash=self.me.compute_hash(),
             constraint_keys_for=_declarations(),
         )
-        return await self.ext.handler()("system/compute", "install", {"data": {}}, ctx)
+        params = {"content_store_access": True} if asks_cs else {}
+        return await self.ext.handler()("system/compute", "install", {"data": params}, ctx)
 
     def read(self, path: str) -> Entity | None:
         h = self.tree.get(self.tree.normalize_uri(path))
@@ -294,7 +299,7 @@ async def test_g_7_the_re_evaluation_budget_is_the_matched_entrys() -> None:
     """
     rig = _Rig()
     _costly(rig)
-    data = await rig.install(_g7_token(rig, matched=1000, other=10))
+    data = await rig.install(_g7_token(rig, matched=1000, other=10), asks_cs=True)
     rig.emit("app/data", _value(2))
     written = rig.read(data["result_path"])
     assert written is not None
@@ -306,7 +311,7 @@ async def test_g_7_the_re_evaluation_budget_is_the_matched_entrys() -> None:
 async def test_g_7_control_the_limits_exchanged_exhaust_the_budget() -> None:
     rig = _Rig()
     _costly(rig)
-    data = await rig.install(_g7_token(rig, matched=10, other=1000))
+    data = await rig.install(_g7_token(rig, matched=10, other=1000), asks_cs=True)
     rig.emit("app/data", _value(2))
     written = rig.read(data["result_path"])
     assert written is not None
@@ -417,7 +422,10 @@ async def test_cr_4_the_allowance_on_the_authorizing_entry_admits_install() -> N
     """
     rig = _Rig()
     _cr4_expression(rig)
-    data = await rig.install(_cr4_token(rig, matched_allows=True))
+    data = await rig.install(_cr4_token(rig, matched_allows=True), asks_cs=True)
+    # COMPUTE 3.42 (companion Am. 1): the ask is on the record, so the
+    # re-evaluation re-derives the same entry from it.
+    assert rig.subgraph(data).data.get("content_store_access") is True
 
     rig.emit("app/data", _value(2))
 
@@ -438,6 +446,10 @@ async def test_cr_4_another_entrys_allowance_is_refused_at_install() -> None:
     _assert_no_authorization_path(
         await rig.install_answer(_cr4_token(rig, matched_allows=False)),
     )
+    # COMPUTE 3.42 §5.5: named, the term refuses — no passing entry grants it.
+    named = await rig.install_answer(_cr4_token(rig, matched_allows=False), asks_cs=True)
+    assert named["status"] == 403, named
+    assert named["result"]["data"]["code"] == "capability_denied", named
 
 
 @pytest.mark.parametrize("value", [1, "yes", False, [True]])
@@ -454,3 +466,65 @@ async def test_cr_5_only_the_value_true_carries_the_allowance(value) -> None:
     _assert_no_authorization_path(
         await rig.install_answer(_cr4_token(rig, matched_allows=True, value=value)),
     )
+    named = await rig.install_answer(
+        _cr4_token(rig, matched_allows=True, value=value), asks_cs=True,
+    )
+    assert named["status"] == 403, named
+
+
+# ---------------------------------------------------------------------------
+# C-P-5 — companion DRAFT 3 Amendment 1: install records its content-store ask
+# ---------------------------------------------------------------------------
+
+
+def _cp5_token(rig: _Rig) -> Entity:
+    """``[{install, eval}, {install, eval, content_store_access: true}]`` on
+    ``app/*``, plus the tree reads and writes."""
+    def compute_entry(allows: bool) -> Grant:
+        entry: dict[str, Any] = {
+            "handlers": {"include": ["system/compute"]},
+            "operations": {"include": ["install", "eval"]},
+            "resources": {"include": ["app/*"]},
+        }
+        if allows:
+            entry["allowances"] = {"content_store_access": True}
+        return Grant.from_dict(entry)
+
+    return rig.token([
+        compute_entry(False), compute_entry(True),
+        Grant.create(handlers=["system/tree"], operations=["get", "put"], resources=["app/*"]),
+    ])
+
+
+@pytest.mark.asyncio
+async def test_c_p_5_install_records_its_content_store_ask() -> None:
+    """C-P-5: an install NAMING ``content_store_access`` under a grant whose
+    FIRST entry does not carry it: the second admits it (core `-P` §1), the
+    subgraph record carries ``true``, and the re-evaluation after a
+    dependency changes re-derives the same entry and resolves the pathless
+    lookup.
+
+    Mutation-red: re-derive the re-evaluation's entry ignoring the record
+    (install's ask read as ``false``) → the first entry authorizes it, and
+    the lookup answers ``not_found``."""
+    rig = _Rig()
+    _cr4_expression(rig)
+    data = await rig.install(_cp5_token(rig), asks_cs=True)
+    assert rig.subgraph(data).data.get("content_store_access") is True
+
+    rig.emit("app/data", _value(2))
+    written = rig.read(data["result_path"])
+    assert written is not None and written.type == "app/note", written
+
+
+@pytest.mark.asyncio
+async def test_c_p_5_negative_arm_the_install_not_naming_it_is_refused() -> None:
+    """C-P-5's negative arm, as go reads it (go ``-14-e`` R-9, arch to rule):
+    COMPUTE §3.3's audit follows the root's by-hash lookups, so an install
+    that does not name ``content_store_access`` is refused ``400
+    no_authorization_path`` at Phase 2b and no subgraph is recorded — the
+    row's *"the record carries false and the re-evaluation answers
+    not_found"* is unreachable."""
+    rig = _Rig()
+    _cr4_expression(rig)
+    _assert_no_authorization_path(await rig.install_answer(_cp5_token(rig)))

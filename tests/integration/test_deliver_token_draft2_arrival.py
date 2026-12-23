@@ -37,6 +37,7 @@ from entity_core.protocol.auth import create_identity_entity, create_signature_e
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.signature_binding import keep_signature
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 _PORT = 19373
 PATTERN = "app/d2/*"
@@ -61,7 +62,7 @@ async def peer():
 @pytest.fixture
 async def subscriber(peer):
     kp = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", _PORT, kp)
+    conn = await Connection.connect("127.0.0.1", _PORT, kp, accept_identity=accept_any_peer)
     try:
         yield kp, conn
     finally:

@@ -47,6 +47,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.framing import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.utils.ecf import ecf_encode
+from tests.dial import accept_any_peer
 from tests.session_helpers import open_established
 
 
@@ -334,7 +335,7 @@ class TestOurOwnFramesAreAdmissible:
         the frame being *admitted* is.
         """
         peer, host, port = server_peer
-        conn = await Connection.connect(host, port, Keypair.generate())
+        conn = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             response = await conn.execute(
                 uri=f"entity://{peer.peer_id}/system/status", operation="get",

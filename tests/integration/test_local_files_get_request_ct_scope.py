@@ -30,6 +30,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 PREFIX = "local/files/shared/"
 BODY_A = b"CT-SCOPE: the bytes at resource A"
@@ -62,10 +63,11 @@ async def served(tmp_path):
     (ext,) = [e for e in peer._extensions if isinstance(e, LocalFilesExtension)]
     fs_root = tmp_path / "fs-root"
     fs_root.mkdir()
+    ext.declare_own_state([])  # L-10: an in-memory peer keeps nothing on disk
     ext.add_root("shared", prefix=PREFIX, filesystem_root=str(fs_root))
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
-    conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         yield peer, conn, fs_root
     finally:

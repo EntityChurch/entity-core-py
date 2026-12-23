@@ -10,6 +10,7 @@ from entity_core.handlers.connect import PROTOCOL_VERSION
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 
 @pytest.fixture
@@ -27,7 +28,7 @@ async def server_peer():
 async def test_execute_system_status(server_peer: Peer):
     """Client can request system/status from server."""
     client_keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19001, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19001, client_keypair, accept_identity=accept_any_peer)
 
     try:
         response = await conn.execute(
@@ -49,7 +50,7 @@ async def test_execute_system_status(server_peer: Peer):
 async def test_execute_system_peer_info(server_peer: Peer):
     """Client can request system/peer/info from server."""
     client_keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19001, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19001, client_keypair, accept_identity=accept_any_peer)
 
     try:
         response = await conn.execute(
@@ -71,7 +72,7 @@ async def test_execute_system_peer_info(server_peer: Peer):
 async def test_execute_storage_write_read(server_peer: Peer):
     """Client can write and read entities via storage handler."""
     client_keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19001, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19001, client_keypair, accept_identity=accept_any_peer)
 
     try:
         # Write an entity
@@ -109,7 +110,7 @@ async def test_execute_storage_write_read(server_peer: Peer):
 async def test_execute_not_found(server_peer: Peer):
     """Reading non-existent entity returns 404."""
     client_keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19001, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19001, client_keypair, accept_identity=accept_any_peer)
 
     try:
         response = await conn.execute(

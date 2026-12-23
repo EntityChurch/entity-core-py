@@ -64,6 +64,7 @@ from entity_core.utils.ecf import (
     DEFAULT_ADVERTISED_KEY_TYPES,
     default_advertised_hash_formats,
 )
+from tests.dial import accept_any_peer
 from tests.session_helpers import open_channel, open_established
 
 PORT = 19087
@@ -706,7 +707,7 @@ class TestTheRowsDoNotCollapse:
         every row in this file green."""
         from entity_core.peer.connection import Connection
 
-        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             assert conn.session.remote_peer_id == server_peer.peer_id
         finally:

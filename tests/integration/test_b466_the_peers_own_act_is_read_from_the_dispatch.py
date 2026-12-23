@@ -40,6 +40,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 BLANKET = {"grants": [{
     "handlers": {"include": ["*"]},
@@ -67,7 +68,7 @@ async def _as_own_identity(peer, path: str, op: str, data: dict[str, Any]):
     """The F17 shape on the wire: this peer's own key, a session capability."""
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
-    conn = await Connection.connect("127.0.0.1", port, peer.keypair)
+    conn = await Connection.connect("127.0.0.1", port, peer.keypair, accept_identity=accept_any_peer)
     try:
         resp = await conn.execute(f"entity://{peer.peer_id}/{path}", op, data)
     finally:

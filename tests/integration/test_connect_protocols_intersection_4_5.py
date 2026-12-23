@@ -56,6 +56,7 @@ from entity_core.utils.ecf import (
     DEFAULT_ADVERTISED_KEY_TYPES,
     default_advertised_hash_formats,
 )
+from tests.dial import accept_any_peer
 from tests.session_helpers import declare_over_the_wire
 from tests.source_index import cached_walk, source_ast
 
@@ -362,7 +363,7 @@ class TestTheVersionStringItself:
         literal. This is the row that compares them.
         """
         conn = await Connection.connect(
-            "127.0.0.1", PORT, Keypair.generate(), wait_for_capability=True
+            "127.0.0.1", PORT, Keypair.generate(), wait_for_capability=True, accept_identity=accept_any_peer
         )
         try:
             response = await conn.execute(
@@ -428,7 +429,7 @@ class TestTheDialerSurfacesAHelloRefusal:
 
         with pytest.raises(ConnectError) as caught:
             await Connection.connect(
-                "127.0.0.1", PORT, Keypair.generate(), wait_for_capability=True
+                "127.0.0.1", PORT, Keypair.generate(), wait_for_capability=True, accept_identity=accept_any_peer
             )
 
         assert caught.value.code == "incompatible_protocol", (

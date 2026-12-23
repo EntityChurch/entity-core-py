@@ -155,7 +155,7 @@ def _build_apply(peer, cap: Entity) -> None:
 
 async def _eval(peer) -> ExecuteResult:
     return await peer._dispatch_local_execute(
-        f"entity://{peer.peer_id}/system/compute", "eval", {"data": {}},
+        f"entity://{peer.peer_id}/system/compute", "eval", {"data": {"content_store_access": True}},
         _CEILING, None, None, resource_targets=["app/caller"],
     )
 

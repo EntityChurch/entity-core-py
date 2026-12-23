@@ -60,6 +60,7 @@ from entity_core.capability.checking import extract_peer, grant_allows_peer
 from entity_core.capability.token import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
+from tests.dial import accept_any_peer
 from tests.peer_ids import fixture_peer_id
 
 #: Syntactic but unowned — 46 Base58 chars, which is what every implementation's
@@ -203,7 +204,7 @@ class TestOverARealConnection:
         """(local status, foreign status) for the same EXECUTE."""
         from entity_core.peer.connection import Connection
 
-        conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             local = await conn.execute(
                 f"entity://{server.peer_id}/system/tree", "get",

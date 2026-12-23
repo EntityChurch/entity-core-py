@@ -34,6 +34,7 @@ import os
 import signal
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, AsyncIterator
 
 from dataclasses import dataclass, asdict
@@ -1106,6 +1107,11 @@ async def cmd_start(args: argparse.Namespace) -> None:
             print("WARNING: --files set but no LocalFilesExtension installed; "
                   "use a builder that calls with_local_files_handler().")
         else:
+            # L-10: this peer's own state is the entity home — every
+            # identity's key on this host, its logs and configuration. No
+            # root reaches it, whatever the root contains. The store is in
+            # memory here, so there is no database to add.
+            local_files_ext.declare_own_state([str(Path.home() / ".entity")])
             for spec in args.files:
                 parts = spec.split(":", 2)
                 if len(parts) != 3:

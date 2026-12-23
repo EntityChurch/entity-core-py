@@ -52,6 +52,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.peer.liveness import KeepaliveConfig
+from tests.dial import accept_any_peer
 
 PORT = 19096
 
@@ -96,7 +97,7 @@ async def test_an_accepted_connection_runs_a_keepalive_loop(
     loop's behaviour.
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         states = _accepted_states(server_peer)
         assert len(states) == 1, (
@@ -123,7 +124,7 @@ async def test_the_loop_ends_with_its_connection(
     into a closed socket forever, which is a leak rather than a detector.
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     states = _accepted_states(server_peer)
     task = states[0].keepalive_task
     assert task is not None
@@ -159,7 +160,7 @@ async def test_inbound_traffic_suppresses_the_loops_ping(
     observable from here; the stamp is what the suppression actually reads.
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         state = _accepted_states(server_peer)[0]
         before = state.last_activity
@@ -195,7 +196,7 @@ async def test_an_idle_connection_is_not_suppressed_into_silence(
     the connection is alive, and nothing it did counts as activity.
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         state = _accepted_states(server_peer)[0]
         # One inbound frame to establish a baseline the loop could wrongly
@@ -262,7 +263,7 @@ async def test_a_dialed_client_answers_an_inbound_keepalive_ping(
     this row deliberately does not assert of the client.
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         state = _accepted_states(server_peer)[0]
         task = state.keepalive_task

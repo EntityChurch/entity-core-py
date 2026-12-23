@@ -26,6 +26,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.bounds import MAX_CHAIN_DEPTH, Bounds
+from tests.dial import accept_any_peer
 
 PAST = 2**32
 FULL = {
@@ -59,7 +60,7 @@ def _code(response) -> str:
 
 async def _status_get(p, depth: int):
     host, port = p._server.sockets[0].getsockname()[:2]
-    conn = await Connection.connect(host, port, Keypair.generate())
+    conn = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         return await asyncio.wait_for(
             conn.execute(f"/{p.peer_id}/system/status", "get", {},

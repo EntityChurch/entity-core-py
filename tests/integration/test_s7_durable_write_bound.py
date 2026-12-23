@@ -50,6 +50,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.utils.path import invariant_signature_path
+from tests.dial import accept_any_peer
 
 _PORT = 19363
 
@@ -71,7 +72,7 @@ async def peer():
 
 
 async def _connect() -> Connection:
-    return await Connection.connect("127.0.0.1", _PORT, Keypair.generate())
+    return await Connection.connect("127.0.0.1", _PORT, Keypair.generate(), accept_identity=accept_any_peer)
 
 
 def _signed_target(kp: Keypair, nonce: int) -> tuple[Entity, dict, dict]:

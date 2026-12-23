@@ -35,6 +35,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 _PORT = 19474
 
@@ -57,7 +58,7 @@ async def peer():
 
 @pytest.fixture
 async def conn(peer):
-    c = await Connection.connect("127.0.0.1", _PORT, Keypair.generate())
+    c = await Connection.connect("127.0.0.1", _PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         yield c
     finally:

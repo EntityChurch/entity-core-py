@@ -34,6 +34,7 @@ from entity_core.peer.websocket_listener import (
     WS_READ_LIMIT,
     open_websocket_stream,
 )
+from tests.dial import accept_any_peer
 
 _STREAM_PORT = 19481
 
@@ -117,7 +118,7 @@ async def test_an_ecs_session_completes_over_the_websocket(peer, listener) -> No
 
     conn = await Connection.connect(
         host, int(port), Keypair.generate(),
-        open_stream=lambda: open_websocket_stream(host, int(port), "/ws"),
+        open_stream=lambda: open_websocket_stream(host, int(port), "/ws"), accept_identity=accept_any_peer,
     )
     try:
         assert conn.remote_peer_id == peer.keypair.peer_id

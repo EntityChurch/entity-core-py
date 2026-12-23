@@ -194,7 +194,7 @@ class TestTheCrashTheEntityFormReachesTheWire:
         state.emit_pathway = emit_pathway
         state.local_peer_id = PEER_ID
         return asyncio.run(
-            _handle_eval({"data": {}}, handler_ctx, state),
+            _handle_eval({"content_store_access": True}, handler_ctx, state),
         ), content_store
 
     def test_eval_returns_the_error_in_dict_form_not_as_an_entity_object(self):

@@ -10,6 +10,14 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⛔ **THE FROZEN COPY MUST CARRY GO'S `.git`: SINCE `d16562bb` THE GATE REFUSES TO MEASURE WITHOUT IT.**
+  *2026-12-14. Enforcement point: the gate itself — it exits `rc=2` in seconds with "cannot read the git tree here …
+  refusing to measure".* `tar --exclude=.git` made a copy the script cannot check for a tree that changed under the
+  run, so both formats "completed" in seconds. Copy with `(cd ../entity-core-go && tar -cf - .)`; reading go's `.git`
+  changes nothing there. **And read what a red is driven through:** at the same oracle the content OC-2…OC-8 rows
+  write through `host/filesystem`, so on a peer without it they are scored skips under *HOST-FILESYSTEM* COVERAGE,
+  not content defects; `local_files` is gone from the oracle, replaced by `host_filesystem`.
+
 - ⛔ **"N SKIP(S) COUNT AS FAIL" NAMES NO ROW. READ WHICH ROW IS THE SCORED SKIP BEFORE YOU SAY WHOSE RED IT IS.**
   *2026-12-13. Enforcement point: none mechanical; read COVERAGE's* unclassified *list.* Two handoffs and two packets
   reported py's one red as P-10a-1 (`no_body_handler_written_into_tree_501`, go's to fix). That row was in *"+ 2

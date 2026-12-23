@@ -47,6 +47,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import ConnectError
 from entity_core.peer.builder import PeerBuilder
 from entity_core.peer.connection import Connection
+from tests.dial import accept_any_peer
 
 #: ⚠ Checked free in both senses before being written down: `ss -ltnp` for a
 #: live listener, and `grep -rn` across `tests/` for another file's literal.
@@ -87,7 +88,7 @@ async def test_a_whole_session_completes_over_plain(plain_peer) -> None:
     here is one the core's own signatures carry.
     """
     conn = await Connection.connect(
-        "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME,
+        "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME, accept_identity=accept_any_peer,
     )
     try:
         assert conn.session.remote_peer_id == plain_peer.peer_id
@@ -135,7 +136,7 @@ async def test_the_session_records_the_binding_it_ran_on(plain_peer) -> None:
     recorded `ecs` would exempt requests the channel cannot protect.
     """
     conn = await Connection.connect(
-        "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME,
+        "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME, accept_identity=accept_any_peer,
     )
     try:
         from entity_core.channel import SECURE_BINDINGS
@@ -189,7 +190,7 @@ async def test_the_dialer_does_not_redial_with_another_binding(
     with pytest.raises(ConnectError, match="fallback|accept `plain`"):
         await Connection.connect(
             "127.0.0.1", ECS_ONLY_PORT, Keypair.generate(),
-            channel=PLAIN_NAME,
+            channel=PLAIN_NAME, accept_identity=accept_any_peer,
         )
 
 
@@ -206,7 +207,7 @@ async def test_an_unregistered_binding_name_is_refused_before_the_socket(
     for name in ("tls13", "quic", ""):
         with pytest.raises(ConnectError, match="registered channel binding"):
             await Connection.connect(
-                "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=name,
+                "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=name, accept_identity=accept_any_peer,
             )
 
 
@@ -268,7 +269,7 @@ async def test_two_plain_connections_never_share_a_binding_value(
     values = set()
     for _ in range(3):
         conn = await Connection.connect(
-            "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME,
+            "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME, accept_identity=accept_any_peer,
         )
         try:
             assert conn.capability is not None
@@ -292,7 +293,7 @@ async def test_ecs_still_works_on_a_peer_that_serves_plain(plain_peer) -> None:
     it.
     """
     conn = await Connection.connect(
-        "127.0.0.1", PLAIN_PORT, Keypair.generate(),
+        "127.0.0.1", PLAIN_PORT, Keypair.generate(), accept_identity=accept_any_peer,
     )
     try:
         assert conn.session.remote_peer_id == plain_peer.peer_id
@@ -316,7 +317,7 @@ async def test_an_empty_message_on_an_established_session_ends_it_with_no_byte(
     generic (coded-refusal) arm instead of the no-byte one.
     """
     conn = await Connection.connect(
-        "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME,
+        "127.0.0.1", PLAIN_PORT, Keypair.generate(), channel=PLAIN_NAME, accept_identity=accept_any_peer,
     )
     try:
         # Take the socket from the dialer's reader loop: this row reads raw.

@@ -143,7 +143,7 @@ def _build(peer, provided_resources: list[str]):
 
 async def _eval(peer):
     return await peer._dispatch_local_execute(
-        f"entity://{peer.peer_id}/system/compute", "eval", {"data": {}},
+        f"entity://{peer.peer_id}/system/compute", "eval", {"data": {"content_store_access": True}},
         _CEILING, None, None, resource_targets=["app/caller"],
     )
 

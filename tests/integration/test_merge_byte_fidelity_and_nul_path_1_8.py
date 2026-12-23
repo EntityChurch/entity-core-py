@@ -70,6 +70,7 @@ from entity_core.protocol.messages import Execute, ExecuteResponse, ResourceTarg
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.trie import build_trie
 from entity_core.utils.ecf import RawDict, compute_ecf_hash
+from tests.dial import accept_any_peer
 from tests.session_helpers import SessionUnderTest, open_established
 
 PORT = 19108
@@ -246,7 +247,7 @@ async def test_a_nul_byte_paths_entry_is_refused_and_the_peer_lives(
     not speak for is the socket, which is the only place the reported symptom
     lives.
     """
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         response = await conn.execute(
             uri=f"entity://{server_peer.peer_id}/system/tree",
@@ -385,7 +386,7 @@ async def test_the_refusal_is_unnamed_so_a_conformant_caller_waits(
     """
     envelope_entity, frame_included, _ = _source_envelope()
 
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         with pytest.raises((asyncio.TimeoutError, TimeoutError)):
             await asyncio.wait_for(
@@ -495,7 +496,7 @@ async def test_a_canonical_entity_keeps_its_bytes_through_a_merge(
     frame_included = [*included.values(), _entity_dict(snapshot)]
     target_prefix = f"system/validate/fidelity-dst-{label}/"
 
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         merged = await conn.execute(
             uri=f"entity://{server_peer.peer_id}/system/tree",

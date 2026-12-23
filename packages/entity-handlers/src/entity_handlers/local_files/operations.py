@@ -55,6 +55,7 @@ from entity_handlers.local_files.config import (
     RootMapping,
     file_admitted,
     find_root_mapping,
+    is_own_state,
     matches_exclude,
     matches_include,
     resolve_fs_path,
@@ -986,6 +987,9 @@ async def handle_list(
         if matches_exclude(name, root.exclude):
             continue
         full = os.path.join(fs_path, name)
+        # L-10: a listing omits the peer's own state, link targets included.
+        if is_own_state(os.path.realpath(full), root.own_state):
+            continue
         is_dir = os.path.isdir(full)
         if not is_dir and not matches_include(name, root.include):
             continue

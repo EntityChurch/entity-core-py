@@ -56,6 +56,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 PROBE_PATTERN = "probe/sink"
 IN_SCOPE = "app/allowed"
@@ -186,7 +187,7 @@ class TestTheWirePathAgrees:
     async def _status(self, server, port: int, target: str) -> int:
         from entity_core.peer.connection import Connection
 
-        conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             result = await conn.execute(
                 f"entity://{server.peer_id}/{PROBE_PATTERN}",

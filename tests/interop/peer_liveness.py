@@ -48,6 +48,7 @@ import asyncio
 
 from entity_core.crypto.identity import Keypair
 from entity_core.peer.connection import Connection
+from tests.dial import accept_any_peer
 
 #: Bound on the whole connect+handshake. Generous for a local peer, and short
 #: enough that a foreign listener costs seconds rather than the whole run.
@@ -78,7 +79,7 @@ async def open_peer(
         conn = await asyncio.wait_for(
             Connection.connect(
                 host, int(port), keypair,
-                wait_for_capability=wait_for_capability,
+                wait_for_capability=wait_for_capability, accept_identity=accept_any_peer,
             ),
             timeout=timeout,
         )

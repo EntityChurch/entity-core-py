@@ -42,6 +42,7 @@ from entity_handlers.role import (
     INITIAL_GRANT_POLICY_TYPE,
     role_definition_path,
 )
+from tests.dial import accept_any_peer
 from tests.identity_round_helpers import mark_configured
 
 CTX_NAME = "validate/stage2-policy/e2e"
@@ -261,7 +262,7 @@ async def test_recognize_on_attest_positive_e2e(policy_peer: Peer):
         controller_kp=policy_peer._policy_controller_kp,
     )
 
-    conn = await Connection.connect("127.0.0.1", PORT, k_kp)
+    conn = await Connection.connect("127.0.0.1", PORT, k_kp, accept_identity=accept_any_peer)
     try:
         assert conn.capability is not None
         assert _grants_match_guest(conn.capability), (
@@ -293,7 +294,7 @@ async def test_recognize_on_attest_unsigned_agent_cert_e2e(policy_peer: Peer):
         controller_kp=None,  # unsigned
     )
 
-    conn = await Connection.connect("127.0.0.1", PORT, k_kp)
+    conn = await Connection.connect("127.0.0.1", PORT, k_kp, accept_identity=accept_any_peer)
     try:
         assert conn.capability is not None
         assert not _grants_match_guest(conn.capability), (
@@ -310,7 +311,7 @@ async def test_recognize_on_attest_bare_keypair_e2e(policy_peer: Peer):
     identity_required=true falls back to connect-scope, NOT guest."""
     bare_kp = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", PORT, bare_kp)
+    conn = await Connection.connect("127.0.0.1", PORT, bare_kp, accept_identity=accept_any_peer)
     try:
         assert conn.capability is not None
         assert not _grants_match_guest(conn.capability), (
@@ -344,7 +345,7 @@ async def test_recognize_on_attest_unrelated_controller_e2e(
     n_kp = Keypair.generate()
     _bind_agent_cert(policy_peer, rogue_controller_hash, n_kp)
 
-    conn = await Connection.connect("127.0.0.1", PORT, n_kp)
+    conn = await Connection.connect("127.0.0.1", PORT, n_kp, accept_identity=accept_any_peer)
     try:
         assert conn.capability is not None
         assert not _grants_match_guest(conn.capability), (

@@ -36,6 +36,7 @@ from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
 from entity_handlers.tree import tree_handler
+from tests.dial import accept_any_peer
 
 #: §1.2, spelled out here rather than imported: the row asserts the value the
 #: text names, not whatever constant the implementation happens to export.
@@ -174,7 +175,7 @@ class TestOnTheWire:
         """Drive one `system/tree:put`; return ``(status, result)``."""
         from entity_core.peer.connection import Connection
 
-        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", self.PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             result = await conn.execute(
                 f"entity://{server.peer_id}/system/tree",

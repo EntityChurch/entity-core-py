@@ -3429,66 +3429,145 @@ def _target_declarations(ctx: Any, path: str) -> frozenset[str]:
     return constraint_keys_declared(ctx, extract_handler_path(path))
 
 
-def _dispatch_matched_compute_entry(
-    handler_ctx: HandlerContext, operation: str,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """The grant entry dispatch matched for this compute request, or a refusal.
+def _entry_compute_limits(entry: dict[str, Any]) -> tuple[int, int] | None:
+    """One entry's ``system/compute`` limits as an ask is judged against them,
+    or ``None`` when they do not decode (a constraint that cannot be read
+    makes the entry unreadable here — its absence is the WIDEST reading).
 
-    ⭐ **`-G` Amendment 1 §10.2 G4 `[MUST]`:** *"A handler that applies a
-    grant's `allowances` or `constraints` to the request applies that
-    entry's"* — the first entry of the presented capability's ``grants``, in
-    order, that passes every test of ``check_permission``'s loop. That is
-    :func:`~entity_core.capability.checking.find_matching_grant` with the
-    request's effective resource targets, read in the granter's frame, as at
-    dispatch (the same call ``query`` makes).
-
-    ⛔ **This read the TOKEN's top-level ``allowances`` and ``constraints``
-    until 2026-12-07** — fields ``system/capability/token`` does not define
-    (§3.6). A matched entry's ``system/compute`` limits were never applied
-    (the default budget ran: fail open), and ``content_store_access`` was
-    read from a field delegation never compares (§5.6).
-
-    No caller capability → ``({}, None)``: nothing to apply, as before. A
-    present capability whose no entry authorizes this request answers ``403
-    capability_denied`` — dispatch would not have let it through, and
-    applying another entry's fields is the defect G4 closes.
+    ⛔ **An absent limit, and a present one ABOVE the peer's default, both
+    read as the default** (core `-P` DRAFT 4 §1a; COMPUTE 3.42 §5.5, B-566).
+    A present limit had no ceiling, so a delegate that added
+    ``max_compute_operations: 10**9`` — §5.6 lets a child add a constraint key
+    — ran longer than its holder (rows P-10, C-P-4). No grant raises an
+    evaluation past the default; a peer that wants larger ones raises it.
     """
-    from entity_core.capability.checking import find_matching_grant
+    constraints = entry.get("constraints")
+    if constraints is None:
+        constraints = {}
+    if not isinstance(constraints, dict):
+        return None
+    cc = constraints.get("system/compute")
+    if cc is None:
+        cc = {}
+    if not isinstance(cc, dict):
+        return None
+    out = []
+    for key, default in (("max_compute_operations", DEFAULT_MAX_OPS),
+                         ("max_compute_depth", DEFAULT_MAX_DEPTH)):
+        v = cc.get(key)
+        if v is None:
+            out.append(default)
+        elif isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return None
+        else:
+            out.append(min(v, default) if v else default)
+    return out[0], out[1]
+
+
+def _request_knob(params: dict[str, Any] | None, name: str) -> int | None:
+    """An optional positive integer the request names (§3: ``budget``,
+    ``max_depth``); anything else asks nothing."""
+    v = params.get(name) if isinstance(params, dict) else None
+    if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+        return None
+    return v
+
+
+def _compute_ask(
+    params: dict[str, Any] | None, bounds_budget: int | None,
+) -> tuple[int, int, bool]:
+    """What an evaluation asks of a grant entry (COMPUTE 3.42 §5.2 / §5.5):
+
+    ``asked_ops = min(params.budget or ∞, bounds.budget or default)``,
+    ``asked_depth = params.max_depth or default``, and the content-store
+    tier only when the request names ``content_store_access: true``. The
+    expression cannot say it: helpers are reached by hash at run time
+    (§4.8), so a pathless lookup in one is invisible when the entry is chosen.
+    """
+    ops = bounds_budget if isinstance(bounds_budget, int) and bounds_budget > 0 else DEFAULT_MAX_OPS
+    req = _request_knob(params, "budget")
+    if req is not None and req < ops:
+        ops = req
+    depth = _request_knob(params, "max_depth") or DEFAULT_MAX_DEPTH
+    asks_cs = isinstance(params, dict) and params.get("content_store_access") is True
+    return ops, depth, asks_cs
+
+
+def _select_compute_entry(
+    passing: list[dict[str, Any]], asked_ops: int, asked_depth: int, asks_cs: bool,
+) -> dict[str, Any] | None:
+    """Core `-P` DRAFT 4 §1 over COMPUTE's terms: the first passing entry
+    that admits the ask — its limits at least the ask, and the content-store
+    allowance when asked; when none does, the first that admits everything
+    but the narrowing limits, which then bound the evaluation below the ask.
+    ``content_store_access`` REFUSES; the limits NARROW. ``None``: none
+    admits even that."""
+    read = [(e, _entry_compute_limits(e)) for e in passing]
+    for e, lim in read:
+        if (lim is not None and lim[0] >= asked_ops and lim[1] >= asked_depth
+                and (not asks_cs or _entry_has_content_store_access(e))):
+            return e
+    for e, lim in read:
+        if lim is not None and (not asks_cs or _entry_has_content_store_access(e)):
+            return e
+    return None
+
+
+def _authorizing_compute_entry(
+    handler_ctx: HandlerContext, operation: str,
+    params: dict[str, Any] | None, bounds_budget: int | None,
+) -> tuple[dict[str, Any], bool, dict[str, Any] | None]:
+    """The entry that authorizes this ``eval``/``install``, whether it runs
+    with the content-store tier, or a refusal.
+
+    ⭐ **Core `-P` DRAFT 4 §1 (§5.2), COMPUTE 3.42 §5.5:** the authorizing
+    entry is the first PASSING entry that ADMITS what the request asks
+    (:func:`_compute_ask`), and the evaluation is bounded at the ask, never at
+    a larger value that entry allows. This was `-G` G4's *first passing
+    entry*: under ``[{eval, max_compute_operations: 10}, {eval}]`` an
+    evaluation the second entry admits was stopped at 10 (C-P-1), and under
+    ``[{eval}, {eval, content_store_access: true}]`` the allowance was never
+    reached (C-P-2). The passing entries are
+    :func:`~entity_core.capability.checking.find_passing_grants`, the loop
+    dispatch ran, with the request's resource read in the granter's frame.
+
+    No caller capability (the peer's own act) applies no entry: the peer's
+    default limits, and no allowance — so an act naming
+    ``content_store_access`` is refused, as go refuses it.
+    """
+    from entity_core.capability.checking import find_passing_grants
     from entity_handlers._common import caller_capability_data
 
+    asked_ops, asked_depth, asks_cs = _compute_ask(params, bounds_budget)
+    passing: list[dict[str, Any]] = []
     if handler_ctx.caller_capability is None:
-        return {}, None
-    pattern = handler_ctx.handler_pattern or "system/compute"
-    entry = find_matching_grant(
-        caller_capability_data(handler_ctx), operation, pattern,
-        handler_ctx.local_peer_id,
-        declared_constraint_keys=constraint_keys_declared(handler_ctx, pattern),
-        resource_targets=handler_ctx.resource_targets,
-        granter_peer_id=handler_ctx.caller_capability_granter_peer_id,
-    )
+        if not asks_cs:
+            return {}, False, None
+    else:
+        pattern = handler_ctx.handler_pattern or "system/compute"
+        passing = find_passing_grants(
+            caller_capability_data(handler_ctx), operation, pattern,
+            handler_ctx.local_peer_id,
+            declared_constraint_keys=constraint_keys_declared(handler_ctx, pattern),
+            resource_targets=handler_ctx.resource_targets,
+            granter_peer_id=handler_ctx.caller_capability_granter_peer_id,
+        )
+    entry = _select_compute_entry(passing, asked_ops, asked_depth, asks_cs)
     if entry is None:
-        return {}, {
+        message = (
+            "content_store_access is named and no grant entry carries "
+            "allowances.content_store_access true (COMPUTE 3.42 §5.5)"
+            if asks_cs and (passing or handler_ctx.caller_capability is None) else
+            f"the presented capability holds no grant entry that authorizes "
+            f"{operation} on this resource"
+        )
+        return {}, False, {
             "status": 403,
             "result": {"type": "compute/error", "data": {
-                "code": ERR_CAPABILITY_DENIED,
-                "message": (
-                    f"the presented capability holds no grant entry that "
-                    f"authorizes {operation} on this resource (-G G4: compute "
-                    f"applies the entry dispatch matched)"
-                ),
+                "code": ERR_CAPABILITY_DENIED, "message": message,
             }},
         }
-    return entry, None
-
-
-def _install_entry_allows_content_store(handler_ctx: HandlerContext) -> bool:
-    """Does the entry ``install``'s ``check_permission`` matched carry
-    ``content_store_access: true`` (C1: ``true`` only)? The entry is the one
-    :func:`_installation_entry` re-derives for every re-evaluation, so install
-    and each later evaluation decide on one term. No matched entry carries
-    nothing."""
-    entry, refusal = _dispatch_matched_compute_entry(handler_ctx, "install")
-    return refusal is None and _entry_has_content_store_access(entry)
+    return entry, asks_cs, None
 
 
 def _narrowest_compute_entry(capability_data: Any) -> dict[str, Any]:
@@ -3539,36 +3618,23 @@ def init_budget(
     capability: dict[str, Any],
     bounds_budget: int | None = None,
 ) -> Budget:
-    """Initialize budget from params, the grant entry's constraints, and bounds.
+    """§5.2 ``init_budget`` (COMPUTE 3.42): the ask, bounded by the
+    authorizing entry's limits.
 
     ``capability`` is the **grant entry** whose ``constraints`` apply — not
-    the token. ``constraints`` is a grant-entry field (ENTITY-CORE-PROTOCOL
-    §3.6, ``system/capability/grant-entry``); a token carries no top-level
-    one, so reading the token's own ``constraints`` read a field no
-    conformant capability has and dropped every ``system/compute`` limit
-    (fail open). ``-G`` Amendment 1 §10.2 G4 names the entry: the one
-    dispatch matched — :func:`_dispatch_matched_compute_entry` — or, where no
-    dispatch matched one, :func:`_narrowest_compute_entry`.
+    the token (§3.6: a token carries no top-level ``constraints``). When that
+    entry admits the ask, both minimums are the ask: the evaluation gets what
+    it asked for, whichever admitting entry authorized it (core `-P` §1:
+    bounded at the ask, never at a larger value the entry allows). Each limit
+    absent, or present above the peer's default, reads as the default
+    (:func:`_entry_compute_limits`, core `-P` §1a).
     """
-    request_budget = params.get("budget") if params else None
-    if request_budget is None:
-        request_budget = float("inf")
-
-    if bounds_budget is None:
-        bounds_budget = DEFAULT_MAX_OPS
-
-    constraints = capability.get("constraints") if isinstance(capability, dict) else None
-    compute_constraints = (
-        constraints.get("system/compute") if isinstance(constraints, dict) else None
-    )
-    if not isinstance(compute_constraints, dict):
-        compute_constraints = {}
-    ops_limit = compute_constraints.get("max_compute_operations", DEFAULT_MAX_OPS)
-    depth_limit = compute_constraints.get("max_compute_depth", DEFAULT_MAX_DEPTH)
-
+    asked_ops, asked_depth, _cs = _compute_ask(params, bounds_budget)
+    limits = _entry_compute_limits(capability if isinstance(capability, dict) else {})
+    ops_limit, depth_limit = limits if limits is not None else (DEFAULT_MAX_OPS, DEFAULT_MAX_DEPTH)
     return Budget(
-        operations=min(request_budget, bounds_budget, ops_limit),
-        depth=depth_limit,
+        operations=min(asked_ops, ops_limit),
+        depth=min(asked_depth, depth_limit),
     )
 
 
@@ -4190,17 +4256,20 @@ async def _handle_eval(
         }
 
     capability = handler_ctx.caller_capability or {}
-    # `-G` G4: the entry dispatch matched supplies the limits and allowances.
-    entry, refusal = _dispatch_matched_compute_entry(handler_ctx, "eval")
-    if refusal is not None:
-        return refusal
     bounds_budget = None
     if handler_ctx.bounds is not None:
         bounds_budget = getattr(handler_ctx.bounds, "budget", None)
+    # Core `-P` §1: the first passing entry that admits the ask supplies the
+    # limits, and the evaluation is bounded at the ask. The content-store
+    # tier runs only when the request NAMES it (COMPUTE 3.42 §5.5), whatever
+    # the entry carries.
+    entry, has_cs_access, refusal = _authorizing_compute_entry(
+        handler_ctx, "eval", params_data, bounds_budget,
+    )
+    if refusal is not None:
+        return refusal
     budget = init_budget(params_data, entry, bounds_budget)
     scope = Scope()
-
-    has_cs_access = _entry_has_content_store_access(entry)
 
     dispatch_fn = None
     if handler_ctx._execute_dispatcher is not None:
@@ -4359,6 +4428,21 @@ async def _handle_install(
     if refusal is not None:
         return refusal
     assert presented_token is not None
+    # Core `-P` §1, COMPUTE 3.42 §5.5: install's content-store ask is a
+    # request field, and the term REFUSES at install as at eval — an install
+    # naming it that no passing entry grants is `403`. One that does not name
+    # it asks for no content-store tier, and Phase 2b refuses a pathless
+    # lookup it audits. Install's ask is recorded on the subgraph
+    # (companion Am. 1), so each re-evaluation re-derives the same entry.
+    # Only that refusal is install's: whether the capability covers install at
+    # all is dispatch's, and the resource audit below names what it misses.
+    install_asks_cs = _compute_ask(params_data, None)[2]
+    if install_asks_cs:
+        _install_entry, _cs, refusal = _authorizing_compute_entry(
+            handler_ctx, "install", params_data, None,
+        )
+        if refusal is not None:
+            return refusal
     capability = handler_ctx.caller_capability
     eval_ctx = EvalContext(
         content_store=ep.content_store,
@@ -4597,14 +4681,15 @@ async def _handle_install(
                     }},
                 }
             authorized_data_hashes.append(entry_hash)
-        elif _install_entry_allows_content_store(handler_ctx):
-            # ⭐ C2 (arch `…-THE-CONTENT-STORE-ALLOWANCE-IS-TRUE-AND-INSTALL-
-            # ADMITS-WHAT-IT-ALLOWS`): no path hint, but install's authorizing
-            # entry carries the allowance. Every re-evaluation of this
-            # installation resolves the hash at Tier 0, reading the same entry
-            # (§7.2 `_installation_entry`), so there is nothing to authorize
-            # here. This refused it anyway — an expression the allowance
-            # authorizes every time it runs.
+        elif install_asks_cs:
+            # ⭐ C2, as COMPUTE 3.42 §5.5 restates it: no path hint, and the
+            # install NAMED `content_store_access`, which its authorizing
+            # entry admits (it was refused above otherwise). Every
+            # re-evaluation runs Tier 0 under the entry re-derived from that
+            # recorded ask (§7.2 `_installation_entry`), so there is nothing
+            # to authorize here. Until 3.42 this read the entry's allowance
+            # whether or not the request asked: the entry decided what the
+            # request meant.
             continue
         else:
             return {
@@ -4656,6 +4741,11 @@ async def _handle_install(
             # go writes it `omitempty`. The resolver reads absent as empty.
             **({"authorized_data_hashes": authorized_data_hashes}
                if authorized_data_hashes else {}),
+            # Companion Am. 1 (COMPUTE 3.42 §2.5): install's content-store
+            # ask, absent = `false` — an ask, never authority: it selects
+            # among the installation grant's entries and admits nothing that
+            # grant does not. Written only when `true`, as go writes it.
+            **({"content_store_access": True} if install_asks_cs else {}),
         },
     )
     ep.emit(subgraph_path, subgraph_entity, EmitContext(source="handler"))
@@ -4784,7 +4874,7 @@ def _installation_entry(
     ``check_permission`` matched, re-derived (`-G` §12; compute proposal §4
     ``reactive_budget``): `system/compute` `install` on the root expression
     path, read in the token granter's frame, with compute's declared
-    constraint keys — the same call :func:`_dispatch_matched_compute_entry`
+    constraint keys — the same call :func:`_authorizing_compute_entry`
     makes for an explicit request. ``None`` when no entry authorizes it, or
     the granter's frame cannot be resolved.
 
@@ -4797,7 +4887,7 @@ def _installation_entry(
     (``test_compute_installation_entry_reads_the_stored_declarations.py``).
     """
     from entity_core.capability.checking import (
-        find_matching_grant,
+        find_passing_grants,
         granter_frame_peer_id,
     )
 
@@ -4816,11 +4906,18 @@ def _installation_entry(
     root_path = subgraph.data.get("root_expression_path")
     if not isinstance(root_path, str) or not root_path:
         return None
-    return find_matching_grant(
+    passing = find_passing_grants(
         grant_data, "install", "system/compute", local,
         declared_constraint_keys=constraint_keys_declared(state, "system/compute"),
         resource_targets=[root_path],
         granter_peer_id=frame,
+    )
+    # Core `-P` §1 over install's ask, which the record carries (companion
+    # Am. 1): its content-store ask, and the peer's default limits — install
+    # names no budget. The same rule over the same ask picks the same entry.
+    return _select_compute_entry(
+        passing, DEFAULT_MAX_OPS, DEFAULT_MAX_DEPTH,
+        subgraph.data.get("content_store_access") is True,
     )
 
 
@@ -4960,7 +5057,12 @@ def _re_evaluate(
         state.dependency_index.remove_subgraph(full_subgraph)
         return
 
-    reactive_cs_access = _entry_has_content_store_access(installation_entry)
+    # Tier 0 only when install ASKED for it; the entry re-derived from that
+    # ask then carries the allowance (COMPUTE 3.42 §5.5, companion Am. 1).
+    reactive_cs_access = (
+        subgraph.data.get("content_store_access") is True
+        and _entry_has_content_store_access(installation_entry)
+    )
 
     # Load sealed set from subgraph metadata (D5)
     sealed_hashes_raw = subgraph.data.get("authorized_data_hashes", [])
@@ -4981,16 +5083,10 @@ def _re_evaluate(
         constraint_keys_for=state.constraint_keys_for,
     )
 
-    entry_constraints = installation_entry.get("constraints")
-    compute_constraints = (
-        entry_constraints.get("system/compute") if isinstance(entry_constraints, dict) else None
-    )
-    if not isinstance(compute_constraints, dict):
-        compute_constraints = {}
-    budget = Budget(
-        operations=compute_constraints.get("max_compute_operations", DEFAULT_MAX_OPS),
-        depth=compute_constraints.get("max_compute_depth", DEFAULT_MAX_DEPTH),
-    )
+    # §7.4 `reactive_budget`, clamped as §5.2's is: install's ask (the
+    # defaults) bounded by the entry's limits, each above the default read as
+    # the default (core `-P` §1a).
+    budget = init_budget(None, installation_entry, None)
 
     scope = Scope()
     result = evaluate(expression, scope, budget, eval_ctx)
@@ -5338,12 +5434,17 @@ _COMPUTE_TYPE_DEFS: list[dict[str, Any]] = [
             "array_of": {"type_ref": "system/hash"},
             "optional": True,
         },
+        # COMPUTE 3.42 §2.5 (companion Am. 1): install's content-store ask.
+        "content_store_access": {"type_ref": "primitive/bool", "optional": True},
     }},
     # Per PROPOSAL-PATH-AS-RESOURCE-HYGIENE P-COMPUTE-2: root expression
     # path moves to ctx.resource; install-request retains only handler-write
     # fields (result_path, budget).
     {"name": "system/compute/install-request", "description": "Install request", "fields": {
         "result_path": {"type_ref": "system/tree/path", "optional": True},
+        # COMPUTE 3.42 §3: whether every evaluation of this installation asks
+        # for the content-store tier (§4.2 Tier 0). Absent: `false`.
+        "content_store_access": {"type_ref": "primitive/bool", "optional": True},
     }},
     {"name": "system/compute/install-result", "description": "Install result", "fields": {
         "subgraph_path": {"type_ref": "system/tree/path"},

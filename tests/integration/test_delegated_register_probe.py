@@ -45,6 +45,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 _PORT = 19311
 
@@ -142,7 +143,7 @@ async def peer():
 
 
 async def _connect(peer) -> Connection:
-    return await Connection.connect("127.0.0.1", _PORT, Keypair.generate())
+    return await Connection.connect("127.0.0.1", _PORT, Keypair.generate(), accept_identity=accept_any_peer)
 
 
 async def _register_under_child(peer, conn, *, label, grants) -> tuple[int, str]:

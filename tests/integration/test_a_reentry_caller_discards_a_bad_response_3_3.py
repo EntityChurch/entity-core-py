@@ -41,6 +41,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import ExecuteResponse
 from entity_core.protocol.signed_response import PendingCall, sign_response_envelope
+from tests.dial import accept_any_peer
 
 PORT = 19531
 
@@ -132,7 +133,7 @@ async def test_a_forgery_ahead_of_the_honest_answer_is_discarded(
     server_peer, arm, forge,
 ) -> None:
     dialer = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, dialer)
+    conn = await Connection.connect("127.0.0.1", PORT, dialer, accept_identity=accept_any_peer)
     try:
         conn_state = await _accepted_state(server_peer)
         future: asyncio.Future[Envelope] = asyncio.get_running_loop().create_future()

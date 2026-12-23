@@ -36,6 +36,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 ROOT = "app/validate/entity-native"
 WIDE = {"grants": [{
@@ -53,7 +54,7 @@ async def wire():
     )
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
-    conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         yield peer, conn
     finally:
@@ -114,19 +115,16 @@ class TestNoBodyWrittenIntoTheTree:
         assert got == (501, "unsupported_operation"), got
 
     @pytest.mark.asyncio
-    @pytest.mark.xfail(strict=True, reason=(
-        "py's catch-all at `*` still serves a stored handler that declares a "
-        "grant scope and holds no grant, so its 501 answers where §6.8 item 1 "
-        "says 403. Closing it changes what this peer answers at "
-        "system/signaling, whose manifest it writes without running the node "
-        "(Peer._handler_is_installed); open, not settled here. Without the "
-        "catch-all the 403 holds: test_no_runnable_body_is_answered_after_"
-        "the_handler_grant.py"
-    ))
     @pytest.mark.parametrize("member", ["requested_scope", "internal_scope"])
     async def test_with_a_grant_scope_and_no_grant_it_is_403(self, wire, member):
         """§6.1/§6.8 item 1: *"A compiled handler with any grant scope whose
-        grant is absent is `403 permission_denied`"*."""
+        grant is absent is `403 permission_denied`"* (go ``-13-e`` §2 item 2).
+
+        It was a strict xfail: the ``*`` catch-all served such a handler and
+        answered ``501``, as if the operation did not exist. Closed by
+        counting a declared scope as installed (``_handler_is_installed``),
+        once ``system/signaling`` stopped publishing a manifest on a peer that
+        does not run the node. Mutation-red: drop the declared-scope arm."""
         peer, conn = wire
         slot = f"{ROOT}/no-body-{secrets.token_hex(8)}"
         await _tree_put(conn, peer, slot, Entity(type="system/handler", data={

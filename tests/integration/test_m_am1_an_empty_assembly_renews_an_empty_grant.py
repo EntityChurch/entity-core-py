@@ -40,6 +40,7 @@ from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import ExecuteResponse
 from entity_core.utils.ecf import normalize_hash
+from tests.dial import accept_any_peer
 from tests.integration.test_m1_the_dialers_grant_travels_with_its_signature_and_renews_at_the_dialer import (  # noqa: E501
     _port,
     _renew_at_the_dialer,
@@ -155,7 +156,7 @@ async def test_renew_empty_1_at_the_acceptor_is_200_as_its_authenticate_is() -> 
         .with_grant_resolver(_nothing).build()
     )
     await acceptor.start("127.0.0.1", 0)
-    conn = await Connection.connect("127.0.0.1", _port(acceptor), Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", _port(acceptor), Keypair.generate(), accept_identity=accept_any_peer)
     try:
         response = await asyncio.wait_for(
             conn.execute(

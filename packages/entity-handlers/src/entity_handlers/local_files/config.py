@@ -51,6 +51,40 @@ class RootMapping:
     exclude: list[str] = field(default_factory=list)
     include: list[str] = field(default_factory=list)
     publish_descriptors: bool = False
+    #: L-10: the peer's own state, canonicalized — never reached through
+    #: this root (:func:`resolve_fs_path`). Set by the extension from what
+    #: the embedder declared; a root is never configured without it.
+    own_state: tuple[str, ...] = ()
+
+
+def _canonical(path: str) -> str:
+    """``realpath``, or ``abspath`` where the path cannot be resolved. Both
+    sides of an own-state comparison go through it: a root named through a
+    link (``/home`` → ``/var/home``) must still meet the state it hides."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
+
+
+def canonical_own_state(paths: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """The declared own-state paths, canonicalized, each with the SQLite
+    sidecars a store writes beside its database (``-journal``, ``-wal``,
+    ``-shm``): they are the store too (rust ``-13-h`` §4)."""
+    out: list[str] = []
+    for path in paths:
+        c = _canonical(path)
+        out.append(c)
+        out.extend(c + suffix for suffix in ("-journal", "-wal", "-shm"))
+    return tuple(out)
+
+
+def is_own_state(canonical_path: str, own_state: tuple[str, ...]) -> bool:
+    """Is ``canonical_path`` one of the peer's own state paths, or beneath one?"""
+    return any(
+        canonical_path == s or canonical_path.startswith(s.rstrip(os.sep) + os.sep)
+        for s in own_state
+    )
 
 
 def _normalize_prefix(prefix: str) -> str:
@@ -115,11 +149,18 @@ def resolve_fs_path(root: RootMapping, tree_path: str) -> tuple[str, str]:
             canonical_root_with_sep
         )
 
-    if not _inside(resolved):
-        raise PermissionError(
-            f"path traversal rejected: {tree_path!r} escapes root "
-            f"{root.filesystem_root!r}"
-        )
+    # ⛔ L-10 (DOMAIN-LOCAL-FILES v1.6 draft §11c; go `-13-b` §1 item 4,
+    # `-13-e` G-13e-1): the peer's own state — its key, its store, its
+    # configuration, and any other peer's on this host — is never reached
+    # through a root, whatever the root contains. Refused as a path outside
+    # the root is, **in the same words**, so the refusal says nothing of
+    # where the state lives. A root over a home directory served the key.
+    escapes = (
+        f"path traversal rejected: {tree_path!r} escapes root "
+        f"{root.filesystem_root!r}"
+    )
+    if not _inside(resolved) or is_own_state(resolved, root.own_state):
+        raise PermissionError(escapes)
 
     # The leaf itself. Canonicalizing only the parent leaves a symlink
     # AT the final component unexpanded, and the containment test above
@@ -141,6 +182,12 @@ def resolve_fs_path(root: RootMapping, tree_path: str) -> tuple[str, str]:
             leaf_target = os.path.realpath(resolved)
         except OSError:
             leaf_target = resolved
+        if is_own_state(leaf_target, root.own_state):
+            # The link's target is the state: refused in the outside-root
+            # words, never naming the target. FIRST — the outside-root
+            # message below names a link's target, which for the state is
+            # the very thing the refusal must not say.
+            raise PermissionError(escapes)
         if not _inside(leaf_target):
             raise PermissionError(
                 f"path traversal rejected: {tree_path!r} is a symlink to "
@@ -238,8 +285,13 @@ def add_root_mapping(
     exclude: list[str] | None = None,
     include: list[str] | None = None,
     publish_descriptors: bool = False,
+    own_state: tuple[str, ...] | None = None,
 ) -> RootMapping:
     """Configure a filesystem root and persist its root-config entity.
+
+    ``own_state`` is the peer's own state, canonicalized
+    (:func:`canonical_own_state`). ``None`` — the embedder never said where
+    its state is — configures no root (L-10): ``ValueError``.
 
     Mutates ``roots`` in place. Persists a ``local/files/root-config``
     entity at ``system/config/local/files/{name}`` so a peer restart can
@@ -251,6 +303,11 @@ def add_root_mapping(
     isolation rule), and on a prefix the handler's grant does not cover
     (LF-2): such a root is neither mounted nor persisted.
     """
+    if own_state is None:
+        raise ValueError(
+            f"root {name!r}: this peer has not declared where its own state "
+            f"is, so it configures no root (L-10)"
+        )
     abs_root = os.path.abspath(filesystem_root)
     norm_prefix = _normalize_prefix(prefix)
     uncovered = root_prefix_uncovered(norm_prefix, emit_pathway.entity_tree.local_peer_id)
@@ -276,6 +333,7 @@ def add_root_mapping(
         exclude=list(exclude or []),
         include=list(include or []),
         publish_descriptors=publish_descriptors,
+        own_state=own_state,
     )
     roots[name] = mapping
 
@@ -304,7 +362,9 @@ __all__ = [
     "ROOT_CONFIG_PREFIX",
     "RootMapping",
     "add_root_mapping",
+    "canonical_own_state",
     "file_admitted",
+    "is_own_state",
     "find_root_mapping",
     "matches_exclude",
     "matches_include",

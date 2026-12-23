@@ -63,8 +63,17 @@ for tracker in "$ROOT"/docs/status/TRACKER-*.md; do
         date="${name:8:10}"
         [[ "$date" < "$mark" ]] && continue
         header="$(head -12 "$dir/$name")"
-        to="$(grep -m3 -E '^\*\*To:\*\*' <<<"$header" | tr '\n' ' ')"
-        cc="$(grep -m1 -E '^\*\*cc:\*\*' <<<"$header" || true)"
+        # A field's value runs until the next bold label or a blank line: a
+        # `**To:**` that wraps puts a recipient on a line of its own (go
+        # `-14-e` named py on its second line, and this read only the first).
+        field() {
+            awk -v lab="$1" '
+                $0 ~ "^\\*\\*" lab ":\\*\\*" { on = 1; print; next }
+                on && (/^\*\*[A-Za-z]+:\*\*/ || /^[[:space:]]*$/) { on = 0 }
+                on { print }' <<<"$header" | tr '\n' ' '
+        }
+        to="$(field To)"
+        cc="$(field cc)"
         if grep -q "$ME" <<<"$to"; then tag="TO US"
         elif grep -q "$ME" <<<"$cc"; then tag="cc us"
         elif grep -qE 'SA-PY-[0-9]+' "$dir/$name"; then tag="SA-PY"

@@ -35,6 +35,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import ZERO_HASH
+from tests.dial import accept_any_peer
 
 CAP = "system/capability"
 
@@ -44,7 +45,7 @@ async def _revoke(token: Any, *, resources: str = "system/capability/revocations
     await server.start("127.0.0.1", 0)
     port = server._server.sockets[0].getsockname()[1]
     client = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", port, client)
+    conn = await Connection.connect("127.0.0.1", port, client, accept_identity=accept_any_peer)
     s_ident = create_identity_entity(server.keypair).to_dict(include_hash=True)
     root = Entity(type="system/capability/token", data={
         "grants": [{

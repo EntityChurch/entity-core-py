@@ -43,6 +43,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.errors import StorageError, StoreReadError
+from tests.dial import accept_any_peer
 from tests.store_faults import (
     failing_content_reads,
     failing_listing,
@@ -200,7 +201,7 @@ async def _with_client(body) -> None:
     server = _server()
     await server.start("127.0.0.1", 0)
     try:
-        conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate(), accept_identity=accept_any_peer)
         try:
             await body(server, conn)
         finally:

@@ -3565,6 +3565,11 @@ def type_system_query_expression() -> Entity:
                 "order_by": {"type_ref": "primitive/string", "optional": True},
                 "descending": {"type_ref": "primitive/bool", "optional": True},
                 "include_entities": {"type_ref": "primitive/bool", "optional": True},
+                # QUERY 1.13 (companion to core `-P`): the query names its
+                # scope, "tree" (default) or "content_store"; any other value
+                # is `400 invalid_scope`. It was the entry's allowance, so the
+                # entry decided what the request meant.
+                "scope": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )
@@ -3658,6 +3663,14 @@ def type_system_query_allowances() -> Entity:
             "name": "system/query/allowances",
             "fields": {
                 "scope": {"type_ref": "primitive/string", "optional": True},
+                # QUERY 1.13 §5.5.1: the types a content-store query may
+                # return without a path; read only beside `scope:
+                # "content_store"`. An allowance, so a delegate cannot add it
+                # (it was `type_scope`'s presence — a constraint; row Q-P-7).
+                "content_store_types": {
+                    "type_ref": "system/capability/id-scope",
+                    "optional": True,
+                },
             },
         },
     )

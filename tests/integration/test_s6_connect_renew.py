@@ -47,6 +47,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 # ⚠ **19371 is `test_rev9_carried_deliver_token.py`'s.** A duplicated port
 # between two modules in one suite is a flake that only appears under
@@ -73,7 +74,7 @@ async def peer():
 
 async def _connect(keypair: Keypair | None = None) -> Connection:
     return await Connection.connect(
-        "127.0.0.1", _PORT, keypair or Keypair.generate(),
+        "127.0.0.1", _PORT, keypair or Keypair.generate(), accept_identity=accept_any_peer,
     )
 
 

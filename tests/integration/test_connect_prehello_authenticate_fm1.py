@@ -39,6 +39,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import ExecuteResponse
+from tests.dial import accept_any_peer
 from tests.session_helpers import open_channel, open_established
 
 PORT = 19083
@@ -136,7 +137,7 @@ async def test_the_ordinary_handshake_still_completes(server_peer: Peer):
     with 401 scores the rows above green."""
     from entity_core.peer.connection import Connection
 
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         assert conn.session.remote_peer_id == server_peer.peer_id
     finally:

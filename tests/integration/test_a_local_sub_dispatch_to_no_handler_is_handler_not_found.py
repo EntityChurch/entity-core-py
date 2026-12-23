@@ -28,6 +28,7 @@ from entity_core.capability.token import CapabilityScope, Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
+from tests.dial import accept_any_peer
 
 NOWHERE = "app/nothing/here"
 WIDE = {"grants": [{
@@ -90,7 +91,7 @@ async def test_the_wire_road_is_handler_not_found():
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
     try:
-        conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             resp = await asyncio.wait_for(conn.execute(
                 uri=f"entity://{peer.peer_id}/{NOWHERE}", operation="get",

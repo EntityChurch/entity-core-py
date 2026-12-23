@@ -15,6 +15,15 @@ top-level field §5.6 never compares across a delegation. Found by the
 independent review of arch ``ROUTING-2026-12-07-f``'s pass at py.
 
 Every row here is red against the top-level read; each has its control.
+
+**COMPUTE 3.42 (companion to core `-P`) moves what these measure.** The
+content-store tier now runs only when the request NAMES
+``content_store_access: true``, and that term REFUSES: an eval naming it whose
+no passing entry carries the allowance is ``403``, where under G4's first
+matched entry it ran without the tier and the lookup answered ``not_found``.
+So each probe names it, and the rows whose matched entry lacked the allowance
+now read ``403``; the not-named arm (``not_found``, whatever the entry
+carries) is pinned beside them.
 """
 
 from __future__ import annotations
@@ -70,7 +79,8 @@ def _bind_index_expression(peer, path: str) -> None:
     peer.emit_pathway.entity_tree.set(path, h)
 
 
-async def _eval(peer, capability: dict[str, Any], path: str) -> dict[str, Any]:
+async def _eval(peer, capability: dict[str, Any], path: str, *,
+                asks_cs: bool = True) -> dict[str, Any]:
     ctx = HandlerContext(
         local_peer_id=peer.peer_id,
         remote_peer_id="test-remote",
@@ -84,7 +94,8 @@ async def _eval(peer, capability: dict[str, Any], path: str) -> dict[str, Any]:
     )
     state = _ComputeState()
     state.emit_pathway = peer.emit_pathway
-    return await _handle_eval({}, ctx, state)
+    params = {"content_store_access": True} if asks_cs else {}
+    return await _handle_eval(params, ctx, state)
 
 
 def _value(response: dict[str, Any]) -> Any:
@@ -101,20 +112,25 @@ def _value(response: dict[str, Any]) -> Any:
 @pytest.mark.asyncio
 async def test_g4_compute_applies_the_matched_entrys_allowances(peer) -> None:
     """G-5's shape at compute: A passes dispatch with no `allowances`; B,
-    scoped to Q, carries `content_store_access`. A's apply: the children do
-    not resolve."""
+    scoped to Q, carries `content_store_access`. B never passes, so an eval
+    naming the tier is refused; one not naming it runs without it."""
     _bind_index_expression(peer, "app/expr")
     cap = {"grants": [_entry(), _entry(peers=[Q], allowances=_CS)]}
-    assert _value(await _eval(peer, cap, "app/expr")) == ("error", "not_found")
+    assert (await _eval(peer, cap, "app/expr"))["status"] == 403
+    assert _value(await _eval(peer, cap, "app/expr", asks_cs=False)) == ("error", "not_found")
 
 
 @pytest.mark.asyncio
 async def test_g4_compute_control_the_matched_entry_carries_it(peer) -> None:
-    """Control: B first and not scoped away → B's `content_store_access`
-    applies. Red against the top-level read, which found no allowance at all."""
+    """Control: B not scoped away → B's `content_store_access` applies, in
+    either order (core `-P` P-2; C-P-2). Red against the top-level read,
+    which found no allowance at all. Not named: no tier, whatever B carries."""
     _bind_index_expression(peer, "app/expr")
     cap = {"grants": [_entry(allowances=_CS), _entry()]}
     assert _value(await _eval(peer, cap, "app/expr")) == 10
+    cap = {"grants": [_entry(), _entry(allowances=_CS)]}
+    assert _value(await _eval(peer, cap, "app/expr")) == 10
+    assert _value(await _eval(peer, cap, "app/expr", asks_cs=False)) == ("error", "not_found")
 
 
 @pytest.mark.asyncio
@@ -124,19 +140,20 @@ async def test_g4_a_top_level_allowances_on_the_token_grants_nothing(peer) -> No
     delegate could add one. It grants nothing."""
     _bind_index_expression(peer, "app/expr")
     cap = {"grants": [_entry()], "allowances": _CS}
-    assert _value(await _eval(peer, cap, "app/expr")) == ("error", "not_found")
+    assert (await _eval(peer, cap, "app/expr"))["status"] == 403
 
 
 @pytest.mark.asyncio
 async def test_g4_compute_the_entry_must_cover_the_requests_resource(peer) -> None:
     """*Every test of its loop* includes `resources`: A covers ``app/a/*`` with
     `content_store_access`, B covers ``app/b/*`` with none; an eval of
-    ``app/b/expr`` matched B. Control: ``app/a/expr`` matched A."""
+    ``app/b/expr`` passes only B, which does not grant the tier it names.
+    Control: ``app/a/expr`` passes A."""
     _bind_index_expression(peer, "app/a/expr")
     _bind_index_expression(peer, "app/b/expr")
     cap = {"grants": [_entry(resources=["app/a/*"], allowances=_CS),
                       _entry(resources=["app/b/*"])]}
-    assert _value(await _eval(peer, cap, "app/b/expr")) == ("error", "not_found")
+    assert (await _eval(peer, cap, "app/b/expr"))["status"] == 403
     assert _value(await _eval(peer, cap, "app/a/expr")) == 10
 
 

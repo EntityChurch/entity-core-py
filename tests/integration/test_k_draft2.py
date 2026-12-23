@@ -33,6 +33,7 @@ from entity_core.protocol.auth import create_identity_entity
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.errors import StoreReadError
 from entity_core.utils.ecf import normalize_hash
+from tests.dial import accept_any_peer
 
 TREE_GET = [Grant.create(handlers=["system/tree"], operations=["get"], resources=["*"])]
 
@@ -91,7 +92,7 @@ class TestAMarkedRootAnswersRevokedWithoutItsRecord:
         server = _server(Keypair.generate())
         await server.start("127.0.0.1", 0)
         try:
-            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 h = _hash_of(conn.capability)
                 _mark(server, h)
@@ -173,7 +174,7 @@ class TestARootSignedOutsideAnyOperationIsRecordedByItsSigner:
         server = _server(key)
         await server.start("127.0.0.1", 0)
         try:
-            conn = await Connection.connect("127.0.0.1", _port(server), client_kp)
+            conn = await Connection.connect("127.0.0.1", _port(server), client_kp, accept_identity=accept_any_peer)
             try:
                 # The key holder signs a root directly: no peer operation ran.
                 cap, granter, sig = create_capability_token(
@@ -211,7 +212,7 @@ class TestAListingWhoseReadFailsPartwayIsAStorageError:
             )
         await server.start("127.0.0.1", 0)
         try:
-            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 status, _ = _pair(await _get(conn, server.peer_id, path="app/"))
                 assert status == 200  # the listing reads whole when the store works

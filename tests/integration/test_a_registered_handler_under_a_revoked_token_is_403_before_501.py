@@ -37,6 +37,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 WIDE = {"grants": [{
     "handlers": {"include": ["*"]},
@@ -167,7 +168,7 @@ async def test_on_the_wire_arm_n_is_permission_denied():
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
     try:
-        conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             resp = await asyncio.wait_for(conn.execute(
                 uri=f"entity://{peer.peer_id}/local/cnf-{n1}", operation="noop",

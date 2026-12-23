@@ -52,6 +52,7 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import ConnectError
 from entity_core.peer.connection import Connection
+from tests.dial import accept_any_peer
 
 #: `host:port` of a live `entity-core-go` peer. Unset ⇒ every row skips.
 GO_PEER_ADDR = os.environ.get("ENTITY_GO_PEER", "")
@@ -65,7 +66,7 @@ pytestmark = pytest.mark.skipif(
 async def _dial() -> Connection:
     host, _, port = GO_PEER_ADDR.partition(":")
     return await asyncio.wait_for(
-        Connection.connect(host, int(port), Keypair.generate(), wait_for_capability=True),
+        Connection.connect(host, int(port), Keypair.generate(), wait_for_capability=True, accept_identity=accept_any_peer),
         timeout=10.0,
     )
 

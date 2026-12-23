@@ -37,6 +37,7 @@ from entity_core.peer.liveness import (
 )
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 
 def _identity_hash(kp: Keypair) -> bytes:
@@ -412,7 +413,7 @@ class TestKeepalive:
             await server.start("127.0.0.1", 0)
             try:
                 conn = await Connection.connect(
-                    "127.0.0.1", _bound_port(server), Keypair.generate()
+                    "127.0.0.1", _bound_port(server), Keypair.generate(), accept_identity=accept_any_peer
                 )
                 try:
                     before = int(time.time() * 1000)

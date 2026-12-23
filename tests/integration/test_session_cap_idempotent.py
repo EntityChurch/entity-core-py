@@ -18,6 +18,7 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
+from tests.dial import accept_any_peer
 
 
 @pytest.fixture
@@ -81,8 +82,8 @@ async def test_distinct_clients_get_distinct_caps(server_peer):
     client_a = Keypair.generate()
     client_b = Keypair.generate()
 
-    conn_a = await Connection.connect("127.0.0.1", 19101, client_a)
-    conn_b = await Connection.connect("127.0.0.1", 19101, client_b)
+    conn_a = await Connection.connect("127.0.0.1", 19101, client_a, accept_identity=accept_any_peer)
+    conn_b = await Connection.connect("127.0.0.1", 19101, client_b, accept_identity=accept_any_peer)
 
     assert conn_a.capability.get("content_hash") != conn_b.capability.get(
         "content_hash"

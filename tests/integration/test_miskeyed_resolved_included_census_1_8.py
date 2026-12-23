@@ -100,6 +100,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.dial import accept_any_peer
 
 PORT = 19103
 
@@ -169,7 +170,7 @@ class TestTheCensus:
         A peer that refused the clean request for an unrelated reason would
         "refuse the forgery" on every entry and read as maximally strict.
         """
-        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             envelope = await _authenticated_envelope(server_peer, conn, "ctrl-1")
             assert await _send(conn, envelope) == (200, "")
@@ -196,7 +197,7 @@ class TestTheCensus:
         coin into a constant — which is the state nobody would notice.
         """
         verdicts: list[tuple[int, str, int]] = []
-        probe = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        probe = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             baseline = await _authenticated_envelope(server_peer, probe, "census-0")
             entry_count = len(baseline.included)
@@ -210,7 +211,7 @@ class TestTheCensus:
         )
 
         for index in range(entry_count):
-            conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 envelope = await _authenticated_envelope(
                     server_peer, conn, f"census-{index}",
@@ -265,7 +266,7 @@ class TestTheCensus:
         This row appends one extra, genuinely unreferenced entry and shows the
         request is still admitted — which is conformant, and is the 200.
         """
-        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             envelope = await _authenticated_envelope(server_peer, conn, "unref-1")
             # An entry nothing in the verification graph asks for. This is what
@@ -322,7 +323,7 @@ class TestTheCensus:
             },
         ).to_dict()
 
-        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             envelope = await _authenticated_envelope(server_peer, conn, "wider-1")
             # Replace every entry in turn is unnecessary: the claim is that no

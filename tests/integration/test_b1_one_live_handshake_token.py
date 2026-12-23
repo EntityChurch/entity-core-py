@@ -36,6 +36,7 @@ from entity_core.peer.session_entity import (
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.storage.emit import EmitResult
 from entity_core.utils.ecf import normalize_hash
+from tests.dial import accept_any_peer
 from tests.source_index import cached_walk, source_ast
 
 PEER_PY = Path(inspect.getfile(Peer))
@@ -222,7 +223,7 @@ class TestB1aOverTheWire:
         conns: list[Connection] = []
         try:
             conns = list(await asyncio.gather(*(
-                Connection.connect("127.0.0.1", port, client) for _ in range(8)
+                Connection.connect("127.0.0.1", port, client, accept_identity=accept_any_peer) for _ in range(8)
             )))
             delivered = {bytes(normalize_hash(c.capability["content_hash"])) for c in conns}
             assert len(delivered) > 1, "the policy did not force fresh mints"

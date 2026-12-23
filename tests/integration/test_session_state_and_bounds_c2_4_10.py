@@ -67,6 +67,7 @@ from entity_core.protocol.session_transport import (
     TruncatedSessionError,
 )
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 from tests.session_helpers import open_channel, open_established
 
 PORT = 19410
@@ -101,7 +102,7 @@ async def test_the_entry_is_written_at_establishment_and_keyed_by_session(
     server_peer: Peer,
 ) -> None:
     """One session, one entry, under a path with a session segment."""
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         for _ in range(100):
             if _connection_entries(server_peer):
@@ -132,8 +133,8 @@ async def test_two_sessions_to_one_peer_keep_two_entries(
     than one session between two peers, so this is a reachable state and not
     a hypothetical.
     """
-    first = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
-    second = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    first = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
+    second = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         for _ in range(100):
             if len(_connection_entries(server_peer)) >= 2:
@@ -154,7 +155,7 @@ async def test_the_entry_is_removed_at_close_and_none_says_closed(
     server_peer: Peer,
 ) -> None:
     """Removed, not flipped — and `status` has no `"closed"` value to flip to."""
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     for _ in range(100):
         if _connection_entries(server_peer):
             break
@@ -460,7 +461,7 @@ async def test_connect_renew_counts_against_the_rate_bound(
     await peer.start("127.0.0.1", PORT + 5)
     try:
         conn = await Connection.connect(
-            "127.0.0.1", PORT + 5, Keypair.generate(),
+            "127.0.0.1", PORT + 5, Keypair.generate(), accept_identity=accept_any_peer,
         )
         try:
             codes = []

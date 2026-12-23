@@ -94,6 +94,7 @@ def _make_env(tmp_path: Path, *, prefix: str = "local/files/shared/") -> _Env:
 
     fs_root = str(tmp_path / "fs-root")
     os.makedirs(fs_root, exist_ok=True)
+    ext.declare_own_state([])  # L-10: an in-memory peer keeps nothing on disk
     ext.add_root(
         "shared",
         prefix=prefix,

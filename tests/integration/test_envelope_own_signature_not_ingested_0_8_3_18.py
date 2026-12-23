@@ -42,6 +42,7 @@ from entity_core.protocol.auth import create_identity_entity, create_signature_e
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.utils.path import invariant_signature_path
+from tests.dial import accept_any_peer
 
 PORT = 19095
 
@@ -83,7 +84,7 @@ async def test_a_signed_execute_leaves_no_signature_binding(
     "stop ingesting signatures."
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         # Warm-up: settle anything a first request on a fresh connection
         # legitimately binds.
@@ -124,7 +125,7 @@ async def test_the_binding_does_not_grow_with_traffic(
     between *"we fixed the entry"* and *"the surface no longer grows"*.
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         counts = []
         for _ in range(3):

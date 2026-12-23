@@ -60,6 +60,7 @@ from entity_core.protocol.first_frame import (
 )
 from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.utils.ecf import ALG_ECFV1_SHA256
+from tests.dial import accept_any_peer
 
 PORT = 19099
 
@@ -270,7 +271,7 @@ class TestTheInitiatorRefusesOverTheWire:
         try:
             with pytest.raises(ConnectError) as caught:
                 await Connection.connect(
-                    "127.0.0.1", PORT, Keypair.generate(),
+                    "127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer,
                 )
             # §4.7's own wording now, since the refusal moved from a P-4
             # check on a hello *response* to the ordered first-frame checks.
@@ -292,7 +293,7 @@ class TestTheInitiatorRefusesOverTheWire:
         await rogue.start()
         try:
             with pytest.raises(ConnectError):
-                await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+                await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
             await asyncio.sleep(0.1)
             assert rogue.saw_second_frame is False, (
                 "the initiator continued the handshake after a §3.8 failure"
@@ -317,7 +318,7 @@ class TestTheInitiatorRefusesOverTheWire:
         await rogue.start()
         try:
             with pytest.raises(ConnectError):
-                await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+                await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
             await asyncio.sleep(0.1)
             assert rogue.saw_second_frame is False
         finally:
@@ -338,7 +339,7 @@ class TestTheInitiatorRefusesOverTheWire:
         try:
             with pytest.raises(Exception) as caught:
                 await asyncio.wait_for(
-                    Connection.connect("127.0.0.1", PORT, Keypair.generate()),
+                    Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer),
                     timeout=5,
                 )
             assert "malformed" not in str(caught.value), (

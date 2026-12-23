@@ -56,6 +56,7 @@ from entity_handlers.compute import (
     Scope,
     _capture_scope_in_flight,
 )
+from tests.dial import accept_any_peer
 
 
 def _lit(v: Any) -> Entity:
@@ -454,7 +455,7 @@ async def wire():
     peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().debug_mode(True).build()
     await peer.start("127.0.0.1", 0)
     host, port = peer._server.sockets[0].getsockname()[:2]
-    conn = await Connection.connect(host, port, Keypair.generate())
+    conn = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         yield peer, conn
     finally:

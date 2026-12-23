@@ -210,7 +210,14 @@ def create_full_access_grant() -> list[Grant]:
         operations=["find", "count"],
         peers=["*"],
         constraints={"type_scope": {"include": ["*"]}},
-        allowances={"scope": "content_store"},
+        # QUERY 1.13 §1.2 (companion to core `-P`): a content-store query is
+        # admitted by two ALLOWANCES, `scope` and `content_store_types`, and
+        # reached only by a query naming `scope: "content_store"`. A query
+        # naming no scope is a tree query here, as under any grant — before
+        # `-P`, this entry sitting first made every query a content-store
+        # query (`-P` §9 item 4). The cohort's delegation rows derive from
+        # these bytes, so they match go's `OpenAccessGrants`.
+        allowances={"scope": "content_store", "content_store_types": {"include": ["*"]}},
     )
     general_grant = Grant.create(
         handlers=["*"],

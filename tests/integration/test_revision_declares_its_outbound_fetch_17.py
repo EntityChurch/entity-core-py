@@ -29,6 +29,7 @@ import pytest
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
+from tests.dial import accept_any_peer
 
 
 def _closed_port() -> int:
@@ -55,7 +56,7 @@ async def test_a_pull_from_an_unreachable_remote_answers_the_transport_code():
         dead.peer_id, f"127.0.0.1:{_closed_port()}", public_key=dead.public_key_bytes(),
     )
     host, port = peer._server.sockets[0].getsockname()[:2]
-    conn = await Connection.connect(host, port, Keypair.generate())
+    conn = await Connection.connect(host, port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         response = await asyncio.wait_for(
             conn.execute(

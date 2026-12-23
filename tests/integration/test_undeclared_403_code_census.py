@@ -130,7 +130,11 @@ DEFINED = {
     # spelling fails the first test above.
     "cap_denied": "EXTENSION-SUBSTITUTE, EXTENSION-CONTINUATION",
     "embedded_cap_unauthorized": "EXTENSION-COMPUTE",
-    "content_store_requires_type_scope": "EXTENSION-QUERY",
+    # `content_store_requires_type_scope` was here. **QUERY 1.13 (companion to
+    # core `-P`) replaces it**: the content store is admitted by an
+    # allowance, which a delegate cannot add, not by `type_scope`'s presence.
+    "content_store_requires_types": "EXTENSION-QUERY 1.13 §5.4",
+    "scope_not_authorized": "EXTENSION-QUERY 1.13 §5.4",
     "type_not_authorized": "EXTENSION-QUERY",
     "assignee_excluded": "EXTENSION-ROLE",
     # `assigner_authority_insufficient` was here. **`POST-0.8.3.31-A` DRAFT 3

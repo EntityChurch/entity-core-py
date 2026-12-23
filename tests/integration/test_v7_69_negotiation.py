@@ -45,6 +45,7 @@ from entity_core.utils.ecf import (
     get_default_hash_algorithm,
     set_default_hash_algorithm,
 )
+from tests.dial import accept_any_peer
 
 
 @contextlib.contextmanager
@@ -244,7 +245,7 @@ async def test_both_sha384_authors_under_sha384():
         await peer.start("127.0.0.1", 19111)
         try:
             client_kp = Keypair.generate()
-            conn = await Connection.connect("127.0.0.1", 19111, client_kp)
+            conn = await Connection.connect("127.0.0.1", 19111, client_kp, accept_identity=accept_any_peer)
             try:
                 assert conn.active_hash_format == ALG_ECFV1_SHA384
                 assert conn.capability is not None
@@ -364,7 +365,7 @@ async def test_sha256_baseline_active_is_sha256():
     await peer.start("127.0.0.1", 19113)
     try:
         client_kp = Keypair.generate()
-        conn = await Connection.connect("127.0.0.1", 19113, client_kp)
+        conn = await Connection.connect("127.0.0.1", 19113, client_kp, accept_identity=accept_any_peer)
         try:
             assert conn.active_hash_format == ALG_ECFV1_SHA256
             assert conn.capability["data"]["grantee"][0] == ALG_ECFV1_SHA256

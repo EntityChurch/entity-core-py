@@ -38,6 +38,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 
 from entity_handlers.continuation import CONTINUATION_TYPE
+from tests.dial import accept_any_peer
 
 
 @pytest.fixture
@@ -109,7 +110,7 @@ async def test_at4_administrative_advance_with_zero_capability_is_denied(peer_b)
     _install_administrative_continuation(peer, cont_path)
 
     kp_a = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19094, kp_a)
+    conn = await Connection.connect("127.0.0.1", 19094, kp_a, accept_identity=accept_any_peer)
     try:
         parent_hash = conn.capability["content_hash"]
         zero_cap, zero_sig, a_id = _self_issued_cap(kp_a, parent_hash, grants=[])
@@ -151,7 +152,7 @@ async def test_at2_administrative_advance_present_but_insufficient_cap_is_denied
     _install_administrative_continuation(peer, cont_path)
 
     kp_a = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19094, kp_a)
+    conn = await Connection.connect("127.0.0.1", 19094, kp_a, accept_identity=accept_any_peer)
     try:
         parent_hash = conn.capability["content_hash"]
         # Grants `advance` on `system/continuation` broadly, but scoped to a

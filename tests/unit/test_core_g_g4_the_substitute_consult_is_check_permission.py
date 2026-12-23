@@ -13,6 +13,13 @@ their ``source_peer_id`` constraint, and the chain unioned their
 ``substitute_types``. Not reachable on py's wire (the content handler does not
 invoke the chain), so these rows are in process. Found by the independent
 review of arch ``ROUTING-2026-12-07-f``'s pass at py.
+
+**Core `-P` DRAFT 4 / SUBSTITUTE 1.6 §8 move what these measure.** Each source
+the chain consults is its own access; its authorizing entry is the first
+PASSING entry that ADMITS its publisher and its type. ``_find_consult_grants``
+now returns the passing entries that admit the publisher, and
+``_consult_entry`` picks one per source. G4's *"one entry, never a union"*
+stands; its *"the first entry decides"* control is what `-P` overturns.
 """
 
 from __future__ import annotations
@@ -25,8 +32,8 @@ from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_handlers.substitute.chain import (
+    _consult_entry,
     _find_consult_grants,
-    _grant_permits_substitute_type,
 )
 from tests.substitute_declarations import consult_declarations
 
@@ -65,35 +72,52 @@ def _consult(peer, grants: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return _find_consult_grants(ctx, CLAIMED, now_ms=0)
 
 
-def _permits(matched: list[dict[str, Any]], substitute_type: str) -> bool:
-    return any(_grant_permits_substitute_type(g, substitute_type) for g in matched)
+def _authorizes(passing: list[dict[str, Any]], substitute_type: str,
+                publisher: bytes = CLAIMED) -> dict[str, Any] | None:
+    return _consult_entry(passing, publisher, substitute_type)
 
 
 def test_the_consult_applies_one_entry_never_a_union(peer) -> None:
-    """A (first) permits type ``x``; B permits ``y``. The consult matched A,
-    so ``y`` is not permitted. Red against the old selector, which returned
-    both entries and permitted their union."""
-    matched = _consult(peer, [_entry(substitute_types=["x"]),
-                              _entry(substitute_types=["y"])])
-    assert len(matched) == 1
-    assert _permits(matched, "x")
-    assert not _permits(matched, "y")
+    """A names the claimed publisher and type ``x``; B names another
+    publisher and type ``y``. A source of type ``y`` for the claimed
+    publisher is admitted by NEITHER: A refuses the type, B the publisher.
+    Red against a union of terms across entries, which paired A's publisher
+    with B's type — an authority no granter signed (`-P` §0 item 4)."""
+    passing = _consult(peer, [_entry(source_peer_id=CLAIMED, substitute_types=["x"]),
+                              _entry(source_peer_id=OTHER, substitute_types=["y"])])
+    assert _authorizes(passing, "x") is not None
+    assert _authorizes(passing, "y") is None
 
 
-def test_control_the_first_entry_decides(peer) -> None:
-    matched = _consult(peer, [_entry(substitute_types=["y"]),
-                              _entry(substitute_types=["x"])])
-    assert _permits(matched, "y") and not _permits(matched, "x")
+def test_sub_p_2_each_source_is_its_own_access_in_either_order(peer) -> None:
+    """SUBSTITUTE 1.6 §8: each consulted source asks for its own type, and
+    its authorizing entry is the first that admits it. A permits ``x``, B
+    ``y``: both sources are consulted, each under its own entry, in either
+    order. Under first-wins (`-G` G4) only the first entry's type was."""
+    for grants in ([_entry(substitute_types=["x"]), _entry(substitute_types=["y"])],
+                   [_entry(substitute_types=["y"]), _entry(substitute_types=["x"])]):
+        passing = _consult(peer, grants)
+        assert _authorizes(passing, "x")["constraints"]["substitute_types"] == ["x"]
+        assert _authorizes(passing, "y")["constraints"]["substitute_types"] == ["y"]
+        assert _authorizes(passing, "z") is None
 
 
-def test_the_matched_entrys_source_constraint_is_applied_not_selected_on(peer) -> None:
-    """A (first) is constrained to another source; B is unconstrained. The
-    entry the consult matched is A, and its constraint refuses the claimed
-    source. The old selector skipped A on its constraint and consulted
-    under B."""
-    assert _consult(peer, [_entry(source_peer_id=OTHER), _entry()]) == []
+def test_sub_p_1_an_entry_naming_another_publisher_does_not_hide_one_that_names_this(peer) -> None:
+    """SUB-P-1: A (first) is constrained to another publisher; B is
+    unconstrained. B admits the consult, whatever A says. Under `-G` G4's
+    first matched entry A decided and the consult was refused."""
+    passing = _consult(peer, [_entry(source_peer_id=OTHER), _entry()])
+    assert len(passing) == 1 and _authorizes(passing, "x") is not None
+    passing = _consult(peer, [_entry(source_peer_id=OTHER), _entry(source_peer_id=CLAIMED)])
+    assert _authorizes(passing, "x")["constraints"]["source_peer_id"] == CLAIMED
+
+
+def test_sub_p_1_control_no_entry_names_the_publisher(peer) -> None:
+    """The control: the second entry removed → no entry admits the claimed
+    publisher, and nothing is consulted."""
+    assert _consult(peer, [_entry(source_peer_id=OTHER)]) == []
 
 
 def test_control_the_matched_entry_names_the_claimed_source(peer) -> None:
-    assert len(_consult(peer, [_entry(source_peer_id=CLAIMED), _entry()])) == 1
+    assert len(_consult(peer, [_entry(source_peer_id=CLAIMED), _entry()])) == 2
     assert len(_consult(peer, [_entry(), _entry(source_peer_id=OTHER)])) == 1

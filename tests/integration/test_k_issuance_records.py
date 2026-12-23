@@ -39,6 +39,7 @@ from entity_core.protocol.auth import create_identity_entity
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import normalize_hash
 from entity_handlers.capability import CAPABILITY_HANDLER_PATTERN, capability_handler
+from tests.dial import accept_any_peer
 
 TREE_GET = [Grant.create(handlers=["system/tree"], operations=["get"], resources=["*"])]
 
@@ -56,7 +57,7 @@ def _port(peer) -> int:
 
 
 async def _connect(server, client_kp: Keypair) -> Connection:
-    return await Connection.connect("127.0.0.1", _port(server), client_kp)
+    return await Connection.connect("127.0.0.1", _port(server), client_kp, accept_identity=accept_any_peer)
 
 
 async def _get(conn: Connection, server_peer_id: str, cap=None, chain=None):

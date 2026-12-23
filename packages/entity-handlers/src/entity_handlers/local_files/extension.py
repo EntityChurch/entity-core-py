@@ -79,6 +79,26 @@ class LocalFilesExtension(Extension):
         self.local_peer_id: str | None = None
         self._reverse_hook = None
         self._ctx: ExtensionContext | None = None
+        #: L-10: where this peer's own state lives, canonicalized, or
+        #: ``None`` when the embedder has not said — and then no root is
+        #: configured, at ``add_root`` or at restart. ``()`` declares a peer
+        #: with no state on disk. Set by :meth:`declare_own_state`.
+        self.own_state: tuple[str, ...] | None = None
+
+    def declare_own_state(self, paths: list[str]) -> None:
+        """L-10: declare the peer's own state — its key material, its store,
+        its configuration, and those of any other peer the host runs. No
+        root ever reaches it, whatever the root contains, and no
+        configuration turns that off. An empty list declares a peer that
+        keeps nothing on disk."""
+        from entity_handlers.local_files.config import canonical_own_state
+
+        self.own_state = canonical_own_state(paths)
+        for root in self.roots.values():
+            root.own_state = self.own_state
+        # Roots persisted before this declaration were not mounted at
+        # `initialize`; they are now.
+        self._rehydrate_roots_from_tree()
 
     # ------------------------------------------------------------------
     # Extension lifecycle
@@ -162,6 +182,7 @@ class LocalFilesExtension(Extension):
             exclude=exclude,
             include=include,
             publish_descriptors=publish_descriptors,
+            own_state=self.own_state,
         )
 
     # ------------------------------------------------------------------
@@ -209,6 +230,14 @@ class LocalFilesExtension(Extension):
             if entity is None or entity.type != TYPE_ROOT_CONFIG:
                 continue
             name = tail
+            if self.own_state is None:
+                # L-10: a peer that cannot say where its state is configures
+                # no root — a persisted one included.
+                logger.warning(
+                    "local/files: root %s not mounted: this peer has not "
+                    "declared where its own state is (L-10)", name,
+                )
+                continue
             # LF-2: a root the handler's grant does not cover is not mounted
             # — at restart as at `add_root`.
             from entity_handlers.local_files.config import root_prefix_uncovered
@@ -230,6 +259,7 @@ class LocalFilesExtension(Extension):
                     publish_descriptors=bool(
                         entity.data.get("publish_descriptors", False)
                     ),
+                    own_state=self.own_state,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(

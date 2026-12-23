@@ -1193,7 +1193,24 @@ class Connection:
         Raises:
             ConnectError: If connect fails.
             OSError: If connection fails.
+            ValueError: If the dial names no peer and makes no discovery
+                decision.
         """
+        # ⛔ **A dial names its peer, or decides as a discovery dial — never
+        # neither** (core §4.7: *"A dial by address alone is a discovery dial
+        # … An implementation never makes one implicitly"*; go `-13-e` §2
+        # item 1). With neither, the session's remote was authenticated
+        # against no expectation: whoever answered the address became the
+        # peer, and `authenticate` went to them. Every caller here already
+        # passed one (the SDK refuses the same way); this made it the API's.
+        if expected_peer_id is None and accept_identity is None:
+            raise ValueError(
+                "Connection.connect needs expected_peer_id (a named dial) or "
+                "accept_identity (a discovery dial's decision): a dial by "
+                "address alone is a discovery dial, never made implicitly "
+                "(core §4.7)"
+            )
+
         # ⭐ **`ENTITY-CHANNEL-PLAIN` §4 rules 1 and 2 — NAMED, NEVER
         # NEGOTIATED, AND NEVER A FALLBACK.**
         #

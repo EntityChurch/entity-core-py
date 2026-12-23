@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-13 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-14 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -48,7 +48,30 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## Closing a session this peer opened answers what it already accepted, and three background writers run under their handler's grant (2026-12-13, latest)
+## A grant grants what each of its entries grants, REVISION 3.18 is checked row by row, and a file root never reaches the peer's key (2026-12-14, latest)
+
+- **Which grant entry applies is now the first that admits the request.** A capability with several entries that
+  cover one access used to be decided by the first that covered it, so an entry granting less hid a later entry
+  granting the access. Queries, evaluations and substitute consults now take the first entry whose terms admit what
+  the request asks, and its terms apply whole. A query names its own scope (`tree` or `content_store`), and an
+  evaluation names whether it wants the content store; neither is decided by the grant any longer. A delegate can no
+  longer gain reach by adding a constraint, so a limit above this peer's default reads as the default.
+- **REVISION 3.18, TREE 4.20 and CONTENT 3.10 are checked against the folded text.** Four places differed and moved:
+  a transcription now compare-and-swaps head and answers `stale_local_head_retry` when another writer moved it, and
+  binds only paths that still hold the replaced head's value, so an uncommitted edit survives a merge; an apply
+  interrupted and then overtaken by another write is abandoned rather than completed over it; `fetch` pages by the
+  frame in an order where no page repeats a version, and serves a history that has no head; and a fast-forward over
+  a merge of this peer's own head now records this peer's conflicts there.
+- **Security: a `local/files` root never reaches the peer's own state.** A root over a home directory served the
+  peer's identity key. A root is now configured only once the peer has declared where its state lives, and every
+  operation refuses that state as it refuses a path outside the root.
+- **A dial names its peer.** `Connection.connect` refuses a dial that neither names the peer nor decides on the one
+  that answered. A stored handler that declares a grant scope and holds none is refused `403`, and a peer no longer
+  publishes a `system/signaling` manifest unless it runs that node.
+- **Not built here:** `host/filesystem` and `host/process`, the extensions that supersede `local/files` and add
+  process control. Their conformance rows fail against this peer until they are built.
+
+## Closing a session this peer opened answers what it already accepted, and three background writers run under their handler's grant (2026-12-13)
 
 - **Closing a session this peer opened is now orderly.** NETWORK `close` refuses new requests on the session with
   `503 session_closing`, answers the ones it had already accepted, and then ends the session with the core's `CLOSE`.

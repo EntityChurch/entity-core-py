@@ -40,6 +40,7 @@ from entity_core.protocol.auth import (
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.dial import accept_any_peer
 from tests.session_helpers import SessionUnderTest, open_established
 
 PORT = 19547
@@ -247,7 +248,7 @@ async def test_this_peer_sends_connect_operations_bare_from_every_path(
     """
     from entity_core.peer.connection import Connection
 
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         response = await conn.execute(
             f"entity://{server_peer.peer_id}/{CONNECT_URI}",

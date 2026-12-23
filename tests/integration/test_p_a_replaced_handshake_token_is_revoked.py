@@ -29,6 +29,7 @@ from entity_core.peer.session_entity import read_minted_capability
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import normalize_hash
+from tests.dial import accept_any_peer
 
 WIDE = [Grant.create(handlers=["system/tree"], operations=["get", "put"], resources=["*"])]
 NARROW = [Grant.create(handlers=["system/tree"], operations=["get"], resources=["*"])]
@@ -106,13 +107,13 @@ class TestTheDialedEnd:
         reconnect and receive T2 ≠ T1; present T1 on a fresh session."""
         server, policy = granter
         client = Keypair.generate()
-        first = await Connection.connect("127.0.0.1", _port(server), client)
+        first = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
         t1, t1_chain = first.capability, first.capability_chain
         assert _pair(await _get(first, server.peer_id))[0] == 404  # authorized
         first.close()
 
         policy.grants = NARROW
-        second = await Connection.connect("127.0.0.1", _port(server), client)
+        second = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
         try:
             assert _hash_of(second.capability) != _hash_of(t1), "scope changed, so T2 is fresh"
             assert _pair(await _get(second, server.peer_id, t1, t1_chain))[0] == 404, (
@@ -129,8 +130,8 @@ class TestTheDialedEnd:
         """§4.2's reuse: an unchanged policy hands back the token delivered."""
         server, _policy = granter
         client = Keypair.generate()
-        first = await Connection.connect("127.0.0.1", _port(server), client)
-        second = await Connection.connect("127.0.0.1", _port(server), client)
+        first = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
+        second = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
         try:
             assert _hash_of(second.capability) == _hash_of(first.capability)
             assert not marker_exists(server.entity_tree, _hash_of(first.capability))
@@ -147,7 +148,7 @@ class TestTheDialedEnd:
         *drops no record*: a dropped record would refuse it)."""
         server, policy = granter
         client = Keypair.generate()
-        conn = await Connection.connect("127.0.0.1", _port(server), client)
+        conn = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
         try:
             t1, t1_chain = conn.capability, conn.capability_chain
             policy.grants = NARROW
@@ -159,7 +160,7 @@ class TestTheDialedEnd:
             assert holds_issuance_record(server.entity_tree, _hash_of(t1))
 
             policy.grants = WIDE
-            again = await Connection.connect("127.0.0.1", _port(server), client)
+            again = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
             try:
                 t3_hash = _hash_of(again.capability)
                 assert t3_hash not in (_hash_of(t1), t2_hash), "T3 is fresh"
@@ -177,8 +178,8 @@ class TestTheDialedEnd:
         accepted."""
         server, policy = granter
         client = Keypair.generate()
-        s1 = await Connection.connect("127.0.0.1", _port(server), client)
-        s2 = await Connection.connect("127.0.0.1", _port(server), client)
+        s1 = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
+        s2 = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
         try:
             t1 = s1.capability
             policy.grants = NARROW
@@ -198,7 +199,7 @@ class TestTheDialedEnd:
         MAY return a token it already delivered), so no record accumulates
         for a renewal that changes nothing."""
         server, _policy = granter
-        conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate(), accept_identity=accept_any_peer)
         try:
             t1 = conn.capability
             renewed = await _renew(conn, server.peer_id)
@@ -242,7 +243,7 @@ class TestWithdrawalReachesEveryRoot:
         policy.grants = REQUESTING
         client = Keypair.generate()
         ih = create_identity_entity(client).compute_hash()
-        conn = await Connection.connect("127.0.0.1", _port(server), client)
+        conn = await Connection.connect("127.0.0.1", _port(server), client, accept_identity=accept_any_peer)
         try:
             t1, t1_chain = conn.capability, conn.capability_chain
             policy.grants = [*REQUESTING, *WIDE]  # changed, so renew is fresh

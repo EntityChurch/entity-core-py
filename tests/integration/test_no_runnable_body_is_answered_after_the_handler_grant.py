@@ -36,6 +36,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 PATTERN = "app/bodyless"
 
@@ -169,7 +170,7 @@ async def test_on_the_wire_no_body_and_a_revoked_minted_under_is_403() -> None:
     _revoke(peer, token)
     await peer.start("127.0.0.1", _PORT)
     try:
-        conn = await Connection.connect("127.0.0.1", _PORT, Keypair.generate())
+        conn = await Connection.connect("127.0.0.1", _PORT, Keypair.generate(), accept_identity=accept_any_peer)
         try:
             resp = await asyncio.wait_for(conn.execute(
                 uri=f"entity://{peer.peer_id}/{PATTERN}", operation="ping",

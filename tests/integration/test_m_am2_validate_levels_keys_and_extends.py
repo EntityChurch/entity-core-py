@@ -41,6 +41,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.messages import Execute
+from tests.dial import accept_any_peer
 from tests.session_helpers import open_established
 
 GRANT = {"grants": [{
@@ -379,7 +380,7 @@ class TestTheRowAsWordedCannotCrossTheWire:
         peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
         await peer.start("127.0.0.1", 0)
         port = peer._server.sockets[0].getsockname()[1]
-        conn = await Connection.connect("127.0.0.1", port, peer.keypair)
+        conn = await Connection.connect("127.0.0.1", port, peer.keypair, accept_identity=accept_any_peer)
         uri = f"entity://{peer.peer_id}/system/type"
         try:
             with pytest.raises((TimeoutError, asyncio.TimeoutError)):

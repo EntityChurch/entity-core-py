@@ -112,7 +112,7 @@ def _handler_ctx(emit_pathway, keypair, resource_targets=("app/expr",)):
 
 async def _install(ext, emit_pathway, keypair):
     result = await ext.handler()(
-        "system/compute/install", "install", {"data": {}},
+        "system/compute/install", "install", {"data": {"content_store_access": True}},
         _handler_ctx(emit_pathway, keypair),
     )
     assert result["status"] == 200, result

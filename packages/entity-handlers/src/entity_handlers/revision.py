@@ -1038,6 +1038,30 @@ def _apply_bindings_to_tree(
     )
 
 
+def _conditional_skip(
+    tree: Any, uri: str, rel: str, target: bytes | None,
+    from_bindings: dict[str, bytes] | None,
+) -> bool:
+    """§4.4.4 ``conditional_bind`` (REVISION 3.18): should the write of
+    ``target`` (``None`` = unbind) at ``uri`` be skipped?
+
+    *"if current == target_value: return — already the target's value;
+    if current != read_value: return — a live write: left alone."* The read
+    value is what the head the transcription replaces binds there, a
+    deletion marker read as unbound. ``from_bindings`` ``None`` is the old
+    unconditional apply, kept for no caller but an explicit opt-out.
+    """
+    if from_bindings is None:
+        return False
+    current = tree.get(uri)
+    if current == target:
+        return True
+    read = from_bindings.get(rel)
+    if read is not None and is_deletion_marker(read):
+        read = None
+    return current != read
+
+
 def _apply_bindings_on_pathway(
     emit: EmitPathway,
     bindings: dict[str, bytes],
@@ -1045,9 +1069,15 @@ def _apply_bindings_on_pathway(
     emit_ctx: EmitContext | None = None,
     *,
     preserve_unknown: bool = False,
+    from_bindings: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """`_apply_bindings_to_tree` with no handler context — the form startup
-    recovery (`complete_pending_apply`) can call."""
+    recovery (`complete_pending_apply`) can call.
+
+    ``from_bindings`` — the trie of the head the transcription replaces —
+    makes every write a §4.4.4 ``conditional_bind`` (REVISION 3.18): a path
+    whose live value is neither the target's nor the replaced head's is a
+    live write, and it is left alone."""
     tree = emit.entity_tree
     full_prefix = resolve_prefix(prefix, tree.local_peer_id)
 
@@ -1069,6 +1099,9 @@ def _apply_bindings_on_pathway(
         # slots to all five.
         if _is_reserved(uri):
             reserved_skipped += 1
+            continue
+        if _conditional_skip(tree, uri, relative, None if is_deletion_marker(h) else h,
+                             from_bindings):
             continue
         if is_deletion_marker(h):
             # §4.4.4 Amendment 3: marker bindings translate to live-tree
@@ -2053,15 +2086,37 @@ def _transcription(emit: EmitPathway, prefix: str):
             held.discard(prefix_abs)
 
 
+#: ``_transcribe``'s answer when head moved after the operation read it.
+STALE = None
+
+
 def _transcribe(
     ctx: HandlerContext,
     prefix: str,
     ph: str,
     target: bytes,
     emit_ctx: EmitContext | None,
-    apply: Callable[[], list[dict[str, Any]]],
-) -> list[dict[str, Any]]:
+    apply: Callable[[dict[str, bytes]], list[dict[str, Any]]],
+    *,
+    from_head: bytes | None,
+) -> list[dict[str, Any]] | None:
     """Record → apply (suppressed) → advance head once → remove the record.
+
+    ⭐ **REVISION 3.18 §4.4.4 `transcribe`** — head is compare-and-swapped
+    against ``from_head``, the head the operation read, and ``apply`` binds
+    conditionally against that head's trie (it receives the bindings). A
+    head that moved answers :data:`STALE` (the caller's ``200
+    stale_local_head_retry``, no ``version``).
+
+    ⚠ **The compare comes FIRST here, as go builds it** (go ``-14-e`` R-11,
+    routed to arch): 3.18's pseudocode lands the conditional bindings and
+    then compare-and-swaps, so a stale head leaves those bindings in the live
+    tree under no version, and the next unrelated write's auto-version
+    records the merge's content under someone else's version. Checked first,
+    nothing is applied and the answer code is the same. Here the two orders
+    differ only in that: ``apply`` and the head advance run with no await
+    between them, so once the compare passes nothing can move head before it
+    advances.
 
     ``apply`` writes the bindings and returns its cascade warnings. It runs
     with no await inside, so no other writer interleaves (§6.1's per-prefix
@@ -2077,6 +2132,11 @@ def _transcribe(
     tree = emit.entity_tree
     head_hash = tree.get(tree.normalize_uri(_head_path(ph)))
     head = _unwrap_version_ref(emit.content_store, head_hash) if head_hash is not None else None
+    if head != from_head:
+        return STALE
+    from_bindings = (
+        (_bindings_of_version(emit.content_store, head) or {}) if head is not None else {}
+    )
     data: dict[str, Any] = {
         "prefix": resolve_prefix(prefix, tree.local_peer_id),
         "version": target,
@@ -2096,7 +2156,7 @@ def _transcribe(
         retain_while_bound(ctx, "revision")
         keep_callers_chain(ctx, effect_at(ctx, "revision", record_uri))
     with _transcription(emit, prefix):
-        warnings = apply()
+        warnings = apply(from_bindings)
     _advance_head(emit, ph, target, emit_ctx)
     if emit.entity_tree.get(record_uri) is not None:
         emit.delete(record_uri, emit_ctx)
@@ -2111,15 +2171,30 @@ def _transcribe_bindings(
     target: bytes,
     operation: str,
     bindings: dict[str, bytes],
-) -> list[dict[str, Any]]:
+    *,
+    from_head: bytes | None,
+) -> list[dict[str, Any]] | None:
     """`_transcribe` for an operation that applies a whole binding set."""
     emit_ctx = EmitContext.from_handler_grant(ctx, operation)
     return _transcribe(
         ctx, prefix, ph, target, emit_ctx,
-        lambda: _apply_bindings_on_pathway(
+        lambda read: _apply_bindings_on_pathway(
             ctx.emit_pathway, bindings, prefix, emit_ctx, preserve_unknown=True,
+            from_bindings=read,
         )["cascade_warnings"],
+        from_head=from_head,
     )
+
+
+def _stale_head(result_type: str, prefix: str, **named: Any) -> dict[str, Any]:
+    """REVISION 3.18 §4.4.4 `[MUST]`: the operation answers ``200`` with
+    ``status: "stale_local_head_retry"`` and names no version."""
+    return {
+        "status": 200,
+        "result": {"type": result_type, "data": {
+            "prefix": prefix, "status": "stale_local_head_retry", **named,
+        }},
+    }
 
 
 def _binding_writes(
@@ -2186,6 +2261,7 @@ def _apply_version_diff(
     prefix: str,
     diff: dict[str, Any],
     emit_ctx: EmitContext,
+    from_bindings: dict[str, bytes] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Apply a `_compute_snapshot_diff` result to the live tree — cherry-pick's
     and revert's apply, which touch only the diff's paths.
@@ -2206,9 +2282,13 @@ def _apply_version_diff(
                 "error_code": f"cascade_halt/{r.consumers_halted.status}",
             })
 
+    tree = emit.entity_tree
     for path, h in diff["added"].items():
         uri = emit.entity_tree.normalize_uri(prefix + path)
         if _is_reserved(uri):
+            continue
+        if _conditional_skip(tree, uri, path, None if is_deletion_marker(h) else h,
+                             from_bindings):
             continue
         if is_deletion_marker(h):
             # The version deletes a path the local base never had: nothing to
@@ -2226,6 +2306,10 @@ def _apply_version_diff(
         if _is_reserved(uri):
             continue
         target_h = change["target_hash"]
+        if _conditional_skip(tree, uri, path,
+                             None if is_deletion_marker(target_h) else target_h,
+                             from_bindings):
+            continue
         if is_deletion_marker(target_h):
             r = emit.delete(uri, emit_ctx)
         else:
@@ -2235,6 +2319,8 @@ def _apply_version_diff(
     for path in diff["removed"]:
         uri = emit.entity_tree.normalize_uri(prefix + path)
         if _is_reserved(uri):
+            continue
+        if _conditional_skip(tree, uri, path, None, from_bindings):
             continue
         _note(path, emit.delete(uri, emit_ctx))
         applied += 1
@@ -2283,7 +2369,19 @@ def complete_pending_apply(
     target = record.data.get("version") if isinstance(record.data, dict) else None
     head_hash = tree.get(tree.normalize_uri(_head_path(ph)))
     head = _unwrap_version_ref(cs, head_hash) if head_hash is not None else None
-    if isinstance(target, bytes) and head != target:
+    recorded_from = record.data.get("from") if isinstance(record.data, dict) else None
+    if isinstance(target, bytes) and head != target and head != recorded_from:
+        # ⭐ REVISION 3.18 §4.4.4 `[MUST]` (REV-APPLY-FOREIGN-HEAD): *"When
+        # head is neither the record's version nor `from`, another act moved
+        # the prefix after the apply stopped: the record is removed, nothing
+        # more is bound, and head stays where it is."* This completed the
+        # apply anyway — re-applying the recorded version over the other
+        # act's head and advancing head past it.
+        logger.info(
+            "revision: head at %s moved after the apply recorded at %s stopped: "
+            "removed, nothing applied (REVISION 3.18 §4.4.4)", prefix, record_uri,
+        )
+    elif isinstance(target, bytes) and head != target:
         target_bindings = _bindings_of_version(cs, target) or {}
         from_bindings = (_bindings_of_version(cs, head) or {}) if head is not None else {}
         moved = {
@@ -2299,7 +2397,10 @@ def complete_pending_apply(
             )
         else:
             with _transcription(emit, prefix):
-                _apply_bindings_on_pathway(emit, moved, prefix, emit_ctx, preserve_unknown=True)
+                _apply_bindings_on_pathway(
+                    emit, moved, prefix, emit_ctx, preserve_unknown=True,
+                    from_bindings=from_bindings,
+                )
             _advance_head(own, ph, target, emit_ctx)
     own.delete(record_uri, emit_ctx)
     emit.armed_records.disarm(_APPLYING_ARMED_KIND, record_uri)
@@ -3333,8 +3434,10 @@ async def _handle_merge(
             )) is not None:
                 return refused
             cascade_warnings = _transcribe_bindings(
-                ctx, prefix, ph, source_hash, "merge", ff_bindings,
+                ctx, prefix, ph, source_hash, "merge", ff_bindings, from_head=None,
             )
+            if cascade_warnings is STALE:
+                return _stale_head("system/revision/merge-result", prefix, dry_run=dry_run)
 
         result_data: dict[str, Any] = {
             "prefix": prefix,
@@ -3389,7 +3492,13 @@ async def _handle_merge(
             )) is not None:
                 return refused
             cascade_warnings_ff = _transcribe_bindings(
-                ctx, prefix, ph, source_hash, "merge", behind_bindings,
+                ctx, prefix, ph, source_hash, "merge", behind_bindings, from_head=local_hash,
+            )
+            if cascade_warnings_ff is STALE:
+                return _stale_head("system/revision/merge-result", prefix, dry_run=dry_run)
+            await _record_fast_forward_conflicts(
+                ctx, prefix, ph, local_hash, source_hash, params, strategy,
+                deletion_resolution,
             )
 
         result_data_ff: dict[str, Any] = {
@@ -3605,9 +3714,16 @@ async def _handle_merge(
         # not tracked by either local or remote version) MUST be
         # preserved. Marker bindings produced by §4.4.4 Amendment 3
         # (deletion semantics) translate to live-tree unbinds at apply.
+        # The head read before `_merge_bindings` awaited: the one await in a
+        # merge, and so the window in which another writer can move head.
         merge_cascade_warnings = _transcribe_bindings(
-            ctx, prefix, ph, merge_hash, "merge", merged_bindings,
+            ctx, prefix, ph, merge_hash, "merge", merged_bindings, from_head=local_hash,
         )
+        if merge_cascade_warnings is STALE:
+            stale = _stale_head("system/revision/merge-result", prefix, dry_run=dry_run)
+            if conflicts:
+                stale["result"]["data"]["conflicts"] = list(conflicts.keys())
+            return stale
 
         status = "merged_with_conflicts" if conflicts else "merged"
         result_data: dict[str, Any] = {
@@ -3647,6 +3763,105 @@ async def _handle_merge(
                 "data": result_data,
             },
         }
+
+
+async def _record_fast_forward_conflicts(
+    ctx: HandlerContext,
+    prefix: str,
+    ph: str,
+    own_previous: bytes,
+    tip: bytes,
+    params: dict[str, Any],
+    strategy: str,
+    deletion_resolution: str | None,
+) -> None:
+    """REVISION 3.18 §4.4.4 `[MUST]`: *"A fast-forward records the follower's
+    own conflicts."* ``REV-FF-RECORDS-OWN-CONFLICT``, ``REV-FF-SETTLES-REBIND``,
+    ``REV-FF-KEEPS-BOUND-SIDE``.
+
+    1. **Settlement.** A conflict at a path this fast-forward rebinds is
+       settled by the tip and removed, whoever recorded it — unless the tip
+       is a merge that leaves that path conflicted here. A settlement that
+       keeps the value the path already binds rebinds nothing, and so settles
+       nothing: that peer settles its own conflict by ``resolve``.
+    2. **Recording.** When the tip is a merge naming this peer's previous
+       head as a parent, the merge's paths are classified three-way under
+       this peer's own configuration, and each conflicted path records a
+       conflict (§2.2) whose ``caller_side`` names this peer's previous head.
+       No binding changes and no version is minted (the classification runs
+       dry). The trigger is the tip.
+
+    Until 3.18 a follower that fast-forwarded over a merge of its own head
+    lost its own edit from view: the merge had kept the other side at the
+    path, and nothing here said this peer's version had ever conflicted.
+    """
+    tree = ctx.emit_pathway.entity_tree
+    tip_version = _get_version_entity(ctx, tip)
+    if tip_version is None:
+        return
+    parents = [p_ for p_ in (tip_version.data.get("parents") or []) if p_]
+    emit_ctx = EmitContext.from_handler_grant(ctx, "merge")
+
+    conflicts: dict[str, dict[str, Any]] = {}
+    caller_side = "local"
+    other: bytes | None = None
+    if len(parents) >= 2 and own_previous in parents:
+        other = next(p_ for p_ in sorted(parents) if p_ != own_previous)
+        config = _get_config(ctx, ph)
+        eff_local, eff_remote = _normalize_merge_sides(
+            own_previous, other, config.get("merge_order", "deterministic"),
+        )
+        caller_side = "local" if eff_local == own_previous else "remote"
+        base, shallow = _merge_base(ctx, eff_local, eff_remote)
+        if shallow is None:
+            base_b = (_get_version_bindings(ctx, base) or {}) if base else {}
+            rule = _read_base_rule(ctx.emit_pathway.content_store, base_b)
+            if rule is not _RuleNotHeld:
+                _merged, conflicts, _extra = await _merge_bindings(
+                    ctx, base_b,
+                    _get_version_bindings(ctx, eff_local) or {},
+                    _get_version_bindings(ctx, eff_remote) or {},
+                    strategy, prefix=prefix, deletion_resolution=deletion_resolution,
+                    dry_run=True, local_first=eff_local <= eff_remote,
+                    keep_both_fields=params.get("keep_both_fields"),
+                    keep_both_order=params.get("keep_both_order"),
+                    keep_both_order_beside=params.get("keep_both_order_beside"),
+                    rule=rule if isinstance(rule, _RuleRecord) else None,
+                    strategy_per_call=params.get("strategy") is not None,
+                )
+
+    # 1. Settlement: existing conflicts at paths the tip rebinds.
+    before = _get_version_bindings(ctx, own_previous) or {}
+    after = _get_version_bindings(ctx, tip) or {}
+    conflicts_prefix = tree.normalize_uri(f"system/revision/{ph}/conflicts/")
+    for uri in list(tree.list_prefix(conflicts_prefix)):
+        h = tree.get(uri)
+        entity = ctx.emit_pathway.content_store.get(h) if h is not None else None
+        if entity is None or entity.type != CONFLICT_TYPE:
+            continue
+        path = entity.data.get("path")
+        if not isinstance(path, str) or path in conflicts:
+            continue
+        if before.get(path) != after.get(path):
+            _remove_path(ctx, _conflict_path(ph, path))
+
+    # 2. Recording: this peer's own conflicts in a merge of its head.
+    for path, cd in conflicts.items():
+        existing = _get_entity_at_path(ctx, _conflict_path(ph, path))
+        ctx.emit_pathway.emit(_conflict_path(ph, path), Entity(type=CONFLICT_TYPE, data={
+            "path": path,
+            "base": cd.get("base"),
+            "local": cd.get("local"),
+            "remote": cd.get("remote"),
+            "strategy": strategy,
+            "version_local": own_previous,
+            "version_remote": other,
+            "caller_side": caller_side,
+            "supersedes": (
+                existing.compute_hash()
+                if existing is not None and existing.type == CONFLICT_TYPE else None
+            ),
+        }), emit_ctx)
 
 
 async def _handle_resolve(
@@ -4267,12 +4482,16 @@ async def _handle_cherry_pick(
     emit_ctx = EmitContext.from_handler_grant(ctx, "cherry-pick")
     applied = 0
 
-    def _apply_cherry() -> list[dict[str, Any]]:
+    def _apply_cherry(read: dict[str, bytes]) -> list[dict[str, Any]]:
         nonlocal applied
-        applied, warnings = _apply_version_diff(emit, prefix, diff, emit_ctx)
+        applied, warnings = _apply_version_diff(emit, prefix, diff, emit_ctx, read)
         return warnings
 
-    cp_cascade_warnings = _transcribe(ctx, prefix, ph, cherry_hash, emit_ctx, _apply_cherry)
+    cp_cascade_warnings = _transcribe(
+        ctx, prefix, ph, cherry_hash, emit_ctx, _apply_cherry, from_head=head_hash,
+    )
+    if cp_cascade_warnings is STALE:
+        return _stale_head("system/revision/cherry-pick-result", prefix, source=version_hash)
 
     cp_result_data: dict[str, Any] = {
         "prefix": prefix,
@@ -4382,12 +4601,16 @@ async def _handle_revert(
     emit_ctx = EmitContext.from_handler_grant(ctx, "revert")
     applied = 0
 
-    def _apply_revert() -> list[dict[str, Any]]:
+    def _apply_revert(read: dict[str, bytes]) -> list[dict[str, Any]]:
         nonlocal applied
-        applied, warnings = _apply_version_diff(emit, prefix, diff, emit_ctx)
+        applied, warnings = _apply_version_diff(emit, prefix, diff, emit_ctx, read)
         return warnings
 
-    rv_cascade_warnings = _transcribe(ctx, prefix, ph, revert_hash, emit_ctx, _apply_revert)
+    rv_cascade_warnings = _transcribe(
+        ctx, prefix, ph, revert_hash, emit_ctx, _apply_revert, from_head=head_hash,
+    )
+    if rv_cascade_warnings is STALE:
+        return _stale_head("system/revision/revert-result", prefix, reverted=version_hash)
 
     rv_result_data: dict[str, Any] = {
         "prefix": prefix,
@@ -4446,26 +4669,13 @@ async def _handle_fetch(
         return refused
 
 
-    # Get HEAD
+    # Get HEAD. ⭐ REVISION 3.18 §4.4.6 `[MUST]`: *"A prefix that has a history
+    # and no head (a follower that fetched and never went in) is served:
+    # `frontier` is checked against the history, the walk runs, and the
+    # answer's `head` is absent."* This answered such a prefix empty, and a
+    # `frontier` page `404`.
     head_entity = _get_entity_at_path(ctx, _head_path(ph))
-    if head_entity is None:
-        if params.get("frontier"):
-            return _version_not_found()  # no history holds any version
-        return {
-            "status": 200,
-            "result": {
-                "type": "system/envelope",
-                "data": {
-                    "root": {
-                        "type": "system/revision/fetch-result",
-                        "data": {"head": None, "versions": [], "has_more": False},
-                    },
-                    "included": {},
-                },
-            },
-        }
-
-    head_hash = head_entity.data.get("hash")
+    head_hash = head_entity.data.get("hash") if head_entity is not None else None
 
     # KEPT §3f.4: the walk begins AT each `frontier` version, inclusive,
     # instead of the head; each must be a version of this history, or the
@@ -4476,7 +4686,7 @@ async def _handle_fetch(
             return _error_response(400, "invalid_params", "frontier must be an array of hashes")
         if not all(_version_in_history(ctx, prefix, ph, v) for v in frontier):
             return _version_not_found()
-    starts = list(frontier) if frontier else [head_hash]
+    starts = list(frontier) if frontier else ([head_hash] if head_hash else [])
 
     # ⭐ kept-version H-15 (§3k.2) `[MUST]`: a `since` that is not a version
     # of this prefix's history walks as if no `since` were given — a
@@ -4490,51 +4700,94 @@ async def _handle_fetch(
     # merge's other parent reaches (G-21b-3).
     behind: set[bytes] = set(_walk_history(ctx, since)) | {since} if isinstance(since, bytes) else set()
 
-    # Walk one past the page, so `has_more` is exact: true exactly when a
-    # version reachable from the start, and not behind `since`, was not
-    # returned (§3f.4).
-    walk_limit = depth + 1 if isinstance(depth, int) and depth >= 0 else None
-    version_hashes = _walk_history(ctx, starts, walk_limit, behind=behind)
+    order = _fetch_walk_order(ctx, starts, behind)
 
-    has_more = walk_limit is not None and len(version_hashes) > depth
-    if has_more:
-        version_hashes = version_hashes[:depth]
-
-    # Build included: version entities + their root trie nodes. A root is
-    # included under the predicate `fetch-entities` serves it by (core -L
-    # Amendment 3 item 6; `_PathReader`): one whose every leaf is bound under
-    # a path the principal may not `get` is omitted, and the follower asks for
-    # it like any other node and is answered `missing`.
+    # Build the page: versions in walk order, each with its root trie node,
+    # while they fit in one frame — and at least one (REVISION 3.18 §4.4.6
+    # *The frame budget* `[MUST]`). `depth` still caps the count. A cut sets
+    # `has_more`, which is true exactly when a walked version was not
+    # returned (§3f.4). Paged only by `depth`, a fetch naming none returned
+    # the whole history in one response, whatever it weighed.
+    #
+    # A root is included under the predicate `fetch-entities` serves it by
+    # (core -L Amendment 3 item 6; `_PathReader`): one whose every leaf is
+    # bound under a path the principal may not `get` is omitted, and the
+    # follower asks for it like any other node and is answered `missing`.
     reader = _PathReader(ctx, prefix)
+    budget = _frame_budget.response_budget()
+    used = 0
+    version_hashes: list[bytes] = []
     included: dict[bytes, dict[str, Any]] = {}
-    for vh in version_hashes:
+    for vh in order:
+        if isinstance(depth, int) and depth >= 0 and len(version_hashes) >= depth:
+            break
+        page: dict[bytes, dict[str, Any]] = {}
         ve = _get_version_entity(ctx, vh)
         if ve:
-            included[vh] = ve.to_dict()
-            # Also include root trie node
+            page[vh] = ve.to_dict()
             root_hash = ve.data.get("root")
             if root_hash and reader.servable_node(root_hash):
                 root_node = ctx.emit_pathway.content_store.get(root_hash)
                 if root_node:
-                    included[root_hash] = root_node.to_dict()
+                    page[root_hash] = root_node.to_dict()
+        size = sum(_frame_budget.entity_size(e) for h, e in page.items() if h not in included)
+        if version_hashes and used + size > budget:
+            break
+        used += size
+        version_hashes.append(vh)
+        included.update(page)
+    has_more = len(version_hashes) < len(order)
 
+    result_data: dict[str, Any] = {"versions": version_hashes, "has_more": has_more}
+    if head_hash is not None:
+        result_data["head"] = head_hash
     return {
         "status": 200,
         "result": {
             "type": "system/envelope",
             "data": {
-                "root": {
-                    "type": "system/revision/fetch-result",
-                    "data": {
-                        "head": head_hash,
-                        "versions": version_hashes,
-                        "has_more": has_more,
-                    },
-                },
+                "root": {"type": "system/revision/fetch-result", "data": result_data},
                 "included": included,
             },
         },
     }
+
+
+def _fetch_walk_order(
+    ctx: HandlerContext, starts: list[bytes], behind: set[bytes],
+) -> list[bytes]:
+    """``fetch``'s walk order: breadth-first in Kahn's order over the walked
+    set, so a version comes only after every walked version that names it as
+    a parent.
+
+    ⛔ **Plain BFS let a page repeat a version** (go ``-14-e`` R-10, which
+    asks arch to make this order §4.4.6's `[MUST]`). A breadth-first cut can
+    return a version and not one of its descendants; that descendant is then
+    in the next page's ``frontier``, and walking from it returns the version
+    again: ``H → {A, B}``, ``A → C``, ``B → D → C``, cut after ``C``, frontier
+    ``{D}``, and ``D``'s page returns ``C``. In this order no returned version
+    is an ancestor of an unreturned one, so no frontier page repeats one.
+    """
+    walked = _walk_history(ctx, starts, None, behind=behind)
+    in_set = set(walked)
+    parents_of: dict[bytes, list[bytes]] = {}
+    named_by: dict[bytes, int] = dict.fromkeys(walked, 0)
+    for v in walked:
+        ve = _get_version_entity(ctx, v)
+        ps = [p for p in (ve.data.get("parents") or []) if p in in_set] if ve else []
+        parents_of[v] = ps
+        for p_ in ps:
+            named_by[p_] += 1
+    queue: deque[bytes] = deque(v for v in walked if named_by[v] == 0)
+    out: list[bytes] = []
+    while queue:
+        v = queue.popleft()
+        out.append(v)
+        for p_ in parents_of[v]:
+            named_by[p_] -= 1
+            if named_by[p_] == 0:
+                queue.append(p_)
+    return out
 
 
 async def _handle_fetch_client(
@@ -4583,7 +4836,7 @@ async def _handle_fetch_client(
                 "root": {
                     "type": "system/revision/fetch-result",
                     "data": {
-                        "head": fetched.get("head"),
+                        **({"head": fetched["head"]} if fetched.get("head") is not None else {}),
                         "versions": list(fetched.get("versions") or []),
                         "has_more": bool(fetched.get("has_more", False)),
                     },

@@ -74,6 +74,7 @@ from entity_handlers.signaling import (
     tag_key,
     to_blob,
 )
+from tests.dial import accept_any_peer
 
 NODE_A_PORT = int(os.environ.get("SIGNALING_NODE_A_PORT", "4050"))
 NODE_B_PORT = int(os.environ.get("SIGNALING_NODE_B_PORT", "4051"))
@@ -120,7 +121,7 @@ async def _authority_blocker(port: int) -> str | None:
         return f"no Rust signaling node reachable at 127.0.0.1:{port}"
 
     conn = await Connection.connect(
-        "127.0.0.1", port, Keypair.generate(), wait_for_capability=True
+        "127.0.0.1", port, Keypair.generate(), wait_for_capability=True, accept_identity=accept_any_peer
     )
     try:
         response = await conn.execute(
@@ -184,7 +185,7 @@ async def _connect(port: int) -> _Peer:
     seed policy, which is the thing under test.
     """
     conn = await Connection.connect(
-        "127.0.0.1", port, Keypair.generate(), wait_for_capability=True
+        "127.0.0.1", port, Keypair.generate(), wait_for_capability=True, accept_identity=accept_any_peer
     )
     client = SignalingClient(
         ConnectionDispatcher(conn), conn.session.remote_peer_id

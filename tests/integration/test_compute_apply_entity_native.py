@@ -71,7 +71,7 @@ async def test_compute_apply_to_entity_native_returns_wrapped_primitive():
     }))
 
     result = await peer._dispatch_local_execute(
-        f"entity://{peer.peer_id}/system/compute", "eval", {"data": {}},
+        f"entity://{peer.peer_id}/system/compute", "eval", {"data": {"content_store_access": True}},
         _WILDCARD, None, None, resource_targets=["app/caller"],
     )
 

@@ -58,6 +58,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.utils.identity import is_peer_id
 from entity_core.utils.path import validate_absolute_path
+from tests.dial import accept_any_peer
 from tests.peer_ids import fixture_peer_id, longer_than_46_peer_id
 
 #: A real, canonical peer-id (§1.5 admits one form per `key_type`, 0.8.3.21).
@@ -352,7 +353,7 @@ class TestTheThirdConsumerStorageAndTreeAccess:
         )
         await server.start("127.0.0.1", 19098)
         try:
-            conn = await Connection.connect("127.0.0.1", 19098, Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", 19098, Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 params: dict = {"path": path}
                 if op == "put":
@@ -400,7 +401,7 @@ class TestTheDesignedDestinationIsTheAdmissionBoundary:
         )
         await server.start("127.0.0.1", 19097)
         try:
-            conn = await Connection.connect("127.0.0.1", 19097, Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", 19097, Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 result = await conn.execute(
                     f"entity://{server.peer_id}/system/tree", "get",

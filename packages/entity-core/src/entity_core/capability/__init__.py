@@ -21,6 +21,7 @@ from entity_core.capability.checking import (
     check_handler_scope,
     check_path_permission,
     find_matching_grant,
+    find_passing_grants,
 )
 from entity_core.capability.delegation import (
     is_attenuated,
@@ -60,6 +61,7 @@ __all__ = [
     "check_handler_scope",
     "check_path_permission",
     "find_matching_grant",
+    "find_passing_grants",
     # Delegation
     "is_attenuated",
     "mint_within_presented",

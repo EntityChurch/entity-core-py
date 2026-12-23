@@ -28,6 +28,7 @@ from entity_core.protocol.auth import (
 )
 from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import normalize_hash
+from tests.dial import accept_any_peer
 
 
 @pytest.fixture
@@ -100,7 +101,7 @@ async def test_cross_peer_dispatch_uses_scoped_cap_and_bundles_chain(peer_b):
     by host peer A, authorized by the scoped dispatch_capability (not the
     connection cap), and the full chain travels in `included`."""
     kp_a = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19077, kp_a)
+    conn = await Connection.connect("127.0.0.1", 19077, kp_a, accept_identity=accept_any_peer)
     try:
         assert conn.capability is not None
         parent_hash = conn.capability["content_hash"]
@@ -186,7 +187,7 @@ async def test_out_of_scope_denied_no_silent_escalation(peer_b):
     cap. Sanity: the same op with no override (connection cap = `*` in
     debug) succeeds, proving the override genuinely bounds authority."""
     kp_a = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19077, kp_a)
+    conn = await Connection.connect("127.0.0.1", 19077, kp_a, accept_identity=accept_any_peer)
     try:
         parent_hash = conn.capability["content_hash"]
         parent_expires_at = conn.capability["data"].get("expires_at")
@@ -258,7 +259,7 @@ async def test_chain_depth_rides_the_cross_peer_wire(peer_b):
     from entity_core.protocol.bounds import Bounds
 
     kp_a = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19077, kp_a)
+    conn = await Connection.connect("127.0.0.1", 19077, kp_a, accept_identity=accept_any_peer)
     try:
         captured = []
         # ⚠ **The spy hangs off the INGESTION seam, and the seam moved.**
@@ -328,7 +329,7 @@ async def test_crosspeer_bound_terminal_is_attributable(peer_b):
     from entity_core.protocol.bounds import Bounds
 
     kp_a = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19077, kp_a)
+    conn = await Connection.connect("127.0.0.1", 19077, kp_a, accept_identity=accept_any_peer)
     try:
         # ttl already exhausted on arrival — refused at B's pre-dispatch bounds
         # check, before the tree handler runs.

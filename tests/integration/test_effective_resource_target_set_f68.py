@@ -82,6 +82,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
+from tests.dial import accept_any_peer
 
 PROBE_PATTERN = "probe/sink"
 IN_SCOPE = "app/allowed"
@@ -137,7 +138,7 @@ async def _serve(port: int, sink: _Sink):
 async def _drive(server, port: int, resource: dict) -> int:
     from entity_core.peer.connection import Connection
 
-    conn = await Connection.connect("127.0.0.1", port, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         result = await conn.execute(
             f"entity://{server.peer_id}/{PROBE_PATTERN}",
@@ -292,7 +293,7 @@ class TestArchsSelfExcludedSecurityVector:
         )
         await server.start("127.0.0.1", 19093)
         try:
-            conn = await Connection.connect("127.0.0.1", 19093, Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", 19093, Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 probe = "system/probe/one"
                 result = await conn.execute(
@@ -365,7 +366,7 @@ class TestArchsAntecedentControl:
         )
         await server.start("127.0.0.1", 19094)
         try:
-            conn = await Connection.connect("127.0.0.1", 19094, Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", 19094, Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 payload = {"type": "primitive/any",
                            "data": {"hash": b"\x00" + b"\x11" * 32}}

@@ -43,6 +43,7 @@ from entity_handlers.continuation import (
     continuation_handler,
 )
 from entity_handlers.manifest import CONTINUATION_HANDLER_MANIFEST
+from tests.dial import accept_any_peer
 
 
 @pytest.fixture
@@ -50,7 +51,7 @@ async def wire():
     peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
-    conn = await Connection.connect("127.0.0.1", port, peer.keypair)
+    conn = await Connection.connect("127.0.0.1", port, peer.keypair, accept_identity=accept_any_peer)
     try:
         yield peer, conn
     finally:

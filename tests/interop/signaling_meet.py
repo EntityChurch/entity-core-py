@@ -63,6 +63,7 @@ from entity_handlers.signaling import (
     secret_key,
     tag_key,
 )
+from tests.dial import accept_any_peer
 
 #: Poll interval. The node is a plain store — there is no notification — so both
 #: roles poll, which is what §4 step 2 assumes.
@@ -176,7 +177,7 @@ async def run_responder(
 async def meet(args: argparse.Namespace) -> dict[str, Any]:
     host, _, port = args.node.partition(":")
     conn = await Connection.connect(
-        host, int(port), Keypair.generate(), wait_for_capability=True
+        host, int(port), Keypair.generate(), wait_for_capability=True, accept_identity=accept_any_peer
     )
     try:
         peer_id = conn.session.local_peer_id

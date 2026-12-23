@@ -1191,26 +1191,33 @@ class TestConstraintHandling:
         assert result["result"]["data"]["code"] == "capability_denied"
 
     @pytest.mark.asyncio
-    async def test_content_store_scope_requires_type_scope(
+    async def test_content_store_scope_requires_types(
         self, indexed_emit: EmitPathway, index_manager: IndexManager
     ) -> None:
-        """content_store scope without type_scope returns 403."""
+        """A query naming ``scope: "content_store"`` under an entry with
+        ``allowances.scope`` and no ``allowances.content_store_types`` is
+        ``403 content_store_requires_types`` (QUERY 1.13 §5.4; the code was
+        ``content_store_requires_type_scope``, gated on a constraint a
+        delegate could add). The same entry still admits a tree query."""
         from entity_handlers.query import create_query_handler
 
         handler = create_query_handler(index_manager)
         ctx = self._make_ctx_with_grant(indexed_emit, allowances={
             "scope": "content_store",
-            # No type_scope in constraints
         })
 
         result = await handler(
             "system/query", "find",
-            {"data": {"type_filter": "app/user"}},
+            {"data": {"type_filter": "app/user", "scope": "content_store"}},
             ctx,
         )
-
         assert result["status"] == 403
-        assert result["result"]["data"]["code"] == "content_store_requires_type_scope"
+        assert result["result"]["data"]["code"] == "content_store_requires_types"
+
+        tree = await handler(
+            "system/query", "find", {"data": {"type_filter": "app/user"}}, ctx,
+        )
+        assert tree["status"] == 200, tree
 
     @pytest.mark.asyncio
     async def test_no_constraints_allows_all(
@@ -1404,6 +1411,7 @@ class TestQueryTypeDefinitions:
             "type_filter", "field_filters", "ref_filter", "path_filter",
             "path_prefix", "limit", "cursor", "order_by", "descending",
             "include_entities",
+            "scope",  # QUERY 1.13: the query names its scope (companion to core `-P`)
         }
         assert set(fields.keys()) == expected
 

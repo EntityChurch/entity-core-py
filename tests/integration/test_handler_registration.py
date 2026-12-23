@@ -213,23 +213,40 @@ class TestPeerHandlerRegistration:
         peer = PeerBuilder().with_keypair(keypair).with_default_handlers().build()
 
         patterns = list_handler_names(peer.entity_tree)
-        # 24 patterns: prior 22 + system/capability (V7 §6.2 Resolution B
-        # backs the default `system/capability:request` connect grant) +
-        # system/registry (EXTENSION-REGISTRY v1.0). All bootstrap-registered
-        # from ALL_HANDLER_MANIFESTS regardless of which handlers run.
-        assert len(patterns) == 29  # +system/signature (§6.2 `keep`, post-0.8.3.30 C item 3c)
+        # Bootstrap-registered from ALL_HANDLER_MANIFESTS (29), EXCEPT a
+        # manifest that declares a grant scope for a handler this peer does
+        # not run: it would hold no grant, a broken install (§6.8 item 1; go
+        # `-13-e` §2 item 2). The default set runs none of system/inbox,
+        # system/network, local/files and system/signaling, all four of which
+        # declare one, so 25.
+        assert len(patterns) == 25
         assert "system" in patterns
         assert "*" in patterns
         assert "system/protocol/connect" in patterns
         assert "system/tree" in patterns
         assert "system/continuation" in patterns
-        assert "system/inbox" in patterns
+        for unrun in ("system/inbox", "system/network", "local/files", "system/signaling"):
+            assert unrun not in patterns, unrun
         assert "system/revision" in patterns
         assert "system/subscription" in patterns
         assert "system/compute" in patterns
         assert "system/query" in patterns
         assert "system/identity" in patterns
         assert "system/role" in patterns
+
+    def test_a_peer_that_runs_them_publishes_them(self):
+        """The control: with every handler built and the signaling node run,
+        all 29 manifests are published, each scope-declaring one beside its
+        grant."""
+        keypair = Keypair.generate()
+        peer = (
+            PeerBuilder().with_keypair(keypair).with_all_handlers()
+            .with_signaling_node_handler().build()
+        )
+        patterns = list_handler_names(peer.entity_tree)
+        for run in ("system/inbox", "system/network", "local/files", "system/signaling"):
+            assert run in patterns, run
+            assert peer._handler_is_installed(run), run
 
     def test_peer_handler_interfaces_retrievable(self):
         """Handler interface entities are retrievable by pattern."""
@@ -251,13 +268,13 @@ class TestPeerHandlerRegistration:
         prefix = peer.entity_tree.normalize_uri("system/handler/")
         uris = peer.entity_tree.list_prefix(prefix)
 
-        assert len(uris) == 29  # +system/signature (§6.2 `keep`, post-0.8.3.30 C item 3c)
+        assert len(uris) == 25  # the four unrun scope-declaring handlers are not published
         assert any("system/handler/system" in uri and "system/handler/system/" not in uri for uri in uris)
         assert any("system/handler/*" in uri for uri in uris)
         assert any("system/handler/system/protocol/connect" in uri for uri in uris)
         assert any("system/handler/system/tree" in uri for uri in uris)
         assert any("system/handler/system/continuation" in uri for uri in uris)
-        assert any("system/handler/system/inbox" in uri for uri in uris)
+        assert not any("system/handler/system/inbox" in uri for uri in uris)
         assert any("system/handler/system/revision" in uri for uri in uris)
         assert any("system/handler/system/subscription" in uri for uri in uris)
         assert any("system/handler/system/query" in uri for uri in uris)

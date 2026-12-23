@@ -54,6 +54,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import Peer, PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity
+from tests.dial import accept_any_peer
 
 PORT = 19094
 
@@ -128,7 +129,7 @@ async def test_a_handler_with_an_invalid_grant_answers_permission_denied(
     _corrupt_handler_grant(server_peer, "system/status")
 
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         response = await conn.execute(
             uri=f"entity://{server_peer.peer_id}/system/status",
@@ -175,7 +176,7 @@ async def test_an_absent_grant_is_not_a_refusal(server_peer: Peer) -> None:
     )
 
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         response = await conn.execute(
             uri=f"entity://{server_peer.peer_id}/system/status",
@@ -204,7 +205,7 @@ async def test_a_covered_caller_at_an_intact_handler_still_succeeds(
     in the tree.
     """
     keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
     try:
         response = await conn.execute(
             uri=f"entity://{server_peer.peer_id}/system/status",
@@ -235,8 +236,8 @@ async def test_an_uncovered_caller_is_still_capability_denied(
     """
     keypair = Keypair.generate()
     other = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", PORT, keypair)
-    other_conn = await Connection.connect("127.0.0.1", PORT, other)
+    conn = await Connection.connect("127.0.0.1", PORT, keypair, accept_identity=accept_any_peer)
+    other_conn = await Connection.connect("127.0.0.1", PORT, other, accept_identity=accept_any_peer)
     try:
         assert other_conn.capability is not None
         response = await conn.execute(

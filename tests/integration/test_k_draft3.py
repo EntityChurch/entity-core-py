@@ -37,6 +37,7 @@ from tests.integration.test_k_draft2 import (
     _port,
     _server,
 )
+from tests.dial import accept_any_peer
 
 
 async def _put(conn: Connection, server_peer_id: str, path: str = "app/x"):
@@ -92,7 +93,7 @@ class TestTheRecordComesAfterScope:
         server = _server(Keypair.generate())
         await server.start("127.0.0.1", 0)
         try:
-            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 h = _hash_of(conn.capability)
                 _mark(server, h)
@@ -121,7 +122,7 @@ class TestTheRecordComesAfterValidity:
         )
         await server.start("127.0.0.1", 0)
         try:
-            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+            conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate(), accept_identity=accept_any_peer)
             try:
                 now = int(time.time() * 1000)
                 live, live_chain = _child(conn, expires_at=now + 600_000)
@@ -220,7 +221,7 @@ class TestAPostRestartRootIsDistinct:
         first = _server(server_kp)
         await first.start("127.0.0.1", 0)
         try:
-            conn = await Connection.connect("127.0.0.1", _port(first), client_kp)
+            conn = await Connection.connect("127.0.0.1", _port(first), client_kp, accept_identity=accept_any_peer)
             old_root = _hash_of(conn.capability)
             child, chain = _child(conn, expires_at=int(time.time() * 1000) + 600_000)
             conn.close()
@@ -231,7 +232,7 @@ class TestAPostRestartRootIsDistinct:
         second.emit_pathway.emit("app/x", Entity(type="t/d", data={}), EmitContext.bootstrap())
         await second.start("127.0.0.1", 0)
         try:
-            conn = await Connection.connect("127.0.0.1", _port(second), client_kp)
+            conn = await Connection.connect("127.0.0.1", _port(second), client_kp, accept_identity=accept_any_peer)
             try:
                 assert _hash_of(conn.capability) != old_root, (
                     "the post-restart root reproduced the pre-restart bytes (F280)"

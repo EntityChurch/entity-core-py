@@ -209,6 +209,7 @@ def _make_env(fs_root: str):
     ext.initialize(ExtensionContext(keypair=kp, emit_pathway=pathway))
     os.makedirs(fs_root, exist_ok=True)
     prefix = "local/files/shared/"
+    ext.declare_own_state([])  # L-10: an in-memory peer keeps nothing on disk
     ext.add_root("shared", prefix=prefix, filesystem_root=fs_root)
     return SimpleNamespace(keypair=kp, pathway=pathway, handler_fn=ext.handler(), prefix=prefix)
 

@@ -1935,6 +1935,49 @@ def find_matching_grant(
 
     Returns:
         The matching grant dict, or None if no grant matches.
+
+    ⚠ **Under core `-P` this is the first PASSING entry, which is not always
+    the authorizing one.** A handler that reads `allowances` or `constraints`
+    selects from :func:`find_passing_grants` instead; this stays for a
+    handler that reads no terms (the first passing entry admits) and for the
+    refusal `-P` §1 gives when no entry admits: *"the answer the first passing
+    entry gives"*.
+    """
+    passing = find_passing_grants(
+        capability_data, operation, handler_pattern, local_peer_id, now,
+        declared_constraint_keys,
+        resource_targets=resource_targets, granter_peer_id=granter_peer_id,
+    )
+    return passing[0] if passing else None
+
+
+def find_passing_grants(
+    capability_data: dict[str, Any],
+    operation: str,
+    handler_pattern: str,
+    local_peer_id: str,
+    now: int | None = None,
+    declared_constraint_keys: frozenset[str] | None = None,
+    *,
+    resource_targets: list[str] | None = None,
+    granter_peer_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Every grant entry that PASSES for an operation on a handler, in order.
+
+    ⭐ **Core `-P` DRAFT 4 §1 (§5.2):** *"A grant grants what each of its
+    entries grants."* An entry *passes* when it passes every test of the check
+    that authorizes the access; it *admits* when it passes and its terms, as
+    the handler interprets them, admit everything the request asks for. The
+    authorizing entry is **the first that admits**, so a handler that reads
+    terms needs every passing entry, not the first — the first passing entry
+    may grant nothing for the access while a later one grants it (`-P` P-1),
+    and order may then decide nothing but which admitting entry authorizes.
+
+    This is the loop :func:`find_matching_grant` always ran, keeping every
+    entry instead of returning at the first (`-P` §4: *"the handler re-runs
+    the loop and keeps the passing ones"*), so the two cannot disagree about
+    what passes. The selection among them is the handler's: it alone knows
+    what its terms admit.
     """
     if now is None:
         now = int(time.time() * 1000)
@@ -1942,8 +1985,9 @@ def find_matching_grant(
     # Representability only — the scope step does not judge validity (rev 7
     # G-1; see the note at the first call site above).
     if (temporal_validity(capability_data, now)[1] or "").startswith("malformed:"):
-        return None
+        return []
 
+    passing: list[dict[str, Any]] = []
     # §3.6 / §5.2 `grant_readable` (0.8.3.24) — this answers *"which grant
     # authorized this"*, so it decides authority and takes the precondition
     # too. Returning an unreadable grant would hand a caller the narrowing
@@ -1974,9 +2018,9 @@ def find_matching_grant(
         ):
             continue
 
-        return grant
+        passing.append(grant)
 
-    return None
+    return passing
 
 
 def check_capability_refs(

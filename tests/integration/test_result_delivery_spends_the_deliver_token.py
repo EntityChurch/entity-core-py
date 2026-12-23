@@ -35,6 +35,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.dial import accept_any_peer
 
 #: Free on this host and in `tests/` when written (`ss -ltnp`, grep).
 A_PORT = 19641
@@ -84,7 +85,7 @@ async def pair():
         Entity(type="test/q2", data={"v": 1}),
         EmitContext.protocol(author=peer_a.peer_id),
     )
-    conn = await Connection.connect("127.0.0.1", A_PORT, b_kp)
+    conn = await Connection.connect("127.0.0.1", A_PORT, b_kp, accept_identity=accept_any_peer)
     try:
         yield peer_a, peer_b, b_kp, conn
     finally:

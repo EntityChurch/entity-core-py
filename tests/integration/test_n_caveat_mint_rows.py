@@ -56,6 +56,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import ecf_encode
+from tests.dial import accept_any_peer
 
 TOKEN = "system/capability/token"
 
@@ -104,7 +105,7 @@ class _Rig:
         await self.server.start("127.0.0.1", 0)
         self.port = self.server._server.sockets[0].getsockname()[1]
         self.client_kp = Keypair.generate()
-        self.conn = await Connection.connect("127.0.0.1", self.port, self.client_kp)
+        self.conn = await Connection.connect("127.0.0.1", self.port, self.client_kp, accept_identity=accept_any_peer)
         self.s_ident = _ident(self.server.keypair)
         self.c_ident = _ident(self.client_kp)
         self.others: list[Connection] = []
@@ -359,7 +360,7 @@ def _bound(rig: _Rig, path: str) -> bool:
 
 
 async def _connect_as(rig: _Rig, x: Keypair) -> Connection:
-    conn = await Connection.connect("127.0.0.1", rig.port, x)
+    conn = await Connection.connect("127.0.0.1", rig.port, x, accept_identity=accept_any_peer)
     rig.others.append(conn)
     return conn
 

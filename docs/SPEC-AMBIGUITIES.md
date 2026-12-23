@@ -31,6 +31,26 @@ deleting the thing.**
 
 ---
 
+## SA-PY-182 — QUERY 1.13: what a peer that keeps no content-store index answers a query naming `scope: "content_store"`
+
+**Status:** open. Found 2026-12-14 building the companion to core `-P` (QUERY 1.13), routed in py `-14-a` (to go, arch).
+
+**The text.** QUERY 1.13 §1.1: `scope` is *"`"tree"` (default) or `"content_store"`… Any other value: 400
+invalid_scope"*. §8: content-store index maintenance is MUST *"when the implementation supports `scope:
+"content_store"` queries"*. Nothing says what a peer that does not support them answers.
+
+**Why it matters.** py keeps no content-store index: its type index holds tree bindings only, so a content-store
+query here has never returned a pathless entity. Under 1.13 the query names the scope, so the caller now asks for
+something py cannot deliver, and py admits the ask (the entry's allowances admit it) and answers tree-bound results
+only. The caller cannot tell *"no pathless entity of that type exists"* from *"this peer does not look"*. The
+companion's rows `Q-P-4` and `Q-P-10` (*"pathless results returned"*) cannot be driven here at all.
+
+**What we do meanwhile.** Admission and refusal exactly as §1.2 states them; the results are the tree-bound ones.
+
+**Proposed edit.** One sentence in §5.4: *"A peer that does not support content-store queries answers a query naming
+`scope: "content_store"` `501 unsupported_scope`, after admission."* Or make content-store support a MUST and say so.
+py would adopt either; the first is a refusal a caller can act on.
+
 ## SA-PY-181 — `keep-both`'s `hex8`: the content hash's first four bytes, or its digest's
 
 **Status:** ruled, as py reads it. Found 2026-12-11 reviewing REVISION DRAFT 2 (G-10o-2), routed in py `-11-c`. Arch

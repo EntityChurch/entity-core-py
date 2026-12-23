@@ -67,6 +67,7 @@ from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.utils.ecf import ALG_ECFV1_SHA256, default_advertised_hash_formats
+from tests.dial import accept_any_peer
 from tests.session_helpers import declare_over_the_wire, open_channel
 
 RESPONDER_PORT = 19121
@@ -400,7 +401,7 @@ class TestTheInitiatorRefusesANonCanonicalResponsePeerId:
         try:
             with pytest.raises(ConnectError) as excinfo:
                 await Connection.connect(
-                    "127.0.0.1", ROGUE_PORT, Keypair.generate(),
+                    "127.0.0.1", ROGUE_PORT, Keypair.generate(), accept_identity=accept_any_peer,
                 )
             # §4.7's ordered checks reach the form arm by way of the
             # derivation: an id whose digest length §1.5 does not admit does
@@ -438,7 +439,7 @@ class TestTheInitiatorRefusesANonCanonicalResponsePeerId:
             try:
                 await asyncio.wait_for(
                     Connection.connect(
-                        "127.0.0.1", ROGUE_PORT, Keypair.generate(),
+                        "127.0.0.1", ROGUE_PORT, Keypair.generate(), accept_identity=accept_any_peer,
                     ),
                     timeout=5,
                 )

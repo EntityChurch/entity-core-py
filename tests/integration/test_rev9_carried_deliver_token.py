@@ -30,6 +30,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity
+from tests.dial import accept_any_peer
 
 _PORT = 19371
 
@@ -66,7 +67,7 @@ async def test_a_carried_deliver_token_resolves_through_the_requests_view(peer):
     have nothing to do with the view.
     """
     subscriber = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", _PORT, subscriber)
+    conn = await Connection.connect("127.0.0.1", _PORT, subscriber, accept_identity=accept_any_peer)
     try:
         engine_identity = create_identity_entity(peer.keypair)
         inbox_uri = "system/inbox/rev9"  # bare path, as go's harness sends
@@ -176,7 +177,7 @@ async def test_a_presented_capability_without_its_granter_is_refused(peer):
 
     caller = Keypair.generate()
     foreign_granter = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", _PORT, caller)
+    conn = await Connection.connect("127.0.0.1", _PORT, caller, accept_identity=accept_any_peer)
     try:
         # A capability granted by a peer this one has never met, over a bare
         # peer-relative `*` — the pattern whose meaning IS the frame.

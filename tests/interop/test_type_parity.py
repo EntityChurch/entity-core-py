@@ -21,6 +21,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer.connection import Connection
 from entity_core.types import get_all_type_entities
 from entity_core.utils.ecf import hash_to_display
+from tests.dial import accept_any_peer
 
 # Peer connection settings (works with Go, Rust, or any implementation)
 PEER_HOST = os.environ.get("INTEROP_PEER_HOST", "127.0.0.1")
@@ -52,7 +53,7 @@ async def peer_connection():
         pytest.skip(peer_liveness.skip_reason_core_types(PEER_HOST, PEER_PORT))
 
     keypair = Keypair.generate()
-    conn = await Connection.connect(PEER_HOST, PEER_PORT, keypair)
+    conn = await Connection.connect(PEER_HOST, PEER_PORT, keypair, accept_identity=accept_any_peer)
     yield conn
     conn.close()
     await conn.wait_closed()

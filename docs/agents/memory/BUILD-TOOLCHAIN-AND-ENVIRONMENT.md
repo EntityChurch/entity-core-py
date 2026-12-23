@@ -10,6 +10,12 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⚠ **`ruff check --fix` OVER A DIRECTORY FIXES EVERY FILE IN IT, NOT THE ONES YOU TOUCHED.** *2026-12-14.
+  Enforcement point: `make lint-delta-native` names each file whose count moved; `git diff --stat` shows the rest.* A
+  `--select I001,F401 --fix tests/`, run to sort the import a mechanical rewrite had added to 86 files, rewrote 191:
+  pre-existing unsorted blocks and unused imports in files nobody had touched. Pass the file list, and only the files
+  whose count your change moved (`git show HEAD:<f> | ruff check --stdin-filename <f> -` is the before).
+
 - ⚠ **PARALLEL AGENT SUITES COLLIDE ON FIXED TEST PORTS. READ `Errno 98` AS THE HOST, AND RE-RUN THE FILE ALONE.**
   *2026-12-09, nine worktree agents. Enforcement point: none; `make test` runs serially and is unaffected. The fix
   is ephemeral ports (`19101` and `19411` are each claimed by several files under `tests/integration/`).* Every agent

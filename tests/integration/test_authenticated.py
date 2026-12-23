@@ -12,6 +12,7 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.dial import accept_any_peer
 
 
 @pytest.fixture
@@ -31,7 +32,7 @@ async def test_capability_grant_received(server_peer: Peer):
     """Client receives capability grant after connection."""
     client_keypair = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", 19002, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19002, client_keypair, accept_identity=accept_any_peer)
 
     try:
         # Should have received a capability (stored as dict to preserve content_hash)
@@ -92,7 +93,7 @@ async def test_the_connection_cap_has_no_expiry_without_a_policy_entry(
     it assert"* but *"has this been settled."*
     """
     client_keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19002, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19002, client_keypair, accept_identity=accept_any_peer)
     try:
         assert conn.capability is not None
         data = conn.capability["data"]
@@ -112,7 +113,7 @@ async def test_authenticated_execute(server_peer: Peer):
     """Authenticated EXECUTE succeeds."""
     client_keypair = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", 19002, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19002, client_keypair, accept_identity=accept_any_peer)
 
     try:
         # Send authenticated request
@@ -135,7 +136,7 @@ async def test_unauthenticated_request_fails(server_peer: Peer):
     """Unauthenticated request fails - auth is always required."""
     client_keypair = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", 19002, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19002, client_keypair, accept_identity=accept_any_peer)
 
     try:
         # Send unauthenticated request - should fail
@@ -164,7 +165,7 @@ async def test_storage_write_read(server_peer: Peer):
     """Authenticated write and read work correctly."""
     client_keypair = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", 19002, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19002, client_keypair, accept_identity=accept_any_peer)
 
     try:
         # Write entity

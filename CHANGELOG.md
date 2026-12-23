@@ -54,13 +54,45 @@ authority follows its road, never its bytes, and a memo never crosses an authori
 *a resume is judged before it consumes, keeps its chain and mints its delivery token* with its Amendment 1, **`EXTENSION-CONTENT` v3.9** (the
 drafts *the blob carries its chunk sizes* DRAFT 2, *one chunker for all content* DRAFT 1 with Amendment 1, and *a chunk
 size is the sender's claim*), the `EXTENSION-TREE` draft *a trie key is routed by its own bytes*, `local/files:get-request`
-from the `DOMAIN-LOCAL-FILES` v1.6 draft, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree
-read, and the `EXTENSION-REVISION` draft *following is fetch, going in is merge, and two peers merging one pair of
-heads make one version* DRAFT 2 with Amendments 1 to 7 (R-3, R-4, R-7, R-8), the kept-version draft's §3r.1, and the
-binding-admission draft's Amendments 11 to 13 (*a proof ends with its record, whoever ends it*). Wire identifier
-`entity-core/1.0`._
+from the `DOMAIN-LOCAL-FILES` v1.6 draft with its §11c (*a root never reaches the peer's own state*), and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree
+read, the binding-admission draft's Amendments 11 to 13 (*a proof ends with its record, whoever ends it*), and core
+**`-P`** DRAFT 4 with Amendment 1 (*a grant grants what each of its entries grants*) with its companion DRAFT 3 with
+Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTITUTE` 1.6). **`EXTENSION-REVISION` 3.18,
+`EXTENSION-TREE` 4.20 and `EXTENSION-CONTENT` 3.10** as folded. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
+
+- **A grant grants what each of its entries grants.** Where several entries of one capability cover an access, the
+  one that applies is the first whose terms admit what the request asks for, not the first that covers it. An entry
+  that grants less no longer hides a later one that grants the access; an earlier entry meant to cap a later one no
+  longer does — write the cap on the entry it caps. Applies to queries, evaluations and substitute consults.
+- **A query names its scope.** `scope: "content_store"` on the query expression asks for content-store results;
+  a query naming no scope is a tree query, whatever the grant carries. A content-store query is admitted only by an
+  entry carrying `allowances.scope: "content_store"` **and** `allowances.content_store_types`; `type_scope` alone no
+  longer admits it. The refusal is `403 content_store_requires_types` (it was `content_store_requires_type_scope`),
+  `403 scope_not_authorized` without the scope allowance, and `400 invalid_scope` for any other value. A
+  `max_results` above 10,000 answers 10,000, and a named glob `type_filter` that `type_scope` excludes in part is
+  refused rather than filtered. `count` ignores `max_results`. The open-access grant's query entry carries
+  `content_store_types: {include: ["*"]}`.
+- **An evaluation names the content-store tier.** `eval` and `install` resolve a hash with no path hint from the
+  content store only when the request names `content_store_access: true`, and are refused `403` when no grant entry
+  carries that allowance; the entry's allowance alone no longer does it. An installation records the ask, and each
+  re-evaluation follows it. An evaluation may name `max_depth`. A `system/compute` limit above this peer's default now
+  reads as the default.
+- **REVISION 3.18.** A `merge`, `cherry-pick` or `revert` whose head moved after it was read answers `200` with
+  `status: "stale_local_head_retry"` and no `version`, and applies nothing. A transcription leaves alone a path whose
+  live value is neither the target's nor the replaced head's, so an uncommitted edit is no longer overwritten. A
+  fast-forward over a merge of this peer's own head records this peer's conflicts there, and a later fast-forward
+  that rebinds a conflicted path settles it. `fetch` pages by the frame when no `depth` is named, serves a prefix that
+  has a history and no head, and omits `head` rather than sending `null`.
+- **`Connection.connect` refuses a dial that names no peer** and makes no discovery decision: pass `expected_peer_id`,
+  or `accept_identity` to decide on the identity that answered. It raises `ValueError` before dialing.
+- **`local/files` configures no root until the peer declares where its own state is**
+  (`LocalFilesExtension.declare_own_state`); the CLI declares `~/.entity`. No root then reaches that state, a link to
+  it included: every operation refuses it as a path outside the root, and a listing omits it. **Security:** a root
+  over a home directory served the peer's key.
+- **A peer no longer publishes a `system/signaling` manifest unless it runs the signaling node**, and a stored
+  handler that declares a grant scope and holds no grant is refused `403 permission_denied`, where it answered `501`.
 
 - **A merge has one base, and a shallow history is never merged on a guess** (FOLLOWING R-3, Amendments 2, 4 and 6).
   The base is the smallest-hash member of the most recent common ancestors held, the same whichever head is local; it

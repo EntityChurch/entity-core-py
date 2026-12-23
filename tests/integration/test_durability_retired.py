@@ -34,6 +34,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.types.definitions import get_all_type_entities
+from tests.dial import accept_any_peer
 
 PORT = 19537
 
@@ -122,7 +123,7 @@ def test_no_durability_type_is_published() -> None:
 
 
 async def _poke(peer_id: str) -> ExecuteResponse:
-    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate())
+    conn = await Connection.connect("127.0.0.1", PORT, Keypair.generate(), accept_identity=accept_any_peer)
     try:
         return await conn.execute(
             uri=f"entity://{peer_id}/test/probe",

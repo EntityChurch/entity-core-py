@@ -18,6 +18,7 @@ from entity_core.protocol.first_frame import build_responder_first_frame
 from entity_core.protocol.framing import recv_envelope, send_envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.protocol.session_transport import SessionStream
+from tests.dial import accept_any_peer
 from tests.session_helpers import open_channel, open_established
 
 
@@ -37,7 +38,7 @@ async def test_python_to_python_connect(server_peer: Peer):
     """Two Python peers can complete connect via EXECUTE messages."""
     client_keypair = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", 19000, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19000, client_keypair, accept_identity=accept_any_peer)
 
     # Verify connection was established
     assert conn.session.local_peer_id == client_keypair.peer_id
@@ -96,7 +97,7 @@ async def test_capability_received_via_connect(server_peer: Peer):
     """Client receives capability via connect authenticate response."""
     client_keypair = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", 19000, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19000, client_keypair, accept_identity=accept_any_peer)
 
     try:
         # Should have received a capability from connect
@@ -133,7 +134,7 @@ async def test_connect_hello_on_an_established_session_is_501(
     """
     client_keypair = Keypair.generate()
 
-    conn = await Connection.connect("127.0.0.1", 19000, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19000, client_keypair, accept_identity=accept_any_peer)
 
     try:
         execute = Execute.create(
@@ -291,7 +292,7 @@ async def test_dialer_refusal_carries_the_remotes_code_not_just_prose():
     port = server.sockets[0].getsockname()[1]
     try:
         with pytest.raises(ConnectError) as exc:
-            await Connection.connect("127.0.0.1", port, Keypair.generate())
+            await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
         # The attributes a check can assert on...
         assert exc.value.code == "authentication_failed"
         assert exc.value.status == 401
@@ -516,7 +517,7 @@ async def test_malformed_request_path_rejected_400_not_dropped(server_peer: Peer
     capability_denied`` and never reach the path validator, so the 400 this
     test exists to pin would go unmeasured."""
     client_keypair = Keypair.generate()
-    conn = await Connection.connect("127.0.0.1", 19000, client_keypair)
+    conn = await Connection.connect("127.0.0.1", 19000, client_keypair, accept_identity=accept_any_peer)
     try:
         for bad_uri in ("../secret", "*/local/files/x"):
             response = await asyncio.wait_for(
@@ -586,3 +587,28 @@ async def test_invalid_message_type_responds_400_and_keeps_socket(
         assert after.root.get("type") == ExecuteResponse.TYPE
     finally:
         await session.aclose()
+
+
+@pytest.mark.asyncio
+async def test_a_dial_that_names_no_peer_and_decides_nothing_is_refused():
+    """Core §4.7, go ``-13-e`` §2 item 1: a dial names its peer
+    (``expected_peer_id``) or makes a discovery dial's decision
+    (``accept_identity``). With neither it is refused **before anything is
+    dialed** — a closed port shows it: the refusal is ``ValueError``, not
+    the ``ConnectionRefusedError`` a dial would meet.
+
+    Mutation-red: move the check below ``open_connection`` and this raises
+    ``ConnectionRefusedError``."""
+    import socket
+
+    from entity_core.crypto.identity import Keypair
+    from entity_core.peer.connection import Connection
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed = s.getsockname()[1]
+    with pytest.raises(ValueError, match="names|expected_peer_id"):
+        await Connection.connect("127.0.0.1", closed, Keypair.generate())
+    with pytest.raises(OSError):
+        await Connection.connect("127.0.0.1", closed, Keypair.generate(),
+                                 accept_identity=lambda _p: True)

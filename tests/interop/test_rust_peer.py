@@ -15,6 +15,7 @@ from entity_core.peer.connection import Connection
 from tests.interop import peer_liveness
 from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import Execute, ExecuteResponse
+from tests.dial import accept_any_peer
 
 
 # Port can be overridden via environment variable
@@ -57,7 +58,7 @@ async def test_connect_to_rust_peer(rust_peer_available, framework_admin_keypair
         "127.0.0.1",
         PEER_PORT,
         framework_admin_keypair,
-        wait_for_capability=True,
+        wait_for_capability=True, accept_identity=accept_any_peer,
     )
 
     try:
@@ -86,7 +87,7 @@ async def test_execute_system_status(rust_peer_available, framework_admin_keypai
         "127.0.0.1",
         PEER_PORT,
         framework_admin_keypair,
-        wait_for_capability=True,
+        wait_for_capability=True, accept_identity=accept_any_peer,
     )
 
     try:
@@ -118,7 +119,7 @@ async def test_authenticated_execute(rust_peer_available, framework_admin_keypai
         "127.0.0.1",
         PEER_PORT,
         framework_admin_keypair,
-        wait_for_capability=True,
+        wait_for_capability=True, accept_identity=accept_any_peer,
     )
 
     try:
