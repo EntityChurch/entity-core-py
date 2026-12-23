@@ -1239,7 +1239,9 @@ def _remote_execute_result(response: Any) -> ExecuteResult:
         error = body.get("message", body.get("error", ""))
         raw_code = body.get("code")
         code = raw_code if isinstance(raw_code, str) else None
-    return ExecuteResult(status=response.status, result=result, code=code, error=error)
+    return ExecuteResult(
+        status=response.status, result=result, code=code, error=error, remote=True,
+    )
 
 
 def _connect_member_refusal(
@@ -10167,6 +10169,7 @@ class Peer:
             origin=DispatchOrigin.REQUEST,
             emit_pathway=self.emit_pathway,
             bounds=bounds,
+            received_bounds=dict(bounds_data) if isinstance(bounds_data, dict) else None,
             chain_id=chain_id,
             parent_chain_id=parent_chain_id,
             request_id=request_id,  # CONTINUATION v1.14: marker step_index source
@@ -11318,6 +11321,8 @@ class Peer:
         # same bounds (`_handle_execute`), so the in-process refusal is the
         # same `(status, code)` pair — §3.3 dispatch-surface equivalence. It
         # carried none, and `resume` forwards this refusal to a remote resumer.
+        # `-D` Am. 5 §10.3: what this dispatch received, before the decrement.
+        received_bounds = bounds.to_dict() if bounds is not None else None
         if bounds is not None:
             bounds = bounds.copy()  # Don't mutate caller's bounds
             if bounds.ttl_exhausted:
@@ -11458,6 +11463,7 @@ class Peer:
             origin=origin,
             emit_pathway=self.emit_pathway,
             bounds=bounds,
+            received_bounds=received_bounds,
             chain_id=chain_id,
             parent_chain_id=bounds.parent_chain_id if bounds else None,
             resource_targets=resource_targets,

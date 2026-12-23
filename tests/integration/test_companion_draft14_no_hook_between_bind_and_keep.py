@@ -120,8 +120,6 @@ NOT_READERS_OF_A_BOUND_STATEMENT = {
         "not a statement `keep_arriving_signatures` keeps for — the keeper "
         "selects `system/attestation` entities only — so there is no window "
         "in which this hook sees an exclusion whose signatures are pending.",
-    "role/definition-cascade":
-        "type-scoped to a role-definition entity, same reasoning.",
     "quorum/cache-invalidation":
         "⭐ **The entry worth reading, because this hook DOES fire on a merged "
         "`quorum-update` and is admissible anyway.** It invalidates the "

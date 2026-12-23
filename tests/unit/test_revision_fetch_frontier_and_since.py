@@ -197,5 +197,135 @@ class TestPullDrivesTheFrontier:
             "system/revision", "pull",
             {"data": {"prefix": "", "remote": REMOTE_PEER, "depth": 2}}, ctx,
         )
-        assert (r["status"], r["result"]["data"]["code"]) == (502, "incomplete_fetch"), r
+        assert (r["status"], r["result"]["data"]["code"]) == (502, "incomplete_walk"), r
         assert len(sent) == 2, "the second page added nothing and ended the pull"
+
+
+def _wire_follower(hist: History, *, refuse_op: str | None = None, withhold: bool = False):
+    """A follower whose outbound dispatch answers as the wire does: the
+    remote's answer is marked ``remote=True`` and carries its code
+    (``peer._remote_execute_result``)."""
+    emit = EmitPathway(ContentStore(), EntityTree("follower"))
+    ctx = _ctx(emit, "follower")
+    sent: list[tuple[str, dict]] = []
+
+    async def dispatcher(uri, op, params, cap, bounds, cid, rt=None, **kw):
+        data = dict((params or {}).get("data") or {})
+        sent.append((op, data))
+        if op == refuse_op:
+            return ExecuteResult(
+                status=403, code="capability_denied", remote=True,
+                result={"type": "system/protocol/error",
+                        "data": {"code": "capability_denied", "message": "not you"}},
+            )
+        resp = await revision_handler("system/revision", op, {**params, "data": data}, hist.ctx)
+        result = resp.get("result")
+        if withhold and op == "fetch-entities":
+            result = {"type": "system/envelope", "data": {
+                "root": {"type": "system/revision/fetch-entities-result",
+                         "data": {"missing": data.get("hashes") or []}},
+                "included": {},
+            }}
+        return ExecuteResult(status=resp["status"], result=result, remote=True)
+
+    ctx._execute_dispatcher = dispatcher
+    return ctx, sent
+
+
+def _bound_under(ctx: HandlerContext, prefix: str) -> list[str]:
+    tree = ctx.emit_pathway.entity_tree
+    return tree.list_prefix(tree.normalize_uri(prefix))
+
+
+class TestH14APullSaysWhichPartyFailed:
+    """kept-version H-14 (§3k.1): `REV-PULL-REFUSED` and `REV-PULL-WITHHELD`,
+    in process (py has no two-peer harness for them on the wire yet)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("op", ["fetch", "fetch-entities"])
+    async def test_rev_pull_refused_names_the_remotes_answer(self, op):
+        hist = History()
+        ctx, _sent = _wire_follower(hist, refuse_op=op)
+        r = await revision_handler(
+            "system/revision", "pull", {"data": {"prefix": "", "remote": REMOTE_PEER}}, ctx,
+        )
+        data = r["result"]["data"]
+        assert (r["status"], data["code"]) == (502, "remote_refused"), r
+        assert (data["remote_status"], data["remote_code"]) == (403, "capability_denied"), data
+        assert "not you" not in data["message"], "the remote's message is not carried"
+        assert _bound_under(ctx, "system/revision/") == [], "a refused pull binds nothing"
+
+    @pytest.mark.asyncio
+    async def test_rev_pull_withheld_is_incomplete_walk_with_its_cut_point(self):
+        hist = History()
+        ctx, _sent = _wire_follower(hist, withhold=True)
+        r = await revision_handler(
+            "system/revision", "pull", {"data": {"prefix": "", "remote": REMOTE_PEER}}, ctx,
+        )
+        data = r["result"]["data"]
+        assert (r["status"], data["code"]) == (502, "incomplete_walk"), r
+        assert isinstance(data.get("missing_hash"), bytes), data
+        assert "declared_by" in data, data
+        assert _bound_under(ctx, "system/revision/") == [], "a withheld pull binds nothing"
+
+    @pytest.mark.asyncio
+    async def test_control_the_remote_serving_everything_merges(self):
+        hist = History()
+        ctx, _sent = _wire_follower(hist)
+        r = await revision_handler(
+            "system/revision", "pull", {"data": {"prefix": "", "remote": REMOTE_PEER}}, ctx,
+        )
+        assert r["status"] == 200, r
+
+
+class TestH15APullStartsFromItsPointer:
+    """kept-version H-15 (§3k.2)."""
+
+    @pytest.mark.asyncio
+    async def test_a_second_pull_passes_its_remote_pointer_as_since(self):
+        hist = History()
+        ctx, sent = _wire_follower(hist)
+        for _ in range(2):
+            r = await revision_handler(
+                "system/revision", "pull", {"data": {"prefix": "", "remote": REMOTE_PEER}}, ctx,
+            )
+            assert r["status"] == 200, r
+        fetches = [d for op, d in sent if op == "fetch"]
+        assert "since" not in fetches[0], "the first pull holds no pointer"
+        assert fetches[-1].get("since") == hist.h, (
+            "the second pull walked the whole history again instead of starting "
+            "from the head it last took"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_callers_since_wins(self):
+        hist = History()
+        ctx, sent = _wire_follower(hist)
+        await revision_handler(
+            "system/revision", "pull", {"data": {"prefix": "", "remote": REMOTE_PEER}}, ctx,
+        )
+        await revision_handler(
+            "system/revision", "pull",
+            {"data": {"prefix": "", "remote": REMOTE_PEER, "since": hist.s}}, ctx,
+        )
+        assert [d for op, d in sent if op == "fetch"][-1]["since"] == hist.s
+
+    @pytest.mark.asyncio
+    async def test_an_unheld_since_walks_as_absent(self):
+        hist = History()
+        unheld = _page(await hist.fetch(since=UNHELD))
+        whole = _page(await hist.fetch())
+        assert set(unheld["versions"]) == set(whole["versions"]), unheld
+        assert unheld["has_more"] is whole["has_more"]
+
+    @pytest.mark.asyncio
+    async def test_a_since_held_outside_this_history_walks_as_absent(self):
+        """Held in the store but not a version of this prefix's history: the
+        remote cannot place it, and its ancestors are not *behind* anything
+        here."""
+        hist = History()
+        other = hist.emit.content_store.put(Entity(type=VERSION_ENTRY_TYPE, data={
+            "root": None, "parents": sorted_parents([hist.v0]), "message": "elsewhere", "timestamp": 99,
+        }))
+        page = _page(await hist.fetch(since=other))
+        assert hist.v0 in page["versions"], "v0 was treated as behind a since this history does not hold"

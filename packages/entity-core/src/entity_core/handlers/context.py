@@ -135,6 +135,13 @@ class ExecuteResult:
     envelope_included: dict[bytes, dict[str, Any]] | None = None
     error: str | None = None
     code: str | None = None
+    #: The remote peer's own answer, received on the wire — set only where a
+    #: response frame becomes a result (``peer._remote_execute_result``).
+    #: ``False`` is this peer's: its transport, its handshake, its own gate.
+    #: A caller that reports which party failed needs the difference
+    #: (kept-version H-14: a remote's `403` is `remote_refused`, this peer's
+    #: own is itself).
+    remote: bool = False
 
     @property
     def ok(self) -> bool:
@@ -401,6 +408,11 @@ class HandlerContext:
     #: resolves it to the own grant — which is `serve_bound`'s own default,
     #: not a permissive fallback.
     serve_bound_grants: list[dict[str, Any]] | None = None
+    #: The request's `bounds` member exactly as it arrived — before this peer
+    #: filled a default or decremented `ttl` (core §5.9) — or ``None`` when it
+    #: carried none. Read by `system/validate/record` (core `-D` Am. 5 §10.3)
+    #: and by nothing that decides: ``bounds`` is what this peer enforces.
+    received_bounds: dict[str, Any] | None = None
     #: Another handler's §6.3 serve bound, as dispatch would compute it for
     #: that handler (`max_scope`, else its validated own grant), or ``None``
     #: when it cannot be read. Injected by the dispatcher. ``POST-0.8.3.31-A``

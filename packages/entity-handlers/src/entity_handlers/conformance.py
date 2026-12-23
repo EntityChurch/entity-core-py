@@ -43,6 +43,8 @@ from entity_handlers.manifest import build_handler_manifest
 # Spec patterns (GUIDE-CONFORMANCE §7a.1).
 ECHO_HANDLER_PATTERN = "system/validate/echo"
 DISPATCH_OUTBOUND_HANDLER_PATTERN = "system/validate/dispatch-outbound"
+#: The suite's third test handler (core `-D` Am. 5 §10.3).
+RECORD_HANDLER_PATTERN = "system/validate/record"
 
 
 def dispatch_outbound_narrow_grant() -> list[Grant]:
@@ -146,6 +148,53 @@ class EchoHandler:
         # (§7a.1) — no ECF decode/re-encode that could perturb map-key
         # ordering or tag canonicalization.
         return {"status": 200, "result": params}
+
+
+class RecordHandler:
+    """``system/validate/record`` — the suite's test surface (core `-D` Am. 5
+    §10.3): operation ``record`` answers ``200`` with ``{bounds: <the received
+    EXECUTE's bounds member>}``, exactly as received — each member present only
+    if it was present on arrival, nothing filled, defaulted or decremented
+    before the handler reads it. This peer decrements ``ttl`` at ingress (core
+    §5.9), so it reports :attr:`HandlerContext.received_bounds`, the value
+    before that, never ``ctx.bounds``. An EXECUTE with no ``bounds`` answers
+    ``{}`` (go's ``RecordHandler``). RESUME-BOUNDS-2's target: a relay could
+    fill an absent ``ttl``; this cannot. Off by default, as the other two are.
+    """
+
+    @property
+    def name(self) -> str:
+        return "validate/record"
+
+    def manifest(self) -> Entity:
+        return build_handler_manifest(
+            name="validate/record",
+            pattern=RECORD_HANDLER_PATTERN,
+            operations={
+                "record": {
+                    "input_type": "primitive/any",
+                    "output_type": "primitive/any",
+                },
+            },
+        )
+
+    async def __call__(
+        self,
+        path: str,
+        operation: str,
+        params: dict[str, Any],
+        ctx: HandlerContext,
+    ) -> dict[str, Any]:
+        if operation != "record":
+            return _error(
+                501, "unsupported_operation",
+                f"system/validate/record: operation {operation!r} not supported",
+            )
+        received = getattr(ctx, "received_bounds", None)
+        data: dict[str, Any] = {}
+        if received is not None:
+            data["bounds"] = dict(received)
+        return {"status": 200, "result": {"type": "primitive/any", "data": data}}
 
 
 class DispatchOutboundHandler:

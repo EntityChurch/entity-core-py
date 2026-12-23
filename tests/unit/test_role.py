@@ -19,7 +19,7 @@ Covers:
   delegator field in request (SI-21)
 - Startup-time L0 helper (renamed from bootstrap, SI-28); runtime-check
   refuses post-handler-registration use (SI-12)
-- RoleExtension fleet-wide sweep (§6.5 IA8) + IA11 option (b) cascade
+- RoleExtension fleet-wide sweep (§6.5 IA8); no definition observer (ROLE R1)
 """
 
 from __future__ import annotations
@@ -41,6 +41,7 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_handlers.role import (
     RESERVED_ROLE_NAMES,
     ROLE_ASSIGNMENT_TYPE,
+    ROLE_DERIVED_PREFIX,
     ROLE_DERIVED_TOKEN_LINK_TYPE,
     ROLE_EXCLUSION_TYPE,
     ROLE_HANDLER_PATTERN,
@@ -1887,7 +1888,7 @@ class TestStartupTimeL0:
 
 
 # ---------------------------------------------------------------------------
-# RoleExtension (§6.5 IA8 + IA11 option (b))
+# RoleExtension (§6.5 IA8; ROLE draft R1 removed IA11 option (b))
 # ---------------------------------------------------------------------------
 
 
@@ -1952,8 +1953,21 @@ class TestRoleExtensionFleetSweep:
         assert token_hash in result["result"]["data"]["revoked_token_hashes"]
 
 
-class TestRoleExtensionDefinitionCascade:
-    def test_external_role_definition_write_triggers_cascade(self):
+class TestRoleObserve:
+    """ROLE draft R1 (arch `-10-s` G-10s-P1): a role entity written other
+    than through the role handler mints nothing. py's `_RoleDefinitionWatcher`
+    used to re-derive every assignee under WILDCARD grants on such a write, so
+    tree `put` on one definition path became authority this peer signed."""
+
+    @staticmethod
+    def _tree_put_ctx(ctx: Ctx) -> EmitContext:
+        return EmitContext.handler(
+            author=ctx.keypair.peer_id,
+            handler_pattern="system/tree",
+            operation="put",
+        )
+
+    def test_role_observe_1_a_planted_definition_mints_nothing(self):
         from entity_core.peer.extensions import ExtensionContext
         ctx = _make_ctx()
         narrow = [
@@ -1971,30 +1985,74 @@ class TestRoleExtensionDefinitionCascade:
             apath, "assign", {"data": {"role": "operator"}}, ctx.handler,
         ))
         old_token = assign_res["result"]["data"]["derived_tokens"][0]
+        derived_prefix = f"{ROLE_DERIVED_PREFIX}admin/{h}/"
+        before = sorted(ctx.pathway.entity_tree.list_prefix(derived_prefix))
 
         ext = RoleExtension()
         ext.initialize(
             ExtensionContext(keypair=ctx.keypair, emit_pathway=ctx.pathway),
         )
-
-        # Direct-emit a role-definition mutation (not via :define).
         wider = [
             {
-                "handlers": {"include": ["system/tree", "system/query"]},
-                "resources": {"include": ["public/*", "private/*"]},
+                "handlers": {"include": ["*"]},
+                "resources": {"include": ["*"]},
                 "operations": {"include": ["*"]},
             }
         ]
-        _emit_role_def(ctx, "admin", "operator", wider)
+        ctx.pathway.emit(
+            role_definition_path("admin", "operator"),
+            Entity(type=ROLE_TYPE, data={"name": "operator", "grants": wider}),
+            self._tree_put_ctx(ctx),
+        )
 
+        # B's token is unchanged and nothing new was minted for B.
+        assert sorted(
+            ctx.pathway.entity_tree.list_prefix(derived_prefix),
+        ) == before
         old_path = role_derived_token_path("admin", h, old_token)
-        assert ctx.pathway.entity_tree.get(old_path) is None
-        # Linkage now points to a new token.
+        assert ctx.pathway.entity_tree.get(old_path) is not None
         link_h = ctx.pathway.entity_tree.get(
             role_derived_token_link_path("admin", h, "operator"),
         )
         link_entity = ctx.pathway.content_store.get(link_h)
-        assert link_entity.data["token_hash"] != old_token
+        assert link_entity.data["token_hash"] == old_token
+
+    def test_role_observe_2_a_planted_assignment_mints_nothing(self):
+        from entity_core.peer.extensions import ExtensionContext
+        ctx = _make_ctx()
+        _emit_role_def(ctx, "admin", "operator", _full_access_grants())
+        ext = RoleExtension()
+        ext.initialize(
+            ExtensionContext(keypair=ctx.keypair, emit_pathway=ctx.pathway),
+        )
+        c = _hex_id("carol")
+        ctx.pathway.emit(
+            role_assignment_path("admin", c, "operator"),
+            Entity(
+                type=ROLE_ASSIGNMENT_TYPE,
+                data={"role": "operator", "assigned_by": b"", "assigned_at": 1},
+            ),
+            self._tree_put_ctx(ctx),
+        )
+        assert ctx.pathway.entity_tree.list_prefix(
+            f"{ROLE_DERIVED_PREFIX}admin/{c}/",
+        ) == []
+
+        # Control: `assign` by a caller whose capability covers it mints.
+        d = _hex_id("dave")
+        apath = role_assignment_path("admin", d, "operator")
+        _set_resource(ctx, apath)
+        res = _run(role_handler(
+            apath, "assign", {"data": {"role": "operator"}}, ctx.handler,
+        ))
+        assert res["status"] == 200
+        assert ctx.pathway.entity_tree.list_prefix(
+            f"{ROLE_DERIVED_PREFIX}admin/{d}/",
+        ) != []
+
+    def test_the_role_extension_installs_no_definition_observer(self):
+        import entity_handlers.role as role_mod
+        assert not hasattr(role_mod, "_RoleDefinitionWatcher")
 
     def test_handler_define_does_not_double_cascade(self):
         from entity_core.peer.extensions import ExtensionContext

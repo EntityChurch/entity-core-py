@@ -209,6 +209,16 @@ class LocalFilesExtension(Extension):
             if entity is None or entity.type != TYPE_ROOT_CONFIG:
                 continue
             name = tail
+            # LF-2: a root the handler's grant does not cover is not mounted
+            # — at restart as at `add_root`.
+            from entity_handlers.local_files.config import root_prefix_uncovered
+
+            uncovered = root_prefix_uncovered(
+                str(entity.data.get("prefix", "")), emit.entity_tree.local_peer_id,
+            )
+            if uncovered is not None:
+                logger.warning("local/files: root %s: %s", name, uncovered)
+                continue
             try:
                 self.roots[name] = RootMapping(
                     name=name,

@@ -234,17 +234,44 @@ class TestReDerive:
 
 
 class TestDefineCascade:
-    def test_under_a_denying_chain_the_definition_is_written_and_assignees_keep_t_old(
+    def test_under_a_denying_chain_define_is_refused_and_writes_nothing(
         self,
     ) -> None:
+        """ROLE draft R3: a denial read from the definer's chain refuses the
+        whole `define` before its first write. This row used to pin the
+        other reading — definition written, every assignee skipped, `200`."""
         rig = _Rig()
         rig.define_raw("member")
+        def_uri = rig.pathway.entity_tree.normalize_uri("system/role/ctx/member")
+        before = rig.pathway.entity_tree.get(def_uri)
         t_old = _minted(rig.assign("bob"))
         rig.present(delegation_caveats={"no_delegation": True})
         result = rig.define()
-        assert result["status"] == 200, result
-        assert result["result"]["data"]["re_derived_count"] == 0
-        assert rig.bound("bob", t_old), "T_old was revoked with no T_new to replace it"
+        assert (result["status"], result["result"]["data"]["code"]) == (
+            403, "capability_denied",
+        ), result
+        assert rig.pathway.entity_tree.get(def_uri) == before, "define wrote the definition"
+        assert rig.bound("bob", t_old)
+
+    def test_with_no_assignee_define_is_refused_all_the_same(self) -> None:
+        """R3 §3.2: the refusal turns on the request alone, so it does not
+        tell a caller who cannot read assignments whether there are any."""
+        rig = _Rig()
+        rig.present(delegation_caveats={"max_delegation_depth": 0})
+        result = rig.define()
+        assert (result["status"], result["result"]["data"]["code"]) == (
+            403, "capability_denied",
+        ), result
+
+    def test_a_zero_ttl_chain_refuses_define(self) -> None:
+        """Am. 1 §8.4: a chain whose least `max_delegation_ttl` is zero leaves
+        every mint an empty interval — a denial read from the caller's chain."""
+        rig = _Rig()
+        rig.present(delegation_caveats={"max_delegation_ttl": 0})
+        result = rig.define()
+        assert (result["status"], result["result"]["data"]["code"]) == (
+            403, "capability_expired",
+        ), result
 
     def test_the_cascade_carries_the_definers_depth(self) -> None:
         rig = _Rig()
@@ -264,6 +291,46 @@ class TestDefineCascade:
         assert [t.get("delegation_caveats") for t in tokens] == [
             {"max_delegation_depth": 1},
         ]
+
+
+class TestRoleChainDeny1:
+    """ROLE-CHAIN-DENY-1 (ROLE draft R3, §5): `re-derive` of a role with two
+    assignees, presenting a leaf that covers the role's grants and carries
+    `{max_delegation_depth: 0}` → `403 capability_denied`, and neither
+    assignee's token changes; the control presents no caveats."""
+
+    def test_refused_and_neither_token_changes(self) -> None:
+        rig = _Rig()
+        rig.define_raw("member")
+        bob = _minted(rig.assign("bob"))
+        carol = _minted(rig.assign("carol"))
+        rig.present(delegation_caveats={"max_delegation_depth": 0})
+        result = rig.re_derive()
+        assert (result["status"], result["result"]["data"]["code"]) == (
+            403, "capability_denied",
+        ), result
+        assert rig.bound("bob", bob) and rig.bound("carol", carol)
+
+    def test_control_no_caveats_re_derives_both(self) -> None:
+        rig = _Rig()
+        rig.define_raw("member")
+        _minted(rig.assign("bob"))
+        _minted(rig.assign("carol"))
+        rig.present()
+        result = rig.re_derive()
+        assert result["status"] == 200, result
+        assert result["result"]["data"]["re_derived_count"] == 2
+
+    def test_a_zero_ttl_chain_refuses_re_derive(self) -> None:
+        rig = _Rig()
+        rig.define_raw("member")
+        bob = _minted(rig.assign("bob"))
+        rig.present(delegation_caveats={"max_delegation_ttl": 0})
+        result = rig.re_derive()
+        assert (result["status"], result["result"]["data"]["code"]) == (
+            403, "capability_expired",
+        ), result
+        assert rig.bound("bob", bob)
 
 
 # ---------------------------------------------------------------------------
@@ -314,3 +381,52 @@ class TestRoleTtl:
         rig.define_raw("member", metadata={"ttl": -_TTL})
         token = rig.token(_minted(rig.assign("bob")))
         assert "expires_at" not in token, token.get("expires_at")
+
+
+class TestCaveatMint11:
+    """CAVEAT-MINT-11 (ROLE draft R2, §5.6 step 5a), in process — B's
+    `delegate` is not authored on the wire here (Am. 1 §8.4 names that mode).
+    B's role capability carries `max_delegation_depth: 0` because the assigner
+    presented a leaf with `{max_delegation_depth: 1}`; B's `delegate` of that
+    role to C is `403 capability_denied` and nothing is written at C's path."""
+
+    @staticmethod
+    def _self_hex(rig: _Rig) -> str:
+        from entity_core.protocol.auth import create_identity_entity
+
+        return create_identity_entity(rig.ctx.keypair).compute_hash().hex()
+
+    def _delegate(self, rig: _Rig) -> dict[str, Any]:
+        path = role_assignment_path("ctx", self._self_hex(rig), "member")
+        return rig.call(path, "delegate", {
+            "delegate": _hex("carol"), "scope": _ALL, "role": "member",
+        })
+
+    def _assign_self(self, rig: _Rig) -> None:
+        path = role_assignment_path("ctx", self._self_hex(rig), "member")
+        assert rig.call(path, "assign", {"role": "member"})["status"] == 200
+
+    def _nothing_at_c(self, rig: _Rig) -> bool:
+        tree = rig.pathway.entity_tree
+        return tree.list_prefix(tree.normalize_uri(
+            f"system/capability/grants/role-derived/ctx/{_hex('carol')}/",
+        )) == []
+
+    def test_a_depth_the_chain_spent_refuses_at_issue(self) -> None:
+        rig = _Rig()
+        rig.define_raw("member")
+        rig.present(delegation_caveats={"max_delegation_depth": 1})
+        self._assign_self(rig)
+        rig.present()
+        result = self._delegate(rig)
+        assert _code(result) == (403, "capability_denied"), result
+        assert self._nothing_at_c(rig)
+
+    def test_control_an_assignment_with_no_caveats_delegates(self) -> None:
+        rig = _Rig()
+        rig.define_raw("member")
+        rig.present()
+        self._assign_self(rig)
+        result = self._delegate(rig)
+        assert result["status"] == 200, result
+        assert not self._nothing_at_c(rig)

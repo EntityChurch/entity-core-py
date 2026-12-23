@@ -59,6 +59,31 @@ read. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
 
+- **Security: a record a validating operation did not write runs nothing.** A continuation, a compute subgraph
+  record, a REVISION `applying` record or an IDENTITY peer configuration bound by a plain `tree:put`, or arriving by
+  sync, no longer advances, re-evaluates, completes an apply, mints or anchors recognition. Write them through
+  `install`, the apply, `configure` (or NETWORK's `maintain-peer`); a record planted over one of them disarms it.
+- **Security: a ROLE definition or assignment written by `tree:put` mints nothing.** Call `re-derive` (or `assign`)
+  under a capability that covers it.
+- **ROLE `define` under a presented chain whose caveats deny the mint is `403 capability_denied` before the definition
+  is written**, with or without assignees; a chain whose `max_delegation_ttl` is zero is `403 capability_expired` at
+  `define`, `re-derive` and IDENTITY `configure`. ROLE `delegate` refuses at issue a child the chain could never use.
+- **An identity whose `key_type` is present but not a string is `401` as an author and `403 capability_denied` as a
+  granter**, not `400 unsupported_key_type`. **`deliver_token` of the wrong type is `400 invalid_request`**, ahead of the
+  signature.
+- **REVISION `pull` (and client-mode `fetch`) answers which party failed**: `502 remote_refused` with `remote_status`
+  and `remote_code`, the transport's own code, `503 service_unavailable` when no responder was reached, `502
+  protocol_error`, or `502 incomplete_walk` with `missing_hash` and `declared_by`. `remote_fetch_failed` and
+  `incomplete_fetch` are gone. A `pull` with no `since` starts from the head it last took from that remote.
+- **An entity-native handler's `compute/apply` under a supplied capability is ceilinged by its `max_scope`** when one is
+  declared, not by its own grant. Its `resource` scope name is `null` when the request carried none, and a
+  `system/protocol/resource-target` entity otherwise (it was a list).
+- **`validate` counts a member's `type_ref` as a level whatever it reaches**: a member 64 `extends` links above a
+  primitive is invalid.
+- **LOCAL-FILES does not mount a root whose prefix its grant does not cover** (`add_root` raises; restart skips it).
+- **`install` of a continuation with a `deliver_to` under a chain that denies the result token is `403
+  capability_denied`.**
+
 - **Security: only the dispatch the peer itself makes is the peer's own act.** A handler the peer started (a timer, a
   hook, startup work) is checked on every sub-dispatch under the capability it supplies, else its own grant; it ran
   with no check. A handler whose grant does not cover what it touches now gets `403 capability_denied`: widen that

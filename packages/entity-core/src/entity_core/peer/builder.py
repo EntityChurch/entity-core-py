@@ -967,11 +967,14 @@ class PeerBuilder:
     def with_conformance_handlers(self) -> PeerBuilder:
         """Register the GUIDE-CONFORMANCE §7a test handlers (OPT-IN).
 
-        Binds the two black-box conformance scaffolding handlers (§7a.1):
+        Binds the black-box conformance scaffolding handlers (§7a.1, and
+        core `-D` Am. 5 §10.3's third):
 
         * ``system/validate/echo``              — proves §6.13(a) dispatch
         * ``system/validate/dispatch-outbound`` — proves §6.13(b)/§6.11
           outbound-via-reentry
+        * ``system/validate/record``            — reports the ``bounds`` a
+          request carried, as received (RESUME-BOUNDS-2's target)
 
         These are conformance test fixtures, NOT core protocol and NOT an
         extension. They are OFF by default and intentionally **not** chained
@@ -1008,8 +1011,10 @@ class PeerBuilder:
         from entity_handlers import (
             DISPATCH_OUTBOUND_HANDLER_PATTERN,
             ECHO_HANDLER_PATTERN,
+            RECORD_HANDLER_PATTERN,
             DispatchOutboundHandler,
             EchoHandler,
+            RecordHandler,
             dispatch_outbound_narrow_grant,
         )
 
@@ -1040,6 +1045,14 @@ class PeerBuilder:
                 # now say so.
                 max_scope=dispatch_outbound_narrow_grant(),
                 internal_scope=dispatch_outbound_narrow_grant(),
+            )
+
+        # The suite's third test handler (core `-D` Am. 5 §10.3): it reads
+        # nothing and dispatches nothing, so it declares no grant.
+        if RECORD_HANDLER_PATTERN not in patterns:
+            self.with_handler(
+                RECORD_HANDLER_PATTERN, RecordHandler(),
+                priority=111, name="validate/record",
             )
 
         # ⚠ **The two DECLARED SEAMS registered here are GONE** (revision
@@ -1596,9 +1609,8 @@ class PeerBuilder:
         delegate.
 
         For the fleet-wide reactive sweep on tree-sync of exclusion
-        entities (§6.5 IA8) AND IA11 option (b) re-derive cascade on
-        out-of-handler role-definition mutation, also call
-        `with_role_extension()`. `with_all_handlers()` chains both.
+        entities (§6.5 IA8), also call `with_role_extension()`.
+        `with_all_handlers()` chains both.
 
         Returns:
             Self for method chaining.
@@ -1619,24 +1631,15 @@ class PeerBuilder:
         return self
 
     def with_role_extension(self) -> PeerBuilder:
-        """Register the role extension (EXTENSION-ROLE v1.5 — §6.5 IA8 +
-        IA11 option (b)).
+        """Register the role extension (EXTENSION-ROLE §6.5 IA8).
 
-        Two responsibilities:
-
-        1. Fleet-wide reactive sweep on tree-sync of exclusion entities
-           — when `system/role/{context}/excluded/{peer_id}` lands here
-           (locally OR via tree-sync), the role-derived caps this peer
-           holds for that (context, peer) are deleted. Local-only reach;
-           the exclusion entity is the trigger.
-
-        2. IA11 option (b) re-derive cascade on out-of-handler
-           role-definition mutation — when a `system/role` entity is
-           written by direct `tree:put` (or arrives via tree-sync), the
-           role's assignments are re-derived. The `system/role:define`
-           op cascades synchronously on its own; the hook
-           short-circuits when the change context attributes the write
-           to the role handler itself, avoiding double-cascade.
+        The fleet-wide reactive sweep on tree-sync of exclusion entities
+        — when `system/role/{context}/excluded/{peer_id}` lands here
+        (locally OR via tree-sync), the role-derived caps this peer holds
+        for that (context, peer) are deleted. Local-only reach; the
+        exclusion entity is the trigger. A definition or assignment
+        written other than through the role handler mints nothing
+        (ROLE draft R1): there is no definition observer.
 
         Idempotent.
 

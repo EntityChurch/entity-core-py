@@ -253,6 +253,26 @@ _declare(
            "than by a second entry.",
 )
 
+_declare(
+    "system/role", bound=[],
+    own=[
+        _g(["system/tree"], ["get", "put"],
+           ["system/role/*", "system/capability/grants/role-derived/*"]),
+        _g(["system/capability"], ["revoke"], ["system/capability/revocations/*"]),
+    ],
+    reason="ROLE draft R4 (§4.1's `internal_scope`, verbatim): its records, "
+           "the tokens it stores, and the markers of §5.5, §6.1 and §6.4.1 run "
+           "under this grant (core §6.8 row 2). ROLE only ever ADDS markers, "
+           "so it holds `revoke` over `revocations/*` and never tree `put` "
+           "there — `put` there is administration (core §6.2). No "
+           "`system/signature/*`: the signature it keeps is the peer's own "
+           "`keep` through the execution context (Am. 1 §8.3), and ROLE never "
+           "unbinds it. The serve bound is declared empty so it does not move "
+           "(go declared the same). ⚠ Data, not yet an enforcement point: "
+           "this seat's own-code writes are not checked against the "
+           "handler's grant (G-10c-R1, open).",
+)
+
 # --- the handlers that sub-dispatch, and therefore need authority -----------
 #
 # Each of these makes a dispatch of its own, so `ctx.handler_grant` is read as
@@ -449,7 +469,6 @@ for _pattern, _why in (
     # precisely §6.8 row 1, and row 1's ceiling is the serve bound. With none,
     # the ceiling is the empty own grant and every derived write refuses.
     # Companion item 45. See its entry.
-    ("system/role", "role derivation and the re-derive cascade write the tree directly; no sub-dispatch reads this grant."),
     ("system/attestation", "pure over the entity and signatures it is handed: it reaches no path of its own."),
     ("system/registry", "writes its own subtree directly."),
     ("system/discovery", "announce and browse act on its own subtree; it makes no sub-dispatch and serves no caller-named path under its own grant."),

@@ -239,7 +239,8 @@ def key_type_unverifiable(identity: Any) -> bool:
     unsupported_key_type` (§1.5)"* — a key type outside
     :data:`VERIFIABLE_KEY_TYPE_BYTES`, allocated or not. ``False`` for an
     identity whose key type is verifiable, and for one too malformed to name a
-    key type at all: that is a missing identity, not a key-type fact.
+    key type at all (no `key_type` member, or one that is not a string): that
+    is a missing identity, not a key-type fact.
     """
     from entity_core.crypto.identity import key_type_byte_from_entity_data
 
@@ -247,6 +248,13 @@ def key_type_unverifiable(identity: Any) -> bool:
         return False
     data = identity.get("data") if "data" in identity else identity
     if not isinstance(data, dict) or "key_type" not in data:
+        return False
+    # Core `-C` Am. 9 row 69: an identity that names no `key_type` STRING
+    # names no algorithm, so it is not refused for its key type. It verifies
+    # nothing — `401` as an `author`, `403 capability_denied` as a granter —
+    # and `400 unsupported_key_type` (*"I do not verify your algorithm"*) is
+    # kept for a string §1.5 lists or does not.
+    if not isinstance(data["key_type"], str):
         return False
     try:
         key_type_byte = key_type_byte_from_entity_data(data["key_type"])

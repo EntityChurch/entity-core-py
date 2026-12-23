@@ -30,6 +30,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from entity_core.capability.checking import matches_pattern
+from entity_core.storage.armed import ArmedRecords
 
 logger = logging.getLogger(__name__)
 
@@ -478,6 +479,9 @@ class EmitPathway:
         # presence: collection is implementation-defined, so a presence test
         # makes two conformant peers answer one `keep` `200` and `404`.
         self._retentions = Retentions()
+        # Which stored records a validating operation wrote (binding-admits
+        # Am. 7 §20.1, Am. 9 §22.1). See :mod:`entity_core.storage.armed`.
+        self._armed_records = ArmedRecords()
         self._subscriptions: list[_Subscription] = []
         self._internal_hooks: list[_InternalHookEntry] = []
         # Cascade depth: shared counter per SYSTEM-COMPOSITION §3.1
@@ -497,6 +501,11 @@ class EmitPathway:
     def retentions(self) -> Retentions:
         """The peer's declared retentions. See :mod:`entity_core.storage.retention`."""
         return self._retentions
+
+    @property
+    def armed_records(self) -> ArmedRecords:
+        """The records a validating operation wrote. See :mod:`entity_core.storage.armed`."""
+        return self._armed_records
 
     def is_held(self, content_hash: bytes) -> bool:
         """Is this entity **held** — core §6.2's sense, and only that one.

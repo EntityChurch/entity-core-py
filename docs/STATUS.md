@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-10 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-11 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -48,7 +48,21 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## The peer's own act ends at its own dispatch, a resume delivers only where it may, and a dial names its peer (2026-12-10, latest)
+## A record the peer did not write through its own operation runs nothing, and a role definition mints nothing (2026-12-11, latest)
+
+The next round's rulings for this peer, built ahead of their fold. Each change is listed with what a caller must do in
+`CHANGELOG.md` under `[Unreleased]`.
+
+- **Security: a role definition or assignment written directly into the tree no longer mints capabilities** for every
+  assignee. Only the role operations mint, each under its caller's capability.
+- **Security: a continuation, a compute installation record, an unfinished-apply record or the identity configuration
+  acts only if the operation that validates it wrote it.** One written directly into the tree, or arriving by sync,
+  runs, mints and anchors nothing.
+- A refused `define`, `delegate` or `configure` is refused before anything is written; a failed `pull` names which
+  party failed; a file root this peer's grant does not cover is not mounted; three answer codes moved to the rulings
+  (`deliver_token` typing, a non-string `key_type`, the validation depth).
+
+## The peer's own act ends at its own dispatch, a resume delivers only where it may, and a dial names its peer (2026-12-10)
 
 The rulings on the security batch's readings, built with the amendments that carry them: core `-C` Amendment 7, `-M`
 Amendment 2 and `-N` Amendment 1, and Amendment 1 of the COMPUTE and CONTINUATION drafts. Each change is listed with

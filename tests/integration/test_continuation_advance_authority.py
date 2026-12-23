@@ -32,7 +32,7 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_handlers.continuation import continuation_handler
-from tests.continuation_caps import host_dispatch_cap
+from tests.continuation_caps import bind_as_installed, host_dispatch_cap
 
 CONT_PATH = "system/inbox/authz-cont"
 
@@ -68,7 +68,7 @@ def _ctx_with_continuation(
         "params": {}, "dispatch_capability": cap_hash,
         "remaining_executions": 5,
     })
-    emit_pathway.emit(CONT_PATH, cont, EmitContext.bootstrap())
+    bind_as_installed(emit_pathway, CONT_PATH, cont, EmitContext.bootstrap())
 
     async def _noop_dispatch(*a, **k) -> ExecuteResult:
         return ExecuteResult(status=200, result={})
@@ -177,7 +177,7 @@ async def test_reactive_marker_is_per_dispatch_not_inherited() -> None:
             "params": {}, "dispatch_capability": cap_hash,
             "remaining_executions": 5,
         })
-        peer.emit_pathway.emit(inbox_path, cont, EmitContext.bootstrap())
+        bind_as_installed(peer.emit_pathway, inbox_path, cont, EmitContext.bootstrap())
 
         # Spy: record (operation -> reactive_trigger) for each internal dispatch.
         seen: list[tuple[str, bool]] = []

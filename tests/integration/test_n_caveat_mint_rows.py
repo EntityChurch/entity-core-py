@@ -364,6 +364,35 @@ async def _connect_as(rig: _Rig, x: Keypair) -> Connection:
     return conn
 
 
+class TestCaveatMint10:
+    """CAVEAT-MINT-10 (core `-N` Am. 3, a core row now): rule 4's clamp does
+    not exempt a mint from rule 2 — `request` presenting a leaf carrying
+    `{max_delegation_ttl: 0}` is left no lifetime, so it is `403
+    capability_expired` and nothing is minted. Held here before the row was
+    named: the clamp runs before rule 2's born-empty refusal."""
+
+    @pytest.mark.asyncio
+    async def test_a_zero_ttl_leaf_refuses_the_request(self) -> None:
+        async with _Rig() as rig:
+            leaf = rig.child(
+                rig.root, delegation_caveats={"max_delegation_ttl": 0},
+                expires_at=_now() + 86_400_000,
+            )
+            status, code, token, _ = await rig.request([leaf, rig.root], ttl_ms=3_600_000)
+            assert (status, code) == (403, "capability_expired"), (status, code)
+            assert token is None
+
+    @pytest.mark.asyncio
+    async def test_control_a_positive_ttl_mints(self) -> None:
+        async with _Rig() as rig:
+            leaf = rig.child(
+                rig.root, delegation_caveats={"max_delegation_ttl": 1},
+                expires_at=_now() + 86_400_000,
+            )
+            status, code, _token, _ = await rig.request([leaf, rig.root], ttl_ms=3_600_000)
+            assert status == 200, code
+
+
 class TestCaveatMint2:
     @pytest.mark.asyncio
     async def test_no_delegation_refuses_configure_for_another_peer(self) -> None:

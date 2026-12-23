@@ -2493,6 +2493,14 @@ def _persist_peer_config(
     config = Entity(type=PEER_CONFIG_TYPE, data=data)
     emit_ctx = EmitContext.from_handler_grant(ctx, operation)
     config_hash = ctx.emit_pathway.emit(PEER_CONFIG_PATH, config, emit_ctx).hash
+    # binding-admits Am. 9 §22.2 (IDENTITY-CONFIG-PLANT-1): configure is this
+    # record's validating operation, on both roads, and leaves the proof the
+    # one reader (:func:`_load_peer_config`) arms on.
+    ctx.emit_pathway.armed_records.arm(
+        _PEER_CONFIG_ARMED_KIND,
+        ctx.emit_pathway.entity_tree.normalize_uri(PEER_CONFIG_PATH),
+        _peer_config_generation(config),
+    )
 
     # §7.6 rule 3 reads the record's `minted_under` from DURABLE state, and a
     # wire caller's token arrives in a request-scoped `included` (R-1). So the
@@ -2732,13 +2740,43 @@ def _controller_cap_expiry(
     return bound
 
 
+#: binding-admits Am. 9 §22.2's IDENTITY row: *"only a peer configuration
+#: `configure` wrote arms the mint, and no field's absence arms it."* A record
+#: bound by tree `put` with no `minted_under` read as the peer's own act and
+#: live, so its quorum, controllers and `controller_grants` armed the arrival
+#: mint — and its `trusts_quorum` was the agent anchor every recognition reads,
+#: ROLE §4.7's included (go `-11-b` §1.1's reading, which this seat shares).
+_PEER_CONFIG_ARMED_KIND = "identity/peer-config"
+
+
+def _peer_config_generation(config: Entity) -> bytes:
+    from entity_core.storage.armed import record_generation
+
+    return record_generation(config.type, config.data)
+
+
 def _load_peer_config(ctx: HandlerContext) -> Entity | None:
+    """The peer configuration ``configure`` wrote, or ``None``.
+
+    ⛔ **The one reader, and it checks the proof**: a record ``configure`` did
+    not write reads as *not configured* — for the arrival mints, for the agent
+    anchor and for ROLE §4.7's recognition alike. It arms nothing and anchors
+    nothing (IDENTITY-CONFIG-PLANT-1).
+    """
     full = ctx.emit_pathway.entity_tree.normalize_uri(PEER_CONFIG_PATH)
     h = ctx.emit_pathway.entity_tree.get(full)
     if h is None:
         return None
     entity = ctx.emit_pathway.content_store.get(h)
     if entity is None or entity.type != PEER_CONFIG_TYPE:
+        return None
+    if not ctx.emit_pathway.armed_records.is_armed(
+        _PEER_CONFIG_ARMED_KIND, full, _peer_config_generation(entity),
+    ):
+        logger.info(
+            "identity: the peer configuration at %s is not one configure "
+            "wrote: it arms and anchors nothing (binding-admits §22.2)", full,
+        )
         return None
     return entity
 
@@ -4442,6 +4480,20 @@ async def handle_configure(
         carry = mint_carry_under(ctx, None, int(time.time() * 1000))
         if carry.denied is not None:
             return _error(403, "capability_denied", f"configure: {carry.denied}")
+    if presented is not None:
+        # ⛔ ROLE Am. 1 §8.4 (G-10j-5): an operation whose effect is a mint at
+        # its caller's request, under a chain that leaves every such mint no
+        # lifetime, is refused before its first write — nothing it stores
+        # could ever be used. A controller cap is minted per controller
+        # whatever its grants, so empty `controller_grants` do not escape it
+        # (go `-11-b` §1.1's reading, and its code: `-N` rule 2's).
+        ttl = mint_carry_under(ctx, None, int(time.time() * 1000)).ttl
+        if ttl is not None and ttl <= 0:
+            return _error(
+                403, "capability_expired",
+                "configure: the presented chain's max_delegation_ttl leaves "
+                "every controller capability no lifetime; nothing is stored",
+            )
     if presented is not None:
         bounded = mint_within_presented(
             list(grants_raw), presented["grants"], ctx.local_peer_id,

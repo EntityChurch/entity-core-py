@@ -70,6 +70,7 @@ from entity_handlers.quorum import (
     quorum_event_path,
     quorum_handler,
 )
+from tests.identity_round_helpers import mark_configured
 
 # ---------------------------------------------------------------------------
 # Fixture plumbing
@@ -909,6 +910,7 @@ class TestRoleRecognitionCountsOnlySignedCerts:
                 data={"trusts_quorum": trusted, "controller_grants": []},
             ),
         )
+        mark_configured(ctx.pathway)
 
         ctrl_kp, ctrl_h = _signer(5002)
         _bind_peer(ctx.pathway, ctrl_kp)
@@ -988,6 +990,7 @@ class TestRoleRecognitionCountsOnlySignedCerts:
                 data={"trusts_quorum": trusted, "controller_grants": []},
             ),
         )
+        mark_configured(ctx.pathway)
 
         ctrl_kp, ctrl_h = _signer(6010)
         _bind_peer(ctx.pathway, ctrl_kp)
@@ -1063,6 +1066,7 @@ class TestRoleRecognitionCountsOnlySignedCerts:
                 data={"trusts_quorum": trusted, "controller_grants": []},
             ),
         )
+        mark_configured(ctx.pathway)
         ctrl_kp, ctrl_h = _signer(6110)
         _bind_peer(ctx.pathway, ctrl_kp)
         ctrl_cert = make_attestation(

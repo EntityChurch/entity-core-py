@@ -67,7 +67,7 @@ no output type.
 
 ## SA-PY-178 — CONTINUATION resume Am. 1 with `-N` rule 4: install judges one chain, the advance mints under another
 
-**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+**Status:** **ruled 2026-12-10, built** — arch `ROUTING-2026-12-10-d-entity-core-go-PY-S-FOUR-FOLD-READINGS-ARE-RULED-ORIGINAL-AUTHOR-IS-PER-PEER-ONE-PATH-COUNTS-THE-LEVELS-AND-INSTALL-JUDGES-THE-DISPATCH-CAPABILITY` §1, G-10d-R1 (CONTINUATION resume draft Am. 2 §10.2, INSTALL-CAVEAT-1): `install` with a `deliver_to` runs `-N` rule 4 for the `dispatch_capability`'s chain with the result `deliver_token` in the child's place, and refuses `403 capability_denied`, storing nothing. Built at `1da956d`.
 
 **The text.** `-N` Am. 1 §10.5 rule 4 at the result `deliver_token`. At `install` the token is minted at the
 installer's request, so rule 4 reads the installer's presented leaf. At an advance the installer's leaf is not kept, so
@@ -83,7 +83,7 @@ installer's caveats.
 
 ## SA-PY-177 — CONTINUATION Am. 1 §9.3: "as the chain carries it" has no carrier across peers
 
-**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+**Status:** **ruled 2026-12-10, in py's reading** — arch `ROUTING-2026-12-10-d-entity-core-go-PY-S-FOUR-FOLD-READINGS-ARE-RULED-ORIGINAL-AUTHOR-IS-PER-PEER-ONE-PATH-COUNTS-THE-LEVELS-AND-INSTALL-JUDGES-THE-DISPATCH-CAPABILITY` §1 (CONTINUATION resume draft Am. 2 §10.1): `original_author` is per peer, the verified author of the chain's first request at this peer. Nothing moved.
 
 **The text.** *"`original_author` is the author of the request that began the chain, as the chain carries it."*
 `system/bounds` carries `chain_id` and `chain_depth`, and no author.
@@ -98,7 +98,7 @@ from the suspended entry.
 
 ## SA-PY-176 — `-M` Am. 2 §10.3: does the entity's own type's `extends` chain share the 64 with its members
 
-**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+**Status:** **ruled 2026-12-10, in py's reading** — arch `ROUTING-2026-12-10-d-entity-core-go-PY-S-FOUR-FOLD-READINGS-ARE-RULED-ORIGINAL-AUTHOR-IS-PER-PEER-ONE-PATH-COUNTS-THE-LEVELS-AND-INSTALL-JUDGES-THE-DISPATCH-CAPABILITY` §1 (`-M` Am. 4 §12, row VIOLATION-FIELD-9): one count along one path from the entity's own type, its own `extends` chain included. Nothing moved.
 
 **The text.** *"A level is one step of resolution or descent: an `extends` link followed, or a `type_ref` followed
 into a nested value."*
@@ -185,7 +185,7 @@ unsaid.
 
 ## SA-PY-170 — COMPUTE road draft Am. 1 §9.2: is `reached_readable` "read by this evaluation" or "bound where the principal may get"
 
-**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch). A one-line confirmation, not a change.
+**Status:** **ruled 2026-12-10, in py's reading** — arch `ROUTING-2026-12-10-d-entity-core-go-PY-S-FOUR-FOLD-READINGS-ARE-RULED-ORIGINAL-AUTHOR-IS-PER-PEER-ONE-PATH-COUNTS-THE-LEVELS-AND-INSTALL-JUDGES-THE-DISPATCH-CAPABILITY` §1 (COMPUTE road draft Am. 3 §11): a path this evaluation read by `compute/lookup/tree` under the frame's authority, or reachable from it by the structure that read returned; never a search. Nothing moved.
 
 **The text.** §9.2: `admitted(h) = supplied or created_by_evaluation or reached_readable`. Landed §4.2: *"reached
 through a tree path the principal may get"*.

@@ -1573,6 +1573,20 @@ def _applying_path(ph: str) -> str:
     return f"system/revision/{ph}/applying"
 
 
+#: kept-version §3l, binding-admits Am. 9 §22.2's first row (H11-AUTH-3):
+#: *"only an `applying` record the apply wrote arms its completion. Any other
+#: is removed and binds nothing."* The completion applies the version the
+#: record names to the prefix, so a writer of `system/revision/{H}/applying`
+#: otherwise chose the version this peer's own apply would bind.
+_APPLYING_ARMED_KIND = "revision/applying"
+
+
+def _applying_generation(record: Entity) -> bytes:
+    from entity_core.storage.armed import record_generation
+
+    return record_generation(record.type, record.data)
+
+
 def is_transcription_write(emit: EmitPathway, prefix_abs: str, event: ChangeEvent) -> bool:
     """Is ``event`` a transcription's own write to ``prefix_abs``, which its own
     version records (§6.1 as H-11 item 1 amends it)? Both halves are needed:
@@ -1613,13 +1627,16 @@ def _transcribe(
     with no await inside, so no other writer interleaves (§6.1's per-prefix
     serialization is asyncio's single thread here). If it raises, the record
     stays and the apply is completed before the prefix is next served."""
-    emit.emit(_applying_path(ph), Entity(type="system/hash", data={"hash": target}), emit_ctx)
+    record = Entity(type="system/hash", data={"hash": target})
+    record_uri = emit.entity_tree.normalize_uri(_applying_path(ph))
+    emit.emit(record_uri, record, emit_ctx)
+    emit.armed_records.arm(_APPLYING_ARMED_KIND, record_uri, _applying_generation(record))
     with _transcription(emit, prefix):
         warnings = apply()
     _advance_head(emit, ph, target, emit_ctx)
-    record_uri = emit.entity_tree.normalize_uri(_applying_path(ph))
     if emit.entity_tree.get(record_uri) is not None:
         emit.delete(record_uri, emit_ctx)
+    emit.armed_records.disarm(_APPLYING_ARMED_KIND, record_uri)
     return warnings
 
 
@@ -1785,6 +1802,17 @@ def complete_pending_apply(
             author=tree.local_peer_id, source="handler",
             handler_pattern=REVISION_HANDLER_PATTERN, operation="recover-apply",
         )
+    record = cs.get(record_hash)
+    if record is None or not emit.armed_records.is_armed(
+        _APPLYING_ARMED_KIND, record_uri, _applying_generation(record),
+    ):
+        # §3l: not one the apply wrote — removed, and it binds nothing.
+        logger.info(
+            "revision: the applying record at %s is not one an apply wrote: "
+            "removed, nothing applied (kept-version §3l)", record_uri,
+        )
+        emit.delete(record_uri, emit_ctx)
+        return True
     target = _unwrap_version_ref(cs, record_hash)
     head_hash = tree.get(tree.normalize_uri(_head_path(ph)))
     head = _unwrap_version_ref(cs, head_hash) if head_hash is not None else None
@@ -1798,6 +1826,7 @@ def complete_pending_apply(
             _apply_bindings_on_pathway(emit, moved, prefix, emit_ctx, preserve_unknown=True)
         _advance_head(emit, ph, target, emit_ctx)
     emit.delete(record_uri, emit_ctx)
+    emit.armed_records.disarm(_APPLYING_ARMED_KIND, record_uri)
     return True
 
 
@@ -3895,6 +3924,13 @@ async def _handle_fetch(
             return _version_not_found()
     starts = list(frontier) if frontier else [head_hash]
 
+    # ⭐ kept-version H-15 (§3k.2) `[MUST]`: a `since` that is not a version
+    # of this prefix's history walks as if no `since` were given — a
+    # watermark the remote cannot place, never a fault (a follower's merge
+    # the remote has not seen yet). It was used as a stop point anyway.
+    if isinstance(since, bytes) and not _version_in_history(ctx, prefix, ph, since):
+        since = None
+
     # §3g.1: *behind `since`* is `since` and every ancestor of it by any
     # parent. Stopping at `since` in walk order returned the ancestors a
     # merge's other parent reaches (G-21b-3).
@@ -4271,6 +4307,7 @@ def _collect_missing_pull_hashes(
     content_store,
     root: bytes | None,
     admitted: Callable[[bytes, bool], bool] | None = None,
+    declarers: dict[bytes, bytes | None] | None = None,
 ) -> list[bytes]:
     """Walk the trie at `root`; return trie-node + leaf-binding hashes this
     operation may not yet use: one the local store does NOT have, or — when
@@ -4300,19 +4337,25 @@ def _collect_missing_pull_hashes(
         return []
     seen: set[bytes] = set()
     missing: list[bytes] = []
+    # ``declarers`` (when given) gets each missing hash's declaring trie node,
+    # ``None`` for the root — TREE §3.8 R3's `declared_by`, for H-14's
+    # `incomplete_walk`.
+    record = declarers if declarers is not None else {}
 
-    def visit(h: bytes) -> None:
+    def visit(h: bytes, parent: bytes | None = None) -> None:
         if not h or h in seen:
             return
         seen.add(h)
         if admitted is not None and not admitted(h, False):
             # Held for someone else (or not held): request it, walk nothing.
             missing.append(h)
+            record.setdefault(h, parent)
             return
         node = content_store.get(h)
         if node is None:
             # Trie node not local yet — request it; can't walk its children.
             missing.append(h)
+            record.setdefault(h, parent)
             return
         if node.type != TRIE_NODE_TYPE:
             # Not a trie node (a leaf data entity) — nothing to walk.
@@ -4320,7 +4363,7 @@ def _collect_missing_pull_hashes(
         for entry in node.data.get("data", []):
             if isinstance(entry, (bytes, bytearray)):
                 # Link → recurse into sub-node
-                visit(bytes(entry))
+                visit(bytes(entry), h)
             else:
                 # Bucket → check each leaf value_hash for local presence
                 for pair in entry:
@@ -4333,9 +4376,59 @@ def _collect_missing_pull_hashes(
                         or not content_store.has(value_hash)
                     ):
                         missing.append(value_hash)
+                        record.setdefault(value_hash, h)
 
     visit(root)
     return missing
+
+
+def _remote_leg_failure(
+    remote: str, operation: str, resp: Any,
+) -> dict[str, Any]:
+    """kept-version H-14 (§3k.1, §3o.1, §3p.2) `[MUST]`: a failed remote leg
+    of `pull` (and client-mode `fetch`) answers WHICH party failed, and how.
+
+    - **The remote answered with an error** → ``502 remote_refused``, carrying
+      ``remote_status`` and ``remote_code`` copied from its answer (never its
+      message). An error answer with no ``code`` → ``502 protocol_error``
+      (§3o.1).
+    - **No answer** — this peer's transport, its handshake, its open-only
+      mark — → that code, as itself (core §6.12, §4.7; ``503
+      no_open_connection`` is *not attempted*, as itself).
+    - **The dial reached no responder** → ``503 service_unavailable``
+      (§3o.1). This peer answers that event ``502 bad_gateway`` at its
+      dispatcher (no route), and it is renamed here.
+    - **This peer's own gate refused before anything was sent** → as itself
+      (§3p.2). ⚠ Known limit: a send this peer refused for want of a
+      capability to present is also ``bad_gateway`` at its dispatcher, so it
+      reads as ``service_unavailable`` here.
+
+    ⛔ These were all ``502 remote_fetch_failed``, a code no specification
+    defines (H-14 retires it): a caller had to parse the message to tell
+    *unreachable* from *refused* from *withheld*.
+    """
+    status = getattr(resp, "status", 0) or 0
+    code = getattr(resp, "code", None)
+    if getattr(resp, "remote", False):
+        if not isinstance(code, str) or not code:
+            return _error_response(
+                502, "protocol_error",
+                f"revision/{operation} on {remote}: an error answer with no code",
+            )
+        return _error_response(
+            502, "remote_refused",
+            f"revision/{operation} on {remote}: the remote answered {status} {code}",
+            remote_status=status, remote_code=code,
+        )
+    if code == "bad_gateway" or not isinstance(code, str) or not code:
+        return _error_response(
+            503, "service_unavailable",
+            f"revision/{operation} on {remote}: the dial reached no responder",
+        )
+    return _error_response(
+        status, code,
+        f"revision/{operation} on {remote}: {getattr(resp, 'error', None) or code}",
+    )
 
 
 async def _fetch_one_page(
@@ -4349,19 +4442,17 @@ async def _fetch_one_page(
             {"type": "system/revision/fetch-params", "data": fetch_data},
         )
     except Exception as e:
+        # Nothing answered: no request reached a responder (§3o.1).
         return {}, None, _error_response(
-            502, "remote_fetch_failed", f"revision/fetch on {remote}: {e}",
+            503, "service_unavailable", f"revision/fetch on {remote}: {e}",
         )
     if fetch_resp is None or fetch_resp.status >= 400:
-        status = fetch_resp.status if fetch_resp else 0
-        return {}, None, _error_response(
-            502, "remote_fetch_failed",
-            f"revision/fetch on {remote}: status={status}",
-        )
+        return {}, None, _remote_leg_failure(remote, "fetch", fetch_resp)
     result = fetch_resp.result if isinstance(fetch_resp.result, dict) else {}
     if result.get("type") != "system/envelope":
+        # An answer that is not the declared envelope (§3o.1).
         return {}, None, _error_response(
-            502, "remote_fetch_failed",
+            502, "protocol_error",
             f"expected system/envelope from remote fetch; got {result.get('type')!r}",
         )
     env_data = result.get("data", {})
@@ -4398,8 +4489,9 @@ async def _fetch_every_page(
     cap**: *"a page cap is not a code"*, so the doubling and the cap this
     replaced are gone (§3f.4). What stops a remote that pages forever is that
     each page must add a version; one that adds none refuses the pull `502
-    incomplete_fetch` (go's progress rule; G-22a-3: only *keeps nothing* is
-    required, and the code is ours).
+    incomplete_walk` naming the frontier version it did not serve (go's
+    progress rule; binding-admits Am. 8 §21 named the code, which was our own
+    `incomplete_fetch`).
 
     Client-mode `fetch` reads one page and reports `has_more` (go's reading;
     ``all_pages=False``).
@@ -4409,6 +4501,7 @@ async def _fetch_every_page(
     data = dict(fetch_data)
     versions: list[bytes] = []
     seen: set[bytes] = set()
+    declared_by: dict[bytes, bytes] = {}
     while True:
         fetched, included, err = await _fetch_one_page(ctx, remote, remote_uri, data)
         if err is not None:
@@ -4433,15 +4526,18 @@ async def _fetch_every_page(
                 if isinstance(parent, bytes) and parent not in seen and parent not in local_versions \
                         and parent not in frontier:
                     frontier.append(parent)
+                    declared_by.setdefault(parent, v)
         if not frontier:
             # Every parent left is received or already held: the merge base
             # is reachable (§0's *"until the merge base is reachable"*).
             return {**fetched, "versions": versions}, None
         if not added:
-            return {}, _error_response(
-                502, "incomplete_fetch",
-                "remote history reports more versions and a page added none",
-            )
+            # H-14's fourth row (binding-admits Am. 8 §21): a round that
+            # received nothing it asked for — the remote did not serve a
+            # version its own history declares. Terminal. (Only a later page
+            # reaches here: a first page naming no version has no frontier.)
+            asked = data["frontier"][0]
+            return {}, incomplete_walk_response(IncompleteWalk(asked, declared_by.get(asked)))
         data["frontier"] = frontier
 
 
@@ -4466,7 +4562,10 @@ async def _handle_pull(
     Errors:
     - 400 invalid_params       — prefix or remote missing/undecodable
     - 403 capability_denied    — caller lacks pull cap on prefix
-    - 502 remote_fetch_failed  — outbound fetch/fetch-entities errored
+    - the remote leg's failure, by which party failed (kept-version H-14,
+      :func:`_remote_leg_failure`): `502 remote_refused`, a transport or
+      handshake code as itself, `503 service_unavailable`, `502
+      protocol_error`, or `502 incomplete_walk`
     - 500 internal_error       — version entity missing after ingest
 
     A remote with no head at the prefix is **not** in that list: it is a
@@ -4620,8 +4719,8 @@ async def _transfer(
     that wrote it admitted the trie first, so a reference after a depth-1
     fetch would make every deeper held node reachable). A transfer that ends
     with anything missing writes no reference and answers `502
-    incomplete_fetch` — it used to merge a partial closure; a standing chain
-    retries on the next head notification."""
+    incomplete_walk` (H-14) — it used to merge a partial closure; a standing
+    chain retries on the next head notification."""
     cs = ctx.emit_pathway.content_store
     out = _Transfer()
     remote_uri = f"entity://{remote}/system/revision"
@@ -4643,6 +4742,16 @@ async def _transfer(
     fetch_data: dict[str, Any] = {"prefix": remote_query_prefix}
     if params.get("since") is not None:
         fetch_data["since"] = params["since"]
+    elif operation == "pull":
+        # ⭐ kept-version H-15 (§3k.2) `[MUST]`: a `pull` whose caller passes
+        # no `since` passes its remote pointer for `remote` in this prefix's
+        # history — the last head it took from that remote, which the remote
+        # served and so holds. It walked the whole history on every pull.
+        pointer = ctx.emit_pathway.entity_tree.get(ctx.emit_pathway.entity_tree.normalize_uri(
+            _remote_head_path(_compute_prefix_hash(ctx, prefix), remote),
+        ))
+        if isinstance(pointer, (bytes, bytearray)):
+            fetch_data["since"] = bytes(pointer)
     if params.get("depth") is not None:
         fetch_data["depth"] = params["depth"]
     # This prefix's history as it stood before any page lands: "in the local
@@ -4664,9 +4773,9 @@ async def _transfer(
         return out
 
     if _get_version_entity(ctx, head) is None:
-        out.error = _error_response(
-            502, "remote_fetch_failed", "remote fetch did not carry its head version entry",
-        )
+        # H-14's fourth row: a `fetch` result omits the entry of the head it
+        # names — the remote did not serve what its own answer declares.
+        out.error = incomplete_walk_response(IncompleteWalk(head, None))
         return out
 
     # A node the remote names is used only if it was received in this
@@ -4680,9 +4789,20 @@ async def _transfer(
             return True
         return h in (leaves if leaf else nodes)
 
-    async def make_whole(root: Any) -> dict[str, Any] | None:
-        for round_no in range(1, PULL_MAX_ROUNDS + 1):
-            missing = _collect_missing_pull_hashes(cs, root, admitted)
+    async def make_whole(root: Any, version_hash: bytes) -> dict[str, Any] | None:
+        declarers: dict[bytes, bytes | None] = {}
+
+        def withheld(missing: list[bytes]) -> dict[str, Any]:
+            # H-14's fourth row: `502 incomplete_walk`, terminal (TREE §3.8
+            # R1, R3, R5), naming the first hash still missing and the node
+            # that declared it — the version entity, for the root.
+            first = missing[0]
+            return incomplete_walk_response(
+                IncompleteWalk(first, declarers.get(first)), root, version_hash,
+            )
+
+        for _round_no in range(1, PULL_MAX_ROUNDS + 1):
+            missing = _collect_missing_pull_hashes(cs, root, admitted, declarers)
             if not missing:
                 return None
             fe_data = {"prefix": remote_query_prefix, "snapshot": root, "hashes": missing}
@@ -4693,18 +4813,14 @@ async def _transfer(
                 )
             except Exception as e:
                 return _error_response(
-                    502, "remote_fetch_failed", f"revision/fetch-entities on {remote}: {e}",
+                    503, "service_unavailable", f"revision/fetch-entities on {remote}: {e}",
                 )
             if fe_resp is None or fe_resp.status >= 400:
-                status = fe_resp.status if fe_resp else 0
-                return _error_response(
-                    502, "remote_fetch_failed",
-                    f"revision/fetch-entities on {remote}: status={status}",
-                )
+                return _remote_leg_failure(remote, "fetch-entities", fe_resp)
             fe_result = fe_resp.result if isinstance(fe_resp.result, dict) else {}
             if fe_result.get("type") != "system/envelope":
                 return _error_response(
-                    502, "remote_fetch_failed",
+                    502, "protocol_error",
                     f"revision/fetch-entities on {remote}: unexpected result "
                     f"type {fe_result.get('type')!r}",
                 )
@@ -4712,7 +4828,7 @@ async def _transfer(
             # exceeds the connection's frame budget is in `missing` AND
             # `too_large`, and *"a caller does not ask for a `too_large` hash
             # again on the same connection"*. Asking again would get the same
-            # answer every round; reported as `incomplete_fetch`, the reason a
+            # answer every round; reported as `incomplete_walk`, the reason a
             # file never arrives reads as *missing*, which D-5 forbids. So the
             # pull stops here and says why. `deferred` (D-1) needs no branch:
             # the next round re-asks by what the store still lacks, so a
@@ -4736,15 +4852,8 @@ async def _transfer(
                 # version names, or refuses the hashes. Merging, or pointing a
                 # reference, now would advance onto a version whose trie is
                 # not here.
-                return _error_response(
-                    502, "incomplete_fetch",
-                    f"round {round_no}: {len(missing)} entities still missing, "
-                    "remote returned none new",
-                )
-        return _error_response(
-            502, "incomplete_fetch",
-            f"after {PULL_MAX_ROUNDS} rounds the remote head's trie is still incomplete",
-        )
+                return withheld(missing)
+        return withheld(_collect_missing_pull_hashes(cs, root, admitted, declarers) or [root])
 
     # ⛔ The trie of EVERY version the reference makes reachable is admitted,
     # ancestors included (A-67 Amendment 2 §14.1; core -L Amendment 5 item 1).
@@ -4754,7 +4863,7 @@ async def _transfer(
     # version entries held now and stops at this prefix's own history.
     for version_hash in _versions_to_admit(ctx, head, local_history):
         root = _get_version_entity(ctx, version_hash).data.get("root")
-        err = await make_whole(root)
+        err = await make_whole(root, version_hash)
         if err is not None:
             out.error = err
             return out

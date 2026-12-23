@@ -37,7 +37,7 @@ from entity_handlers.continuation import (
     CONTINUATION_JOIN_TYPE,
     _note_join_path,
 )
-from tests.continuation_caps import carry, host_dispatch_cap, identity_hash
+from tests.continuation_caps import bind_as_installed, carry, host_dispatch_cap, identity_hash
 
 
 @pytest.fixture
@@ -76,7 +76,7 @@ def setup_context() -> tuple[EmitPathway, HandlerContext, Keypair]:
 def _put_join(emit_pathway, keypair, path, **data) -> str:
     full_uri = emit_pathway.entity_tree.normalize_uri(path)
     continuation = Entity(type=CONTINUATION_JOIN_TYPE, data=data)
-    emit_pathway.emit(full_uri, continuation, EmitContext.protocol(author=keypair.peer_id))
+    bind_as_installed(emit_pathway, full_uri, continuation, EmitContext.protocol(author=keypair.peer_id))
     return full_uri
 
 

@@ -99,6 +99,8 @@ def _raw_request(
     author: Keypair,
     capability: dict,
     chain: list[dict],
+    *,
+    forge: bool = False,
     **overrides: Any,
 ) -> Envelope:
     """A signed EXECUTE whose `data` is built by hand.
@@ -129,7 +131,8 @@ def _raw_request(
     root = Entity(type=Execute.TYPE, data=data)
     root_hash = root.compute_hash()
     signature = create_signature_entity(
-        author, target_hash=root_hash, signer_identity_hash=identity_hash,
+        Keypair.generate() if forge else author,
+        target_hash=root_hash, signer_identity_hash=identity_hash,
     )
     return Envelope(
         root=root.to_dict(include_hash=True),
@@ -323,6 +326,36 @@ class TestMemberTypesJudgesPresenceAndCardinality:
                 "types; the code for one input would then differ by which "
                 "extensions a peer runs (D-9)"
             )
+        finally:
+            session.close()
+
+    async def test_c_row_66_a_mistyped_deliver_token_is_400_ahead_of_the_signature(
+        self, server_peer,
+    ):
+        """Core `-C` Am. 9 row 66: `deliver_token` has been a §3.2 member
+        since 0.8.4.11 (`-E`), and member types judges every member §3.2
+        declares — so `deliver_token: 5` under a signature that does not
+        verify is `400 invalid_request`. D-9's rule is about members §3.2
+        does NOT declare (the row above). py held it out of the table on the
+        older reading and answered `401`."""
+        kp = Keypair.generate()
+        session, cap, chain = await _established(kp)
+        try:
+            pair = await _send(session, _raw_request(
+                server_peer, kp, cap, chain, forge=True, deliver_token=5,
+            ))
+            assert pair == (400, "invalid_request"), pair
+        finally:
+            session.close()
+
+    async def test_c_row_66_control_deliver_token_absent_is_401(self, server_peer):
+        kp = Keypair.generate()
+        session, cap, chain = await _established(kp)
+        try:
+            status, _code = await _send(session, _raw_request(
+                server_peer, kp, cap, chain, forge=True,
+            ))
+            assert status == 401, status
         finally:
             session.close()
 

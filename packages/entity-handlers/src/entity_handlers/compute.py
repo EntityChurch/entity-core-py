@@ -892,6 +892,12 @@ class EvalContext:
     #: as :attr:`HandlerContext.serve_bound`. ``None`` only on a hand-built
     #: context — every construction in this module passes one.
     serve_bound: dict[str, Any] | None = None
+    #: The entity-native road (core §6.1): ``capability`` is the handler's own
+    #: grant, which bounds what it does on its own behalf (§6.8 row 2), and a
+    #: caller-behalf act — a `compute/apply` under a capability the expression
+    #: supplies — is ceilinged by ``serve_bound`` instead (§6.8 row 1, `-C`
+    #: Am. 10 row 70): its `max_scope` when declared, its grant when not.
+    entity_native: bool = False
     #: §4.8 (B-474 K2/K3): this frame runs code that arrived as data. Set only
     #: by :meth:`without_authority`, never cleared — inside it, authority is
     #: not regained (rule 4).
@@ -1715,15 +1721,26 @@ def _eval_apply_handler(
         # resource_targets is non-None here (F5 guarantees res_ref present).
         assert resource_targets is not None
         target_declared = _target_declarations(ctx, path)
+        # ⭐ Core `-C` Am. 10 row 70 (with row 65): on the entity-native road
+        # this is a caller-behalf act, so its ceiling is the handler's SERVE
+        # BOUND — `max_scope` when declared — matched on its grants in the
+        # local frame and never type-tested. It was the handler's grant, which
+        # refused an act inside `max_scope` and outside the grant, and
+        # admitted one inside the grant and outside a narrower `max_scope`.
+        # With no `max_scope` the two are the same grant and nothing moves.
+        if ctx.entity_native and ctx.serve_bound is not None:
+            ceiling, ceiling_frame = ctx.serve_bound, ctx.local_peer_id
+        else:
+            ceiling, ceiling_frame = ctx.capability, ctx._granter_frame()
         if not check_resource_scope(
-            ctx.capability, path, operation,
+            ceiling, path, operation,
             resource_targets, resource_exclude, ctx.local_peer_id,
-            granter_peer_id=ctx._granter_frame(),
+            granter_peer_id=ceiling_frame,
             declared_constraint_keys=target_declared,
         ):
             return make_error(
                 ERR_PERMISSION_DENIED,
-                f"Handler grant does not cover target: {path}.{operation} on {resource_targets}",
+                f"Handler ceiling does not cover target: {path}.{operation} on {resource_targets}",
             )
         if not check_resource_scope(
             cap_data, path, operation,
@@ -4641,6 +4658,12 @@ async def _handle_install(
         },
     )
     ep.emit(subgraph_path, subgraph_entity, EmitContext(source="handler"))
+    # binding-admits Am. 9 §22.2 (COMPUTE-PLANT-1): install is this record's
+    # validating operation, so it records the proof re-evaluation arms on.
+    ep.armed_records.arm(
+        _SUBGRAPH_ARMED_KIND, ep.entity_tree.normalize_uri(subgraph_path),
+        _subgraph_generation(subgraph_entity),
+    )
 
     # ⭐ **Stored authority keeps its CHAIN, not just its leaf** — companion
     # item 20 `[MUST]`, which names §3.3 by name: *"**stores only the leaf**
@@ -4737,6 +4760,9 @@ async def _handle_uninstall(
         ep.entity_tree.normalize_uri(subgraph_path),
     )
     ep.entity_tree.remove(subgraph_path)
+    ep.armed_records.disarm(
+        _SUBGRAPH_ARMED_KIND, ep.entity_tree.normalize_uri(subgraph_path),
+    )
     # §3.4 is the event that ends a compute installation's authority
     # (companion item 20), so its retention of the caller's chain ends here.
     release_chain_proof(
@@ -4797,6 +4823,35 @@ def _installation_entry(
     )
 
 
+#: binding-admits Am. 9 §22.2's COMPUTE row: *"only a subgraph record `install`
+#: wrote arms re-evaluation. The proof covers the whole record, since
+#: `result_path` and the expression are free parameters the grant does not
+#: check."* A record bound by tree `put` over an installed one at
+#: `system/compute/processes/{id}`, naming the installation grant this peer
+#: retains for that installer and a `result_path` of the writer's choosing,
+#: re-evaluated under that grant and wrote there. `status` is the one member
+#: the record's own life rewrites (a freeze).
+_SUBGRAPH_ARMED_KIND = "compute/subgraph"
+
+
+def _subgraph_generation(subgraph: Entity) -> bytes:
+    from entity_core.storage.armed import record_generation
+
+    return record_generation(subgraph.type, subgraph.data, ("status",))
+
+
+def _subgraph_armed(ep: EmitPathway, full_subgraph: str, subgraph: Entity) -> bool:
+    armed = ep.armed_records.is_armed(
+        _SUBGRAPH_ARMED_KIND, full_subgraph, _subgraph_generation(subgraph),
+    )
+    if not armed:
+        logger.info(
+            "compute: the subgraph record at %s is not one install wrote: it "
+            "re-evaluates nothing (binding-admits §22.2)", full_subgraph,
+        )
+    return armed
+
+
 def _re_evaluate(
     expression_uri: str,
     subgraph_path: str,
@@ -4816,6 +4871,11 @@ def _re_evaluate(
 
     subgraph = ep.content_store.get(h)
     if subgraph is None or subgraph.type != "system/compute/subgraph":
+        state.dependency_index.remove_subgraph(full_subgraph)
+        return
+    # ⛔ Before anything that writes — a freeze writes the record's
+    # `result_path` too (§22.2, COMPUTE-PLANT-1).
+    if not _subgraph_armed(ep, full_subgraph, subgraph):
         state.dependency_index.remove_subgraph(full_subgraph)
         return
 
@@ -5114,6 +5174,12 @@ class _ComputeHook:
             if subgraph is None:
                 continue
             if subgraph.data.get("status") == "frozen":
+                continue
+            # A cascade-limit freeze writes the record's `result_path`, so a
+            # record install did not write reaches neither branch (§22.2).
+            if not _subgraph_armed(
+                ep, ep.entity_tree.normalize_uri(entry.subgraph_path), subgraph,
+            ):
                 continue
 
             # Check cascade depth (§7.3)
@@ -5522,10 +5588,24 @@ class ComputeExtension(Extension):
                 if isinstance(params, dict) and "type" in params and "data" in params
                 else params
             )
+            # COMPUTE road Am. 4 (§12): `params` is the request's `params`
+            # entity, which every EXECUTE carries (core §3.2). An absent
+            # `resource` binds `null`, so the name is always bound; a present
+            # one binds as its `system/protocol/resource-target` entity, as go
+            # binds it. ⛔ It was a bare list, and `[]` when absent. The
+            # targets are the EFFECTIVE set (F68): the handler never sees a
+            # target the authorizer skipped, so no `exclude` is carried.
+            resource_binding = (
+                Entity(
+                    type="system/protocol/resource-target",
+                    data={"targets": list(ctx.resource_targets)},
+                )
+                if ctx.resource_targets else None
+            )
             scope_bindings = {
                 "operation": operation,
                 "params": params_binding,
-                "resource": list(ctx.resource_targets) if ctx.resource_targets else [],
+                "resource": resource_binding,
                 "caller_capability": ctx.caller_capability or {},
             }
 
@@ -5618,6 +5698,7 @@ class ComputeExtension(Extension):
             serve_bound=_serve_bound_of(handler_ctx),  # §4.1: the entity-native handler's own
             constraint_keys_for=handler_ctx.constraint_keys_for,
             _execute_fn=dispatch_fn,
+            entity_native=True,
         )
 
         result = evaluate(expression, scope, budget, eval_ctx)

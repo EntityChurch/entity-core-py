@@ -151,7 +151,7 @@ def test_types_registered_in_tree(tmp_path):
         assert entity.data["name"] == type_def["name"]
 
 
-def test_handler_manifest_declares_four_operations_and_four_grants():
+def test_handler_manifest_declares_four_operations_and_six_grants():
     """v1.3 L2: `watch` MUST be omitted from the manifest until the
     platform-native watcher is implemented; this impl exposes the four
     operations (`read`/`write`/`list`/`delete`) only.
@@ -165,7 +165,11 @@ def test_handler_manifest_declares_four_operations_and_four_grants():
     assert data["operations"]["read"]["output_type"] == TYPE_FILE
     assert data["operations"]["write"]["input_type"] == "local/files/write-request"
     grants = data["internal_scope"]
-    assert len(grants) == 4
+    # §3.1's four, and LF-3's two: the root-mapping read and the watch write.
+    assert len(grants) == 6
+    resources = [tuple(g["resources"]["include"]) for g in grants]
+    assert ("system/config/local/files/*",) in resources
+    assert ("system/config/local/files/watch/*",) in resources
     # Each grant declares its handlers/resources/operations triple
     handlers_seen = {g["handlers"]["include"][0] for g in grants}
     assert {"system/tree", "system/subscription", "system/content"} <= handlers_seen

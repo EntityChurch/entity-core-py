@@ -174,9 +174,13 @@ class TestViolationField5:
 
 class TestViolationField6:
     @pytest.mark.asyncio
-    async def test_the_row_as_go_drives_it_65_extends_links_above_uint(self, peer) -> None:
-        """go's wire row: ``m`` typed 65 `extends` links above
-        `primitive/uint`, holding 7 → `field: "m"`; 63 links → valid."""
+    async def test_the_row_as_reworded_64_extends_links_above_uint(self, peer) -> None:
+        """VIOLATION-FIELD-6 as `-M` Am. 5 §13 rewords it: ``m`` typed 64
+        `extends` links above `primitive/uint`, holding 7, is 65 levels — `m`'s
+        own `type_ref`, then 64 links — so `field: "m"`; 63 links (64 levels)
+        → valid. ⛔ This row drove go's old span (65 links, 63-link control)
+        and py answered `valid: true` at 64 links: it did not count `m`'s own
+        `type_ref`, which reaches a primitive."""
         await _install(peer, "validate/vf6-p1", extends="primitive/uint")
         for i in range(2, 66):
             await _install(peer, f"validate/vf6-p{i}", extends=f"validate/vf6-p{i - 1}")
@@ -184,11 +188,11 @@ class TestViolationField6:
             await _install(peer, f"validate/vf6-outer{k}",
                            fields={"m": {"type_ref": f"validate/vf6-p{k}"}})
 
-        _assert_only(await _validate(peer, "validate/vf6-outer65", {"m": 7}), "m")
-        for k in (63, 64):
-            assert await _validate(peer, f"validate/vf6-outer{k}", {"m": 7}) == {
-                "valid": True,
-            }, f"{k} links"
+        for k in (64, 65):
+            _assert_only(await _validate(peer, f"validate/vf6-outer{k}", {"m": 7}), "m")
+        assert await _validate(peer, "validate/vf6-outer63", {"m": 7}) == {
+            "valid": True,
+        }, "63 links"
 
     @staticmethod
     def _records(n: int) -> dict:
@@ -268,8 +272,8 @@ class TestViolationField6:
 
     @pytest.mark.asyncio
     async def test_the_own_types_links_count_toward_a_members_levels(self, peer) -> None:
-        """One path from the entity's own type: 64 links, then a record member,
-        is 65."""
+        """One path from the entity's own type: 64 links, then any member's
+        `type_ref` — a record's or a primitive's — is 65 (§12, §13)."""
         await _install(peer, "validate/vf6-s0", fields={
             "n": {"type_ref": "validate/vf6-leaf", "optional": True},
             "u": {"type_ref": "primitive/uint", "optional": True},
@@ -278,11 +282,36 @@ class TestViolationField6:
         for i in range(1, LEVELS + 1):
             await _install(peer, f"validate/vf6-s{i}", extends=f"validate/vf6-s{i - 1}")
         head = f"validate/vf6-s{LEVELS}"
-        assert await _validate(peer, head, {"u": 1}) == {"valid": True}
+        assert await _validate(peer, head, {}) == {"valid": True}
+        _assert_only(await _validate(peer, head, {"u": 1}), "u")
         _assert_only(await _validate(peer, head, {"n": {}}), "n")
-        assert await _validate(peer, f"validate/vf6-s{LEVELS - 1}", {"n": {}}) == {
-            "valid": True,
-        }
+        for value in ({"n": {}}, {"u": 1}):
+            assert await _validate(peer, f"validate/vf6-s{LEVELS - 1}", value) == {
+                "valid": True,
+            }, value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("links", "valid"), [(40, False), (20, True)])
+    async def test_violation_field_9_one_count_along_one_path(self, peer, links, valid) -> None:
+        """VIOLATION-FIELD-9 (`-M` Am. 4 §12, SA-PY-176 ruled in arch `-10-d`),
+        go's shape: the entity's own type ``links`` `extends` links above the
+        type declaring ``m``, ``m``'s type ``links`` above `primitive/uint`,
+        ``m`` holding 7. 40 + 40 is one path past 64 → `field: "m"`; a
+        per-walk counter answers `valid: true`. 20 + 20 is the control."""
+        tag = f"vf9-{links}"
+        await _install(peer, f"validate/{tag}-m1", extends="primitive/uint")
+        for i in range(2, links + 1):
+            await _install(peer, f"validate/{tag}-m{i}", extends=f"validate/{tag}-m{i - 1}")
+        await _install(peer, f"validate/{tag}-decl",
+                       fields={"m": {"type_ref": f"validate/{tag}-m{links}"}})
+        await _install(peer, f"validate/{tag}-o1", extends=f"validate/{tag}-decl")
+        for i in range(2, links + 1):
+            await _install(peer, f"validate/{tag}-o{i}", extends=f"validate/{tag}-o{i - 1}")
+        result = await _validate(peer, f"validate/{tag}-o{links}", {"m": 7})
+        if valid:
+            assert result == {"valid": True}, result
+        else:
+            _assert_only(result, "m")
 
 
 class TestTheRowAsWordedCannotCrossTheWire:

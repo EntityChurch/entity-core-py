@@ -397,3 +397,23 @@ def grant(
         "operations": {"include": operations},
         "resources": {"include": resources},
     }]}
+
+
+def mark_configured(pathway: Any) -> None:
+    """Leave ``configure``'s proof on the `peer_config` bound now.
+
+    binding-admits Am. 9 §22.2 (IDENTITY-CONFIG-PLANT-1): only a record
+    ``configure`` wrote arms the mint or anchors recognition. A fixture that
+    binds a `peer_config` directly stands in for a configure, so it records the
+    same proof; a row whose point is a PLANTED record does not call this.
+    """
+    from entity_handlers.identity import (
+        _PEER_CONFIG_ARMED_KIND,
+        PEER_CONFIG_PATH,
+        _peer_config_generation,
+    )
+
+    tree = pathway.entity_tree
+    full = tree.normalize_uri(PEER_CONFIG_PATH)
+    config = pathway.content_store.get(tree.get(full))
+    pathway.armed_records.arm(_PEER_CONFIG_ARMED_KIND, full, _peer_config_generation(config))

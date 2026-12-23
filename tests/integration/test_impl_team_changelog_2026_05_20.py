@@ -468,7 +468,8 @@ class TestContinuationLostErrorForwardNon2xxE2E:
                 # No on_error — the I-8 / v1.13 case.
             },
         )
-        peer.emit_pathway.emit(cont_path, cont, EmitContext.bootstrap())
+        from tests.continuation_caps import bind_as_installed
+        bind_as_installed(peer.emit_pathway, cont_path, cont, EmitContext.bootstrap())
 
         # Manually invoke _handle_advance via the continuation handler
         # entry point. The HandlerContext mirrors what peer._handle_execute

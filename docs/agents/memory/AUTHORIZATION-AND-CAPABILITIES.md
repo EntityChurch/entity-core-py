@@ -2064,3 +2064,16 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   `ConnectState.channel` kept its `"ecs"` default and `_request_is_unprotected` judged every dialed session secure.
   Over `plain`, a request with no `expires_at` from the other end was served `200` where core §4.2a says `400`. Every
   test of the refusal used an accepted session, which is built with the binding.
+
+- ⚠ **A RECORD THAT NAMES STORED AUTHORITY ARMS ONLY IF ITS VALIDATING OPERATION WROTE IT — AND EVERY WRITER OF THAT
+  KIND, FIXTURES INCLUDED, MUST LEAVE THE PROOF.** *2026-12-11, binding-admits §20.1/§22 (G-10j-R1, G-10j-2). Four
+  sites were live here at once: continuation advance, compute re-evaluation (and its freeze, which also writes the
+  planted `result_path`), REVISION `applying` recovery, IDENTITY `peer_config` (mint and agent anchor). Enforcement
+  point: `EmitPathway.armed_records` (`entity_core/storage/armed.py`), the plant rows in
+  `tests/integration/test_binding_admits_22_planted_records.py`, and its two writer gates (continuation and
+  `peer_config` writers).* The proof is a digest of the record minus the members its own life mutates, keyed by
+  (kind, path); the end event removes it. **Turning it on made 49 fixtures go red** because they bound records the
+  way a planter would: a fixture that stands in for `install`/`configure` binds through
+  `tests.continuation_caps.bind_as_installed` or `tests.identity_round_helpers.mark_configured`. A record that IS the
+  authority (role data, a LOCAL-FILES root) is §22.0's administration kind and gets no proof — the observer that
+  minted from it is what was removed.

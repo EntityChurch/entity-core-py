@@ -352,6 +352,37 @@ def _role_mint_carry(ctx: HandlerContext, created_at: int) -> MintCarry | None:
     return mint_carry_under(ctx, None, created_at)
 
 
+def _chain_refuses_the_cascade(
+    ctx: HandlerContext, grants: Any, operation: str,
+) -> dict[str, Any] | None:
+    """ROLE draft R3 (§5.5, ROLE-CHAIN-DENY-1) with Am. 1 §8.4: a denial read
+    from the CALLER's presented chain refuses the whole ``define`` or
+    ``re-derive`` before its first write, whether or not the role has
+    assignees — the answer turns on the request alone. Skip-and-continue is
+    for one assignee's failure only.
+
+    A caveat that forbids the mint is ``403 capability_denied``; a chain whose
+    least ``max_delegation_ttl`` leaves every mint no lifetime is ``403
+    capability_expired`` (``-N`` rule 2's code, as R2 and go's IDENTITY
+    ``configure`` answer it). A definition whose grants are empty passes
+    nothing on and is not refused (R3 §3.2).
+    """
+    if not grants:
+        return None
+    carry = _role_mint_carry(ctx, _now_ms())
+    if carry is None:
+        return None
+    if carry.denied is not None:
+        return _error(403, "capability_denied", f"{operation}: {carry.denied}")
+    if carry.ttl is not None and carry.ttl <= 0:
+        return _error(
+            403, "capability_expired",
+            f"{operation}: the presented chain's max_delegation_ttl leaves "
+            "every role-derived token no lifetime; nothing is written",
+        )
+    return None
+
+
 def _role_mint_expiry(
     carry: MintCarry | None,
     created_at: int,
@@ -1429,6 +1460,13 @@ async def _handle_define(
     # substrings. Conservative; future tightening could resolve against a
     # synthetic "wildcard" expansion.
     #
+    # ⛔ R3 first: a caveat of the definer's chain that denies the cascade's
+    # mint refuses `define` before the definition is written. It was written,
+    # and every assignee skipped, answering `200` with nothing done.
+    refused = _chain_refuses_the_cascade(ctx, grants, "define")
+    if refused is not None:
+        return refused
+    #
     # v1.7 §5.3: the hypothetical cap's expires_at is bounded by the
     # caller (parent and role.ttl both apply at the future assign call,
     # not at define time). Roles that declare `metadata.ttl` get that
@@ -1459,9 +1497,8 @@ async def _handle_define(
     # in the change context to avoid double-cascading.
     #
     # Core -N rule 4 (Amendment 1 §10.5): the cascade re-issues at the
-    # definer's request. Where the definer's chain forbids a child, the
-    # definition is still written — it is not a mint — and every assignee
-    # keeps T_old, as for an RL2 failure mid-cascade (§5.5).
+    # definer's request. A chain that forbids the child was refused above
+    # (R3), before the definition was written.
     cascade = _re_derive_role_internal(
         ctx.emit_pathway,
         ctx.keypair,
@@ -2002,11 +2039,14 @@ async def _handle_re_derive(
     # a property of the request, not of any assignee, so the op is refused
     # `403 capability_denied` before the cascade touches anything. §5.5's
     # skip-and-continue is for a per-assignee RL2 failure, which can leave
-    # earlier T_new issued; this refusal cannot. Role grants are never empty,
-    # so N-e does not arise.
+    # earlier T_new issued; this refusal cannot (R3, with Am. 1 §8.4's
+    # zero-ttl chain).
+    refused = _chain_refuses_the_cascade(
+        ctx, (role_def.data or {}).get("grants"), "re-derive",
+    )
+    if refused is not None:
+        return refused
     carry = _role_mint_carry(ctx, _now_ms())
-    if carry is not None and carry.denied is not None:
-        return _error(403, "capability_denied", f"re-derive: {carry.denied}")
     cascade = _re_derive_role_internal(
         ctx.emit_pathway,
         ctx.keypair,
@@ -2253,6 +2293,31 @@ async def _handle_delegate(
         # MAY attenuate further).
         effective_expires = _min_defined(effective_expires, expires_at)
 
+    # 5a') ⛔ ROLE draft R2 (§5.6 step 5a, CAVEAT-MINT-11): the child is
+    #      judged where it will stand — a child of B's role-derived cap, which
+    #      carries the delegation restrictions left on the chain that minted
+    #      it (-N rule 4). A caveat that denies the child is `403
+    #      capability_denied`; the child's lifetime is clamped to the least
+    #      `max_delegation_ttl`, and a child left with none is `403
+    #      capability_expired` (-N rule 2). Before anything is written: C
+    #      could never use such a child, and only B can act on the refusal.
+    #      This answered B `200` and the chain walk refused C at every use.
+    created_at = _now_ms()
+    carry = mint_carry_under(
+        ctx,
+        parent_cap_entity.to_dict() if parent_cap_entity is not None else {},
+        created_at,
+    )
+    if carry.denied is not None:
+        return _error(403, "capability_denied", f"delegate: {carry.denied}")
+    effective_expires = carry.clamp_expiry(created_at, effective_expires)
+    if effective_expires is not None and effective_expires <= created_at:
+        return _error(
+            403, "capability_expired",
+            "delegate: the chain the child joins leaves it no lifetime; "
+            "nothing is written",
+        )
+
     # 5b) RL2 attenuation against the DELEGATOR'S authority (per IA22),
     #     hypothetical-cap form per v1.7 §4.3 step 5. Build a synthetic
     #     "delegator cap" with the resolved role grants + delegator's
@@ -2293,6 +2358,8 @@ async def _handle_delegate(
         parent_hash=parent_cap_hash,
         expires_at=effective_expires,
         operation=_OP_DELEGATE,
+        created_at=created_at,
+        delegation_caveats=carry.caveats(),
     )
 
     # 7) PR-2 (v2.0 §6.6 SEC-2): post-issue exclusion re-check on the
@@ -2503,65 +2570,16 @@ class _RoleExclusionWatcher:
         return None
 
 
-class _RoleDefinitionWatcher:
-    """InternalHook: IA11 option (b) — when a role-definition entity is
-    written by a path other than `system/role:define` (e.g. direct
-    `tree:put` or `tree-sync`), trigger a `re-derive` cascade.
-
-    Detection rule: fire only when the change context's
-    `handler_pattern != ROLE_HANDLER_PATTERN`. This prevents a
-    double-cascade when the role handler itself wrote the definition
-    (the `:define` op already cascaded synchronously inside the
-    handler).
-    """
-
-    def __init__(self, ext: RoleExtension) -> None:
-        self._ext = ext
-
-    def on_change_sync(self, event: ChangeEvent) -> int | None:
-        if event.kind != ChangeKind.CREATED and event.kind != ChangeKind.UPDATED:
-            return None
-        entity = event.entity
-        if entity is None or entity.type != ROLE_TYPE:
-            return None
-        # Avoid double-cascade when our own `:define` op authored this
-        # write.
-        ctx = event.context
-        if ctx.handler_pattern == ROLE_HANDLER_PATTERN:
-            return None
-        local_peer_id = self._ext._local_peer_id
-        decomposed = parse_role_definition_path(event.uri, local_peer_id)
-        if decomposed is None:
-            return None
-        context, role_name = decomposed
-        # IA11 option (b) cascade: the watcher fires for direct tree:put
-        # arrivals (bypassing :define). We don't have a caller capability
-        # at the sync-hook layer — the writer already passed V7's tree:put
-        # capability check, so we treat this cascade as wildcard-authorized
-        # within the role extension. Per-assignee RL2 (SI-15) does not
-        # apply here in the same way as `:define` / `:re-derive`; the
-        # watcher is OPTIONAL defense-in-depth for misconfigured
-        # deployments (per v1.6 §1.3 capability-discipline framing).
-        wildcard_grants = [
-            {
-                "handlers": {"include": ["*"]},
-                "resources": {"include": ["*"]},
-                "operations": {"include": ["*"]},
-            }
-        ]
-        _re_derive_role_internal(
-            self._ext._pathway,
-            self._ext._keypair,
-            context=context,
-            role_name=role_name,
-            parent_hash=None,
-            parent_cap_expires_at=None,
-            caller_grants=wildcard_grants,
-            caller_expires_at=None,
-            local_peer_id_for_attenuation=local_peer_id,
-            operation=_OP_RE_DERIVE,
-        )
-        return None
+# ⛔ **There is no definition observer** (ROLE draft R1, arch `-10-s` G-10s-P1).
+# A `_RoleDefinitionWatcher` used to run `_re_derive_role_internal` with
+# WILDCARD `caller_grants` whenever a `system/role` entity was written other
+# than by this handler, a sync arrival included. That cascade minted with no
+# caller, so tree `put` on one definition path (or a definition that synced in)
+# became authority this peer signed for every assignee. A role entity written
+# other than through this handler triggers nothing; a deployment that wants
+# assignees re-derived calls `re-derive`, which RL2 judges against its caller.
+# The exclusion watcher above stays: it only removes authority.
+# Held by `TestRoleObserve` in `tests/unit/test_role.py` (ROLE-OBSERVE-1/-2).
 
 
 # ⚠ **`_assignment_names_party` and `register_role_assignments_as_party_config`
@@ -2580,20 +2598,14 @@ class _RoleDefinitionWatcher:
 class RoleExtension(Extension):
     """Extension that wires the role machinery to the emit pathway.
 
-    Two responsibilities (per EXTENSION-ROLE.md):
+    One responsibility (per EXTENSION-ROLE.md): the fleet-wide reactive
+    sweep on exclusion entities (§6.5 IA8) — when an exclusion entity for
+    `system/role/{context}/excluded/{peer_id}` arrives via tree-sync (or
+    local write), this peer sweeps its own role-derived subtree for that
+    (context, peer) so caps it holds locally are deleted.
 
-    1. Fleet-wide reactive sweep on exclusion entities (§6.5 IA8) —
-       when an exclusion entity for `system/role/{context}/excluded/
-       {peer_id}` arrives via tree-sync (or local write), this peer
-       sweeps its own role-derived subtree for that (context, peer)
-       so caps it holds locally are deleted.
-
-    2. IA11 option (b) re-derive cascade on role-definition mutation
-       outside the role handler — when a `system/role` entity is
-       written by direct `tree:put` (or arrives via tree-sync), trigger
-       a `re-derive` cascade for that role. The `system/role:define`
-       op cascades synchronously on its own; the hook's discriminator
-       (change context's `handler_pattern`) avoids double-cascading.
+    It observes no definition or assignment write: those mint nothing
+    (ROLE draft R1).
 
     Usage:
         peer = (PeerBuilder()
@@ -2610,7 +2622,6 @@ class RoleExtension(Extension):
         self._keypair: Keypair | None = None
         self._local_peer_id: str = ""
         self._exclusion_watcher: _RoleExclusionWatcher | None = None
-        self._definition_watcher: _RoleDefinitionWatcher | None = None
 
     def initialize(self, ctx: ExtensionContext) -> None:
         if ctx.emit_pathway is None:
@@ -2619,14 +2630,9 @@ class RoleExtension(Extension):
         self._keypair = ctx.keypair
         self._local_peer_id = ctx.peer_id
         self._exclusion_watcher = _RoleExclusionWatcher(self)
-        self._definition_watcher = _RoleDefinitionWatcher(self)
         ctx.emit_pathway._add_internal_hook(
             self._exclusion_watcher,
             name="role/exclusion-sweep",
-        )
-        ctx.emit_pathway._add_internal_hook(
-            self._definition_watcher,
-            name="role/definition-cascade",
         )
 
     def shutdown(self) -> None:
@@ -2634,8 +2640,6 @@ class RoleExtension(Extension):
             return
         if self._exclusion_watcher is not None:
             self._pathway._remove_internal_hook(self._exclusion_watcher)
-        if self._definition_watcher is not None:
-            self._pathway._remove_internal_hook(self._definition_watcher)
 
 
 # =============================================================================

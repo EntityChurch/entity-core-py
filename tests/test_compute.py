@@ -2138,7 +2138,7 @@ class TestApplyCapabilityDualCheck:
         result = evaluate(expr, Scope(), Budget(), ctx)
         assert is_error(result)
         assert result["data"]["code"] == ERR_PERMISSION_DENIED
-        assert "Handler grant does not cover" in result["data"]["message"]
+        assert "Handler ceiling does not cover" in result["data"]["message"]
 
     def test_provided_cap_does_not_cover_target(self):
         """Handler grant covers; provided cap doesn't. Denied."""

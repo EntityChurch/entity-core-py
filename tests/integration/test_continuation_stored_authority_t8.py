@@ -49,6 +49,7 @@ from entity_handlers.continuation import (
     CONTINUATION_JOIN_TYPE,
     CONTINUATION_TYPE,
 )
+from tests.continuation_caps import bind_as_installed
 
 HOUR_MS = 3_600_000
 
@@ -229,7 +230,9 @@ def _bound(peer, path: str) -> bool:
 
 
 def _bind_continuation(peer, path: str, data: dict, typ: str = CONTINUATION_TYPE) -> None:
-    peer.emit_pathway.emit(path, Entity(type=typ, data=data), EmitContext.bootstrap())
+    """Bound as a past install would have bound it, proof included (§20.1):
+    these rows are about what an advance re-verifies, not about planting."""
+    bind_as_installed(peer.emit_pathway, path, Entity(type=typ, data=data), EmitContext.bootstrap())
 
 
 def _self_authored_attack(installer: Keypair, host: Keypair):
@@ -655,6 +658,31 @@ class TestTheResultDeliverTokenIsBounded:
         )
         assert res.status == 200, (res.status, res.code, res.error)
         assert _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_install_caveat_1_a_denying_chain_refuses_the_install(self):
+        """INSTALL-CAVEAT-1 (CONTINUATION resume §10.2, Am. 3 §11): a
+        `deliver_to` on the host's inbox under a `dispatch_capability` that
+        carries `{no_delegation: true}` — every advance would mint no result
+        token — is `403 capability_denied`, and nothing is stored."""
+        peer, _, _, _, path, res = await self._install_with_deliver_to(
+            "system/inbox/t8-mine", [_receive_grant("system/inbox/t8-mine")],
+            leaf_caveats={"no_delegation": True},
+        )
+        assert (res.status, res.code) == (403, "capability_denied"), (res.status, res.code, res.error)
+        assert not _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_install_caveat_1_runs_before_the_installer_bound(self):
+        """Am. 3 §11: the check runs before §3.6a's *Bounded by the
+        installer*, so a pattern `deliver_to` under a denying chain answers
+        `capability_denied`, not `scope_exceeds_authority`."""
+        peer, _, _, _, path, res = await self._install_with_deliver_to(
+            "system/inbox/*", [_receive_grant("system/inbox/*")],
+            leaf_caveats={"no_delegation": True},
+        )
+        assert (res.status, res.code) == (403, "capability_denied"), (res.status, res.code)
+        assert not _bound(peer, path)
 
     @pytest.mark.asyncio
     async def test_a_wildcard_deliver_to_is_not_one_path(self):

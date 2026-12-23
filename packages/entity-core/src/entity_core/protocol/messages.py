@@ -101,31 +101,15 @@ _EXECUTE_MEMBER_TYPES: dict[str, tuple[type, ...]] = {
     "expires_at": (int,),
     "resource": (dict,),
     "deliver_to": (dict,),
+    # Core `-C` Am. 9 row 66: `deliver_token` has been a §3.2 member since
+    # 0.8.4.11 (`-E`), beside `deliver_to`, so member types judges it —
+    # `deliver_token: 5` is `400 invalid_request` ahead of the signature.
+    # ⛔ It was held out of this table on D-9's reading (*"MUST NOT refuse an
+    # extension's member"*), which is about members §3.2 does NOT declare:
+    # that rule still holds, and the row
+    # `test_an_extensions_member_is_not_refused_at_core_member_types` keeps it.
+    "deliver_token": (bytes, bytearray),
 }
-
-#: ⛔ **`deliver_token` IS NOT HERE, AND THAT IS
-#: D-9** (§2.10, §5.2; 0.8.3.29). They were, and go's
-#: `session_amend_d9_extension_member_not_core_typed` measured the cost: a
-#: `deliver_token: 5` under a forged signature answered **`400
-#: invalid_request`** where the rule is **`401`**.
-#:
-#: > *"A peer MUST NOT refuse an extension's member at core member types:
-#: > that would answer one input with a code that differs by which
-#: > extensions a peer runs, ahead of the signature, deadline and chain
-#: > every peer emits."*
-#:
-#: `deliver_token` is `EXTENSION-INBOX`'s and does not appear in §3.2. **The
-#: extension judges
-#: its own member, with its own code, after this order has admitted the
-#: request** — so a peer running INBOX and a peer not running it answer the
-#: same input the same way at the core, which is the property D-9 exists for.
-#:
-#: ⚠ **This is the half a thorough implementation gets wrong.** Typing more
-#: members looks strictly safer and is not: it moves a refusal ahead of the
-#: signature, where the code becomes a function of the peer's extension set.
-#: The table mirrors **§3.2's declaration**, not everything this peer can
-#: read off an EXECUTE.
-_EXTENSION_EXECUTE_MEMBERS = ("deliver_token",)
 
 
 #: §3.2's **required** members: *"Required fields: request_id, uri, operation,

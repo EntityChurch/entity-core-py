@@ -11,9 +11,8 @@ Exercises the full lifecycle on a peer constructed via PeerBuilder:
   context); the linkage entity at the sibling `derived-tokens/`
   subtree (SI-5) keeps unassign precise per role.
 - RoleExtension installed via `with_all_handlers()`:
-    * IA11 option (b) — direct tree:put to a role-definition path
-      cascades through `re-derive` even when the `:define` op is not
-      used.
+    * ROLE draft R1 — a direct tree:put to a role-definition path
+      mints nothing: there is no definition observer.
     * IA8 — exclusion entities arriving by direct emit (simulating
       tree-sync from another peer) trigger the local sweep.
 """
@@ -399,10 +398,10 @@ class TestRoleExtensionOnPeer:
         ]
         assert len(installed) == 1
 
-    def test_external_role_definition_write_triggers_cascade(self):
-        """IA11 option (b): a direct emit of a role-definition entity
-        (bypassing :define) triggers the watcher and re-derives all
-        assignments for that role."""
+    def test_external_role_definition_write_mints_nothing(self):
+        """ROLE-OBSERVE-1 (ROLE draft R1): a role definition written by
+        tree `put` (bypassing :define) re-derives nothing — B keeps the
+        token it had, and the wider grants reach no one."""
         peer = _build_peer()
         assignee_hex = _assignee_hex()
 
@@ -439,19 +438,22 @@ class TestRoleExtensionOnPeer:
                 type=ROLE_TYPE,
                 data={"name": "operator", "grants": wider},
             ),
-            EmitContext.bootstrap(),
+            EmitContext.handler(
+                author=peer.peer_id,
+                handler_pattern="system/tree",
+                operation="put",
+            ),
         )
 
         old_path = role_derived_token_path(
             "admin", assignee_hex, old_token,
         )
-        assert peer.emit_pathway.entity_tree.get(old_path) is None
-        # Linkage now points to a different token.
+        assert peer.emit_pathway.entity_tree.get(old_path) is not None
         link_h = peer.emit_pathway.entity_tree.get(
             role_derived_token_link_path("admin", assignee_hex, "operator"),
         )
         link_entity = peer.emit_pathway.content_store.get(link_h)
-        assert link_entity.data["token_hash"] != old_token
+        assert link_entity.data["token_hash"] == old_token
 
     def test_external_exclusion_write_triggers_fleet_sweep(self):
         """IA8: an exclusion entity written by direct emit (simulating

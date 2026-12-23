@@ -862,22 +862,25 @@ class _Descent:
         return "field-spec declares none of type_ref, array_of, map_of, union_of, type_param"
 
     def _type_ref(self, value: Any, ref: Any, level: int) -> _Verdict:
-        """A `type_ref`: each `extends` link followed is a level, and so is the
-        descent into a record's value (-M Am. 2 §10.3). A primitive's value is
-        not nested, so validating it spends none."""
+        """A `type_ref`: the `type_ref` descended is a level, and so is each
+        `extends` link of the type it reaches (-M Am. 4 §12, Am. 5 §13: *"each
+        `type_ref` descended and each `extends` link of the type it reaches"*).
+
+        ⛔ **The `type_ref` was a level only when it reached a record** (the
+        descent into its value), so a member typed N links above a primitive
+        cost N, not 1 + N: VIOLATION-FIELD-6 at 64 links (65 levels) was
+        `valid: true` here. go `-10-j` R3 found the same at go.
+        """
         if not isinstance(ref, str):
             return "type_ref is not a type name"
         shape = self.shape(ref)
         if shape.unresolved is not None:
             return f"declared type {ref} does not resolve ({shape.unresolved})"
-        level += shape.links
+        level += 1 + shape.links
         if level > MAX_VALIDATE_LEVELS:
             return f"declared {ref}: {_too_deep()}"
         if shape.primitive is not None:
             return _primitive_check(shape.primitive, value)
-        level += 1
-        if level > MAX_VALIDATE_LEVELS:
-            return f"declared {ref}: {_too_deep()}"
         if not isinstance(value, dict) or shape.fields is None:
             return f"declared {ref}, a record type, and the value is not a map"
         return self.members(value, shape.fields, level)

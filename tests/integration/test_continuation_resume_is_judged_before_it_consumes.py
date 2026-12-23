@@ -343,6 +343,65 @@ class TestResumeBounds2ThroughItsRecordingTarget:
         assert b.ttl in (40, 41), b
 
 
+class TestResumeBounds2IntoRecord:
+    """RESUME-BOUNDS-2 with `system/validate/record` as its target (core `-D`
+    Am. 5 §10.3), as go's oracle drives it where the peer provides `record`:
+    the target reports the `bounds` it received, so a relay that fills an
+    absent `ttl` hides nothing."""
+
+    async def _resume_into_record(self, bounds: dict, chain_id: str) -> dict:
+        peer = (
+            PeerBuilder().with_keypair(Keypair.generate())
+            .with_all_handlers().with_conformance_handlers().build()
+        )
+        path = f"system/continuation/suspended/judged-rb2r-{chain_id}"
+        ep = peer.emit_pathway
+        ep.emit(ep.entity_tree.normalize_uri(path), Entity(
+            type=CONTINUATION_SUSPENDED_TYPE, data={
+                "target": f"entity://{peer.peer_id}/system/validate/record",
+                "operation": "record",
+                "params": {},
+                "reason": "validation_test",
+                "chain_id": chain_id,
+                "original_author": create_identity_entity(peer.keypair).compute_hash(),
+                "suspended_at": int(time.time() * 1000),
+            },
+        ), EmitContext.bootstrap())
+        everything = {"grants": [{
+            "handlers": {"include": ["*"]},
+            "resources": {"include": ["*"]},
+            "operations": {"include": ["*"]},
+        }]}
+        res = await peer._dispatch_local_execute(
+            f"entity://{peer.peer_id}/system/continuation", "resume",
+            {"type": "system/continuation/resume-request", "data": {"bounds": bounds}},
+            everything, None, None, [path],
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+        return (res.result or {}).get("data", {}).get("bounds")
+
+    @pytest.mark.asyncio
+    async def test_a_carried_ttl_arrives_as_sent(self):
+        """② `{budget: 9, ttl: 41}`: record received ttl 41 and budget 9 —
+        not 40, which is what this peer's dispatch leaves after its own
+        decrement — on the suspended entry's chain."""
+        b = await self._resume_into_record({"budget": 9, "ttl": 41}, "rb2r-two")
+        assert b is not None, "record reported no bounds"
+        assert (b.get("ttl"), b.get("budget"), b.get("chain_id")) == (41, 9, "rb2r-two"), b
+
+    @pytest.mark.asyncio
+    async def test_partial_bounds_arrive_with_the_resumes_default_ttl(self):
+        """① `{budget: 7, chain_id: other}`: budget 7, the ttl the resume
+        seeded (the peer's default), and the suspended entry's chain_id."""
+        b = await self._resume_into_record(
+            {"budget": 7, "chain_id": "validate-rb2r-other"}, "rb2r-one",
+        )
+        assert b is not None, "record reported no bounds"
+        assert b.get("chain_id") == "rb2r-one", b
+        assert b.get("budget") == 7, b
+        assert isinstance(b.get("ttl"), int), b
+
+
 class TestResumeMerge1TheResolutionMergesAsMergeMode:
     """RESUME-MERGE-1 (R3)."""
 

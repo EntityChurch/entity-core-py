@@ -28,8 +28,10 @@ from entity_core.storage.trie import build_trie, collect_all_bindings
 from entity_core.types.deletion_marker import is_deletion_marker
 from entity_handlers.auto_version import REVISION_CONFIG_TYPE, AutoVersionExtension
 from entity_handlers.revision import (
+    _APPLYING_ARMED_KIND,
     CONFLICT_TYPE,
     VERSION_ENTRY_TYPE,
+    _applying_generation,
     _compute_prefix_hash,
     _config_path_for_prefix,
     _conflict_path,
@@ -295,7 +297,9 @@ class TestOneActIsOneVersion:
         assert _head(ctx, "proj/") == v1
 
 
-def _interrupted_apply(emit: EmitPathway, ctx: HandlerContext) -> tuple[bytes, bytes]:
+def _interrupted_apply(
+    emit: EmitPathway, ctx: HandlerContext, *, armed: bool = True,
+) -> tuple[bytes, bytes]:
     """A peer that stopped partway through a fast-forward: the record names
     the target, one of its bindings landed, head still names the old version.
     Written straight to the index — no hook ran, as no hook would after a kill."""
@@ -312,10 +316,12 @@ def _interrupted_apply(emit: EmitPathway, ctx: HandlerContext) -> tuple[bytes, b
     files.update({f"f{i}.txt": {"c": i} for i in range(N_FILES)})
     target = _remote_version(cs, files, [v1])
     _bind_remote_ref(ctx, "proj/", target)
-    tree.set(
-        tree.normalize_uri(_applying_path(ph)),
-        cs.put(Entity(type="system/hash", data={"hash": target})),
-    )
+    record = Entity(type="system/hash", data={"hash": target})
+    record_uri = tree.normalize_uri(_applying_path(ph))
+    tree.set(record_uri, cs.put(record))
+    if armed:
+        # The apply wrote this record, so it left the proof (kept-version §3l).
+        emit.armed_records.arm(_APPLYING_ARMED_KIND, record_uri, _applying_generation(record))
     tree.set(tree.normalize_uri("proj/f0.txt"), cs.put(Entity(type="test/file", data={"c": 0})))
     return v1, target
 
@@ -352,6 +358,28 @@ class TestAnApplyThatStoppedIsCompletedBeforeThePrefixIsServed:
         assert r["status"] == 200
         assert r["result"]["data"]["head"] == target
         assert r["result"]["data"]["pending"] == 0
+
+
+class TestH11Auth3APlantedApplyingRecordAppliesNothing:
+    """H11-AUTH-3 (kept-version §3l; binding-admits Am. 9 §22.2's first row):
+    an `applying` record bound by tree `put`, naming a version of the writer's
+    choosing, is removed and binds nothing; the control is the record an
+    apply wrote (REV-APPLY-RECOVERS above)."""
+
+    @pytest.mark.asyncio
+    async def test_a_planted_record_is_removed_and_applies_nothing(self, emit, ctx):
+        v1, target = _interrupted_apply(emit, ctx, armed=False)
+        ph = _compute_prefix_hash(ctx, "proj/")
+
+        r = await revision_handler(
+            "system/revision", "status", {"data": {"prefix": "proj/"}}, ctx,
+        )
+
+        assert r["status"] == 200
+        assert r["result"]["data"]["head"] == v1, "the planted version was applied"
+        for i in range(1, N_FILES):
+            assert emit.entity_tree.get(emit.entity_tree.normalize_uri(f"proj/f{i}.txt")) is None
+        assert emit.entity_tree.get(emit.entity_tree.normalize_uri(_applying_path(ph))) is None
 
 
 class TestTheConflictNamesTheCallersSide:

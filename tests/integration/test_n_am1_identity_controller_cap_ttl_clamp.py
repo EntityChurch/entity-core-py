@@ -227,3 +227,49 @@ class TestWithinItsOwnBoundIsEquality:
         assert not _controller_cap_within_its_own_bound(
             cap, self._CREATED + _DAY, carry, self._CREATED + _TTL,
         )
+
+
+class TestAChainThatLeavesNoLifetimeRefusesConfigureUpFront:
+    """ROLE Am. 1 §8.4 (G-10j-5, arch `-10-t`): `configure` under a presented
+    chain whose least `max_delegation_ttl` is zero can mint nothing usable, so
+    it is refused before its first write — `403 capability_expired`, go
+    `-11-b` §1.1's code — and empty `controller_grants` do not escape it: a
+    controller cap is minted per controller whatever its grants."""
+
+    def _configure(self, w: _World, presenting: Entity, grants: list) -> dict:
+        hc = handler_ctx(w.ctx)
+        hc.caller_capability = presenting.data
+        hc.caller_capability_hash = presenting.compute_hash()
+        hc.caller_capability_granter_peer_id = w.ctx.keypair.peer_id
+        return asyncio.run(identity_handler(
+            "system/identity", "configure",
+            {"data": {"trusts_quorum": w.q, "controller_grants": grants}},
+            hc,
+        ))
+
+    def _nothing_stored(self, w: _World) -> None:
+        tree = w.ctx.pathway.entity_tree
+        assert tree.get(tree.normalize_uri("system/identity/peer-config")) is None
+        assert tree.list_prefix(tree.normalize_uri(
+            "system/capability/grants/identity/peer-to-controller/",
+        )) == []
+
+    def test_a_zero_ttl_chain_is_refused_and_stores_nothing(self) -> None:
+        w = _World(91_000)
+        now = int(time.time() * 1000)
+        res = self._configure(w, w.leaf(now, {"max_delegation_ttl": 0}), [_GRANT])
+        assert (res["status"], res["result"]["data"]["code"]) == (403, "capability_expired"), res
+        self._nothing_stored(w)
+
+    def test_empty_controller_grants_do_not_escape_it(self) -> None:
+        w = _World(91_010)
+        now = int(time.time() * 1000)
+        res = self._configure(w, w.leaf(now, {"max_delegation_ttl": 0}), [])
+        assert (res["status"], res["result"]["data"]["code"]) == (403, "capability_expired"), res
+        self._nothing_stored(w)
+
+    def test_control_a_positive_ttl_configures(self) -> None:
+        w = _World(91_020)
+        now = int(time.time() * 1000)
+        res = self._configure(w, w.leaf(now, {"max_delegation_ttl": _TTL}), [_GRANT])
+        assert res["status"] == 200, res

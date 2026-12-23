@@ -779,6 +779,20 @@ LOCAL_FILES_HANDLER_MANIFEST = build_handler_manifest(
             "resources": {"include": ["system/content/descriptor/*"]},
             "operations": {"include": ["put"]},
         },
+        # LF-3 (`PROPOSAL-WRITING-A-LOCAL-FILES-ROOT-IS-ADMINISTRATION-…`
+        # §3): reading the root mappings at startup, and the watcher
+        # configuration `watch` writes (§9). py builds no watcher yet; the
+        # entry is the declared grant, as §3.1 states it.
+        {
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": ["system/config/local/files/*"]},
+            "operations": {"include": ["get"]},
+        },
+        {
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": ["system/config/local/files/watch/*"]},
+            "operations": {"include": ["put"]},
+        },
     ],
 )
 

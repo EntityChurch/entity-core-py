@@ -33,7 +33,7 @@ from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_handlers.compute import (
     ERR_DIVISION_BY_ZERO,
-    ERR_INSTALLATION_GRANT_INVALID,
+    ERR_ROOT_EXPRESSION_CHANGED,
     ComputeExtension,
 )
 
@@ -228,17 +228,16 @@ async def test_a_frozen_subgraph_writes_code_only(rig):
     ))
     data = await _install(ext, ep, keypair)
 
-    # Strip the installation grant — the next re-evaluation freezes the
-    # subgraph and writes ERR_INSTALLATION_GRANT_INVALID to result_path.
+    # Rebind the root to an expression install did not audit — the
+    # re-evaluation that trigger runs freezes the subgraph and writes
+    # ERR_ROOT_EXPRESSION_CHANGED to result_path (B-474 K1). (This row used to
+    # strip `installation_grant` from the subgraph record by a plain emit; a
+    # record install did not write now arms nothing, binding-admits §22.2.)
     sg_path = entity_tree.normalize_uri(data["subgraph_path"])
-    subgraph = content_store.get(entity_tree.get(sg_path))
-    stripped = {k: v for k, v in subgraph.data.items() if k != "installation_grant"}
-    ep.emit(sg_path, Entity(type="system/compute/subgraph", data=stripped))
-
-    ep.emit("app/data", Entity(type="compute/literal", data={"value": 2}))
+    ep.emit("app/expr", Entity(type="compute/literal", data={"value": 2}))
 
     written = _read(content_store, entity_tree, data["result_path"])
     assert written is not None, "the freeze must write its error"
-    assert written.data == {"code": ERR_INSTALLATION_GRANT_INVALID}
+    assert written.data == {"code": ERR_ROOT_EXPRESSION_CHANGED}
     frozen = content_store.get(entity_tree.get(sg_path))
     assert frozen.data["status"] == "frozen"

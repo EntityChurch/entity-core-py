@@ -19,6 +19,7 @@ from entity_handlers.continuation import (
     _synthesized_step_key,
 )
 from tests.continuation_caps import (
+    bind_as_installed,
     carry,
     host_dispatch_cap,
     host_grants,
@@ -126,7 +127,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/my-cont"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         # Advance with a result
         params = {
@@ -168,7 +169,7 @@ class TestContinuationHandler:
             data["on_error"] = {"uri": "system/inbox/errs", "operation": "receive"}
         cont_path = "system/inbox/v133"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
-        emit_pathway.emit(
+        bind_as_installed(emit_pathway,
             full_uri, Entity(type=CONTINUATION_TYPE, data=data),
             EmitContext.protocol(author=keypair.peer_id),
         )
@@ -336,7 +337,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/transform-test"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         # Advance with nested result
         params = {
@@ -379,7 +380,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/invalid-mode-test"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         params = {
             "continuation_path": cont_path,
@@ -415,7 +416,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/limited-cont"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         # Advance
         params = {
@@ -457,7 +458,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/exhausted"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         params = {
             "continuation_path": cont_path,
@@ -493,7 +494,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/join-test"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         # Advance with first slot
         params = {
@@ -537,7 +538,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/join-complete"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         # Advance with second slot
         params = {
@@ -583,7 +584,7 @@ class TestContinuationHandler:
         cont_path = "system/inbox/join-dup"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
         emit_ctx = EmitContext.protocol(author=keypair.peer_id)
-        emit_pathway.emit(full_uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, full_uri, continuation, emit_ctx)
 
         # Try to fill slot-a again
         params = {
@@ -706,7 +707,7 @@ class TestContinuationResourceTargets:
 
         cont_path = "system/inbox/rexec-fetch"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
-        emit_pathway.emit(
+        bind_as_installed(emit_pathway,
             full_uri, continuation, EmitContext.protocol(author=keypair.peer_id)
         )
 
@@ -750,7 +751,7 @@ class TestContinuationResourceTargets:
 
         cont_path = "system/inbox/no-resource"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
-        emit_pathway.emit(
+        bind_as_installed(emit_pathway,
             full_uri, continuation, EmitContext.protocol(author=keypair.peer_id)
         )
 
@@ -805,7 +806,7 @@ class TestContinuationResourceTargets:
 
         cont_path = "system/inbox/excluded-forward"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
-        emit_pathway.emit(
+        bind_as_installed(emit_pathway,
             full_uri, continuation, EmitContext.protocol(author=keypair.peer_id)
         )
 
@@ -864,7 +865,8 @@ class TestContinuationResourceTargets:
         emit_pathway, ctx, keypair = setup_context
 
         only = "system/validate/only/item"
-        emit_pathway.emit(
+        bind_as_installed(
+            emit_pathway,
             emit_pathway.entity_tree.normalize_uri("system/inbox/all-excluded"),
             Entity(type=CONTINUATION_TYPE, data={
                 "target": "entity://peer-b/system/tree",
@@ -920,7 +922,7 @@ class TestContinuationResourceTargets:
 
         cont_path = "system/inbox/join-cont"
         full_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
-        emit_pathway.emit(
+        bind_as_installed(emit_pathway,
             full_uri, continuation, EmitContext.protocol(author=keypair.peer_id)
         )
 
@@ -1405,7 +1407,7 @@ class TestContinuationInstall:
         })
         path = "system/inbox/v19-extract"
         uri = emit_pathway.entity_tree.normalize_uri(path)
-        emit_pathway.emit(uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, uri, continuation, emit_ctx)
 
         calls: list[dict] = []
 
@@ -1459,7 +1461,7 @@ class TestContinuationInstall:
         })
         path = "system/inbox/v19-ops"
         uri = emit_pathway.entity_tree.normalize_uri(path)
-        emit_pathway.emit(uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, uri, continuation, emit_ctx)
 
         calls: list[dict] = []
 
@@ -1498,7 +1500,7 @@ class TestContinuationInstall:
         })
         path = "system/inbox/v116-merge"
         uri = emit_pathway.entity_tree.normalize_uri(path)
-        emit_pathway.emit(uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, uri, continuation, emit_ctx)
 
         calls: list[dict] = []
 
@@ -1538,7 +1540,7 @@ class TestContinuationInstall:
         })
         path = "system/inbox/v116-merge-nonmap"
         uri = emit_pathway.entity_tree.normalize_uri(path)
-        emit_pathway.emit(uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, uri, continuation, emit_ctx)
 
         calls: list[dict] = []
 
@@ -1711,7 +1713,7 @@ class TestContinuationInstall:
         })
         path = "system/inbox/v19-a1"
         uri = emit_pathway.entity_tree.normalize_uri(path)
-        emit_pathway.emit(uri, continuation, emit_ctx)
+        bind_as_installed(emit_pathway, uri, continuation, emit_ctx)
 
         # Inbound error status -> early on_error path -> delivery raises.
         resp = await continuation_handler("system/continuation", "advance", {
@@ -1901,7 +1903,7 @@ class TestContinuationInstall:
         })
         cont_path = "system/inbox/validate-tops"
         cont_uri = emit_pathway.entity_tree.normalize_uri(cont_path)
-        emit_pathway.emit(cont_uri, cont, emit_ctx)
+        bind_as_installed(emit_pathway, cont_uri, cont, emit_ctx)
 
         await continuation_handler("system/continuation", "advance", {"data": {
             "continuation_path": cont_path,

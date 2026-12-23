@@ -118,6 +118,11 @@ from entity_core.storage.emit import EmitContext
 from entity_core.storage.retention import Effect
 from entity_core.utils.ecf import Hash, is_hash_ref
 from entity_core.utils.path import invariant_signature_path, sanitize_path_segment
+from entity_handlers._armed import (
+    arm_continuation,
+    continuation_is_armed,
+    disarm_continuation,
+)
 from entity_handlers._chain_proof import (
     find_request_signature,
     effect_at,
@@ -728,6 +733,27 @@ async def _handle_install(
         if refusal is not None:
             return _error_response(403, *refusal)
 
+    # ⭐ INSTALL-CAVEAT-1 (CONTINUATION resume draft §10.2, Am. 3 §11;
+    # SA-PY-178): an install that carries a `deliver_to` runs `-N` rule 4's
+    # caveat check for the `dispatch_capability`'s chain, the result
+    # `deliver_token` in the child's place. Where it denies, the install is
+    # refused `403 capability_denied` and stores nothing: every advance would
+    # mint nothing (`_mint_result_deliver_token` returns `None` on the same
+    # denial), and the loss would reach no one who could act on it. The chain
+    # resolves exactly as the advance's mint resolves it — the same call over
+    # the same capability — and every such install is judged, the peer's own
+    # included. Before §3.6a's installer bound, so a pattern `deliver_to`
+    # under a denying chain answers this.
+    if params.get("deliver_to") is not None:
+        carry = mint_carry_under(ctx, cap_entity.to_dict(), int(time.time() * 1000))
+        if carry.denied is not None:
+            return _error_response(
+                403, CODE_CAPABILITY_DENIED,
+                f"install: the dispatch_capability's chain denies the result "
+                f"deliver_token every advance would mint ({carry.denied}); "
+                f"nothing is stored",
+            )
+
     # T8 class 4 (§3.6a v1.27): `deliver_to` is bounded by the installer's
     # presented capability, here, where that capability is presented.
     if params.get("deliver_to") is not None:
@@ -833,7 +859,12 @@ def _bind_installed_continuation(
     full_uri = ctx.emit_pathway.entity_tree.normalize_uri(install_path)
     emit_ctx = EmitContext.from_handler_grant(ctx, "install")
     result = ctx.emit_pathway.emit(full_uri, continuation_entity, emit_ctx)
-    return result.status in (200, 207)
+    if result.status not in (200, 207):
+        return False
+    # binding-admits §20.1: install is this record's validating operation, so
+    # it records the proof an advance arms on (CONTINUATION-PLANT-1).
+    arm_continuation(ctx.emit_pathway, full_uri, continuation_entity)
+    return True
 
 
 def _continuation_chain_hashes(store, leaf_hash: Any) -> set[bytes]:
@@ -1044,6 +1075,25 @@ async def _handle_advance(
                 CODE_CAPABILITY_DENIED,
                 f"insufficient capability for path: {continuation_path}",
             )
+
+    # ⛔ binding-admits Am. 1 §4's never-armed row, Am. 7 §20.1, Am. 9 §22.2
+    # (CONTINUATION-PLANT-1): only a record its validating operation wrote
+    # arms its `dispatch_capability`. A continuation bound by tree `put` over
+    # an installed one, naming the capability this peer retains for it beside
+    # a target, params or `deliver_to` of the writer's choosing, advances
+    # nothing — go's `armedRecord` answers the same no-op. W9 is judged first:
+    # a record naming no `dispatch_capability` still reaches its `400` below,
+    # since no install could have stored it.
+    if (
+        cont_type in (CONTINUATION_TYPE, CONTINUATION_JOIN_TYPE)
+        and cont_data.get("dispatch_capability")
+        and not continuation_is_armed(ctx.emit_pathway, full_uri, continuation_entity)
+    ):
+        logger.info(
+            "The continuation at %s is not one its validating operation wrote: "
+            "it advances nothing (binding-admits §20.1)", continuation_path,
+        )
+        return _advancement_not_found()
 
     if cont_type == CONTINUATION_TYPE:
         # Forward continuation
@@ -1771,6 +1821,7 @@ async def _advance_forward(
             ctx.emit_pathway.delete(full_uri, emit_ctx)
             # The authority ends at the last execution (companion item 20).
             release_chain_proof(ctx, effect_at(ctx, "continuation", full_uri))
+            disarm_continuation(ctx.emit_pathway, full_uri)
         else:
             # Update with decremented count
             new_cont_data = dict(cont_data)
@@ -2013,6 +2064,11 @@ async def _sweep_one_join(
     if cont_data.get("completion_deadline_ms") is None:
         state.paths.discard(continuation_path)
         return
+    # The deadline sweep dispatches a fire-partial under the join's
+    # `dispatch_capability` too, so it arms only what install wrote (§20.1).
+    if not continuation_is_armed(ctx.emit_pathway, full_uri, entity):
+        state.paths.discard(continuation_path)
+        return
     # A fresh chain id per swept join (mirrors Go's dispatchChainID: inherit
     # the advancing request's chain if it already carries one, else mint
     # fresh) — this is housekeeping on a DIFFERENT join than the one this
@@ -2202,6 +2258,7 @@ def _age_join_after_fire(
         # Exhaustion is the join's end too — the other half of the same event
         # (companion item 20); a fire-partial reap reaches here, not §3.3.
         release_chain_proof(ctx, effect_at(ctx, "continuation", full_uri))
+        disarm_continuation(ctx.emit_pathway, full_uri)
         return None
 
     new_cont_data = dict(cont_data)

@@ -378,7 +378,7 @@ class TestConnectRenewParamsFmt:
 
 def _ml_dsa_65_authored(
     peer, capability: dict, chain: list[dict], *, carry_author: bool,
-    key_type: str = "ml-dsa-65",
+    key_type: object = "ml-dsa-65",
 ) -> Envelope:
     """A request authored by an ML-DSA-65 `system/peer`, signed under it.
 
@@ -387,10 +387,10 @@ def _ml_dsa_65_authored(
     carries `expires_at`: its author is not the session's peer, so it is an
     unprotected request and must bound its own replay (§4.2a).
     """
-    identity = Entity(
-        type="system/peer",
-        data={"public_key": os.urandom(1952), "key_type": key_type},
-    ).to_dict(include_hash=True)
+    peer_data: dict = {"public_key": os.urandom(1952)}
+    if key_type is not _ABSENT:
+        peer_data["key_type"] = key_type
+    identity = Entity(type="system/peer", data=peer_data).to_dict(include_hash=True)
     identity_hash = identity["content_hash"]
     root = Entity(type=Execute.TYPE, data={
         "request_id": "l2-author",
@@ -413,6 +413,10 @@ def _ml_dsa_65_authored(
     if carry_author:
         included.insert(0, identity)
     return Envelope(root=root, included=included)
+
+
+#: An author whose `system/peer` carries no `key_type` member at all.
+_ABSENT = object()
 
 
 @pytest.mark.asyncio
@@ -445,6 +449,26 @@ class TestKeytypeAuthor1:
             status, code, data = await _send(session, envelope)
             assert (status, code) == (400, "unsupported_key_type"), (status, code)
             assert data.get("request") == request_name(envelope.to_dict())
+        finally:
+            session.close()
+
+    @pytest.mark.parametrize("key_type", [_ABSENT, 5, b"ed25519"], ids=["absent", "uint", "bytes"])
+    async def test_c_row_69_an_author_naming_no_key_type_string_is_401(
+        self, server_peer, key_type,
+    ):
+        """Core `-C` Am. 9 row 69: an identity that names no `key_type`
+        STRING names no algorithm, so it is not refused for its key type —
+        it verifies nothing, and the request has no verified signer: `401`.
+        Never `400 unsupported_key_type` (the control above: a string §1.5
+        does not list)."""
+        kp = Keypair.generate()
+        session, cap, chain = await _established(kp)
+        try:
+            envelope = _ml_dsa_65_authored(
+                server_peer, cap, chain, carry_author=True, key_type=key_type,
+            )
+            status, code, _data = await _send(session, envelope)
+            assert status == 401, (status, code)
         finally:
             session.close()
 

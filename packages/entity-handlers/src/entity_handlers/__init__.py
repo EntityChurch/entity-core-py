@@ -67,6 +67,8 @@ from entity_handlers.conformance import (
     DispatchOutboundHandler,
     ECHO_HANDLER_PATTERN,
     DISPATCH_OUTBOUND_HANDLER_PATTERN,
+    RECORD_HANDLER_PATTERN,
+    RecordHandler,
     dispatch_outbound_narrow_grant,
 )
 from entity_handlers.query import (
@@ -281,6 +283,8 @@ __all__ = [
     "DispatchOutboundHandler",
     "ECHO_HANDLER_PATTERN",
     "DISPATCH_OUTBOUND_HANDLER_PATTERN",
+    "RECORD_HANDLER_PATTERN",
+    "RecordHandler",
     "dispatch_outbound_narrow_grant",
     # Query handler (EXTENSION-QUERY v1.0)
     "QueryExtension",

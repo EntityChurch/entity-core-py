@@ -743,3 +743,32 @@ class TestInEvalPermissionDenied:
         assert result["status"] == 200
         assert result["result"]["type"] == "compute/error"
         assert result["result"]["data"]["code"] == "permission_denied"
+
+
+class TestE1BindsResourceAsRuled:
+    """COMPUTE road Am. 4 (§12): through the registered wrapper, an absent
+    `resource` binds `null` (the name is always bound, never
+    `scope_unreachable`), and a present one binds as its
+    `system/protocol/resource-target` entity carrying the effective targets."""
+
+    async def _resource_seen(self, setup, resource_targets):
+        ext, cs, et, ep, keypair = setup
+        et.set("app/foo/expr", _store(cs, Entity(
+            type="compute/lookup/scope", data={"name": "resource"},
+        )))
+        wrapper = _registered_wrapper(ext, ep)
+        ctx = _handler_ctx(ep, keypair.peer_id, resource_targets=resource_targets)
+        return await wrapper("app/foo", "compute", {}, ctx)
+
+    @pytest.mark.asyncio
+    async def test_an_absent_resource_binds_null(self, setup):
+        result = await self._resource_seen(setup, None)
+        assert result["status"] == 200, result
+        assert result["result"] is None, result  # null, not a scope_unreachable error
+
+    @pytest.mark.asyncio
+    async def test_a_present_resource_binds_its_resource_target_entity(self, setup):
+        result = await self._resource_seen(setup, ["app/data/x"])
+        assert result["status"] == 200, result
+        assert result["result"]["type"] == "system/protocol/resource-target", result
+        assert result["result"]["data"] == {"targets": ["app/data/x"]}, result

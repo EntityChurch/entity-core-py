@@ -76,6 +76,7 @@ from entity_core.protocol.auth import (
 )
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from entity_handlers._armed import arm_continuation
 from entity_handlers._common import error_response, ok_response
 from entity_handlers.reachability import (
     OP_CHECK_REACHABILITY,
@@ -786,6 +787,11 @@ class NetworkExtension(Extension):
             raise RuntimeError(
                 f"bind continuation at {path}: emit status {result.status}"
             )
+        # binding-admits Am. 9 §22.1 (NETWORK-OWN-RECORD-1): `maintain-peer`
+        # is this graph's validating operation and leaves the same proof
+        # install does, or the advance arms nothing and a dropped peer is
+        # never redialled (go hit exactly that).
+        arm_continuation(ctx.emit_pathway, uri, entity)
 
     async def _subscribe_lifecycle(
         self, ctx: HandlerContext, remote_hash: bytes, deliver_uri: str

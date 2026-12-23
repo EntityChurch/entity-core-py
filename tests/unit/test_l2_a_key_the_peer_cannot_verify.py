@@ -144,6 +144,27 @@ class TestKeytypeGranter1:
             key_type, result.error_code, result.error,
         )
 
+    @pytest.mark.parametrize("key_type", [None, 5], ids=["absent", "uint"])
+    def test_c_row_69_a_granter_naming_no_key_type_string_is_403(self, key_type):
+        """Core `-C` Am. 9 row 69: a single-sig granter whose identity names
+        no `key_type` string verifies nothing — the unannotated DENY, `403
+        capability_denied` — never `400 unsupported_key_type`."""
+        local, local_id, lh = _ed25519()
+        data: dict[str, Any] = {"public_key": os.urandom(32)}
+        if key_type is not None:
+            data["key_type"] = key_type
+        delegator = Entity(type="system/peer", data=data).to_dict(include_hash=True)
+        dh = delegator["content_hash"]
+        root = _token(lh, dh)
+        leaf = _token(dh, dh, parent=root["content_hash"])
+        included = [
+            local_id, delegator, root, _sign(local, root["content_hash"], lh),
+            leaf, _signed_under("experimental-test", leaf["content_hash"], dh),
+        ]
+        result = _walk(leaf, included, local.peer_id)
+        assert not result.valid
+        assert result.error_code is None, (result.error_code, result.error)
+
     def test_control_the_same_chain_under_ed25519_with_the_signature_tampered_is_403(self):
         """§6's control: the unannotated DENY, `403 capability_denied`."""
         local, local_id, lh = _ed25519()

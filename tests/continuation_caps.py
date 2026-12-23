@@ -122,3 +122,19 @@ def carry(ctx: Any, emit_pathway: Any, cap_hash: bytes) -> bytes:
     assert entity is not None, "carry() needs the capability minted first"
     ctx.included = {**(ctx.included or {}), cap_hash: entity.to_dict()}
     return cap_hash
+
+
+def bind_as_installed(emit_pathway: Any, uri: str, entity: Entity, emit_ctx: Any) -> Any:
+    """Bind a continuation as ``install`` would: the record AND its proof.
+
+    binding-admits Am. 7 §20.1: an advance arms only a record its validating
+    operation wrote. A fixture that binds a continuation directly stands in for
+    an install whose checks passed, so it records the same proof; a row whose
+    point is a PLANTED record binds with a plain ``emit`` instead.
+    """
+    from entity_handlers._armed import arm_continuation
+
+    full_uri = emit_pathway.entity_tree.normalize_uri(uri)
+    result = emit_pathway.emit(full_uri, entity, emit_ctx)
+    arm_continuation(emit_pathway, full_uri, entity)
+    return result

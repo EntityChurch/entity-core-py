@@ -23,7 +23,6 @@ from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
-
 from entity_handlers.attestation import make_attestation
 from entity_handlers.identity import (
     FUNCTION_AGENT,
@@ -50,7 +49,7 @@ from entity_handlers.role_policy import (
     read_initial_grant_policy,
     recognize_identity_cert,
 )
-
+from tests.identity_round_helpers import mark_configured
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -141,6 +140,7 @@ def _bind_peer_config(pathway: EmitPathway, trusts_quorum: bytes) -> None:
             data={"trusts_quorum": trusts_quorum, "bindings": []},
         ),
     )
+    mark_configured(pathway)
 
 
 def _att_path(h: bytes) -> str:
@@ -672,8 +672,8 @@ class TestPeerIntegration:
         assert grants[0].handlers.include == ["system/tree"]
 
     def test_resolver_returns_none_falls_back_to_connect_scope(self):
-        from entity_core.peer import PeerBuilder
         from entity_core.capability.grant import create_connect_grants
+        from entity_core.peer import PeerBuilder
 
         keypair = Keypair.generate()
         peer = (

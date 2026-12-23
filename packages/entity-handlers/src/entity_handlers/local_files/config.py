@@ -185,6 +185,48 @@ def root_config_path(name: str) -> str:
     return f"{ROOT_CONFIG_PREFIX}{name}"
 
 
+#: LF-2's four accesses on a served root's prefix: the watcher's writes and
+#: the lazy population (tree), and the reverse-write subscription.
+_ROOT_ACCESSES: tuple[tuple[str, str], ...] = (
+    ("system/tree", "get"),
+    ("system/tree", "put"),
+    ("system/subscription", "subscribe"),
+    ("system/subscription", "unsubscribe"),
+)
+
+
+def root_prefix_uncovered(prefix: str, local_peer_id: str) -> str | None:
+    """Why the handler's grant does not cover ``prefix``, or ``None``.
+
+    `PROPOSAL-WRITING-A-LOCAL-FILES-ROOT-IS-ADMINISTRATION-AND-THE-HANDLER-S-GRANT-COVERS-EVERY-ROOT-IT-SERVES`
+    LF-2 `[MUST]`: the reverse write and the lazy population run under the
+    handler's own grant (§9, core §6.8 row 2), so that grant covers every
+    served root's prefix — tree `get`/`put` and subscription
+    `subscribe`/`unsubscribe` on `{prefix}*` — and **a root it does not cover
+    is not mounted**: never half-mounted, writing one direction and refused
+    in the other. The grant is the manifest's declared `internal_scope`; this
+    peer has no other road that widens it.
+    """
+    from entity_core.capability.checking import check_path_permission
+    from entity_handlers.manifest import LOCAL_FILES_HANDLER_MANIFEST
+
+    scope = {"grants": LOCAL_FILES_HANDLER_MANIFEST.data.get("internal_scope") or []}
+    probe = f"{prefix}*"
+    for handler, operation in _ROOT_ACCESSES:
+        if not check_path_permission(
+            scope, operation, probe, local_peer_id, handler,
+            granter_peer_id=local_peer_id,
+            # §5.6: the declared grant carries no `constraints`, so there is
+            # nothing for a declaration to skip.
+            declared_constraint_keys=frozenset(),
+        ):
+            return (
+                f"the local/files handler's grant does not cover {handler} "
+                f"{operation} on {probe} (LF-2): the root is not mounted"
+            )
+    return None
+
+
 def add_root_mapping(
     roots: dict[str, RootMapping],
     emit_pathway: "EmitPathway",
@@ -206,10 +248,14 @@ def add_root_mapping(
     follows the same persistence layout).
 
     Raises ``ValueError`` on overlapping prefixes (spec §1.2 root-
-    isolation rule).
+    isolation rule), and on a prefix the handler's grant does not cover
+    (LF-2): such a root is neither mounted nor persisted.
     """
     abs_root = os.path.abspath(filesystem_root)
     norm_prefix = _normalize_prefix(prefix)
+    uncovered = root_prefix_uncovered(norm_prefix, emit_pathway.entity_tree.local_peer_id)
+    if uncovered is not None:
+        raise ValueError(f"root {name!r}: {uncovered}")
 
     for existing in roots.values():
         if existing.name == name:

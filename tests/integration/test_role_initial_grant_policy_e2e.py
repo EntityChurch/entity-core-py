@@ -24,7 +24,6 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-
 from entity_handlers import PolicyGrantResolver
 from entity_handlers.attestation import make_attestation
 from entity_handlers.identity import (
@@ -43,7 +42,7 @@ from entity_handlers.role import (
     INITIAL_GRANT_POLICY_TYPE,
     role_definition_path,
 )
-
+from tests.identity_round_helpers import mark_configured
 
 CTX_NAME = "validate/stage2-policy/e2e"
 ROLE_NAME = "guest"
@@ -118,6 +117,7 @@ def _stage_recognize_on_attestation(peer: Peer) -> tuple[bytes, Keypair]:
             data={"trusts_quorum": trusted_quorum, "bindings": []},
         ),
     )
+    mark_configured(peer.emit_pathway)
     controller_kp = Keypair.from_seed(b"\xc0" * 32)
     controller_hash = _bind_peer(peer, controller_kp)
     ctrl_cert = make_attestation(

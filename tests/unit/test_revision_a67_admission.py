@@ -435,7 +435,7 @@ class TestAHeldNodeTheRemoteNamesIsFetched:
         r = await _op(follower, "pull", {"prefix": "c/", "remote": REMOTE_PEER})
 
         assert r["status"] == 502, r
-        assert r["result"]["data"]["code"] == "incomplete_fetch"
+        assert r["result"]["data"]["code"] == "incomplete_walk"
         assert x in requested, "the held hash was asked for, not skipped"
         assert emit.entity_tree.get(emit.entity_tree.normalize_uri("c/x")) is None, (
             "the follower bound the other principal's X because it held it"
@@ -493,7 +493,7 @@ class TestEveryVersionTheReferenceReachesIsAdmitted:
         emit, follower, x, v1, _v2, requested = await self._two_versions(withhold=True)
         r = await _op(follower, operation, {"prefix": "c/", "remote": REMOTE_PEER})
         assert x in requested, "the ancestor's held leaf was asked for, not skipped"
-        assert (r["status"], r["result"]["data"]["code"]) == (502, "incomplete_fetch"), r
+        assert (r["status"], r["result"]["data"]["code"]) == (502, "incomplete_walk"), r
         assert _remote_ref(emit, follower, "c/", REMOTE_PEER) is None, (
             "the reference was written over an ancestor whose trie names a leaf "
             "held here for another principal"

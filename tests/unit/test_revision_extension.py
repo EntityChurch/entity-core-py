@@ -1088,15 +1088,17 @@ class TestPull:
     @pytest.mark.asyncio
     async def test_op_recognized_outbound_failure_is_502(self, handler_context):
         """Op is registered (not 501 unsupported_operation). With no
-        dispatcher wired, the outbound fetch fails → 502 remote_fetch_failed,
-        which still confirms recognition (cross-impl probe semantics)."""
+        dispatcher wired, the outbound fetch reaches no responder → `503
+        service_unavailable` (kept-version H-14 §3o.1; it was the undefined
+        `502 remote_fetch_failed`), which still confirms recognition."""
         result = await revision_handler(
             "system/revision", "pull",
             {"data": {"prefix": "", "remote": PEER_X}},
             handler_context,
         )
-        assert result["status"] == 502
-        assert result["result"]["data"]["code"] == "remote_fetch_failed"
+        assert (result["status"], result["result"]["data"]["code"]) == (
+            503, "service_unavailable",
+        )
 
     @pytest.mark.asyncio
     async def test_pull_end_to_end_fast_forward(self, tree_registry):
@@ -1237,7 +1239,7 @@ class TestPull:
         """Teeth. A peer that answered `200 remote_empty` to *everything* passes the
         row above, and so does one that stopped distinguishing an empty remote from an
         unreachable one — which is the substantive half of the ruling, since `502
-        remote_fetch_failed` is still an error and still means something different.
+        service_unavailable` is still an error and still means something different.
         """
         permissive = {"grants": [{"handlers": {"include": ["*"]},
                                   "resources": {"include": ["*"]},
@@ -1261,11 +1263,12 @@ class TestPull:
             "system/revision", "pull",
             {"data": {"prefix": "", "remote": UNREACHABLE_PEER}}, follower_ctx,
         )
-        assert result["status"] == 502, (
+        assert (result["status"], result["result"]["data"]["code"]) == (
+            503, "service_unavailable",
+        ), (
             "an unreachable remote is still an error — the v3.13 ruling moves the "
-            "no-versions case only"
+            "no-versions case only; H-14 names it (§3o.1)"
         )
-        assert result["result"]["data"]["code"] == "remote_fetch_failed"
 
 
 class TestCollectMissingPullHashes:
