@@ -39,11 +39,15 @@ for added surface or a breaking change, and the patch for fixes.
 ## [Unreleased]
 
 _Protocol: Entity Core Protocol **0.8.4**, plus six post-0.8.4 core proposals built ahead of their fold: **`-H`**
-DRAFT 1 (H1; H2 needed no change here), **`-F`**
-DRAFT 1 with Amendments 1, 2 and 3 (F1, F3 as widened, F6, F8, F9, F10, F11, F12; F2, F4, F5, F7 and F13 are text
-only), **`-G`** DRAFT 1 with Amendment 1 (G1, G4; G2 and G3 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
+DRAFT 1 with Amendments 1 and 2 (H1, as an exact type compare, at the chain step, the creator check and every reader
+of a stored chain; H2 needed no change here), **`-F`**
+DRAFT 1 with Amendments 1 to 5 (F1, F3 as widened, F6, F8, F9, F10, F12, F14; F11 as F14 restates it; F2, F4, F5, F7,
+F13, F15, F16 and F17 needed no change here, and Amendment 4 none), **`-G`** DRAFT 1 with Amendments 1 to 3 (G1, G4
+as restated, the reactive budget; G2 and G3 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
 here; E1 and its Amendment 1 are withdrawn; E8's vector set has not been published yet), **`-A`** DRAFT 1's R4 and
-R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
+R8, and **`POST-0.8.3.38-D`** D1–D3. Also the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the
+authority it runs under*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read. Wire
+identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
 
@@ -52,7 +56,8 @@ R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
   revoked, whatever is minted for the same identity afterwards. A second connection no longer ends the first, a
   `renew` on one connection reaches no other, and handlers and policy entries a peer registered or configured under
   an earlier token keep working. **To withdraw a peer completely, change its policy entry first, then revoke every
-  token `Peer.issued_roots_for(identity_hash)` returns.**
+  token in `Peer.issued_roots_for(identity_hash).roots`**, and treat the withdrawal as complete only when the result's
+  `complete` is true.
 - **A handler registered under a token keeps working when that token's issuance record is dropped**; revoking the
   token still ends it. Policy entries already behaved this way.
 - **`system/capability:request` and `:delegate` refuse a token that would be born expired** (`ttl_ms: 0`, a negative
@@ -93,8 +98,29 @@ R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
   fields beside `grants`.** It read `allowances` and `constraints` from the top level of the capability, which a
   capability does not define, so a grant's `system/compute` operation and depth limits were never applied and
   `content_store_access` could be granted by a field a delegation never checks. An `eval` under a capability with no
-  grant that authorizes it is refused `403 capability_denied`. Reactive re-evaluation and entity-native handler bodies
-  apply the tightest limit any grant carries, and `content_store_access` only when every grant carries it.
+  grant that authorizes it is refused `403 capability_denied`. Reactive re-evaluation applies the grant that
+  authorized the installation; entity-native handler bodies apply the tightest limit any grant carries, and
+  `content_store_access` only when every grant carries it.
+- **A compute installation stops when its capability is revoked.** Reactive re-evaluation checked only that the
+  installing capability had not expired, so an installation kept reading and writing after that capability, or any
+  capability it was delegated from, was revoked, and after the record of the token it rests on was dropped. Before
+  each re-evaluation the stored capability is now checked: still held, every link a capability token within its
+  validity period, none revoked, and the record of its root still held. If any check fails, the result path gets
+  `installation_grant_invalid` and the installation is frozen.
+- **A compute installation stores the capability token the installer presented**, by its own hash, where it stored an
+  unsigned copy of its fields under another type. **`install` with no capability is refused `403
+  capability_denied`.**
+- **A compute installation's re-evaluation budget is the `system/compute` limit of the grant that authorized the
+  `install`**, not the tightest limit across every grant in the capability. `content_store_access` on the reactive road
+  comes from that grant too. An installation whose capability no longer authorizes its `install` is frozen
+  `installation_grant_invalid`.
+- **A query reads each result as a `system/tree` read.** Each result was checked against the caller's grants for
+  `system/query` itself, so a caller holding a query grant over a path, and no tree read there, was given the results
+  (a disclosure), and a caller holding the tree read with a query grant naming other paths got none.
+- **The creator-authority check refuses a capability chain with a link that is not a `system/capability/token`**,
+  at continuation install, subscribe, and the check compute's `install` runs on embedded capabilities: `403`, and
+  nothing is stored. Each accepted a writer found as the granter of an entity of another type, and stored a chain
+  every verifier refuses. A subscription's stored capability is checked the same way before each delivery.
 - **The substitute chain is consulted under the first grant that authorizes the consult, and only that grant's
   `source_peer_id` and `substitute_types` apply.** It combined every matching grant, so one grant's source and
   another's substitute types could together permit a consult neither allowed.
@@ -112,11 +138,13 @@ R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
 
 - `Peer.issued_roots_for(identity_hash)`: every unrevoked root token this peer issued to an identity, whichever
   operation minted it, **expired ones included** — a clock that steps back makes an expired token valid again, so a
-  withdrawal revokes it too. It reads the issuance records and also every stored entry that rests on a token through
-  `minted_under`, wherever it is stored (handler grants, policy entries and identity configuration among them), so a
-  root whose record was dropped is still named while something built under it survives. It raises
-  `IssuedRootsUnreadableError` rather than skip an entry it cannot read, so a withdrawal never reports complete with
-  a token still live.
+  withdrawal revokes it too. It reads the issuance records and also the authority this peer stores that rests on a
+  token through `minted_under` (handler grants, policy entries and identity configuration, in this peer's own
+  namespace), so a root whose record was dropped is still named while something built under it survives. An entity
+  elsewhere that carries a `minted_under` field is not authority and is not read. It returns an `IssuedRoots`:
+  `roots`, every root it could judge, and `unjudged`, a reason for each record or stored entry it could not read.
+  **A withdrawal is complete only when `complete` is true**: revoke every root, then repair or remove each entry in
+  `unjudged` and name again. One unreadable entry no longer hides every other root.
 
 ## [0.11.0] — 2026-12-03
 

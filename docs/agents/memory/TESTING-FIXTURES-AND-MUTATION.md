@@ -10,6 +10,18 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **A REACTIVE TEST THAT ASSERTS "THE RESULT PATH IS BOUND" PASSES ON A FROZEN SUBGRAPH: THE FREEZE WRITES ITS
+  ERROR TO THE SAME PATH. ASSERT THE VALUE. AND TO FIND EVERY TEST A NEW REFUSAL REACHES, PROBE THE BRANCH.**
+  *2026-12-08, the compute re-evaluation verification (go `-07-j` row 8). Enforcement point:
+  `TestReactiveReEvaluation::test_reactive_updates_on_dependency_change` in `tests/test_compute.py` now asserts the
+  re-evaluated entity's hash.* Once `_re_evaluate` verified its installation token, every fixture that installed
+  under an unsigned mock capability froze at the first change. Two rows went red. **The test named for this exact
+  behaviour stayed green**: it asserted only `et.get(result_path) is not None`, and `installation_grant_invalid` is
+  written there. A full-suite run could not show it. What showed it was a probe: write `PYTEST_CURRENT_TEST` to a
+  file in `~/.cache/scratch/` from inside the new branch, run the suite, read the list (4 tests; restore the file
+  before anything else edits it). **When you add a refusal, ask which green tests now reach it, not only which went
+  red.**
+
 - ⛔ **A ROW THAT EDITS A FRAME'S ROOT AND DROPS ITS `content_hash` MEASURES THE DECODE BOUNDARY, NOT ITS RULE.**
   *2026-12-02, `-42-A` DRAFT 6 (go `-02-f`). Enforcement point: `_rehashed` in
   `tests/integration/test_before_establishment_42a.py`, whose P3-a and step 1a rows each go red with their fix put

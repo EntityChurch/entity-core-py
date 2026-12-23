@@ -67,28 +67,50 @@ def rig():
     return ext, content_store, entity_tree, emit_pathway, keypair
 
 
-def _handler_ctx(emit_pathway, peer_id, resource_targets=("app/expr",)):
+def _installer_token(emit_pathway, keypair) -> Entity:
+    """WILDCARD_CAP as a token this peer issued to itself and recorded: a
+    re-evaluation verifies the installation token it stored (compute proposal
+    *a reactive re-evaluation verifies the authority it runs under*, CR-1), so
+    an unsigned mock with no issuance record freezes at the first change."""
+    from entity_core.capability.grant import Grant, create_capability_token
+    from entity_core.capability.issuance import record_issuance
+    from entity_core.protocol.auth import create_identity_entity
+
+    me = create_identity_entity(keypair)
+    emit_pathway.content_store.put(me)
+    token, _sig, _identity = create_capability_token(
+        keypair, me, [Grant.from_dict(g) for g in WILDCARD_CAP["grants"]],
+    )
+    record_issuance(emit_pathway, token)
+    emit_pathway.content_store.put(token)
+    return token
+
+
+def _handler_ctx(emit_pathway, keypair, resource_targets=("app/expr",)):
     from unittest.mock import MagicMock
 
+    token = _installer_token(emit_pathway, keypair)
     ctx = MagicMock()
 
     ctx.handler_pattern = None  # a real context's default: no registered pattern
 
     ctx.constraint_keys_for = None
     ctx.emit_pathway = emit_pathway
-    ctx.local_peer_id = peer_id
-    ctx.caller_capability = WILDCARD_CAP
+    ctx.local_peer_id = keypair.peer_id
+    ctx.caller_capability = dict(token.data)
+    ctx.caller_capability_hash = token.compute_hash()
+    ctx.included = {}
     ctx.caller_capability_granter_peer_id = None
     ctx.resource_targets = list(resource_targets)
     ctx.bounds = None
-    ctx.remote_peer_id = peer_id
+    ctx.remote_peer_id = keypair.peer_id
     return ctx
 
 
-async def _install(ext, emit_pathway, peer_id):
+async def _install(ext, emit_pathway, keypair):
     result = await ext.handler()(
         "system/compute/install", "install", {"data": {}},
-        _handler_ctx(emit_pathway, peer_id),
+        _handler_ctx(emit_pathway, keypair),
     )
     assert result["status"] == 200, result
     return result["result"]["data"]
@@ -122,7 +144,7 @@ async def test_a_minted_error_materializes_code_only(rig):
         "right": content_store.put(Entity(type="compute/literal", data={"value": 0})),
     }))
 
-    data = await _install(ext, ep, keypair.peer_id)
+    data = await _install(ext, ep, keypair)
     ep.emit("app/data", Entity(type="compute/literal", data={"value": 2}))
 
     written = _read(content_store, entity_tree, data["result_path"])
@@ -150,7 +172,7 @@ async def test_a_value_form_error_materializes_code_only(rig):
         type="compute/lookup/tree", data={"path": "app/data"},
     ))
 
-    data = await _install(ext, ep, keypair.peer_id)
+    data = await _install(ext, ep, keypair)
     ep.emit("app/data", _prose_error("a second wording, same failure"))
 
     written = _read(content_store, entity_tree, data["result_path"])
@@ -179,7 +201,7 @@ async def test_changing_only_the_prose_does_not_move_the_result_hash(rig):
     ep.emit("app/expr", Entity(
         type="compute/lookup/tree", data={"path": "app/data"},
     ))
-    data = await _install(ext, ep, keypair.peer_id)
+    data = await _install(ext, ep, keypair)
     result_path = entity_tree.normalize_uri(data["result_path"])
 
     ep.emit("app/data", _prose_error("another peer's words"))
@@ -204,7 +226,7 @@ async def test_a_frozen_subgraph_writes_code_only(rig):
     ep.emit("app/expr", Entity(
         type="compute/lookup/tree", data={"path": "app/data"},
     ))
-    data = await _install(ext, ep, keypair.peer_id)
+    data = await _install(ext, ep, keypair)
 
     # Strip the installation grant — the next re-evaluation freezes the
     # subgraph and writes ERR_INSTALLATION_GRANT_INVALID to result_path.

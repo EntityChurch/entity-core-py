@@ -1768,43 +1768,23 @@ class SubscriptionExtension(Extension):
         answering, so a failure reaches the ``read failed`` arm and never reads
         as *"not held"* or *"revoked"*.
         """
-        from entity_core.capability.issuance import holds_issuance_record
-        from entity_core.capability.revocation import (
-            DefaultRevocationContext,
-            chain_links,
-            is_revoked,
-        )
-        from entity_core.capability.temporal import temporal_validity
+        from entity_core.capability.record_lifetime import stored_token_not_live
 
         if not sub.armable():
             return "no stored disclosure verdict or capability"
         if self._ctx is None or self._ctx.emit_pathway is None:
             return "no store to read it from"
-        tree = self._ctx.emit_pathway.entity_tree
-        store = self._ctx.emit_pathway.content_store
+        # ⛔ Core `-H` Amendment 2: every link a `system/capability/token`,
+        # read here too — this read the chain by field and tested no type.
         try:
-            cap = store.get(bytes(sub.subscriber_capability))
-            if cap is None:
-                return "not held"
-            cap_dict = cap.to_dict(include_hash=True)
-            revocation_ctx = DefaultRevocationContext(entity_tree=tree, content_store=store)
-            links = chain_links(cap_dict, revocation_ctx)
-            if not links:
-                return "chain does not resolve"
-            now_ms = int(time.time() * 1000)
-            for link in links:
-                ok, reason = temporal_validity(link.get("data") or {}, now_ms)
-                if not ok:
-                    return f"a link is {reason}"
-            if is_revoked(cap_dict, revocation_ctx):
-                return "revoked"
-            root = links[-1]
-            root_hash = root.get("content_hash") or Entity.from_dict(root).compute_hash()
-            if not holds_issuance_record(tree, root_hash):
-                return "no issuance record of its root"
+            return stored_token_not_live(
+                bytes(sub.subscriber_capability),
+                self._ctx.emit_pathway.entity_tree,
+                self._ctx.emit_pathway.content_store,
+                now_ms=int(time.time() * 1000),
+            )
         except Exception as exc:  # noqa: BLE001 — a failed read is not live
             return f"read failed: {exc}"
-        return None
 
     async def _validate_deliver_token(self, token_hash: Hash) -> bool:
         """Validate that a deliver token is still valid.

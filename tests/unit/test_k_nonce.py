@@ -45,6 +45,10 @@ MINT_SITES = {
     ("grant_signing.py", "build_signed_handler_grant"): "draws",
     # not a mint: wraps a presented capability's data for a lookup
     ("peer.py", "_dispatch_local_execute"): "not a mint",
+    # not a mint: re-forms the capability the installer PRESENTED, kept only
+    # when it hashes to the presented hash (compute proposal §3, stored as
+    # presented)
+    ("compute.py", "_presented_installation_token"): "not a mint",
 }
 
 

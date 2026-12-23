@@ -53,6 +53,7 @@ __all__ = [
     "match_policy_entry",
     "minted_under_is_live",
     "policy_entry_is_live",
+    "stored_token_not_live",
 ]
 
 POLICY_ROOT = "system/capability/policy"
@@ -188,6 +189,63 @@ def minted_under_is_live(
     if any(each.get("type") != "system/capability/token" for each in links):
         return False
     return all(temporal_validity(each.get("data") or {}, now_ms)[0] for each in links)
+
+
+def stored_token_not_live(
+    token_hash: bytes,
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+    *,
+    now_ms: int,
+) -> str | None:
+    """Why a token a handler stored for later use is not live, or ``None``.
+
+    Core §6.5 *a handler that stores authority for later*, at its later use:
+    the token is verified from what the handler persisted — **held**, its
+    chain resolves from this peer's store, **every link a
+    `system/capability/token`** (core `-H` H1, exact; Amendment 2 names this
+    reader), every link temporally valid at ``now_ms``, no link revoked
+    (§5.1 `is_revoked`), and the root's **issuance record** held (§5.5 *Root
+    trust*). Unlike :func:`minted_under_is_live`, the record is read: this is
+    the token itself presented later, not an entry minted under one.
+
+    The one reader for subscription's delivery liveness and compute's
+    reactive re-evaluation (`EXTENSION-COMPUTE` proposal *a reactive
+    re-evaluation verifies the authority it runs under*, `stored_authority_valid`).
+
+    Raises on a store failure rather than answering: a read that fails is
+    neither *"live"* nor a verdict, and each caller decides what it does.
+    """
+    from entity_core.capability.issuance import holds_issuance_record
+    from entity_core.capability.revocation import (
+        DefaultRevocationContext,
+        chain_links,
+        is_revoked,
+    )
+    from entity_core.capability.temporal import temporal_validity
+    from entity_core.protocol.entity import Entity
+
+    token = content_store.get(bytes(token_hash))
+    if token is None:
+        return "not held"
+    token_dict = token.to_dict(include_hash=True)
+    revocation_ctx = DefaultRevocationContext(entity_tree=entity_tree, content_store=content_store)
+    links = chain_links(token_dict, revocation_ctx)
+    if not links:
+        return "chain does not resolve"
+    if any(link.get("type") != "system/capability/token" for link in links):
+        return "a link is not a system/capability/token"
+    for link in links:
+        ok, reason = temporal_validity(link.get("data") or {}, now_ms)
+        if not ok:
+            return f"a link is {reason}"
+    if is_revoked(token_dict, revocation_ctx):
+        return "revoked"
+    root = links[-1]
+    root_hash = root.get("content_hash") or Entity.from_dict(root).compute_hash()
+    if not holds_issuance_record(entity_tree, root_hash):
+        return "no issuance record of its root"
+    return None
 
 
 @dataclass(frozen=True)

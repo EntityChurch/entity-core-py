@@ -262,7 +262,9 @@ class TestWithdrawalReachesEveryRoot:
             t3 = requested.envelope_included[t3_hash]
             t3_chain = [e for h, e in requested.envelope_included.items() if bytes(h) != t3_hash]
 
-            roots = server.issued_roots_for(ih)
+            named = server.issued_roots_for(ih)
+            assert named.complete, named.unjudged
+            roots = named.roots
             for h in (_hash_of(t1), t2_hash, t3_hash):
                 assert h in roots, "a root issued to R is not named"
 
@@ -277,7 +279,7 @@ class TestWithdrawalReachesEveryRoot:
                 assert _pair(await _get(conn, server.peer_id, cap, chain)) == (
                     403, "capability_revoked",
                 )
-            assert server.issued_roots_for(ih) == []
+            assert server.issued_roots_for(ih).roots == ()
         finally:
             conn.close()
 
@@ -334,7 +336,7 @@ class TestTheDialingEnd:
             )
             assert holds_issuance_record(dialer.entity_tree, first)
             assert not dialer._capability_hash_is_revoked(second)
-            assert {first, second} <= set(dialer.issued_roots_for(grantee))
+            assert {first, second} <= set(dialer.issued_roots_for(grantee).roots)
         finally:
             await dialer.stop()
             await acceptor.stop()

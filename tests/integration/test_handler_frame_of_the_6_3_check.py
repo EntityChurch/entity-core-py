@@ -16,9 +16,10 @@ SUBSCRIPTION §2.3          ``"system/tree"``           the *read* is a tree
                                                        authorize it
 HISTORY §4.2               ``"system/tree"``           same
 COMPUTE §7.2 (v3.9)        ``"system/tree"``           same
-QUERY §5.2 step 6b         ``"system/query"``          the corpus's one
-                                                       *own-handler* spelling
-                                                       of a per-entry read
+QUERY §5.2 step 6b         ``"system/tree"``           same (SA-PY-57,
+                                                       ruled; py read
+                                                       ``"system/query"``
+                                                       until it was)
 =========================  ==========================  =====================
 
 This peer routes **every** one of them through
@@ -344,43 +345,80 @@ class TestComputeLookupTreeIsTheWIDENING_direction:
         assert not is_error(r), r
 
 
-class TestQueryIsTheOneSiteTheCorpusFramesDIFFERENTLY:
-    """EXTENSION-QUERY §5.2 step 6b writes ``"system/query"``, not
-    ``"system/tree"`` — the corpus's single own-handler spelling of a per-entry
-    read filter.
+class TestQueryReadsEachResultInTheTreeFrame:
+    """SA-PY-57, ruled (arch ``ROUTING-2026-12-07-h`` §3, relayed in go
+    ``ROUTING-2026-12-07-j`` §2): EXTENSION-QUERY §5.2 step 6b's per-result
+    read is a **tree read**, in the ``"system/tree"`` frame, as §5.5.2 says
+    (*"as tree listing is"*) and core §6.3 *The handler frame* gives the
+    reason for. py framed it ``"system/query"`` until the ruling reached it.
 
-    This peer follows the pseudocode; **`entity-core-go` writes
-    ``"system/tree"`` at the same site** (`ext/query/handler.go`). Both are
-    faithful to a sentence in QUERY: §5.2's code says one thing and §747's
-    prose says *"same pattern as tree listing"*, which is the other. Routed —
-    and pinned here so a sweep that "fixes the class everywhere" cannot move
-    this site without arguing for it.
-
-    The cohort's ``query_bulk_read_cap_filter`` arm cannot see the divergence:
-    it mints ONE grant whose handlers scope names **both** ``system/query`` and
-    ``system/tree``, so it matches under either frame.
+    Row **Q-1** drives the query handler itself: a caller with
+    ``system/query: find`` over ``app/*`` and no ``system/tree`` read gets no
+    ``app/*`` result (a disclosure while the frame was the query's); the
+    control adds ``system/tree: get`` on ``app/*`` and the results appear.
+    Go's oracle carries it on the wire as
+    ``query.query_result_read_is_a_tree_read``.
     """
 
-    def test_this_peer_reads_the_pseudocode_literally(self):
-        query_scoped = {"grants": [_grant(["system/query"], ["get"], ["data/*"])]}
-        assert check_path_permission(
-            query_scoped, "get", VISIBLE, PEER, handler_pattern="system/query",
-        ) is True
-
-    def test_and_a_tree_scoped_grant_does_NOT_satisfy_it_here(self):
-        """The half that differs from go. Not asserted as correct — asserted as
-        *measured*, with the filing named, so the next reader does not
-        re-derive it."""
-        tree_scoped = {"grants": [_grant(["system/tree"], ["get"], ["data/*"])]}
-        assert check_path_permission(
-            tree_scoped, "get", VISIBLE, PEER, handler_pattern="system/query",
-        ) is False, (
-            "if this flips, the QUERY §5.2-vs-§747 divergence has been ruled "
-            "or silently swept — see SA-PY-57"
+    @staticmethod
+    async def _find(peer, grants: list[dict]) -> list[str]:
+        ctx = HandlerContext(
+            local_peer_id=peer.peer_id,
+            remote_peer_id="test-remote",
+            handler_grant=OPEN,
+            caller_capability={"grants": grants},
+            handler_pattern="system/query",
+            caller_capability_granter_peer_id=peer.peer_id,
+            emit_pathway=peer.emit_pathway,
         )
+        handler = peer.handlers.find_handler("system/query")
+        r = await handler("system/query", "find", {"data": {"type_filter": "app/q1"}}, ctx)
+        assert r["status"] == 200, r
+        return sorted(m["path"] for m in r["result"]["data"]["matches"])
+
+    @staticmethod
+    def _seeded():
+        peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+        for name in ("one", "two"):
+            peer.emit_pathway.emit(
+                f"app/{name}", Entity(type="app/q1", data={"n": name}),
+                EmitContext.bootstrap(),
+            )
+        return peer
+
+    @pytest.mark.asyncio
+    async def test_q_1_a_query_grant_alone_reads_no_result(self):
+        """Mutation-red: frame step 6b ``"system/query"`` again and both
+        ``app/*`` results are disclosed."""
+        peer = self._seeded()
+        query_only = [_grant(["system/query"], ["find", "get"], ["app/*"])]
+        assert await self._find(peer, query_only) == []
+
+    @pytest.mark.asyncio
+    async def test_q_1_control_the_tree_read_makes_them_appear(self):
+        peer = self._seeded()
+        with_tree = [
+            _grant(["system/query"], ["find"], ["app/*"]),
+            _grant(["system/tree"], ["get"], ["app/*"]),
+        ]
+        found = await self._find(peer, with_tree)
+        assert len(found) == 2 and all("app/" in p for p in found), found
+
+    @pytest.mark.asyncio
+    async def test_q_1_a_tree_read_with_a_query_grant_naming_no_result(self):
+        """The other half of what the frame cost: the tree read was there and
+        py returned nothing, because a query grant whose resources name none
+        of the results covered no result in the query's frame."""
+        peer = self._seeded()
+        grants = [
+            _grant(["system/query"], ["find"], ["elsewhere/*"]),
+            _grant(["system/tree"], ["get"], ["app/*"]),
+        ]
+        assert len(await self._find(peer, grants)) == 2
 
     def test_the_cohort_vectors_grant_matches_under_BOTH_frames(self):
-        """Why no wire arm discriminates it."""
+        """Why the cohort's older ``query_bulk_read_cap_filter`` arm could not
+        see SA-PY-57: one grant naming both handlers matches in either frame."""
         both = {"grants": [
             _grant(["system/query", "system/tree"], ["find", "count", "get"], ["data/*"]),
         ]}

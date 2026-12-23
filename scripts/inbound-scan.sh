@@ -12,6 +12,11 @@
 # Both homes are globbed (docs/outbox and docs/archive/outbox); a counterpart
 # with neither, or no tree at all, is printed as such, never as zero.
 #
+# A packet addressed to someone else that cites one of OUR filings (`SA-PY-N`)
+# is listed too, tagged `SA-PY`: arch ruled SA-PY-57 on 2026-09-13 in a packet
+# to go, nobody relayed it, and py held the ambiguity open until 2026-12-07.
+# A ruling about us is inbound whoever it is addressed to.
+#
 # Usage: scripts/inbound-scan.sh [--all]   (--all: also packets not naming us)
 set -euo pipefail
 
@@ -59,6 +64,7 @@ for tracker in "$ROOT"/docs/status/TRACKER-*.md; do
         cc="$(grep -m1 -E '^\*\*cc:\*\*' <<<"$header" || true)"
         if grep -q "$ME" <<<"$to"; then tag="TO US"
         elif grep -q "$ME" <<<"$cc"; then tag="cc us"
+        elif grep -qE 'SA-PY-[0-9]+' "$dir/$name"; then tag="SA-PY"
         else tag=""; fi
         [ -z "$tag" ] && [ "$SHOW_ALL" != "--all" ] && continue
         printf '  %-6s %s%s\n' "$tag" "$name" "$([ "$dir" != "${homes[0]}" ] && echo "  [archive]")"

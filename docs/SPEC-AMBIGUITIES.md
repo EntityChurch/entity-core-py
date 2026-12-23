@@ -4749,7 +4749,21 @@ dispatching handler, so they match under either frame and are structurally blind
 
 ## SA-PY-57 — QUERY §5.2's pseudocode and §747's prose name different handler frames, and go and py each implemented one
 
-**Status:** 🟡 **Open — pinned at today's answer, deliberately NOT swept.**
+**Status:** ✅ **RULED — `"system/tree"`, ruled by arch 2026-09-13, delivered to py 2026-12-07** (arch
+`ROUTING-2026-12-07-h-entity-core-go-entity-core-formalization-FOUR-FRAME-AND-CEILING-FIXES-RIDE-THE-PASS-AND-PY-S-SA-PY-57-WAS-RULED-IN-SEPTEMBER-AND-NEVER-REACHED-PY`
+§3, relayed in full by go `ROUTING-2026-12-07-j-entity-core-rust-entity-core-py-THE-LAST-PASS-BEFORE-THE-FOLD-BY-ID-SA-PY-57-IS-RULED-AND-A-REVOKED-COMPUTE-INSTALLATION-MUST-STOP`
+§2). The query's per-result read is a tree read: `EXTENSION-QUERY` §5.2 step 6b (both scopes) passes
+`"system/tree"`, §5.5.2 says *"as tree listing is"*, and core §6.3 *The handler frame* puts the frame at
+the handler that **owns** the access. **Built:** `_execute_query` step 6b passes
+`handler_pattern="system/tree"`, and `HandlerContext.check_caller_permission`'s docstring table reads the
+same for all four sites. The pin below is replaced by row **Q-1**
+(`tests/integration/test_handler_frame_of_the_6_3_check.py::TestQueryReadsEachResultInTheTreeFrame`),
+which go's oracle also carries on the wire as `query.query_result_read_is_a_tree_read`. **What py's reading
+cost:** a caller holding only a query grant over `app/*` was given `app/*` results it had no tree read for
+(a disclosure), and a caller holding the tree read got none. **The lesson is about routing, not the text:**
+the ruling sat at go for three months because it was written to go and never relayed.
+
+*The entry as filed:*
 
 **Sections:** `EXTENSION-QUERY` §5.2 step 6b vs §747 · `ENTITY-CORE-PROTOCOL` §6.3
 

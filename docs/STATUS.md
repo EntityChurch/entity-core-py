@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-07 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: the post-0.8.4 core round_
+_Updated: 2026-12-08 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: the post-0.8.4 core round_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-07 at `6968 passed, 81 skipped in 192.96s`, exit 0.** The
+measured 2026-12-08 at `7079 passed, 81 skipped in 209.03s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,36 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## The post-0.8.4 core round: a new token revokes nothing, and six smaller rules (2026-12-07, latest)
+## A revoked compute installation stops, a query reads each result as a tree read, and a withdrawal names what it can (2026-12-08, latest)
+
+The last step of the post-0.8.4 core round before its rules are adopted into the specification. Each change is listed
+with what a caller must do in `CHANGELOG.md` under `[Unreleased]`.
+
+- **A compute installation stops when its capability is revoked.** Before each reactive re-evaluation, the
+  capability the installation was made under is checked: held, every link a capability token within its validity
+  period, none revoked, and the record of its root still held. If any check fails, the result path gets
+  `installation_grant_invalid` and the installation is frozen. Only expiry was checked before, so a revoked
+  installation kept reading and writing.
+- **A compute installation stores the capability token the installer presented**, and `install` with none is
+  refused. Its re-evaluation budget is the `system/compute` limit of the grant that authorized the `install`.
+- **A query reads each result as a `system/tree` read.** A caller holding a query grant over a path and no tree read
+  there was given the results.
+- **`Peer.issued_roots_for` returns every root it can judge, and says what it could not.** It reads the authority this
+  peer stores (handler grants, policy entries and identity configuration, in its own namespace), not every entity
+  that carries a `minted_under` field, and returns `IssuedRoots(roots, unjudged)`. A withdrawal is complete only
+  when `complete` is true. One unreadable entry no longer hides every other root.
+- **The creator-authority check refuses a chain with a link of another type**, at continuation install, subscribe and
+  compute's audit of embedded capabilities, and stores nothing. A subscription's stored capability is checked the
+  same way before each delivery.
+- Confirmed, with tests: a `register` a handler makes on its own behalf is bounded by that handler's grant; a policy
+  entry bound to content this peer does not hold grants only the floor; a dead entry's `ttl_ms` that does not decode
+  is absent; a revocation marker survives every housekeeping this peer runs.
+- **Measured with the Go implementation's cross-implementation validator** at the round's oracle, at both
+  content-hash formats: exit 0 on every pass that measures this peer. All-surfaces pass: **`1972 · 1949 P · 22 W · 0 F · 1 S @
+  sha256:fab7e8e5…bedeea6`** (the check-set digest), identical at SHA-256 and SHA-384, on the same check set the Go
+  implementation reports at that oracle. The one skip is the declared §3.3 row (`SA-PY-36`).
+
+## The post-0.8.4 core round: a new token revokes nothing, and six smaller rules (2026-12-07)
 
 Built ahead of their adoption into the specification, from five post-0.8.4 core proposals; the protocol text moves
 once two implementations agree. Each change is listed with what a caller must do in `CHANGELOG.md` under

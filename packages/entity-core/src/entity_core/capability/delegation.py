@@ -384,6 +384,16 @@ def check_creator_authority(
             unreachable_parent=collect_result.unreachable_parent,
         )
 
+    # ⛔ **Core `-H` H1 here too** (Amendment 2, §11; row H-5): a chain with
+    # a link of another type is no chain, so the writer is in none — the
+    # second outcome (`403`), with NOTHING collected to persist. This walked
+    # the chain without `verify_capability_chain` and counted a writer
+    # present at an entity they signed for another purpose, so continuation
+    # install, subscribe and compute's install audit persisted a chain every
+    # verifier refuses. Exact, never is-a (`-H` §10).
+    if any(each.get("type") != CAPABILITY_TOKEN_TYPE for each in collect_result.chain):
+        return CreatorAuthorityResult(found=False, chain=[], status=ChainCollectStatus.OK)
+
     target_hash = _normalize_hash(identity_hash)
     found = False
     if target_hash is not None:

@@ -980,11 +980,11 @@ class HandlerContext:
                                                  grant does not carry it
         HISTORY §4.2         ``"system/tree"``   same — the target path
         COMPUTE §7.2         ``"system/tree"``   same — the impure read
-        QUERY §5.2 step 6b   ``"system/query"``  the corpus's one *own-handler*
-                                                 spelling of a per-entry filter
+        QUERY §5.2 step 6b   ``"system/tree"``   same — each result's read
+                                                 (SA-PY-57, ruled)
         ===================  ==================  =============================
 
-        Supplying the dispatching handler at the first three refuses a caller
+        Supplying the dispatching handler at any of the four refuses a caller
         holding exactly the capability the corpus describes — §2.3's own prose
         is *"a caller may legitimately hold `subscribe` without `get`"*, which
         only has content if the two live in separately scoped grants. Measured

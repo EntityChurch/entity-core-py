@@ -3036,9 +3036,11 @@ def _dispatch_matched_compute_entry(
 def _narrowest_compute_entry(capability_data: Any) -> dict[str, Any]:
     """An entry-shaped view of a capability **no dispatch matched an entry of**.
 
-    Used where compute applies a stored capability with no request in hand —
-    §7.4's reactive re-evaluation (the installation grant) and §6.6's
-    entity-native body (the handler grant). G4 names no entry there, so the
+    Used where compute applies a stored capability with no request in hand:
+    §6.6's entity-native body (the handler grant). §7.4's reactive
+    re-evaluation no longer reads it — since `-G` Amendment 3 (§12, G-7) it
+    applies the entry `install` matched (:func:`_installation_entry`). G4
+    names no entry for the entity-native body, so the
     reading only narrows: the tightest ``system/compute`` limit any readable
     entry carries (as go's ``computeConstraintsOfToken``), and
     ``content_store_access`` only when every readable entry carries it.
@@ -3738,6 +3740,47 @@ async def _handle_eval(
     }
 
 
+def _presented_installation_token(
+    handler_ctx: HandlerContext,
+) -> tuple[Entity | None, dict[str, Any] | None]:
+    """The capability token the installer presented, as presented, or the
+    ``403`` for an install that presents none.
+
+    The token is the request's entity at ``caller_capability_hash`` — carried
+    in the request, else held — and failing that the presented data as a
+    ``system/capability/token`` **when it hashes to that hash** (an in-process
+    caller that carries nothing). An install that presents no capability, or
+    one whose hash does not resolve to a token, has no authority for a
+    re-evaluation to verify later.
+    """
+    from entity_core.handlers.context import capability_absent
+    from entity_handlers._chain_proof import request_entity
+    from entity_handlers._common import caller_capability_data
+
+    def _denied(why: str) -> tuple[None, dict[str, Any]]:
+        return None, {
+            "status": 403,
+            "result": {"type": "compute/error", "data": {
+                "code": ERR_CAPABILITY_DENIED,
+                "message": f"compute install requires a presented capability token: {why}",
+            }},
+        }
+
+    if capability_absent(handler_ctx.caller_capability):
+        return _denied("none was presented")
+    data = caller_capability_data(handler_ctx)
+    as_token = Entity(type="system/capability/token", data=data)
+    want = handler_ctx.caller_capability_hash
+    if not isinstance(want, (bytes, bytearray)) or not want:
+        want = as_token.compute_hash()
+    token = request_entity(handler_ctx, bytes(want))
+    if token is None and as_token.compute_hash() == bytes(want):
+        token = as_token
+    if token is None or token.type != "system/capability/token":
+        return _denied("the presented capability does not resolve to a token")
+    return token, None
+
+
 async def _handle_install(
     params_data: dict[str, Any],
     handler_ctx: HandlerContext,
@@ -3785,7 +3828,20 @@ async def _handle_install(
             }},
         }
 
-    capability = handler_ctx.caller_capability or {}
+    # ⛔ **The installation token is the token the caller PRESENTED** (compute
+    # proposal *a reactive re-evaluation verifies the authority it runs
+    # under*, §3: *"the stored `installation_grant` is the content hash of
+    # the token the caller presented, never a re-encoding of it"*). Each
+    # re-evaluation verifies it from what install persisted — its chain, every
+    # link's revocation and validity, its root's issuance record — so an
+    # install that presents none has nothing to run under later: refused, as
+    # at go. This stored an unsigned `system/capability` re-wrap of the
+    # caller's data, whose hash was no token's, and which H1 would refuse.
+    presented_token, refusal = _presented_installation_token(handler_ctx)
+    if refusal is not None:
+        return refusal
+    assert presented_token is not None
+    capability = handler_ctx.caller_capability
     eval_ctx = EvalContext(
         content_store=ep.content_store,
         entity_tree=ep.entity_tree,
@@ -4025,8 +4081,9 @@ async def _handle_install(
     subgraph_id = deterministic_id(root_path)
     subgraph_path = f"system/compute/processes/{subgraph_id}"
 
-    cap_entity = Entity(type="system/capability", data=capability)
-    cap_hash = ep.content_store.put(cap_entity)
+    cap_hash = presented_token.compute_hash()
+    if not ep.content_store.has(cap_hash):
+        ep.put_content_only(presented_token)
 
     author_hash = None
     if handler_ctx.remote_peer_id:
@@ -4174,6 +4231,48 @@ async def _handle_uninstall(
 # Reactive re-evaluation (§7.2)
 # ---------------------------------------------------------------------------
 
+def _installation_entry(
+    grant_data: dict[str, Any], subgraph: Entity, state: _ComputeState,
+) -> dict[str, Any] | None:
+    """The entry of the installation token that ``install``'s
+    ``check_permission`` matched, re-derived (`-G` §12; compute proposal §4
+    ``reactive_budget``): `system/compute` `install` on the root expression
+    path, read in the token granter's frame, with compute's declared
+    constraint keys — the same call :func:`_dispatch_matched_compute_entry`
+    makes for an explicit request. ``None`` when no entry authorizes it, or
+    the granter's frame cannot be resolved.
+    """
+    from entity_core.capability.checking import (
+        find_matching_grant,
+        granter_frame_peer_id,
+    )
+    from entity_handlers.manifest import COMPUTE_HANDLER_MANIFEST
+
+    ep = state.emit_pathway
+    if ep is None:
+        return None
+    local = state.local_peer_id or ep.entity_tree.local_peer_id
+
+    def _identity(h: bytes) -> dict[str, Any] | None:
+        e = ep.content_store.get(bytes(h))
+        return e.to_dict() if e is not None else None
+
+    frame = granter_frame_peer_id(grant_data, local, _identity)
+    if frame is None:
+        return None
+    root_path = subgraph.data.get("root_expression_path")
+    if not isinstance(root_path, str) or not root_path:
+        return None
+    return find_matching_grant(
+        grant_data, "install", "system/compute", local,
+        declared_constraint_keys=frozenset(
+            COMPUTE_HANDLER_MANIFEST.data.get("constraint_keys") or [],
+        ),
+        resource_targets=[root_path],
+        granter_peer_id=frame,
+    )
+
+
 def _re_evaluate(
     expression_uri: str,
     subgraph_path: str,
@@ -4196,7 +4295,18 @@ def _re_evaluate(
         state.dependency_index.remove_subgraph(full_subgraph)
         return
 
-    # Check installation grant validity
+    # ⛔ **Verify the installation token before the evaluation runs `[MUST]`**
+    # (compute proposal *a reactive re-evaluation verifies the authority it
+    # runs under*, §3; arch B-455, rows CR-1 and CR-2). It is stored authority
+    # (core §6.5) and this is its later use: held, every link held and a
+    # `system/capability/token`, every link valid now, none revoked, its
+    # root's issuance record held. Nothing on the reactive road reaches
+    # `verify_request` — `lookup/tree` is a coverage check, the result write
+    # is a tree write — so this is the only place a revocation ends the
+    # subgraph. Only expiry was read here, and a revoked installation kept
+    # reading and writing for as long as its dependencies moved.
+    from entity_core.capability.record_lifetime import stored_token_not_live
+
     grant_hash = subgraph.data.get("installation_grant")
     if not isinstance(grant_hash, bytes):
         _freeze_subgraph(full_subgraph, expression_uri, subgraph,
@@ -4204,22 +4314,38 @@ def _re_evaluate(
                          "Installation grant missing or invalid", state)
         return
 
-    grant = ep.content_store.get(grant_hash)
-    if grant is None:
+    import time
+    try:
+        why = stored_token_not_live(
+            grant_hash, ep.entity_tree, ep.content_store, now_ms=int(time.time() * 1000),
+        )
+    except Exception:  # noqa: BLE001 — a failed read is not a verdict
+        # Fail closed for THIS change: nothing runs under authority that was
+        # not verified. Not frozen: a store that failed to answer has said
+        # nothing about the token, and the next change re-reads it.
+        logger.warning("compute: installation grant of %s unreadable; skipped", subgraph_path)
+        return
+    if why is not None:
         _freeze_subgraph(full_subgraph, expression_uri, subgraph,
                          ERR_INSTALLATION_GRANT_INVALID,
-                         "Installation grant missing", state)
+                         f"Installation grant {why}", state)
         return
 
-    grant_data = grant.data if isinstance(grant, Entity) else grant.get("data", {})
+    grant = ep.content_store.get(grant_hash)
+    grant_data = grant.data if isinstance(grant, Entity) else {}
 
-    import time
-    now_ms = int(time.time() * 1000)
-    expires_at = grant_data.get("expires_at")
-    if expires_at is not None and expires_at < now_ms:
+    # ⭐ **The budget is the entry `install` matched** (core `-G` Amendment 3
+    # §12, row G-7): a re-evaluation continues the access the installation
+    # made, so the terms of that access's one authorizing entry apply, and no
+    # other entry's. Re-derived by the same check over the same request — the
+    # token is signed and its `grants` order fixed. This read the tightest
+    # limit across every entry. A token that no longer authorizes its install
+    # has no authority to run under.
+    installation_entry = _installation_entry(grant_data, subgraph, state)
+    if installation_entry is None:
         _freeze_subgraph(full_subgraph, expression_uri, subgraph,
                          ERR_INSTALLATION_GRANT_INVALID,
-                         "Installation grant expired", state)
+                         "Installation grant no longer authorizes its install", state)
         return
 
     # Load expression
@@ -4233,11 +4359,7 @@ def _re_evaluate(
         state.dependency_index.remove_subgraph(full_subgraph)
         return
 
-    # Evaluate. No dispatch matched an entry for a reactive re-evaluation, so
-    # the installation grant is read narrowest-only, from its ENTRIES (§3.6;
-    # `-G` G4) — never from the token's top level, which carries neither.
-    grant_view = _narrowest_compute_entry(grant_data)
-    reactive_cs_access = _entry_has_content_store_access(grant_view)
+    reactive_cs_access = _entry_has_content_store_access(installation_entry)
 
     # Load sealed set from subgraph metadata (D5)
     sealed_hashes_raw = subgraph.data.get("authorized_data_hashes", [])
@@ -4256,7 +4378,12 @@ def _re_evaluate(
         subgraph_root=re_eval_root,
     )
 
-    compute_constraints = grant_view["constraints"].get("system/compute", {})
+    entry_constraints = installation_entry.get("constraints")
+    compute_constraints = (
+        entry_constraints.get("system/compute") if isinstance(entry_constraints, dict) else None
+    )
+    if not isinstance(compute_constraints, dict):
+        compute_constraints = {}
     budget = Budget(
         operations=compute_constraints.get("max_compute_operations", DEFAULT_MAX_OPS),
         depth=compute_constraints.get("max_compute_depth", DEFAULT_MAX_DEPTH),

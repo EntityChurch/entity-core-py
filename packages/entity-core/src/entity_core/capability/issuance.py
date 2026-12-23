@@ -25,6 +25,7 @@ is false here, so handler grants are recorded too.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from entity_core.storage.emit import EmitContext
@@ -96,28 +97,50 @@ def record_issuance(
 
 
 class IssuedRootsUnreadableError(StorageError):
-    """A record could not be judged, so the roots of an identity cannot be named.
+    """The roots of an identity cannot be named at all: the grantee asked for
+    is not a hash. An entry the naming cannot judge is NOT this — since core
+    `-F` F14 it is reported in :attr:`IssuedRoots.unjudged` beside every root
+    the naming could judge."""
 
-    Core `-F` F3: a withdrawal names every root issued to the identity, then
-    revokes each. A naming that skipped a record it could not read would leave
-    that token live **without saying so**, so :func:`issued_roots_for` fails
-    closed instead (go's ``capability.IssuedRootsFor`` does the same).
+
+@dataclass(frozen=True)
+class IssuedRoots:
+    """What the withdrawal naming found (core `-F` F3, as F14 restates it).
+
+    ``roots`` is every unrevoked root issued to the identity that the naming
+    could judge. ``unjudged`` says, per entry, why one could not be judged —
+    a record or an authority entry whose bytes are not held, that does not
+    decode, or whose chain does not resolve. Such an entry may rest on one of
+    the identity's roots, so **a withdrawal is not complete while
+    ``unjudged`` is non-empty**: revoke every root in ``roots``, then repair
+    or remove each entry named, then name again.
+
+    ⛔ **Never read ``roots`` alone as the answer.** :attr:`complete` is the
+    question a withdrawal asks before it reports done.
     """
 
+    roots: tuple[bytes, ...]
+    unjudged: tuple[str, ...] = ()
 
-#: The types whose definition carries `minted_under` (core `-F` §10.2):
-#: `register`'s handler grants, `configure`'s policy entries (§6.2 *Mints at a
-#: caller's request*, rule 3), and IDENTITY's `peer_config` (repair set §7.6
-#: rule 1). ⚠ **This is NOT where the naming looks** (`-F` F11, §12.2: *"the
-#: subject is the field"*): the naming walks every binding and reads the
-#: field on whatever is bound. This set is read for one thing only — an
-#: entity of one of these types whose `data` is not a map does not decode,
-#: and fails the naming closed rather than reading as carrying nothing.
-MINTED_UNDER_TYPES: frozenset[str] = frozenset({
-    "system/capability/token",
-    "system/capability/policy-entry",
+    @property
+    def complete(self) -> bool:
+        """``True`` when every record and authority entry was judged."""
+        return not self.unjudged
+
+
+#: The homes of the authority this peer stores (core `-F` F14, §14.1): the
+#: paths, in this peer's own namespace, where a reader here honors an entry by
+#: its `minted_under` — `register`'s handler grants (§6.8 item 5, role-derived
+#: grants included), `configure`'s policy entries, and IDENTITY's
+#: `peer_config` (repair set §7.6 rule 1). An extension that stores authority
+#: carrying `minted_under` adds its home here, as its specification names it
+#: (§6.5). A home ending in ``/`` is a prefix; any other is one path. Go's
+#: ``capability.AuthorityHomes`` lists the same three.
+AUTHORITY_HOMES: tuple[str, ...] = (
+    "system/capability/grants/",
+    "system/capability/policy/",
     "system/identity/peer-config",
-})
+)
 
 
 def issued_roots_for(
@@ -127,10 +150,10 @@ def issued_roots_for(
     *,
     now_ms: int,
     is_revoked: Any,
-) -> list[bytes]:
+) -> IssuedRoots:
     """Every unrevoked root whose grantee is ``grantee`` and which this peer
-    holds, through its issuance record or as a link of a chain a stored entry
-    carrying `minted_under` persisted.
+    holds, through its issuance record or as the root of a chain an entry of
+    stored authority rests on — and what could not be judged.
 
     Core `-F` F3, §6.2 *Withdrawal reaches live connections*: an
     implementation MUST be able to name every unrevoked root whose grantee is
@@ -141,28 +164,21 @@ def issued_roots_for(
     ⭐ **The records alone are not the index** (Amendment 1, §10.2). A record
     may be dropped at any time and a stored entry carrying `minted_under` does
     not read it (§5.1, F6), so a handler registered or a policy entry
-    configured under a token outlives that token's record. Named from the
-    records only, a complete withdrawal would leave what was built under it
-    live. So the naming also walks each stored entry's chain to its root.
+    configured under a token outlives that token's record. So the naming also
+    walks each stored authority entry's chain to its root.
 
-    ⭐ **Whatever the state of that chain's other links** (Amendment 2, F9).
-    An entry its readers now refuse still names its root: a refusal is a
-    reading against one clock, and a second, clock-dependent filter would let
-    two peers name two lists for one store.
+    ⭐ **Whatever the state of that chain's other links** (Amendment 2, F9),
+    **and whatever the state of the root's own interval** (Amendment 3, F10):
+    the one filter is a marker on the root, which no clock changes.
+    ``now_ms`` is kept for the signature's callers and read by nothing here.
 
-    ⭐ **And whatever the state of the root's own interval** (Amendment 3,
-    F10, §12.1). The one filter is a marker on the root, which no clock
-    changes. This skipped an expired root, and a clock that steps back past
-    that expiry made it valid again after a complete withdrawal. A root that
-    is not yet valid, or whose interval is empty, is named for the same
-    reason. ``now_ms`` is kept for the signature's callers and read by
-    nothing here.
-
-    Raises :class:`IssuedRootsUnreadableError` when a record is not bound to a
-    hash, a bound entity is not in the content store, an entry does not
-    decode, a chain does not resolve to a root, or a root's grantee or
-    validity interval cannot be read. ⛔ **Never skip one**: a withdrawal that
-    walked past it would report complete with a token still live.
+    ⭐ **What it cannot judge does not stop it** (Amendment 5, F14, §14.1). A
+    record or authority entry whose bytes are not held, that does not decode,
+    or whose chain does not resolve is reported in
+    :attr:`IssuedRoots.unjudged`, and every root that could be judged is
+    still named. This raised on the first one, so one undecodable entry left
+    every root the identity held live — and before F14 that entry could be
+    anything bound anywhere, an `app/` write or a synced copy.
     """
     from entity_core.capability.temporal import unrepresentable_temporal_field
 
@@ -171,19 +187,22 @@ def issued_roots_for(
     if want is None:
         raise IssuedRootsUnreadableError("the grantee to name roots for is not a hash")
 
+    unjudged: list[str] = []
     candidates: list[tuple[str, bytes, dict[str, Any]]] = []
     for uri in entity_tree.list_prefix(entity_tree.normalize_uri(ISSUED_ROOT)):
         h = normalize_hash(entity_tree.get(uri))
         if h is None:
-            raise IssuedRootsUnreadableError(f"issuance record {uri} is not bound to a hash")
+            unjudged.append(f"issuance record {uri} is not bound to a hash")
+            continue
         token = content_store.get(bytes(h))
         data = getattr(token, "data", None)
         if not isinstance(data, dict):
-            raise IssuedRootsUnreadableError(
-                f"the root issuance record {uri} names is not held, or has no data",
-            )
+            unjudged.append(f"the root issuance record {uri} names is not held, or has no data")
+            continue
         candidates.append((uri, bytes(h), data))
-    candidates.extend(_stored_authority_roots(entity_tree, content_store))
+    stored, stored_unjudged = _stored_authority_roots(entity_tree, content_store)
+    candidates.extend(stored)
+    unjudged.extend(stored_unjudged)
 
     roots: list[bytes] = []
     for where, h, data in candidates:
@@ -191,67 +210,89 @@ def issued_roots_for(
             continue
         their = normalize_hash(data.get("grantee"))
         if their is None:
-            raise IssuedRootsUnreadableError(f"the root at {where} names no readable grantee")
+            unjudged.append(f"the root at {where} names no readable grantee")
+            continue
         if not hash_equals(their, want):
             continue
         bad_field = unrepresentable_temporal_field(data)
         if bad_field is not None:
-            raise IssuedRootsUnreadableError(
+            unjudged.append(
                 f"the validity interval of the root at {where} does not decode "
                 f"(`{bad_field}`)",
             )
+            continue
         if is_revoked(h):
             continue
         roots.append(h)
-    return roots
+    return IssuedRoots(roots=tuple(roots), unjudged=tuple(unjudged))
+
+
+def _authority_bindings(entity_tree: Any) -> list[str]:
+    """Every bound path at an :data:`AUTHORITY_HOMES` home of this peer's own
+    namespace. Nothing else is read (F14): an entity elsewhere carrying a
+    field named `minted_under` is data no reader here honors."""
+    uris: list[str] = []
+    for home in AUTHORITY_HOMES:
+        full = entity_tree.normalize_uri(home)
+        if home.endswith("/"):
+            uris.extend(entity_tree.list_prefix(full))
+        elif entity_tree.get(full) is not None:
+            uris.append(full)
+    return uris
 
 
 def _stored_authority_roots(
     entity_tree: Any, content_store: Any,
-) -> list[tuple[str, bytes, dict[str, Any]]]:
-    """The root of every chain a stored entry carrying `minted_under` rests on.
+) -> tuple[list[tuple[str, bytes, dict[str, Any]]], list[str]]:
+    """The root of every chain an entry of stored authority rests on, and why
+    each entry that could not be judged could not be.
 
-    ⭐ **Every binding, not a list of homes** (`-F` F11, §12.2): *"any entry
-    this peer stores that carries `minted_under`, whichever operation or
-    extension stored it"*. This walked three homes (handler grants, policy
-    entries, `peer_config`), and an extension storing a fourth would have been
-    invisible to the naming with every row green.
+    ⭐ **The authority this peer stores, at its homes** (`-F` F14, §14.1):
+    *"an entry a reader at this peer honors by its `minted_under`"*. F11 had
+    this walk every binding, so one entity bound anywhere — with an `app/`
+    write grant, or synced in under another peer's namespace — whose
+    `minted_under` did not decode blocked every withdrawal.
 
-    Read from durable state, applying no verdict to any link (F9): the walk is
-    :func:`~entity_core.capability.revocation.resolve_chain_links`, which
-    resolves and judges nothing. An entry that sets no `minted_under`, or sets
-    it null (§1.3), is not counted; everything else this cannot read raises
-    (go's ``storedAuthorityRoots`` counts the same cases): a binding whose
-    entity is not held (it cannot be shown to carry none), an entity of a
-    :data:`MINTED_UNDER_TYPES` type whose `data` is not a map, a
-    `minted_under` that is not a hash, and a chain that does not resolve.
+    At a home, `minted_under` is read by the field, whatever the entity's
+    type (F11's subject is the field): an entry that sets none, or sets it
+    null (§1.3), carries none. Read from durable state, applying no verdict
+    to any link (F9): the walk is
+    :func:`~entity_core.capability.revocation.resolve_chain_links`. Unjudged:
+    a binding that is not a hash, or whose entity is not held (F15); `data`
+    that is not a map (it does not decode as any authority entry); a
+    `minted_under` that is not a hash; a chain that does not resolve.
     """
     from entity_core.capability.revocation import resolve_chain_links
     from entity_core.protocol.entity import Entity
 
     out: list[tuple[str, bytes, dict[str, Any]]] = []
+    unjudged: list[str] = []
     seen: set[bytes] = set()
-    for uri, bound in entity_tree.all_bindings():
-        h = normalize_hash(bound)
-        if h is not None and bytes(h) in seen:
+    for uri in _authority_bindings(entity_tree):
+        h = normalize_hash(entity_tree.get(uri))
+        if h is None:
+            unjudged.append(f"the authority entry at {uri} is not bound to a hash")
             continue
-        entity = content_store.get(bytes(h)) if h is not None else None
+        if bytes(h) in seen:
+            continue
+        entity = content_store.get(bytes(h))
         if entity is None:
-            raise IssuedRootsUnreadableError(f"the entry bound at {uri} is not held")
+            unjudged.append(f"the authority entry bound at {uri} is not held")
+            continue
         seen.add(bytes(h))
         data = getattr(entity, "data", None)
         if not isinstance(data, dict):
-            if getattr(entity, "type", None) in MINTED_UNDER_TYPES:
-                raise IssuedRootsUnreadableError(f"the entry at {uri} does not decode")
+            unjudged.append(f"the authority entry at {uri} does not decode")
             continue
         raw = data.get("minted_under")
         if raw is None:
             continue
         link = normalize_hash(raw)
         if link is None:
-            raise IssuedRootsUnreadableError(
-                f"the entry at {uri} carries a `minted_under` that is not a hash",
+            unjudged.append(
+                f"the authority entry at {uri} carries a `minted_under` that is not a hash",
             )
+            continue
         named = content_store.get(bytes(link))
         links = (
             resolve_chain_links(
@@ -259,9 +300,11 @@ def _stored_authority_roots(
             ) if named is not None else None
         )
         if not links:
-            raise IssuedRootsUnreadableError(
-                f"the chain the entry at {uri} was minted under does not resolve to a root",
+            unjudged.append(
+                f"the chain the authority entry at {uri} was minted under does not "
+                f"resolve to a root",
             )
+            continue
         # The root's hash as the walk keyed it: the stored hash when the
         # link carries one, else its bytes rehashed (``chain_links``'s rule).
         root = links[-1]
@@ -269,15 +312,17 @@ def _stored_authority_roots(
         if root_hash is None:
             try:
                 root_hash = Entity.from_dict(root).compute_hash()
-            except Exception:  # noqa: BLE001 — undecodable is unreadable
+            except Exception:  # noqa: BLE001 — undecodable is unjudged
                 root_hash = None
         root_data = root.get("data")
         if root_hash is None or not isinstance(root_data, dict):
-            raise IssuedRootsUnreadableError(
-                f"the root of the chain the entry at {uri} rests on does not decode",
+            unjudged.append(
+                f"the root of the chain the authority entry at {uri} rests on does "
+                f"not decode",
             )
+            continue
         out.append((f"{uri} (its chain's root)", bytes(root_hash), root_data))
-    return out
+    return out, unjudged
 
 
 #: How often a listening peer sweeps records whose root has ended (go's cadence).

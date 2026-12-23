@@ -3098,7 +3098,7 @@ class TestReactiveReEvaluation:
         ext.initialize(ext_ctx)
         return ext, cs, et, ep, keypair
 
-    def _make_handler_ctx(self, ep, peer_id, *, resource_targets=("app/expr",)):
+    def _make_handler_ctx(self, ep, peer_id, *, resource_targets=("app/expr",), keypair=None):
         from unittest.mock import MagicMock
         ctx = MagicMock()
         ctx.handler_pattern = None  # a real context's default: no registered pattern
@@ -3106,6 +3106,23 @@ class TestReactiveReEvaluation:
         ctx.emit_pathway = ep
         ctx.local_peer_id = peer_id
         ctx.caller_capability = WILDCARD_CAP
+        if keypair is not None:
+            # A re-evaluation verifies the token install stored (compute
+            # proposal CR-1): a recorded token this peer issued, not a mock.
+            from entity_core.capability.grant import Grant, create_capability_token
+            from entity_core.capability.issuance import record_issuance
+            from entity_core.protocol.auth import create_identity_entity
+
+            me = create_identity_entity(keypair)
+            ep.content_store.put(me)
+            token, _sig, _ident = create_capability_token(
+                keypair, me, [Grant.from_dict(g) for g in WILDCARD_CAP["grants"]],
+            )
+            record_issuance(ep, token)
+            ep.content_store.put(token)
+            ctx.caller_capability = dict(token.data)
+            ctx.caller_capability_hash = token.compute_hash()
+            ctx.included = {}
         ctx.caller_capability_granter_peer_id = None  # real default (no foreign granter)
         ctx.resource_targets = list(resource_targets) if resource_targets else None
         ctx.bounds = None
@@ -3127,7 +3144,7 @@ class TestReactiveReEvaluation:
         ep.emit("app/expr", lookup)
 
         # Install
-        ctx = self._make_handler_ctx(ep, keypair.peer_id)
+        ctx = self._make_handler_ctx(ep, keypair.peer_id, keypair=keypair)
         result = await handler("system/compute/install", "install",
                                {"data": {}}, ctx)
         assert result["status"] == 200
@@ -3137,9 +3154,13 @@ class TestReactiveReEvaluation:
         new_data = Entity(type="app/value", data={"x": 20})
         ep.emit("app/data", new_data)
 
-        # Check that result was written
-        result_h = et.get(result_path)
-        assert result_h is not None
+        # The re-evaluated value, not merely *something*: a frozen subgraph
+        # writes `installation_grant_invalid` here too, and this asserted only
+        # that the path was bound.
+        written = cs.get(et.get(result_path))
+        assert written is not None
+        assert written.type != "compute/error", written.data
+        assert written.compute_hash() == new_data.compute_hash(), written
 
     @pytest.mark.asyncio
     async def test_convergence_suppresses_write(self, setup):

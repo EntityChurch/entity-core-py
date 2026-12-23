@@ -762,7 +762,7 @@ def test_f_8_a_withdrawal_reaches_what_a_dropped_record_leaves() -> None:
     assert peer._get_handler_grant("app/f9") is not None
     assert policy_entry_is_live(entry, peer.entity_tree, peer.content_store) is True
 
-    named = peer.issued_roots_for(_grantee(peer))
+    named = peer.issued_roots_for(_grantee(peer)).roots
     assert root.compute_hash() in named, "the naming missed a root a stored entry rests on"
     for h in named:
         write_revocation_marker(
@@ -787,21 +787,21 @@ def test_f_10_the_naming_counts_an_entry_its_readers_refuse() -> None:
     leaf = _leaf_of(peer)
     _policy_entry_under(peer, leaf)
     _drop_record(peer, root)
-    assert root.compute_hash() in peer.issued_roots_for(_grantee(peer)), "control"
+    assert root.compute_hash() in peer.issued_roots_for(_grantee(peer)).roots, "control"
     write_revocation_marker(
         peer.emit_pathway, leaf,
         emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
     )
     assert peer._get_handler_grant("app/f9") is None, "premise: its readers refuse it"
-    assert root.compute_hash() in peer.issued_roots_for(_grantee(peer))
+    assert root.compute_hash() in peer.issued_roots_for(_grantee(peer)).roots
 
 
-def test_f3_the_naming_fails_closed_on_a_stored_chain_it_cannot_resolve() -> None:
-    """`-F` F3 as widened: *"an entry that does not decode, or whose chain
-    does not resolve, still fails the naming closed"* (§11.3)."""
-    from entity_core.capability.issuance import IssuedRootsUnreadableError
-
-    peer, _root = _f9_peer_with_grant_under(_two_link_chain)
+def test_f3_a_stored_chain_the_naming_cannot_resolve_makes_it_incomplete() -> None:
+    """`-F` F3 as F14 restates §11.3: an authority entry whose chain does not
+    resolve is unjudged — the naming reports itself incomplete, and names
+    every root it could judge."""
+    peer, root = _f9_peer_with_grant_under(_two_link_chain)
     _policy_entry_under(peer, b"\x00" + b"\x42" * 32)
-    with pytest.raises(IssuedRootsUnreadableError):
-        peer.issued_roots_for(_grantee(peer))
+    named = peer.issued_roots_for(_grantee(peer))
+    assert not named.complete
+    assert root.compute_hash() in named.roots

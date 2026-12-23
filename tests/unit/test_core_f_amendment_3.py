@@ -27,7 +27,6 @@ import pytest
 
 from entity_core.capability.grant import Grant, create_capability_token, create_connect_grants
 from entity_core.capability.issuance import (
-    IssuedRootsUnreadableError,
     issuance_record_path,
     issued_roots_for,
 )
@@ -79,12 +78,19 @@ def _store(peer, path: str, entity: Entity) -> None:
     peer.emit_pathway.emit(path, entity, EmitContext.bootstrap())
 
 
-def _name(peer, grantee: bytes, now_ms: int | None = None) -> list[bytes]:
+def _naming(peer, grantee: bytes, now_ms: int | None = None):
     return issued_roots_for(
         peer.entity_tree, peer.content_store, grantee,
         now_ms=_now() if now_ms is None else now_ms,
         is_revoked=peer._capability_hash_is_revoked,
     )
+
+
+def _name(peer, grantee: bytes, now_ms: int | None = None) -> list[bytes]:
+    """The roots of a naming that judged everything it read."""
+    naming = _naming(peer, grantee, now_ms)
+    assert naming.complete, naming.unjudged
+    return list(naming.roots)
 
 
 # ---------------------------------------------------------------------------
@@ -118,9 +124,10 @@ def test_f10_an_empty_interval_root_is_named_too() -> None:
     assert t.compute_hash() in _name(peer, r.compute_hash())
 
 
-def test_f10_a_root_whose_interval_does_not_decode_still_fails_the_naming() -> None:
+def test_f10_a_root_whose_interval_does_not_decode_is_unjudged() -> None:
     """Reading no clock is not reading no bytes: an unrepresentable interval is
-    a root that does not decode, and the naming fails closed (§11.3)."""
+    a root that does not decode, so the naming reports itself incomplete
+    (§11.3 as F14 replaces it) and names every other root."""
     peer = _peer()
     r = create_identity_entity(Keypair.generate())
     bad = Entity(type="system/capability/token", data={
@@ -133,8 +140,10 @@ def test_f10_a_root_whose_interval_does_not_decode_still_fails_the_naming() -> N
         peer.entity_tree.normalize_uri(issuance_record_path(bad.compute_hash())),
         bad.compute_hash(),
     )
-    with pytest.raises(IssuedRootsUnreadableError):
-        _name(peer, r.compute_hash())
+    good = _issue(peer, r)
+    naming = _naming(peer, r.compute_hash())
+    assert not naming.complete
+    assert naming.roots == (good.compute_hash(),)
 
 
 # ---------------------------------------------------------------------------
@@ -152,17 +161,16 @@ def _root_and_leaf(peer, grantee: Entity) -> tuple[Entity, Entity]:
     return root, leaf
 
 
-def test_f11_an_entry_an_extension_stored_elsewhere_names_its_root() -> None:
-    """`-F` §12.2: an entry carrying `minted_under` at a home none of the
-    three listed ones (handler grants, policy entries, `peer_config`) names
-    the root its chain rests on, once that root's record is dropped.
-
-    Mutation-red: walk only the three listed homes and T1 is not named.
+def test_f11_an_entry_at_an_authority_home_names_its_root() -> None:
+    """`-F` §12.2 as F14 (§14.1) states its subject: an entry of stored
+    authority — here a policy entry — names the root its chain rests on, once
+    that root's record is dropped. Read by the field, whatever the type.
+    (An `app/` entity carrying the field is data since F14: row F-14 (a).)
     """
     peer = _peer()
     r = create_identity_entity(Keypair.generate())
     root, leaf = _root_and_leaf(peer, r)
-    _store(peer, "app/ext/held", Entity(
+    _store(peer, "system/capability/policy/someone", Entity(
         type="app/ext-record", data={"note": "x", "minted_under": leaf.compute_hash()},
     ))
     _drop_record(peer, root.compute_hash())
@@ -190,15 +198,18 @@ def test_f11_null_minted_under_is_absent_wherever_it_is_stored() -> None:
     assert len(_name(peer, r.compute_hash())) == 1
 
 
-def test_f11_an_entry_whose_minted_under_is_not_a_hash_fails_the_naming() -> None:
-    """§11.3: an entry that does not decode fails the naming closed — wherever
-    it is stored, now that the subject is the field."""
+def test_f11_an_entry_whose_minted_under_is_not_a_hash_is_unjudged() -> None:
+    """§11.3 as F14 replaces it: an authority entry that does not decode makes
+    the naming incomplete; it no longer raises, and every root is named."""
     peer = _peer()
     r = create_identity_entity(Keypair.generate())
-    _issue(peer, r)
-    _store(peer, "app/ext/bad", Entity(type="app/ext-record", data={"minted_under": "text"}))
-    with pytest.raises(IssuedRootsUnreadableError):
-        _name(peer, r.compute_hash())
+    t = _issue(peer, r)
+    _store(peer, "system/capability/policy/bad", Entity(
+        type="app/ext-record", data={"minted_under": "text"},
+    ))
+    naming = _naming(peer, r.compute_hash())
+    assert not naming.complete
+    assert naming.roots == (t.compute_hash(),)
 
 
 # ---------------------------------------------------------------------------

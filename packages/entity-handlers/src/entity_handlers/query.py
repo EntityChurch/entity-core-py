@@ -561,9 +561,17 @@ def _execute_query(
             if not _type_authorized_by_scope(match.type_name, type_scope):
                 continue
 
-        # 6b. Path permission check
+        # 6b. Path permission check. ⛔ **A per-result read is a TREE read,
+        # in the `system/tree` frame** (SA-PY-57, ruled: `EXTENSION-QUERY`
+        # §5.2 step 6b, §5.5.2; core §6.3 *The handler frame* — the frame is
+        # the handler that owns the access). This read the dispatching
+        # handler's frame, `system/query`, so a query grant over `app/*`
+        # disclosed `app/*` results with no tree read behind them, and a
+        # caller holding the tree read got none. Row Q-1.
         rel_path = _uri_to_relative_path(match.path, ctx)
-        if rel_path is not None and ctx.check_caller_permission("get", rel_path):
+        if rel_path is not None and ctx.check_caller_permission(
+            "get", rel_path, handler_pattern="system/tree",
+        ):
             filtered.append(match)
 
     return filtered

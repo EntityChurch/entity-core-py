@@ -22,7 +22,7 @@ from entity_core.capability.grant import (
     create_connect_grants,
     create_full_access_grant,
 )
-from entity_core.capability.issuance import holds_issuance_record
+from entity_core.capability.issuance import IssuedRoots, holds_issuance_record
 
 if TYPE_CHECKING:
     from entity_core.handlers.registry import RegisteredHandler
@@ -5063,18 +5063,21 @@ class Peer:
 
         return record_issuance(self.emit_pathway, token)
 
-    def issued_roots_for(self, identity_hash: bytes) -> list[bytes]:
-        """Every live root this peer issued to ``identity_hash`` (core `-F` F3).
+    def issued_roots_for(self, identity_hash: bytes) -> IssuedRoots:
+        """Every unrevoked root this peer issued to ``identity_hash``, and what
+        it could not judge (core `-F` F3, as F14 restates it).
 
         The tokens `authenticate`, `renew` and the dialer's grant delivered and
-        those `request` minted alike, named from the issuance records. A peer
-        operator withdrawing an identity writes its policy entry first, then
-        `revoke`s every hash this returns (§6.2 *Withdrawal reaches live
-        connections*): a `revoke` before the write can be undone by a renewal
-        that mints from the old entry.
+        those `request` minted alike, named from the issuance records and from
+        the chains this peer's stored authority rests on. A peer operator
+        withdrawing an identity writes its policy entry first, then `revoke`s
+        every hash in ``.roots`` (§6.2 *Withdrawal reaches live connections*):
+        a `revoke` before the write can be undone by a renewal that mints from
+        the old entry.
 
-        Raises :class:`~entity_core.capability.issuance.IssuedRootsUnreadableError`
-        rather than skip a record it cannot judge.
+        ⛔ **The withdrawal is not complete unless ``.complete``** — each entry
+        in ``.unjudged`` may rest on one of the identity's roots, and stays
+        a gap until it is repaired or removed and the naming is run again.
         """
         from entity_core.capability.issuance import issued_roots_for
 

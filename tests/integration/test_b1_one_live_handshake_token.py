@@ -135,7 +135,7 @@ class TestInterleavedMints:
             )
         everything = [t.compute_hash() for t in (prior, *tokens)]
         assert not any(peer._capability_hash_is_revoked(h) for h in everything)
-        assert set(peer.issued_roots_for(ih)) == set(everything)
+        assert set(peer.issued_roots_for(ih).roots) == set(everything)
         assert _slot(peer, ih) == tokens[order[-1]].compute_hash()
 
 
@@ -227,7 +227,7 @@ class TestB1aOverTheWire:
             assert len(delivered) > 1, "the policy did not force fresh mints"
             assert not any(server._capability_hash_is_revoked(h) for h in delivered)
             ih = create_identity_entity(client).compute_hash()
-            assert delivered <= set(server.issued_roots_for(ih))
+            assert delivered <= set(server.issued_roots_for(ih).roots)
         finally:
             for c in conns:
                 c.close()

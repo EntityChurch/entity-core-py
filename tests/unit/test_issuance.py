@@ -60,34 +60,38 @@ def test_names_only_unrevoked_roots_of_the_grantee() -> None:
     not_yet = _issue(peer, r, now_ms=_now() + 3_600_000)
 
     named = peer.issued_roots_for(r.compute_hash())
-    assert set(named) == {live, expired, not_yet}, (
+    assert named.complete
+    assert set(named.roots) == {live, expired, not_yet}, (
         "a not-yet-valid root becomes live with no mint, and an expired one "
         "when the clock steps back"
     )
 
 
-def test_a_record_whose_token_is_not_held_fails_the_naming() -> None:
+def test_a_record_whose_token_is_not_held_makes_the_naming_incomplete() -> None:
+    """`-F` F14: unjudged, reported, and every other root still named."""
     peer = _peer()
     r = create_identity_entity(Keypair.generate())
-    _issue(peer, r)
+    held = _issue(peer, r)
     orphan = b"\x00" + b"\x11" * 32
     peer.entity_tree.set(peer.entity_tree.normalize_uri(issuance_record_path(orphan)), orphan)
-    with pytest.raises(IssuedRootsUnreadableError):
-        peer.issued_roots_for(r.compute_hash())
+    named = peer.issued_roots_for(r.compute_hash())
+    assert not named.complete
+    assert named.roots == (held,)
 
 
-def test_a_record_bound_to_no_hash_fails_the_naming() -> None:
+def test_a_record_bound_to_no_hash_makes_the_naming_incomplete() -> None:
     peer = _peer()
     r = create_identity_entity(Keypair.generate())
-    _issue(peer, r)
+    held = _issue(peer, r)
     peer.entity_tree.set(
         peer.entity_tree.normalize_uri(issuance_record_path(b"\x00" + b"\x22" * 32)), b"junk",
     )
-    with pytest.raises(IssuedRootsUnreadableError):
-        issued_roots_for(
-            peer.entity_tree, peer.content_store, r.compute_hash(),
-            now_ms=_now(), is_revoked=lambda _h: False,
-        )
+    named = issued_roots_for(
+        peer.entity_tree, peer.content_store, r.compute_hash(),
+        now_ms=_now(), is_revoked=lambda _h: False,
+    )
+    assert not named.complete
+    assert named.roots == (held,)
 
 
 def test_a_grantee_that_is_not_a_hash_is_refused() -> None:
