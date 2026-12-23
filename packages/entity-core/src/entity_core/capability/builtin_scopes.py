@@ -92,8 +92,9 @@ def _g_at_any_peer(
 
     ⚠ **Read `_g`'s warning first: omitting `peers` is the default and is
     what bounds every other entry in this file to the local peer.** This
-    constructor is its deliberate opposite and there is exactly one handler
-    that calls it (`system/relay`, once per hop it authors).
+    constructor is its deliberate opposite, and two handlers call it:
+    `system/relay`, once per hop it authors, and `system/revision`, for the
+    `fetch` a `pull` sends to the remote its caller names (FOLLOWING §17.1).
 
     §3.6 names `peers: ["*"]` as the spelling for *"full cross-peer
     coverage"*, and §5.2 Dimension 4's own note says what the absent-field
@@ -170,11 +171,18 @@ def subscription_serve_bound() -> list[Grant]:
 # exactly this — *"the tree needs a serve bound, not authority."*
 
 _declare(
-    "system/tree", serves=True, own=[],
+    "system/tree", serves=True,
+    # The bare path too: `/`'s root binds at `system/tree/root` itself, and a
+    # pattern's trailing `*` takes a segment (go `-11-h`).
+    own=[_g(["system/tree"], ["put"], ["system/tree/root", "system/tree/root/*"])],
     reason="keystone's trap: the tree serves caller-named paths, so it needs "
-           "a serve bound and NO authority of its own. Its own grant being "
+           "a serve bound and NO authority for them. Its own grant being "
            "the default was why row 1's ceiling was satisfied vacuously at "
-           "every reachable site.",
+           "every reachable site. **Its own grant is the root tracker's** "
+           "(binding-admits §23.6, arch -11-o §1.1): TREE §3.4's structural "
+           "summary consumer is a hook on every write, so it is TREE's code "
+           "(core -C Am. 8), and it binds `system/tree/root/{P}` and nothing "
+           "else. Rust was there first; go and py moved.",
 )
 _declare(
     "system/*", serves=True, own=[],
@@ -252,11 +260,10 @@ _declare(
             "/*/system/identity/public/cert/*",
             "/*/system/identity/relationships/*",
             "system/identity/contacts/*",
-            # The arrival pass judges a `quorum-publish` (it seeds a contact's
-            # anchor) and unbinds one it refuses, in any namespace. go seeds
-            # from a publish and never unbinds one, so go's list has no
-            # quorum path. A pattern takes a trailing `*` only.
-            "/*/system/quorum/*",
+            # No quorum path (binding-admits §23.5): the arrival pass seeds a
+            # contact's anchor from a `quorum-publish` that verifies and
+            # never unbinds one that does not. It unbound them, in any
+            # namespace, until 2026-12-13; go never did.
         ]),
         _g(["system/capability"], ["revoke"], ["system/capability/revocations/*"]),
     ],
@@ -362,8 +369,16 @@ _declare(
 )
 _declare(
     "system/revision", serves=True,
-    own=[_g(["system/tree"], ["put"], ["system/revision/*", "system/tree/tracking-config/*"])],
-    reason="⭐ **Its own code's writes, and nothing else** (core -C Am. 8 "
+    own=[
+        _g(["system/tree"], ["put"], ["system/revision/*", "system/tree/tracking-config/*"]),
+        # FOLLOWING §17.1 (Amendment 7): a pull's remote is its caller's
+        # argument, so the outbound reach names every peer. It widens nothing:
+        # the caller's `pull` is judged first, the remote judges the fetch,
+        # and what lands is admitted under the caller's capability (§9.5).
+        # Without it py's own gate refused every pull before asking the remote.
+        _g_at_any_peer(["system/revision"], ["fetch", "fetch-entities"], ["/*/*"]),
+    ],
+    reason="⭐ **Its own code's writes, and its pull's outbound fetch** (core -C Am. 8 "
            "§14, G-10c-R1): auto-version advances head and branch under "
            "`system/revision/{ph}/` (§9.5); `system/tree/tracking-config/*` is "
            "§9.5's addition for §6.1's config hook (rust R-10d-1; arch -10-s "
@@ -377,8 +392,11 @@ _declare(
     "system/network", serves=True,
     own=[
         _g(
+            # No `system/protocol/connect` and no `close`: they were the
+            # `connect:close` EXECUTE, which NETWORK revision 4 retired —
+            # `close` ends a session by core §4.0's `CLOSE` (2026-12-13).
             ["system/subscription", "system/continuation",
-             "system/protocol/connect", "system/inbox", "system/network"],
+             "system/inbox", "system/network"],
             # ⚠ **It names its OWN operations, and that is the surprise.**
             # The resubscribe continuation drives a **delayed self-advance**
             # back into this handler, so the grant has to cover
@@ -389,7 +407,7 @@ _declare(
             # the symptom of the first was **zero dials** — the graph
             # silently stops reacting to a demotion, which is a worse
             # failure than the stall those rows were written for.
-            ["subscribe", "unsubscribe", "advance", "receive", "close",
+            ["subscribe", "unsubscribe", "advance", "receive",
              "maintain-peer", "release-peer", "status", "reconnect",
              "restore-subscriptions", "observe-address",
              "check-reachability"],

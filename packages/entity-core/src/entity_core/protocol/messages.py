@@ -1032,6 +1032,18 @@ class ExecuteResponse:
         )
 
     @classmethod
+    def bounds_exceeded(cls, request_id: str, message: str) -> ExecuteResponse:
+        """The dispatch layer's chain-depth brake: ``429 bounds_exceeded``.
+
+        EXTENSION-CONTINUATION §3.9. This peer registers no suspension handler
+        (a MAY), so the result carries no ``suspended_at``.
+        """
+        return cls(
+            request_id=request_id, status=Uint(429),
+            result={"code": "bounds_exceeded", "message": message},
+        )
+
+    @classmethod
     def accepted(
         cls,
         request_id: str,

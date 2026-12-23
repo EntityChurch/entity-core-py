@@ -40,8 +40,11 @@ tip_of() {
 
 for tracker in "$ROOT"/docs/status/TRACKER-*.md; do
     cp="$(basename "$tracker" .md)"; cp="${cp#TRACKER-}"
-    mark="$(grep -m1 -oE 'through \*\*[0-9]{4}-[0-9]{2}-[0-9]{2}\*\*' "$tracker" | grep -oE '[0-9-]{10}' || true)"
+    # Bold (this repo's trackers) or backticks (`../meta-tools/inbox mark`).
+    mark="$(grep -m1 -oE 'through (\*\*|`)[0-9]{4}-[0-9]{2}-[0-9]{2}(\*\*|`)' "$tracker" | grep -oE '[0-9-]{10}' || true)"
     tree="$SIBLINGS/$cp"
+    # The meta repo is not a sibling: this tree's checkout sits inside it.
+    [ -d "$tree" ] || [ "$(basename "$(dirname "$SIBLINGS")")" != "$cp" ] || tree="$(dirname "$SIBLINGS")"
     if [ -z "$mark" ]; then
         echo "== $cp: NO WATERMARK LINE in $(basename "$tracker")"; status=1; continue
     fi

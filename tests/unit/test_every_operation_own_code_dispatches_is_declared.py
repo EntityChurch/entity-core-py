@@ -31,14 +31,11 @@ _DISPATCHERS = frozenset({"execute", "execute_with_capability", "dispatch", "ext
 _SYSTEM_PATTERN = re.compile(r"(system/[a-z][a-z0-9/-]*)")
 
 #: (handler pattern, operation) dispatched here and declared by no manifest.
-LEDGER = {
-    ("system/protocol/connect", "close"):
-        "EXTENSION-NETWORK §9.2 names `connect/close`; core's connect declares no `close` and no peer here "
-        "serves it. Best-effort: `close` ignores its failure. Asked of arch in py's -11-c packet",
-}
+LEDGER: dict[tuple[str, str], str] = {}
 
-#: The census saw this many sites when it was written. Fewer means it stopped seeing them.
-FLOOR = 11
+#: The census saw this many sites when it was written (11), less NETWORK `close`'s retired
+#: `connect:close` (2026-12-13). Fewer means it stopped seeing them.
+FLOOR = 10
 
 
 def _literal(node: ast.AST | None) -> str | None:

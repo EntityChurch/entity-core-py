@@ -37,6 +37,7 @@ from entity_handlers.continuation import (
     marker_retention_from_config,
     maybe_collect_markers,
 )
+from tests.own_code_grants import grant_own_code
 
 #: A fixed "now" well past the 24h default so a cutoff never underflows.
 NOW_MS = 10 * DEFAULT_MARKER_RETENTION_MS
@@ -44,7 +45,10 @@ NOW_MS = 10 * DEFAULT_MARKER_RETENTION_MS
 
 def _pathway() -> EmitPathway:
     kp = Keypair.generate()
-    return EmitPathway(ContentStore(), EntityTree(kp.peer_id))
+    pathway = EmitPathway(ContentStore(), EntityTree(kp.peer_id))
+    # Collection is CONTINUATION's own code, under its grant (§23.6).
+    grant_own_code(pathway, kp, "system/continuation")
+    return pathway
 
 
 def _bind(
@@ -211,6 +215,28 @@ class TestItRefusesToDeleteWhatItCannotIdentify:
         )
         pathway.entity_tree.set(dangling, b"\x00" + b"\xff" * 32)
         assert collect_expired_markers(pathway, 60_000, NOW_MS) == 0
+
+
+class TestCollectionIsContinuationsOwnCode:
+    """binding-admits §23.6 (arch `-11-o` §1.1): collection runs off
+    whichever bind paid for it, so it is CONTINUATION's own code, and its
+    removals are judged against CONTINUATION's grant."""
+
+    @pytest.mark.parametrize(("reach", "collected"), [
+        ("app/only/*", 0), ("system/runtime/chain-errors/*", 1),
+    ])
+    def test_a_grant_not_covering_the_markers_collects_none(self, reach, collected):
+        kp = Keypair.generate()
+        pathway = EmitPathway(ContentStore(), EntityTree(kp.peer_id))
+        grant_own_code(pathway, kp, "system/continuation", [{
+            "handlers": {"include": ["system/tree"]},
+            "operations": {"include": ["put"]},
+            "resources": {"include": [reach]},
+        }])
+        path = _bind(pathway, timestamp=1)
+
+        assert maybe_collect_markers(pathway, now_ms=NOW_MS) == collected
+        assert (path in _marker_paths(pathway)) is (collected == 0)
 
 
 class TestTheOperatorKnobIsRead:

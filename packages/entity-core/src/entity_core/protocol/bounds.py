@@ -41,6 +41,15 @@ BUDGET_EXHAUSTED_MESSAGE = "Budget exhausted"
 TTL_EXHAUSTED_CODE = "ttl_exhausted"
 BUDGET_EXHAUSTED_CODE = "budget_exhausted"
 
+# EXTENSION-CONTINUATION §3.9: the causal-chain ceiling, judged by the dispatch
+# layer on every request it receives (chain_depth is inherited across peer
+# boundaries), and by CONTINUATION before an advance. Peer-local; 64 is go's
+# DefaultMaxChainDepth and §8.4's SHOULD. Past it the answer is 429
+# `bounds_exceeded` (core §4.10(b)), never `chain_depth_exceeded`, which is the
+# capability-chain limit's 400.
+MAX_CHAIN_DEPTH = 64
+CHAIN_DEPTH_BRAKE_CODE = "bounds_exceeded"
+
 
 @dataclass
 class Bounds:
@@ -101,6 +110,11 @@ class Bounds:
     def budget_exhausted(self) -> bool:
         """Whether budget has been exhausted."""
         return self.budget is not None and self.budget <= 0
+
+    @property
+    def chain_depth_exceeded(self) -> bool:
+        """Whether ``chain_depth`` is past ``MAX_CHAIN_DEPTH`` (CONTINUATION §3.9)."""
+        return self.chain_depth is not None and self.chain_depth > MAX_CHAIN_DEPTH
 
     def copy(self) -> Bounds:
         """Create a shallow copy of the bounds.

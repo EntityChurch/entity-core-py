@@ -89,6 +89,8 @@ def _start(emit: EmitPathway, keypair: Keypair) -> AutoVersionExtension:
     # Auto-version is REVISION's own code; it writes under REVISION's grant
     # (core -C Am. 8 §14), which a peer mints at build.
     grant_own_code(emit, keypair, "system/revision")
+    # The root tracker is TREE's own code, under TREE's grant (§23.6).
+    grant_own_code(emit, keypair, "system/tree")
     ext_ctx = ExtensionContext(keypair=keypair, emit_pathway=emit)
     RootTrackerExtension().initialize(ext_ctx)
     av = AutoVersionExtension()

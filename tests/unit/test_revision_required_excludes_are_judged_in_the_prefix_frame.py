@@ -267,6 +267,8 @@ def _start(kp: Keypair, emit: EmitPathway, prefix: str, exclude: list[str]) -> N
     # Auto-version is REVISION's own code; it writes under REVISION's grant
     # (core -C Am. 8 §14), which a peer mints at build.
     grant_own_code(emit, kp, "system/revision")
+    # The root tracker is TREE's own code, under TREE's grant (§23.6).
+    grant_own_code(emit, kp, "system/tree")
     ctx = ExtensionContext(keypair=kp, emit_pathway=emit)
     RootTrackerExtension().initialize(ctx)
     AutoVersionExtension().initialize(ctx)
@@ -386,6 +388,7 @@ async def test_a_config_set_through_the_handler_runs_with_its_excludes(peer):
     kp, emit, content_store = peer
     local = kp.peer_id
     grant_own_code(emit, kp, "system/revision")
+    grant_own_code(emit, kp, "system/tree")
     ctx_ext = ExtensionContext(keypair=kp, emit_pathway=emit)
     RootTrackerExtension().initialize(ctx_ext)
     AutoVersionExtension().initialize(ctx_ext)

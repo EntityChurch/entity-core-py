@@ -33,6 +33,7 @@ from entity_handlers.root_tracker import (
     _is_root_binding_path,
     _root_binding_path,
 )
+from tests.own_code_grants import grant_own_code
 
 
 @pytest.fixture
@@ -77,6 +78,8 @@ def _put_config(
 
 
 def _initialize(emit: EmitPathway, keypair: Keypair) -> RootTrackerExtension:
+    # The tracker is TREE's own code; it writes under TREE's grant (§23.6).
+    grant_own_code(emit, keypair, "system/tree")
     ext = RootTrackerExtension()
     ext.initialize(ExtensionContext(keypair=keypair, emit_pathway=emit))
     return ext
@@ -155,6 +158,44 @@ class TestTrackingConfig:
 # ============================================================================
 # Root maintenance
 # ============================================================================
+
+
+class TestTheTrackerIsTreesOwnCode:
+    """binding-admits §23.6 (arch `-11-o` §1.1): TREE §3.4's structural
+    summary consumer is a hook on every write, so it is TREE's code (core `-C`
+    Am. 8), and it writes under TREE's declared grant — `put` on
+    `system/tree/root` and `system/tree/root/*`. It wrote through the bare
+    pathway, as nobody's code."""
+
+    def test_a_grant_not_covering_the_root_binds_no_root(self, emit, keypair):
+        _put(emit, "data/users/alice", "a")
+        grant_own_code(emit, keypair, "system/tree", [{
+            "handlers": {"include": ["system/tree"]},
+            "operations": {"include": ["put"]},
+            "resources": {"include": ["system/history/head/*"]},
+        }])
+        ext = RootTrackerExtension()
+        ext.initialize(ExtensionContext(keypair=keypair, emit_pathway=emit))
+
+        _put_config(emit, "users", "data/users/")
+
+        assert _read_root(emit, "data/users/") is None, (
+            "the tracker bound a root TREE's grant does not cover: its writes "
+            "are not judged as TREE's own code"
+        )
+
+    @pytest.mark.parametrize("prefix", ["data/users/", "/"])
+    def test_control_under_the_declared_grant_it_binds_the_root(
+        self, emit, keypair, prefix,
+    ):
+        """`/` binds at `system/tree/root` itself, which `system/tree/root/*`
+        does not reach: the declaration names the bare path too (go `-11-h`)."""
+        _put(emit, "data/users/alice", "a")
+        _initialize(emit, keypair)
+
+        _put_config(emit, "users", prefix)
+
+        assert _read_root(emit, prefix) is not None
 
 
 class TestRootMaintenance:

@@ -405,12 +405,11 @@ claim cannot be re-derived is an opinion**:
 **Tip:** `dev` @ <sha>
 ```
 
-**Receiving is a watermark, not a grep.** Each `docs/status/TRACKER-<counterpart>.md` carries
-one line: *last read their outbox through `<date>`, at `<branch>` @ `<sha>`*. To check
-inbound: **fetch their repo first**, run **`scripts/inbound-scan.sh`** (every tracker, both
-outbox homes, by filename date), read each header, act or ignore, then move the line and record
-the tip. Going by file mtime advances your watermark past packets you never saw, and that miss
-is permanent.
+⛔ **Session start and close: `../meta-tools/inbox`.** It lists every packet `To:` us that no
+tracker names in full, from **any** seat; record each with `inbox ack <packet> <state>`. Then
+**`scripts/inbound-scan.sh`** for what it alone sees: `cc` and packets citing our `SA-PY-N`.
+The scanner walks only the trackers that exist, so meta's seven packets went unseen until
+2026-12-13. Never advance a watermark by mtime.
 
 **If you could not reach a counterpart's tree, write that in the tracker** — *could not look*
 is not *nothing to see*, and an omitted row reads as clean. **Every packet addressed to us

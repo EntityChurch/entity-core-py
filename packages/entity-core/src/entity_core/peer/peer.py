@@ -51,6 +51,7 @@ from entity_core.handlers.context import (
 )
 from entity_core.protocol.first_frame import build_responder_first_frame
 from entity_core.protocol.session_transport import (
+    SESSION_DRAIN_DEADLINE_S,
     SessionStream,
     SessionTransportError,
 )
@@ -155,12 +156,6 @@ REFUSED_DRAIN_S = 2.0
 #: `Peer._close_refused_authenticate`.
 REFUSED_SESSION_BOUND_S = PRE_AUTHENTICATION_DEADLINE_S + REFUSED_DRAIN_S
 
-#: §4.0 *Close*: *"A drain MAY be cut off after a declared deadline
-#: (RECOMMENDED 30 s)"*. The deadline of :meth:`Peer.drain`, the drain of an
-#: established session, which may still owe answers to admitted requests.
-#: go's `drainDeadline` is the same.
-SESSION_DRAIN_DEADLINE_S = 30.0
-
 
 def _handshake_source(observed_address: str | None) -> str:
     """§4.10 (h)'s *"per source"* key: the host, without the port.
@@ -227,6 +222,8 @@ from entity_core.primitives import Uint
 from entity_core.protocol.bounds import (
     BUDGET_EXHAUSTED_CODE,
     BUDGET_EXHAUSTED_MESSAGE,
+    CHAIN_DEPTH_BRAKE_CODE,
+    MAX_CHAIN_DEPTH,
     TTL_EXHAUSTED_CODE,
     TTL_EXHAUSTED_MESSAGE,
     Bounds,
@@ -652,6 +649,13 @@ async def _no_runnable_body(path, operation, params, ctx):  # noqa: ARG001
     raise AssertionError(
         "_no_runnable_body must never be dispatched — §6.1/0.8.3.6 requires "
         "501 at resolution-plus-permission, which _resolve_for_dispatch does"
+    )
+
+
+def _chain_depth_brake_message(depth: int | None) -> str:
+    return (
+        f"continuation chain depth {depth} exceeds maximum {MAX_CHAIN_DEPTH} "
+        "(EXTENSION-CONTINUATION §3.9)"
     )
 
 
@@ -2561,15 +2565,19 @@ class Peer:
             return
         await self._remote_pool.get_connection(peer_id)
 
-    def evict_remote_connection(self, peer_id: str) -> bool:
+    def evict_remote_connection(self, peer_id: str, *, drain: bool = False) -> bool:
         """Evict the pooled outbound connection to ``peer_id``, if any.
 
         Cancels its keepalive loop; the next dispatch re-dials. Returns
         whether an eviction happened. Liveness writes are the caller's
         concern — this is the bare pool seam (§4.2/§4.4 close paths write
         their own terminal transitions).
+
+        ``drain``: close it by core §4.0's two phases (`Connection.drain`),
+        in the background — what the other end sent and we admitted is
+        answered first. NETWORK `close` is the caller that wants it.
         """
-        return self._remote_pool.remove_connection(peer_id)
+        return self._remote_pool.remove_connection(peer_id, drain=drain)
 
     def is_connected(self, peer_id: str) -> bool:
         """Whether an outbound connection to ``peer_id`` is currently pooled."""
@@ -4937,16 +4945,9 @@ class Peer:
                         # §5.2 places it *"before anything in it is read"*,
                         # so above member types: an EXECUTE whose `uri` is
                         # not text is answered `503` here, not `400`.
-                        if not writer.close_sent:
-                            await self._send_locked(
-                                writer, conn_state,
-                                Envelope(root=ExecuteResponse.session_closing(
-                                    readable_request_id(
-                                        envelope.root.get("data"),
-                                    ),
-                                ).to_entity()),
-                                request=envelope,
-                            )
+                        await self._refuse_session_closing(
+                            writer, conn_state, envelope,
+                        )
                         continue
 
                     if msg_type == Execute.TYPE:
@@ -5855,6 +5856,30 @@ class Peer:
             )
         async with conn_state.get_write_lock():
             await send_envelope(writer, envelope)
+
+    async def _refuse_session_closing(
+        self,
+        writer: Any,
+        conn_state: PeerConnectionState,
+        envelope: Envelope,
+    ) -> None:
+        """§4.0 *Close* (1)–(2) for one EXECUTE a closing session read.
+
+        Refused `503 session_closing` while this end has not sent its
+        `CLOSE`; read and discarded once it has, since nothing is written
+        after `CLOSE` in a direction. One function for both ends of a
+        session: the serving loop of one this peer accepted, and the reader
+        of one it dialed (`Connection.drain`).
+        """
+        if getattr(writer, "close_sent", False):
+            return
+        await self._send_locked(
+            writer, conn_state,
+            Envelope(root=ExecuteResponse.session_closing(
+                readable_request_id(envelope.root.get("data")),
+            ).to_entity()),
+            request=envelope,
+        )
 
     async def _run_handler_task(
         self,
@@ -6975,6 +7000,13 @@ class Peer:
             await self._run_handler_task(envelope, conn_state, writer)
 
         endpoint.inbound_dispatcher = _serve
+
+        async def _refuse(envelope: Envelope) -> None:
+            await self._refuse_session_closing(writer, conn_state, envelope)
+
+        # §4.0 *Close* (1) at the end that DIALED: the connection's reader
+        # routes an EXECUTE here, not to `_serve`, once it stops admitting.
+        endpoint.closing_refuser = _refuse
 
         if endpoint.established_via_rendezvous_key:
             await self._send_reciprocal_grant(endpoint)
@@ -10237,6 +10269,22 @@ class Peer:
             )
             return
 
+        # EXTENSION-CONTINUATION §3.9: chain_depth is inherited across peer
+        # boundaries, and past the peer's maximum *the dispatch layer* answers
+        # 429 bounds_exceeded. So an inbound request already past it is braked
+        # here, not only inside CONTINUATION's advance. No suspension handler
+        # is registered (a MAY), so no suspended_at. Until 2026-12-13 such a
+        # request was served (go -11-c G-11c-1; RESUME-AUTHOR-1's scored skip).
+        if bounds.chain_depth_exceeded:
+            response = ExecuteResponse.bounds_exceeded(
+                request_id=request_id,
+                message=_chain_depth_brake_message(bounds.chain_depth),
+            )
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request=envelope,
+            )
+            return
+
         # Step 3: Dispatch to handler (handler does path-level checks)
         # Extract chain_id/parent_chain_id from bounds for tracing
         chain_id = bounds.chain_id if bounds else None
@@ -11449,6 +11497,11 @@ class Peer:
         received_bounds = bounds.to_dict() if bounds is not None else None
         if bounds is not None:
             bounds = bounds.copy()  # Don't mutate caller's bounds
+            if bounds.chain_depth_exceeded:
+                return ExecuteResult(
+                    status=429, error=_chain_depth_brake_message(bounds.chain_depth),
+                    code=CHAIN_DEPTH_BRAKE_CODE,
+                )
             if bounds.ttl_exhausted:
                 return ExecuteResult(
                     status=400, error=TTL_EXHAUSTED_MESSAGE, code=TTL_EXHAUSTED_CODE,

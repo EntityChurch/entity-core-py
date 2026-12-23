@@ -33,8 +33,9 @@ deleting the thing.**
 
 ## SA-PY-181 — `keep-both`'s `hex8`: the content hash's first four bytes, or its digest's
 
-**Status:** open. Found 2026-12-11 reviewing REVISION DRAFT 2 (G-10o-2); to be routed in py's next packet (to arch,
-go, rust).
+**Status:** ruled, as py reads it. Found 2026-12-11 reviewing REVISION DRAFT 2 (G-10o-2), routed in py `-11-c`. Arch
+`-11-o` §1.2 (kept-version §3q.1): *"`hex8` is the first eight hex characters of the digest"*; landed §2.3 and §5.1
+change at the fold. Built at py `9312843`; go and rust already did it.
 
 **The text.** `EXTENSION-REVISION` §2.3, *KeepBoth path naming*: *"the first 8 hex characters of the second entity's
 content hash"*; §5.1's pseudocode: `hash_prefix = hex(remote_hash)[0:8]`. Kept-version H-8 item 4: *"`hex8` is as

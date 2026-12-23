@@ -10,6 +10,26 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⛔ **"N SKIP(S) COUNT AS FAIL" NAMES NO ROW. READ WHICH ROW IS THE SCORED SKIP BEFORE YOU SAY WHOSE RED IT IS.**
+  *2026-12-13. Enforcement point: none mechanical; read COVERAGE's* unclassified *list.* Two handoffs and two packets
+  reported py's one red as P-10a-1 (`no_body_handler_written_into_tree_501`, go's to fix). That row was in *"+ 2
+  not-applicable, outside the figure"*. The scored skip was RESUME-AUTHOR-1, py's own §3.9 gap: an inbound `chain_depth`
+  never braked at the dispatch layer (go `-11-c`). Its skip text then read *"a SKIP until it is ruled"*, which made
+  a py gap look like a row waiting on arch. Nothing in py's code was read before the red was assigned to go.
+
+- ⭐ **ONE CATEGORY, AGAINST THE WORKING TREE, IN MINUTES: `validate-peer -category <c>` BESIDE A `peer-manager` TARGET.**
+  *2026-12-13.* A full gate is about 40 minutes per format; the revision category is about 2. Start a go reference and
+  a py target from the frozen copy (`ENTITY_PYTHON_DIR` = this tree), with the pass-1 target's
+  `--debug --validate --signaling-node --publish-root --publish-descriptors --http-poll-addr <free> --serve-closure-root`.
+  py refuses an HTTP-poll listener with no serving mode, and refuses closure-root serving with no published root.
+  Then run `go run ./cmd/validate-peer -addr … -reference-peer … -category <c>` and `peer-manager stop --suffix`. Not a
+  measurement to cite: one category, one format, and a dirty tree builds with no cache. ⚠ **Pass the gate's harness
+  flags too, or a row SKIPs that the gate passes**: `network` needs `-keepalive-envelope-ms 6000` (with the target's
+  `--keepalive 2000,1000,2`), and without it `network_retry_survives_outage` and `network_reconnect_anchor` skip
+  (2026-12-13 b). Read a skip against the last gate log before believing it. ⚠ **Do not run
+  `peer-manager prune`.** It edits the registry every session shares; on 2026-12-13 it dropped nine entries belonging to
+  other sessions (all dead peers, nothing running, but not ours to touch).
+
 - ⛔ **GO'S `compute-corpus emit --peer` CANNOT DRIVE PY: IT OPENS NO CHANNEL BINDING, AND PY REFUSES A BARE CONNECTION.**
   *2026-12-08, the corpus cross-bless at `39194adb…`. Enforcement point: none; routed to go in the `-08-u` report.*
   The tool never calls `validate.EnableSessionDefaults`, so its first byte fits no binding (ENTITY-CHANNEL-PLAIN §2)

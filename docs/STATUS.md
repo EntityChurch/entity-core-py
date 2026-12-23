@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-11 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-13 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -48,7 +48,45 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A closing peer says what it did not admit, and two peers merging one pair of heads agree (2026-12-11, latest)
+## Closing a session this peer opened answers what it already accepted, and three background writers run under their handler's grant (2026-12-13, latest)
+
+- **Closing a session this peer opened is now orderly.** NETWORK `close` refuses new requests on the session with
+  `503 session_closing`, answers the ones it had already accepted, and then ends the session with the core's `CLOSE`.
+  It used to cut off a request the other end had sent back over that session, which reached its caller as
+  `connection_broken`. When the other end closes first, this peer now answers what it accepted and sends its own
+  `CLOSE`, where before the other end saw a truncated session. `close` no longer sends the retired `connect` `close`
+  request.
+- **IDENTITY never removes a quorum's own statement.** A `quorum-publish` that does not verify still seeds nothing,
+  but it stays where it was bound, since it may verify once the identity it names arrives. IDENTITY's own grant no
+  longer reaches any quorum path.
+- **The tree's root tracker and CONTINUATION's housekeeping write under their handler's grant.** The root tracker
+  writes under the tree handler's grant, which covers `system/tree/root` and beneath and nothing a caller names.
+  CONTINUATION's sweep of expired join rounds and its collection of old chain-error markers write under
+  CONTINUATION's grant, never on the authority of the request that triggered them.
+
+## Two peers merging one pair of revision heads choose one base and one rule, and a shallow history is never merged on a guess (2026-12-13)
+
+- **One merge base, the same at every peer.** The base of a merge is now the smallest-hash version among the most
+  recent common ancestors. Before, it was the first common ancestor a walk happened to meet, so two peers could merge
+  one pair of heads against two bases.
+- **A merge that cannot see enough history says so.** Where a fetched history is cut short and the cut could hide the
+  answer, `merge` and `find-ancestor` answer `409 shallow_history`, naming the version whose parents are missing.
+  `pull` fetches those parents from the remote and merges again. If the remote does not serve them, it answers `502
+  incomplete_walk`.
+- **A shared folder's merge rule travels inside it.** A `.merge-rule` record in the merge base now decides how
+  conflicting paths merge, before any peer-local configuration, so two peers configured differently produce one
+  version. A record entry naming a handler is ignored: a record is data another party may have written. `keep-both`
+  can now rank the two sides by a declaration stored beside each entry.
+- **Peer-local merge configuration now applies under every prefix.** A configured pattern was compared with the full
+  path rather than the path within the versioned prefix, so it matched nothing under any real prefix.
+- **`pull` can reach a remote again.** The revision handler declares its outbound `fetch` at every peer, as the
+  specification now says, so this peer's own checks no longer refuse a `pull` before it is sent.
+- **A stored continuation or computation loses its authority as soon as anything rewrites it.** Rebinding an older
+  copy after it was decremented, replaced or removed no longer brings its authority back.
+- **A request that arrives past the continuation chain-depth limit is refused `429 bounds_exceeded`** at the dispatch
+  layer, as well as inside the continuation handler.
+
+## A closing peer says what it did not admit, and two peers merging one pair of heads agree (2026-12-11)
 
 - **A peer that is closing now tells its callers what it did not admit.** A request that reaches a closing session is
   refused `503 session_closing`, signed and naming the request, so the caller can send it again elsewhere. The peer

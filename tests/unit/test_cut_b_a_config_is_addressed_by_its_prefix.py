@@ -29,6 +29,7 @@ from entity_handlers.root_tracker import (
     RootTrackerExtension,
 )
 from entity_handlers.tree import tree_handler
+from tests.own_code_grants import grant_own_code
 
 _PERMISSIVE = {"grants": [{
     "handlers": {"include": ["*"]},
@@ -43,6 +44,7 @@ def world():
     store = ContentStore()
     tree = EntityTree(kp.peer_id)
     emit = EmitPathway(store, tree)
+    grant_own_code(emit, kp, "system/tree")
     RootTrackerExtension().initialize(ExtensionContext(keypair=kp, emit_pathway=emit))
     return kp, emit, TreeRegistry(tree, store)
 

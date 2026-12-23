@@ -55,9 +55,37 @@ authority follows its road, never its bytes, and a memo never crosses an authori
 drafts *the blob carries its chunk sizes* DRAFT 2, *one chunker for all content* DRAFT 1 with Amendment 1, and *a chunk
 size is the sender's claim*), the `EXTENSION-TREE` draft *a trie key is routed by its own bytes*, `local/files:get-request`
 from the `DOMAIN-LOCAL-FILES` v1.6 draft, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree
-read. Wire identifier `entity-core/1.0`._
+read, and the `EXTENSION-REVISION` draft *following is fetch, going in is merge, and two peers merging one pair of
+heads make one version* DRAFT 2 with Amendments 1 to 7 (R-3, R-4, R-7, R-8), the kept-version draft's §3r.1, and the
+binding-admission draft's Amendments 11 to 13 (*a proof ends with its record, whoever ends it*). Wire identifier
+`entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
+
+- **A merge has one base, and a shallow history is never merged on a guess** (FOLLOWING R-3, Amendments 2, 4 and 6).
+  The base is the smallest-hash member of the most recent common ancestors held, the same whichever head is local; it
+  was the first common ancestor a walk met. Where a cut history could hide the answer, `merge` and `find-ancestor`
+  answer `409 shallow_history` with `version`, the version whose parents are not held, instead of merging. `pull`
+  then asks the remote for those parents once and merges again, and answers `502 incomplete_walk` if they are not
+  served; a `404 version_not_found` to any frontier it sends is `incomplete_walk` too, never `remote_refused`.
+  Independent histories are `diverged`, so `VersionRelationship.UNRELATED` is gone.
+- **The merge base's `.merge-rule` decides before peer-local configuration** (FOLLOWING R-4 and Amendment 5). A
+  `system/revision/merge-rule` bound at the prefix's top-level `.merge-rule` in the merge base decides each path by its
+  first matching entry; a path no entry matches takes the default three-way, never this peer's per-type or per-path
+  config. An entry naming a handler is skipped. A record bound in the base and not held is `409 shallow_history`
+  naming the base. `cherry-pick` and `revert` never read it.
+- **A request whose `bounds.chain_depth` is past 64 is refused `429 bounds_exceeded` at the dispatch layer**, over the
+  wire and in process (EXTENSION-CONTINUATION §3.9); it was served unless it reached a continuation's advance.
+- **NETWORK `close` no longer sends a `connect` `close` EXECUTE** (EXTENSION-NETWORK revision 4). It ends the session by
+  the core's two-phase `CLOSE`. A peer that wants the other end to drop its subscriptions cancels them first.
+- **Security: IDENTITY never removes a quorum's `quorum-publish` or `quorum-update`.** An arriving one that does not
+  verify still seeds nothing, but it stays bound: it may verify once the identity it names arrives. IDENTITY's own grant
+  no longer covers any quorum path.
+- **The tree root tracker writes under the tree handler's own grant**, which now covers `put` at `system/tree/root`
+  and beneath, and nothing a caller names. An application that installs `RootTrackerExtension` over a store with no
+  peer behind it must bind that grant first, as for the other extensions.
+- **CONTINUATION's join sweep and chain-error marker collection write under CONTINUATION's own grant**, never on the
+  authority of the request that paid for them. A sweep write the grant does not cover leaves that join as it was.
 
 - **`keep-both` merges field by field first, and names the kept copy so it keeps its extension** (kept-version H-8).
   Both sides are kept only where a field `keep_both_fields` names conflicts (default: every field); a conflict only on
@@ -351,6 +379,22 @@ read. Wire identifier `entity-core/1.0`._
 
 ### Fixed
 
+- **`pull` reaches its remote.** The revision handler's own grant declares its outbound `fetch` and `fetch-entities`
+  at every peer (FOLLOWING §17.1). Without it, this peer refused every `pull` `403 capability_denied` before asking the
+  remote anything.
+- **Closing a session this peer dialed answers what it admitted before the close.** NETWORK `close` now drains it:
+  a request the other end sends after the close began is refused `503 session_closing`, one already admitted is
+  answered, and only then is `CLOSE` sent. It cut the admitted request off, which reached its caller as
+  `connection_broken`. A dialed session the other end closes first is answered the same way, with this peer's own
+  `CLOSE`; it was dropped without one, so the other end saw a truncation.
+- **A peer-local merge config's `pattern` matches the path within the versioned prefix**, under any prefix
+  (REVISION §5.1). It was matched against the prefix and the path together, so it fired under no real prefix.
+- **Security: a stored record's authority ends as soon as anything rewrites it.** Every write that changes the
+  binding at a path, or removes it, ends the proof that let the record there act: a continuation's own decrement, another
+  writer's `put` or removal, a sweep. Binding an older copy back no longer restores it. Before, the bytes of a
+  continuation that had since advanced, or that another writer had replaced, dispatched again once bound back, as did
+  a computation's subgraph record.
+
 - **A peer that is closing now tells its callers what it did not admit** (core §4.0 *Close*). A new EXECUTE on a
   session this peer is closing is refused `503 session_closing`, signed and naming its request, so its caller may
   send it again elsewhere. The peer still answers every request it admitted, sends `CLOSE` only once none is left,
@@ -453,6 +497,14 @@ read. Wire identifier `entity-core/1.0`._
   already did. An entry configured under a delegated token whose parent had expired kept granting.
 
 ### Added
+
+- `merge` and `pull` accept `keep_both_order_beside`: `keep_both_order` is then read from the entity each side's head
+  binds at the smallest key under `{prefix}{beside}{entity_hex}/` (kept-version §3r.1); the merge base's `.merge-rule`
+  may carry it, with `keep_both_order` and `keep_both_fields`.
+- `entity_core.protocol.bounds.MAX_CHAIN_DEPTH`, `CHAIN_DEPTH_BRAKE_CODE` and `Bounds.chain_depth_exceeded`;
+  `ExecuteResponse.bounds_exceeded(request_id, message)`.
+- `EntityTree.add_change_listener(listener)` and `ArmedRecords.end_at(path)`.
+- `entity_handlers.revision.MERGE_RULE_PATH`, `MERGE_RULE_TYPE` and `RULE_RECORD_STRATEGIES`.
 
 - `Peer.drain(deadline_s=30.0)`: core §4.0's close of every session the peer accepted, run before `stop()`, and
   `ExecuteResponse.session_closing(request_id)`, the refusal it answers with.

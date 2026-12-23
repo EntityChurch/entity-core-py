@@ -246,6 +246,38 @@ class TestAnArrivalThatDoesNotVerifyIsUnbound:
             "before the merge's keeper stored its carried signature"
         )
 
+    def test_a_quorum_publish_that_does_not_verify_stays_bound_and_seeds_nothing(self):
+        """binding-admits §23.5 (arch `-11-o` §1.1): IDENTITY seeds only from
+        a `quorum-publish` that verifies and **never unbinds one**. The check
+        on what it reads is the protection; the unbind was a write in the
+        quorum's namespace, triggered by data that party sent, which protects
+        nothing — the record can be bound again at once — and destroys one
+        that may verify once the identity it names arrives. py unbound it, in
+        any namespace, under a grant naming `/*/system/quorum/*`."""
+        ctx = make_ctx()
+        k_kp, k = signer(17_221)
+        h_kp, h = signer(17_222)
+        bind_peer(ctx.pathway, k_kp)
+        bind_peer(ctx.pathway, h_kp)
+        q = quorum(ctx.pathway, [k], 1, salt=17_221)
+
+        pub = publish_entity(q, [k], 1, published_handle=h, salt=17_221)
+        ph = pub.compute_hash()
+        path = quorum_event_path(q, ph)
+        # The handle signs; the quorum does not, so it does not verify.
+        result = _arrive(ctx, {path: ph}, [
+            pub, _sig(h_kp, h, ph), _identity_of(ctx, h_kp),
+        ])
+        assert result["status"] == 200, result
+
+        assert _bound(ctx, contacts_quorum_publish_path(h)) is None, (
+            "a publish its quorum did not sign seeded the handle's entry"
+        )
+        assert _bound(ctx, path) == ph, (
+            "§23.5: IDENTITY unbound a quorum's `quorum-publish` that did not "
+            "verify. It reads that record; it does not remove it"
+        )
+
 
 class TestALocalCreateIsNotAnArrival:
     """Item 52 against the new arrival half: the two must not collide.

@@ -38,6 +38,7 @@ from entity_handlers.continuation import (
     _note_join_path,
 )
 from tests.continuation_caps import bind_as_installed, carry, host_dispatch_cap, identity_hash
+from tests.own_code_grants import grant_own_code
 
 
 @pytest.fixture
@@ -46,6 +47,8 @@ def setup_context() -> tuple[EmitPathway, HandlerContext, Keypair]:
     content_store = ContentStore()
     entity_tree = EntityTree(keypair.peer_id)
     emit_pathway = EmitPathway(content_store, entity_tree)
+    # The join sweep is CONTINUATION's own code, under its grant (§23.6).
+    grant_own_code(emit_pathway, keypair, "system/continuation")
 
     dispatched_calls: list[dict] = []
 
@@ -761,6 +764,61 @@ class TestSweepAll:
         markers = _lost_markers(emit_pathway, "join_abandoned")
         assert markers, "sweep-all must reap an untouched expired join"
         assert markers[0]["missing_slots"] == ["slot-b"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("covered", [False, True])
+    async def test_the_sweep_is_judged_as_continuations_own_code(self, setup_context, covered):
+        """binding-admits §23.6 (arch `-11-o` §1.1): the sweep reaps a round
+        ANOTHER caller's join let expire, so it is CONTINUATION's own code and
+        its writes are judged against CONTINUATION's grant — never made on the
+        authority of the advance it rides. A grant not covering the join
+        leaves it as it was, and the advance that paid for the sweep is still
+        answered. Control: a grant covering it reaps it."""
+        emit_pathway, ctx, keypair = setup_context
+        reach = "system/*" if covered else "app/only/*"
+        grant_own_code(emit_pathway, keypair, "system/continuation", [{
+            "handlers": {"include": ["system/tree"]},
+            "operations": {"include": ["put"]},
+            "resources": {"include": [reach]},
+        }])
+        wedged_path = "system/inbox/join-sweep-judged"
+        wedged_uri = _put_join(
+            emit_pathway, keypair, wedged_path,
+            expected=["slot-a", "slot-b"],
+            received={"slot-a": {"value": "a0"}},
+            target="system/tree", operation="put",
+            dispatch_capability=ctx._dispatch_cap_hash,
+            remaining_executions=None,
+            completion_deadline_ms=100,
+            round_id=0,
+            round_started_at_ms=0,  # already expired
+        )
+        _note_join_path(ctx, wedged_path, 100)
+        other_path = "system/inbox/join-sweep-judged-other"
+        _put_join(
+            emit_pathway, keypair, other_path,
+            expected=["x", "y"], received={},
+            target="system/tree", operation="put",
+            dispatch_capability=ctx._dispatch_cap_hash,
+            remaining_executions=None,
+        )
+
+        response = await continuation_handler(
+            "system/continuation", "advance", {"data": {
+                "continuation_path": other_path, "slot": "x",
+                "result": {"value": "x0"},
+            }}, ctx,
+        )
+        assert response["status"] == 200, response
+
+        data = _read_join(emit_pathway, wedged_uri)
+        if covered:
+            assert data["round_id"] == 1
+        else:
+            assert data["round_id"] == 0 and data["received"] == {"slot-a": {"value": "a0"}}, (
+                "the sweep reaped a join CONTINUATION's grant does not cover: "
+                "it wrote on the authority of the advance it rode"
+            )
 
     @pytest.mark.asyncio
     async def test_sweep_is_throttled_within_the_floor(self, setup_context):

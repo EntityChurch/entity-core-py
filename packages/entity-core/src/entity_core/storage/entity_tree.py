@@ -14,6 +14,8 @@ V4 Changes:
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from entity_core.utils.ecf import Hash
 
 
@@ -31,6 +33,18 @@ class EntityTree:
         """
         self.local_peer_id = local_peer_id
         self._tree: dict[str, bytes] = {}
+        # Called with the absolute path of every binding that changes or is
+        # removed, whoever writes it (binding-admits Am. 12 §25.1).
+        self._change_listeners: list[Callable[[str], None]] = []
+
+    def add_change_listener(self, listener: Callable[[str], None]) -> None:
+        """Call ``listener(absolute_path)`` after every committed write that
+        changes the bound hash, and every removal of a binding."""
+        self._change_listeners.append(listener)
+
+    def _changed(self, full_uri: str) -> None:
+        for listener in self._change_listeners:
+            listener(full_uri)
 
     def normalize_uri(self, path: str) -> str:
         """Normalize path to absolute form.
@@ -84,7 +98,11 @@ class EntityTree:
             uri: The URI (will be normalized).
             h: The content hash bytes.
         """
-        self._tree[self.normalize_uri(uri)] = h
+        full_uri = self.normalize_uri(uri)
+        previous = self._tree.get(full_uri)
+        self._tree[full_uri] = h
+        if previous != h:
+            self._changed(full_uri)
 
     def get(self, uri: str) -> Hash | None:
         """Get hash at URI.
@@ -109,7 +127,11 @@ class EntityTree:
         Returns:
             The previous hash bytes if it existed, None otherwise.
         """
-        return self._tree.pop(self.normalize_uri(uri), None)
+        full_uri = self.normalize_uri(uri)
+        previous = self._tree.pop(full_uri, None)
+        if previous is not None:
+            self._changed(full_uri)
+        return previous
 
     def all_bindings(self) -> list[tuple[str, bytes]]:
         """Return all (uri, hash) bindings in the tree.

@@ -113,6 +113,10 @@ DEFINED = {
     "quorum_chain_forked": "EXTENSION-QUORUM §6.6 (item 38, companion DRAFT 12)",
     "replay_detected": "EXTENSION-REGISTRY §6a.9 (R-1 — moved 403 → 409)",
     "stale_expected_hash": "EXTENSION-REVISION §4.4",
+    # FOLLOWING R-3 (DRAFT 2 §3.3, §11.3, §12.1, §14.1; built ahead of its
+    # fold, as both kernels did): a merge, find-ancestor or pull's merge whose
+    # walk has no answer across a shallow boundary, carrying `version`.
+    "shallow_history": "EXTENSION-REVISION §3.3 (FOLLOWING R-3, DRAFT 2)",
     "config/concurrent-modification": "EXTENSION-REVISION §4.4 CAS row",
     "slot_already_filled": "EXTENSION-CONTINUATION",
     "bind_already_exists": "EXTENSION-REGISTRY",

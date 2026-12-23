@@ -10,6 +10,45 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⚠ **A MUTATION APPLIED IN THE SAME SECOND AS THE RESTORE BEFORE IT CAN RUN THE OLD BYTECODE AND READ GREEN. RE-RUN
+  A GREEN MUTATION BEFORE CONCLUDING THE ROW HAS NO TEETH.**
+  *2026-12-13 (b). Enforcement point: none mechanical; the candidate is a mutation helper that touches the file's mtime
+  forward or runs with `PYTHONDONTWRITEBYTECODE=1`.*
+  Two mutations of `continuation.py` ran back to back: restore from backup, then a scripted edit, then pytest. The
+  second read `2 passed`. Re-applied alone, the same mutation was red. CPython validates a `.pyc` by source mtime
+  (whole seconds) and size, so an edit landing in the second the previous version was compiled can be read as
+  unchanged. A green mutation is a claim that the row cannot see the defect: run it once more before writing that
+  down.
+
+- ⛔ **A STUBBED REMOTE SKIPS YOUR OWN OUTBOUND GATE. A HANDLER THAT DISPATCHES TO ANOTHER PEER NEEDS ONE ROW THAT GOES
+  THROUGH THE REAL DISPATCHER.**
+  *2026-12-13, FOLLOWING §17. Enforcement point: `tests/integration/test_revision_declares_its_outbound_fetch_17.py`.
+  Candidate gate, not built: every handler whose grant needs `peers` has a real-dispatcher row.* REVISION's grant named
+  no `peers`, so py's own gate refused every `pull` `403` before the remote was asked anything. That cost twelve REVISION
+  rows NOT MEASURED in the gate and one FAIL. Every py `pull` test replaced `ctx._execute_dispatcher` with a stub that
+  called the remote's handler directly, and the stub *is* where the outbound gate runs. The discriminating row needed
+  one peer only: a `pull` from an unreachable remote answers the transport's `503` when the gate lets it leave, and py's
+  own `403` when it does not.
+
+- ⛔ **A ROW AT A DEGENERATE INPUT CANNOT TELL TWO READINGS APART. EVERY LOOKUP ROW RAN AT PREFIX `""`, WHERE
+  `prefix + path` IS `path`.**
+  *2026-12-13, REVISION §5.1. Enforcement point: `test_the_pattern_matches_the_trie_relative_path_under_any_prefix` and
+  the deletion row's prefix arm in `tests/unit/test_revision_extension.py`.* py matched a merge-config pattern against
+  `prefix + path`; §5.1 says the trie-relative path. Nine rows pinned the lookup, all at prefix `""`, so a peer-local
+  config fired at no real prefix and nothing failed until go's REV-RULE-FROM-BASE control merged two different configs
+  to one hash. **Before trusting a row, ask which value of each input makes two candidate readings agree, and drive one
+  that does not.**
+
+- ⚠ **A ROW MUST SHOW IT TOOK THE ROAD IT NAMES. PY'S FIRST DEEPEN ROWS PASSED WITHOUT A DEEPEN.**
+  *2026-12-13, FOLLOWING §13.2. Enforcement point: `TestPullDeepens` in `tests/unit/test_revision_merge_base_r3.py`
+  asserts the two fetches, their order and their members.* With `depth: 1` the stub remote answered `has_more`, so H-12
+  read every page and the original transfer already held the parent. The "incomplete walk" rows were failing H-12's
+  page, not the deepen, and the `since` assertion passed because the follower had no `since` to leak. Two fixes: end
+  the first page the way the gate's scripted remote does (`has_more: false`), and give the input under test a value it
+  could wrongly carry. **The same session's rule-record rows compared against a "reference" merge whose own record
+  changed the base. That changed both head hashes, so the reference's "local" was the other side.** Read each answer
+  against its own inputs.
+
 - ⛔ **A CENSUS THAT FINDS NOTHING PASSES. EVERY CENSUS NEEDS A FLOOR THAT IT STILL SEES THE SITES IT KNOWS.**
   *2026-12-09. Enforcement point: a live-floor row in `test_k_nonce.py`, `test_generic_400_code_is_invalid_request.py`,
   `test_connect_protocols_intersection_4_5.py` and `test_row64_no_check_reads_the_propagated_capability.py`. Candidate

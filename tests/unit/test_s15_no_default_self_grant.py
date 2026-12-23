@@ -149,9 +149,16 @@ def test_the_tree_handler_has_a_serve_bound_and_no_authority() -> None:
     ceiling was satisfied vacuously at every reachable site at this seat.
     """
     max_scope, internal_scope = declared_scopes_for("system/tree")
-    assert internal_scope == [], (
-        "the tree handler must hold NO authority of its own"
-    )
+    # ⚠ **Its one own grant is its root tracker's, and it reaches no caller's
+    # path** (binding-admits §23.6, arch `-11-o` §1.1): §3.4's structural
+    # summary consumer is TREE's code, and it binds `system/tree/root{/P}`
+    # and nothing else. Anything wider here is authority over what a caller
+    # names, which is the trap.
+    assert [g.to_dict() for g in internal_scope] == [{
+        "handlers": {"include": ["system/tree"]},
+        "resources": {"include": ["system/tree/root", "system/tree/root/*"]},
+        "operations": {"include": ["put"]},
+    }], "the tree handler must hold NO authority over a caller's path"
     assert max_scope, "the tree handler must declare a serve bound"
 
 

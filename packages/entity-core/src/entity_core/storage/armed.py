@@ -29,10 +29,17 @@ This peer's stores are in memory, so a generation needs to outlive nothing the
 record does not. go keeps the same proof in its durable retention store
 (`store.RetainsUnder(…, BoundEffect(path, ContinuationAuthority(record)))`).
 
-The end event calls :meth:`ArmedRecords.disarm` (abandon, exhaustion). A record
-replaced by a tree `put` has a different generation and so arms nothing without
-one; re-binding the identical record after its end arms nothing either, because
-the end removed the generation.
+.. rubric:: A proof ends with its record, whoever ends it
+
+Am. 11 §24.1 and Am. 12 §25.1 `[MUST]`: *every committed write or removal at
+the record's path ends its proof* — the handler's own consume and replace, its
+own replacing write, a sweep, a bind over a bound record, **and any other
+writer's write**. So the tree calls :meth:`ArmedRecords.end_at` on every change
+at a path, and a validating operation arms again after each write it makes.
+⛔ Until 2026-12-13 only the end events disarmed, and the generation leaves out
+the members a record's own life rewrites, so a continuation's old bytes bound
+back after its decrement, or after another writer's `put` or removal, armed
+again: go's ARM-REPLAY-1 and -2 at `a8ab365f`.
 """
 
 from __future__ import annotations
@@ -78,6 +85,13 @@ class ArmedRecords:
     def disarm(self, kind: str, path: str) -> None:
         """The record's end event: nothing at this path arms any more."""
         self._by_path.pop((kind, path), None)
+
+    def end_at(self, path: str) -> None:
+        """A committed write or removal at ``path``, whoever made it, ends
+        every proof there (Am. 12 §25.1). The validating operation that made
+        the write arms again after it."""
+        for key in [k for k in self._by_path if k[1] == path]:
+            del self._by_path[key]
 
     def is_armed(self, kind: str, path: str, generation: bytes) -> bool:
         """Did the validating operation write a record of this generation here?"""

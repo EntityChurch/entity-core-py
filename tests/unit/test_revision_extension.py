@@ -28,8 +28,6 @@ from entity_handlers.revision import (
     _detect_oscillation,
     _normalize_merge_sides,
     _walk_history,
-    _find_common_ancestor,
-    _is_ancestor,
     _check_relationship,
     _collect_missing_pull_hashes,
     _find_merge_strategy,
@@ -2390,6 +2388,28 @@ class TestMergeConfigStarScope:
             handler_context, "", "other/notes.md", None, None,
         ) == ("source-wins", None)
 
+    def test_the_pattern_matches_the_trie_relative_path_under_any_prefix(
+        self, handler_context,
+    ):
+        """§5.1 *Path argument scope*: a config's `pattern` matches the
+        trie-relative path, *"under any prefix"*. Every row above runs at
+        prefix `""`, where the two readings agree; the lookup matched
+        `prefix + path`, so under `notes/` a `data/*` config never fired."""
+        self._put_config(
+            handler_context, "data-files",
+            {"pattern": "data/*", "strategy": "target-wins"},
+        )
+        self._put_config(
+            handler_context, "spelled-with-prefix",
+            {"pattern": "notes/other/*", "strategy": "source-wins"},
+        )
+        assert _find_merge_strategy(
+            handler_context, "notes/", "data/x.txt", None, None,
+        ) == ("target-wins", None)
+        assert _find_merge_strategy(
+            handler_context, "notes/", "other/x.txt", None, None,
+        ) == ("three-way", None), "a pattern was matched against prefix + path"
+
     def test_an_infix_pattern_matches_nothing_and_that_is_SA_PY_12(
         self, handler_context,
     ):
@@ -2513,6 +2533,11 @@ class TestMergeSelectionIsATotalOrder:
         from entity_handlers.revision import _find_deletion_resolution
         assert _find_deletion_resolution(
             handler_context, "", "docs/a.lock",
+        ) == "deterministic"
+        # Under a prefix, the same trie-relative match (§5.1 *Path argument
+        # scope*); the lookup matched `prefix + path` until 2026-12-13.
+        assert _find_deletion_resolution(
+            handler_context, "notes/", "docs/a.lock",
         ) == "deterministic"
 
 

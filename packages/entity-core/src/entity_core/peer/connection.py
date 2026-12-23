@@ -102,6 +102,7 @@ from entity_core.protocol.framing import (
 from entity_core.protocol.messages import Execute, ExecuteResponse
 from entity_core.protocol.request_name import request_name
 from entity_core.protocol.session_transport import (
+    SESSION_DRAIN_DEADLINE_S,
     SessionStream,
     TruncatedSessionError,
 )
@@ -252,6 +253,18 @@ class Connection:
     #: In-flight reach-back handler tasks, tracked so close() can cancel
     #: them and the GC cannot reap one mid-dispatch.
     _inbound_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    #: §4.0 *Close* (1) at the end that dialed: set by the owning ``Peer``
+    #: beside ``inbound_dispatcher``, and handed every EXECUTE read once this
+    #: connection stops admitting, to refuse it `503 session_closing` signed
+    #: as every response is. ``None`` on a bare Connection, which drops it.
+    closing_refuser: Callable[[Envelope], Awaitable[None]] | None = None
+    #: Refusals in flight; never admitted, so never waited on as answers.
+    _refusal_tasks: set[asyncio.Task[None]] = field(default_factory=set)
+    #: This end stopped admitting (:meth:`drain`, or a received `CLOSE`).
+    _draining: bool = False
+    #: The answer to a `CLOSE` the other end sent: what was admitted is
+    #: answered, then our own `CLOSE` (:meth:`_answer_close`).
+    _close_answer: asyncio.Task[None] | None = None
     # EXTENSION-SIGNALING §6.5 (b) "The discriminator is the rendezvous key,
     # locally-derived, never wire-carried" [MUST]: was this establishment
     # reached by meeting at a §3 rendezvous key? Set by whoever drove the
@@ -764,6 +777,12 @@ class Connection:
                 # again by the serving path, which is idempotent by design.
                 self._ingest(env)
                 msg_type = env.root.get("type", "")
+                if msg_type == Execute.TYPE and self._draining:
+                    # §4.0 *Close* (1)-(2): a closing end admits nothing,
+                    # and §5.2 places that *"before anything in it is read"*
+                    # — so ahead of the ping arm below too.
+                    self._refuse_while_closing(env)
+                    continue
                 if msg_type == Execute.TYPE:
                     # `EXTENSION-NETWORK` 1.12 — an inbound connect `ping` is
                     # answered HERE, ahead of the dispatcher, and that is a
@@ -840,7 +859,16 @@ class Connection:
             # then demotes reactively. Release the socket without waiting
             # for the local caller's close().
             self._closed = True
-            if not self.writer.is_closing():
+            if self._owes_close_answer():
+                # §4.0 *Close* (3): *"the receiver answers what it admitted
+                # and sends its own `CLOSE`"*. Closing the writer here instead
+                # cut every reach-back request the other end was owed, and
+                # its direction then ended as a truncation.
+                self._close_answer = asyncio.create_task(
+                    self._answer_close(),
+                    name=f"connection-close-answer-{id(self):x}",
+                )
+            elif not self.writer.is_closing():
                 self.writer.close()
         except asyncio.CancelledError:
             # Explicit cancel — close() owns the writer/flag transitions.
@@ -873,6 +901,107 @@ class Connection:
                         )
                     )
             self._pending.clear()
+
+    def _refuse_while_closing(self, env: Envelope) -> None:
+        """One EXECUTE read after this end stopped admitting (§4.0 *Close*).
+
+        Refused `503 session_closing` until our `CLOSE` is out, then read and
+        discarded. The refusal is written by the owning peer, which signs it
+        (§3a) under the one write lock; it is not an admitted request, so a
+        drain does not wait on it as one.
+        """
+        if getattr(self.writer, "close_sent", False) or self.closing_refuser is None:
+            return
+        task = asyncio.create_task(
+            self.closing_refuser(env), name=f"session-closing-{id(self):x}",
+        )
+        self._refusal_tasks.add(task)
+        task.add_done_callback(self._refusal_tasks.discard)
+
+    def _owes_close_answer(self) -> bool:
+        """Did the other end send `CLOSE` on a session we have not closed?"""
+        writer = self.writer
+        return (
+            isinstance(writer, SessionStream)
+            and writer.close_received
+            and not writer.close_sent
+            and not getattr(self, "_end_without_byte", False)
+        )
+
+    async def _send_close_now(self, timeout: float) -> None:
+        """Our `CLOSE`, on a frame boundary under the one write lock."""
+        writer = self.writer
+        if not isinstance(writer, SessionStream) or writer.close_sent:
+            return
+        if getattr(self, "_end_without_byte", False):
+            return
+        try:
+            async with self.get_write_lock():
+                await asyncio.wait_for(writer.send_close(), max(0.0, timeout))
+        except Exception as exc:  # noqa: BLE001 — the transport went
+            logger.debug(
+                "no `CLOSE` sent (%s): this direction ends as a truncation "
+                "(§4.0)", exc,
+            )
+
+    async def _settle_admitted(self, deadline: float) -> bool:
+        """Wait, to ``deadline``, for every request this end admitted.
+
+        Returns whether none is left unanswered. A refusal still being written
+        is waited on too, so it is not cut by the `CLOSE` that follows it.
+        """
+        loop = asyncio.get_running_loop()
+        admitted = {t for t in self._inbound_tasks if not t.done()}
+        waiting = admitted | {t for t in self._refusal_tasks if not t.done()}
+        if waiting:
+            await asyncio.wait(waiting, timeout=max(0.0, deadline - loop.time()))
+        return all(t.done() for t in admitted)
+
+    async def _answer_close(self) -> None:
+        """§4.0 *Close* (3): answer what was admitted, then our `CLOSE`."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SESSION_DRAIN_DEADLINE_S
+        self._draining = True
+        if await self._settle_admitted(deadline):
+            await self._send_close_now(deadline - loop.time())
+        self.close()
+
+    async def drain(self, deadline_s: float = SESSION_DRAIN_DEADLINE_S) -> None:
+        """§4.0 *Close*, both halves, on this session — the end that DIALED.
+
+        > *"(1) A peer that intends to close stops admitting: a later EXECUTE
+        > is refused `503 session_closing` … (2) When it holds no admitted,
+        > unanswered request, it sends `CLOSE` … afterwards it reads and
+        > discards every EXECUTE without admitting it, and still delivers to
+        > its caller a response that arrives for a request of its own."*
+
+        `Peer.drain` is the same rule for a session the peer accepted. This
+        is NETWORK `close`'s road (EXTENSION-NETWORK §9, NET-CLOSE-1 at the
+        dialing end): ⛔ **it called** :meth:`aclose`, which sent `CLOSE` and
+        then :meth:`close`, and that cancels every reach-back request the
+        other end had sent us and we had admitted — so a request admitted
+        before the close got no answer and failed `connection_broken`.
+
+        The reader stays up throughout, so a response to one of our own
+        requests is still delivered — which is what lets an admitted handler
+        that is itself waiting on the other end finish. The session ends at
+        the other end's `CLOSE`, or at ``deadline_s`` with what is left cut.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + deadline_s
+        self._draining = True
+        if self.serving_state is not None:
+            self.serving_state.draining = True
+        if await self._settle_admitted(deadline):
+            await self._send_close_now(deadline - loop.time())
+            reader = self._reader_task
+            if reader is not None and not reader.done():
+                await asyncio.wait({reader}, timeout=max(0.0, deadline - loop.time()))
+        self.close()
+        try:
+            await asyncio.wait_for(self.wait_closed(), CLOSE_DRAIN_TIMEOUT_S)
+        except Exception:  # noqa: BLE001
+            pass
 
     def close(self) -> None:
         """Close the connection.
@@ -924,6 +1053,16 @@ class Connection:
         """
         from entity_core.protocol.session_transport import SessionStream
 
+        answering = self._close_answer
+        if answering is not None and not answering.done():
+            # The other end closed first and we are answering it: a teardown
+            # now would cut what we admitted, which is the answer.
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(answering), SESSION_DRAIN_DEADLINE_S,
+                )
+            except Exception:  # noqa: BLE001
+                pass
         writer = self.writer
         if (
             isinstance(writer, SessionStream)

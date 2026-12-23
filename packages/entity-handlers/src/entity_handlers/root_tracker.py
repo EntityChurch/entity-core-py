@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
-from entity_core.storage.own_code import real_pathway
+from entity_core.storage.own_code import own_code_pathway, real_pathway
 from entity_core.storage.trie import (
     IncompleteWalk,
     build_trie,
@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 TRACKING_CONFIG_TYPE = "system/tree/tracking-config"
 TRACKING_CONFIG_PREFIX = "system/tree/tracking-config/"
 ROOT_BINDING_PREFIX = "system/tree/root/"
+
+#: Whose code the tracker is, and so whose grant its writes are judged under:
+#: TREE's (binding-admits §23.6, arch `-11-o` §1.1). §3.4's structural summary
+#: consumer is a hook on every write, so it is that handler's code (core `-C`
+#: Am. 8); its grant names `put` on `system/tree/root` and beneath.
+TREE_PATTERN = "system/tree"
 
 #: The tag on this tracker's own root writes, so a write it did not make —
 #: an ordinary `put` by whoever the grant lets write the path — is told apart.
@@ -464,7 +470,10 @@ class RootTrackerExtension(Extension):
             logger.warning("RootTrackerExtension: no emit_pathway, tracking disabled")
             return
 
-        self._emit_pathway = ctx.emit_pathway
+        # ⛔ **Every write the tracker makes is judged against TREE's grant**
+        # (§23.6). It wrote through the bare pathway, as nobody's code, so a
+        # tracking config naming any prefix drove unjudged writes.
+        self._emit_pathway = own_code_pathway(ctx.emit_pathway, TREE_PATTERN)
         self._local_peer_id = ctx.peer_id
         self._config_index = _ConfigIndex(ctx.peer_id)
 
@@ -480,7 +489,7 @@ class RootTrackerExtension(Extension):
         ctx.emit_pathway._add_internal_hook(self._root_updater, name="tree/root-tracker/root-updater")
 
         # Startup discovery (§3.4.1a)
-        self._load_existing_configs(ctx.emit_pathway)
+        self._load_existing_configs(self._emit_pathway)
 
         logger.info("RootTrackerExtension initialized")
 

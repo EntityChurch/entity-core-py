@@ -10,6 +10,17 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⚠ **MOVING A HOUSEKEEPING WRITE UNDER THE OWN-CODE JUDGE TURNS A REFUSAL INTO A RAISE. A SWEEP THAT RIDES SOMEONE
+  ELSE'S REQUEST MUST CATCH IT, OR A NARROW GRANT FAILS THAT REQUEST.**
+  *2026-12-13 (b). Enforcement point: `tests/integration/test_continuation_join_completion.py::TestSweepAll::
+  test_the_sweep_is_judged_as_continuations_own_code[False]`.*
+  binding-admits §23.6 put CONTINUATION's join sweep under CONTINUATION's grant. `OwnCodePathway` raises
+  `OwnCodeWriteDeniedError` on a write the grant does not cover, and the sweep runs inline in an `advance` of a
+  **different** join, so the first narrow-grant row answered that unrelated advance with an exception. The sweep now
+  logs the refusal and leaves the swept join as it was. **The grant is `*` today, so nothing in production refuses
+  yet**: the row is what makes the planned narrowing (B-515) a declaration and not an outage. Marker collection already
+  swallowed per-marker failures, so it needed nothing. The same applies to any hook converted next.
+
 - ⛔ **UNDER CONTENT ADDRESSING, A PROPERTY KEYED ON A HASH IS HELD BY ANYONE WHO CAN REPRODUCE THE BYTES. KEEP
   PROVENANCE ON THE IN-FLIGHT OBJECT, NEVER ON ONE THE STORE HOLDS.**
   *2026-12-09, COMPUTE road-and-memo R1. Enforcement point: CX-13 and CX-14 in

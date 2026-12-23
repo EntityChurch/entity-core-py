@@ -174,9 +174,10 @@ class TestEachOwnCodeWriterHoldsTheGrantItsBookkeepingNeeds:
          ["system/identity/events/1/h/a/b", "system/capability/issued/00ab",
           "system/capability/grants/identity/peer-to-controller/00ab/00cd",
           "system/identity/granted-controller-caps/00ab/00cd",
-          "/2Kforeign/system/identity/public/cert/00ab",
-          "/2Kforeign/system/quorum/00ab/event/00cd"],
-         ["app/x", "system/capability/policy/00ab", "system/identity/peer-config"]),
+          "/2Kforeign/system/identity/public/cert/00ab"],
+         ["app/x", "system/capability/policy/00ab", "system/identity/peer-config",
+          # §23.5: IDENTITY reads a quorum's statements and never removes one.
+          "/2Kforeign/system/quorum/00ab/event/00cd"]),
         ("system/revision",
          ["system/revision/00ab/head", "system/revision/00ab/branches/main",
           "system/tree/tracking-config/k"],

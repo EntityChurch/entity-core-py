@@ -1324,11 +1324,19 @@ class NetworkExtension(Extension):
     async def _handle_close(
         self, params: dict[str, Any], ctx: HandlerContext
     ) -> dict[str, Any]:
-        """§4.4: best-effort remote close notification, then the local §3.13
-        close transition. Subscription disposition follows the reason (§9.1):
-        shutdown expects the remote to drop its subscriptions; idle/migration
-        preserve them — locally there is nothing to delete on either branch
-        (release-peer owns lifecycle teardown)."""
+        """§9 `close`: end the session this peer dialed to ``peer_id`` by core
+        §4.0's two-phase close, then the local §3.13 close transition.
+        Subscription disposition follows the reason (§9.1): shutdown expects
+        the remote to drop its subscriptions; idle/migration preserve them —
+        locally there is nothing to delete on either branch (release-peer
+        owns lifecycle teardown).
+
+        ⛔ **No `connect` `close` EXECUTE.** Revision 4 retired it: the end
+        of a session is §4.0's `CLOSE`, and NET-CLOSE-1 fails a peer that
+        still sends one. And the session is **drained**, not torn down —
+        tearing it down cut the request the other end had sent back over it
+        and we had admitted (NET-CLOSE-1 at the dialing end).
+        """
         peer = self._peer
         if peer is None:
             return error_response(
@@ -1341,28 +1349,10 @@ class NetworkExtension(Extension):
                 400, "invalid_params", "close-request requires peer_id and reason"
             )
 
-        # Best-effort remote close notification (§9.2). The cohort's connect
-        # layers predate a `close` operation — an unknown-operation error (or
-        # a dead transport) must not block the local close.
-        if peer.is_connected(peer_id):
-            try:
-                await ctx.execute(
-                    f"entity://{peer_id}/system/protocol/connect",
-                    "close",
-                    {
-                        "type": "system/network/close-request",
-                        "data": {"peer_id": peer_id, "reason": reason},
-                    },
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.debug(
-                    "close %s: remote notification failed (best-effort): %s",
-                    peer_id[:16], e,
-                )
-
         # Local transition: evict the pooled binding (its keepalive loop
-        # exits with it) and record the §3.13 close.
-        peer.evict_remote_connection(peer_id)
+        # exits with it; the drain runs on in the background, as go's) and
+        # record the §3.13 close.
+        peer.evict_remote_connection(peer_id, drain=True)
         remote_hash = _remote_identity_hash(peer_id)
         if remote_hash:
             # `close` is by peer, and §3.13's path is by session (C-2).

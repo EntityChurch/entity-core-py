@@ -37,6 +37,7 @@ from entity_core.storage.trie import (
     trie_remove,
 )
 from entity_handlers.tree import tree_handler
+from tests.own_code_grants import grant_own_code
 
 
 def _withhold(cs: ContentStore, h: bytes) -> Entity:
@@ -361,6 +362,7 @@ class TestTheMaintainedRootIsRebuiltNotTruncated:
             f"{TRACKING_CONFIG_PREFIX}docs",
             Entity(type=TRACKING_CONFIG_TYPE, data={"prefix": "docs/", "enabled": True}),
         )
+        grant_own_code(emit, kp, "system/tree")
         RootTrackerExtension().initialize(ExtensionContext(keypair=kp, emit_pathway=emit))
         root_uri = tree.normalize_uri(_root_binding_path("docs/", kp.peer_id))
 

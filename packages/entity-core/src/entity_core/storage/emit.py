@@ -482,6 +482,7 @@ class EmitPathway:
         # Which stored records a validating operation wrote (binding-admits
         # Am. 7 §20.1, Am. 9 §22.1). See :mod:`entity_core.storage.armed`.
         self._armed_records = ArmedRecords()
+        entity_tree.add_change_listener(self._armed_records.end_at)
         # The handler grant a handler's own code writes under (core -C Am. 8
         # §14; :mod:`entity_core.storage.own_code`): the peer installs its
         # dispatch resolver here at build. ``None`` — a pathway with no peer —

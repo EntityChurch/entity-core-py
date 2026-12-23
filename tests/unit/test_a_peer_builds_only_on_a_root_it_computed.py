@@ -46,6 +46,7 @@ from entity_handlers.root_tracker import (
     _root_binding_path,
     tracked_root,
 )
+from tests.own_code_grants import grant_own_code
 
 ANY_WRITER = EmitContext.protocol(author="a-grant-holder")
 
@@ -53,6 +54,8 @@ ANY_WRITER = EmitContext.protocol(author="a-grant-holder")
 def _tracker() -> tuple[EmitPathway, Keypair]:
     kp = Keypair.generate()
     emit = EmitPathway(ContentStore(), EntityTree(kp.peer_id))
+    # The tracker is TREE's own code; it writes under TREE's grant (§23.6).
+    grant_own_code(emit, kp, "system/tree")
     RootTrackerExtension().initialize(ExtensionContext(keypair=kp, emit_pathway=emit))
     return emit, kp
 

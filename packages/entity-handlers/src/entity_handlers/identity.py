@@ -5811,6 +5811,7 @@ def converge_arriving_attestations(
     #: effects have already run. Keyed by path: one path is one statement here,
     #: because a superseded binding was filtered out above.
     verdicts: dict[str, bool] = {}
+    candidate_by_uri = dict(candidates)
     applied: set[str] = set()
     #: The kind each accepted candidate was judged as, so the deferred cap pass
     #: dispatches on the verdict's own answer rather than re-deriving it.
@@ -5865,9 +5866,16 @@ def converge_arriving_attestations(
         if stable:
             break
 
-    # Phase 2a, at the fixed point: an arrival that does not verify is unbound.
+    # Phase 2a, at the fixed point: an arrival that does not verify is unbound
+    # — ⛔ **except a quorum's own statement**, which is only read here.
+    # binding-admits §23.5 (arch `-11-o` §1.1, go's shape): *"seed only from
+    # what verifies, and never unbind."* The check on what IDENTITY reads is
+    # the protection; an unbind protects nothing, since the record can be bound
+    # again at once, and it is a write in another party's namespace, triggered
+    # by data that party sent, that destroys a record which may verify once the
+    # identity it names arrives. So IDENTITY's grant names no quorum path.
     for uri, accepted in verdicts.items():
-        if not accepted:
+        if not accepted and not _is_quorum_statement(candidate_by_uri.get(uri)):
             _fail_closed_unbind(identity_ctx, uri)
 
     # The deferred local cap effects, for statements still accepted here and
@@ -5889,6 +5897,17 @@ def converge_arriving_attestations(
     # now counts against — this write's, or an earlier one's that this write
     # let verify.
     _sweep_revoked_roads(identity_ctx)
+
+
+def _is_quorum_statement(att: Entity | None) -> bool:
+    """A `quorum-publish` or `quorum-update`: the quorum's own record, which
+    IDENTITY reads and seeds from and never removes (§23.5)."""
+    from entity_handlers.quorum import KIND_QUORUM_UPDATE
+
+    if att is None:
+        return False
+    kind = (att.data.get("properties") or {}).get("kind")
+    return kind in (KIND_QUORUM_PUBLISH, KIND_QUORUM_UPDATE)
 
 
 def _own_code_ctx(ctx: HandlerContext) -> HandlerContext:

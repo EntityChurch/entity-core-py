@@ -10,6 +10,17 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⛔ **A RULE STATED FOR "BOTH DIRECTIONS" IS TWO BUILDS, ONE AT EACH END. PY BUILT §4.0'S DRAIN WHERE IT ACCEPTS A
+  SESSION AND NOT WHERE IT DIALS ONE, AND THE DIALED END'S TEARDOWN CUT WHAT IT HAD ADMITTED.**
+  *2026-12-13 (b). Enforcement point: `tests/integration/test_network_close_at_the_dialing_end_net_close_1.py`.*
+  core §4.0 *Close — both directions*. `Peer.drain` refused late EXECUTEs and answered admitted ones on sessions py
+  **accepted**; its rows drove only that end. A session py **dialed** carries requests the other end originates back
+  (§6.11(b)), and NETWORK `close` tore it down with `Connection.close()`, which cancels them. go's
+  `network_close_on_the_dialing_end` read *"connection_broken"*. Its twin was also missing: a dialed `Connection` that
+  received `CLOSE` closed the socket instead of answering and sending its own. **When a rule names both ends, list the
+  code paths that own each end before building one of them**: here `_handle_connection`'s serving loop and
+  `Connection._reader_loop`.
+
 - ⛔ **"IS THIS FRAME AN `authenticate`?" WAS DECIDED LAST IN `_handle_connect`, SO EVERY EARLIER CHECK ANSWERED A
   FRAME §4.2 SAYS GETS NO BYTE, AND TWO ROWS ASSERTED THE WRONG ANSWER.**
   *2026-12-02, `-42-A` P3-a (go `-02-d` P-02d-2). Enforcement point:

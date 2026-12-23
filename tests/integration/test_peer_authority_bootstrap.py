@@ -79,9 +79,9 @@ def test_owner_cap_coexists_with_per_handler_self_grants() -> None:
     per-handler self-grants remain in place and still validate.
 
     ⚠ **Read off a handler that declares an `internal_scope`, since B-2.**
-    `system/tree` and `system/handler` declare only a serve bound, and F107
-    rules that `max_scope` is not a declaration of scope — so neither holds
-    a grant to coexist with. What §6.9a.4 is about is unchanged: the owner
+    `system/handler` declares only a serve bound, and F107 rules that
+    `max_scope` is not a declaration of scope — so it holds no grant to
+    coexist with. What §6.9a.4 is about is unchanged: the owner
     entry does not displace the grants that do exist.
     """
     peer, _ = _build()
@@ -89,9 +89,9 @@ def test_owner_cap_coexists_with_per_handler_self_grants() -> None:
     # validates at the dispatch read, alongside the owner entry.
     assert peer._get_handler_grant("system/subscription") is not None
     assert peer._get_handler_grant("system/revision") is not None
-    # And the two that declare only a ceiling hold none, which is B-2 rather
-    # than a seeding failure.
-    assert peer._get_handler_grant("system/tree") is None
+    # And one that declares only a ceiling holds none, which is B-2 rather
+    # than a seeding failure. (`system/tree` declares its root tracker's
+    # grant since binding-admits §23.6, so it is no longer that case.)
     assert peer._get_handler_grant("system/handler") is None
 
 

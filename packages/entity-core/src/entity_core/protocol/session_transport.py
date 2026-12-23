@@ -49,6 +49,7 @@ __all__ = [
     "DATA",
     "FrameStreamCursor",
     "PreEstablishmentBoundError",
+    "SESSION_DRAIN_DEADLINE_S",
     "SessionStream",
     "SessionTransportError",
     "TruncatedSessionError",
@@ -58,6 +59,13 @@ __all__ = [
 
 DATA = 0x01
 CLOSE = 0x02
+
+#: §4.0 *Close*: *"A drain MAY be cut off after a declared deadline
+#: (RECOMMENDED 30 s)"*. The one deadline for the drain of an established
+#: session at either end — `Peer.drain` at the end that accepted it,
+#: `Connection.drain` at the end that dialed it — which may still owe answers
+#: to admitted requests. go's `drainDeadline` is the same.
+SESSION_DRAIN_DEADLINE_S = 30.0
 
 #: §1.6: `Frame := [4 bytes: length (big-endian)] [length bytes: payload]`.
 _LENGTH_PREFIX = 4

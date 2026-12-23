@@ -118,8 +118,11 @@ def test_the_census_is_live(census):
     `system/relay` is named explicitly because it is the instance this file
     was written for: it must show a site AND a declaration.
     """
+    # 7: `system/network` left the census on 2026-12-13, when its one bare
+    # site — the retired `connect:close` EXECUTE (NETWORK revision 4) — went;
+    # what it still dispatches goes through `execute_with_capability`.
     with_sites = {p for p, (sites, _d) in census.items() if sites}
-    assert len(with_sites) >= 8, (
+    assert len(with_sites) >= 7, (
         f"only {len(with_sites)} built-ins show a sub-dispatch site "
         f"({sorted(with_sites)}) — the census has gone blind rather than clean"
     )

@@ -461,7 +461,11 @@ class RemoteConnectionPool:
             )
 
     def remove_connection(
-        self, peer_id: str, expected: "RemoteEndpoint | None" = None
+        self,
+        peer_id: str,
+        expected: "RemoteEndpoint | None" = None,
+        *,
+        drain: bool = False,
     ) -> bool:
         """Evict a connection from the pool (e.g., on error).
 
@@ -504,7 +508,14 @@ class RemoteConnectionPool:
             if asyncio.iscoroutine(closing):
                 closing.close()  # an async close cannot run without a loop
             return True
-        task = loop.create_task(bound.aclose())
+        # ``drain``: §4.0's two-phase close, for an end that intends to
+        # close a live session (NETWORK `close`) — what it admitted is
+        # answered before its `CLOSE`. Otherwise the teardown of an endpoint
+        # already judged gone, which owes nothing it can still deliver.
+        draining = getattr(bound, "drain", None) if drain else None
+        task = loop.create_task(
+            draining() if draining is not None else bound.aclose(),
+        )
         # Hold a reference until it finishes, or the task may be collected
         # mid-close.
         self._closing.add(task)

@@ -48,6 +48,7 @@ from entity_core.types.deletion_marker import (
     is_deletion_marker,
 )
 from entity_core.utils.ecf import (
+    ALG_ECFV1_SHA256,
     compute_ecf_hash,
     ecf_encode,
     get_hash_digest,
@@ -88,7 +89,6 @@ class VersionRelationship(Enum):
     AHEAD = "ahead"
     BEHIND = "behind"
     DIVERGED = "diverged"
-    UNRELATED = "unrelated"
 
 
 # =============================================================================
@@ -297,6 +297,135 @@ def validate_merge_config(config_data: dict[str, Any]) -> list[str]:
     return errors
 
 
+# =============================================================================
+# FOLLOWING R-4: the merge base's rule record
+# =============================================================================
+
+#: Where a prefix binds its rule record: the trie-relative `.merge-rule`, at
+#: the prefix's top level only. A deeper `.merge-rule` is an ordinary path
+#: (FOLLOWING §4.3 item 1).
+MERGE_RULE_PATH = ".merge-rule"
+MERGE_RULE_TYPE = "system/revision/merge-rule"
+#: §2.3's built-in table, the strategies a record entry may name. `lww` is
+#: accepted and never resolves (v3.10): it falls to a conflict.
+RULE_RECORD_STRATEGIES = ("three-way", "source-wins", "target-wins", "lww", "keep-both", "manual")
+
+
+@dataclass(frozen=True)
+class _RuleEntry:
+    pattern: str
+    strategy: str
+    deletion_resolution: str | None
+
+
+@dataclass(frozen=True)
+class _RuleRecord:
+    """A merge base's rule record as the merge reads it (FOLLOWING §4.3, §11.2,
+    §13.1, Am. 5 §15). It arrives inside other peers' versions, so every
+    field is validated here, at read, and one that does not validate is read
+    as absent. A record whose `rules` is malformed is still a record: every
+    path takes the default three-way, never peer-local config."""
+
+    entries: tuple[_RuleEntry, ...] = ()
+    keep_both_fields: list[str] | None = None
+    keep_both_order: str | None = None
+    keep_both_order_beside: str | None = None
+
+    def _match(self, path: str) -> _RuleEntry | None:
+        """First match wins (§4.3 item 1)."""
+        for entry in self.entries:
+            if _glob_match(entry.pattern, path):
+                return entry
+        return None
+
+    def strategy_for(self, path: str) -> str:
+        """Step 0's strategy: the first matching entry's, else the default
+        three-way, never §5.1's per-type or per-path config (§4.3 item 2)."""
+        entry = self._match(path)
+        return entry.strategy if entry is not None else "three-way"
+
+    def deletion_for(self, path: str) -> str:
+        """A matching entry that names no `deletion_resolution` decides the
+        path with §2.3's default; a later entry is never consulted (§13.1)."""
+        entry = self._match(path)
+        if entry is not None and entry.deletion_resolution is not None:
+            return entry.deletion_resolution
+        return DELETION_RESOLUTION_DEFAULT
+
+
+class _RuleNotHeld:
+    """The base binds a rule record this peer does not hold (§11.2): never
+    skipped, since a rule that depended on what a peer happens to hold would
+    split the merge."""
+
+
+def _valid_beside(value: Any) -> str | None:
+    """`keep_both_order_beside`, or ``None`` where it is not a clean relative
+    path ending in `/`: no leading `/`, no empty, `.` or `..` segment, so the
+    read never leaves the prefix (KEPT §3r.1 item 1)."""
+    if not isinstance(value, str) or not value or value.startswith("/") or not value.endswith("/"):
+        return None
+    if any(seg in ("", ".", "..") for seg in value[:-1].split("/")):
+        return None
+    return value
+
+
+def _parse_rule_entry(item: Any) -> _RuleEntry | None:
+    """One entry, or ``None`` where it is skipped (§4.3 items 1 and 5, §11.2):
+    not a map; a pattern or strategy absent, not text, or outside §2.4's and
+    §2.3's grammar; ⛔ naming a handler, by the `handler` sentinel or by a
+    `handler` member on any strategy (a record is data another party wrote
+    into a shared history, and a handler path in it would dispatch at this
+    peer under this peer's authority); or a `deletion_resolution` present and
+    not one of §2.3's four values."""
+    if not isinstance(item, dict) or "handler" in item:
+        return None
+    pattern, strategy = item.get("pattern"), item.get("strategy")
+    if not isinstance(pattern, str) or not validate_exclude_pattern(pattern):
+        return None
+    if not isinstance(strategy, str) or strategy not in RULE_RECORD_STRATEGIES:
+        return None
+    dr = None
+    if "deletion_resolution" in item:
+        dr = item["deletion_resolution"]
+        if not isinstance(dr, str) or dr not in DELETION_RESOLUTION_VALID:
+            return None
+    return _RuleEntry(pattern, strategy, dr)
+
+
+def _parse_rule_record(data: Any) -> _RuleRecord:
+    if not isinstance(data, dict):
+        return _RuleRecord()
+    rules = data.get("rules")
+    entries = tuple(
+        e for e in (_parse_rule_entry(i) for i in rules) if e is not None
+    ) if isinstance(rules, list) else ()
+    order = data.get("keep_both_order")
+    return _RuleRecord(
+        entries=entries,
+        keep_both_fields=sorted(_keep_both_named(data.get("keep_both_fields")) or []) or None,
+        keep_both_order=order if isinstance(order, str) and order else None,
+        keep_both_order_beside=_valid_beside(data.get("keep_both_order_beside")),
+    )
+
+
+def _read_base_rule(
+    cs: Any, base_bindings: dict[str, bytes],
+) -> _RuleRecord | type[_RuleNotHeld] | None:
+    """Step 0's record (FOLLOWING §4.3 item 2): ``None`` where the base binds
+    none, binds a deletion marker there (§13.1), or binds an entity of another
+    type; `_RuleNotHeld` where the bound entity is not held (§11.2)."""
+    h = base_bindings.get(MERGE_RULE_PATH)
+    if h is None or is_deletion_marker(h):
+        return None
+    entity = cs.get(h)
+    if entity is None:
+        return _RuleNotHeld
+    if entity.type != MERGE_RULE_TYPE:
+        return None
+    return _parse_rule_record(entity.data)
+
+
 #: The per-call `strategy` values `merge` and `pull` accept (§2.3's table).
 MERGE_CALL_STRATEGIES = ("three-way", "source-wins", "target-wins", "manual", "keep-both")
 
@@ -460,103 +589,144 @@ def _walk_history(
     return visited
 
 
-def _find_common_ancestor(
-    ctx: HandlerContext,
-    version_a: bytes,
-    version_b: bytes,
-) -> bytes | None:
-    """Find common ancestor using bidirectional BFS."""
-    if version_a == version_b:
-        return version_a
-
-    ancestors_a: set[bytes] = set()
-    ancestors_b: set[bytes] = set()
-    queue_a: deque[bytes] = deque([version_a])
-    queue_b: deque[bytes] = deque([version_b])
-
-    while queue_a or queue_b:
-        if queue_a:
-            current = queue_a.popleft()
-            if current in ancestors_b:
-                return current
-            if current not in ancestors_a:
-                ancestors_a.add(current)
-                version = _get_version_entity(ctx, current)
-                if version:
-                    for parent in version.data.get("parents", []):
-                        if parent and parent not in ancestors_a:
-                            queue_a.append(parent)
-
-        if queue_b:
-            current = queue_b.popleft()
-            if current in ancestors_a:
-                return current
-            if current not in ancestors_b:
-                ancestors_b.add(current)
-                version = _get_version_entity(ctx, current)
-                if version:
-                    for parent in version.data.get("parents", []):
-                        if parent and parent not in ancestors_b:
-                            queue_b.append(parent)
-
-    return None
-
-
-def _is_ancestor(
-    ctx: HandlerContext,
-    potential_ancestor: bytes,
-    descendant: bytes,
-) -> bool:
-    """Check if potential_ancestor is in descendant's ancestry."""
-    if potential_ancestor == descendant:
-        return True
-
-    visited: set[bytes] = set()
-    queue: deque[bytes] = deque([descendant])
-
+def _held_ancestry(ctx: HandlerContext, head: bytes) -> tuple[set[bytes], set[bytes]]:
+    """``head`` and every version reachable from it through held versions,
+    with the boundaries the walk reached: held versions whose parents are not
+    all held (FOLLOWING Am. 2 §12.1). A head that is not held is itself the
+    boundary, and has no ancestry."""
+    if _get_version_entity(ctx, head) is None:
+        return set(), {head}
+    ancestry, boundaries = {head}, set()
+    queue: deque[bytes] = deque([head])
     while queue:
         current = queue.popleft()
-        if current in visited:
-            continue
-        visited.add(current)
-
-        if current == potential_ancestor:
-            return True
-
         version = _get_version_entity(ctx, current)
-        if version:
-            for parent in version.data.get("parents", []):
-                if parent and parent not in visited:
-                    queue.append(parent)
+        for parent in version.data.get("parents", []) if version else []:
+            if not parent:
+                continue
+            if _get_version_entity(ctx, parent) is None:
+                boundaries.add(current)
+            elif parent not in ancestry:
+                ancestry.add(parent)
+                queue.append(parent)
+    return ancestry, boundaries
 
-    return False
+
+def _merge_base(
+    ctx: HandlerContext, a: bytes, b: bytes,
+) -> tuple[bytes | None, bytes | None]:
+    """FOLLOWING R-3 (§3.3, as Amendments 1 and 2 rule it): ``(base, shallow)``.
+
+    C is every version that is an ancestor of both heads (each head included),
+    M the members of C that are an ancestor of no other member. **The base is
+    the member of M whose hash is smallest as unsigned bytes**, so no walk
+    order enters the answer. ⛔ This was a bidirectional BFS returning the
+    first common ancestor it met: two kernels, or one walking from swapped
+    sides, could merge one pair of heads against two bases.
+
+    Where history is not held there may be no answer (§12.1). A boundary
+    decides when it is outside C, or when it is in C and some member of M is
+    neither it nor a held descendant of it. Where any decides, ``shallow`` is
+    the smallest deciding one, and the caller answers `409 shallow_history`
+    naming it. ``(None, None)``: the histories share no version.
+    """
+    if a == b:
+        return (None, a) if _get_version_entity(ctx, a) is None else (a, None)
+    ancestry_a, boundaries_a = _held_ancestry(ctx, a)
+    ancestry_b, boundaries_b = _held_ancestry(ctx, b)
+    common = ancestry_a & ancestry_b
+
+    below: set[bytes] = set()  # every strict ancestor of a member of C
+    queue: deque[bytes] = deque()
+    for c in common:
+        version = _get_version_entity(ctx, c)
+        queue.extend(version.data.get("parents", []) if version else [])
+    while queue:
+        current = queue.popleft()
+        if not current or current in below or current not in common:
+            continue
+        below.add(current)
+        version = _get_version_entity(ctx, current)
+        queue.extend(version.data.get("parents", []) if version else [])
+    maximal = common - below
+
+    deciding: set[bytes] = set()
+    ancestry_of: dict[bytes, set[bytes]] = {}
+    for boundary in boundaries_a | boundaries_b:
+        if boundary not in common:
+            deciding.add(boundary)
+            continue
+        for m in maximal:
+            if m == boundary:
+                continue
+            if m not in ancestry_of:
+                ancestry_of[m] = _held_ancestry(ctx, m)[0]
+            if boundary not in ancestry_of[m]:
+                deciding.add(boundary)
+                break
+    if deciding:
+        return None, min(deciding)
+    return (min(maximal) if maximal else None), None
+
+
+def _find_version(
+    ctx: HandlerContext, target: bytes, start: bytes,
+) -> tuple[bool, set[bytes]]:
+    """Walk from ``start`` through held versions looking for ``target``:
+    whether it was found and, when it was not, the boundaries reached."""
+    if target == start:
+        return True, set()
+    if _get_version_entity(ctx, start) is None:
+        return False, {start}
+    visited, boundaries = {start}, set()
+    queue: deque[bytes] = deque([start])
+    while queue:
+        current = queue.popleft()
+        version = _get_version_entity(ctx, current)
+        for parent in version.data.get("parents", []) if version else []:
+            if not parent:
+                continue
+            if parent == target:
+                return True, boundaries
+            if _get_version_entity(ctx, parent) is None:
+                boundaries.add(current)
+            elif parent not in visited:
+                visited.add(parent)
+                queue.append(parent)
+    return False, boundaries
 
 
 def _check_relationship(
     ctx: HandlerContext,
     local_hash: bytes | None,
     remote_hash: bytes | None,
-) -> VersionRelationship:
-    """Determine relationship between local and remote versions."""
-    if local_hash is None and remote_hash is None:
-        return VersionRelationship.IN_SYNC
-    if local_hash is None:
-        return VersionRelationship.BEHIND
-    if remote_hash is None:
-        return VersionRelationship.AHEAD
+) -> tuple[VersionRelationship | None, bytes | None]:
+    """§3.4's `check_relationship` as FOLLOWING Am. 4 §14.1 and Am. 6 §16.2
+    rule it: ``(relationship, shallow)``.
+
+    `in_sync`, `behind` and `ahead` are found, and a found answer is never
+    refused. `diverged` is an absence, and an answer only when every version
+    either walk reached whose parents are not all held was reached by both: a
+    boundary both walks reached hides neither head (§16.2). Otherwise there is
+    no answer, and ``shallow`` is the smallest boundary exactly one walk
+    reached. Two heads with no common ancestor are `diverged`.
+    """
     if local_hash == remote_hash:
-        return VersionRelationship.IN_SYNC
-
-    local_is_ancestor = _is_ancestor(ctx, local_hash, remote_hash)
-    remote_is_ancestor = _is_ancestor(ctx, remote_hash, local_hash)
-
-    if local_is_ancestor and not remote_is_ancestor:
-        return VersionRelationship.BEHIND
-    if remote_is_ancestor and not local_is_ancestor:
-        return VersionRelationship.AHEAD
-    if _find_common_ancestor(ctx, local_hash, remote_hash):
-        return VersionRelationship.DIVERGED
-    return VersionRelationship.UNRELATED
+        return VersionRelationship.IN_SYNC, None
+    if local_hash is None:
+        return VersionRelationship.BEHIND, None
+    if remote_hash is None:
+        return VersionRelationship.AHEAD, None
+    found_local, boundaries_remote = _find_version(ctx, local_hash, remote_hash)
+    if found_local:
+        return VersionRelationship.BEHIND, None
+    found_remote, boundaries_local = _find_version(ctx, remote_hash, local_hash)
+    if found_remote:
+        return VersionRelationship.AHEAD, None
+    one_walk = boundaries_local ^ boundaries_remote
+    if one_walk:
+        return None, min(one_walk)
+    return VersionRelationship.DIVERGED, None
 
 
 def _detect_oscillation(
@@ -1125,7 +1295,7 @@ def _find_merge_strategy(
     best_strategy: str | None = None
     best_handler: str | None = None
 
-    for config, pattern, name in _matching_merge_configs(ctx, prefix + path):
+    for config, pattern, name in _matching_merge_configs(ctx, path):
         key = _merge_config_order_key(pattern, name)
         if best_key is None or key < best_key:
             best_key = key
@@ -1138,9 +1308,16 @@ def _find_merge_strategy(
     return "three-way", None
 
 
-def _matching_merge_configs(ctx: HandlerContext, full_path: str):
-    """Every per-path merge-config whose `pattern` matches `full_path`, as
-    `(config_entity, pattern, config_name)`.
+def _matching_merge_configs(ctx: HandlerContext, path: str):
+    """Every per-path merge-config whose `pattern` matches the **trie-relative**
+    `path`, as `(config_entity, pattern, config_name)`.
+
+    §5.1 *Path argument scope*: configs are global, and *"their `pattern` field
+    matches against trie-relative paths"* under any prefix. ⛔ This was called
+    with `prefix + path` until 2026-12-13, so under any non-empty prefix a
+    config fired only if its pattern spelled the prefix too. Every row here ran
+    at prefix `""`; go's REV-RULE-FROM-BASE control found it (two peer configs
+    merged one pair of heads to one hash).
 
     One walk, shared by the strategy lookup and the `deletion_resolution`
     lookup, because two copies of a selection rule is how the two drift — and
@@ -1170,7 +1347,7 @@ def _matching_merge_configs(ctx: HandlerContext, full_path: str):
         pattern = config.data.get("pattern")
         if not isinstance(pattern, str) or not pattern:
             continue
-        if _glob_match(pattern, full_path):
+        if _glob_match(pattern, path):
             yield config, pattern, uri.rsplit("/", 1)[-1]
 
 
@@ -1195,7 +1372,7 @@ def _find_deletion_resolution(
     best_key: tuple[int, int, str, str] | None = None
     best_value: str | None = None
 
-    for config, pattern, name in _matching_merge_configs(ctx, prefix + path):
+    for config, pattern, name in _matching_merge_configs(ctx, path):
         dr = config.data.get("deletion_resolution")
         if dr is None:
             continue
@@ -1382,17 +1559,51 @@ def _uint_field(cs: Any, h: bytes, field: str) -> int | None:
     return value
 
 
+def _floor_hex(cs: Any, h: bytes) -> str | None:
+    """``h`` in the floor format (ECFv1-SHA-256), format code included, as a
+    path segment: recomputed over `{type, data}` where ``h`` is in another
+    format (derive-to-meet, `SPECIFICATION-FORMAT` §8.4.6)."""
+    if h[:1] == bytes([ALG_ECFV1_SHA256]):
+        return h.hex()
+    entity = cs.get(h)
+    if entity is None:
+        return None
+    return compute_ecf_hash({"type": entity.type, "data": entity.data}, ALG_ECFV1_SHA256).hex()
+
+
+def _side_rank(
+    cs: Any, order: str, h: bytes, beside: str | None, head: dict[str, bytes],
+) -> int | None:
+    """One side's `keep_both_order` rank (H-8 item 3, KEPT §3r.1): the field
+    of the colliding entity, or, with a beside path, of the entity that side's
+    head binds at the smallest key under `{beside}{entity_hex}/`."""
+    if not beside:
+        return _uint_field(cs, h, order)
+    entity_hex = _floor_hex(cs, h)
+    if entity_hex is None:
+        return None
+    under = f"{beside}{entity_hex}/"
+    keys = [k for k in head if k.startswith(under)]
+    if not keys:
+        return None
+    return _uint_field(cs, head[min(keys)], order)
+
+
 def _keep_both_ranked(
     cs: Any, order: Any, local_h: bytes, remote_h: bytes, local_first: bool,
+    *, beside: str | None = None,
+    heads: tuple[dict[str, bytes], dict[str, bytes]] = ({}, {}),
 ) -> tuple[bytes, bytes]:
-    """Which side keeps the path (H-8 item 3, KEPT §3p.1): with a per-call
-    `keep_both_order`, the entity carrying the greater uint in that field;
-    otherwise, and where either lacks it or they are equal, the smaller
-    version hash, whatever the peer's own `merge_order` (``local_first``)."""
+    """Which side keeps the path (H-8 item 3, KEPT §3p.1, §3r.1): with a
+    `keep_both_order`, the side ranked greater; otherwise, and where either
+    lacks a rank or they are equal, the smaller version hash, whatever the
+    peer's own `merge_order` (``local_first``). ``heads`` are the two sides'
+    head bindings, `(local, remote)`, which a beside read ranks from."""
     by_hash = (local_h, remote_h) if local_first else (remote_h, local_h)
-    if not isinstance(order, str):
+    if not isinstance(order, str) or not order:
         return by_hash
-    lo, r = _uint_field(cs, local_h, order), _uint_field(cs, remote_h, order)
+    lo = _side_rank(cs, order, local_h, beside, heads[0])
+    r = _side_rank(cs, order, remote_h, beside, heads[1])
     if lo is not None and r is not None and lo != r:
         return (local_h, remote_h) if lo > r else (remote_h, local_h)
     return by_hash
@@ -1432,6 +1643,8 @@ def _keep_both(
     fields: Any,
     order: Any,
     store: bool,
+    beside: str | None = None,
+    heads: tuple[dict[str, bytes], dict[str, bytes]] = ({}, {}),
 ) -> tuple[bytes, tuple[str, bytes] | None]:
     """`keep-both` as H-8 has it: field by field first; both kept only where
     a field `keep_both_fields` names conflicts. Returns the path's hash and
@@ -1441,7 +1654,9 @@ def _keep_both(
     four bytes of the hash **with its format code**, so `00` led every name;
     go and rust take the digest's. One pair of heads gave two roots.
     """
-    first, second = _keep_both_ranked(cs, order, local_h, remote_h, local_first)
+    first, second = _keep_both_ranked(
+        cs, order, local_h, remote_h, local_first, beside=beside, heads=heads,
+    )
     plan = _field_plan(cs, ancestor_h, first, second)
     if plan is not None:
         first_entity, decided, conflicts = plan
@@ -1471,11 +1686,21 @@ async def _merge_bindings(
     local_first: bool = True,
     keep_both_fields: Any = None,
     keep_both_order: Any = None,
+    keep_both_order_beside: Any = None,
+    rule: _RuleRecord | None = None,
+    strategy_per_call: bool = False,
 ) -> tuple[dict[str, bytes], dict[str, dict[str, Any]], list[tuple[str, bytes]]]:
     """Three-way merge of flat binding sets (Phase 1: flatten-then-compare).
 
     ``deletion_resolution`` is the per-call delete-against-edit rule (H-7);
     when given it decides every such path above §5.1's cascade.
+
+    ``rule`` is the merge base's rule record (FOLLOWING R-4, step 0). The
+    precedence is §4.3 item 3's, per field: a per-call value, then the record
+    (a path no entry matches takes the default three-way), and only where the
+    base binds no record, §5.1's per-type and per-path config.
+    ``strategy_per_call`` says ``strategy`` was given, so an explicit
+    `three-way` is told from none.
 
     Async because §5.3's `handler` strategy dispatches to another handler to
     resolve a path (`_dispatch_merge_handler`); every built-in strategy
@@ -1488,6 +1713,16 @@ async def _merge_bindings(
     additional_bindings: list[tuple[str, bytes]] = []
 
     all_paths = set(local_bindings.keys()) | set(remote_bindings.keys())
+
+    # keep-both's rule, each field the per-call value, else the record's
+    # (Am. 5 §15); a per-call value read as absent gives none.
+    kb_fields = keep_both_fields if _keep_both_named(keep_both_fields) is not None else None
+    kb_order = keep_both_order if isinstance(keep_both_order, str) and keep_both_order else None
+    kb_beside = _valid_beside(keep_both_order_beside)
+    if rule is not None:
+        kb_fields = kb_fields if kb_fields is not None else rule.keep_both_fields
+        kb_order = kb_order or rule.keep_both_order
+        kb_beside = kb_beside or rule.keep_both_order_beside
 
     for path in all_paths:
         ancestor_h = ancestor_bindings.get(path)
@@ -1524,7 +1759,10 @@ async def _merge_bindings(
             remote_is_marker = is_deletion_marker(remote_h)
             both_non_none = local_h is not None and remote_h is not None
             if both_non_none and (local_is_marker ^ remote_is_marker):
-                dr = deletion_resolution or _find_deletion_resolution(ctx, prefix, path)
+                dr = deletion_resolution or (
+                    rule.deletion_for(path) if rule is not None
+                    else _find_deletion_resolution(ctx, prefix, path)
+                )
                 if dr == "preserve-on-conflict":
                     # Entity supersedes the marker; delete is dropped.
                     entity_h = remote_h if local_is_marker else local_h
@@ -1554,11 +1792,14 @@ async def _merge_bindings(
                 continue
 
             # Both changed differently — resolve via strategy cascade (§5.1)
-            if strategy != "three-way":
+            if strategy != "three-way" or (strategy_per_call and rule is not None):
                 # Request-level strategy wins; it carries no companion field,
                 # so a request cannot name a custom handler (§2.3 puts the
                 # path in the CONFIG, which is what the cascade reads).
                 effective, handler_path = strategy, None
+            elif rule is not None:
+                # Step 0: never names a handler (§4.3 item 5).
+                effective, handler_path = rule.strategy_for(path), None
             else:
                 effective, handler_path = _find_merge_strategy(
                     ctx, prefix, path, local_h, remote_h)
@@ -1587,8 +1828,9 @@ async def _merge_bindings(
             if effective == "keep-both" and local_h is not None and remote_h is not None:
                 merged[path], kept = _keep_both(
                     ctx.emit_pathway.content_store, path, ancestor_h, local_h, remote_h,
-                    local_first=local_first, fields=keep_both_fields,
-                    order=keep_both_order, store=not dry_run,
+                    local_first=local_first, fields=kb_fields,
+                    order=kb_order, store=not dry_run,
+                    beside=kb_beside, heads=(local_bindings, remote_bindings),
                 )
                 if kept is not None:
                     additional_bindings.append(kept)
@@ -2344,6 +2586,17 @@ def _admit_version(
     return _version_in_history(ctx, prefix, ph, v)
 
 
+def _shallow_history(version: bytes | None) -> dict[str, Any]:
+    """`409 shallow_history` carrying `version` (FOLLOWING R-3 §3.3, §11.3):
+    the version whose parents are not all held, or, where what is missing is
+    the base's rule record, the merge base (§11.2)."""
+    return _error_response(
+        409, "shallow_history",
+        "the merge needs history this peer does not hold; pull deepens it",
+        version=version,
+    )
+
+
 def _version_not_found() -> dict[str, Any]:
     """The one answer for a version not held AND for one held but not
     admitted (core -L L2: same status, code and body). A-67 §7's rows name
@@ -2994,7 +3247,9 @@ async def _handle_find_ancestor(
     ):
         return _version_not_found()
 
-    ancestor = _find_common_ancestor(ctx, version_a, version_b)
+    ancestor, shallow = _merge_base(ctx, version_a, version_b)
+    if shallow is not None:
+        return _shallow_history(shallow)
 
     return {
         "status": 200,
@@ -3100,7 +3355,9 @@ async def _handle_merge(
     local_hash = head_entity.data.get("hash")
 
     # Check relationship
-    relationship = _check_relationship(ctx, local_hash, source_hash)
+    relationship, shallow = _check_relationship(ctx, local_hash, source_hash)
+    if shallow is not None:
+        return _shallow_history(shallow)
 
     if relationship == VersionRelationship.IN_SYNC:
         return {
@@ -3184,10 +3441,10 @@ async def _handle_merge(
     caller_side = "local" if effective_local == local_hash else "remote"
 
     # Find common ancestor
-    if relationship == VersionRelationship.UNRELATED:
-        ancestor_hash = None
-    else:
-        ancestor_hash = _find_common_ancestor(ctx, effective_local, effective_remote)
+    # R-3: one base, whichever side is "local"; independent histories have none.
+    ancestor_hash, shallow = _merge_base(ctx, effective_local, effective_remote)
+    if shallow is not None:
+        return _shallow_history(shallow)
 
     # Flatten tries (Phase 1 approach: flatten-then-compare)
     local_bindings = _get_version_bindings(ctx, effective_local) or {}
@@ -3195,6 +3452,12 @@ async def _handle_merge(
     ancestor_bindings = _get_version_bindings(ctx, ancestor_hash) if ancestor_hash else {}
     if ancestor_bindings is None:
         ancestor_bindings = {}
+
+    # FOLLOWING R-4 step 0: the merge base's rule record. A fast-forward
+    # never gets here, and independent histories have no base (§4.3 item 4).
+    rule = _read_base_rule(ctx.emit_pathway.content_store, ancestor_bindings)
+    if rule is _RuleNotHeld:
+        return _shallow_history(ancestor_hash)
 
     # Content-identity check: if both have same trie root, no merge needed
     local_version = _get_version_entity(ctx, effective_local)
@@ -3234,6 +3497,9 @@ async def _handle_merge(
         local_first=effective_local <= effective_remote,
         keep_both_fields=params.get("keep_both_fields"),
         keep_both_order=params.get("keep_both_order"),
+        keep_both_order_beside=params.get("keep_both_order_beside"),
+        rule=rule if isinstance(rule, _RuleRecord) else None,
+        strategy_per_call=params.get("strategy") is not None,
     )
 
     for add_path, add_hash in additional_bindings:
@@ -4721,9 +4987,17 @@ def _remote_leg_failure(
 
 async def _fetch_one_page(
     ctx: HandlerContext, remote: str, remote_uri: str, fetch_data: dict[str, Any],
+    *, frontier_declarer: bytes | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     """One outbound `fetch`: (fetch-result data, the envelope's `included`, or
-    the 502 that ends the pull)."""
+    the 502 that ends the pull).
+
+    A `frontier` this peer sends is parents the remote's own versions declared
+    (a later page, H-12; a deepen, FOLLOWING §13.2). `404 version_not_found`
+    to it is a remote that did not serve what its history declares: `502
+    incomplete_walk`, the frontier's smallest hash declared by
+    ``frontier_declarer``, never `remote_refused` (KEPT §3p.2,
+    REV-PULL-DEEPEN-404)."""
     try:
         fetch_resp = await ctx.execute(
             remote_uri, "fetch",
@@ -4734,6 +5008,13 @@ async def _fetch_one_page(
         return {}, None, _error_response(
             503, "service_unavailable", f"revision/fetch on {remote}: {e}",
         )
+    frontier = fetch_data.get("frontier") or []
+    if fetch_resp is not None and fetch_resp.status == 404 and frontier:
+        refused = fetch_resp.result if isinstance(fetch_resp.result, dict) else {}
+        if (refused.get("data") or {}).get("code") == "version_not_found":
+            return {}, None, incomplete_walk_response(
+                IncompleteWalk(min(frontier), frontier_declarer),
+            )
     if fetch_resp is None or fetch_resp.status >= 400:
         return {}, None, _remote_leg_failure(remote, "fetch", fetch_resp)
     result = fetch_resp.result if isinstance(fetch_resp.result, dict) else {}
@@ -4762,6 +5043,7 @@ async def _fetch_every_page(
     included_out: dict[bytes, dict[str, Any]],
     all_pages: bool = True,
     local_versions: set[bytes] | frozenset[bytes] = frozenset(),
+    deepen_boundary: bytes | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """H-12 / KEPT §3f.4 [MUST]: `pull` reads every page of the remote's
     `fetch` before it merges, ingesting each page's `included`.
@@ -4791,7 +5073,12 @@ async def _fetch_every_page(
     seen: set[bytes] = set()
     declared_by: dict[bytes, bytes] = {}
     while True:
-        fetched, included, err = await _fetch_one_page(ctx, remote, remote_uri, data)
+        sent = data.get("frontier") or []
+        fetched, included, err = await _fetch_one_page(
+            ctx, remote, remote_uri, data,
+            frontier_declarer=declared_by.get(min(sent)) if sent and min(sent) in declared_by
+            else deepen_boundary,
+        )
         if err is not None:
             return {}, err
         ingest(included or {})
@@ -4920,10 +5207,51 @@ async def _handle_pull(
     # What the remote sent in this same operation is supplied (A-67 §1:
     # *"received by pull"*); the reference just written also reaches it.
     merge_params: dict[str, Any] = {"prefix": prefix, "remote_version": head}
-    for name in ("strategy", "deletion_resolution", "keep_both_fields", "keep_both_order"):
+    for name in ("strategy", "deletion_resolution", "keep_both_fields", "keep_both_order",
+                 "keep_both_order_beside"):
         if params.get(name) is not None:
             merge_params[name] = params[name]
-    return await _handle_merge(merge_params, ctx, transfer.received, as_operation="pull")
+    # FOLLOWING R-3 §13.2: where the merge has no answer across a shallow
+    # boundary, pull deepens, once per boundary, and merges again. A 409
+    # naming a version whose parents are all held (the base's rule record
+    # not held, §11.2) cannot be deepened, and is the answer.
+    deepened: set[bytes] = set()
+    while True:
+        answer = await _handle_merge(merge_params, ctx, transfer.received, as_operation="pull")
+        boundary = _shallow_version(answer)
+        missing = _unheld_parents(ctx, boundary) if boundary is not None else []
+        if not missing:
+            return answer
+        if boundary in deepened:
+            return incomplete_walk_response(IncompleteWalk(missing[0], boundary))
+        deepened.add(boundary)
+        more = await _transfer(
+            ctx, params, prefix, remote, "pull", all_pages=True,
+            deepen=(head, boundary, missing),
+        )
+        if more.error is not None:
+            return more.error
+        transfer.received |= more.received
+
+
+def _shallow_version(answer: dict[str, Any]) -> bytes | None:
+    """The `version` a `409 shallow_history` carries; ``None`` otherwise."""
+    if answer.get("status") != 409:
+        return None
+    data = (answer.get("result") or {}).get("data") or {}
+    version = data.get("version")
+    return version if data.get("code") == "shallow_history" and isinstance(version, bytes) else None
+
+
+def _unheld_parents(ctx: HandlerContext, boundary: bytes) -> list[bytes]:
+    """The boundary's parents not held as versions, smallest first."""
+    version = _get_version_entity(ctx, boundary)
+    if version is None:
+        return []
+    return sorted(
+        p for p in version.data.get("parents", [])
+        if p and _get_version_entity(ctx, p) is None
+    )
 
 
 def _remote_name_error(remote: Any, operation: str) -> dict[str, Any] | None:
@@ -4964,15 +5292,15 @@ class _Transfer:
 
 
 def _versions_to_admit(
-    ctx: HandlerContext, head: bytes, history: set[bytes],
+    ctx: HandlerContext, head: bytes | list[bytes], history: set[bytes],
 ) -> list[bytes]:
     """Every version a reference to ``head`` makes reachable that this
     prefix's history does not already hold: ``head`` and its ancestors over
     the version entries held now, breadth-first, stopping at ``history``
     (go ``versionsToAdmit``). An ancestor not held is not reachable here."""
     out: list[bytes] = []
-    seen = {head}
-    queue = [head]
+    queue = [head] if isinstance(head, bytes) else list(head)
+    seen = set(queue)
     while queue:
         cur = queue.pop(0)
         if cur in history:
@@ -4996,6 +5324,7 @@ async def _transfer(
     operation: str,
     *,
     all_pages: bool,
+    deepen: tuple[bytes, bytes, list[bytes]] | None = None,
 ) -> _Transfer:
     """The client half of `fetch`, shared by `pull` and client-mode `fetch`:
     the outbound `fetch` (every page when ``all_pages``), then `fetch-entities`
@@ -5008,7 +5337,13 @@ async def _transfer(
     fetch would make every deeper held node reachable). A transfer that ends
     with anything missing writes no reference and answers `502
     incomplete_walk` (H-14) — it used to merge a partial closure; a standing
-    chain retries on the next head notification."""
+    chain retries on the next head notification.
+
+    ``deepen`` is ``(head, boundary, unheld parents)``: FOLLOWING §13.2's
+    deepen, a `frontier` page of the boundary's unheld parents with no
+    `since`, every page read. What it newly reaches is admitted from the
+    frontier, and the remote pointer stays at the head the first page named
+    (R-8: a frontier page carries no newer version)."""
     cs = ctx.emit_pathway.content_store
     out = _Transfer()
     remote_uri = f"entity://{remote}/system/revision"
@@ -5028,7 +5363,9 @@ async def _transfer(
         return new
 
     fetch_data: dict[str, Any] = {"prefix": remote_query_prefix}
-    if params.get("since") is not None:
+    if deepen is not None:
+        fetch_data["frontier"] = deepen[2]
+    elif params.get("since") is not None:
         fetch_data["since"] = params["since"]
     elif operation == "pull":
         # ⭐ kept-version H-15 (§3k.2) `[MUST]`: a `pull` whose caller passes
@@ -5040,7 +5377,7 @@ async def _transfer(
         ))
         if isinstance(pointer, (bytes, bytearray)):
             fetch_data["since"] = bytes(pointer)
-    if params.get("depth") is not None:
+    if params.get("depth") is not None and deepen is None:
         fetch_data["depth"] = params["depth"]
     # This prefix's history as it stood before any page lands: "in the local
     # history" (§3f.4), and where the admission walk below stops.
@@ -5051,12 +5388,13 @@ async def _transfer(
         ctx, remote, remote_uri, fetch_data,
         ingest=ingest, included_out=out.included, all_pages=all_pages,
         local_versions=local_history if all_pages else frozenset(),
+        deepen_boundary=deepen[1] if deepen is not None else None,
     )
     if err is not None:
         out.error = err
         return out
     out.fetched = fetched
-    head = fetched.get("head")
+    head = deepen[0] if deepen is not None else fetched.get("head")
     if not head:
         return out
 
@@ -5149,13 +5487,16 @@ async def _transfer(
     # root held here for another principal, and the reference then made that
     # parent readable (P-25c-2). The walk follows parent links over the
     # version entries held now and stops at this prefix's own history.
-    for version_hash in _versions_to_admit(ctx, head, local_history):
+    starts = deepen[2] if deepen is not None else head
+    for version_hash in _versions_to_admit(ctx, starts, local_history):
         root = _get_version_entity(ctx, version_hash).data.get("root")
         err = await make_whole(root, version_hash)
         if err is not None:
             out.error = err
             return out
 
+    if deepen is not None:
+        return out
     # The remote-tracking reference (A-67 §13.1, the `fetch` row; §9.5's
     # table), under the handler grant, now that the whole trie is in.
     tree = ctx.emit_pathway.entity_tree

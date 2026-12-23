@@ -108,6 +108,8 @@ from entity_core.handlers.context import ExecuteResult, HandlerContext
 from entity_core.protocol.bounds import (
     BUDGET_EXHAUSTED_CODE,
     BUDGET_EXHAUSTED_MESSAGE,
+    CHAIN_DEPTH_BRAKE_CODE,
+    MAX_CHAIN_DEPTH,
     TTL_EXHAUSTED_CODE,
     TTL_EXHAUSTED_MESSAGE,
     Bounds,
@@ -115,7 +117,11 @@ from entity_core.protocol.bounds import (
 from entity_core.protocol.delivery import DeliverySpec
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-from entity_core.storage.own_code import real_pathway
+from entity_core.storage.own_code import (
+    OwnCodeWriteDeniedError,
+    own_code_pathway,
+    real_pathway,
+)
 from entity_core.storage.retention import Effect
 from entity_core.utils.ecf import Hash, is_hash_ref
 from entity_core.utils.path import invariant_signature_path, sanitize_path_segment
@@ -322,8 +328,9 @@ CONTINUATION_HANDLER_PATTERN = "system/continuation"
 # the causal-chain ceiling. Peer-local and implementation-defined (§8.4 O3 — no
 # pinned interop floor: the tested value is *global* by inheritance, so peers
 # with different maxima still terminate, the lower one governs). 64 mirrors
-# entity-core-go's DefaultMaxChainDepth for cohort parity.
-DEFAULT_MAX_CHAIN_DEPTH = 64
+# entity-core-go's DefaultMaxChainDepth for cohort parity. One ceiling: the
+# dispatch layer brakes an inbound request at the same value.
+DEFAULT_MAX_CHAIN_DEPTH = MAX_CHAIN_DEPTH
 # Internal suspension reason (spec §3.9 line: `suspend(reason="chain_depth_exceeded")`)
 # — recorded on the suspended entity so the *cause* stays attributable (depth vs. a
 # local ttl/budget bound; the §4a O1 discipline). This is NOT the outward wire code.
@@ -340,7 +347,7 @@ CHAIN_DEPTH_EXCEEDED_REASON = "chain_depth_exceeded"
 # budget_exhausted), never bounds_exceeded — those paths are unchanged here.
 # NOTE: the *capability*-delegation depth ceiling is a SEPARATE mechanism that stays
 # `chain_depth_exceeded` at 400 (capability/delegation.py → peer.py) — do not conflate.
-CHAIN_DEPTH_BRAKE_CODE = "bounds_exceeded"
+# `CHAIN_DEPTH_BRAKE_CODE` itself is the kernel's (`entity_core.protocol.bounds`).
 
 # §4a de-confound (PROPOSAL-CONTINUATION-BOUNDS-PROPAGATION Ruling 2): a continuation
 # chain seeds its TTL well ABOVE the chain_depth ceiling so DEPTH — deterministic,
@@ -1831,6 +1838,8 @@ async def _advance_forward(
                 data=new_cont_data,
             )
             ctx.emit_pathway.emit(full_uri, new_cont_entity, emit_ctx)
+            # The write ended the proof (§25.1); this advance wrote it, so it arms.
+            arm_continuation(ctx.emit_pathway, full_uri, new_cont_entity)
 
     # Chain to next step - deliver result to deliver_to, under the result
     # deliver_token minted for it (§3.6a). A cross-peer dispatch that carried
@@ -1973,6 +1982,8 @@ def _persist_join_progress(
     new_cont_entity = Entity(type=CONTINUATION_JOIN_TYPE, data=new_cont_data)
     emit_ctx = EmitContext.from_handler_grant(ctx, "advance")
     ctx.emit_pathway.emit(full_uri, new_cont_entity, emit_ctx)
+    # The write ended the proof (§25.1); this advance wrote it, so it arms.
+    arm_continuation(ctx.emit_pathway, full_uri, new_cont_entity)
 
 
 class _JoinSweepState:
@@ -2076,9 +2087,24 @@ async def _sweep_one_join(
     # own chain_id. ctx is shared with the caller, so restore it after.
     saved_chain_id = ctx.chain_id
     ctx.chain_id = ctx.chain_id or f"chain-{secrets.token_hex(8)}"
+    # ⛔ **The sweep is CONTINUATION's own code, not the request it rides**
+    # (core -C Am. 8 §14; binding-admits §23.6, arch `-11-o` §1.1): it reaps a
+    # round another caller's join let expire, so its writes and removals are
+    # judged against CONTINUATION's grant. The grant is `*` today and refuses
+    # nothing — a finding about the grant, never a reason to leave the writes
+    # unjudged; narrowing it is then a declaration (B-515). A fire-partial
+    # still dispatches under the join's own `dispatch_capability`.
+    saved_pathway = ctx.emit_pathway
+    ctx.emit_pathway = own_code_pathway(saved_pathway, CONTINUATION_HANDLER_PATTERN)
     try:
         await _reap_expired_join_round(ctx, full_uri, continuation_path, cont_data)
+    except OwnCodeWriteDeniedError as refused:
+        # Housekeeping on another caller's join: a write the grant does not
+        # cover leaves that join as it was, and the advance that paid for the
+        # sweep is still answered.
+        logger.warning("join sweep: %s", refused)
     finally:
+        ctx.emit_pathway = saved_pathway
         ctx.chain_id = saved_chain_id
 
 
@@ -2270,6 +2296,8 @@ def _age_join_after_fire(
         new_cont_data["round_started_at_ms"] = int(time.time() * 1000)
     new_cont_entity = Entity(type=CONTINUATION_JOIN_TYPE, data=new_cont_data)
     ctx.emit_pathway.emit(full_uri, new_cont_entity, emit_ctx)
+    # The write ended the proof (§25.1); this advance wrote it, so it arms.
+    arm_continuation(ctx.emit_pathway, full_uri, new_cont_entity)
     return new_cont_data
 
 
@@ -2596,6 +2624,8 @@ async def _advance_join(
         )
         emit_ctx = EmitContext.from_handler_grant(ctx, "advance")
         ctx.emit_pathway.emit(full_uri, new_cont_entity, emit_ctx)
+        # The write ended the proof (§25.1); this advance wrote it, so it arms.
+        arm_continuation(ctx.emit_pathway, full_uri, new_cont_entity)
 
         return {
             "status": 200,
@@ -3793,7 +3823,12 @@ def maybe_collect_markers(emit_pathway: Any, now_ms: int | None = None) -> int:
     retention = DEFAULT_MARKER_RETENTION_MS if configured is None else configured
     if retention == RETAIN_MARKERS_FOREVER:
         return 0
-    collected = collect_expired_markers(emit_pathway, retention, moment)
+    # Collection is CONTINUATION's own code, run off whichever bind paid for
+    # it (§23.6): its removals are judged against CONTINUATION's grant.
+    collected = collect_expired_markers(
+        own_code_pathway(emit_pathway, CONTINUATION_HANDLER_PATTERN),
+        retention, moment,
+    )
     if collected:
         logger.debug(
             "collected %d expired chain-error marker(s) (retention %dms)",
