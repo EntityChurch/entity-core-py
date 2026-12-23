@@ -69,7 +69,9 @@ from entity_handlers._chain_proof import (
     Effect,
     effect_at,
     keep_callers_chain,
+    mint_carry_under,
     release_chain_proof,
+    request_entity,
     retain_while_bound,
 )
 from entity_handlers._common import (
@@ -2806,6 +2808,40 @@ def _emit_signed_cap(
     return cap_hash
 
 
+def _controller_cap_caveats(
+    ctx: HandlerContext, link: bytes | None,
+) -> dict[str, Any] | None:
+    """The ``delegation_caveats`` a controller cap minted under a record whose
+    `minted_under` is ``link`` carries — core ``-N`` rule 4, through
+    :func:`~entity_core.capability.delegation.chain_of`: the record is the
+    stored authority, so the cap sits where a child of the caller's leaf
+    would, and carries the depth that remains. ``None`` for the peer's own
+    act (no link: it imposes none) and for a chain with no depth in force.
+
+    A chain that does not resolve, or that denies, carries
+    ``max_delegation_depth: 0`` — used and not delegated, fail closed (the
+    reading entity-core-go's ``recordCarry`` took). ``configure`` refused a
+    non-empty record under a denying chain, so only a chain lost since
+    reaches it.
+
+    ⚠ **The lifetime clamp within the chain's least ``max_delegation_ttl`` is
+    NOT applied here**, as entity-core-go's is not: §7.9 rule 4's reuse
+    compares a cap's terms, and a clamp relative to the mint time makes every
+    re-apply a new cap. Owed, and routed with the ``-N`` build.
+    """
+    if link is None:
+        return None
+    under = request_entity(ctx, bytes(link))
+    if under is None:
+        return {"max_delegation_depth": 0}
+    carry = mint_carry_under(
+        ctx, under.to_dict(include_hash=True), int(time.time() * 1000),
+    )
+    if carry.denied is not None:
+        return {"max_delegation_depth": 0}
+    return carry.caveats()
+
+
 def _issue_local_peer_to_controller_cap(
     ctx: HandlerContext,
     controller_hash: bytes,
@@ -2841,11 +2877,16 @@ def _issue_local_peer_to_controller_cap(
     granter_hash = granter_identity.compute_hash()
     tree = ctx.emit_pathway.entity_tree
     granted = _list_granted_caps(ctx.emit_pathway)
+    caveats = _controller_cap_caveats(ctx, link)
     terms: dict[str, Any] = {
         "grants": grants, "granter": granter_hash, "grantee": controller_hash,
     }
     if expires_at is not None:
         terms["expires_at"] = expires_at
+    # -N rule 4: the carried depth is a term — a cap minted before the record's
+    # chain was read this way is not "the cap already granted".
+    if caveats is not None:
+        terms["delegation_caveats"] = caveats
     # ⚠ **The same grant under the same link is the cap already granted** (go's
     # reading, offered in `-09-g` §2). Without this every repeat of one
     # configure — the startup ceremony's own act above all, which no link or
@@ -2880,6 +2921,8 @@ def _issue_local_peer_to_controller_cap(
         }
         if expires_at is not None:
             cap_data["expires_at"] = expires_at
+        if caveats is not None:
+            cap_data["delegation_caveats"] = caveats
         cap_entity = Entity(type="system/capability/token", data=cap_data)
         cap_hash = cap_entity.compute_hash()
         another_link = (
@@ -4340,6 +4383,17 @@ async def handle_configure(
     if (refused := _caller_authority_refusal(ctx, "a `configure` at a caller's request")) is not None:
         return refused
     presented = _caller_capability_data(ctx) if _at_a_callers_request(ctx) else None
+    if presented is not None and grants_raw:
+        # ⭐ **Core `-N` rule 4: a controller cap is a token this peer mints on
+        # the caller's behalf, so the record is judged as a delegation from the
+        # authority configure runs under, BEFORE scope.** A caveat of its chain
+        # that forbids a child refuses `403 capability_denied`. Empty
+        # `controller_grants` pass nothing on and are never refused (N-e). The
+        # caps minted under the record carry the depth that remains, read
+        # through its `minted_under` (:func:`_controller_cap_caveats`).
+        carry = mint_carry_under(ctx, None, int(time.time() * 1000))
+        if carry.denied is not None:
+            return _error(403, "capability_denied", f"configure: {carry.denied}")
     if presented is not None:
         bounded = mint_within_presented(
             list(grants_raw), presented["grants"], ctx.local_peer_id,

@@ -37,6 +37,7 @@ from entity_handlers._common import (
     caller_grants,
     check_caller_path_in,
 )
+from tests.source_index import cached_walk, source_ast
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = sorted((ROOT / "packages").glob("*/src/**/*.py"))
@@ -70,7 +71,7 @@ def _truthiness_operands(test: ast.AST) -> list[ast.AST]:
 
 def _calls_a_check(body: list[ast.stmt]) -> bool:
     for stmt in body:
-        for node in ast.walk(stmt):
+        for node in cached_walk(stmt):
             if isinstance(node, ast.Call):
                 fn = node.func
                 name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
@@ -99,8 +100,8 @@ def test_no_check_is_gated_on_a_capability_decoding() -> None:
     checks = helper_uses = 0
     for path in SOURCES:
         rel = path.relative_to(ROOT)
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(tree):
+        tree = source_ast(path)
+        for node in cached_walk(tree):
             if _callee(node).startswith(("check_", "_check_")):
                 checks += 1
             if _callee(node) in HELPER_NAMES:
@@ -351,7 +352,7 @@ def _reads_grants_list(node: ast.AST) -> bool:
 def _absence_tests(fn: ast.AST) -> list[int]:
     """Lines in ``fn`` that read ``.caller_capability`` for truth or ``None``."""
     lines: list[int] = []
-    for node in ast.walk(fn):
+    for node in cached_walk(fn):
         tests: list[ast.AST] = []
         if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Assert)):
             tests = _truthiness_operands(node.test)
@@ -372,7 +373,7 @@ def _absence_tests(fn: ast.AST) -> list[int]:
 
 def _functions(tree: ast.AST):
     """Every function, with its own body minus nested defs (each its own key)."""
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             body = ast.Module(body=[
                 s for s in node.body
@@ -399,13 +400,13 @@ def test_no_site_reads_an_absent_capability_as_the_peers_own_act() -> None:
         if path in _SHARED:
             continue
         rel = path.relative_to(ROOT).as_posix()
-        tree = ast.parse(path.read_text(), filename=str(path))
+        tree = source_ast(path)
         for fn, body in _functions(tree):
             functions += 1
             key = f"{rel}:{fn.name}"
-            reads_cap = any(_is_caller_cap(n) for n in ast.walk(body))
+            reads_cap = any(_is_caller_cap(n) for n in cached_walk(body))
             found = [f"line {ln}: absence test" for ln in _absence_tests(body)]
-            if reads_cap and any(_reads_grants_list(n) for n in ast.walk(body)):
+            if reads_cap and any(_reads_grants_list(n) for n in cached_walk(body)):
                 found.append(f"line {fn.lineno}: a local decode of *presented*")
             if any(tag in fn.name for tag in _LOCAL_PREDICATE_NAME):
                 found.append(f"line {fn.lineno}: a local at-a-caller's-request predicate")

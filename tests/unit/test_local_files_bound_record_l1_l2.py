@@ -24,7 +24,7 @@ from pathlib import Path
 
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-from entity_handlers.content.chunking import CHUNKING_FIXED_SIZE, build_blob, build_fastcdc
+from entity_handlers.content.chunking import CHUNKING_FIXED_SIZE, build_blob, recompute_blob
 from entity_handlers.local_files.types import TYPE_APP_FILE, TYPE_FILE
 from tests.unit.test_local_files_content_mode_admits_by_l import _cap, _supplied
 from tests.unit.test_local_files_handler import _exec, _make_env, _run
@@ -129,7 +129,7 @@ def test_unchanged_is_judged_under_the_bound_blobs_own_chunking(tmp_path):
     blob hash, and is still unchanged bytes."""
     env = _make_env(tmp_path)
     body = os.urandom(3000)
-    fixed = build_blob(body, chunk_size=1024, chunking=CHUNKING_FIXED_SIZE)
+    fixed = recompute_blob(body, chunk_size=1024, chunking=CHUNKING_FIXED_SIZE)
     store = env.pathway.content_store
     for c in fixed.chunks:
         store.put(c)
@@ -159,7 +159,7 @@ def test_a_tree_put_of_a_local_files_file_is_not_taken_to_disk(tmp_path):
     async def go():
         env = _make_env(tmp_path)
         body = b"synced from elsewhere\n"
-        built = build_fastcdc(body)
+        built = build_blob(body)
         included = _supplied(built.blob, *built.chunks)
         old = _put(env, "old.txt", built.blob_hash, len(body), cap=_cap(env),
                    included=included, record_type=TYPE_FILE)

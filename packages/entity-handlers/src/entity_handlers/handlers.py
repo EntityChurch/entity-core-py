@@ -23,6 +23,7 @@ from entity_core.types.registry import _normalize_pattern, bound_expression
 from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
+    mint_carry_under,
     release_chain_proof,
     retain_while_bound,
 )
@@ -340,6 +341,23 @@ async def _handle_register(
         return refusal
     caller_cap = _caller_capability_data(ctx)
 
+    # ⭐ **Core `-N` rule 4 (`register`'s pseudocode): the grant is judged as
+    # a delegation from the authority register runs under, BEFORE scope.** A
+    # caveat of its chain that forbids a child refuses `403
+    # capability_denied`; an empty grant scope passes nothing on and is never
+    # refused (N-e). The grant carries no `delegation_caveats` of its own: a
+    # later mint by the handler reads them through its `minted_under`
+    # (`delegation.chain_of`), and its lifetime is clamped below. `now` is
+    # the grant's `created_at` and the ttl's origin — one clock read.
+    now = int(time.time() * 1000)
+    carry = None
+    if at_a_callers_request:
+        carry = mint_carry_under(ctx, None, now)
+        if carry.denied is not None:
+            if grant_entries:
+                return _error(403, "capability_denied", f"register: {carry.denied}")
+            carry = None
+
     if grant_entries and at_a_callers_request:
         # §5.5a surface 4 (X-12): the registered handler's grant in OUR
         # frame, the presented capability in its granter's. Both-in-the-
@@ -400,6 +418,11 @@ async def _handle_register(
     writes_a_grant = at_a_callers_request or bool(grant_entries)
 
     caller_expires = caller_cap.get("expires_at") if at_a_callers_request else None
+    if not (isinstance(caller_expires, int) and not isinstance(caller_expires, bool)):
+        caller_expires = None
+    # -N rules 2 and 4: `MIN_DEFINED(presented.expires_at, now + ttl)`.
+    if carry is not None:
+        caller_expires = carry.clamp_expiry(now, caller_expires)
 
     # ⭐ **Rule 2's born-empty refusal — revision 15 ruling 5 (keystone
     # §3.3.2).**
@@ -419,9 +442,8 @@ async def _handle_register(
     # which is why this sits ahead of the first `emit`.
     if (
         at_a_callers_request
-        and isinstance(caller_expires, int)
-        and not isinstance(caller_expires, bool)
-        and caller_expires <= int(time.time() * 1000)
+        and caller_expires is not None
+        and caller_expires <= now
     ):
         return _error(
             403, "capability_expired",
@@ -436,12 +458,8 @@ async def _handle_register(
         grant_entity, signature_entity, identity_entity = (
             build_signed_handler_grant(
                 ctx.keypair, grant_entries,
-                expires_at=(
-                    caller_expires
-                    if isinstance(caller_expires, int)
-                    and not isinstance(caller_expires, bool)
-                    else None
-                ),
+                expires_at=caller_expires,
+                created_at=now,
                 # C-10, ruled: rule 3's link is `minted_under`, never §5.5's
                 # `parent`. One meaning, one name — and `delegation.py`
                 # refuses this grant if it is ever *presented*.

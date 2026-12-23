@@ -56,6 +56,7 @@ from entity_core.handlers.connect import ConnectError
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.messages import ExecuteResponse
 from tests.session_helpers import declare_over_the_wire
+from tests.source_index import source_nodes
 
 PORT = 19097
 
@@ -229,11 +230,17 @@ class TestTheSynonymIsRatchetedAtZero:
         """
         root = Path(__file__).resolve().parents[2] / "packages"
         offenders: list[str] = []
+        generic = 0
 
         for path in root.rglob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text())):
+            for node in source_nodes(path):
                 if isinstance(node, ast.Constant) and node.value == "bad_request":
                     offenders.append(f"{path.relative_to(root)}:{node.lineno}")
+                elif isinstance(node, ast.Constant) and node.value == "invalid_request":
+                    generic += 1
+
+        # The scan is live: a scanner that sees nothing finds no offender too.
+        assert generic > 0, "the scan read no `invalid_request` literal: it saw nothing"
 
         assert not offenders, (
             "`bad_request` is not a code in any spec code set — §3.3 declares "
@@ -285,7 +292,7 @@ class TestTheSynonymIsRatchetedAtZero:
         residue = sorted(
             f"{path.relative_to(root)}:{node.lineno}"
             for path in signaling
-            for node in ast.walk(ast.parse(path.read_text()))
+            for node in source_nodes(path)
             if isinstance(node, ast.Constant) and node.value == "bad_request"
         )
         assert residue == [], (

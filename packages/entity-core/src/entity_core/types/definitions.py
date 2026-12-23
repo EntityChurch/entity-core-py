@@ -4954,13 +4954,15 @@ def type_system_type_field_spec() -> Entity:
 
 
 def type_system_content_blob() -> Entity:
-    """`system/content/blob` — the chunk-list manifest (§2.1).
+    """`system/content/blob` — the chunk-list manifest (§2.1, v3.9).
 
     `total_size` is the raw byte count; `chunk_size` is the nominal target
     (exact for fixed-size, target for FastCDC); `chunking` identifies a
     complete deterministic configuration (0 = fixed-size, 1 = FastCDC/NC2,
     2..255 reserved, 256+ custom); `chunks` is the ordered list of chunk
-    entity hashes — covered by the blob's own entity hash.
+    entity hashes, and `sizes[i]` the byte length of the chunk `chunks[i]`
+    names (required: `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` R1, so a
+    reader can seek) — both covered by the blob's own entity hash.
 
     The blob carries NO semantic metadata (content type, filename, etc.) —
     those belong on the referencing entity (§5.1) or, for the public /
@@ -4977,6 +4979,7 @@ def type_system_content_blob() -> Entity:
                 "chunk_size": {"type_ref": "primitive/uint"},
                 "chunking": {"type_ref": "primitive/uint"},
                 "chunks": {"array_of": {"type_ref": "system/hash"}},
+                "sizes": {"array_of": {"type_ref": "primitive/uint"}},
             },
         },
     )

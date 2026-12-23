@@ -31,9 +31,120 @@ deleting the thing.**
 
 ---
 
+## SA-PY-169 — `DOMAIN-LOCAL-FILES`: the landed root-mapping code is not the one any peer answers, and §3.5's read would write
+
+**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go). Found building
+`local/files:get-request`.
+
+**The text.** v1.5 Appendix A names `404 root_mapping_not_found`, and the v1.6 draft's §3.5 pseudocode agrees. v1.6
+§3.5 serves a file not yet indexed by calling §4.1's `index_file`, and §4.1's index binds the path.
+
+**Why it matters.** go and py answer `no_root_mapping` at every `local/files` operation, so the landed spelling is the
+one nobody emits. And read literally, a `get-request` is a write that replaces a caller's binding at the path, the
+state CT-SCOPE's second arm probes.
+
+**What we do meanwhile.** `no_root_mapping`, as py's other four operations answer. A `get-request` indexes on a miss
+and binds nothing; go does the same.
+
+**Proposed edit.** Appendix A: one spelling, whichever the cohort's two peers adopt. §3.5: *"index the file without
+binding the path"*.
+
+## SA-PY-168 — CONTENT v3.9: §4.3's inline threshold is justified by `MIN_CHUNK_SIZE`, which C2 removes
+
+**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch). Found building C2.
+
+**The text.** C2 §3 removes `MIN_CHUNK_SIZE` from §10.1. §4.3 justifies its 64 KiB inline threshold by it
+(*"alignment with `MIN_CHUNK_SIZE` (§10.1) … the alignment is intentional"*), and the A7 history row says the same. C2's
+changes do not touch §4.3.
+
+**Why it matters.** The fold would leave a normative threshold resting on a constant that no longer exists.
+
+**What we do meanwhile.** `INLINE_THRESHOLD = 65536`, stated on its own.
+
+**Proposed edit.** §4.3 pins 64 KiB on its own terms and drops the alignment sentence.
+
+## SA-PY-167 — core `-N`: the draft says two things about a handler grant's caveats, and three mints are unsaid
+
+**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go, formalization). Found
+building `-N`. Items 2 and 4 are go's R-A1 and its controller-cap note, reached independently.
+
+**The text.** §2 item 6: the handler grant *"carries the restrictions in its `delegation_caveats`"*. §4's `register`
+and the Requirement: it *"carries none of its own"* and is bounded through `minted_under`.
+
+**Why it matters.** 1. The two sentences build different grants. 2. A handshake under a policy entry whose chain
+denies a child is reachable (an entry with `grants: []`, which `configure` admits under any caveat), and the draft
+neither refuses nor carries. 3. `register` with an empty scope under a denying chain: the pseudocode's `carried.ttl` is
+undefined when `carried` is DENY. 4. Clamping an IDENTITY controller cap's lifetime against its mint time makes every
+re-apply new bytes, which defeats §7.9 rule 4's reuse.
+
+**What we do meanwhile.** 1. §4: no caveats of its own. 2. Depth 0, ttl clamp kept (go: the same). 3. No carry (go:
+the same). 4. No ttl clamp on controller caps (go: the same); the depth is carried and compared on reuse.
+
+**Proposed edit.** §2 item 6 follows §4. State 2 and 3 in §4.4 and `register`'s text; say whether §7.9's controller
+caps are clamped.
+
+## SA-PY-166 — CONTINUATION §2.4: whose `original_author` a suspension written at `advance` names
+
+**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go, rust). Found writing
+the depth brake's suspended record, which wrote none.
+
+**The text.** §2.4: `original_author`, *"who initiated the chain"*, required.
+
+**Why it matters.** A suspension the depth brake writes during an `advance` has two candidates: the advance's author
+and the installer. Read on disk, rust writes neither `original_author` nor `suspended_at` there.
+
+**What we do meanwhile.** The propagated author, else the session's identity, else this peer's.
+
+**Proposed edit.** §2.4: name the identity for a suspension written mid-chain, and add a row.
+
+## SA-PY-165 — CONTINUATION resume R4: a `deliver_to` that cannot be minted for has two codes in the cohort
+
+**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go). Joins go's R-N4.
+
+**The text.** Resume DRAFT 1 R4: the `deliver_token` is minted from the resumer's presented capability before the
+delete; *beyond it* is `403 scope_exceeds_authority`.
+
+**Why it matters.** A `deliver_to` naming another peer's inbox cannot be minted for at all (§3.6a's premise). py
+answers `403 scope_exceeds_authority`, reading it as a mint beyond what the host may sign; go answers
+`400 missing_deliver_token`, the receiver's INBOX §2.3 code. One input, two codes.
+
+**What we do meanwhile.** `403 scope_exceeds_authority`, before the delete.
+
+**Proposed edit.** R4 names the code for *cannot mint*; py proposes `403 scope_exceeds_authority`, since the refusal is
+the minting host's, not a receiver's.
+
+## SA-PY-164 — COMPUTE road-and-memo R1: does a closure keep its road through `construct` and `field`
+
+**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go, rust). Found building R1.
+
+**The text.** R1: *"the evaluator keeps each value's road through `let` and capture"*. `compute/construct` and
+`compute/field` are not named.
+
+**Why it matters.** A closure placed in a constructed record and pulled back out with `field` runs with authority at
+py, which keeps the in-flight value, and with none at go, which strips the road in `construct`. No row reaches it.
+
+**What we do meanwhile.** The road is kept: the record holds the in-flight value.
+
+**Proposed edit.** Name `construct` as in flight (the road is kept) or as a crossing (it is dropped), and add a row.
+
+## SA-PY-163 — `-C` Amendment 6 row 64: "the dispatching handler's grant" leaves out the capability it supplied
+
+**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go). Joins go's R-A4.
+
+**The text.** Row 64's proposed §6.2 sentence: a sub-dispatch's checks run under *"the dispatching handler's grant
+(§5.2, state (b))"*. §5.2 (c): *"for which no explicit capability was supplied"*.
+
+**Why it matters.** Read literally, a deputy that narrows a sub-dispatch by supplying a capability (compute's `apply`,
+`resume`) has the narrowing widened back to its grant at the serving handler's checks.
+
+**What we do meanwhile.** The authority is the capability the dispatching handler supplied, else its grant (go: the
+same).
+
+**Proposed edit.** *"the capability the dispatching handler supplied, else its grant"*.
+
 ## SA-PY-162 — CONTINUATION §3.7: `resume`'s `deliver_to` has no authority named, and core §3.3's `202` row says it carries a result
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found conforming `resume` to §3.7.
+**Status:** **ruled 2026-12-09, built — a defect** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: `resume` mints the `deliver_token` from the resumer's presented capability before the delete; beyond it is `403 scope_exceeds_authority` (CONTINUATION resume DRAFT 1 R4). The mint moved before the delete here. What a `deliver_to` that cannot be minted for answers is SA-PY-165.
 
 **The text.** §3.7: `if params.deliver_to != null: execute.deliver_to = params.deliver_to`. §2.6 gives
 `resume-request` a `deliver_to` and no `deliver_token`. Core §3.2: a delivered result is sent *"instead of returning an
@@ -52,7 +163,7 @@ go does the same. The resumer gets `202` with no result, as py's ingress answers
 
 ## SA-PY-161 — CONTINUATION §3.7: `merge(execute.params, params.resolution)` is not defined
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found conforming `resume` to §3.7.
+**Status:** **ruled 2026-12-09** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: §2.1's Merge mode, the resolution's keys winning; a non-map is `400 invalid_params` (CONTINUATION resume DRAFT 1 R3). py already did this.
 
 **The text.** §3.7 calls `merge`; the extension defines only §2.1's `shallow_merge`, which drops a non-map and binds a
 marker.
@@ -68,7 +179,7 @@ read as `{}`, and a non-map on either side `400 invalid_params`, refused before 
 
 ## SA-PY-160 — CONTINUATION §3.7: `peer_defaults` against a partial `bounds`, and whether the resumed dispatch keeps `chain_id`
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found building G-09e-9.
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: absent `bounds` members take the defaults member by member; `chain_id` is the suspended record's (CONTINUATION resume DRAFT 1 R2). py has a `budget` default, so an absent budget takes it.
 
 **The text.** §3.7: `bounds: root_chain_depth_0(params.bounds or peer_defaults)`. §3.9: *"`chain_id` stays stable"*.
 
@@ -84,7 +195,7 @@ starts a new chain at one reading and continues `suspended.data.chain_id` at the
 
 ## SA-PY-159 — core `-M` M1: the "grant whose token covers nothing" is not what any of py's three sites does
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Found building `-M` M1.
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: M1 decides `renew`, `200` with a grant whose token covers nothing; at the dialing end the per-source limb's source is the session's peer (`-M` Amendment 1 §9.4). Both moved here.
 
 **The text.** `-M` §4 (M1): *"A peer whose floor and policy give the other end nothing returns a grant whose token
 covers nothing, as its `authenticate` would."* §4.10(h) bounds `renew` per source.
@@ -102,7 +213,7 @@ is sent and `renew` answers `403`*), and §4.10(h): *"at the dialing end, the so
 
 ## SA-PY-158 — core `-M` M3: descent is a MAY, and two validators that descend disagree on `valid`
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Found building `-M` M3 (go's G-09d2-3).
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: descent is `[MUST]`; an unresolved nested type is `valid: false`, `field` the top-level member; `field ""` where no member failed; a narrowing's `field` is `fields` (`-M` Amendment 1 §9.5). py reads *bounded by §15.3* as fail-closed past 64, as go does.
 
 **The text.** `ENTITY-NATIVE-TYPE-SYSTEM` §7.3: *"Implementations MAY recursively validate nested objects against their
 declared types."* Core §3.10: a structural violation is *"a member not of its declared type"*; *"Two validators agree
@@ -132,7 +243,7 @@ failed (`data`).
 
 ## SA-PY-157 — core `-L` L1: §4.7 step 1a, the order PARAMS-FMT-2 tests, and which formats a peer "runs"
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Found building `-L` L1.
+**Status:** **ruled 2026-12-09** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: steps 1 and 1a inherit L1's code, and *a format the peer runs* is its own set (`-L` Amendment 1 §9.2, folded at 0.8.4.14). py already did both; the connect and renew path rows are in `tests/unit/test_l1_a_params_the_peer_cannot_hash.py`.
 
 **The text.** `-L` amends §5.2 member types. §4.7 step 1a answers `400 invalid_request` for *"a member that does not
 have its declared type"* and calls itself *"§5.2's first step, here too"*. PARAMS-FMT-2's input is a non-text `uri`.
@@ -151,7 +262,7 @@ unsupported_content_hash_format` (§5.2)"*. (b) Add PARAMS-FMT-3 with `resource.
 
 ## SA-PY-156 — COMPUTE §4.2: a `store` that dispatches `system/tree:put` is both clauses of `created_by_evaluation`
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found building G-09e-2.
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: the `store` clause governs (COMPUTE road-and-memo DRAFT 1 R3). `store` now records the hash `tree:put` returned, on either write road.
 
 **The text.** 3.41 §4.2: `created_by_evaluation` holds for *"a value a `store` it ran wrote"*, and not for *"an entity
 a handler it dispatched wrote"*. SA-10: a `store` is dispatched as `system/tree:put`.
@@ -166,7 +277,7 @@ only compute types, and a frame without authority can put nothing), so no row se
 
 ## SA-PY-155 — COMPUTE 3.41 CX-11 contradicts CX-8: the first body it must resolve is the tree-read lambda's own
 
-**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Answers go's G-09d2-1. **The one that matters.**
+**Status:** **ruled 2026-12-09** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: CX-11 expects `not_found`; the refused hash is `P`'s body (COMPUTE road-and-memo DRAFT 1 R3). Nothing moved here: py already answered it, including go's `literal(42)` discriminator arm.
 
 **The text.** CX-11: `let s = literal(42) in let f = lambda() s in apply(fn: lookup/tree(P), args: {g: f})`; `P`
 holds `lambda(g) apply(fn: g, args: {})`; expected `42`. CX-8: `apply(fn: lookup/tree(P), args: {})`, `P` holding a
@@ -192,7 +303,7 @@ can apply it only if that code's own structure resolves, which tree-read code's 
 
 ## SA-PY-154 — §6.2's path check at `revoke` and `configure`: is the peer's own act "a null caller capability"?
 
-**Status:** open, **routed 2026-12-09** in py's `-09-a` §3 item 1 (to go and arch). Found answering go's G-09b-6 (`e20493eb`, `HandlerContext.CheckActPath`).
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-f-entity-core-go-entity-core-formalization-EVERY-READING-IS-RULED-FOUR-SECURITY-FIXES-ARE-DRAFTED-FOR-BUILD-AND-THE-NEXT-CUT-IS-L-AND-M` §2: the peer's own `revoke` passes the path check (`-C` Amendment 6 row 63). Built with row 63's control (`tests/integration/test_c_am6_rows_63_64_a_sub_dispatch_runs_under_its_own_authority.py`).
 
 **The text.** §6.2 *"`revoke` and `configure` are authorized on the path they write `[MUST]`"*: *"A null caller
 capability is no authority here, as at §5.2: the peer's own withdrawal is a peer-level write (§6.8) or a dispatch
@@ -236,6 +347,8 @@ hashes), and `minted_under` in pass 1 with the type test (it is a test of what a
 is fine if it is stated; the gap is that a second implementation building K2 from the list has no place to put them.
 
 ## SA-PY-152 — post-0.8.4 `-I`: what a marked `maintain-peer` with no open session does is not said, and two readings fit
+
+**Moot since core 0.8.4.15:** arch `ROUTING-2026-12-09-l-entity-core-go-entity-core-keystone-OPEN-CONNECTION-ONLY-LEAVES-THE-CORE-AT-0-8-4-15-B-479-IS-WITHDRAWN-STOP-BUILDING-IT` removed `-I` and NETWORK §10.4. py keeps the mode as its own; the ruling below describes what it does.
 
 **Status:** ✅ **RULED** by arch `ROUTING-2026-12-08-n-entity-core-go-entity-core-keystone-entity-core-formalization-CORE-0-8-4-12-FOLDS-I-A-FAILED-MARKED-SEND-IS-CONNECTION-BROKEN-NOT-503-AND-INSTALL-ADMITS-WHAT-THE-ALLOWANCE-ALLOWS`
 §3, folded at `EXTENSION-NETWORK` 1.25 §10.4: **reading (a), with py's behaviour and not py's wording.** With

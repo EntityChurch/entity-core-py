@@ -33,11 +33,12 @@ from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_handlers.content import (
     CONTENT_HANDLER_PATTERN,
+    CHUNKING_FIXED_SIZE,
     ClosureError,
-    build_fixed_size,
     content_handler,
     ensure_closure,
     persist,
+    recompute_blob,
     reassemble_content,
 )
 
@@ -136,8 +137,9 @@ class _ServerDispatcher:
 
 
 def _build_blob(payload: bytes, *, chunk_size: int = 1024):
-    """Returns ``BlobBuildResult`` — pass to ``persist(result, store)``."""
-    return build_fixed_size(payload, chunk_size=chunk_size)
+    """Returns ``BlobBuildResult`` — pass to ``persist(result, store)``. A
+    small multi-chunk fixture, so a recompute at a declared fixed-size pair."""
+    return recompute_blob(payload, chunking=CHUNKING_FIXED_SIZE, chunk_size=chunk_size)
 
 
 def _put_entity(store: ContentStore, type_: str, data) -> bytes:
@@ -179,12 +181,12 @@ class TestEnsureClosureHappy:
         assert reassembled == payload
 
     def test_small_content_lands_in_one_dispatch(self):
-        """§4.3 inline-include: a ≤ MIN_CHUNK_SIZE blob arrives with chunks
+        """§4.3 inline-include: a ≤ INLINE_THRESHOLD blob arrives with chunks
         inline on the FIRST dispatch — EnsureClosure should detect that the
         chunks are already local after the blob-fetch step and skip the
         chunk-drain dispatch entirely."""
         server_store = ContentStore()
-        payload = b"hello world\n" * 8  # ~96 bytes, well under MIN_CHUNK_SIZE
+        payload = b"hello world\n" * 8  # ~96 bytes, well under INLINE_THRESHOLD
         result = _build_blob(payload, chunk_size=1024)
         blob_hash = persist(result, server_store)
 

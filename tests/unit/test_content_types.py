@@ -55,12 +55,14 @@ class TestContentTypeRegistrations:
     def test_blob_field_shape(self):
         blob = _types_by_name()["system/content/blob"]
         fields = blob.data["fields"]
-        assert set(fields) == {"total_size", "chunk_size", "chunking", "chunks"}
+        assert set(fields) == {"total_size", "chunk_size", "chunking", "chunks", "sizes"}
         assert fields["total_size"] == {"type_ref": "primitive/uint"}
         assert fields["chunk_size"] == {"type_ref": "primitive/uint"}
         assert fields["chunking"] == {"type_ref": "primitive/uint"}
         # §2.8: array_of system/hash is flat
         assert fields["chunks"] == {"array_of": {"type_ref": "system/hash"}}
+        # v3.9 R1: required, so a reader can seek.
+        assert fields["sizes"] == {"array_of": {"type_ref": "primitive/uint"}}
 
     def test_chunk_field_shape(self):
         chunk = _types_by_name()["system/content/chunk"]
@@ -138,10 +140,11 @@ class TestContentEntityWireShape:
         blob = Entity(
             type="system/content/blob",
             data={
-                "total_size": 8388608,
-                "chunk_size": 4194304,
+                "total_size": 2097152,
+                "chunk_size": 1048576,
                 "chunking": 1,
                 "chunks": [h1, h2],
+                "sizes": [1048576, 1048576],
             },
         )
         decoded = cbor2.loads(ecf_encode({"type": blob.type, "data": blob.data}))

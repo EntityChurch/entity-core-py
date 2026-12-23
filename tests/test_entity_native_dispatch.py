@@ -528,10 +528,15 @@ class TestContextPropagation:
         assert result["status"] == 200, result
 
         # The sub-dispatch's authorization uses the handler grant (default),
-        # but the propagated caller_capability + author come from the
-        # external request — not from the entity-native handler.
+        # and the author comes from the external request — not from the
+        # entity-native handler.
         assert captured["dispatch_capability"] == handler_grant
-        assert captured["caller_capability"] == external_caller_cap
+        # ⛔ core -C Amendment 6 row 64: compute no longer names a propagated
+        # capability. It passed `ctx.caller_capability`, which at a nested
+        # compute is compute's own AUTHORITY, not the initiator; the
+        # dispatcher's own seed carries the initiator, for attribution only
+        # (`test_c_am6_rows_63_64_a_sub_dispatch_runs_under_its_own_authority`).
+        assert captured["caller_capability"] is None
         assert captured["author_peer_id"] == external_author
         assert captured["author_identity_hash"] == external_author_hash
 
@@ -539,8 +544,9 @@ class TestContextPropagation:
     async def test_compute_apply_capability_field_overrides_dispatch_cap(self, setup):
         """When compute/apply has `capability` and `resource`, the dispatch
         uses the provided cap (after the full-resolution dual-check) and
-        forwards the resolved resource targets. caller_capability + author
-        propagate unchanged.
+        forwards the resolved resource targets. The author propagates
+        unchanged; the provided cap is the sub-dispatch's authority (core -C
+        Amendment 6 row 64).
 
         Per PROPOSAL-COMPUTE-APPLY-RESOURCE-CEILING (F1/F2/F4/F5):
         capability MUST be paired with resource; both ctx.capability (handler
@@ -608,10 +614,10 @@ class TestContextPropagation:
         assert captured["dispatch_capability"] == provided
         # F4 — the resolved resource is propagated to the dispatched EXECUTE.
         assert captured["resource_targets"] == ["app/data/x"]
-        # Caller capability and author propagate from the outer call —
-        # the wrapper builds scope_bindings from ctx, and the propagated
-        # caller_capability is the same value that's now in dispatch_capability.
-        assert captured["caller_capability"] == provided
+        # The author propagates from the outer call; the caller capability is
+        # the dispatcher's to propagate (attribution only, core -C Am. 6 row
+        # 64), and the sub-dispatch's authority is `provided`, above.
+        assert captured["caller_capability"] is None
         assert captured["author_peer_id"] == "external-peer"
 
 

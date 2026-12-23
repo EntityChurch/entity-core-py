@@ -41,14 +41,15 @@ _BYTES_MODE_MAX_SIZE: int = MAX_MESSAGE_SIZE
 
 from entity_handlers._common import error_response, resource_target
 from entity_handlers.content.chunking import (
+    CHUNK_SIZE,
     CHUNK_TYPE,
     CHUNKING_FASTCDC_NC2,
-    DEFAULT_CHUNK_SIZE,
-    MIN_CHUNK_SIZE,
+    INLINE_THRESHOLD,
+    blob_defect,
     build_blob,
     build_blob_streaming,
-    build_fastcdc,
     reassemble_content,
+    recompute_blob,
 )
 from entity_handlers.local_files.config import (
     RootMapping,
@@ -404,15 +405,13 @@ def _admit_by_hash(ctx: HandlerContext, h: Hash) -> Entity | None:
 def _chunk_and_persist(
     raw_bytes: bytes, ctx: HandlerContext
 ) -> tuple[Hash, Entity, list[Entity]]:
-    """Run FastCDC over ``raw_bytes``, persist blob + chunks via the
+    """Make ``raw_bytes``' canonical blob, persist blob + chunks via the
     content store, and return (blob_hash, blob_entity, chunk_entities).
 
-    The chunker reuse is the load-bearing v1.2 property: same bytes
-    through any handler produces structurally-identical chunks +
-    blob hash (CONTENT v3.5 §1.1 promised it; v1.2 is the first
-    deployed surface that exercises it).
+    The one producer (CONTENT v3.9 §1.3): the same bytes through any
+    handler are the same blob and the same chunks.
     """
-    result = build_fastcdc(raw_bytes, DEFAULT_CHUNK_SIZE)
+    result = build_blob(raw_bytes)
     store = ctx.emit_pathway.content_store
     for chunk in result.chunks:
         store.put(chunk)
@@ -431,7 +430,7 @@ def _build_included(
 
     CONTENT v3.5 §5.2 / v1.2 §10.1 MUST: the blob entity is always
     included. CONTENT v3.5 §4.3 / v1.2 §10.1 MUST: chunks are also
-    included iff ``blob.total_size <= MIN_CHUNK_SIZE`` (64 KiB).
+    included iff ``blob.total_size <= INLINE_THRESHOLD`` (64 KiB).
 
     When ``chunks`` is None (the dedup-write branch, where we don't
     have the freshly-built chunks in scope), the small-blob branch
@@ -443,7 +442,7 @@ def _build_included(
     """
     included: dict[bytes, dict[str, Any]] = {blob_hash: blob.to_dict()}
     total_size = int(blob.data.get("total_size", 0))
-    if total_size > MIN_CHUNK_SIZE:
+    if total_size > INLINE_THRESHOLD:
         return included
 
     if chunks is not None:
@@ -526,10 +525,10 @@ def _unchanged_bytes(
         return False
     chunk_size = blob.data.get("chunk_size")
     chunking = blob.data.get("chunking")
-    if chunk_size == DEFAULT_CHUNK_SIZE and chunking in (None, CHUNKING_FASTCDC_NC2):
+    if chunk_size == CHUNK_SIZE and chunking == CHUNKING_FASTCDC_NC2:
         return False
     try:
-        rebuilt = build_blob(raw_bytes, chunk_size=chunk_size, chunking=chunking)
+        rebuilt = recompute_blob(raw_bytes, chunk_size=chunk_size, chunking=chunking)
     except (ValueError, TypeError):
         return False
     return bytes(rebuilt.blob_hash) == bytes(content)
@@ -621,7 +620,7 @@ async def handle_read(
         try:
             block_iter = _open_read_nofollow_streaming(fs_path)
             blob, blob_hash, _ = build_blob_streaming(
-                block_iter, ctx.emit_pathway.content_store, DEFAULT_CHUNK_SIZE
+                block_iter, ctx.emit_pathway.content_store
             )
         except OSError as exc:
             if getattr(exc, "errno", None) == 40:  # ELOOP
@@ -633,7 +632,7 @@ async def handle_read(
             return error_response(500, "io_error", f"read: {exc}")
         # Streaming ingest doesn't keep the chunk entity list around —
         # we pass None to _build_included; it'll enumerate from the
-        # blob (which only matters when total_size ≤ MIN_CHUNK_SIZE,
+        # blob (which only matters when total_size ≤ INLINE_THRESHOLD,
         # i.e. small files; ≥64 MiB files are far above that boundary).
         chunks = None
         raw_bytes: bytes | None = None
@@ -657,7 +656,7 @@ async def handle_read(
     # race (file modified within the same nanosecond window we cache).
     ext.stat_cache.store(
         fs_path, stat, blob_hash,
-        chunking=CHUNKING_FASTCDC_NC2, chunk_size=DEFAULT_CHUNK_SIZE,
+        chunking=CHUNKING_FASTCDC_NC2, chunk_size=CHUNK_SIZE,
     )
 
     # v1.3 §10.2 L8: NFC-normalize the relative_path before binding
@@ -771,7 +770,10 @@ async def handle_write(
 
     raw_bytes_in = params.get("bytes")
     content_ref = params.get("content")
-    has_bytes = isinstance(raw_bytes_in, (bytes, bytearray)) and len(raw_bytes_in) > 0
+    # §4.3: presence, not non-emptiness. A zero-byte write is an empty file,
+    # and its blob is the one with no chunks (CONTENT v3.9 OC4); `len > 0`
+    # refused it as `missing_input` (the v1.2 pseudocode's 3-of-3 bug).
+    has_bytes = isinstance(raw_bytes_in, (bytes, bytearray))
     has_content = isinstance(content_ref, (bytes, bytearray)) and len(content_ref) > 0
 
     # v1.2 §3.2 input-mode invariant: exactly one of bytes / content.
@@ -828,9 +830,17 @@ async def handle_write(
             blob_entity.data.get("chunks"), list,
         ):
             return error_response(400, "invalid_params", "`content` does not name a blob")
+        # CONTENT v3.9 R1: a malformed blob is never reassembled — no
+        # `sizes`, a size missing or zero, a wrong sum. Refused before
+        # anything persists or lands (CT-SIZES).
+        defect = blob_defect(blob_entity.data)
+        if defect is not None:
+            return error_response(
+                400, "invalid_params", f"the blob is malformed (CONTENT §2.1): {defect}"
+            )
         admitted = ContentStore()
         admitted.put(blob_entity)
-        for chunk_hash in blob_entity.data["chunks"]:
+        for chunk_hash, size in zip(blob_entity.data["chunks"], blob_entity.data["sizes"], strict=True):
             chunk = _admit_by_hash(ctx, bytes(chunk_hash)) if isinstance(chunk_hash, bytes) else None
             if chunk is None:
                 return error_response(
@@ -838,6 +848,13 @@ async def handle_write(
                 )
             if chunk.type != CHUNK_TYPE:
                 return error_response(400, "invalid_params", "the blob lists a non-chunk")
+            payload = chunk.data.get("payload")
+            if not isinstance(payload, (bytes, bytearray)) or len(payload) != size:
+                # R1: every chunk is the length `sizes` names.
+                return error_response(
+                    400, "invalid_params",
+                    "a chunk is not the length the blob's `sizes` names (CONTENT §2.1)",
+                )
             admitted.put(chunk)
         try:
             raw_bytes = reassemble_content(blob_hash, admitted)

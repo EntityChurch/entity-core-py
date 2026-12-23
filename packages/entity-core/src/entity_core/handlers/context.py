@@ -152,8 +152,9 @@ class ExecuteResult:
 # chain_id, resource_targets.
 # Optional keyword args (V7 §6.8 propagation, opt-in): propagated_caller_capability,
 # propagated_author_peer_id, propagated_author_identity_hash. When provided, the
-# child handler's context will reflect these values instead of defaulting to the
-# calling handler's grant/peer identity.
+# child handler's context ATTRIBUTES to these values instead of the calling
+# handler's grant/peer identity. The propagated capability is never the child's
+# authority (core -C Amendment 6 row 64): that is the positional capability.
 ExecuteDispatcher = Callable[..., Awaitable[ExecuteResult]]
 
 
@@ -239,9 +240,20 @@ class HandlerContext:
         local_peer_id: This peer's ID.
         remote_peer_id: The requesting peer's ID.
         handler_grant: The handler's own capability grant (for internal operations).
-        caller_capability: The caller's capability. The handler-level path
-            check it feeds is NOT optional and NOT secondary — §6.7 (0.8.2.20);
-            see :meth:`check_caller_permission`.
+        caller_capability: The authority every check this dispatch runs is
+            judged under: at a wire or SDK entry, the caller's verified
+            capability (§5.2 state (a)); at an in-process sub-dispatch, the
+            sub-dispatch's authority (§5.2 state (b): the explicit capability
+            the dispatching handler supplied, else its own grant) — **never
+            the capability propagated from further up the chain** (core -C
+            Amendment 6 row 64). Empty only on the peer's own act or at no
+            authority. The handler-level path check it feeds is NOT optional
+            and NOT secondary — §6.7 (0.8.2.20); see
+            :meth:`check_caller_permission`.
+        propagated_caller_capability_hash: The chain initiator's capability,
+            at a sub-dispatch, for ATTRIBUTION only (§6.8 *Context
+            propagation*: history's ``caller_capability``). It authorizes
+            nothing; read it through :attr:`attribution_capability_hash`.
         emit_pathway: Storage access for the tree handler.
         bounds: Resource bounds for this request.
         chain_id: Request chain identifier for tracing.
@@ -336,6 +348,16 @@ class HandlerContext:
     # Empty when the EXECUTE carried no included entities.
     included: dict[bytes, dict[str, Any]] = field(default_factory=dict)
     caller_capability_hash: bytes | None = None
+    #: ⛔ **Attribution only — core -C Amendment 6 row 64.** The hash of the
+    #: chain initiator's capability, set at an in-process sub-dispatch, where
+    #: ``caller_capability`` is the sub-dispatch's authority instead. §6.8:
+    #: *"The propagated `caller_capability` exists for exactly two purposes"*
+    #: — the deputy's own row-1 check of ITS verified caller (which is that
+    #: deputy's ``caller_capability``, not this) and history attribution
+    #: (this). ``None`` at an entry, where ``caller_capability`` is the
+    #: initiator. A reader outside the allowlist fails
+    #: ``tests/unit/test_row64_no_check_reads_the_propagated_capability.py``.
+    propagated_caller_capability_hash: bytes | None = None
     # V7 §PR-8: the granter frame for the caller capability's *own* resource
     # patterns — the granter's peer_id, resolved once at dispatch. Used by
     # check_caller_permission (and compute path checks) so the handler-level
@@ -535,9 +557,12 @@ class HandlerContext:
         evaluator's authorizing capability.
 
         The propagated_* kwargs implement V7 §6.8 context propagation —
-        when set, the child handler sees the original external caller's
-        capability and identity instead of defaulting to the calling
-        handler's grant / local peer.
+        when set, the child handler's writes are attributed to the original
+        external caller's capability and identity instead of the calling
+        handler's grant / local peer. ⛔ **Attribution only** (core -C
+        Amendment 6 row 64): every check the child runs is judged under
+        ``capability_data`` (else this handler's grant), never under
+        ``propagated_caller_capability``.
 
         Args:
             uri: Target URI.
@@ -546,8 +571,8 @@ class HandlerContext:
             capability_data: The capability entity data to use for authorization.
             resource_targets: Resource paths for the target handler.
             propagated_caller_capability: Original caller's capability for
-                history attribution (V7 §6.8). Defaults to caller's grant
-                when None.
+                history attribution (V7 §6.8), never authority (row 64).
+                Defaults to this context's chain initiator when None.
             propagated_author_peer_id: Original caller's peer ID. Defaults to
                 local peer when None.
             propagated_author_identity_hash: Original caller's identity hash.
@@ -774,6 +799,17 @@ class HandlerContext:
             # post-0.8.4 -I I1: a delivery this handler makes is its sub-request.
             **self._open_connection_only_kwarg(False),
         )
+
+    @property
+    def attribution_capability_hash(self) -> bytes | None:
+        """The chain initiator's capability hash, for attribution only (§6.8
+        *Context propagation*; history's ``caller_capability``): the
+        propagated one at a sub-dispatch, ``caller_capability_hash`` at an
+        entry. **It authorizes nothing** (core -C Amendment 6 row 64; go
+        ``HandlerContext.AttributionCapability``)."""
+        if self.propagated_caller_capability_hash is not None:
+            return self.propagated_caller_capability_hash
+        return self.caller_capability_hash
 
     def peer_own_act(self) -> bool:
         """See the module-level :func:`peer_own_act`."""

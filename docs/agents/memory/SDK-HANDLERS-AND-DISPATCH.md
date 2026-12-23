@@ -10,6 +10,22 @@
 
 ---
 
+- ⛔ **A REFUSAL THAT RUNS AFTER THE DELETE SPENDS. IN A CONSUMING OPERATION, EVERY STEP THAT CAN FAIL RUNS BEFORE IT.**
+  *2026-12-09, CONTINUATION resume R1/R4. Enforcement point:
+  `tests/integration/test_continuation_resume_is_judged_before_it_consumes.py`.* `resume`'s bound ran before the
+  delete; the mint it protected ran after, so a token that could not be minted still consumed the entry, and the
+  resumer was told `202`. The test is not *is the refusal early* but *can anything after the delete fail*. A second
+  shape found the same round: types no specification defines (`resume-result`, `abandon-result`, `advance-result`)
+  recurred three times before a gate existed; it is now one, in
+  `test_continuation_answers_and_suspensions_are_typed_as_the_spec_types_them.py`.
+
+- ⚠ **AN OPERATION THE MANIFEST DOES NOT DECLARE COSTS THE WHOLE GRANT ENTRY THAT NAMES IT.**
+  *2026-12-09, `local/files:get-request`. Enforcement point: the manifest row in
+  `tests/unit/test_local_files_get_request.py`.* The advertised served-scope filter drops any grant entry naming an
+  undeclared operation, so with `get-request` routed but undeclared even `local/files:write` answered `403`. A test
+  using `handlers: ["*"]` passes regardless; use a narrow grant. A connecting peer receives `with_default_grants` only
+  under `debug_mode(True)` or an admin identity.
+
 - ⭐⭐ **A WRITER THAT IS NOT A HANDLER MUST STATE ITS EMIT CONTEXT. A SHIM STANDING IN FOR A `HandlerContext` RAISED,
   AND THE FIRST FIX FED ON ITS OWN OUTPUT.**
   *2026-11-24, SUBSCRIPTION §4.7. Enforcement point: `tests/integration/test_subscription_lost_markers_4_7.py`

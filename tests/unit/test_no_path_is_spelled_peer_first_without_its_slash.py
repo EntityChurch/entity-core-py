@@ -23,6 +23,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.source_index import cached_walk, source_ast
+
 _PACKAGES = Path(__file__).resolve().parents[2] / "packages"
 _NAMES = ("peer", "signer", "granter")
 
@@ -53,11 +55,11 @@ def _sites() -> set[tuple[str, str, int]]:
     found: set[tuple[str, str, int]] = set()
     for path in sorted(_PACKAGES.rglob("*.py")):
         rel = str(path.relative_to(_PACKAGES))
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for func in ast.walk(tree):
+        tree = source_ast(path)
+        for func in cached_walk(tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            for node in ast.walk(func):
+            for node in cached_walk(func):
                 if not isinstance(node, ast.JoinedStr) or len(node.values) < 2:
                     continue
                 head, nxt = node.values[0], node.values[1]

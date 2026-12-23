@@ -55,8 +55,13 @@ def build_signed_handler_grant(
     expires_at: int | None = None,
     not_before: int | None = None,
     minted_under: bytes | None = None,
+    created_at: int | None = None,
 ) -> tuple[Entity, Entity, Entity]:
     """Build (grant_entity, signature_entity, identity_entity) for a handler.
+
+    ``created_at`` is the mint time; ``None`` reads the wall clock. A caller
+    that bounds ``expires_at`` relative to the mint (core ``-N`` rule 4's ttl
+    clamp) passes the instant it bounded on, so the two are one clock read.
 
     Per spec-gap §S1, sets granter = grantee = identity hash, populates
     `created_at`, and produces a separate `system/signature` entity over
@@ -98,7 +103,7 @@ def build_signed_handler_grant(
         "grants": grants,
         "granter": identity_hash,
         "grantee": identity_hash,
-        "created_at": int(time.time() * 1000),
+        "created_at": int(time.time() * 1000) if created_at is None else created_at,
     }
     if expires_at is not None:
         grant_data["expires_at"] = expires_at

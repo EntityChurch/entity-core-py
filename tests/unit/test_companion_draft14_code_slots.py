@@ -47,6 +47,8 @@ from __future__ import annotations
 import ast
 import pathlib
 
+from tests.source_index import cached_walk, source_ast
+
 HANDLERS = (
     pathlib.Path(__file__).resolve().parents[2]
     / "packages" / "entity-handlers" / "src" / "entity_handlers"
@@ -159,10 +161,10 @@ def _emissions(module: str) -> list[tuple[int, str, int]]:
     scan that read only helper calls missed the two most-dispatched refusals in
     the peer, which were hand-rolled dict literals.
     """
-    tree = ast.parse((HANDLERS / f"{module}.py").read_text())
+    tree = source_ast(HANDLERS / f"{module}.py")
     out: list[tuple[int, str, int]] = []
 
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         # Shape 1: `_error(<status>, "<code>", …)`.
         if isinstance(node, ast.Call):
             name = node.func.id if isinstance(node.func, ast.Name) else (

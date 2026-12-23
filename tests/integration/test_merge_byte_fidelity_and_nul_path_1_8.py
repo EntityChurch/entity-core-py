@@ -406,7 +406,11 @@ async def test_the_refusal_is_unnamed_so_a_conformant_caller_waits(
                 ),
                 # Short on purpose: this asserts a wait, so a generous value
                 # would make the row cost the suite real seconds for nothing.
-                timeout=3.0,
+                # 1 s is still far above the loopback refusal it must discard; too
+                # short shows as a RED (discarded_responses == 0), never a
+                # false green, and a caller that surfaced the refusal fails
+                # at once whatever the bound.
+                timeout=1.0,
             )
         assert conn.discarded_responses >= 1, (
             "the caller timed out with NOTHING discarded, which is a different "

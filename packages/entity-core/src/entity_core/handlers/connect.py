@@ -737,6 +737,7 @@ def _handshake_token_is_reusable(
     now_ms: int,
     hash_is_revoked: Callable[[bytes], bool] | None,
     expires_in_ms: int | None,
+    delegation_caveats: dict[str, Any] | None,
 ) -> bool:
     """R3a's reuse, with revision 9's three guards (go's R9-3) and rev 10's.
 
@@ -757,8 +758,18 @@ def _handshake_token_is_reusable(
     aged out, and *"no `expires_at`"* and *"24 hours"* are not
     interchangeable answers to a probe that reads the token. go reported the
     same guard from its own build.
+
+    ``delegation_caveats`` is what a mint would carry now (core ``-N``, §4.4),
+    and **not defaulted either**: a token whose carry differs is never handed
+    back, or a changed carry — an entry re-configured under a narrower chain
+    — would not take effect until the old token aged out (entity-core-go's
+    lesson from its own ``-N`` build).
     """
     data = capability.data or {}
+    # Guard 4 (-N): the carry the token holds must be the one policy gives
+    # now. An absent field and `None` are one answer: no caveats.
+    if data.get("delegation_caveats") != delegation_caveats:
+        return False
     created_at = data.get("created_at")
     expires_at = data.get("expires_at")
     has_expiry = isinstance(expires_at, int) and not isinstance(expires_at, bool)
@@ -826,6 +837,7 @@ def _mint_unrevoked(
     now_ms: int,
     hash_is_revoked: Callable[[bytes], bool] | None,
     attempts: int = 8,
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> tuple[_Entity, _Entity, _Entity]:
     """Mint a connection capability whose hash is not already revoked.
 
@@ -846,6 +858,7 @@ def _mint_unrevoked(
             expires_in_ms=expires_in_ms,
             algorithm=algorithm,
             now_ms=created,
+            delegation_caveats=delegation_caveats,
         )
         if hash_is_revoked is None or not hash_is_revoked(triple[0].compute_hash()):
             return triple
@@ -874,6 +887,7 @@ def handle_connect_authenticate(
     hash_is_revoked: Callable[[bytes], bool] | None = None,
     holds_issuance_record: Callable[[bytes], bool],
     record_issuance: Callable[[_Entity], Any],
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> tuple[ConnectState, ExecuteResponse, Envelope, tuple[_Entity, _Entity, _Entity], bool]:
     """Handle a connect authenticate from the remote peer (responder side).
 
@@ -1423,6 +1437,7 @@ def handle_connect_authenticate(
         and holds_issuance_record(held_capability[0].compute_hash())
         and _handshake_token_is_reusable(
             held_capability[0], now_for_mint, hash_is_revoked, expires_in_ms,
+            delegation_caveats,
         )
     ):
         capability_entity, granter_identity, cap_signature = held_capability
@@ -1435,6 +1450,7 @@ def handle_connect_authenticate(
             algorithm=active_format,
             now_ms=now_for_mint,
             hash_is_revoked=hash_is_revoked,
+            delegation_caveats=delegation_caveats,
         )
         _record_or_fail(record_issuance, capability_entity)
         minted_fresh = True
@@ -1497,6 +1513,7 @@ def handle_connect_renew(
     hash_is_revoked: Callable[[bytes], bool] | None = None,
     record_issuance: Callable[[_Entity], Any],
     held: tuple[_Entity, _Entity, _Entity] | None = None,
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> tuple[ExecuteResponse, list[dict[str, Any]], _Entity]:
     """S-6 — `connect:renew` on an established session `[MUST]`.
 
@@ -1557,6 +1574,7 @@ def handle_connect_renew(
         algorithm=active_format,
         now_ms=now_ms,
         hash_is_revoked=hash_is_revoked,
+        delegation_caveats=delegation_caveats,
     )
     # -K §4.2: *"The token it mints, at `authenticate` or `renew`, is
     # recorded before the response is sent."*

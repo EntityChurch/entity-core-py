@@ -127,6 +127,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.utils.ecf import compute_ecf_hash, get_default_hash_algorithm
+from tests.source_index import cached_walk, source_ast
 
 BASE = "system/validate/tree-put-errcodes"
 
@@ -590,11 +591,11 @@ class TestTheSecondCopyIsGuardedToo(_WirePeer):
         path = Path(inspect.getfile(__import__(
             "entity_handlers.tree", fromlist=["tree"]
         )))
-        tree_ast = ast.parse(path.read_text())
+        tree_ast = source_ast(path)
 
         decodes: list[int] = []
         guards: list[int] = []
-        for node in ast.walk(tree_ast):
+        for node in cached_walk(tree_ast):
             if not isinstance(node, ast.Call):
                 continue
             func = node.func

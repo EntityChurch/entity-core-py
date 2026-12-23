@@ -192,11 +192,15 @@ async def inbox_handler(
     # Extract params data (params is a full entity per spec)
     params_data = params.get("data", params) if isinstance(params, dict) else {}
 
+    # The message is stored as the entity it arrived as (§3.2 step 1): its
+    # type carries its meaning (§3.1), so it is never re-wrapped.
+    message_type = params.get("type") if isinstance(params, dict) else None
+
     if operation == "receive":
-        return await _handle_receive(path, params_data, ctx)
+        return await _handle_receive(path, params_data, ctx, message_type)
     # Legacy support: allow "deliver" as alias for "receive"
     elif operation == "deliver":
-        return await _handle_receive(path, params_data, ctx)
+        return await _handle_receive(path, params_data, ctx, message_type)
     else:
         return {
             "status": 501,
@@ -214,6 +218,7 @@ async def _handle_receive(
     path: str,
     params: dict[str, Any],
     ctx: HandlerContext,
+    message_type: str | None = None,
 ) -> dict[str, Any]:
     """Handle receive operation - store async result with write-ahead.
 
@@ -242,13 +247,20 @@ async def _handle_receive(
     if "subscription_id" in params:
         return await _handle_notification(path, params, ctx)
 
-    # Try to parse as InboxDelivery for structured deliveries, but accept anything
-    try:
-        delivery = InboxDelivery.from_dict(params)
+    # §3.2: a `system/inbox/delivery` advances a continuation with its
+    # `result` and `status`; any other message with its whole `data`, at 200.
+    # An untyped message is read as a delivery when it has a delivery's shape.
+    delivery = None
+    if message_type in (None, InboxDelivery.TYPE):
+        try:
+            delivery = InboxDelivery.from_dict(params)
+        except (KeyError, TypeError):
+            delivery = None
+    if delivery is not None:
         original_request_id = delivery.original_request_id
         delivery_status = delivery.status
         delivery_result = delivery.result
-    except (KeyError, TypeError):
+    else:
         original_request_id = str(uuid.uuid4())
         delivery_status = 200
         delivery_result = params
@@ -279,16 +291,14 @@ async def _handle_receive(
     storage_path = f"{inbox_target}/{original_request_id}"
     full_uri = ctx.emit_pathway.entity_tree.normalize_uri(storage_path)
 
-    # Create delivery entity - store the actual message
-    delivery_data = {
-        "original_request_id": original_request_id,
-        "status": delivery_status,
-        "result": delivery_result,
-    }
-    delivery_entity = Entity(
-        type=InboxDelivery.TYPE,
-        data=delivery_data,
-    )
+    # §3.2 step 1: store the message entity as it arrived. A delivery keeps
+    # its own data, unknown members included; any other message keeps its
+    # type and data. It was re-wrapped as a `system/inbox/delivery`, so a
+    # message's reader found a delivery holding it instead of the message.
+    if delivery is not None:
+        delivery_entity = Entity(type=InboxDelivery.TYPE, data=params)
+    else:
+        delivery_entity = Entity(type=message_type or "primitive/any", data=params)
 
     # Store via emit pathway (handler-authorized: inbox manages system/inbox/*)
     emit_ctx = EmitContext.from_handler_grant(ctx, "receive")

@@ -383,18 +383,34 @@ def _ctx(peer, origin: DispatchOrigin, caller=None) -> HandlerContext:
     )
 
 
-@pytest.mark.parametrize("origin", [DispatchOrigin.REQUEST, DispatchOrigin.PEER])
-async def test_f13_revoke_with_a_null_capability_is_denied(origin) -> None:
+async def test_f13_revoke_with_a_null_capability_on_a_request_is_denied() -> None:
     """§12.4: `revoke` is authorized by `check_grant_covers` on the caller's
-    capability, which denies a null one — on either origin. The peer's own
-    withdrawal is a peer-level write of the marker."""
+    capability, which denies a null one on a dispatch NOT marked the peer's
+    own (-C Am. 1; §5.2 (c))."""
     peer = _peer()
     target = _issue(peer, create_identity_entity(Keypair.generate())).compute_hash()
     resp = await capability_handler(
-        CAPABILITY_HANDLER_PATTERN, "revoke", {"data": {"token": target}}, _ctx(peer, origin),
+        CAPABILITY_HANDLER_PATTERN, "revoke", {"data": {"token": target}},
+        _ctx(peer, DispatchOrigin.REQUEST),
     )
     assert resp["status"] == 403, resp
+    assert resp["result"]["data"]["code"] == "capability_denied"
     assert not peer._capability_hash_is_revoked(target)
+
+
+async def test_f13_revoke_as_the_peers_own_act_writes() -> None:
+    """-C Amendment 6 row 63 (SA-PY-154, ruled) supersedes this row's PEER
+    arm, which refused it: *"A dispatch that is the peer's own act (§5.2) is
+    not a null capability, and passes this check"* — §6.8 row 3, *"no
+    check"*, as at `configure` below."""
+    peer = _peer()
+    target = _issue(peer, create_identity_entity(Keypair.generate())).compute_hash()
+    resp = await capability_handler(
+        CAPABILITY_HANDLER_PATTERN, "revoke", {"data": {"token": target}},
+        _ctx(peer, DispatchOrigin.PEER),
+    )
+    assert resp["status"] == 200, resp
+    assert peer._capability_hash_is_revoked(target)
 
 
 async def test_f13_configure_with_a_null_capability_on_a_request_is_denied() -> None:

@@ -3381,3 +3381,69 @@ class TestConfigureIsBoundedByItsCaller:
             ctx, quorum_id, [self._grant([f"/{x}/data/*"])], [self._grant(["data/*"])], x,
         )
         assert admitted["status"] == 200, admitted
+
+
+class TestConfigureIsJudgedAsADelegation:
+    """Core post-0.8.4 ``-N`` rule 4 at IDENTITY ``configure``: a controller cap
+    is a token this peer mints on the caller's behalf, so the record is judged
+    as a delegation from the presented capability, before scope. A caveat of
+    its chain that forbids a child refuses ``403 capability_denied``; empty
+    ``controller_grants`` pass nothing on and are never refused (N-e); the
+    caps minted under the record carry the depth that remains, read through
+    its ``minted_under``."""
+
+    _grant = staticmethod(TestConfigureIsBoundedByItsCaller._grant)
+    _setup = TestConfigureIsBoundedByItsCaller._setup
+    _cap_bound = TestConfigureIsBoundedByItsCaller._cap_bound
+
+    def _configure_under(self, ctx, quorum_id, asked, caveats):
+        """Present a stored token carrying ``caveats``, so the record's
+        ``minted_under`` resolves to it."""
+        presented = {
+            "grants": [self._grant(["app/*"])],
+            "granter": b"\x00" + b"\x01" * 32,
+            "grantee": b"\x00" + b"\x02" * 32,
+            "created_at": 1_700_000_000_000,
+            "delegation_caveats": caveats,
+        }
+        token = Entity(type="system/capability/token", data=presented)
+        ctx.pathway.content_store.put(token)
+        ctx.handler.caller_capability = presented
+        ctx.handler.caller_capability_hash = token.compute_hash()
+        ctx.handler.caller_capability_granter_peer_id = ctx.keypair.peer_id
+        return _run(identity_handler(
+            "system/identity", "configure",
+            {"data": {"trusts_quorum": quorum_id, "controller_grants": asked}},
+            ctx.handler,
+        ))
+
+    def _cap(self, ctx, ctrl_h) -> Entity | None:
+        tree = ctx.pathway.entity_tree
+        bound = tree.get(tree.normalize_uri(
+            f"system/capability/grants/identity/peer-to-controller/{ctrl_h.hex()}",
+        ))
+        return ctx.pathway.content_store.get(bound) if bound is not None else None
+
+    def test_no_delegation_refuses_and_issues_nothing(self):
+        ctx, quorum_id, ctrl_h = self._setup(7401)
+        result = self._configure_under(
+            ctx, quorum_id, [self._grant(["app/x/*"])], {"no_delegation": True},
+        )
+        assert result["status"] == 403, result
+        assert result["result"]["data"]["code"] == "capability_denied", result
+        assert not self._cap_bound(ctx, ctrl_h)
+
+    def test_empty_controller_grants_are_never_refused(self):
+        ctx, quorum_id, _ctrl_h = self._setup(7411)
+        result = self._configure_under(ctx, quorum_id, [], {"no_delegation": True})
+        assert result["status"] == 200, result
+
+    def test_the_controller_cap_carries_the_depth_that_remains(self):
+        ctx, quorum_id, ctrl_h = self._setup(7421)
+        result = self._configure_under(
+            ctx, quorum_id, [self._grant(["app/x/*"])], {"max_delegation_depth": 2},
+        )
+        assert result["status"] == 200, result
+        cap = self._cap(ctx, ctrl_h)
+        assert cap is not None
+        assert cap.data.get("delegation_caveats") == {"max_delegation_depth": 1}

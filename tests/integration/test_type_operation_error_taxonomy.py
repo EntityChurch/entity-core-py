@@ -199,7 +199,9 @@ class TestRow4TheDeclaredResultTypeCarriesTheOutcome:
         data = result["result"]["data"]
         assert data["valid"] is False
         violations = data["violations"]
-        assert [v["field"] for v in violations] == ["type"]
+        # core -M Am. 1 §9.5 (e): no member of `data` failed, so `field` is
+        # `""` (it named `type`, the entity's, not its data's).
+        assert [v["field"] for v in violations] == [""]
         assert violations[0]["kind"] == "structural"
 
     @pytest.mark.asyncio

@@ -69,6 +69,7 @@ from entity_handlers.quorum import (
     quorum_event_path,
 )
 from entity_handlers.tree import tree_handler
+from tests.source_index import cached_walk, source_ast
 from tests.trie_envelopes import snapshot_envelope
 
 #: ``hook name -> why it is not a reader of a bound statement``.
@@ -207,7 +208,7 @@ class TestNoHookBetweenBindAndKeep:
         callers: list[str] = []
         source = textwrap.dedent(inspect.getsource(identity_module))
         tree = ast.parse(source)
-        for node in ast.walk(tree):
+        for node in cached_walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             body = ast.unparse(node)
@@ -244,8 +245,8 @@ def _bodies_of(method_name: str) -> str:
     )
     out: list[str] = []
     for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
+        tree = source_ast(path)
+        for node in cached_walk(tree):
             if (
                 isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and node.name == method_name

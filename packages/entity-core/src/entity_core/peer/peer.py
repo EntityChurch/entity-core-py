@@ -26,6 +26,7 @@ from entity_core.capability.grant import (
 from entity_core.capability.issuance import IssuedRoots, holds_issuance_record
 
 if TYPE_CHECKING:
+    from entity_core.capability.record_lifetime import HandshakeTerms
     from entity_core.handlers.registry import RegisteredHandler
     from entity_core.peer.builder import _BuilderState
     from entity_core.peer.extensions import Extension
@@ -165,6 +166,33 @@ def _handshake_source(observed_address: str | None) -> str:
     declared, measured green by its own unit row, and enforcing nothing.
     """
     return (observed_address or "").rsplit(":", 1)[0]
+
+
+#: Marks a §4.10 (h) source that is a session's peer rather than an address
+#: (:func:`_renew_source`). No host a transport reports begins with it, so the
+#: two kinds of source never share a per-source bucket.
+PEER_SOURCE_PREFIX = "peer:"
+
+
+def _renew_source(conn_state: "PeerConnectionState") -> str:
+    """The source a `connect:renew` counts against in §4.10 (h)'s per-source limb.
+
+    At the responder it is the address the session was accepted from, keyed as
+    the accept path keys it. **At the dialing end it is the session's peer** —
+    `-M` Amendment 1 §9.4: *"at the dialing end, the per-source limb's source
+    is the session's peer"*.
+
+    ⛔ **Every dialed session counted as ONE source** (RENEW-DIALER-1, our
+    SA-PY-159). A dialed connection observes no address (``observed_address``
+    is ``None`` there, by EXTENSION-NETWORK §6.7.1), and the host of ``None``
+    is ``""`` — so the renewals of every peer this one had dialed landed in
+    one bucket, and one noisy counterpart was refused on behalf of all of them.
+    """
+    if conn_state.dialed:
+        session = conn_state.session
+        peer_id = session.remote_peer_id if session is not None else ""
+        return PEER_SOURCE_PREFIX + (peer_id or conn_state.connect.remote_peer_id or "")
+    return _handshake_source(conn_state.observed_address)
 
 
 class _EndSessionWithNoFrame(Exception):
@@ -940,6 +968,11 @@ class PeerConnectionState:
     # "the endpoint I dial to reach this peer", and an ephemeral NAT source
     # port written there is a routable-LOOKING value that routes nowhere.
     observed_address: str | None = None
+    #: This peer DIALED the connection (``_attach_dialed_connection``): it is
+    #: the initiator, and the session's serving half was attached after the
+    #: handshake. Read by :func:`_renew_source` — at the dialing end §4.10
+    #: (h)'s per-source limb keys on the session's peer (`-M` Am. 1 §9.4).
+    dialed: bool = False
     # ⛔ **THERE WAS A SECOND `channel` FIELD HERE AND IT WAS THE `plain` RED.**
     #
     # The binding this connection runs over lives on `connect` — one field,
@@ -5593,15 +5626,18 @@ class Peer:
 
         .. rubric:: `-M` M2 is applied here too, for the same reason
 
-        > *"A response whose responder is not the session's peer carries the
-        > responder's `system/peer` in `included` `[MUST]` — when the
-        > request's `author` is not the session's peer, or `deliver_to` is
-        > present. The responder decides this from its own state."* (§3.3)
+        > *"A response that carries `request` and answers a request whose
+        > `author` is not the session's peer carries the responder's identity
+        > entity in `included` `[MUST]`: the `202`, and every refusal from
+        > member types on (§5.2)."* (§3.3, `-M` Am. 1 §9.2)
 
         The request and the session are both in hand here and nowhere else
         that every response passes, so a refusal path added tomorrow carries
         the identity because it writes here, as it is signed because it
-        writes here.
+        writes here. RESP-IDENT-2 holds it at member types and at the chain
+        (`test_m2_a_response_to_another_author_carries_the_responders_
+        identity.py`); go's peer missed the member-types refusal because its
+        replies before dispatch did not pass one function.
         """
         if (
             isinstance(envelope.root, dict)
@@ -5963,6 +5999,15 @@ class Peer:
                         )
                         held_capability_arg = (cap_entity_c, granter_id_c, cap_sig_c)
 
+                # ⛔ **One clock read for the mint and everything bounded
+                # relative to it** (core -N; entity-core-go's trap): the
+                # lifetime the entry's `expires_at` gives is a remainder the
+                # mint adds to ITS `now`, so reading the two apart lets the
+                # token outlive its entry by the gap.
+                mint_now = int(time.time() * 1000)
+                terms = self.handshake_terms_for(
+                    remote_identity_hash, remote_peer_id, now_ms=mint_now,
+                )
                 (
                     conn_state.connect,
                     response,
@@ -5989,7 +6034,7 @@ class Peer:
                     # meet revocation (R9-3). The handler holds no tree, so a
                     # `None` here is the check switched off — and that is the
                     # defect, not a configuration.
-                    now_ms=int(time.time() * 1000),
+                    now_ms=mint_now,
                     hash_is_revoked=self._capability_hash_is_revoked,
                     # -K: reuse needs the record; a fresh mint writes it.
                     holds_issuance_record=lambda h: holds_issuance_record(self.entity_tree, h),
@@ -6002,9 +6047,10 @@ class Peer:
                     # table, so a lifetime derived from those grants would
                     # call a key the operator plainly named a stranger — on
                     # exactly the peer a conformance run uses.
-                    expires_in_ms=self.handshake_lifetime_for(
-                        remote_identity_hash, remote_peer_id,
-                    ),
+                    expires_in_ms=terms.lifetime_ms,
+                    # Core -N, §4.4: bounded by the caveats of the chain the
+                    # live policy entry was minted under.
+                    delegation_caveats=terms.delegation_caveats,
                 )
 
                 # R6 persistence: record the minted cap in the per-peer
@@ -6693,6 +6739,7 @@ class Peer:
             return
 
         conn_state = PeerConnectionState()
+        conn_state.dialed = True
         conn_state.session = endpoint.session
         conn_state.connect.phase = "established"
         # ⚠ **§4.10 (e), (f) and (h) do not reach here, and the reason is
@@ -6851,7 +6898,11 @@ class Peer:
         # construction, and this peer's policy table governs what it
         # hands out in both directions.
         grants = self.assemble_inbound_grants(who, grantee_hash) or []
-        lifetime = self.handshake_lifetime_for(grantee_hash, who)
+        # One clock read for the mint and its terms (core -N; see the
+        # authenticate site): the lifetime was read before the mint's clock.
+        mint_now = int(time.time() * 1000)
+        terms = self.handshake_terms_for(grantee_hash, who, now_ms=mint_now)
+        lifetime = terms.lifetime_ms
         # §4.2, at the DIALING end: *"a token the dialing peer delivers
         # to the peer it dials is a handshake token that peer holds."* So
         # it shares the remote's one slot with the authenticate mint and
@@ -6861,18 +6912,20 @@ class Peer:
         held = (
             self._reusable_handshake_token(
                 grantee_hash, grants, active_hash_format, lifetime,
+                terms.delegation_caveats, now_ms=mint_now,
             ) if grants else None
         )
         envelope = build_reentry_grant_envelope(
             self.keypair, grantee_identity, grants, active_hash_format,
             # S-7 rev 9: a handshake mint, stamped on `F`.
-            now_ms=int(time.time() * 1000),
+            now_ms=mint_now,
             # S-7 rev 10: *"the reciprocal mint is a handshake mint"* —
             # so it reads the same lifetime function, not one fixed
             # value for everyone. go found exactly that in its own
             # dialer-side grant while building this revision.
             expires_in_ms=lifetime,
             held=held,
+            delegation_caveats=terms.delegation_caveats,
         )
         # Keep what we authored. The ruled Wielding shape (§6.5 (b)
         # Carriage phase 2) has the acceptor cite the cap / granter /
@@ -7275,22 +7328,22 @@ class Peer:
         renewal that required a live capability would be unreachable by the
         one holder that needs it — the one whose capability has expired.
 
-        Two refusals, in this order, and each is a different question:
+        One refusal of its own, after the rate bound below:
 
-        1. **the policy** — the §4.4 assembly is empty → `403`, the same
-           answer the handshake gives, because *"withdrawal is a policy
-           change"* and an empty assembly is what a withdrawal looks like
-           from here.
-        2. **the mint** — every candidate hash is already revoked → the
-           `ConnectError` from `_mint_unrevoked`, surfaced as its own status.
+        * **the mint** — every candidate hash is already revoked → the
+          `ConnectError` from `_mint_unrevoked`, surfaced as its own status.
 
-        ⚠ **A third refusal stood first and is GONE** (revision 12): a key
+        ⛔ **The policy refusal is GONE** (`-M` Am. 1 §9.4): an empty §4.4
+        assembly was `403`, and is now `200` with a grant whose token's
+        `grants` is `[]`, as the `authenticate` response mints it.
+
+        ⚠ **A key refusal stood first and is GONE** (revision 12): a key
         revoked or denied here was `401 peer_revoked`, which S-9 named for
         this surface in terms. S-9 is withdrawn, so a renewal is never
-        refused on account of the caller's key — only on what policy grants
-        it, which is refusal 1.
+        refused on account of the caller's key — policy decides only what the
+        grant covers.
 
-        ⭐ **And a third refusal is now FIRST: §4.10 (h)'s rate bound**,
+        ⭐ **And one refusal is FIRST: §4.10 (h)'s rate bound**,
         which *"`connect:renew` counts against"*. This docstring read *"the
         handshake-rate bound is unbuilt at this seat, so the sentence has
         nothing to count against yet — the line to come back to when S-1
@@ -7332,7 +7385,8 @@ class Peer:
         # are the work. Renewal is also the one connect operation an
         # established caller can repeat without limit, so the bound that does
         # not count it is the bound an authenticated peer walks around.
-        source = _handshake_source(conn_state.observed_address)
+        # At the dialing end the source is the session's peer (-M Am. 1 §9.4).
+        source = _renew_source(conn_state)
         if not self._handshake_rate_admit(source):
             response = ExecuteResponse(
                 request_id=request_id,
@@ -7354,21 +7408,19 @@ class Peer:
         remote_peer_id = session.remote_peer_id
         identity_hash = bytes(session.remote_identity_hash or b"")
 
-        grants = self.assemble_inbound_grants(remote_peer_id, identity_hash)
-        if not grants:
-            response = ExecuteResponse.forbidden(
-                request_id=request_id,
-                message=(
-                    "no capability grant for this peer under current policy "
-                    "(S-6: withdrawal is a policy change, and renewal mints "
-                    "from policy)"
-                ),
-            )
-            await self._send_locked(
-                writer, conn_state, Envelope(root=response.to_entity()),
-                request=request,
-            )
-            return
+        # ⭐ **An empty assembly is an empty grant, never a refusal** (`-M`
+        # Am. 1 §9.4, RENEW-EMPTY-1): *"A peer whose floor and policy give
+        # the other end nothing returns `200` with a grant whose token covers
+        # nothing (`grants: []`), recorded as any root is (§5.1), as its
+        # `authenticate` response does; never a refusal, and never no grant."*
+        #
+        # ⛔ **This answered `403`** (our SA-PY-159), reading S-6's
+        # *"withdrawal is a policy change"* as *"an empty assembly refuses"*.
+        # Nothing was refused: the granter's posture is empty, and the
+        # acceptor's `authenticate` already minted `grants: []` for the same
+        # assembly — so one input got two answers depending on which
+        # operation asked. ``None`` (no assembly) is the same posture here.
+        grants = self.assemble_inbound_grants(remote_peer_id, identity_hash) or []
 
         # The grantee is the identity this session authenticated. §4.5a item
         # 1a pins a `system/peer`'s hash to the floor whatever the
@@ -7394,13 +7446,22 @@ class Peer:
         # S-7 rev 10 — the same lookup the handshake runs. A renewal that
         # re-read a fixed default would quietly undo the scoping for every
         # long-lived client of a key the operator named.
-        lifetime = self.handshake_lifetime_for(identity_hash, remote_peer_id)
+        #
+        # ⛔ **Read at the mint's own `now`** (core -N; entity-core-go's
+        # trap): this read the lifetime first and stamped the mint after, so
+        # a token under a live entry's `expires_at` outlived the entry by
+        # the gap between the two clock reads.
+        mint_now = int(time.time() * 1000)
+        terms = self.handshake_terms_for(
+            identity_hash, remote_peer_id, now_ms=mint_now,
+        )
+        lifetime = terms.lifetime_ms
         # §4.2's reuse rule, the one authenticate and the §6.5 (b) dialer run:
         # renew *"returns what the authenticate exchange would deliver now"*.
         # §4.2: a granter MAY return a token it already delivered.
         held = self._reusable_handshake_token(
             identity_hash, grants, conn_state.connect.active_hash_format,
-            lifetime,
+            lifetime, terms.delegation_caveats, now_ms=mint_now,
         )
         try:
             response, included, cap_entity = handle_connect_renew(
@@ -7412,10 +7473,11 @@ class Peer:
                 # S-8 / go's T-1: stamped by `F`, the clock validity is
                 # judged on — the whole point of renewal through a stepped
                 # seam is that the token it mints is valid on that clock.
-                now_ms=int(time.time() * 1000),
+                now_ms=mint_now,
                 hash_is_revoked=self._capability_hash_is_revoked,
                 record_issuance=self._record_issuance,
                 held=held,
+                delegation_caveats=terms.delegation_caveats,
             )
         except ConnectError as exc:
             response = ExecuteResponse(
@@ -7532,6 +7594,9 @@ class Peer:
         grants: list[Any],
         active_format: int,
         expires_in_ms: int | None,
+        delegation_caveats: dict[str, Any] | None,
+        *,
+        now_ms: int | None = None,
     ) -> tuple[Entity, Entity, Entity] | None:
         """The slot's token, when §4.2 lets the granter hand it back.
 
@@ -7568,8 +7633,11 @@ class Peer:
         if not holds_issuance_record(self.entity_tree, cap_hash):
             return None
         if not _handshake_token_is_reusable(
-            cap, int(time.time() * 1000), self._capability_hash_is_revoked,
+            cap,
+            int(time.time() * 1000) if now_ms is None else now_ms,
+            self._capability_hash_is_revoked,
             expires_in_ms,
+            delegation_caveats,
         ):
             return None
         granter = create_identity_entity(self.keypair)
@@ -7577,6 +7645,28 @@ class Peer:
             self.keypair, cap_hash, granter.compute_hash(), algorithm=cap_hash[0],
         )
         return cap, granter, sig
+
+    def handshake_terms_for(
+        self,
+        remote_identity_hash: bytes | None,
+        remote_peer_id: str | None = None,
+        *,
+        now_ms: int,
+    ) -> HandshakeTerms:
+        """What the handshake, `connect:renew` and the §6.5 (b) reciprocal
+        mint carry for this key, read at the mint's ``now_ms``: the lifetime
+        (S-6) and core ``-N``'s ``delegation_caveats`` (§4.4) — see
+        :func:`entity_core.capability.record_lifetime.handshake_terms`.
+        """
+        from entity_core.capability.record_lifetime import handshake_terms
+
+        return handshake_terms(
+            self.entity_tree,
+            self.content_store,
+            remote_identity_hash,
+            peer_id=remote_peer_id,
+            now_ms=now_ms,
+        )
 
     def handshake_lifetime_for(
         self,
@@ -8509,7 +8599,7 @@ class Peer:
 
     def _make_execute_dispatcher(
         self,
-        seed_caller_capability: dict[str, Any],
+        seed_attribution_capability: dict[str, Any],
         seed_author_peer_id: str | None,
         seed_author_identity_hash: bytes | None,
         seed_included: dict[bytes, dict[str, Any]] | None = None,
@@ -8520,10 +8610,13 @@ class Peer:
         """Build the `_execute_dispatcher` closure handed to a HandlerContext.
 
         Per V7 §6.8, when a handler dispatches a sub-request the original
-        caller's capability and identity propagate to the child context. The
-        closure forwards explicit ``propagated_*`` values when a caller
-        supplies them, otherwise falls back to the seed values (the external
-        caller at the top level; the effective caller for nested dispatch).
+        caller's capability and identity propagate to the child context — for
+        ATTRIBUTION only. The closure forwards explicit ``propagated_*`` values
+        when a caller supplies them, otherwise falls back to the seed values
+        (the chain initiator at every level). ⛔ The propagated capability is
+        never the child's authority (core -C Amendment 6 row 64): the child's
+        ``caller_capability`` is the ``capability`` this closure is called
+        with — see ``_dispatch_local_execute``.
 
         Per V7 §3.3 (v7.51) the request envelope's ``included`` map likewise
         propagates: a sub-dispatch defaults to the parent's ``included`` (so a
@@ -8573,7 +8666,7 @@ class Peer:
                 propagated_caller_capability=(
                     propagated_caller_capability
                     if propagated_caller_capability is not None
-                    else seed_caller_capability
+                    else seed_attribution_capability
                 ),
                 propagated_author_peer_id=(
                     propagated_author_peer_id
@@ -8621,7 +8714,7 @@ class Peer:
         operation = data.get("operation", "")
         # ⭐ **§3a — every response from this function answers `envelope`**,
         # and passes it as `request=envelope`: `_send_locked` reads its name
-        # and, for `-M` M2, its `author` and `deliver_to`.
+        # and, for `-M` M2, its `author` (Am. 1 §9.2).
         #
         # **As received** (F112): the name is `envelope.name`, set by the
         # admission boundary over the envelope the author sent (§1.8 item 1,
@@ -11136,15 +11229,48 @@ class Peer:
 
             local_identity_hash = create_identity_entity(self.keypair).compute_hash()
 
-        # V7 §6.8 context propagation. When the caller passed propagated_*
-        # values, the sub-handler sees the original external caller's
-        # capability and identity. Otherwise we fall back to the legacy
-        # behavior (calling handler's grant as caller_capability, local peer
-        # as author).
-        effective_caller_capability = (
+        # ⛔ **The child's `caller_capability` is THIS DISPATCH'S AUTHORITY,
+        # never the propagated initiator** — core -C Amendment 6 row 64 (§5.2
+        # state (b); §6.8 *Propagated caller capability is not a dispatch
+        # gate*): *"Every check the serving handler runs at an in-process
+        # sub-dispatch is judged under the sub-dispatch's authority: … the
+        # dispatching handler's grant, and never the propagated caller
+        # capability."* The authority is `caller_capability` here — the
+        # explicit capability the dispatching handler supplied
+        # (`execute_with_capability(capability_data=…)`: compute's `apply`,
+        # continuation `resume`, an advance's stored capability), else its own
+        # grant (`ctx.execute`). It is what the scope checks above ran on.
+        #
+        # ⛔ Until 2026-12-09 the child got `propagated_caller_capability`
+        # whenever one was present — and the closure seeds one at every
+        # nested dispatch — so a handler whose grant is narrower than its
+        # caller sub-dispatched `revoke`, `configure`, `request`, `register`,
+        # a tree write's path check, … with its CALLER's authority: the
+        # confused deputy §6.8 forbids, and wire-invisible (*"both readings
+        # produce a well-formed response"*). Every handler-side check reads
+        # `ctx.caller_capability`, so the fix is here, where the child is
+        # built, and not at each check (go's lesson, `makeLocalExecute`).
+        #
+        # The initiator still propagates, unchanged, for ATTRIBUTION only
+        # (§6.8: history's `caller_capability`) — `attribution_capability`
+        # seeds the child's own dispatcher and its hash rides as
+        # `propagated_caller_capability_hash`, which no check reads
+        # (`tests/unit/test_row64_no_check_reads_the_propagated_capability.py`).
+        #
+        # The peer's own act stays the peer's own down the chain (§6.8 row 3,
+        # no check): no initiator and marked `PEER` → the child presents none
+        # too, as its parent did.
+        attribution_capability = (
             propagated_caller_capability
             if propagated_caller_capability is not None
             else caller_capability
+        )
+        child_peer_own_act = (
+            capability_absent(attribution_capability)
+            and origin == DispatchOrigin.PEER
+        )
+        child_caller_capability: dict[str, Any] = (
+            {} if child_peer_own_act else caller_capability
         )
         effective_author_peer_id = (
             propagated_author_peer_id
@@ -11157,37 +11283,42 @@ class Peer:
             else local_identity_hash
         )
 
-        # Compute caller capability hash for history recording (W6)
-        caller_cap_hash: bytes | None = None
-        caller_cap_granter_frame: str | None = None
-        if effective_caller_capability:
-            from entity_core.protocol.entity import Entity as _Entity
-            caller_cap_entity = _Entity(
-                type="system/capability/token", data=effective_caller_capability,
-            )
-            caller_cap_hash = caller_cap_entity.compute_hash()
-            # V7 §PR-8: resolve the caller cap's granter frame for the
-            # handler-level path check (propagated unchanged across surfaces).
-            from entity_core.capability.checking import (
-                NEVER_MATCH,
-                granter_frame_peer_id,
-            )
-            caller_cap_granter_frame = granter_frame_peer_id(
-                effective_caller_capability, self.peer_id, self._resolve_identity_entity
-            )
-            if caller_cap_granter_frame is None:
-                # §PR-8 / A-41: unresolvable means unframeable, and the
-                # handler-level path check must then match nothing rather
-                # than match our own namespace.
-                caller_cap_granter_frame = NEVER_MATCH
+        # The child's capability hash and granter frame are its AUTHORITY's
+        # (row 64): `minted_under`, a stored authority's chain and a
+        # caller-authorized write's `capability` all name what authorized the
+        # act. §PR-8: the frame its resource patterns are read in.
+        from entity_core.capability.checking import (
+            NEVER_MATCH,
+            granter_frame_peer_id,
+        )
+        from entity_core.protocol.entity import Entity as _Entity
 
-        # Nested dispatch propagates the effective author + caller cap unchanged.
+        def _token_hash(data: dict[str, Any]) -> bytes | None:
+            if capability_absent(data):
+                return None
+            return _Entity(type="system/capability/token", data=data).compute_hash()
+
+        caller_cap_hash = _token_hash(child_caller_capability)
+        caller_cap_granter_frame: str | None = None
+        if caller_cap_hash is not None:
+            # §PR-8 / A-41: unresolvable means unframeable, and the
+            # handler-level path check must then match nothing rather than
+            # match our own namespace.
+            caller_cap_granter_frame = granter_frame_peer_id(
+                child_caller_capability, self.peer_id, self._resolve_identity_entity,
+            ) or NEVER_MATCH
+        # W6 attribution: the initiator's hash, for history only.
+        attribution_cap_hash = _token_hash(attribution_capability)
+
+        # Nested dispatch propagates the effective author + the INITIATOR
+        # (attribution) unchanged; the child's own authority is not
+        # propagated — its sub-dispatches run under its grant (row 64).
         # V7 §3.3 v7.51: the request envelope's included reaches this handler
         # and propagates to its sub-dispatches (so a downstream continuation's
         # deref_included resolves a bundled entity from the map).
         sub_included = included or {}
         execute_dispatcher = self._make_execute_dispatcher(
-            effective_caller_capability,
+            attribution_capability,
             effective_author_peer_id,
             effective_author_identity_hash,
             sub_included,
@@ -11205,7 +11336,11 @@ class Peer:
             serve_bound_for=self._serve_bound_for,
             handler_pattern_for=self._handler_pattern_for,
             constraint_keys_for=self._declared_constraint_keys,
-            caller_capability=effective_caller_capability,
+            # -C Amendment 6 row 64: the sub-dispatch's authority, never the
+            # propagated initiator (see `child_caller_capability` above).
+            caller_capability=child_caller_capability,
+            # Attribution only (§6.8): history's `caller_capability`.
+            propagated_caller_capability_hash=attribution_cap_hash,
             # Core -C Amendment 1: carried from the dispatching context, never
             # inferred from the capability above being empty.
             origin=origin,

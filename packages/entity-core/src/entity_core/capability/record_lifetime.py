@@ -41,15 +41,20 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
 
+if TYPE_CHECKING:
+    from entity_core.capability.delegation import MintCarry
+
 __all__ = [
     "POLICY_ROOT",
+    "HandshakeTerms",
     "PolicyMatch",
     "handshake_lifetime_ms",
+    "handshake_terms",
     "match_policy_entry",
     "minted_under_is_live",
     "policy_entry_is_live",
@@ -484,8 +489,68 @@ def handshake_lifetime_ms(
     `expires_at` mints a token born expired and makes a named identity's
     floor worse than a stranger's.
     """
+    return handshake_terms(
+        entity_tree, content_store, key_hash,
+        peer_id=peer_id, included=included,
+        now_ms=int(time.time() * 1000) if now_ms is None else now_ms,
+    ).lifetime_ms
+
+
+@dataclass(frozen=True)
+class HandshakeTerms:
+    """What a handshake or `renew` mint for one key carries — S-6 and core
+    ``-N``'s §4.4 sentence, read at ONE instant.
+
+    ``lifetime_ms`` is relative to the mint's ``now_ms`` (``None``: no
+    ``expires_at``); ``delegation_caveats`` is what the token carries
+    (``None``: none).
+    """
+
+    lifetime_ms: int | None
+    delegation_caveats: dict[str, Any] | None
+
+
+def handshake_terms(
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+    key_hash: bytes | None,
+    *,
+    peer_id: str | None = None,
+    included: dict[bytes, dict[str, Any]] | None = None,
+    now_ms: int,
+) -> HandshakeTerms:
+    """:func:`handshake_lifetime_ms`'s lifetime and core ``-N``'s carry, both
+    read against the mint's own ``now_ms``.
+
+    ⭐ **Core `-N` DRAFT 1, §4.4: *"A handshake mint is bounded by the caveats
+    of the chain its live policy entry was minted under `[MUST]`, `renew`
+    included."*** The token carries the ``max_delegation_depth`` §5.7's
+    ``mint_caveats`` gives that chain with the entry as its child, and its
+    lifetime is clamped within the chain's least ``max_delegation_ttl``. So
+    the token sits where the entry sits (CAVEAT-MINT-6: an entry configured
+    under a leaf carrying ``max_delegation_depth: 2`` gives the token ``1``).
+    The floor rides in the same token and is restricted with it. An entry
+    with no ``minted_under`` (the peer's own configuration) imposes none; a
+    dead entry, like its ``expires_at``, bounds nothing it no longer grants.
+
+    ⚠ **Where the chain DENIES a child** — reachable for an entry written
+    with empty ``grants``, which ``configure`` admits under any caveat (N-e)
+    — or does not resolve, the token carries ``max_delegation_depth: 0`` and
+    still takes the ttl clamp: used and not delegated. The draft does not say
+    which; it is entity-core-go's reading, and the one that neither breaks the
+    §4.4 floor nor passes authority on.
+
+    ⛔ **``now_ms`` is required, and it is the MINT's.** The entry's
+    ``expires_at`` cap is handed back as a lifetime the caller adds to its
+    own clock; read on a clock earlier than the mint's, the token outlives
+    its entry by the gap. entity-core-go hit exactly that once chain
+    resolution sat between the two reads
+    (``c9_dead_entry_keeps_ttl_not_expiry``, 2 of 4 passes); this seat's
+    `renew` and dialer read the lifetime first and the mint's clock after.
+    """
+    empty = HandshakeTerms(lifetime_ms=None, delegation_caveats=None)
     if not key_hash:
-        return None
+        return empty
 
     patterns = _exact_match_patterns(content_store, key_hash, included)
     if peer_id and peer_id not in patterns:
@@ -493,16 +558,51 @@ def handshake_lifetime_ms(
 
     match = match_policy_entry(entity_tree, content_store, patterns)
     if match is None:
-        return None
+        return empty
     ttl = match.ttl_ms
     cap = match.expires_at_cap
-    if cap is None:
-        return ttl
-    # The entry's own expiry, handed back as the **lifetime** this caller
-    # adds to its own clock, because that is the shape all three call sites
-    # consume. `max(0, …)` is unreachable under a live entry; if it ever is
-    # reached, `0` is already this function's answer for *"mint nothing
-    # usable"* and §5.5's empty-interval arm refuses it.
-    now = int(time.time() * 1000) if now_ms is None else now_ms
-    remaining = max(0, cap - now)
-    return remaining if ttl is None else min(ttl, remaining)
+    lifetime = ttl
+    if cap is not None:
+        # The entry's own expiry, handed back as the **lifetime** this caller
+        # adds to its own clock, because that is the shape all three call
+        # sites consume. `max(0, …)` is unreachable under a live entry; if it
+        # ever is reached, `0` is already this function's answer for *"mint
+        # nothing usable"* and §5.5's empty-interval arm refuses it.
+        remaining = max(0, cap - now_ms)
+        lifetime = remaining if ttl is None else min(ttl, remaining)
+
+    carry = _entry_carry(match, content_store, now_ms)
+    if carry is None:
+        return HandshakeTerms(lifetime_ms=lifetime, delegation_caveats=None)
+    return HandshakeTerms(
+        lifetime_ms=carry.clamp_lifetime(lifetime),
+        delegation_caveats=carry.caveats(),
+    )
+
+
+def _entry_carry(
+    match: PolicyMatch, content_store: ContentStore, now_ms: int,
+) -> MintCarry | None:
+    """Core ``-N`` rule 4 for a mint under a LIVE entry: the
+    :class:`~entity_core.capability.delegation.MintCarry` of the chain its
+    ``minted_under`` names, or ``None`` when it imposes none (dead, or the
+    peer's own entry)."""
+    from entity_core.capability.delegation import MintCarry, mint_caveats_for
+
+    if not match.live:
+        return None
+    under_hash = match.data.get("minted_under")
+    if not isinstance(under_hash, (bytes, bytearray)) or not under_hash:
+        return None
+
+    def _lookup(h: bytes) -> dict[str, Any] | None:
+        ent = content_store.get(bytes(h))
+        return ent.to_dict(include_hash=True) if ent is not None else None
+
+    under = _lookup(bytes(under_hash))
+    if under is None:
+        return MintCarry(depth=0)
+    carry = mint_caveats_for(under, _lookup, now_ms)
+    if carry.denied is not None:
+        return MintCarry(depth=0, ttl=carry.ttl)
+    return carry

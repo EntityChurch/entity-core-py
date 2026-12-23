@@ -27,8 +27,9 @@ Rows (go's fixture names, `entity-core-go` `cmd/internal/validate/typeext.go`):
 * a definition the walk cannot resolve — a `type_ref` naming no type, an
   `extends` cycle under it — fails the member CLOSED (NATIVE-TYPE-SYSTEM §6.1,
   §6.2; EXTENSION-TYPE §1.5 invariant 3), as the top-level type already does.
-* only this validator's own gaps — a `type_param` (§6.6 unbuilt here), a value
-  past the depth bound — go to `unevaluated_fields` and leave `valid` alone.
+* only this validator's own gap — a `type_param` (§6.6 unbuilt here) — goes
+  to `unevaluated_fields` and leaves `valid` alone; a value past the depth
+  bound fails closed (-M Am. 1 §9.5).
 """
 
 from __future__ import annotations
@@ -244,11 +245,25 @@ class TestCycles:
         assert result == {"valid": True}, result
 
     @pytest.mark.asyncio
-    async def test_a_value_deeper_than_the_bound_is_unevaluated_not_judged(self, node):
-        # Built locally — a received frame cannot nest this deep (§4.10(d)).
-        result = await _validate(node, "validate/vf-node", self._chain(200, "bad"))
-        assert result["valid"] is True, result
-        assert "fields.next" in result["unevaluated_fields"], result
+    @pytest.mark.parametrize("leaf", ["bad", 9])
+    async def test_a_value_deeper_than_the_bound_fails_closed(self, node, leaf):
+        """-M Am. 1 §9.5 (a)/(b): descent is bounded by NATIVE-TYPE-SYSTEM
+        §15.3, and *"`valid: true` there would claim a check nobody ran"* —
+        so a member cut off by the bound fails, whatever lies below it.
+
+        ⛔ It was `valid: true` with `fields.next` in `unevaluated_fields`.
+        Built locally — a received frame cannot nest this deep (§4.10(d)).
+        """
+        result = await _validate(node, "validate/vf-node", self._chain(200, leaf))
+        _assert_names_only(result, "next")
+        assert "deeper than" in result["violations"][0]["reason"], result
+        assert "unevaluated_fields" not in result, result
+
+    @pytest.mark.asyncio
+    async def test_control_a_value_inside_the_bound_is_judged_to_the_bottom(self, node):
+        assert await _validate(node, "validate/vf-node", self._chain(30, 9)) == {
+            "valid": True,
+        }
 
     @pytest.mark.asyncio
     async def test_an_extends_cycle_in_a_referenced_type_terminates_and_fails_closed(self, peer):

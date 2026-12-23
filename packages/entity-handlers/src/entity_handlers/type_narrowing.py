@@ -154,15 +154,14 @@ def _diff_constraints(
 
         matches = by_kind.get(p_type, [])
         if not matches:
-            out.append({
-                "field": field_name,
+            out.append(_in_fields(field_name, {
                 "kind": "structural",
                 "constraint": p_type,
                 "reason": (
                     f"narrowing violation: child removed parent constraint "
                     f"{p_type}"
                 ),
-            })
+            }))
             continue
 
         # Any matching child entry that narrows the parent satisfies
@@ -179,14 +178,32 @@ def _diff_constraints(
             last_reason = reason
 
         if not narrowed_by_any:
-            out.append({
-                "field": field_name,
+            out.append(_in_fields(field_name, {
                 "kind": "structural",
                 "constraint": p_type,
                 "reason": f"narrowing violation on {p_type}: {last_reason}",
-            })
+            }))
 
     return out
+
+
+def _in_fields(field_name: str, violation: dict[str, Any]) -> dict[str, Any]:
+    """A narrowing violation's ``field`` is ``fields`` (core `-M` Am. 1 §9.5 (f)).
+
+    The entity validated is a ``system/type``, and the member of its `data`
+    whose check failed is ``fields`` — the definition's field name is a
+    location *inside* that member. M3: *"A validator that runs constraints
+    MAY locate a failure more finely in a member of its own, never in
+    `field`"*. So the definition's field name moves into the ``reason``.
+
+    ⛔ **``field`` carried the definition's field name** (``"age"``), which is
+    no member of a ``system/type``'s `data` (our SA-PY-158; go did the same).
+    """
+    return {
+        "field": "fields",
+        **violation,
+        "reason": f"fields.{field_name}: {violation['reason']}",
+    }
 
 
 # ---------------------------------------------------------------------------

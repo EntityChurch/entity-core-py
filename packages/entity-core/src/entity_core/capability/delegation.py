@@ -2379,6 +2379,184 @@ def unreadable_caveat_container(capability_data: dict[str, Any]) -> str | None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Core -N rule 4 — a mint at a caller's request is a delegation from the leaf
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MintCarry:
+    """What §5.7 ``mint_caveats`` gives a mint at a caller's request (core
+    ``-N`` DRAFT 1 N1; §6.2 *Mints at a caller's request*, rule 4).
+
+    ``denied`` is the reason a link of the chain forbids a child, or ``None``.
+    ``depth`` is the ``max_delegation_depth`` the minted authority carries
+    (``None``: none in force). ``ttl`` is the least ``max_delegation_ttl`` in
+    force; it **clamps** the minted lifetime and is **not** carried (``-N`` §9
+    item 4). The carry is computed whether or not the chain denies, so a
+    caller that does not refuse (an empty mint, the handshake) still clamps.
+    """
+
+    denied: str | None = None
+    depth: int | None = None
+    ttl: int | None = None
+
+    def caveats(self) -> dict[str, Any] | None:
+        """The ``delegation_caveats`` a minted token carries: the depth that
+        remains and nothing else, or ``None`` — a chain with no caveats mints
+        none (§3.6: absent is unrestricted)."""
+        if self.depth is None:
+            return None
+        return {"max_delegation_depth": self.depth}
+
+    def clamp_expiry(self, created_at: int, expires_at: int | None) -> int | None:
+        """Rule 4's time half: no later than ``created_at`` plus the least
+        ``max_delegation_ttl`` in force. The peer clamps; it never refuses on
+        the ttl (``-N`` §2 item 5). A bound that overflows uint64 drops out, as
+        §5.6's terms do."""
+        if self.ttl is None:
+            return expires_at
+        bound = created_at + self.ttl
+        if bound > (1 << 64) - 1:
+            return expires_at
+        return bound if expires_at is None else min(expires_at, bound)
+
+    def clamp_lifetime(self, lifetime_ms: int | None) -> int | None:
+        """:meth:`clamp_expiry` for a lifetime relative to the mint time (the
+        handshake's ``expires_in_ms``)."""
+        if self.ttl is None:
+            return lifetime_ms
+        return self.ttl if lifetime_ms is None else min(lifetime_ms, self.ttl)
+
+
+def mint_caveats(chain: list[dict[str, Any]], created_at: int) -> MintCarry:
+    """§5.7 ``mint_caveats(chain, created_at)`` — core ``-N`` DRAFT 1 N1.
+
+    ``chain`` is the presented capability's, ``[leaf, …, root]`` (§5.5), as
+    entity dicts; for stored authority, the authority followed by the chain
+    its ``minted_under`` names (:func:`chain_of`). The minted authority is
+    read as a child of the leaf, so ``chain[j]`` is its parent at depth ``j``
+    — the convention §5.5 calls ``check_delegation_caveats`` with.
+
+    ⭐ **THE DEPTH ARITHMETIC LIVES HERE AND NOWHERE ELSE.** The minted
+    authority is ``j + 1`` hops below ``chain[j]``, so it carries
+    ``min over j of (D_j − (j + 1))``. The two off-by-one candidates the draft
+    names (§9 item 1) are ``D_j − j`` (one hop too many) and ``D_j − (j + 2)``
+    (one too few); CAVEAT-MINT-3 and -5 are where they show, and
+    ``tests/unit/test_n_mint_caveats.py`` pins all three boundaries. Every
+    term is ``>= 0`` when the chain admits: a link where it would be negative
+    (``j >= D_j``) denies.
+
+    The ttl arm of ``check_delegation_caveats`` passes by construction — the
+    child's ``expires_at`` is ``created_at`` plus the least ttl — so what this
+    refuses is a property of the presented chain alone: ``no_delegation``, a
+    depth exhausted at any link, a caveat not understood on any link.
+
+    The empty-grants exemption (``-N`` N-e) is the CALLER's: a mint whose
+    ``grants`` is empty passes nothing on and is never refused for a caveat.
+    """
+    depth: int | None = None
+    ttl: int | None = None
+    for j, link in enumerate(chain):
+        data = link.get("data") if isinstance(link, dict) else None
+        if not isinstance(data, dict):
+            continue
+        c = data.get("delegation_caveats")
+        # A value not understood is read by nothing here; it denies below.
+        if not isinstance(c, dict) or unreadable_caveat_container(data) is not None:
+            continue
+        d = c.get("max_delegation_depth")
+        # A link where the term would be negative denies below; it is never
+        # carried, so a caller that does not refuse (an empty mint) never
+        # writes a negative `primitive/uint`.
+        if _is_uint(d) and d >= j + 1:
+            left = d - (j + 1)
+            depth = left if depth is None else min(depth, left)
+        t = c.get("max_delegation_ttl")
+        if _is_uint(t):
+            ttl = t if ttl is None else min(ttl, t)
+    # The ttl bound alone: the mint's own expires_at is no later (§6.2).
+    child_data: dict[str, Any] = {"created_at": created_at}
+    if ttl is not None:
+        child_data["expires_at"] = created_at + ttl
+    child = {"data": child_data}
+    for j, link in enumerate(chain):
+        verdict = check_caveats(link, child, j, created_at)
+        if not verdict.valid:
+            return MintCarry(
+                denied=(
+                    f"a delegation caveat of the presented chain forbids the "
+                    f"mint (link {j}: {verdict.error}; §6.2 Mints at a "
+                    f"caller's request, rule 4)"
+                ),
+                depth=depth,
+                ttl=ttl,
+            )
+    return MintCarry(depth=depth, ttl=ttl)
+
+
+#: The bound on a chain :func:`chain_of` assembles across ``minted_under``.
+_MINT_CHAIN_MAX = 64
+
+
+def chain_of(
+    capability: dict[str, Any], lookup: EntityLookup,
+) -> list[dict[str, Any]] | None:
+    """``-N`` rule 4's ``chain_of(presented)``: the capability's §5.5 chain,
+    ``[leaf, …, root]``, and — where its root carries ``minted_under`` (stored
+    authority: a handler's grant, a policy entry's token) — the chain that
+    names, followed on. So stored authority is bounded through the chain its
+    ``minted_under`` names, which the minting peer keeps (§6.2 rule 3).
+
+    ``None`` when any link does not resolve, a ``minted_under`` is not a hash,
+    the walk cycles, or it exceeds the bound: the caller refuses, never mints
+    unbounded.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[bytes] = set()
+    current: dict[str, Any] | None = capability
+    while current is not None:
+        collected = collect_authority_chain(current, lookup)
+        if collected.status != ChainCollectStatus.OK or not collected.chain:
+            return None
+        for link in collected.chain:
+            key = _link_content_hash(link)
+            if key is not None:
+                if key in seen:
+                    return None
+                seen.add(key)
+            out.append(link)
+        if len(out) > _MINT_CHAIN_MAX:
+            return None
+        under = (out[-1].get("data") or {}).get("minted_under")
+        if under is None:
+            return out
+        if not isinstance(under, (bytes, bytearray)) or not under:
+            return None
+        current = lookup(bytes(under))
+        if current is None:
+            return None
+    return out
+
+
+def mint_caveats_for(
+    capability: dict[str, Any], lookup: EntityLookup, created_at: int,
+) -> MintCarry:
+    """:func:`mint_caveats` over :func:`chain_of`. A chain that does not
+    resolve is refused as the rule refuses, so a caller maps one verdict to
+    ``403 capability_denied``."""
+    chain = chain_of(capability, lookup)
+    if chain is None:
+        return MintCarry(
+            denied=(
+                "the chain the mint is judged under does not resolve, so no "
+                "caveat of it can be read (§6.2 Mints at a caller's request, "
+                "rule 4)"
+            ),
+        )
+    return mint_caveats(chain, created_at)
+
+
 def validate_delegation(
     child: dict[str, Any],
     parent: dict[str, Any],

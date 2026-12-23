@@ -25,6 +25,7 @@ from entity_core.capability.nonce import NONCE_BYTES, terms_of
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.connect import ConnectError, _mint_unrevoked
 from entity_core.protocol.auth import create_identity_entity
+from tests.source_index import cached_walk, source_nodes, source_segment, source_text
 
 PACKAGES = pathlib.Path(__file__).resolve().parents[2] / "packages"
 GRANTS = [Grant.create(handlers=["system/tree"], operations=["get"], resources=["*"])]
@@ -43,8 +44,9 @@ MINT_SITES = {
     # draws only on its runtime arm (`minted_under`); the peer's own handler
     # grants are configured and MAY omit it (Amendment 3)
     ("grant_signing.py", "build_signed_handler_grant"): "draws",
-    # not a mint: wraps a presented capability's data for a lookup
-    ("peer.py", "_dispatch_local_execute"): "not a mint",
+    # not a mint: hashes the child's authority (row 64) for `minted_under`
+    # and the caller-capability hash a stored authority's chain names
+    ("peer.py", "_token_hash"): "not a mint",
     # not a mint: re-forms the capability the installer PRESENTED, kept only
     # when it hashes to the presented hash (compute proposal §3, stored as
     # presented)
@@ -56,35 +58,44 @@ MINT_SITES = {
 }
 
 
+#: `Entity` and every name it is imported as in `packages/`. Row 64 moved
+#: `_dispatch_local_execute`'s construction into a nested `_token_hash` built
+#: through `Entity as _Entity`, and a gate matching `Entity` alone stopped
+#: seeing it and still passed (2026-12-09).
+_ENTITY_NAMES = frozenset({"Entity", "_Entity"})
+
+
 def _construction_sites() -> dict[tuple[str, str], str]:
     found = {}
     for path in PACKAGES.rglob("*.py"):
         if "/tests/" in str(path):
             continue
-        text = path.read_text(encoding="utf-8")
+        text = source_text(path)
         if '"system/capability/token"' not in text:
             continue
-        tree = ast.parse(text)
-        for fn in ast.walk(tree):
+        for fn in source_nodes(path):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            src = ast.get_source_segment(text, fn) or ""
+            src = source_segment(path, fn) or ""
             builds = any(
                 isinstance(n, ast.Call)
-                and getattr(n.func, "id", None) == "Entity"
+                and getattr(n.func, "id", None) in _ENTITY_NAMES
                 and any(
                     k.arg == "type" and isinstance(k.value, ast.Constant)
                     and k.value.value == "system/capability/token"
                     for k in n.keywords
                 )
-                for n in ast.walk(fn)
+                for n in cached_walk(fn)
             )
             if builds:
                 found[(path.name, fn.name)] = src
-    # Keep only the innermost function for nested definitions.
+    # Keep only the innermost function for nested definitions: drop an outer
+    # function whose source contains another site's. (The condition read
+    # `v in found[o] and len(found[o]) < len(v)`, which no pair satisfies, so
+    # it kept both until a construction first moved into a nested function.)
     return {
         k: v for k, v in found.items()
-        if not any(k != o and k[0] == o[0] and v in found[o] and len(found[o]) < len(v)
+        if not any(k != o and k[0] == o[0] and found[o] in v and len(found[o]) < len(v)
                    for o in found)
     }
 
@@ -96,6 +107,16 @@ class TestEveryRuntimeMintSiteDrawsANonce:
         assert not unknown, (
             f"a new `system/capability/token` construction site: {unknown}. "
             "Classify it in MINT_SITES — a runtime mint draws a nonce (-K §3.4)"
+        )
+
+    def test_every_classified_site_is_found(self) -> None:
+        """The census is live: a scanner that sees nothing would pass both rows
+        above, so every classified site must still be found. A site that moved
+        or stopped building a token is re-classified, not left as cover."""
+        stale = sorted(set(MINT_SITES) - set(_construction_sites()))
+        assert not stale, (
+            f"classified mint sites not found — the scan did not run, or a site "
+            f"moved or stopped minting: {stale}"
         )
 
     def test_every_drawing_site_calls_draw_nonce(self) -> None:

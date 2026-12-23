@@ -57,6 +57,7 @@ from entity_core.utils.ecf import (
     default_advertised_hash_formats,
 )
 from tests.session_helpers import declare_over_the_wire
+from tests.source_index import cached_walk, source_ast
 
 PORT = 19093
 CONNECT_URI_PATH = "system/protocol/connect"
@@ -295,12 +296,13 @@ class TestTheVersionStringItself:
         """
         root = Path(__file__).resolve().parents[2] / "packages"
         offenders: list[str] = []
+        definitions = 0
 
         for path in root.rglob("*.py"):
-            tree = ast.parse(path.read_text())
+            tree = source_ast(path)
 
             docstrings = set()
-            for node in ast.walk(tree):
+            for node in cached_walk(tree):
                 if isinstance(
                     node,
                     (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef),
@@ -316,7 +318,7 @@ class TestTheVersionStringItself:
 
             sanctioned = {
                 id(target.value)
-                for target in ast.walk(tree)
+                for target in cached_walk(tree)
                 if isinstance(target, ast.Assign)
                 and isinstance(target.value, ast.Constant)
                 and any(
@@ -325,7 +327,8 @@ class TestTheVersionStringItself:
                 )
             }
 
-            for node in ast.walk(tree):
+            definitions += len(sanctioned)
+            for node in cached_walk(tree):
                 if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
                     continue
                 if not re.fullmatch(r"entity-core/[0-9].*", node.value):
@@ -336,6 +339,11 @@ class TestTheVersionStringItself:
                     f"{path.relative_to(root)}:{node.lineno}: {node.value!r}"
                 )
 
+        # The scan is live: it must find the one sanctioned definition.
+        assert definitions == 1, (
+            f"found {definitions} `PROTOCOL_VERSION = <literal>` definitions; "
+            "expected exactly one — a scan that saw nothing would pass below"
+        )
         assert offenders == [], (
             "a second literal of the protocol version string appeared:\n  "
             + "\n  ".join(offenders)

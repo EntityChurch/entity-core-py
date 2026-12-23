@@ -112,11 +112,17 @@ def responder_identity_travels(
 ) -> bool:
     """Does the response to ``request`` carry the responder's `system/peer`?
 
-    Core §3.3 *The responder's identity*, as `-M` M2 adds to it: *"**A
-    response whose responder is not the session's peer carries the
-    responder's `system/peer` in `included` `[MUST]`** — when the request's
-    `author` is not the session's peer, or `deliver_to` is present. The
-    responder decides this from its own state."*
+    Core §3.3 *The responder's identity*, as `-M` Amendment 1 §9.2 words M2:
+    *"**A response that carries `request` and answers a request whose
+    `author` is not the session's peer carries the responder's identity
+    entity in `included` `[MUST]`**: the `202`, and every refusal from member
+    types on (§5.2). The responder decides this from its own state."*
+
+    ⛔ **`deliver_to` made it travel too**, DRAFT 1's second condition. §9.2
+    drops it: *"A delivery to `deliver_to` is not a response"* — it is an
+    EXECUTE its sender authors and signs, verified as a request (§5.2) — and
+    the session peer's own request naming `deliver_to` is answered on that
+    session, under the session's key.
 
     The caller of such a response verifies it under the key of a carried
     `system/peer` whose derived `peer_id` (§7.4) is the request's `audience`,
@@ -128,8 +134,8 @@ def responder_identity_travels(
     (`Session.remote_identity_hash`), ``None`` or empty with no session. An
     `author` that is present and is not that hash — a hash of another
     identity, or a value that is not a hash at all — is not the session's
-    peer. A request with neither `author` nor `deliver_to` (the session's own
-    connect operations, an unauthored read) is answered as on any session.
+    peer. A request with no `author` (the session's own connect operations,
+    an unauthored read) is answered as on any session.
     """
     from entity_core.utils.ecf import normalize_hash
 
@@ -138,8 +144,6 @@ def responder_identity_travels(
     data = request.root.get("data")
     if not isinstance(data, dict):
         return False
-    if data.get("deliver_to") is not None:
-        return True
     if data.get("author") is None:
         return False
     author = normalize_hash(data.get("author"))

@@ -10,6 +10,24 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **A CENSUS THAT FINDS NOTHING PASSES. EVERY CENSUS NEEDS A FLOOR THAT IT STILL SEES THE SITES IT KNOWS.**
+  *2026-12-09. Enforcement point: a live-floor row in `test_k_nonce.py`, `test_generic_400_code_is_invalid_request.py`,
+  `test_connect_protocols_intersection_4_5.py` and `test_row64_no_check_reads_the_propagated_capability.py`. Candidate
+  gate, not built: a census row with no floor fails.* Three censuses had none. When one was added, `k_nonce` failed on
+  its first run, and the failure was real: row 64 had moved a token construction into a nested function built through
+  `Entity as _Entity`, the census matched the name `Entity` alone, and its innermost-function filter was inverted so
+  that no pair satisfied it. It had been blind to the site and green. **A census matching a name is blind to an import
+  alias.** Planting a violation proves a census can see one kind of site; only a floor proves it still sees the tree.
+  Read `packages/` through `tests/source_index.py` (`source_ast`, `source_nodes`, `cached_walk`): 27 censuses each
+  parsing every file cost about 56 s a run.
+
+- **A CLOCK GAP BETWEEN TWO READS IN ONE CALL IS DETERMINISTIC UNDER A CLOCK THAT ADVANCES ON EVERY READ.**
+  *2026-12-09, core `-N`. Example: `_SteppingClock` in `tests/integration/test_n_caveat_mint_rows.py`.* go found its
+  handshake token outliving its policy entry by a millisecond in two gate passes of four; py had the same order in
+  `renew` and the dialer. A clock that steps 1 ms per read fails the old order every run, with no sleep. And a test that
+  sorts keys tests the sort: TK-2 compared `sorted(keys)` with a byte sort and never reached a trie bucket, so an NFC
+  in-bucket sort passed it. Only keys forced into one bucket (go's `"f48"`) test bucket order.
+
 - ⚠ **A "REFUSED AND CHANGES NOTHING" ROW MUST DRIVE EVERY OPTIONAL INPUT THAT WRITES. THE ONE IT OMITS IS THE ONE THAT
   WRITES FIRST.**
   *2026-12-08, `NET-OPEN-ONLY-7`. Enforcement point: none mechanical; the instance is

@@ -23,6 +23,8 @@ import ast
 from collections import Counter
 from pathlib import Path
 
+from tests.source_index import source_ast, source_nodes
+
 ROOT = Path(__file__).resolve().parents[2] / "packages"
 
 READERS = {
@@ -74,7 +76,7 @@ def _walk(node: ast.AST, owner: str, rel: str, out: Counter[tuple[str, str]]) ->
 def _omissions() -> Counter[tuple[str, str]]:
     out: Counter[tuple[str, str]] = Counter()
     for path in sorted(ROOT.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
+        tree = source_ast(path)
         _walk(tree, "<module>", str(path.relative_to(ROOT)), out)
     return out
 
@@ -112,7 +114,7 @@ def test_the_census_sees_the_readers() -> None:
     them as calls first — count the calls, not the omissions."""
     calls = 0
     for path in sorted(ROOT.rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
+        for node in source_nodes(path):
             if isinstance(node, ast.Call):
                 name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
                 calls += name in READERS
@@ -161,7 +163,7 @@ def _resolver_read_sites() -> Counter[tuple[str, str]]:
             walk(child, owner, rel)
 
     for path in sorted(ROOT.rglob("*.py")):
-        walk(ast.parse(path.read_text()), "<module>", str(path.relative_to(ROOT)))
+        walk(source_ast(path), "<module>", str(path.relative_to(ROOT)))
     return out
 
 

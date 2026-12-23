@@ -383,10 +383,15 @@ class TestResumeRootsChainDepth:
     @pytest.mark.asyncio
     async def test_resume_clears_inherited_chain_depth(self) -> None:
         from entity_core.storage.emit import EmitContext
+        from entity_core.types.registry import register_types
 
         emit_pathway, ctx, _ = _make_ctx(
             Bounds(chain_id="chain-run", chain_depth=DEFAULT_MAX_CHAIN_DEPTH)
         )
+        # `resume` judges its request against the `resume-request` this peer
+        # publishes (CONTINUATION resume draft R1): the built-in types a peer
+        # registers at startup.
+        register_types(emit_pathway)
         # A suspended continuation (as the ceiling brake would have persisted).
         suspended = Entity(
             type="system/continuation/suspended",

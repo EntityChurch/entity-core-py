@@ -18,6 +18,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.source_index import cached_walk, source_ast
+
 PACKAGES = Path(__file__).resolve().parents[2] / "packages"
 THE_ONE = "entity-core/src/entity_core/protocol/signed_response.py"
 
@@ -25,8 +27,8 @@ THE_ONE = "entity-core/src/entity_core/protocol/signed_response.py"
 def _set_result_calls() -> list[str]:
     found = []
     for path in sorted(PACKAGES.glob("*/src/**/*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
+        tree = source_ast(path)
+        for node in cached_walk(tree):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)

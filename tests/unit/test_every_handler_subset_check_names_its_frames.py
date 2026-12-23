@@ -20,6 +20,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.source_index import source_ast
+
 ROOT = Path(__file__).resolve().parents[2] / "packages" / "entity-handlers" / "src"
 
 #: (module, enclosing function) -> why both sides are read in the local frame.
@@ -39,7 +41,7 @@ _CHECKED = {"is_attenuated", "grant_covered_by", "grant_subset"}
 def _calls():
     for path in sorted(ROOT.rglob("*.py")):
         rel = path.relative_to(ROOT).as_posix()
-        tree = ast.parse(path.read_text())
+        tree = source_ast(path)
         stack: list[str] = []
 
         def visit(node, stack=stack, rel=rel):

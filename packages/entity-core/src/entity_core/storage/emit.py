@@ -136,25 +136,31 @@ class EmitContext:
     def from_handler_context(cls, ctx: Any, operation: str) -> EmitContext:
         """Create EmitContext for caller-authorized writes.
 
-        Uses the caller's capability as the authorizing grant. For writes
-        to paths determined by the caller's request (e.g., tree put).
-        caller_capability is None because capability IS the caller's grant.
+        Uses the caller's capability as the authorizing grant — at a
+        sub-dispatch, the sub-dispatch's authority (core -C Am. 6 row 64). For
+        writes to paths determined by the caller's request (e.g., tree put).
+        caller_capability is the chain initiator's when that differs (W6),
+        so None at an entry, where capability IS the initiator's grant.
 
         Args:
             ctx: A HandlerContext instance.
             operation: The operation name (e.g., "put").
         """
+        capability = getattr(ctx, "caller_capability_hash", None)
         return cls(
             author=ctx.remote_peer_id,
             chain_id=ctx.chain_id,
             parent_chain_id=getattr(ctx, "parent_chain_id", None),
             source="handler",
             bounds=ctx.bounds,
-            capability=getattr(ctx, "caller_capability_hash", None),
+            capability=capability,
             handler_pattern=ctx.handler_pattern,
             operation=operation,
             author_hash=getattr(ctx, "remote_identity_hash", None),
-            # caller_capability=None: capability IS the caller's grant (W6)
+            # W6: at an entry `capability` IS the initiator's, so this is
+            # None. At a sub-dispatch `capability` is the sub-dispatch's
+            # authority (core -C Am. 6 row 64) and the initiator differs.
+            caller_capability=_initiator_if_different(ctx, capability),
             admit=writer_admission(ctx),
         )
 
@@ -170,10 +176,9 @@ class EmitContext:
             ctx: A HandlerContext instance.
             operation: The operation name (e.g., "subscribe").
         """
-        caller_cap = getattr(ctx, "caller_capability_hash", None)
         handler_cap = getattr(ctx, "handler_grant_hash", None)
         # W6: Only include caller_capability when it differs from capability
-        include_caller = caller_cap if (caller_cap and caller_cap != handler_cap) else None
+        include_caller = _initiator_if_different(ctx, handler_cap)
         return cls(
             author=ctx.remote_peer_id,
             chain_id=ctx.chain_id,
@@ -186,6 +191,18 @@ class EmitContext:
             author_hash=getattr(ctx, "remote_identity_hash", None),
             caller_capability=include_caller,
         )
+
+
+def _initiator_if_different(ctx: Any, capability: bytes | None) -> bytes | None:
+    """W6: the chain initiator's capability hash when it is not
+    ``capability``. **Attribution** (§6.8 *Context propagation*): the
+    propagated value at a sub-dispatch, the caller's at an entry — never the
+    sub-dispatch's authority (core -C Amendment 6 row 64)."""
+    initiator = getattr(ctx, "attribution_capability_hash", None)
+    if initiator is None:
+        # A shim that is not a HandlerContext: its caller is the initiator.
+        initiator = getattr(ctx, "caller_capability_hash", None)
+    return initiator if (initiator and initiator != capability) else None
 
 
 # Import Entity after EmitContext to avoid circular import issues

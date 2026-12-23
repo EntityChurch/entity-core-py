@@ -22,7 +22,7 @@ from pathlib import Path
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-from entity_handlers.content.chunking import build_fastcdc
+from entity_handlers.content.chunking import build_blob
 from entity_handlers.local_files.types import TYPE_APP_FILE
 from tests.unit.test_local_files_content_mode_admits_by_l import (
     _bind,
@@ -116,7 +116,7 @@ def test_control_supplied_by_the_writer_is_written(tmp_path):
     async def go():
         env = _make_env(tmp_path)
         body = b"mine to send\n"
-        result = build_fastcdc(body)  # NOT in the store: only the write carries it
+        result = build_blob(body)  # NOT in the store: only the write carries it
         out = _put(env, "x.txt", result.blob_hash, len(body), cap=_cap(env),
                    included=_supplied(result.blob, *result.chunks))
         assert await _settle(out, expect=True)

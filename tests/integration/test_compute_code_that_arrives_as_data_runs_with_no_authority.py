@@ -13,9 +13,10 @@ the rule's and not a broken fixture.
   and never read it.
 * **K2** — an expression ``compute/lookup/tree`` reads is evaluated with no
   authority and in an empty scope.
-* **K3** — a closure runs with the applying frame's authority only when its
-  content hash is in the evaluation's authorized set, and the applying frame
-  has authority (rule 4: authority is never regained).
+* **K3** — a closure runs with the applying frame's authority only when it
+  came by a road with authority (as the road-and-memo draft's R1 restates
+  rule 3: never by its hash), and the applying frame has authority (rule 4:
+  authority is never regained).
 
 **The codes §6 fixes.** A ``store`` or a closure body behind a tree read is
 ``not_found``: its sub-expressions are referenced by hash, and a frame without
@@ -598,7 +599,7 @@ async def test_a_stored_closure_read_from_the_tree_runs_with_no_authority() -> N
 @pytest.mark.asyncio
 async def test_a_stored_closure_reached_by_hash_runs_with_authority() -> None:
     """§2.3 SA-1 / §4.8 rule 3: a ``compute/closure`` reached by content hash
-    from a frame with authority joins the authorized set."""
+    from a frame with authority comes by a road with authority."""
     p = _Peer()
     closure = p.node(Entity(type="compute/closure", data={
         "params": [], "body": p.node(p.store_expr("app/w", 1)),
@@ -715,8 +716,7 @@ def test_cx_9_fib_20_by_self_application() -> None:
 def _authorized_thunk(ctx: EvalContext) -> Entity:
     body = ctx.content_store.put(_lit(9))
     closure = Entity(type="compute/closure", data={"params": [], "body": body, "env": None})
-    ctx.authorized_closures.add(Entity(type=closure.type, data=closure.data).compute_hash())
-    return closure
+    return ctx.keep(closure, road=True)
 
 
 def _closure_in_a_stored_environment(ctx: EvalContext, *, env_created: bool) -> Entity:
@@ -746,30 +746,28 @@ def _closure_in_a_stored_environment(ctx: EvalContext, *, env_created: bool) -> 
     return Entity(type="compute/apply", data={"fn": c1, "args": {}})
 
 
-def test_a_closure_reached_by_hash_through_a_stored_environment_runs_with_authority() -> None:
-    """§4.8 rule 3: *"every `compute/closure` entity reached by content hash
-    from such a frame"*. ``C2`` is reached by hash through ``C1``'s stored
-    environment, which ``C1``'s own hash fixes — supplied code, as go's
-    ``LoadScope`` reads it (a request-named scope's bindings go through
-    ``resolve``). Red before: py admitted the binding without recording it,
-    so ``C2``'s body ran with no authority and did not resolve."""
+@pytest.mark.parametrize("env_created", [False, True])
+def test_a_closure_reached_by_hash_through_a_stored_environment_runs_with_authority(
+    env_created: bool,
+) -> None:
+    """§4.8 rule 3 and §4.3 ``load_scope`` as road-and-memo R1 restates them:
+    ``C1`` is reached by a hash in the supplied graph (SA-1), so it comes by a
+    road with authority, and ``C2``, restored from ``C1``'s stored
+    environment, takes ``C1``'s road. Red before B-474's fix: py admitted the
+    binding without recording it, so ``C2``'s body ran with no authority.
+
+    ``env_created`` is the half R1 moved. 3.41 keyed the record on whether
+    THIS evaluation had captured a scope with the env's hash, refusing ``C2``
+    then, so that a capture could not launder a closure a frame without
+    authority built. That was a test on a hash too: whether a supplied
+    closure's environment coincides with a capture decides nothing now. The
+    laundering it guarded is closed where it happens — an environment this
+    evaluation captured is restored in flight, as bound, and a closure in it
+    keeps the road it had (CX-12, CX-14)."""
     ctx = _bare_ctx()
-    v = evaluate(_closure_in_a_stored_environment(ctx, env_created=False), Scope(), Budget(), ctx)
+    v = evaluate(_closure_in_a_stored_environment(ctx, env_created=env_created), Scope(), Budget(), ctx)
     assert not is_error(v), v
     assert ctx.entity_tree.get(ctx.entity_tree.normalize_uri("app/w")) is not None
-
-
-def test_a_closure_captured_by_this_evaluation_earns_nothing_from_the_capture() -> None:
-    """The other half, and why the record is keyed on the environment's
-    origin: a scope THIS evaluation captured holds in-flight values, whose
-    authority was decided where each was built — a closure a frame without
-    authority built, captured beside authorized code, must not be laundered by
-    the capture. ``C2`` was never built or reached by hash here, so it runs
-    with none."""
-    ctx = _bare_ctx()
-    v = evaluate(_closure_in_a_stored_environment(ctx, env_created=True), Scope(), Budget(), ctx)
-    assert is_error(v) and v["data"]["code"] == ERR_NOT_FOUND, v
-    assert ctx.entity_tree.get(ctx.entity_tree.normalize_uri("app/w")) is None
 
 
 def test_rule_4_control_an_authorized_closure_runs_in_a_frame_with_authority() -> None:
@@ -793,7 +791,7 @@ def test_rule_4_holds_at_map() -> None:
     closure = Entity(type="compute/closure", data={
         "params": ["x"], "body": ctx.content_store.put(_lit(9)), "env": None,
     })
-    ctx.authorized_closures.add(Entity(type=closure.type, data=closure.data).compute_hash())
+    ctx.keep(closure, road=True)
     assert _eval_builtin(BUILTIN_MAP, {"collection": [1], "fn": closure}, Budget(), ctx) == [9]
 
     out = _eval_builtin(

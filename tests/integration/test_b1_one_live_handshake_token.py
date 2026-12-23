@@ -36,6 +36,7 @@ from entity_core.peer.session_entity import (
 from entity_core.protocol.auth import create_identity_entity
 from entity_core.storage.emit import EmitResult
 from entity_core.utils.ecf import normalize_hash
+from tests.source_index import cached_walk, source_ast
 
 PEER_PY = Path(inspect.getfile(Peer))
 
@@ -72,14 +73,14 @@ class TestTheRecordStepRevokesNothing:
     calls writes no marker, and no mint site writes the slot around it."""
 
     def test_the_record_step_writes_no_marker(self) -> None:
-        tree = ast.parse(PEER_PY.read_text())
+        tree = source_ast(PEER_PY)
         step = next(
-            fn for fn in ast.walk(tree)
+            fn for fn in cached_walk(tree)
             if isinstance(fn, ast.FunctionDef) and fn.name == "_record_handshake_token"
         )
         called = {
             getattr(n.func, "attr", None) or getattr(n.func, "id", None)
-            for n in ast.walk(step) if isinstance(n, ast.Call)
+            for n in cached_walk(step) if isinstance(n, ast.Call)
         }
         assert "write_revocation_marker" not in called, "a mint revokes nothing (-F F1)"
 
@@ -91,14 +92,14 @@ class TestTheRecordStepRevokesNothing:
     def test_no_mint_site_writes_the_slot_itself(self) -> None:
         """Every write of the granter's slot goes through the one step, which
         also takes back the fresh record when the write is refused."""
-        tree = ast.parse(PEER_PY.read_text())
+        tree = source_ast(PEER_PY)
         offenders: list[str] = []
-        for fn in ast.walk(tree):
+        for fn in cached_walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             if fn.name == "_record_handshake_token":
                 continue
-            for node in ast.walk(fn):
+            for node in cached_walk(fn):
                 if not isinstance(node, ast.Call):
                     continue
                 name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)

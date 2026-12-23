@@ -71,6 +71,7 @@ from entity_core.capability.grant import Grant
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.messages import ExecuteResponse
+from tests.source_index import cached_walk, source_ast, source_nodes
 
 PACKAGES = Path(__file__).resolve().parents[2] / "packages"
 
@@ -143,8 +144,8 @@ def _literal_status_code_pairs() -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
     for path in sorted(PACKAGES.rglob("*.py")):
         rel = str(path.relative_to(PACKAGES))
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
+        tree = source_ast(path)
+        for node in cached_walk(tree):
             if isinstance(node, ast.Call):
                 name = getattr(node.func, "id", None) or getattr(
                     node.func, "attr", None
@@ -408,7 +409,7 @@ class TestThe501SlotIsOneSpelling:
         offenders = sorted(
             f"{path.relative_to(PACKAGES)}:{node.lineno} {node.value!r}"
             for path in PACKAGES.rglob("*.py")
-            for node in ast.walk(ast.parse(path.read_text()))
+            for node in source_nodes(path)
             if isinstance(node, ast.Constant)
             and node.value in SECTION_9_1_FORBIDDEN_501_SYNONYMS
         )
@@ -487,8 +488,8 @@ class TestTheRowIsAuditedByItsInputNotByItsStatus:
         found: dict[str, tuple[int, str]] = {}
         for path in sorted(PACKAGES.rglob("*.py")):
             rel = str(path.relative_to(PACKAGES))
-            tree = ast.parse(path.read_text())
-            for node in ast.walk(tree):
+            tree = source_ast(path)
+            for node in cached_walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
                 if not any(

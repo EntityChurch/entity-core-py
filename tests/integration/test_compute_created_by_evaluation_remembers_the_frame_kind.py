@@ -1,5 +1,7 @@
 """COMPUTE 3.41 §4.2: ``created_by_evaluation`` remembers which kind of frame put
-each entity. Rows CX-10 and CX-12; CX-11 is held for arch's ruling.
+each entity. Rows CX-10 (as the road-and-memo draft restates it) and CX-12;
+CX-11, as that draft corrects it, is in
+``test_compute_a_closures_authority_follows_its_road.py`` with CX-13…CX-16.
 
 §4.2: *"`created_by_evaluation(hash, ctx)` `[MUST]` holds when this evaluation's
 own steps put the entity into the content store … **In a frame without authority
@@ -229,13 +231,13 @@ def test_a_put_by_a_frame_without_authority_resolves_in_one() -> None:
 
 
 # ---------------------------------------------------------------------------
-# §4.8: an authorized closure's bindings ride it; any other closure's do not
+# §4.8: the bindings of a closure that came by a road with authority ride it
 # ---------------------------------------------------------------------------
 
 
 def _authorized_closure_over_x(ctx: EvalContext) -> Entity:
     """``let x = construct(app/thing, {v: 42}) in lambda() x``, evaluated by the
-    frame with authority. The closure joins the authorized set, and its
+    frame with authority. The closure comes by a road with authority, and its
     environment is a capture. ``x`` is an entity, so the capture stores the
     binding by hash, and the binding has to be admitted on its own too."""
     put = ctx.content_store.put
@@ -252,15 +254,17 @@ def _authorized_closure_over_x(ctx: EvalContext) -> Entity:
 
 
 def test_an_authorized_closures_bindings_ride_it_into_a_frame_without_authority() -> None:
-    """§4.8: *"The bindings of a closure in the authorized set that it applies
-    still resolve as N4 says: they ride that closure."* The frame with
-    authority captured the environment, so the frame-kind rule alone would
-    refuse it. Here the closure carries it."""
+    """§4.8 as road-and-memo R1 restates it: *"The bindings of a closure that
+    came by a road with authority still resolve as N4 says: they ride that
+    closure."* The frame with authority captured the environment, so the
+    frame-kind rule alone would refuse it. Here the closure carries it — read
+    from the store, as for a closure reached by hash (SA-1); one built in
+    flight restores its environment as bound."""
     ctx = _bare_ctx(content_store_access=True)
     closure = _authorized_closure_over_x(ctx)
     none = ctx.without_authority()
 
-    loaded = _load_scope(closure.data["env"], none, rides=True)
+    loaded = _load_scope(closure.data["env"], none, road=True)
 
     assert isinstance(loaded, Scope), loaded
     assert loaded.get("x").data == {"v": 42}
@@ -268,8 +272,8 @@ def test_an_authorized_closures_bindings_ride_it_into_a_frame_without_authority(
 
 def test_any_other_closures_environment_is_scope_unreachable_without_authority() -> None:
     """§4.8: *"Any other closure's environment it cannot admit is
-    `scope_unreachable` (§2.3 N8)"*. Same environment, but the closure is
-    outside the authorized set."""
+    `scope_unreachable` (§2.3 N8)"*. Same environment, but loaded for a
+    closure with no road."""
     ctx = _bare_ctx(content_store_access=True)
     closure = _authorized_closure_over_x(ctx)
 
@@ -309,10 +313,11 @@ def _cx12(p: _Peer) -> Entity:
 @pytest.mark.asyncio
 async def test_cx_12_capturing_a_closure_authorizes_nothing() -> None:
     """``P`` holds a lambda with no params whose body is ``store(W,
-    literal(1))``. ``h`` is authorized, and its environment holds ``c``, the
-    closure the tree read produced. Loading that environment, which this
-    evaluation captured, must not put ``c`` in the authorized set. So ``c``
-    runs with no authority, and its body is CX-8's ``not_found``."""
+    literal(1))``. ``h`` came by a road with authority, and its environment
+    holds ``c``, the closure the tree read produced. Restoring that
+    environment, which this evaluation captured, restores ``c`` as it was
+    bound — with no road. So ``c`` runs with no authority, and its body is
+    CX-8's ``not_found``."""
     p = _Peer()
     p.bind("app/p", p.lam([], p.store_expr("app/w", 1)))
     p.bind("app/e", _cx12(p))
@@ -336,56 +341,3 @@ async def test_cx_12_control_the_same_lambda_reached_by_hash_writes() -> None:
     written = p.read("app/w")
     assert written is not None and written.data == 1, written
 
-
-# ---------------------------------------------------------------------------
-# CX-11: HELD for arch's ruling (go -09-d G-09d2-1). This pins what py answers
-# today and where. It is not a claim about what the row should answer.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_cx_11_held_for_arch_ruling_py_refuses_at_the_tree_read_lambdas_own_body(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``let s = literal(42) in let f = lambda() s in apply(fn: lookup/tree(P),
-    args: {g: f})``, with ``P`` holding ``lambda(g) apply(fn: g, args: {})``.
-    Arch's row expects ``42``. Go answers ``not_found`` and reads it as *"at
-    f's body"*.
-
-    py answers ``not_found`` too, but the refusal comes earlier, at the body of
-    the lambda ``P`` holds (``apply(fn: g, args: {})``). The tree read builds
-    that closure in a frame without authority, it is outside the authorized
-    set, and its body is reached by hash. No frame of this evaluation put that
-    body, so §4.2's Tier 1 refuses it. ``f`` is never applied, so whether
-    ``f``'s body rides (go's question) is never reached.
-
-    For ``42`` both of these would have to resolve in a frame without
-    authority: the tree-read code's own sub-expressions, then ``f``'s body. A
-    general rule that admits what tree-read code names by hash would also
-    admit CX-10's ``H``. When arch rules, this row flips or is deleted."""
-    p = _Peer()
-    g_apply = Entity(type="compute/apply", data={"fn": p.node(_sc("g")), "args": {}})
-    p_body = p.node(g_apply)
-    p.bind("app/p", Entity(type="compute/lambda", data={"params": ["g"], "body": p_body}))
-    f = p.lam([], _sc("s"))
-    f_body = f.data["body"]
-    p.bind("app/e", p.let("s", _lit(42), p.let(
-        "f", f, p.apply(_tree("app/p"), {"g": _sc("f")}),
-    )))
-
-    seen: list[tuple[bytes, str, bool, bool]] = []
-    original = EvalContext.resolve_or_error
-
-    def spy(self: EvalContext, h: bytes, label: str):
-        out = original(self, h, label)
-        seen.append((h, label, self.no_authority, is_error(out)))
-        return out
-
-    monkeypatch.setattr(EvalContext, "resolve_or_error", spy)
-
-    r = await p.eval("app/e")
-
-    assert _error_code(r) == ERR_NOT_FOUND
-    refusals = [(h, label, none) for h, label, none, refused in seen if refused]
-    assert refusals == [(p_body, "closure body", True)], refusals
-    assert all(h != f_body for h, *_ in seen), "f's body was reached; the refusal moved"

@@ -14,9 +14,11 @@ executing handler's grant"*.
 it. go carries the act's authority in a field of its own
 (``SubDispatchGrant``) beside a zero ``CallerCapability``, so a check that
 read only the caller found nothing. py's dispatcher hands the child the
-capability the dispatch ran under as ``caller_capability`` whenever no
-caller's capability propagates (``Peer._dispatch_local_execute``:
-``effective_caller_capability``), so each handler-side check — capability
+capability the dispatch ran under as ``caller_capability`` — since core
+``-C`` Amendment 6 row 64, always, and never the propagated initiator
+(``Peer._dispatch_local_execute``: ``child_caller_capability``;
+``test_c_am6_rows_63_64_a_sub_dispatch_runs_under_its_own_authority.py``), so
+each handler-side check — capability
 ``revoke``'s marker and ``configure``'s policy path, IDENTITY ``configure``'s
 bound, ``keep``'s reach — reads the handler's grant. **Mutation-checked
 2026-12-09:** handing the child ``{}`` instead of that capability (go's
@@ -359,31 +361,31 @@ class TestNoAuthority:
 
 
 # ---------------------------------------------------------------------------
-# The peer's own act: py's two operations disagree (SA-PY-154, open)
+# The peer's own act passes both path checks (SA-PY-154, ruled: -C Am. 6 row 63)
 # ---------------------------------------------------------------------------
 
 
-class TestThePeersOwnActPinsSaPy154:
-    """Not the own-behalf row: no capability, marked ``PEER``. §6.2 says *"A
-    null caller capability is no authority here"*; go's ``CheckActPath``
-    passes the peer's own act at both. py refuses it at ``revoke`` and admits
-    it at ``configure``. Pinned so a change to either is a decision, not a
-    drift; SA-PY-154 asks arch which reading is the text's.
+class TestThePeersOwnActPassesRow63:
+    """Not the own-behalf row: no capability, marked ``PEER``. Core ``-C``
+    Amendment 6 row 63 ruled SA-PY-154: *"A dispatch that is the peer's own act
+    (§5.2) is not a null capability, and passes this check"* — at ``revoke``
+    as at ``configure``. py refused it at ``revoke`` until then.
 
     The dispatch authority covers both operations everywhere, as the B-466
-    controls' does, so a refusal here is the handler's, not dispatch's."""
+    controls' does, so a refusal here would be the handler's, not dispatch's.
+    The fail-closed control (no capability, not marked ``PEER``) is
+    :class:`TestNoAuthority`."""
 
     @pytest.mark.asyncio
-    async def test_revoke_refuses_it(self, peer):
+    async def test_revoke_admits_it(self, peer):
         token = b"\x00" + b"\x35" * 32
         result = await peer._dispatch_local_execute(
             f"entity://{peer.peer_id}/{CAPABILITY_HANDLER_PATTERN}", "revoke",
             {"data": {"token": token}}, _peer_dispatch_authority(peer), None, None,
             propagated_caller_capability={}, origin=DispatchOrigin.PEER,
         )
-        assert (result.status, result.code) == (403, "capability_denied")
-        assert "the marker this revoke would write" in (result.error or "")
-        assert _bound(peer, f"system/capability/revocations/{token.hex()}") is None
+        assert result.status == 200, (result.status, result.code, result.error)
+        assert _bound(peer, f"system/capability/revocations/{token.hex()}") is not None
 
     @pytest.mark.asyncio
     async def test_configure_admits_it(self, peer):

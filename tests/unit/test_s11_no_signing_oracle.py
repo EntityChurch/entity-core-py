@@ -48,6 +48,8 @@ from __future__ import annotations
 import ast
 import pathlib
 
+from tests.source_index import cached_walk, parse_source, source_text
+
 PACKAGES = pathlib.Path(__file__).resolve().parents[2] / "packages"
 
 SIGNING_FUNCTIONS = frozenset({"create_signature_entity"})
@@ -66,7 +68,7 @@ MINIMUM_SITES = 14
 
 def _module_sources() -> list[tuple[str, str]]:
     return [
-        (str(p.relative_to(PACKAGES)), p.read_text())
+        (str(p.relative_to(PACKAGES)), source_text(p))
         for p in sorted(PACKAGES.rglob("*.py"))
     ]
 
@@ -83,7 +85,7 @@ def _recomputes_a_hash(node: ast.expr) -> bool:
 def _local_assignments(fn: ast.AST) -> dict[str, list[ast.expr]]:
     """Every simple-name assignment inside ``fn``, name → assigned values."""
     out: dict[str, list[ast.expr]] = {}
-    for node in ast.walk(fn):
+    for node in cached_walk(fn):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name):
@@ -125,14 +127,14 @@ def _signing_sites():
     """Yield ``(path, lineno, target_expr, enclosing_function)``."""
     for path, source in _module_sources():
         try:
-            tree = ast.parse(source)
+            tree = parse_source(source)
         except SyntaxError:  # pragma: no cover - would be a broken file
             continue
         functions = [
-            n for n in ast.walk(tree)
+            n for n in cached_walk(tree)
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
-        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        for call in (n for n in cached_walk(tree) if isinstance(n, ast.Call)):
             name = (
                 call.func.id if isinstance(call.func, ast.Name)
                 else call.func.attr if isinstance(call.func, ast.Attribute)

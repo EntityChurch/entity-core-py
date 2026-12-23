@@ -120,6 +120,7 @@ from entity_core.protocol.framing import (
     ecf_encode,
 )
 from entity_core.utils.ecf import compute_ecf_hash
+from tests.source_index import cached_walk, source_ast
 from tests.wire_frames import root_entity
 
 _PACKAGES = pathlib.Path(__file__).resolve().parents[2] / "packages"
@@ -162,10 +163,10 @@ def _decode_sites() -> dict[str, list[int]]:
     sites: dict[str, list[int]] = {}
     for path in _PACKAGES.rglob("*.py"):
         try:
-            tree = ast.parse(path.read_text())
+            tree = source_ast(path)
         except SyntaxError:  # pragma: no cover - defensive
             continue
-        for node in ast.walk(tree):
+        for node in cached_walk(tree):
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)

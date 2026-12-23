@@ -10,6 +10,14 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⚠ **PARALLEL AGENT SUITES COLLIDE ON FIXED TEST PORTS. READ `Errno 98` AS THE HOST, AND RE-RUN THE FILE ALONE.**
+  *2026-12-09, nine worktree agents. Enforcement point: none; `make test` runs serially and is unaffected. The fix
+  is ephemeral ports (`19101` and `19411` are each claimed by several files under `tests/integration/`).* Every agent
+  reported one to ten `address already in use` errors in its full run, each gone when the file ran alone. A new
+  integration test binds port 0. **SendMessage was unavailable in this session**, so a follow-up to a finished agent
+  is a fresh agent with the whole brief; all nine briefs this round carried the fast-forward-to-`dev` line, and all
+  nine agents reported a `dev` base.
+
 - ⛔ **A BACKGROUND COMMAND CAN BE REPORTED "COMPLETED" WHILE IT IS STILL RUNNING. READ ITS `rc=` LINE OR WAIT ON
   `/proc/<pid>`, NEVER ON THE NOTICE.**
   *2026-12-09, the `d5f4d5cb` round. Enforcement point: every long run here appends `echo "<name> rc=$?"` to its log;

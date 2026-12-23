@@ -11,9 +11,11 @@ type — NATIVE-TYPE-SYSTEM §7.3's ``validate_value``: a primitive (or a
 type extending one, §5.5.2) by its value, a record type by descending
 into it, ``array_of`` / ``map_of`` element by element, ``union_of`` by
 matching a variant (§7.3.1). A failure inside a member is reported under
-that top-level member's name (core §3.10, core -M M3). Generic
-resolution (§6.6) is not built: a ``type_param`` member is reported in
-``unevaluated_fields`` rather than judged.
+that top-level member's name (core §3.10, core -M M3), and one inside no
+member under ``""`` (-M Am. 1 §9.5 (e)). A type the walk cannot resolve, or
+resolve within NATIVE-TYPE-SYSTEM §15.3's depth, fails closed (§9.5 (b)).
+Generic resolution (§6.6) is not built: a ``type_param`` member is reported
+in ``unevaluated_fields`` rather than judged.
 
 Phase 2 — constraint dispatch. For each field-spec whose
 ``constraints`` array is non-empty, the type handler dispatches each
@@ -450,17 +452,43 @@ async def _op_validate(
             "system/type:validate requires either params.type_name or entity.type",
         )
 
+    # ⭐ **A failure that is inside no member names `field: ""`** (core -M
+    # Am. 1 §9.5 (e)): *"When no member failed (for example, `data` is not a
+    # map), `field` is the empty string."* The three arms below — the type
+    # does not resolve, its `extends` chain does not, `data` is not what the
+    # type's slot holds — are each a failure of no member of `data`.
+    #
+    # ⛔ **They named `type`, `extends` and `data`** (our SA-PY-158): `type`
+    # is the entity's, not a member of its `data`, and `extends` and `data`
+    # are no members of an instance's `data` at all — three locations a
+    # reader would look for and not find.
+    entity_data = entity.get("data")
+
+    # §9.5 (c), NATIVE-TYPE-SYSTEM §5.5.2: *"Validate as the primitive
+    # type."* A type that is, or only extends, a primitive validates its
+    # `data` as that primitive — never as a record.
+    descent = _Descent(ctx)
+    shape = descent.shape(type_name)
+    if shape.primitive is not None:
+        reason = _primitive_check(shape.primitive, entity_data)
+        return _ok_result(
+            valid=reason is None,
+            violations=[] if reason is None else [
+                _Violation(field="", kind="structural", reason=(
+                    reason if shape.primitive == type_name
+                    else f"type {type_name} extends {shape.primitive}: {reason}"
+                )),
+            ],
+            unevaluated_fields=[],
+        )
+
     type_def = _resolve_type(type_name, ctx)
     if type_def is None:
-        # Spec is silent on the "type not found" case at the result
-        # level. Reporting this as a structural violation on the
-        # entity's `type` field is the §8.5 shape and mirrors the
-        # "constraint type has no handler" honesty principle.
         return _ok_result(
             valid=False,
             violations=[
                 _Violation(
-                    field="type",
+                    field="",
                     kind="structural",
                     reason=f"type definition not found: system/type/{type_name}",
                 )
@@ -475,18 +503,17 @@ async def _op_validate(
         return _ok_result(
             valid=False,
             violations=[
-                _Violation(field="extends", kind="structural", reason=walk_error)
+                _Violation(field="", kind="structural", reason=walk_error)
             ],
             unevaluated_fields=sorted(unevaluated),
         )
 
-    entity_data = entity.get("data")
     if not isinstance(entity_data, dict):
         return _ok_result(
             valid=False,
             violations=[
                 _Violation(
-                    field="data",
+                    field="",
                     kind="structural",
                     reason="entity.data is not an object",
                 )
@@ -577,6 +604,14 @@ def _effective_fields(
     chain: list[dict[str, Any]] = []
     cursor: dict[str, Any] | None = type_data
     while cursor is not None:
+        # NATIVE-TYPE-SYSTEM §15.3's resolution depth, failed closed (core
+        # -M Am. 1 §9.5 (a)): a chain the walk did not finish was not shown
+        # to hold.
+        if len(chain) >= _MAX_TYPE_DEPTH:
+            return (
+                fields, unevaluated,
+                f"extends chain deeper than {_MAX_TYPE_DEPTH}",
+            )
         name = cursor.get("name")
         if isinstance(name, str):
             if name in visited:
@@ -646,9 +681,20 @@ _PRIMITIVES = frozenset({
 #: never in type references: a value is finite, so a self-referential record
 #: type is walked exactly as deep as the value goes and no further. Set to the
 #: §4.10(d) receive bound, which a member of a received entity's `data` sits
-#: several levels inside, so it binds only on a locally built value — and a
-#: member it cuts off is reported in ``unevaluated_fields``, never judged.
+#: several levels inside, so it binds only on a locally built value.
+#:
+#: ⭐ **A member it cuts off FAILS, closed** (core -M Am. 1 §9.5 (a)/(b):
+#: descent is bounded by NATIVE-TYPE-SYSTEM §15.3, and *"`valid: true` there
+#: would claim a check nobody ran"*). ⛔ It was reported in
+#: ``unevaluated_fields`` with ``valid`` unmoved, which is `valid: true` for a
+#: value nobody checked to the bottom — the answer go's validator does not
+#: give for the same input.
 _MAX_VALUE_DEPTH = MAX_RECEIVE_NESTING_DEPTH
+
+#: NATIVE-TYPE-SYSTEM §15.3's RECOMMENDED resolution depth, for an `extends`
+#: chain: *"Implementations SHOULD limit resolution depth to a RECOMMENDED
+#: maximum of 64 levels."* Past it the type does not resolve, and fails closed.
+_MAX_TYPE_DEPTH = 64
 
 
 class _Unchecked:
@@ -692,11 +738,12 @@ class _Descent:
     chain, does not resolve. A member whose declared type cannot be resolved
     was not shown to be of it.
 
-    **Only this validator's own gaps are :data:`_UNCHECKED`** — reported in
+    **Only this validator's own gap is :data:`_UNCHECKED`** — reported in
     ``unevaluated_fields`` (*"fields the validator could not interpret"*,
     core §3.10) with ``valid`` unmoved: a ``type_param``, because §6.6's
-    ``resolve_generic`` is not built here, and a value nested past
-    :data:`_MAX_VALUE_DEPTH`. Neither is a defect in the entity or its type.
+    ``resolve_generic`` is not built here. A value nested past
+    :data:`_MAX_VALUE_DEPTH` was one too, and now fails closed (-M Am. 1
+    §9.5: descent is bounded by §15.3, and a bound is not a pass).
     """
 
     def __init__(self, ctx: HandlerContext) -> None:
@@ -730,6 +777,10 @@ class _Descent:
                 return _Shape(primitive=parent)
             if parent in visited:
                 return _Shape(unresolved=f"extends cycle detected at {parent}")
+            if len(visited) >= _MAX_TYPE_DEPTH:
+                return _Shape(
+                    unresolved=f"extends chain deeper than {_MAX_TYPE_DEPTH}",
+                )
             visited.add(parent)
             nxt = _resolve_type(parent, self._ctx)
             if nxt is None:
@@ -748,7 +799,7 @@ class _Descent:
 
     def value(self, value: Any, spec: Any, depth: int) -> _Verdict:
         if depth > _MAX_VALUE_DEPTH:
-            return _UNCHECKED
+            return f"value nests deeper than {_MAX_VALUE_DEPTH}"
         if not isinstance(spec, dict):
             return "field-spec is not a map"
 
@@ -890,6 +941,24 @@ def _structural_check(
         elif verdict is not None:
             out.append(_Violation(field=fname, kind="structural", reason=verdict))
     return out, unchecked
+
+
+def value_type_violation(
+    value: Any, type_name: str, ctx: HandlerContext,
+) -> str | None:
+    """Why ``value`` is not a ``type_name``, or ``None`` when it is.
+
+    This is the same descent `validate` runs (NATIVE-TYPE-SYSTEM §7.3
+    ``validate_value``, core -M M3), against this peer's registered types and
+    through every type ``type_name`` names. It is for a handler judging its
+    own ``params`` against its ``input_type``: core §5.2 member types stops at
+    ``params.data``, which is *"the handler's to judge (`400
+    invalid_params`)"*. A definition that does not resolve fails closed, as it
+    does at `validate`. A member this validator cannot judge (:data:`_UNCHECKED`)
+    is not a defect in the value, so it conforms here.
+    """
+    verdict = _Descent(ctx).value(value, {"type_ref": type_name}, 0)
+    return verdict if isinstance(verdict, str) else None
 
 
 def _primitive_check(type_ref: str, value: Any) -> str | None:

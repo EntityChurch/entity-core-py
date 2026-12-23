@@ -24,6 +24,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.source_index import cached_walk, source_ast
+
 PACKAGES = Path(__file__).resolve().parents[2] / "packages"
 GUARDS = {"no_authority", "caller_authority_refusal"}
 
@@ -43,7 +45,7 @@ def _passes_caller_capability(call: ast.Call) -> bool:
 
 
 def _calls_guard(fn: ast.AST) -> bool:
-    for n in ast.walk(fn):
+    for n in cached_walk(fn):
         if isinstance(n, ast.Call):
             f = n.func
             name = f.id if isinstance(f, ast.Name) else getattr(f, "attr", None)
@@ -55,15 +57,15 @@ def _calls_guard(fn: ast.AST) -> bool:
 def _sites() -> dict[tuple[str, str], bool]:
     found: dict[tuple[str, str], bool] = {}
     for path in PACKAGES.rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for fn in ast.walk(tree):
+        tree = source_ast(path)
+        for fn in cached_walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             arms = any(
                 isinstance(n, ast.Call)
                 and getattr(n.func, "attr", None) == "execute_with_capability"
                 and _passes_caller_capability(n)
-                for n in ast.walk(fn)
+                for n in cached_walk(fn)
             )
             if arms:
                 found[(path.name, fn.name)] = _calls_guard(fn)

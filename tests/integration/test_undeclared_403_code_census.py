@@ -56,6 +56,8 @@ import ast
 import collections
 import pathlib
 
+from tests.source_index import source_nodes
+
 PACKAGES = pathlib.Path(__file__).resolve().parents[2] / "packages"
 
 #: Emit helpers whose first two positional arguments are ``(status, code)``.
@@ -241,7 +243,7 @@ def _emissions_at_403() -> list[tuple[str, int, str]]:
     out: list[tuple[str, int, str]] = []
     for path in sorted(PACKAGES.glob("*/src/**/*.py")):
         rel = path.relative_to(PACKAGES).as_posix()
-        for node in ast.walk(ast.parse(path.read_text())):
+        for node in source_nodes(path):
             code: str | None = None
             if isinstance(node, ast.Call) and len(node.args) >= 2:
                 name = getattr(node.func, "id", None) or getattr(

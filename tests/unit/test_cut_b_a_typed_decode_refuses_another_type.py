@@ -28,7 +28,7 @@ from entity_core.storage.tree_registry import TreeRegistry
 from entity_handlers.content.chunking import (
     ContentReassemblyError,
     ContentVerificationError,
-    build_fixed_size,
+    build_blob,
     persist,
     reassemble_content,
     verify_content,
@@ -115,7 +115,7 @@ class TestMergeRefusesWhatIsNotItsSource:
 class TestAChunkIsAChunk:
     def _blob_naming(self, impostor: Entity):
         store = ContentStore()
-        built = build_fixed_size(b"hello world")
+        built = build_blob(b"hello world")
         persist(built, store)
         blob = built.blob
         store.put(impostor)

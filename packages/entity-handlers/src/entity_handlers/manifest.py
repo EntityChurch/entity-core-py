@@ -187,10 +187,12 @@ CONTINUATION_HANDLER_MANIFEST = build_handler_manifest(
             "input_type": "primitive/any",
             "output_type": "system/continuation/install-result",
         },
-        # §3.1 names each `*-request` input type (§2.5, §2.6).
+        # §3.1 names each `*-request` input type (§2.5, §2.6), and declares
+        # no `output_type` for `advance`: §3.3-§3.5 answer `{advanced, …}`,
+        # carried as `primitive/any`. `system/continuation/advance-result`
+        # was declared here and is defined by no specification (§7.3).
         "advance": {
             "input_type": "system/continuation/advance-request",
-            "output_type": "system/continuation/advance-result",
         },
         # CONTINUATION §3.1 declares no `output_type` for `resume`: §3.7
         # answers with the resumed dispatch's own response, whose type is the
@@ -748,6 +750,13 @@ LOCAL_FILES_HANDLER_MANIFEST = build_handler_manifest(
         },
         "list": {"output_type": "local/files/directory"},
         "delete": {"output_type": "local/files/deleted"},
+        # v1.6 DRAFT 4 §3.2 item 1 (MUST): a mounted file's bytes are read
+        # through its path, under a grant on that path. Advertised, it also
+        # reaches the session grant, which is built from these keys.
+        "get-request": {
+            "input_type": "local/files/get-request",
+            "output_type": "system/content/content-response",
+        },
     },
     internal_scope=[
         {
@@ -1055,7 +1064,7 @@ ALL_HANDLER_MANIFESTS = [
     TYPE_CONSTRAINT_HANDLER_MANIFEST,  # EXTENSION-TYPE v1.1 (standard constraint dispatch)
     CONTENT_HANDLER_MANIFEST,  # EXTENSION-CONTENT v3.5 (get + ingest)
     SUBSTITUTE_HTTP_HANDLER_MANIFEST,  # CDN corridor v1 (http:try)
-    LOCAL_FILES_HANDLER_MANIFEST,  # DOMAIN-LOCAL-FILES v1.2 (read/write/list/delete/watch)
+    LOCAL_FILES_HANDLER_MANIFEST,  # DOMAIN-LOCAL-FILES (read/write/list/delete/get-request)
     REGISTRY_HANDLER_MANIFEST,  # EXTENSION-REGISTRY v1.0 (substrate + local-name backend)
     DISCOVERY_HANDLER_MANIFEST,  # EXTENSION-DISCOVERY v1.0 (substrate + mDNS backend)
     RELAY_HANDLER_MANIFEST,  # EXTENSION-RELAY v1.0 (Mode F forward + Mode S store-and-poll)

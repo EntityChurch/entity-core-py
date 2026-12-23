@@ -26,6 +26,10 @@ TYPE_ROOT_CONFIG: str = "local/files/root-config"
 TYPE_WATCHER_CONFIG: str = "local/files/watcher-config"
 TYPE_WRITE_REQUEST: str = "local/files/write-request"
 TYPE_WATCH_REQUEST: str = "local/files/watch-request"
+#: ``get-request``'s input (DOMAIN-LOCAL-FILES v1.6 DRAFT 4 §3.2 item 1,
+#: EXTENSION-CONTENT §4.2's convention): the blob the caller believes the
+#: path holds, and the chunks of it to return.
+TYPE_GET_REQUEST: str = "local/files/get-request"
 
 
 # Per DOMAIN-LOCAL-FILES v1.2 §2. ``optional: true`` flags follow the
@@ -127,6 +131,14 @@ LOCAL_FILES_TYPE_DEFS: list[dict[str, Any]] = [
             "debounce_ms": {"type_ref": "primitive/uint", "optional": True},
         },
     },
+    {
+        "name": TYPE_GET_REQUEST,
+        "description": "get-request operation parameters (v1.6 §3.2 item 1; CONTENT §4.2).",
+        "fields": {
+            "blob_hash": {"type_ref": "system/hash"},
+            "hashes": {"array_of": {"type_ref": "system/hash"}},
+        },
+    },
 ]
 
 
@@ -137,6 +149,7 @@ __all__ = [
     "TYPE_DIRECTORY_ENTRY",
     "TYPE_APP_FILE",
     "TYPE_FILE",
+    "TYPE_GET_REQUEST",
     "TYPE_ROOT_CONFIG",
     "TYPE_WATCH_REQUEST",
     "TYPE_WATCHER_CONFIG",

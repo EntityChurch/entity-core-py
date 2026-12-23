@@ -31,6 +31,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.source_index import cached_walk, source_ast
+
 HANDLERS = (
     Path(__file__).resolve().parents[2]
     / "packages" / "entity-handlers" / "src" / "entity_handlers"
@@ -81,7 +83,7 @@ def _private_functions_and_uses() -> tuple[set[str], set[str]]:
     """Module-level `_name()` functions defined in `identity.py`, and which
     of those names are referenced anywhere else in the repo's source or
     tests."""
-    tree = ast.parse(IDENTITY.read_text())
+    tree = source_ast(IDENTITY)
     defined: dict[str, int] = {}
     for node in tree.body:
         if (
@@ -119,10 +121,10 @@ def _private_functions_and_uses() -> tuple[set[str], set[str]]:
 def _constants_and_uses() -> tuple[set[str], set[str]]:
     """Handler-id constants defined in `identity.py`, and the names used
     anywhere in it other than at their own assignment."""
-    tree = ast.parse(IDENTITY.read_text())
+    tree = source_ast(IDENTITY)
     defined: set[str] = set()
     assigned_at: set[int] = set()
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if (
@@ -132,7 +134,7 @@ def _constants_and_uses() -> tuple[set[str], set[str]]:
                     defined.add(target.id)
                     assigned_at.add(target.lineno)
     used: set[str] = set()
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if (
             isinstance(node, ast.Name)
             and node.id.startswith("HANDLER_ID_")

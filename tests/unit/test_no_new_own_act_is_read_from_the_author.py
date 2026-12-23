@@ -40,6 +40,8 @@ import ast
 import re
 from pathlib import Path
 
+from tests.source_index import source_ast
+
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = sorted((ROOT / "packages").glob("*/src/**/*.py"))
 
@@ -144,7 +146,7 @@ def test_no_new_own_act_is_read_from_the_author() -> None:
     assert SOURCES, "scanned no files: the scan did not run"
     seen: dict[str, list[int]] = {}
     for path in SOURCES:
-        for line, fn in author_keyed(ast.parse(path.read_text(), str(path))):
+        for line, fn in author_keyed(source_ast(path)):
             seen.setdefault(_key(path, fn), []).append(line)
 
     new = sorted(f"{k} (line {', '.join(map(str, v))})" for k, v in seen.items() if k not in LISTED)

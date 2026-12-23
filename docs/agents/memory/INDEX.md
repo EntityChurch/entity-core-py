@@ -12,14 +12,14 @@ index, on demand.
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 31 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 34 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 47 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 109 |
-| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 93 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 111 |
+| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 95 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 24 |
-| [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 17 |
+| [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 19 |
 | [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 29 |
-| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 21 |
+| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 22 |
 
-⚠ **Measured, 2026-12-09 after the `3871582d` round** (**405** total, +2 — two validator; the round's two other lessons became checks instead, `tests/unit/test_one_varint_derivation.py` and `tests/unit/test_every_caller_capability_dispatch_guards_no_authority.py`, and one build entry was amended; after the `d5f4d5cb` round: 403, +1 — build; the round's other lesson, *a response wait resolved anywhere but `accept_response`*, is a check instead: `tests/unit/test_one_function_ends_a_response_wait.py`; after the no-resolver sweep: 402, +1 — authorization; the sweep's other
+⚠ **Measured, 2026-12-09 after the 0.8.4.15 batch** (**412** total, +7 — two authorization, two testing, two dispatch, one build; the batch's other lessons became checks instead: row 64's *an attribution value shares no field with authority* is `tests/unit/test_row64_no_check_reads_the_propagated_capability.py`, *an undefined continuation type* is `test_continuation_answers_and_suspensions_are_typed_as_the_spec_types_them.py`, and *a census that sees nothing passes* is a live floor in four censuses; after the `3871582d` round: 405, +2 — two validator; the round's two other lessons became checks instead, `tests/unit/test_one_varint_derivation.py` and `tests/unit/test_every_caller_capability_dispatch_guards_no_authority.py`, and one build entry was amended; after the `d5f4d5cb` round: 403, +1 — build; the round's other lesson, *a response wait resolved anywhere but `accept_response`*, is a check instead: `tests/unit/test_one_function_ends_a_response_wait.py`; after the no-resolver sweep: 402, +1 — authorization; the sweep's other
 lesson, *a resolver read anywhere but `constraint_keys_declared` is a private fail-open*, is a check instead:
 `test_the_resolver_is_read_only_through_the_helper`; after the `-08-u` pass: 401, +3 — routed-claims, testing, validator; the pass's
 two other lessons became checks instead: B-466's *the peer's own act read from the author* is

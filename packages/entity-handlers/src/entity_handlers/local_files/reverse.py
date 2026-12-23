@@ -36,8 +36,9 @@ from entity_core.storage.emit import (
 )
 
 from entity_handlers.content.chunking import (
-    build_blob,
+    blob_defect,
     reassemble_content,
+    recompute_blob,
     stream_reassemble,
 )
 from entity_handlers.local_files.config import (
@@ -284,7 +285,7 @@ def _reverse_write(
 
     # v1.3 Amendment 3 §5.5 (normative MUST): the circuit-breaker
     # recompute MUST use the *incoming* blob's chunk_size field, not
-    # the consumer's local DEFAULT_CHUNK_SIZE. Otherwise a peer
+    # this peer's own CHUNK_SIZE. Otherwise a peer
     # running a different default re-chunks the on-disk file at the
     # wrong size, hashes diverge, the circuit-breaker spuriously
     # decides "differs," and we rewrite identical content (which
@@ -306,6 +307,9 @@ def _reverse_write(
     if blob_entity is None:
         # Per Amendment 1 F-3: silent return on missing blob; the
         # next subscription event after the blob lands will refire.
+        return
+    if blob_defect(blob_entity.data) is not None:
+        # CONTENT v3.9 R1: a malformed blob is never reassembled onto disk.
         return
     if not all(store.get(c) is not None for c in blob_entity.data.get("chunks") or []):
         # A chunk the writer could not have placed admits nothing, even
@@ -361,7 +365,7 @@ def _reverse_write(
                     current_bytes = None
                 if current_bytes is not None:
                     try:
-                        current = build_blob(
+                        current = recompute_blob(
                             current_bytes,
                             chunk_size=incoming_chunk_size,
                             chunking=incoming_chunking,

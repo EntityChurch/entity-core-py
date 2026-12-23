@@ -1,11 +1,12 @@
-"""EXTENSION-CONTENT v3.5 — content extension implementation.
+"""EXTENSION-CONTENT v3.9 — content extension implementation.
 
 Modules:
 
 * :mod:`entity_handlers.content.fastcdc` — gear table + boundary
   algorithm per §3.6 (pure functions).
-* :mod:`entity_handlers.content.chunking` — fixed-size + FastCDC blob /
-  chunk entity construction, verification, reassembly.
+* :mod:`entity_handlers.content.chunking` — the one producer (FastCDC at
+  1 MiB), the reader's recompute at a declared pair, well-formedness,
+  verification, §3.8 selection and reassembly.
 * :mod:`entity_handlers.content.descriptor` — descriptor integrity
   check + §5.3 invariant-path lookup.
 * :mod:`entity_handlers.content.handler` — async ``system/content``
@@ -36,16 +37,16 @@ from entity_handlers.content.chunking import (
     BlobBuildResult,
     CHUNKING_FASTCDC_NC2,
     CHUNKING_FIXED_SIZE,
+    CHUNK_SIZE,
     ContentReassemblyError,
     ContentVerificationError,
-    DEFAULT_CHUNK_SIZE,
     GET_BATCH_SIZE,
-    MAX_CHUNK_SIZE,
-    MIN_CHUNK_SIZE,
+    INLINE_THRESHOLD,
+    blob_defect,
     build_blob,
-    build_fastcdc,
-    build_fixed_size,
+    chunks_covering,
     persist,
+    recompute_blob,
     reassemble_content,
     verify_content,
 )
@@ -68,8 +69,9 @@ __all__ = [
     # chunking — algorithms
     "BlobBuildResult",
     "build_blob",
-    "build_fastcdc",
-    "build_fixed_size",
+    "recompute_blob",
+    "blob_defect",
+    "chunks_covering",
     "persist",
     # chunking — verify / reassemble
     "verify_content",
@@ -79,8 +81,7 @@ __all__ = [
     # chunking — constants
     "CHUNKING_FIXED_SIZE",
     "CHUNKING_FASTCDC_NC2",
-    "DEFAULT_CHUNK_SIZE",
-    "MIN_CHUNK_SIZE",
-    "MAX_CHUNK_SIZE",
+    "CHUNK_SIZE",
+    "INLINE_THRESHOLD",
     "GET_BATCH_SIZE",
 ]

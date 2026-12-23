@@ -20,7 +20,7 @@ from pathlib import Path
 
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
-from entity_handlers.content.chunking import build_fastcdc
+from entity_handlers.content.chunking import build_blob
 from entity_handlers.local_files import LOCAL_FILES_HANDLER_PATTERN
 from tests.unit.test_local_files_handler import _Env, _make_env
 
@@ -58,7 +58,7 @@ def _write(env: _Env, path: str, params: dict, *, cap: dict | None, included=Non
 
 def _held_blob(env: _Env, body: bytes) -> tuple[bytes, list[Entity], Entity]:
     """A blob and its chunks the peer holds, bound nowhere (someone else's)."""
-    result = build_fastcdc(body)
+    result = build_blob(body)
     store = env.pathway.content_store
     for chunk in result.chunks:
         store.put(chunk)
@@ -124,7 +124,8 @@ def test_a_supplied_listed_entity_of_the_wrong_type_is_400_before_anything_persi
     env = _make_env(tmp_path)
     impostor = Entity(type="test/not-a-chunk", data={"bytes": b"x"})
     blob = Entity(type="system/content/blob", data={
-        "chunks": [impostor.compute_hash()], "total_size": 1, "chunking": {"algorithm": "fixed"},
+        "chunks": [impostor.compute_hash()], "sizes": [1], "total_size": 1,
+        "chunk_size": 1048576, "chunking": 1,
     })
     r = _write(env, "x.txt", {"content": blob.compute_hash()}, cap=_cap(env),
                included=_supplied(blob, impostor))

@@ -63,6 +63,7 @@ from entity_core.utils.ecf import (
 from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
+    mint_carry_under,
     retain_while_bound,
 )
 from entity_handlers._common import at_a_callers_request as _at_a_callers_request
@@ -382,6 +383,7 @@ def _mint_token(
     expires_at: int | None,
     now: int,
     algorithm: int | None,
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> tuple[Entity, Entity]:
     """Build and sign a capability token. Returns (token_entity, signature_entity).
 
@@ -402,6 +404,9 @@ def _mint_token(
         cap_data["expires_at"] = expires_at
     if parent is not None:
         cap_data["parent"] = parent
+    # Core -N rule 4: the depth that remains, when a chain caveat is in force.
+    if delegation_caveats is not None:
+        cap_data["delegation_caveats"] = delegation_caveats
 
     token_entity = Entity(
         type="system/capability/token", data=cap_data, hash_algorithm=algorithm,
@@ -818,6 +823,24 @@ async def _handle_request(
         return _error(403, "scope_exceeds_authority",
                       "caller capability has no grants")
 
+    # ⭐ **Core `-N` rule 4 (§6.2 `request` step 2a): the mint is judged as a
+    # delegation from the presented capability, BEFORE scope.**
+    # `check_delegation_caveats` runs for every link of the presented chain
+    # with the minted token in the child's place: `no_delegation`, an
+    # exhausted `max_delegation_depth` or a caveat not understood refuses it
+    # `403 capability_denied`, and otherwise the token carries the depth that
+    # remains and lives within the least `max_delegation_ttl` (below).
+    #
+    # ⛔ **Before this, `no_delegation` bound §5.5 links only.** The floor
+    # grants `system/capability:request` to every connecting peer, so a
+    # holder whose leaf forbade delegation asked the peer for a caveat-free
+    # root and delegated from that (G-09g-3, arch G-09f2-3). `now` is read
+    # here, once: it is the token's `created_at` and the origin of the ttl.
+    now = _now_ms()
+    carry = mint_carry_under(ctx, None, now)
+    if carry.denied is not None and grants:
+        return _error(403, "capability_denied", carry.denied)
+
     # Ceiling 1: caller's presented cap (attenuation floor), each side in its
     # own frame — §5.5a surface 4 (X-12, E5). This read both sides locally,
     # so a foreign leaf `data/*` (X's namespace) covered a mint of OUR
@@ -865,7 +888,6 @@ async def _handle_request(
         return _error(403, "scope_exceeds_authority",
                       "caller identity unavailable; cannot mint a token")
 
-    now = _now_ms()
     caller_expires = caller_cap.get("expires_at")
     expires_at: int | None = None
     if isinstance(caller_expires, int):
@@ -892,6 +914,9 @@ async def _handle_request(
         req_expiry = _bounded_expiry(now, ttl_ms)
         if req_expiry is not None:
             expires_at = req_expiry if expires_at is None else min(expires_at, req_expiry)
+    # -N rule 4, step 4's fourth `MIN_DEFINED` term: within the least
+    # `max_delegation_ttl` in force — clamped, never refused (§2 item 5).
+    expires_at = carry.clamp_expiry(now, expires_at)
 
     # ⭐ **Rule 2's born-empty refusal binds `request` too** (core `-A` R8):
     # *"`request` is a mint, and §6.2 rule 2 binds it too"* — `403
@@ -923,6 +948,8 @@ async def _handle_request(
         now=now,
         # A root rides back to the caller: the connection's format.
         algorithm=ctx.active_hash_format,
+        # -N rule 4: *"It carries the `delegation_caveats` rule 4 gives it."*
+        delegation_caveats=carry.caveats(),
     )
     # -K §6.2 `request` step 4: *"The handler writes the token's issuance
     # record (§5.1) before it returns it."* A failed write delivers nothing.
@@ -1160,9 +1187,17 @@ async def _handle_revoke(
     # this handler. Declaring its serve bound is its own change.
     from entity_core.capability.checking import check_path_permission
 
+    # ⭐ **The peer's own `revoke` passes** — core -C Amendment 6 row 63
+    # (SA-PY-154, ruled): *"A dispatch that is the peer's own act (§5.2) is
+    # not a null capability, and passes this check."* §6.2: the peer's own
+    # acts *"are an explicit state of the dispatch, never a null capability"*;
+    # §6.8 row 3: a peer-root dispatch is judged by *"no check"*. This refused
+    # it `403` while `configure` admitted it — two readings of one sentence.
+    # By ORIGIN, never by absence: an empty capability not marked the peer's
+    # own still refuses `403 capability_denied` below (§5.2 (c)).
     marker_path = _revocation_path_for(token_hash)
     caller_cap = _caller_cap_data(ctx)
-    if caller_cap is None or not check_path_permission(
+    if not ctx.peer_own_act() and (caller_cap is None or not check_path_permission(
         caller_cap,
         operation="revoke",
         path=marker_path,
@@ -1174,7 +1209,7 @@ async def _handle_revoke(
         # so one carrying a constraint `system/capability` does not declare
         # covered the marker and the revoke answered 200 (arch -08-r §3).
         declared_constraint_keys=constraint_keys_declared(ctx, CAPABILITY_HANDLER_PATTERN),
-    ):
+    )):
         return _error(
             403, "capability_denied",
             f"the caller's capability does not cover {marker_path}, the "
@@ -1424,6 +1459,17 @@ async def _handle_configure(
                 f"the caller's capability does not cover {policy_path}, the "
                 "policy entry this configure would write (§6.2)",
             )
+        # ⭐ **Core `-N` rule 4 — `configure`'s Order: the path check's `403`,
+        # then this one, then `scope_exceeds_authority`.** The entry is judged
+        # as a delegation from the presented capability. It carries no caveat
+        # of its own (no new field, `-N` N-g): every handshake and `renew`
+        # under it reads the chain its `minted_under` names
+        # (`record_lifetime.handshake_terms`). The withdrawal form
+        # (`grants: []`) passes nothing on and is never refused (N-e).
+        if grants:
+            carry = mint_carry_under(ctx, None, _now_ms())
+            if carry.denied is not None:
+                return _error(403, "capability_denied", f"configure: {carry.denied}")
         # §5.5a surface 4 (X-12, E6): the entry in OUR frame — every later
         # handshake re-mints from it here — and the presented capability in
         # its granter's. Reading both in the granter's frame admitted a

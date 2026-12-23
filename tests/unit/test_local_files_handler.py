@@ -7,9 +7,9 @@ Covers the five §10.5 cross-impl gates + spec MUSTs:
 2. **Handler manifest.** The four ``internal_scope`` grants are
    present and the five operations are declared (v1.2 §3.1).
 3. **Read round-trip + inline-include boundary.**
-   * `total_size ≤ MIN_CHUNK_SIZE` (64 KiB) → blob + all chunks in
+   * `total_size ≤ INLINE_THRESHOLD` (64 KiB) → blob + all chunks in
      ``included``.
-   * `total_size == MIN_CHUNK_SIZE + 1` → blob in ``included``;
+   * `total_size == INLINE_THRESHOLD + 1` → blob in ``included``;
      chunks NOT inlined.
    * Read of a non-existent path → 404 ``file_not_found``.
 4. **Write round-trip.**
@@ -50,9 +50,11 @@ from entity_core.storage.entity_tree import EntityTree
 
 from entity_handlers import LOCAL_FILES_HANDLER_MANIFEST, LocalFilesExtension
 from entity_handlers.content.chunking import (
-    DEFAULT_CHUNK_SIZE,
-    MIN_CHUNK_SIZE,
-    build_fastcdc,
+    CHUNK_SIZE,
+    CHUNKING_FASTCDC_NC2,
+    INLINE_THRESHOLD,
+    build_blob,
+    recompute_blob,
 )
 from entity_handlers.local_files import (
     LOCAL_FILES_HANDLER_PATTERN,
@@ -210,7 +212,7 @@ def test_read_small_file_inlines_blob_and_chunks(tmp_path):
 
 def test_read_above_inline_threshold_excludes_chunks(tmp_path):
     env = _make_env(tmp_path)
-    body = b"X" * (MIN_CHUNK_SIZE + 1)
+    body = b"X" * (INLINE_THRESHOLD + 1)
     (Path(env.fs_root) / "big.bin").write_bytes(body)
 
     resp = _run(_exec(env, "read", target=f"{env.prefix}big.bin"))
@@ -221,21 +223,21 @@ def test_read_above_inline_threshold_excludes_chunks(tmp_path):
     blob_dict = included[blob_hash]
     # Above the boundary chunks MUST NOT be auto-included
     for ch in blob_dict["data"]["chunks"]:
-        assert ch not in included, "chunks MUST be excluded above MIN_CHUNK_SIZE"
+        assert ch not in included, "chunks MUST be excluded above INLINE_THRESHOLD"
 
 
 def test_inline_boundary_at_exactly_64_kib(tmp_path):
     env = _make_env(tmp_path)
-    body = b"A" * MIN_CHUNK_SIZE
+    body = b"A" * INLINE_THRESHOLD
     (Path(env.fs_root) / "exact.bin").write_bytes(body)
 
     resp = _run(_exec(env, "read", target=f"{env.prefix}exact.bin"))
     blob_hash = resp["result"]["data"]["content"]
     included = resp["envelope_included"]
     blob = included[blob_hash]
-    # At-the-boundary == MIN_CHUNK_SIZE inclusive → chunks inlined
+    # At-the-boundary == INLINE_THRESHOLD inclusive → chunks inlined
     for ch in blob["data"]["chunks"]:
-        assert ch in included, "at boundary (= MIN_CHUNK_SIZE) chunks MUST inline"
+        assert ch in included, "at boundary (= INLINE_THRESHOLD) chunks MUST inline"
 
 
 def test_read_missing_file_returns_404(tmp_path):
@@ -350,9 +352,9 @@ def test_write_content_mode_missing_blob_returns_404(tmp_path):
 
 
 def test_write_inline_include_above_boundary(tmp_path):
-    """v1.2 §10.1 write-side MUST: chunks NOT inlined above MIN_CHUNK_SIZE."""
+    """v1.2 §10.1 write-side MUST: chunks NOT inlined above INLINE_THRESHOLD."""
     env = _make_env(tmp_path)
-    body = b"X" * (MIN_CHUNK_SIZE + 1)
+    body = b"X" * (INLINE_THRESHOLD + 1)
     resp = _run(
         _exec(env, "write", target=f"{env.prefix}big.bin", params={"bytes": body})
     )
@@ -365,9 +367,9 @@ def test_write_inline_include_above_boundary(tmp_path):
 
 
 def test_write_inline_include_at_boundary(tmp_path):
-    """v1.2 §10.1 write-side MUST: chunks INLINED at MIN_CHUNK_SIZE."""
+    """v1.2 §10.1 write-side MUST: chunks INLINED at INLINE_THRESHOLD."""
     env = _make_env(tmp_path)
-    body = b"W" * MIN_CHUNK_SIZE
+    body = b"W" * INLINE_THRESHOLD
     resp = _run(
         _exec(env, "write", target=f"{env.prefix}small.bin", params={"bytes": body})
     )
@@ -416,7 +418,7 @@ def test_cross_handler_blob_hash_convergence(tmp_path):
     body = b"the same bytes go through both paths"
     (Path(env.fs_root) / "same.txt").write_bytes(body)
 
-    expected = build_fastcdc(body, DEFAULT_CHUNK_SIZE).blob_hash
+    expected = build_blob(body).blob_hash
     resp = _run(_exec(env, "read", target=f"{env.prefix}same.txt"))
     actual = resp["result"]["data"]["content"]
     assert actual == expected, "cross-handler blob-hash convergence (§10.5 gate 1)"
@@ -699,8 +701,8 @@ def test_edit_stability_retains_most_chunks(tmp_path):
     )
 
     # Compare blob chunk lists by re-running the substrate.
-    base_chunks = build_fastcdc(bytes(body), DEFAULT_CHUNK_SIZE).blob.data["chunks"]
-    edit_chunks = build_fastcdc(bytes(edited), DEFAULT_CHUNK_SIZE).blob.data["chunks"]
+    base_chunks = build_blob(bytes(body)).blob.data["chunks"]
+    edit_chunks = build_blob(bytes(edited)).blob.data["chunks"]
     base_set = {bytes(c) for c in base_chunks}
     reused = sum(1 for c in edit_chunks if bytes(c) in base_set)
     min_reuse = (len(edit_chunks) * 3) // 4
@@ -781,14 +783,14 @@ def _supplying_writer(pathway):
 def test_reverse_write_uses_incoming_chunk_size_for_circuit_breaker(tmp_path):
     """Amendment 3 §5.5 normative MUST: the circuit-breaker recompute
     MUST use the incoming blob's ``chunk_size`` field, not the
-    consumer's local DEFAULT_CHUNK_SIZE.
+    consumer's local CHUNK_SIZE.
 
     Scenario (the cross-impl bug Rust surfaced): peer A
     chunks a file at 4 MiB; peer B receives the file entity + blob +
     chunks via sync. Peer B already has the bytes on disk (from a
     prior write at the same chunk_size). The circuit breaker MUST
     rechunk peer B's on-disk file at the *incoming* chunk_size (4
-    MiB) — not at peer B's local DEFAULT_CHUNK_SIZE (which under
+    MiB) — not at peer B's local CHUNK_SIZE (which under
     CONTENT v3.6 will be 1 MiB). Using the wrong chunk_size produces
     a different blob hash, makes the circuit-breaker say "diverges,"
     and triggers a spurious rewrite + loop.
@@ -807,12 +809,12 @@ def test_reverse_write_uses_incoming_chunk_size_for_circuit_breaker(tmp_path):
     async def _drive():
         env = _make_env(tmp_path)
         body = b"chunk-size cross-peer scenario\n" * 5000  # ~150 KiB
-        non_default = 256 * 1024  # 256 KiB, far from DEFAULT_CHUNK_SIZE
-        assert non_default != DEFAULT_CHUNK_SIZE
+        non_default = 256 * 1024  # 256 KiB, far from CHUNK_SIZE
+        assert non_default != CHUNK_SIZE
 
         # Build the blob at the non-default size (simulates a remote
         # peer's choice) and land it in the content store
-        result = build_fastcdc(body, target_size=non_default)
+        result = recompute_blob(body, chunking=CHUNKING_FASTCDC_NC2, chunk_size=non_default)
         store = env.pathway.content_store
         for chunk in result.chunks:
             store.put(chunk)
@@ -852,7 +854,7 @@ def test_reverse_write_uses_incoming_chunk_size_for_circuit_breaker(tmp_path):
             "Amendment 3 §5.5 MUST: circuit-breaker MUST use incoming "
             "blob's chunk_size — pre-existing bytes on disk should NOT "
             "be rewritten when content matches. Pre-fix code used "
-            "DEFAULT_CHUNK_SIZE → mismatched hash → spurious rewrite."
+            "CHUNK_SIZE → mismatched hash → spurious rewrite."
         )
         # Sanity: on-disk content unchanged
         assert target_path.read_bytes() == body
@@ -870,7 +872,6 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
     """
     import unittest.mock as _mock
 
-    from entity_handlers.content.chunking import build_fastcdc
     from entity_handlers.local_files import reverse as _reverse_mod
 
     # Lower threshold so a tiny payload is "large enough" to stream.
@@ -880,7 +881,7 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
         env = _make_env(tmp_path)
         body = b"big enough\n" * 200  # ~2 KiB > 1 KiB threshold
 
-        result = build_fastcdc(body, DEFAULT_CHUNK_SIZE)
+        result = build_blob(body)
         store = env.pathway.content_store
         for chunk in result.chunks:
             store.put(chunk)
@@ -925,7 +926,7 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
     on-disk file and the cached hash equals the incoming blob hash,
     the reverse-write circuit breaker MUST NOT rechunk.
 
-    We instrument ``build_blob`` for the duration of the second
+    We instrument ``recompute_blob`` for the duration of the second
     emit; if the rechunk path is exercised the spy fires. The cache
     is warmed by an initial handler-side read.
     """
@@ -950,16 +951,16 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
 
         from entity_handlers.local_files import reverse as _reverse_mod
 
-        # The recompute chunks through `build_blob` at the blob's own
+        # The recompute chunks through `recompute_blob` at the blob's own
         # `chunking` and `chunk_size` (chunk-size proposal C4).
         fastcdc_calls: list[int] = []
-        real_build = _reverse_mod.build_blob
+        real_build = _reverse_mod.recompute_blob
 
         def _spy_build(data, **kw):
             fastcdc_calls.append(len(data))
             return real_build(data, **kw)
 
-        with _mock.patch.object(_reverse_mod, "build_blob", side_effect=_spy_build):
+        with _mock.patch.object(_reverse_mod, "recompute_blob", side_effect=_spy_build):
             file_entity = Entity(
                 type=TYPE_APP_FILE,
                 data={
@@ -997,7 +998,7 @@ def test_reverse_write_rejects_path_traversal(tmp_path):
         body = b"shouldn't escape\n"
 
         # Pre-land the blob
-        result = build_fastcdc(body, DEFAULT_CHUNK_SIZE)
+        result = build_blob(body)
         store = env.pathway.content_store
         for chunk in result.chunks:
             store.put(chunk)
@@ -1078,7 +1079,7 @@ def test_reverse_write_projects_tree_to_disk(tmp_path):
         env = _make_env(tmp_path)
         body = b"propagated via tree\n"
         # Land the blob first so reverse-write can resolve it
-        result = build_fastcdc(body, DEFAULT_CHUNK_SIZE)
+        result = build_blob(body)
         store = env.pathway.content_store
         for chunk in result.chunks:
             store.put(chunk)

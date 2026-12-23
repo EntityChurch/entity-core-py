@@ -42,6 +42,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.source_index import cached_walk, source_ast
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGES_DIR = REPO_ROOT / "packages"
 
@@ -176,9 +178,9 @@ def _imports_in(path: Path) -> list[str]:
     dependency, and the function-local form is precisely what the current
     violations use.
     """
-    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    tree = source_ast(path)
     modules: list[str] = []
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if isinstance(node, ast.Import):
             modules.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -230,7 +232,7 @@ def _docstring_nodes(tree: ast.AST) -> set[int]:
     are neither hashable-by-value nor comparable.
     """
     found: set[int] = set()
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if not isinstance(
             node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
         ):
@@ -278,9 +280,9 @@ def _protocol_leak_counts(root: Path) -> dict[str, int]:
     """
     counts = {"envelope": 0, "dispatch": 0, "uri": 0}
     for py_file in sorted(root.rglob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), str(py_file))
+        tree = source_ast(py_file)
         docstrings = _docstring_nodes(tree)
-        for node in ast.walk(tree):
+        for node in cached_walk(tree):
             if id(node) in docstrings:
                 continue
             if isinstance(node, ast.Dict):

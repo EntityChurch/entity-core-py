@@ -828,6 +828,24 @@ class Budget:
 
 
 # ---------------------------------------------------------------------------
+# A closure in flight (§4.8 rule 3, R1)
+# ---------------------------------------------------------------------------
+
+@dataclass(eq=False)
+class _InFlightClosure:
+    """What an evaluation keeps for one closure value in flight (§2.4: the
+    in-flight representation is the implementation's). ``road``: it came by a
+    road with authority. ``env``: the environment a ``compute/lambda``
+    captured, as bound — ``None`` when its environment was not captured in
+    flight, and :func:`_load_scope` reads the stored scope. Never on the wire
+    and never materialized."""
+
+    closure: Entity
+    road: bool
+    env: Scope | None = None
+
+
+# ---------------------------------------------------------------------------
 # EvalContext
 # ---------------------------------------------------------------------------
 
@@ -878,13 +896,26 @@ class EvalContext:
     #: by :meth:`without_authority`, never cleared — inside it, authority is
     #: not regained (rule 4).
     no_authority: bool = False
-    #: §4.8 rule 3: the evaluation's authorized set — the content hash of
-    #: every closure a `compute/lambda` built in a frame with authority, and
-    #: of every `compute/closure` such a frame reached by hash (§2.3 SA-1).
-    #: Keyed by HASH, never a mark on the value: an environment is stored by
-    #: hash (§2.3 N1), so a captured closure comes back without any in-flight
-    #: mark. One set, shared by every frame of the evaluation.
-    authorized_closures: set[bytes] = field(default_factory=set)
+    #: §4.8 rule 3 as the road-and-memo draft's R1 restates it: **a closure's
+    #: authority follows the road it came by, never its bytes.** Every closure
+    #: in flight in this evaluation that the evaluator built or reached, keyed
+    #: by OBJECT IDENTITY, with its road and — for one a `compute/lambda`
+    #: built — the environment it captured, as bound. Shared by every frame.
+    #:
+    #: ⛔ It was a set of content HASHES. A closure is ``{params, body, env}``
+    #: and ``env`` is the hash of a scope a writer can compute from a guess at
+    #: its bindings, so a closure read from the tree was byte-identical to the
+    #: caller's own whenever the guess was right, and then ran with authority:
+    #: ``7`` for a right guess, ``scope_unreachable`` for a wrong one (CX-13;
+    #: CX-14 through a captured scope). A taint by hash fails the other way
+    #: (the caller's own closure would lose its road when a byte-identical one
+    #: arrived), so the road lives with the value. A closure this map does not
+    #: hold — read from the tree, returned by a dispatch, decoded from data or
+    #: a stored entity — came by no road. The road is never materialized: an
+    #: in-flight closure that crosses a boundary is a new object (see
+    #: :func:`_materialize_bare`), and :meth:`reached_by_hash` keeps a copy,
+    #: never the content store's own object.
+    _in_flight: dict[int, _InFlightClosure] = field(default_factory=dict)
     #: What this evaluation put into the content store, in a frame of either
     #: kind (a captured scope and the entities it stored). Shared by every
     #: frame. ``_encountered`` is wider — it also holds what a tree read
@@ -941,34 +972,55 @@ class EvalContext:
             authorized_data_hashes=set(),
             serve_bound={"grants": []},
             no_authority=True,
-            authorized_closures=self.authorized_closures,
+            _in_flight=self._in_flight,
             _created=self._created,
             _created_without_authority=self._created_without_authority,
         )
 
-    def authorize_closure(self, closure: Any) -> None:
-        """§4.8 rule 3: a closure this frame built, or reached by hash, joins
-        the authorized set — when, and only when, the frame has authority."""
-        if self.no_authority:
-            return
-        key = _closure_key(closure)
-        if key is not None:
-            self.authorized_closures.add(key)
+    def keep(self, closure: Entity, *, road: bool, env: Scope | None = None) -> Entity:
+        """Record ``closure`` as in flight in this evaluation, with its road
+        and, when this evaluation captured its environment, that environment
+        as bound (§4.8, R1 *the road is kept*). Returns ``closure``."""
+        self._in_flight[id(closure)] = _InFlightClosure(closure, road, env)
+        return closure
+
+    def in_flight(self, closure: Any) -> _InFlightClosure | None:
+        """What this evaluation kept for ``closure`` — this very object, never
+        one with its bytes — or ``None``: it came as data."""
+        kept = self._in_flight.get(id(closure))
+        return kept if kept is not None and kept.closure is closure else None
+
+    def came_by_road(self, closure: Any) -> bool:
+        """§4.8 rule 3: ``closure`` came by a road with authority, whatever
+        this frame's kind — the test for whether its bindings ride it into a
+        frame without authority (see :func:`_load_scope`). Never its hash."""
+        kept = self.in_flight(closure)
+        return kept is not None and kept.road
 
     def closure_runs_with_authority(self, closure: Any) -> bool:
         """§4.8 rule 3 at an application: this (applying) frame has authority
-        and the closure's content hash is in the authorized set."""
-        if self.no_authority:
-            return False
-        key = _closure_key(closure)
-        return key is not None and key in self.authorized_closures
+        and the closure came by a road with authority (rule 4: a frame
+        without authority confers none)."""
+        return not self.no_authority and self.came_by_road(closure)
 
-    def closure_in_authorized_set(self, closure: Any) -> bool:
-        """§4.8 rule 3's set membership alone, whatever this frame's kind: the
-        test for whether a closure's bindings ride it into a frame without
-        authority (see :func:`_load_scope`)."""
-        key = _closure_key(closure)
-        return key is not None and key in self.authorized_closures
+    def reached_by_hash(self, entity: Entity) -> Entity:
+        """§2.3 SA-1, §4.8 rule 3: a ``compute/closure`` reached by a hash
+        reference in the supplied graph from a frame with authority comes by
+        a road with authority; from a frame without, by none. The road is
+        kept on a COPY: the content store's object is what a tree read of the
+        same hash returns, and that must carry nothing."""
+        if entity.type != "compute/closure" or self.no_authority:
+            return entity
+        return self.road_on_a_copy(entity)
+
+    def road_on_a_copy(self, closure: Entity) -> Entity:
+        """A copy of ``closure``, kept with a road with authority. Never the
+        object passed in: that may be the content store's own, which a tree
+        read of the same hash returns, and which must carry nothing."""
+        return self.keep(
+            Entity(type=closure.type, data=closure.data, hash_algorithm=closure.hash_algorithm),
+            road=True,
+        )
 
     def mark_created(self, h: bytes) -> None:
         """An entity this evaluation computed and stored (N4), recorded with
@@ -988,14 +1040,11 @@ class EvalContext:
         return h in self._created
 
     def resolve(self, h: bytes) -> Entity | None:
-        """Resolve a hash, as :meth:`_resolve` does, and record a
-        ``compute/closure`` reached by hash from a frame with authority in the
-        authorized set (§2.3 SA-1, §4.8 rule 3): its bytes are fixed by the
-        supplied code that names it."""
+        """Resolve a hash, as :meth:`_resolve` does. A ``compute/closure``
+        reached so from a frame with authority comes by a road with authority
+        (§2.3 SA-1, §4.8 rule 3): the supplied code that names it chose it."""
         entity = self._resolve(h)
-        if entity is not None and entity.type == "compute/closure":
-            self.authorize_closure(entity)
-        return entity
+        return None if entity is None else self.reached_by_hash(entity)
 
     def _resolve(self, h: bytes) -> Entity | None:
         """Resolve hash to entity (§4.2 v3.6).
@@ -1817,19 +1866,16 @@ def _eval_apply_closure(
     if fn_data is None:
         return make_error(ERR_TYPE_MISMATCH, "Closure has no data")
 
-    # ⛔ §4.8 rule 3 (B-474 K3): a closure this evaluation did not build from
-    # supplied code — read from the tree, returned by a dispatch, received in
-    # params, built in a frame without authority — runs with none. Its
-    # environment and its body are reached in the frame it runs in; its
-    # ARGUMENTS are evaluated in the applying frame, unchanged.
-    body_ctx = ctx if ctx.closure_runs_with_authority(fn_value) else ctx.without_authority()
-
-    # Load captured environment. An authorized closure's bindings ride it
-    # even into a frame without authority (§4.8); its body does not.
-    env_hash = fn_data.get("env")
-    new_scope = _load_scope(env_hash, body_ctx, rides=ctx.closure_in_authorized_set(fn_value))
-    if is_error(new_scope):
-        return new_scope
+    # ⛔ §4.8 rule 3 (B-474 K3, road-and-memo R1): a closure that did not come
+    # by a road with authority — read from the tree, returned by a dispatch,
+    # received in params, built in a frame without authority — runs with
+    # none, whatever its hash. Its environment and its body are reached in
+    # the frame it runs in; its ARGUMENTS are evaluated in the applying
+    # frame, unchanged.
+    entered = _enter_closure(fn_value, fn_data, ctx)
+    if is_error(entered):
+        return entered
+    body_ctx, new_scope = entered
 
     params = fn_data.get("params", [])
     args = data.get("args") or {}
@@ -1866,6 +1912,36 @@ def _eval_apply_closure(
 # Builtin handlers (§3.5, N.2) — collection ops + store
 # ---------------------------------------------------------------------------
 
+def _enter_closure(
+    fn_value: Any, fn_data: dict[str, Any], ctx: EvalContext,
+) -> tuple[EvalContext, Scope] | dict[str, Any]:
+    """The frame a closure's body runs in, and the scope it starts from
+    (§4.8 rule 3 and §4.3 ``load_scope``, as road-and-memo DRAFT 1 R1
+    restates them).
+
+    * **The frame** is the applying one when that frame has authority and the
+      closure came by a road with authority (:meth:`EvalContext.came_by_road`),
+      and a frame without authority otherwise. The closure's hash decides
+      nothing: a closure read from the tree that is byte-identical to one this
+      evaluation built runs with none (CX-13).
+    * **The scope**: an environment this evaluation captured is restored as it
+      was bound, roads included, and never decoded again from the stored
+      scope (*the road is kept*; CX-14). Its bindings ride the closure in any
+      frame (N4). Any other environment is read from the store
+      (:func:`_load_scope`), and a closure restored from it takes the road of
+      the closure whose environment it is.
+    """
+    kept = ctx.in_flight(fn_value)
+    road = kept is not None and kept.road
+    body_ctx = ctx if road and not ctx.no_authority else ctx.without_authority()
+    if kept is not None and kept.env is not None:
+        return body_ctx, kept.env.copy()
+    scope = _load_scope(fn_data.get("env"), body_ctx, road=road)
+    if is_error(scope):
+        return scope
+    return body_ctx, scope
+
+
 def _invoke_closure(
     fn_value: Any,
     arg_values: list[Any],
@@ -1887,13 +1963,10 @@ def _invoke_closure(
 
     # §4.8 rule 3, as at `_eval_apply_closure`: the collection builtins apply
     # closures too, and a frame without authority confers none (rule 4).
-    body_ctx = ctx if ctx.closure_runs_with_authority(fn_value) else ctx.without_authority()
-
-    new_scope = _load_scope(
-        fn_data.get("env"), body_ctx, rides=ctx.closure_in_authorized_set(fn_value),
-    )
-    if is_error(new_scope):
-        return new_scope
+    entered = _enter_closure(fn_value, fn_data, ctx)
+    if is_error(entered):
+        return entered
+    body_ctx, new_scope = entered
 
     params = fn_data.get("params", [])
     if len(params) != len(arg_values):
@@ -2374,11 +2447,21 @@ def _eval_builtin_store(args: dict[str, Any], ctx: EvalContext) -> Any:
         # constructs — including an in-process one. This site is the second
         # `put` submitter in the tree and it is not reachable from the SDK, so
         # nothing in `entity_sdk` covers it.
-        return ctx._execute_fn(
+        result = ctx._execute_fn(
             "system/tree", "put",
             {"entity": Entity(type=ent_dict["type"], data=ent_dict["data"]).to_dict()},
             ctx, None, [path_val], None,
         )
+        # §4.2 as road-and-memo DRAFT 1 R3 adds to it (SA-PY-156): a value a
+        # `store` this evaluation ran wrote is one of its own steps, whichever
+        # write mechanism SA-10 uses — here `system/tree:put`, whose result is
+        # the hash now bound (core §6.3 M4).
+        if (
+            isinstance(result, dict) and result.get("type") == "system/hash"
+            and isinstance(result.get("data"), (bytes, bytearray))
+        ):
+            ctx.mark_created(bytes(result["data"]))
+        return result
 
     # Fallback: no dispatcher wired — write directly, gated here.
     if not ctx.check_write_permission(path_val):
@@ -2391,6 +2474,7 @@ def _eval_builtin_store(args: dict[str, Any], ctx: EvalContext) -> Any:
     else:
         written_hash = ctx.content_store.put(entity)
         ctx.entity_tree.set(path_val, written_hash)
+    ctx.mark_created(written_hash)  # R3: the evaluation's own step, as above
     # Same shape the dispatch path returns (`system/tree:put`'s result, core
     # §6.3 M4: a `system/hash` of the hash now bound), so a successful store
     # never evaluates to an error just because the value it wrote was one —
@@ -2535,11 +2619,11 @@ def _eval_lambda(
     entity: Entity,
     scope: Scope,
     ctx: EvalContext,
-) -> dict[str, Any]:
+) -> Entity:
     params = entity.data.get("params", [])
     body_hash = entity.data.get("body")
 
-    env_hash = _capture_scope(scope, ctx)
+    env_hash, env = _capture_scope_in_flight(scope, ctx)
 
     # N3: a closure is an entity value — carry it as an Entity so that, when a
     # closure is itself captured into an enclosing scope, capture tags it
@@ -2553,9 +2637,10 @@ def _eval_lambda(
             "env": env_hash,
         },
     )
-    # §4.8 rule 3: a closure built in a frame with authority is supplied code.
-    ctx.authorize_closure(closure)
-    return closure
+    # §4.8 rule 3 (R1): a closure built in a frame with authority came by a
+    # road with authority, and keeps the environment it captured, values and
+    # roads — in a frame of either kind. In flight only, never materialized.
+    return ctx.keep(closure, road=not ctx.no_authority, env=env)
 
 
 def _compute_serve_bound() -> dict[str, Any]:
@@ -3094,6 +3179,12 @@ def _same_type_class(a: Any, b: Any) -> bool:
 
 
 def _capture_scope(scope: Scope, ctx: EvalContext) -> bytes | None:
+    """The hash of the ``compute/scope`` :func:`_capture_scope_in_flight`
+    writes for ``scope``."""
+    return _capture_scope_in_flight(scope, ctx)[0]
+
+
+def _capture_scope_in_flight(scope: Scope, ctx: EvalContext) -> tuple[bytes | None, Scope]:
     """Capture scope as a content-addressed entity with kind-tagged bindings (v3.19b N1/N6).
 
     Each binding is **kind-tagged**: an entity value is stored in the content
@@ -3107,9 +3198,18 @@ def _capture_scope(scope: Scope, ctx: EvalContext) -> bytes | None:
     The scope entity MUST be written to the content store before the closure is
     returned, and is ``mark_encountered``'d so a just-captured scope resolves
     within the same evaluation (N6; the cross-peer path is §2.3 N7, deferred).
+
+    **It also returns the environment in flight** — what a closure over it
+    restores within this evaluation (§4.8, road-and-memo R1 *the road is
+    kept*): an entity-kind binding as the value that was bound — a closure as
+    this very object, so it keeps its road or its lack of one — and a
+    value-kind binding as it is stored, which carries no road. Nothing is read
+    back from the store. Two captures with one hash are one stored entity and
+    two environments in flight (§2.4).
     """
+    in_flight = Scope()
     if scope.is_empty():
-        return None
+        return None, in_flight
 
     bindings: dict[str, Any] = {}
     for name, value in scope.bindings.items():
@@ -3117,10 +3217,13 @@ def _capture_scope(scope: Scope, ctx: EvalContext) -> bytes | None:
             # Storing a binding into the content store is a crossing — materialize
             # to bare first (α), so a constructed entity captured into a closure
             # is stored in its bare, deterministic, CBOR-safe form (identity for
-            # an already-bare entity).
-            ent_hash = ctx.content_store.put(_materialize_bare(value, ctx))
+            # an already-bare entity). A closure's bare form is a new object, so
+            # the content store never holds the one that carries a road.
+            bare = _materialize_bare(value, ctx)
+            ent_hash = ctx.content_store.put(bare)
             ctx.mark_created(ent_hash)
             bindings[name] = {"kind": "entity", "entity_hash": ent_hash}
+            in_flight.set(name, value if value.type == "compute/closure" else bare)
         elif isinstance(value, list):
             # An ARRAY-valued binding is the same crossing as the branch above,
             # and it was unencodable until v3.24 gave the evaluator arrays of
@@ -3140,10 +3243,13 @@ def _capture_scope(scope: Scope, ctx: EvalContext) -> bytes | None:
         else:
             bindings[name] = {"kind": "value", "value": value}
 
+    for name, binding in bindings.items():
+        if binding["kind"] == "value":
+            in_flight.set(name, binding["value"])
     scope_entity = Entity(type="compute/scope", data={"bindings": bindings})
     h = ctx.content_store.put(scope_entity)
     ctx.mark_created(h)
-    return h
+    return h, in_flight
 
 
 def _hash_of_carried(entity: Entity, key: bytes) -> bytes:
@@ -3158,7 +3264,7 @@ def _hash_of_carried(entity: Entity, key: bytes) -> bytes:
 
 
 def _load_scope(
-    env_hash: bytes | None, ctx: EvalContext, *, rides: bool = False,
+    env_hash: bytes | None, ctx: EvalContext, *, road: bool = False,
 ) -> Scope | dict[str, Any]:
     """Load scope, decoding kind-tagged bindings (v3.19b N4/N6/N8), as -L bounds it.
 
@@ -3175,24 +3281,32 @@ def _load_scope(
     else's creation: a pre-computed closure (SA-1) whose env names H(X) made
     every held X a read. So the env and each binding go through
     :meth:`EvalContext.admit_named` — supplied or readable — and an
-    inadmissible one answers exactly as an unheld one (core -L L2): the env
-    with §4.3's ``not_found``, a binding with N8's ``scope_unreachable``, both
-    error *values* at status 200. A hash is ``mark_encountered`` only once
-    admitted, so a refusal here never becomes a resolution later.
+    inadmissible one answers exactly as an unheld one (core -L L2): N8's
+    ``scope_unreachable``, an error *value* at status 200, for the env and for
+    a binding alike. A hash is ``mark_encountered`` only once admitted, so a
+    refusal here never becomes a resolution later.
     (arch A-67 DRAFT 3 §12.3, row *COMPUTE §2.3 compute/scope, N4*.)
 
+    ⛔ **The env's code is N8's in every frame** (road-and-memo DRAFT 1 R1,
+    §4.3): *"An environment it cannot admit and one that is not held answer
+    alike"*. It was §4.3's ``not_found`` for an env not held and
+    ``scope_unreachable`` for one held and not admitted, so a right guess at a
+    scope and a wrong one differed by code alone. One code and one message.
+
     An entity binding is restored as its ``Entity`` so navigation reads it by
-    kind, never by shape.
+    kind, never by shape. **A closure restored here takes ``road``, the road
+    of the closure whose environment this is** (R1): an environment this
+    evaluation captured in flight never comes here (:func:`_enter_closure`
+    restores it as bound), so this is a closure reached by a hash in the
+    supplied graph (SA-1) or one that came as data.
 
     **In a frame without authority (§4.8)** both admissions above are §4.2's
     frame-kind ``created_by_evaluation``, so a scope the frame with authority
-    captured is not admitted there. ``rides`` is the exception §4.8 names:
-    *"The bindings of a closure in the authorized set that it applies still
-    resolve as N4 says: they ride that closure."* The caller passes it for a
-    closure in the authorized set. A scope this evaluation captured (either
-    frame kind) is then read content-store-direct, with its entity bindings.
-    *"Any other closure's environment it cannot admit is `scope_unreachable`
-    (§2.3 N8)"*: there the env refusal is N8's, not §4.3's ``not_found``.
+    captured is not admitted there. ``road`` is the exception §4.8 names:
+    *"The bindings of a closure that came by a road with authority still
+    resolve as N4 says: they ride that closure."* A scope this evaluation
+    captured (either frame kind) is then read content-store-direct, with its
+    entity bindings.
     """
     if env_hash is None:
         return Scope()
@@ -3205,15 +3319,12 @@ def _load_scope(
     # caller's own scope at its own path (go's `v319b_scope_unreachable`).
     # Whether -L's "reachable by the structure the operation reads" admits
     # past a binding is SA-PY-134.
-    # Captured by this evaluation in a frame of EITHER kind — deliberately not
-    # §4.2's frame-kind predicate. This answers where the scope came from (the
-    # §4.8 rule 3 guard below: a capture authorizes nothing), not whether this
-    # frame may resolve it. The guard only acts in a frame with authority,
-    # where the two readings agree.
-    created = env_hash in ctx._created
-    # §4.8: an authorized closure's bindings ride it into a frame without
-    # authority — N4, for a scope this evaluation captured.
-    carried = rides and ctx.no_authority and created
+    # §4.8: the bindings of a closure that came by a road with authority ride
+    # it into a frame without authority — N4, for a scope this evaluation
+    # captured, in a frame of EITHER kind (deliberately not §4.2's frame-kind
+    # predicate: this answers where the scope came from, not whether this
+    # frame may resolve it).
+    carried = road and ctx.no_authority and env_hash in ctx._created
 
     def admit(h: Any) -> Entity | None:
         if carried and isinstance(h, (bytes, bytearray)):
@@ -3222,14 +3333,9 @@ def _load_scope(
 
     env = admit(env_hash) or ctx.resolve(env_hash)
     if env is None:
-        if ctx.no_authority:
-            # §4.8: any other closure's environment a frame without authority
-            # cannot admit is N8's `scope_unreachable`.
-            return make_error(
-                ERR_SCOPE_UNREACHABLE,
-                "Closure scope entity is not admissible in a frame without authority",
-            )
-        return make_error(ERR_NOT_FOUND, "Closure scope entity not found")
+        # §4.3 as R1 restates it, and §4.8: not held and not admitted answer
+        # alike — one code, one message, in a frame of either kind.
+        return make_error(ERR_SCOPE_UNREACHABLE, "Closure scope does not resolve")
     ctx.mark_encountered(env_hash)
     env_data = _entity_data(env)
     if env_data is None:
@@ -3251,17 +3357,12 @@ def _load_scope(
                         f"Scope binding '{name}' references an unresolvable entity",
                     )
                 ctx.mark_encountered(bh)
-                if not created and ent.type == "compute/closure":
-                    # §4.8 rule 3 (B-474 K3): a closure reached by content hash
-                    # — here through a stored environment whose hash the
-                    # closure that names it fixes — joins the authorized set
-                    # when this frame has authority, as at `resolve` (SA-1);
-                    # go's `LoadScope` admits such a binding through its
-                    # `resolve`. NOT for a scope this evaluation captured: its
-                    # bindings were in-flight values whose authority was decided
-                    # where each was built, and recording them here would
-                    # launder a closure a frame without authority built.
-                    ctx.authorize_closure(ent)
+                if road and ent.type == "compute/closure":
+                    # §4.8 rule 3 (R1): a closure restored from a stored
+                    # environment takes the road of the closure whose
+                    # environment it is — kept on a copy, never on the content
+                    # store's object, which a tree read would return too.
+                    ent = ctx.road_on_a_copy(ent)
                 resolved[name] = ent
             else:
                 return make_error(
@@ -3821,11 +3922,15 @@ def _make_sync_dispatch(
 
     Bridges the sync evaluator to the async handler dispatch by running
     the async call in a worker thread with its own event loop. Forwards
-    the original external caller's capability and identity (V7 §6.8
-    propagation) so history records correct attribution on
-    handler-managed writes performed by the sub-dispatch chain.
+    the original external caller's identity (V7 §6.8 propagation); the
+    caller's capability rides the dispatcher's own propagation, which carries
+    the chain INITIATOR for attribution. ⛔ It passed
+    ``handler_ctx.caller_capability`` here, which at a nested compute is
+    compute's own authority, not the initiator — and the child's checks run
+    under ``cap_to_use`` either way (core -C Amendment 6 row 64: the explicit
+    capability the dispatching handler supplies is the sub-dispatch's
+    authority).
     """
-    propagated_caller_cap = handler_ctx.caller_capability
     propagated_author_peer_id = handler_ctx.remote_peer_id
     propagated_author_identity_hash = handler_ctx.remote_identity_hash
 
@@ -3851,7 +3956,6 @@ def _make_sync_dispatch(
                 path, operation, resolved_args,
                 capability_data=cap_to_use,
                 resource_targets=targets_for_dispatch,
-                propagated_caller_capability=propagated_caller_cap,
                 propagated_author_peer_id=propagated_author_peer_id,
                 propagated_author_identity_hash=propagated_author_identity_hash,
             )

@@ -46,11 +46,14 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.retention import Effect
+
+if TYPE_CHECKING:
+    from entity_core.capability.delegation import MintCarry
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +65,7 @@ __all__ = [
     "find_request_signature",
     "keep_callers_chain",
     "make_bound_authority_reliance",
+    "mint_carry_under",
     "persist_chain_proof",
     "release_chain_proof",
     "request_entity",
@@ -201,6 +205,38 @@ def request_entity(ctx: HandlerContext, h: Hash) -> Entity | None:
         except Exception:
             pass
     return ctx.emit_pathway.content_store.get(key)
+
+
+def mint_carry_under(
+    ctx: HandlerContext, authority: dict[str, Any] | None, created_at: int,
+) -> MintCarry:
+    """Core ``-N`` rule 4 for a mint this dispatch makes under ``authority``.
+
+    ``authority`` is the capability the mint is judged under, as dispatch
+    hands it to a handler — bare ``data`` or ``{type, data}``; ``None`` is the
+    presented capability (``ctx.caller_capability``). Its chain resolves
+    through **this request's view** (:func:`request_entity`), where it was
+    verified, then the store; where its root carries ``minted_under`` (a
+    handler's grant), that chain follows, from wherever it is held
+    (:func:`~entity_core.capability.delegation.chain_of`).
+
+    Returns the :class:`~entity_core.capability.delegation.MintCarry`: a
+    ``denied`` reason where a caveat of the chain forbids a child — the
+    caller refuses ``403 capability_denied`` unless what it mints has empty
+    ``grants`` (``-N`` N-e) — and otherwise the depth that remains and the
+    ttl that clamps.
+    """
+    from entity_core.capability.delegation import mint_caveats_for
+
+    cap = ctx.caller_capability if authority is None else authority
+    data = cap.get("data") if isinstance(cap, dict) and isinstance(cap.get("data"), dict) else cap
+    leaf = {"type": "system/capability/token", "data": data if isinstance(data, dict) else {}}
+
+    def _lookup(h: bytes) -> dict[str, Any] | None:
+        ent = request_entity(ctx, h)
+        return ent.to_dict(include_hash=True) if ent is not None else None
+
+    return mint_caveats_for(leaf, _lookup, created_at)
 
 
 def keep_callers_chain(ctx: HandlerContext, effect: Effect) -> None:

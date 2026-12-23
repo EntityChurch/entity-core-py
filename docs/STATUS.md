@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-09 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.13 (suite 1.4), `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.41, with core `-L` and `-M` ahead of their fold_
+_Updated: 2026-12-09 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-09 at `7466 passed, 81 skipped, 2 xfailed in 263.82s`, exit 0.** The
+measured 2026-12-09 at `7707 passed, 81 skipped, 2 xfailed in 192.82s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,33 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## Entity Core Protocol 0.8.4.13, and a `put` answers the hash it bound (2026-12-09, latest)
+## Content v3.9, a sub-dispatch checked under its own authority, and a mint that passes on no more than it holds (2026-12-09, latest)
+
+Entity Core Protocol 0.8.4.15 with `EXTENSION-CONTENT` v3.9 built ahead of its fold, the core proposals `-M` (with its
+Amendment 1) and `-N`, and the COMPUTE and CONTINUATION drafts. Each change is listed with what a caller must do in
+`CHANGELOG.md` under `[Unreleased]`.
+
+- **Content v3.9: every blob hash changes once.** A blob carries its chunk `sizes`, and every producer writes FastCDC
+  at 1 MiB, so the same bytes are the same blob whoever writes them. The chunker check set's ten-megabyte cases give
+  the same blob hashes as the Go implementation, which shares no code with this one, and the two exchange blobs on the
+  wire. `local/files:get-request` serves only what the request's path holds.
+- **Security: an in-process sub-dispatch is checked under its own authority**, never the capability of the caller that
+  started the chain. A handler serving a broader caller could act with that caller's authority on paths its own grant
+  did not cover.
+- **Security: a mint at a caller's request is judged as a delegation** from the capability presented, so
+  `no_delegation` and an exhausted delegation depth bind `request`, `configure`, `register` and the handshake.
+- **Security: a compute closure's authority follows the road it came by**, not its bytes; a closure read from the
+  tree that matched one the evaluation built ran with the caller's authority.
+- **`resume` judges its request before it consumes the suspended entry**, keeps the suspended chain, and mints its
+  delivery token first; **`inbox:receive` stores a message as it arrived.**
+- **`system/type:validate` fails closed past its depth bound** and names its fields as `-M` Amendment 1 does.
+- **`open_connection_only` is no longer part of the protocol** (0.8.4.15). This peer keeps the mode as its own policy.
+- **Measured with the Go implementation's cross-implementation validator** on its batch check set: exit 0 at SHA-256,
+  pass 1 **`2045 · 2027 P · 17 W · 0 F · 1 S @ sha256:d753dfd3…80da9b`**; at SHA-384 the format, security,
+  content and local-files categories and the two-peer content row pass. The skip is the declared §3.3 row (`SA-PY-36`).
+- **The unit suite is a minute faster** with 241 more tests: source-scanning tests share one parse of the tree.
+
+## Entity Core Protocol 0.8.4.13, and a `put` answers the hash it bound (2026-12-09)
 
 Entity Core Protocol 0.8.4.13 with `EXTENSION-COMPUTE` 3.41, and the core proposals `-L` and `-M` built ahead of their
 fold. Each change is listed with what a caller must do in `CHANGELOG.md` under `[Unreleased]`.

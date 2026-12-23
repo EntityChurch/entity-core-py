@@ -36,6 +36,7 @@ from entity_core.utils.ecf import (
     get_default_hash_algorithm,
     set_default_hash_algorithm,
 )
+from tests.source_index import cached_walk, source_ast
 
 FORMATS = [ALG_ECFV1_SHA256, ALG_ECFV1_SHA384]
 _DOC = {"type": "test/doc", "data": {"name": "carried-1"}}
@@ -194,8 +195,8 @@ def test_no_site_rebuilds_a_carried_entity_by_hand():
     root = Path(__file__).resolve().parents[2] / "packages"
     found: dict[str, int] = {}
     for path in root.glob("*/src/**/*.py"):
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
+        tree = source_ast(path)
+        for node in cached_walk(tree):
             if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Entity"):
                 continue
             kw = {k.arg: k.value for k in node.keywords}

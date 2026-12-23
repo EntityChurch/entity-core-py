@@ -67,8 +67,8 @@ def test_reuse_is_refused_for_a_token_a_marker_names():
     now = 1_000
     ttl = DEFAULT_HANDSHAKE_TTL_MS
 
-    assert _handshake_token_is_reusable(token, now, lambda _h: False, ttl)
-    assert not _handshake_token_is_reusable(token, now, lambda _h: True, ttl), (
+    assert _handshake_token_is_reusable(token, now, lambda _h: False, ttl, None)
+    assert not _handshake_token_is_reusable(token, now, lambda _h: True, ttl, None), (
         "a token a revocation marker names was handed back by R3a"
     )
 
@@ -86,16 +86,16 @@ def test_reuse_is_refused_once_less_than_half_the_lifetime_remains():
     token = _token(created, created + ttl)
 
     assert _handshake_token_is_reusable(
-        token, created + 1, lambda _h: False, ttl,
+        token, created + 1, lambda _h: False, ttl, None,
     )
     assert _handshake_token_is_reusable(
-        token, created + ttl // 2 - 1, lambda _h: False, ttl,
+        token, created + ttl // 2 - 1, lambda _h: False, ttl, None,
     )
     assert not _handshake_token_is_reusable(
-        token, created + ttl // 2 + 1, lambda _h: False, ttl,
+        token, created + ttl // 2 + 1, lambda _h: False, ttl, None,
     )
     assert not _handshake_token_is_reusable(
-        token, created + ttl + 1, lambda _h: False, ttl,
+        token, created + ttl + 1, lambda _h: False, ttl, None,
     ), "an already-expired token was reused"
 
 
@@ -108,7 +108,7 @@ def test_reuse_is_refused_for_a_token_minted_ahead_of_now():
     """
     token = _token(5_000, 5_000 + DEFAULT_HANDSHAKE_TTL_MS)
     assert not _handshake_token_is_reusable(
-        token, 1_000, lambda _h: False, DEFAULT_HANDSHAKE_TTL_MS,
+        token, 1_000, lambda _h: False, DEFAULT_HANDSHAKE_TTL_MS, None,
     )
 
 

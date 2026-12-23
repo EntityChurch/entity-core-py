@@ -521,6 +521,7 @@ async def test_resume_runs_on_the_resumers_capability() -> None:
     to be the resumer's. Asserting a `403` instead would pass against a peer
     that refused for any of four other reasons.
     """
+    from entity_core.types.registry import register_types
     from entity_handlers.continuation import (
         CONTINUATION_HANDLER_PATTERN,
         CONTINUATION_SUSPENDED_TYPE,
@@ -528,6 +529,10 @@ async def test_resume_runs_on_the_resumers_capability() -> None:
     )
 
     kp, store, tree, ep = _world()
+    # `resume` judges its request against the `resume-request` this peer
+    # publishes (CONTINUATION resume draft R1), so the world carries the
+    # built-in types a peer registers at startup.
+    register_types(ep)
     resumer_cap = _caller_token(kp, store, _NARROW)
 
     suspended = Entity(

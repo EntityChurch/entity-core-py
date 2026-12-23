@@ -296,6 +296,78 @@ async def test_the_connect_path_judges_member_types_the_same_way(server_peer):
         session.close()
 
 
+def _renew(peer, params: dict[str, Any]) -> Envelope:
+    """The session's bare `connect:renew` (§4.2a: no author, no signature),
+    its `params` replaced — go's row builds it the same way."""
+    root = Entity(type=Execute.TYPE, data={
+        "request_id": f"l1-renew-{time.time_ns()}",
+        "uri": f"entity://{peer.peer_id}/{CONNECT_URI}",
+        "operation": "renew",
+        "params": params,
+    })
+    return Envelope(root=root.to_dict(include_hash=True))
+
+
+@pytest.mark.asyncio
+class TestConnectRenewParamsFmt:
+    """`-L` step 1a on the connect path — go's row `format_agility.connect_
+    params_unrun_format_400_unsupported_content_hash_format` (arch `-09-i`).
+
+    > §4.7 step 1a inherits L1's code (`-L` Am. 1, folded at 0.8.4.14): *"a
+    > format the peer runs is its own set, never what a session advertised or
+    > negotiated"* (our SA-PY-157 (a), (c)).
+    """
+
+    @pytest.mark.parametrize("label", sorted(UNRUN_FORMAT_HASHES))
+    async def test_a_renew_whose_params_is_under_an_unrun_format(self, server_peer, label):
+        session, _cap, _chain = await _established(Keypair.generate())
+        try:
+            sent = _renew(server_peer, {
+                "type": "primitive/any", "data": {},
+                "content_hash": UNRUN_FORMAT_HASHES[label],
+            })
+            status, code, data = await _send(session, sent)
+            assert (status, code) == (400, "unsupported_content_hash_format"), (
+                label, status, code, data,
+            )
+            assert data.get("request") == request_name(sent.to_dict())
+        finally:
+            session.close()
+
+    async def test_control_a_sha256_params_that_does_not_bind_is_invalid_request(
+        self, server_peer,
+    ):
+        session, _cap, _chain = await _established(Keypair.generate())
+        try:
+            sent = _renew(server_peer, {
+                "type": "primitive/any", "data": {},
+                "content_hash": bytes([0x00]) + b"\x5a" * 32,
+            })
+            status, code, data = await _send(session, sent)
+            assert (status, code) == (400, "invalid_request"), (status, code)
+            assert data.get("request") == request_name(sent.to_dict())
+        finally:
+            session.close()
+
+    async def test_control_a_format_the_peer_runs_and_did_not_negotiate_is_served(
+        self, server_peer,
+    ):
+        """The peer's OWN set: SHA-384 is a format this SHA-256-home peer runs
+        though its hello does not list it and the session negotiated SHA-256,
+        and content travels under its own format (§4.5a item 2) — so a
+        `params` authored under it binds, and the renew is served."""
+        session, _cap, _chain = await _established(Keypair.generate())
+        try:
+            params = Entity(
+                type="primitive/any", data={}, hash_algorithm=0x01,
+            ).to_dict(include_hash=True)
+            assert params["content_hash"][0] == 0x01
+            status, code, data = await _send(session, _renew(server_peer, params))
+            assert status == 200, (status, code, data)
+        finally:
+            session.close()
+
+
 # ---------------------------------------------------------------------------
 # KEYTYPE-AUTHOR-1 (`-L` L2), on the wire — the arm is `verify_request_integrity`'s
 # `key_type_unverifiable(identity_dict)`; its in-process pins are in
@@ -306,6 +378,7 @@ async def test_the_connect_path_judges_member_types_the_same_way(server_peer):
 
 def _ml_dsa_65_authored(
     peer, capability: dict, chain: list[dict], *, carry_author: bool,
+    key_type: str = "ml-dsa-65",
 ) -> Envelope:
     """A request authored by an ML-DSA-65 `system/peer`, signed under it.
 
@@ -316,7 +389,7 @@ def _ml_dsa_65_authored(
     """
     identity = Entity(
         type="system/peer",
-        data={"public_key": os.urandom(1952), "key_type": "ml-dsa-65"},
+        data={"public_key": os.urandom(1952), "key_type": key_type},
     ).to_dict(include_hash=True)
     identity_hash = identity["content_hash"]
     root = Entity(type=Execute.TYPE, data={
@@ -349,6 +422,26 @@ class TestKeytypeAuthor1:
         session, cap, chain = await _established(kp)
         try:
             envelope = _ml_dsa_65_authored(server_peer, cap, chain, carry_author=True)
+            status, code, data = await _send(session, envelope)
+            assert (status, code) == (400, "unsupported_key_type"), (status, code)
+            assert data.get("request") == request_name(envelope.to_dict())
+        finally:
+            session.close()
+
+    @pytest.mark.parametrize("key_type", ["rsa-4096", "x-not-a-key-type", "ED25519"])
+    async def test_a_key_type_string_section_1_5_does_not_list_is_400_unsupported_key_type(
+        self, server_peer, key_type,
+    ):
+        """Arm b (`-L` Amendment 1 §9.3; go's KEYTYPE-AUTHOR-1 arm b at oracle
+        `5796d722`): a string §1.5 does not list is refused as one it lists and
+        the peer does not verify. ``ED25519`` is not ``ed25519``: the list is of
+        exact strings."""
+        kp = Keypair.generate()
+        session, cap, chain = await _established(kp)
+        try:
+            envelope = _ml_dsa_65_authored(
+                server_peer, cap, chain, carry_author=True, key_type=key_type,
+            )
             status, code, data = await _send(session, envelope)
             assert (status, code) == (400, "unsupported_key_type"), (status, code)
             assert data.get("request") == request_name(envelope.to_dict())

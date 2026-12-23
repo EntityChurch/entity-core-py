@@ -29,10 +29,12 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_handlers.content import (
+    CHUNKING_FIXED_SIZE,
     CONTENT_HANDLER_PATTERN,
-    build_fixed_size,
+    build_blob,
     content_handler,
     persist,
+    recompute_blob,
 )
 
 
@@ -269,7 +271,8 @@ class TestGetAdmitsOnlyWhatIsBoundUnderTheNamespace:
     def test_inline_chunks_are_admitted_like_the_blob(self):
         """§12.3: a caller's own blob carries out no chunk it could not read."""
         ctx = _make_ctx(resource_targets=[self.NS])
-        built = build_fixed_size(b"Y" * 100 + b"Z" * 100, chunk_size=100)
+        # Two chunks of a small blob: a fixture, so a recompute at a declared pair.
+        built = recompute_blob(b"Y" * 100 + b"Z" * 100, chunking=CHUNKING_FIXED_SIZE, chunk_size=100)
         persist(built, ctx.store)
         chunks = [c.compute_hash() for c in built.chunks]
         assert len(chunks) == 2 and chunks[0] != chunks[1]
@@ -308,7 +311,7 @@ class TestGetAdmitsOnlyWhatIsBoundUnderTheNamespace:
 
 class TestInlineInclude64KiB:
     """§4.3 + §10.1 pin: inline-include the chunks when the resolved
-    blob's ``total_size`` is ``<= MIN_CHUNK_SIZE`` (65536). Above 65536
+    blob's ``total_size`` is ``<= INLINE_THRESHOLD`` (65536). Above 65536
     the chunks are NOT inline-included; the caller follows up with a
     second EXECUTE.
 
@@ -317,10 +320,10 @@ class TestInlineInclude64KiB:
 
     @staticmethod
     def _persist_blob_of(ctx: Ctx, total_size: int):
-        # Use fixed-size chunking with chunk_size = total_size so we get
-        # exactly one chunk regardless of size — clean test isolation.
+        # The producer's blob: one chunk, every size here being below
+        # FastCDC's 256 KiB minimum.
         data = b"X" * total_size
-        result = build_fixed_size(data, chunk_size=max(1, total_size))
+        result = build_blob(data)
         persist(result, ctx.store)
         chunk_hashes = [c.compute_hash() for c in result.chunks]
         for h in [result.blob_hash, *chunk_hashes]:

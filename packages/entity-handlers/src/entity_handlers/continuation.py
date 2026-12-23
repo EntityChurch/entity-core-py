@@ -396,6 +396,7 @@ def _resource_bound_reason(dispatch_result: Any) -> str | None:
 CONTINUATION_TYPE = "system/continuation"
 CONTINUATION_JOIN_TYPE = "system/continuation/join"
 CONTINUATION_SUSPENDED_TYPE = "system/continuation/suspended"
+RESUME_REQUEST_TYPE = "system/continuation/resume-request"
 
 
 async def continuation_handler(
@@ -876,7 +877,7 @@ def _advancement_not_found() -> dict[str, Any]:
     return {
         "status": 200,
         "result": {
-            "type": "system/continuation/advance-result",
+            "type": "primitive/any",
             "data": {
                 "advanced": False,
                 "reason": "no_continuation",
@@ -1138,6 +1139,22 @@ def _chain_depth_exceeded(ctx: HandlerContext) -> bool:
     return depth > DEFAULT_MAX_CHAIN_DEPTH
 
 
+def _chain_author(ctx: HandlerContext) -> bytes | None:
+    """The `system/peer` hash of whoever initiated the chain this context runs
+    on (§2.4 `original_author`): the author it propagates, else the session's
+    identity, else this host's. ``None`` only for a context with none of the
+    three."""
+    if ctx.author_identity_hash is not None:
+        return ctx.author_identity_hash
+    if ctx.remote_identity_hash is not None:
+        return ctx.remote_identity_hash
+    if ctx.keypair is not None:
+        from entity_core.protocol.auth import create_identity_entity
+
+        return create_identity_entity(ctx.keypair).compute_hash()
+    return None
+
+
 def _suspend_chain_depth_exceeded(
     cont_data: dict[str, Any],
     continuation_path: str,
@@ -1157,18 +1174,27 @@ def _suspend_chain_depth_exceeded(
     chain_id = ctx.chain_id or CHAIN_ID_UNSPECIFIED
     suspended_path = f"system/continuation/suspended/{chain_id}"
     full_uri = ctx.emit_pathway.entity_tree.normalize_uri(suspended_path)
-    suspended = Entity(
-        type=CONTINUATION_SUSPENDED_TYPE,
-        data={
-            "target": cont_data.get("target"),
-            "operation": cont_data.get("operation"),
-            "resource": cont_data.get("resource"),
-            "params": cont_data.get("params") or {},
-            "reason": CHAIN_DEPTH_EXCEEDED_REASON,
-            "chain_id": chain_id,
-            "suspended_at": int(time.time() * 1000),
-        },
-    )
+    data: dict[str, Any] = {
+        "target": cont_data.get("target"),
+        "operation": cont_data.get("operation"),
+        "params": cont_data.get("params") or {},
+        "reason": CHAIN_DEPTH_EXCEEDED_REASON,
+        "chain_id": chain_id,
+        "suspended_at": int(time.time() * 1000),
+    }
+    # §2.4 `resource` is optional: absent, never a null that is not a
+    # `system/protocol/resource-target`.
+    if cont_data.get("resource") is not None:
+        data["resource"] = cont_data.get("resource")
+    # §2.4 `original_author: system/hash` is REQUIRED — *"identifies who
+    # initiated the chain"* — and this record carried none. The chain's
+    # author is the verified author this advance propagates (core §6.8),
+    # else the session's identity, else this host's: an advance nobody sent
+    # is the peer's own act.
+    original_author = _chain_author(ctx)
+    if original_author is not None:
+        data["original_author"] = original_author
+    suspended = Entity(type=CONTINUATION_SUSPENDED_TYPE, data=data)
     emit_ctx = EmitContext.from_handler_grant(ctx, "advance")
     ctx.emit_pathway.emit(full_uri, suspended, emit_ctx)
     # §4a observability: bind a chain-error-lost marker so the depth brake is
@@ -1386,7 +1412,7 @@ async def _advance_forward(
         return {
             "status": 200,
             "result": {
-                "type": "system/continuation/advance-result",
+                "type": "primitive/any",
                 "data": {
                     "advanced": True,
                     "error_routed": True,
@@ -1765,7 +1791,7 @@ async def _advance_forward(
     return {
         "status": 200,
         "result": {
-            "type": "system/continuation/advance-result",
+            "type": "primitive/any",
             "data": {
                 "advanced": True,
                 "target": target,
@@ -2205,7 +2231,7 @@ async def _advance_join(
         return {
             "status": 200,
             "result": {
-                "type": "system/continuation/advance-result",
+                "type": "primitive/any",
                 "data": {
                     "advanced": False,
                     "dropped": "stale_round",
@@ -2389,7 +2415,7 @@ async def _advance_join(
         return {
             "status": 200,
             "result": {
-                "type": "system/continuation/advance-result",
+                "type": "primitive/any",
                 "data": {
                     "advanced": True,
                     "join_complete": True,
@@ -2417,7 +2443,7 @@ async def _advance_join(
         return {
             "status": 200,
             "result": {
-                "type": "system/continuation/advance-result",
+                "type": "primitive/any",
                 "data": {
                     "advanced": False,
                     "accumulated": True,
@@ -3302,12 +3328,19 @@ async def _deliver_result(
     deliver_to_data: dict[str, Any],
     dispatch_result: ExecuteResult,
     dispatch_cap_entity: Entity,
+    *,
+    token: Entity | None = None,
 ) -> None:
     """Chain the step's result to ``deliver_to`` under the token minted for
-    it (§3.6 step 4, §3.6a). Best-effort, as it always was."""
+    it (§3.6 step 4, §3.6a). Best-effort, as it always was.
+
+    ``token``: one already minted for this delivery — a resume mints its
+    token before it consumes the suspended entry (§3.7 step 6) — used rather
+    than minting a second."""
     deliver_to = DeliverySpec.from_dict(deliver_to_data)
     if _remote_peer_of(ctx, deliver_to.uri) is None:
-        token = _mint_result_deliver_token(ctx, deliver_to, dispatch_cap_entity)
+        if token is None:
+            token = _mint_result_deliver_token(ctx, deliver_to, dispatch_cap_entity)
         if token is None:
             window_end = _dispatch_window_end(ctx, dispatch_cap_entity)
             code = (
@@ -3806,14 +3839,19 @@ async def _handle_resume(
 ) -> dict[str, Any]:
     """Handle resume operation - resume a suspended continuation.
 
-    Per EXTENSION-CONTINUATION §3.7, in the pseudocode's order:
+    Per EXTENSION-CONTINUATION §3.7 as the resume draft (DRAFT 1, R1–R5)
+    orders it:
     - The suspended path is the ONE effective resource target (§5.2)
+    - Judge the request against ``system/continuation/resume-request``,
+      through every type it names: ``400 invalid_params`` (R1)
     - Read it: absent → 404 ``not_found``; not suspended → 400 ``not_suspended``
     - Reconstruct the suspended request — its target, operation, resource and
-      params — under ``params.bounds`` (or peer defaults), rooted at
-      ``chain_depth`` 0; merge ``params.resolution`` into its params; give it
-      ``params.deliver_to``
-    - Delete the suspended entity, then dispatch on the resumer's capability
+      params — under ``params.bounds`` member by member over the peer
+      defaults, on the suspended ``chain_id``, rooted at ``chain_depth`` 0
+      (R2); merge ``params.resolution`` as §2.1's Merge mode (R3); mint the
+      ``deliver_to``'s deliver_token from the resumer's capability (R4)
+    - Every refusal precedes the delete; delete the suspended entity, then
+      dispatch on the resumer's capability and answer its response (R5)
 
     Args:
         params: The ``system/continuation/resume-request`` data (§2.6).
@@ -3833,13 +3871,30 @@ async def _handle_resume(
     if refusal is not None:
         return refusal
 
-    resolved = _resolve_suspended(ctx, "resume")
+    # §3.7 step 1: the suspended path, the ONE effective resource target.
+    suspended_path, refusal = _suspended_path(ctx, "resume")
+    if refusal is not None:
+        return refusal
+    assert suspended_path is not None
+
+    # §3.7 step 2 (resume draft R1): the request is judged BEFORE any
+    # suspended state is read or changed. Its answer depends on nothing this
+    # peer holds, so a malformed request is `400 invalid_params` at a path
+    # holding an entry and at one holding none alike — never `404` at one and
+    # `400` at the other. ⛔ This judged `bounds` and `resolution` after the
+    # read, so `{bounds: 5}` at an empty path answered `404 not_found`.
+    malformed = _judge_resume_request(params, ctx)
+    if malformed is not None:
+        return malformed
+
+    # §3.7 step 3: read the suspended entry.
+    resolved = _read_suspended(ctx, suspended_path)
     if isinstance(resolved, dict):
         return resolved
-    suspended_path, full_uri, suspended_entity = resolved
+    full_uri, suspended_entity = resolved
     suspended_data = suspended_entity.data
 
-    # §3.7: build the EXECUTE from the suspended state.
+    # §3.7 step 4: build the EXECUTE from the suspended state.
     target = suspended_data.get("target")
     operation = suspended_data.get("operation")
     resource = suspended_data.get("resource")
@@ -3848,26 +3903,34 @@ async def _handle_resume(
     if not target or not operation:
         return _error_response(400, "invalid_suspended", "Suspended continuation missing target or operation")
 
-    # §3.7 `execute.bounds = root_chain_depth_0(params.bounds or
-    # peer_defaults)`: the REQUEST's bounds (§2.6 `resume-request.bounds`),
-    # never the bounds of the `resume` EXECUTE itself. This read `ctx.bounds`
-    # and never looked at `params.bounds`, so a resumer's `{budget: 1}`
-    # governed nothing (go `-09-e` §1.4; rust had the same defect).
-    request_bounds = params.get("bounds")
-    if request_bounds is not None and not isinstance(request_bounds, dict):
-        return _error_response(
-            400, "invalid_params",
-            "resume-request.bounds is a system/bounds (EXTENSION-CONTINUATION §2.6)",
-        )
-    resumed_bounds = Bounds.from_dict(request_bounds).apply_defaults()
+    # §3.7 (resume draft R2): the bounds are the REQUEST's, member by member,
+    # never the `resume` EXECUTE's own (go `-09-e` §1.4). Each member
+    # `params.bounds` carries is kept as carried — a present `0` is a value
+    # (`apply_defaults` fills on `None` only) — and each it does not carry
+    # takes this peer's §5.9 default.
+    resumed_bounds = Bounds.from_dict(params.get("bounds")).apply_defaults()
+    # ⭐ The chain is the SUSPENDED one's, whatever the request carries (R2;
+    # §3.10.5: a handler dispatching for a known chain MUST set its id; core
+    # §3.11: `chain_id` is *"identity, not a bound"*). This took the request's
+    # `chain_id`, or none, so a resumed chain's markers landed under an id
+    # nobody held.
+    suspended_chain_id = suspended_data.get("chain_id")
+    resumed_bounds.chain_id = (
+        suspended_chain_id if isinstance(suspended_chain_id, str) else None
+    )
     # Resume roots chain_depth at 0 (§3.7, normative): an operator-authorized
     # fresh dispatch, often *caused by* a depth suspension, would re-suspend at
     # once if it inherited the suspending chain's depth. Stamped as 0, not left
     # absent — a present `chain_depth` is what carries these bounds on a
     # cross-peer dispatch (`_wire_bounds_for_dispatch`), and §3.7's
     # `execute.bounds` is the request's whichever peer the target names.
+    # The depth restarts; the chain does not.
     resumed_bounds.chain_depth = 0
     ctx.bounds = resumed_bounds
+    # Both carriers name the chain, as `_step6_chain_context` seeds them: the
+    # child context's `chain_id` is read from here, `bounds.chain_id` by the
+    # wire and the marker binders, and they MUST agree.
+    ctx.chain_id = resumed_bounds.chain_id
 
     # §3.7 `execute.resource = suspended.data.resource`, reduced to its §5.2
     # EFFECTIVE set exactly as an advance reduces a stored `resource`. This was
@@ -3875,12 +3938,11 @@ async def _handle_resume(
     # `path_required` for a request that had named its path.
     resource_targets = _effective_dispatch_targets(ctx, resource)
 
-    # §3.7 `if params.resolution != null: execute.params =
-    # merge(execute.params, params.resolution)`. §3.7 does not define
-    # `merge`; the one merge this extension defines is §2.1's Merge mode,
-    # `shallow_merge` — top-level key union, the merged-in keys win, a map on
-    # both sides — so that is the one applied, onto `{}` when the suspended
-    # request carried no params (§2.1's empty scaffold). See
+    # §3.7 step 5 (resume draft R3): `resolution` merges as §2.1's Merge mode
+    # — `shallow_merge`, top-level key union, the resolution's keys winning,
+    # onto `{}` when the suspended request carried no params (§2.1's empty
+    # scaffold). A `resolution` that is not a map was refused at step 2; a
+    # suspended `params` that is not a map is refused here. See
     # `_merge_resolution`.
     dispatch_params = stored_params
     resolution = params.get("resolution")
@@ -3889,27 +3951,16 @@ async def _handle_resume(
         if unmerged is not None:
             return unmerged
 
-    # §3.7 `if params.deliver_to != null: execute.deliver_to =
-    # params.deliver_to`. This peer mints the result deliver_token the
-    # delivery runs under (§3.6a), at the resumer's request, so it is bounded
-    # by the resumer's capability exactly as an install's `deliver_to` is by
-    # the installer's — `403 scope_exceeds_authority` (§3.6a v1.27; core §6.2
-    # *Mints at a caller's request*). Judged before the delete, so a refused
-    # resume leaves the suspended entity resumable.
+    # §3.7 step 6 (resume draft R4): a `deliver_to` carries its
+    # `deliver_token`, minted as §3.6 step 4 mints it (§3.6a), at the
+    # resumer's request — so bounded by the resumer's capability exactly as
+    # an install's `deliver_to` is by the installer's, `403
+    # scope_exceeds_authority` (§3.6a v1.27; core §6.2 *Mints at a caller's
+    # request*), and MINTED HERE, before the delete. ⛔ The mint ran after
+    # the delete (and, for a local target, after the dispatch), so a token
+    # that could not be minted spent the suspended entry on a delivery that
+    # was then never made.
     deliver_to_data = params.get("deliver_to")
-    if deliver_to_data is not None:
-        unbounded = _bound_deliver_to_by_installer(
-            ctx, deliver_to_data, requester="resumer", malformed_code="invalid_params",
-        )
-        if unbounded is not None:
-            return unbounded
-
-    # §3.7 `entity_tree.put(suspended_path, null)` — before the dispatch, in
-    # the pseudocode's order: a resume is spent once, whatever its dispatch
-    # answers.
-    emit_ctx = EmitContext.from_handler_grant(ctx, "resume")
-    ctx.emit_pathway.delete(full_uri, emit_ctx)
-
     # The window the result deliver_token is bounded by (§3.6a `expires_at`):
     # the authority this dispatch runs on, which for a resume is the
     # resumer's capability.
@@ -3917,13 +3968,26 @@ async def _handle_resume(
         type="system/capability/token", data=caller_capability_data(ctx),
     )
     delivery_kwargs: dict[str, Any] = {}
+    host_delivery_token: Entity | None = None
     if deliver_to_data is not None:
-        # §3.6 step 4, as an advance does it: a cross-peer target is given
-        # `deliver_to` and a deliver_token granted to its servicing peer, and
-        # delivers itself; a local one is delivered by this host, below.
-        delivery = _servicing_delivery(ctx, deliver_to_data, window, target)
+        unbounded = _bound_deliver_to_by_installer(
+            ctx, deliver_to_data, requester="resumer", malformed_code="invalid_params",
+        )
+        if unbounded is not None:
+            return unbounded
+        delivery, host_delivery_token, unminted = _mint_resume_delivery(
+            ctx, deliver_to_data, window, target,
+        )
+        if unminted is not None:
+            return unminted
         if delivery is not None:
             delivery_kwargs["result_delivery"] = delivery
+
+    # §3.7 step 7: every refusal is above this line. `entity_tree.put(
+    # suspended_path, null)` — before the dispatch, in the pseudocode's
+    # order: a resume is spent once, whatever its dispatch answers.
+    emit_ctx = EmitContext.from_handler_grant(ctx, "resume")
+    ctx.emit_pathway.delete(full_uri, emit_ctx)
 
     # ⭐ **`resume` dispatches under the RESUMER's presented capability —
     # revision 15 ruling 3 (`EXTENSION-CONTINUATION` §3.7).**
@@ -3979,6 +4043,7 @@ async def _handle_resume(
     ):
         await _deliver_result(
             ctx, suspended_path, deliver_to_data, dispatch_result, window,
+            token=host_delivery_token,
         )
         return {"status": 202, "result": None}
 
@@ -4010,12 +4075,31 @@ def _resolve_suspended(
     target was ignored, a pattern was looked up as a path, and a request with
     no resource was resolved from its params.
     """
-    suspended_path, refusal = require_single_resource_target(
-        ctx, f"{operation} requires a resource target (the suspended path)",
-    )
+    suspended_path, refusal = _suspended_path(ctx, operation)
     if refusal is not None:
         return refusal
     assert suspended_path is not None
+    resolved = _read_suspended(ctx, suspended_path)
+    if isinstance(resolved, dict):
+        return resolved
+    full_uri, suspended = resolved
+    return suspended_path, full_uri, suspended
+
+
+def _suspended_path(
+    ctx: HandlerContext, operation: str,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """§3.7 / §3.8 step 1: the suspended path, or the §3.3 refusal."""
+    return require_single_resource_target(
+        ctx, f"{operation} requires a resource target (the suspended path)",
+    )
+
+
+def _read_suspended(
+    ctx: HandlerContext, suspended_path: str,
+) -> tuple[str, Entity] | dict[str, Any]:
+    """§3.7 / §3.8's read: ``(full_uri, entity)``, or ``404 not_found`` /
+    ``400 not_suspended``."""
     full_uri = ctx.emit_pathway.entity_tree.normalize_uri(suspended_path)
     content_hash = ctx.emit_pathway.entity_tree.get(full_uri)
     suspended = (
@@ -4032,7 +4116,108 @@ def _resolve_suspended(
             f"the entity at {suspended_path} is {suspended.type}, not "
             f"{CONTINUATION_SUSPENDED_TYPE} (§3.7, §3.8)",
         )
-    return suspended_path, full_uri, suspended
+    return full_uri, suspended
+
+
+def _judge_resume_request(
+    params: Any, ctx: HandlerContext,
+) -> dict[str, Any] | None:
+    """§3.7 step 2 (resume draft R1) — ``400 invalid_params``, or ``None``.
+
+    *"The handler judges `params` against
+    `system/continuation/resume-request` after the effective target and
+    before it reads the suspended entry: every member against its declared
+    type, through every type that type names"* — ``bounds`` as
+    ``system/bounds``, ``deliver_to`` as ``system/delivery-spec``. Core §5.2:
+    member types *"stops at `params.data`, whose type is the operation's
+    `input_type` and is the handler's to judge (`400 invalid_params`)"*. The
+    judgment is this peer's own `validate` descent
+    (:func:`~entity_handlers.type_handler.value_type_violation`), so a
+    request is held to the type this peer publishes and to nothing else.
+
+    A ``resolution`` that is not a map is refused here too (R3): it is the
+    request's own bytes, whatever the suspended entry holds.
+    """
+    from entity_handlers.type_handler import value_type_violation
+
+    if not isinstance(params, dict):
+        return _error_response(
+            400, "invalid_params",
+            "a resume-request is a map (EXTENSION-CONTINUATION §2.6)",
+        )
+    violation = value_type_violation(params, RESUME_REQUEST_TYPE, ctx)
+    if violation is not None:
+        return _error_response(
+            400, "invalid_params",
+            f"the request is not a {RESUME_REQUEST_TYPE} (§2.6, §3.7): {violation}",
+        )
+    resolution = params.get("resolution")
+    if resolution is not None and not isinstance(resolution, dict):
+        return _error_response(
+            400, "invalid_params",
+            "resume-request.resolution is merged into the suspended params, "
+            "top level (§3.7, §2.1 shallow_merge), so it must be a map",
+        )
+    return None
+
+
+def _mint_resume_delivery(
+    ctx: HandlerContext,
+    deliver_to_data: dict[str, Any],
+    window: Entity,
+    target: Any,
+) -> tuple[dict[str, Any] | None, Entity | None, dict[str, Any] | None]:
+    """§3.7 step 6 (resume draft R4): the deliver_token a resume's
+    ``deliver_to`` carries, minted BEFORE the delete —
+    ``(result_delivery, host_token, refusal)``, exactly one set.
+
+    §3.6 step 4's two cases, as an advance takes them. A cross-peer target
+    is given ``deliver_to`` and a token granted to its servicing peer
+    (``result_delivery``), and delivers itself; a local target — or a remote
+    one whose servicing identity this host cannot name — is delivered by this
+    host, under a token granted to this host (``host_token``).
+
+    When no token can be minted the resume is refused here, with the
+    suspended entry still bound (R1: every refusal precedes the delete):
+
+    - ``deliver_to`` names another peer's inbox → **403
+      `scope_exceeds_authority`**. §3.6a mints *"from its own authority over
+      the inbox it owns"*; authority over another peer's inbox is not this
+      host's to grant, so the mint exceeds what it may sign for anyone.
+    - the dispatch window has closed → **403 `capability_expired`** (core
+      §6.2 *Mints at a caller's request* rule 2: a mint whose `expires_at`
+      would not be later than its `created_at` is refused).
+    - otherwise → **403 `scope_exceeds_authority`**.
+    """
+    from entity_core.capability.checking import extract_peer
+
+    delivery = _servicing_delivery(ctx, deliver_to_data, window, target)
+    if delivery is not None:
+        return delivery, None, None
+    deliver_to = DeliverySpec.from_dict(deliver_to_data)
+    token = _mint_result_deliver_token(ctx, deliver_to, window)
+    if token is not None:
+        return None, token, None
+    if extract_peer(deliver_to.uri, ctx.local_peer_id) != ctx.local_peer_id:
+        return None, None, _error_response(
+            403, "scope_exceeds_authority",
+            f"deliver_to {deliver_to.uri!r} is another peer's inbox: this peer "
+            f"mints a result deliver_token only over its own (§3.6a), so the "
+            f"resumed dispatch could carry none (§3.7)",
+        )
+    window_end = _dispatch_window_end(ctx, window)
+    if window_end is not None and window_end <= int(time.time() * 1000):
+        return None, None, _error_response(
+            403, "capability_expired",
+            "the resumer's capability has expired, so the deliver_token the "
+            "resumed dispatch carries cannot be minted (§3.6a; core §6.2 "
+            "Mints at a caller's request, rule 2)",
+        )
+    return None, None, _error_response(
+        403, "scope_exceeds_authority",
+        f"no deliver_token can be minted for deliver_to {deliver_to.uri!r} "
+        f"(§3.6a), so the resumed dispatch could carry none (§3.7)",
+    )
 
 
 def _merge_resolution(

@@ -36,6 +36,8 @@ import pathlib
 
 import pytest
 
+from tests.source_index import cached_walk, source_ast
+
 _HANDLERS = (
     pathlib.Path(__file__).resolve().parents[2]
     / "packages" / "entity-handlers" / "src" / "entity_handlers"
@@ -94,16 +96,14 @@ _ACCOUNTED: dict[str, dict[str, str]] = {
 def _module_sources() -> dict[str, ast.Module]:
     out: dict[str, ast.Module] = {}
     for path in sorted(_HANDLERS.rglob("*.py")):
-        out[str(path.relative_to(_HANDLERS))] = ast.parse(
-            path.read_text(), filename=str(path),
-        )
+        out[str(path.relative_to(_HANDLERS))] = source_ast(path)
     return out
 
 
 def _enclosing_functions(tree: ast.Module) -> list[tuple[str, ast.AST]]:
     """Every function/method body in `tree`, with its name."""
     found: list[tuple[str, ast.AST]] = []
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             found.append((node.name, node))
     return found
@@ -111,7 +111,7 @@ def _enclosing_functions(tree: ast.Module) -> list[tuple[str, ast.AST]]:
 
 def _names_in(node: ast.AST) -> set[str]:
     out: set[str] = set()
-    for sub in ast.walk(node):
+    for sub in cached_walk(node):
         if isinstance(sub, ast.Name):
             out.add(sub.id)
         elif isinstance(sub, ast.Attribute):
@@ -124,7 +124,7 @@ def _liveness_sites() -> list[tuple[str, str, bool]]:
     sites: list[tuple[str, str, bool]] = []
     for module, tree in _module_sources().items():
         for fn_name, fn in _enclosing_functions(tree):
-            for call in ast.walk(fn):
+            for call in cached_walk(fn):
                 if not isinstance(call, ast.Call):
                     continue
                 target = call.func

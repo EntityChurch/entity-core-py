@@ -10,6 +10,25 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⛔ **UNDER CONTENT ADDRESSING, A PROPERTY KEYED ON A HASH IS HELD BY ANYONE WHO CAN REPRODUCE THE BYTES. KEEP
+  PROVENANCE ON THE IN-FLIGHT OBJECT, NEVER ON ONE THE STORE HOLDS.**
+  *2026-12-09, COMPUTE road-and-memo R1. Enforcement point: CX-13 and CX-14 in
+  `tests/integration/test_compute_a_closures_authority_follows_its_road.py`, and `road_on_a_copy` in `compute.py`.*
+  Compute kept a set of authorized closure hashes, so a tree-read closure byte-identical to one the evaluation built
+  ran with the caller's authority. The fix keys the road by object identity. **Two traps in the fix:** the store hands
+  back the same object for a hash, so marking it marks every later read (mark a copy); and two refusals that differ
+  only in prose (*not held* / *not admitted*) leak the bit the code was unified to hide. Before keying any check on a
+  hash, ask whether a caller can make the bytes.
+
+- ⚠ **WHEN A RULE ADDS A TERM TO A MINTED TOKEN, THE RULE THAT HANDS BACK A HELD TOKEN MUST COMPARE IT TOO.**
+  *Candidate, second instance 2026-12-09 (core `-N`; the first was revision 10's lifetime guard). Enforcement point:
+  the reuse-compares-the-carry row in `tests/integration/test_n_caveat_mint_rows.py`, and `delegation_caveats` as a
+  required, undefaulted argument of `_handshake_token_is_reusable`.* A changed carry takes effect only when the held
+  token ages out otherwise. A third instance makes this a discipline: list every reuse path when a mint gains a term.
+  And `-N`'s own lesson: a caveat that binds the chain walk and not a mint the peer signs at the holder's request
+  protects a form, not the grantor's decision. When a caveat is added, list every road by which authority leaves the
+  holder.
+
 - ⛔ **A GRANT SELECTOR THAT RE-IMPLEMENTS `check_permission`'S LOOP DROPS A DIMENSION, AND EACH FIX FINDS ONE MORE.
   WHEN A RULE SAYS "THE ENTRY DISPATCH MATCHED", ENUMERATE EVERY TEST OF THE LOOP AND ASSERT EACH ONE.**
   *2026-12-07, core `-G` G4. Enforcement point:

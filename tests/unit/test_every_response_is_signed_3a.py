@@ -39,6 +39,8 @@ from __future__ import annotations
 import ast
 import pathlib
 
+from tests.source_index import cached_walk, parse_source, source_text
+
 PEER_PY = (
     pathlib.Path(__file__).resolve().parents[2]
     / "packages/entity-core/src/entity_core/peer/peer.py"
@@ -53,7 +55,7 @@ SIGNING_SEAM = "_send_locked"
 def _enclosing_functions(tree: ast.AST) -> dict[int, str]:
     """Map every line number to the name of the function containing it."""
     owner: dict[int, str] = {}
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for line in range(node.lineno, (node.end_lineno or node.lineno) + 1):
                 # Innermost wins: a nested def is walked after its parent only
@@ -66,14 +68,14 @@ def _enclosing_functions(tree: ast.AST) -> dict[int, str]:
 
 
 def test_no_response_bypasses_the_signing_seam() -> None:
-    source = PEER_PY.read_text()
-    tree = ast.parse(source)
+    source = source_text(PEER_PY)
+    tree = parse_source(source)
     lines = source.split("\n")
 
     # Build an innermost-first ownership map.
     spans: list[tuple[int, int, str]] = [
         (n.lineno, n.end_lineno or n.lineno, n.name)
-        for n in ast.walk(tree)
+        for n in cached_walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
     spans.sort(key=lambda s: s[1] - s[0])
@@ -85,7 +87,7 @@ def test_no_response_bypasses_the_signing_seam() -> None:
         return "<module>"
 
     offenders: list[str] = []
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -128,10 +130,10 @@ def test_the_seam_itself_signs() -> None:
     working seam from an empty one is the *"check reporting clean while
     switched off"* shape.
     """
-    source = PEER_PY.read_text()
-    tree = ast.parse(source)
+    source = source_text(PEER_PY)
+    tree = parse_source(source)
     seam = next(
-        n for n in ast.walk(tree)
+        n for n in cached_walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         and n.name == SIGNING_SEAM
     )
@@ -141,7 +143,7 @@ def test_the_seam_itself_signs() -> None:
     # by renaming the call and watching this row pass.
     calls = {
         node.func.id
-        for node in ast.walk(seam)
+        for node in cached_walk(seam)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
     }
     assert "sign_response_envelope" in calls, (

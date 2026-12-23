@@ -117,6 +117,7 @@ def build_reentry_grant_envelope(
     now_ms: int | None = None,
     expires_in_ms: int | None | _Unset = UNSET,
     held: tuple[Entity, Entity, Entity] | None = None,
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> Envelope:
     """Mint the reciprocal capability and wrap it in its carriage frame.
 
@@ -193,6 +194,9 @@ def build_reentry_grant_envelope(
             ),
             algorithm=active_hash_format,
             now_ms=now_ms,
+            # Core -N, §4.4: the reciprocal mint is a handshake mint, so it
+            # carries what the handshake's does (Peer.handshake_terms_for).
+            delegation_caveats=delegation_caveats,
         )
 
     execute = Execute(

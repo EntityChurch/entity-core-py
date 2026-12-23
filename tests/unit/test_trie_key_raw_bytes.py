@@ -133,3 +133,93 @@ def test_tk4_a_subset_root_under_a_prefix_filters_the_bound_bytes(cs):
     }
     # The decomposed binding alone is the node at its own bytes' position.
     assert build_trie([(DECOMPOSED, b)], cs) == _single_binding_root(cs, DECOMPOSED, b)
+
+
+# -----------------------------------------------------------------------------
+# go's TK rows, through the tree handler's `snapshot` (go `tree_trie_keys.go`)
+# -----------------------------------------------------------------------------
+#
+# go's TK-2 adds a third key, "f48", because the draft's two spellings never
+# share a level-0 bucket and so cannot test bucket order (go -09-g §2: "Py's
+# NFC fails it"). "f48" shares the decomposed key's slot 23: by the bound
+# bytes that bucket is 65 CC 81 then 66 34 38; under NFC, C3 A9 sorts after
+# "f48". The expected roots are written out node by node, never built by the
+# trie code, and the root is the one the `snapshot` operation answers.
+
+GO_DECOMPOSED = "e\u0301"  # 65 CC 81
+GO_COMPOSED = "\u00e9"  # C3 A9
+GO_BUCKET_MATE = "f48"
+
+
+def _snapshot_root(cs: ContentStore, bindings: dict[str, bytes], prefix: str) -> bytes:
+    """Bind each path through the emit pathway, then take the tree handler's
+    snapshot over ``prefix``, as go's rows read a peer's root."""
+    import asyncio
+
+    from entity_core.handlers.context import HandlerContext
+    from entity_core.storage.emit import EmitPathway
+    from entity_core.storage.tree_registry import TreeRegistry
+    from entity_handlers.tree import tree_handler
+
+    tree = EntityTree("2KpeerTK")
+    pathway = EmitPathway(cs, tree)
+    for path, h in bindings.items():
+        pathway.emit(path, cs.get(h))
+    allow = {"grants": [{
+        "handlers": {"include": ["*"]}, "resources": {"include": ["*"]},
+        "operations": {"include": ["*"]},
+    }]}
+    ctx = HandlerContext(
+        local_peer_id="2KpeerTK", remote_peer_id="2KpeerTK", handler_grant=allow,
+        caller_capability=allow, emit_pathway=pathway,
+        tree_registry=TreeRegistry(tree, cs), handler_pattern="system/tree",
+    )
+    r = asyncio.run(tree_handler("system/tree", "snapshot", {"data": {"prefix": prefix}}, ctx))
+    assert r["status"] == 200, r
+    return r["result"]["data"]["root"]
+
+
+def _node(cs: ContentStore, buckets: dict[int, list[tuple[str, bytes]]]) -> bytes:
+    """One trie node: ``buckets`` by level-0 position, each in the order given."""
+    bitmap = sum(1 << p for p in buckets).to_bytes(4, "big")
+    data = [[[k, v] for k, v in buckets[p]] for p in sorted(buckets)]
+    return cs.put(Entity(type=TRIE_NODE_TYPE, data={"map": bitmap, "data": data}))
+
+
+def test_go_tk_keys_land_where_go_says():
+    assert GO_DECOMPOSED.encode() == b"e\xcc\x81" and GO_COMPOSED.encode() == b"\xc3\xa9"
+    assert _level0(GO_DECOMPOSED) == _level0(GO_BUCKET_MATE) == 23
+    assert _level0(GO_COMPOSED) == 9
+
+
+def test_go_tk_3_control_an_ascii_key(cs):
+    v = _value(cs, "value 0")
+    root = _snapshot_root(cs, {"v/tk3/e": v}, "v/tk3/")
+    assert root == _node(cs, {_level0("e"): [("e", v)]})
+
+
+def test_go_tk_1_a_decomposed_key_is_routed_by_its_own_bytes(cs):
+    v = _value(cs, "value 0")
+    root = _snapshot_root(cs, {f"v/tk1/{GO_DECOMPOSED}": v}, "v/tk1/")
+    assert root == _node(cs, {23: [(GO_DECOMPOSED, v)]})
+    assert root != _node(cs, {9: [(GO_COMPOSED, v)]}), "routed by U+00E9: the key was normalized"
+
+
+def test_go_tk_2_two_spellings_and_a_bucket_ordered_by_the_bound_bytes(cs):
+    a, b, c = _value(cs, "value 0"), _value(cs, "value 1"), _value(cs, "value 2")
+    root = _snapshot_root(cs, {
+        f"v/tk2/{GO_COMPOSED}": a, f"v/tk2/{GO_DECOMPOSED}": b, f"v/tk2/{GO_BUCKET_MATE}": c,
+    }, "v/tk2/")
+    assert root == _node(cs, {9: [(GO_COMPOSED, a)], 23: [(GO_DECOMPOSED, b), (GO_BUCKET_MATE, c)]})
+    # The order an NFC sort would give is another root.
+    assert root != _node(cs, {9: [(GO_COMPOSED, a)], 23: [(GO_BUCKET_MATE, c), (GO_DECOMPOSED, b)]})
+    assert dict(collect_all_bindings(root, "", cs)) == {
+        GO_COMPOSED: a, GO_DECOMPOSED: b, GO_BUCKET_MATE: c,
+    }
+
+
+def test_go_tk_4_a_subset_by_a_prefix_holding_the_decomposed_key(cs):
+    a, b = _value(cs, "value 0"), _value(cs, "value 1")
+    bound = {f"v/tk4/{GO_DECOMPOSED}/x": a, f"v/tk4/{GO_COMPOSED}/x": b}
+    root = _snapshot_root(cs, bound, f"v/tk4/{GO_DECOMPOSED}/")
+    assert root == _node(cs, {_level0("x"): [("x", a)]})

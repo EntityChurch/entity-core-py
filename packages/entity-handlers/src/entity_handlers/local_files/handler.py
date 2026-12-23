@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from entity_core.handlers.context import HandlerContext
 
 from entity_handlers._common import error_response
+from entity_handlers.local_files.get_request import handle_get_request
 from entity_handlers.local_files.operations import (
     handle_delete,
     handle_list,
@@ -70,6 +71,9 @@ def build_handler(extension: "LocalFilesExtension") -> HandlerFn:
             return await handle_list(extension, ctx)
         if operation == "delete":
             return await handle_delete(extension, ctx)
+        if operation == "get-request":
+            # v1.6 DRAFT 4 §3.2: a mounted file's bytes, read through its path.
+            return await handle_get_request(extension, params_data, ctx)
         # `watch` is intentionally omitted per v1.3 §10.1 L2: a
         # config-only handler that returns success without monitoring
         # the filesystem is non-conformant. Once the platform-native

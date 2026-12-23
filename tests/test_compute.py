@@ -3920,9 +3920,10 @@ class TestScopeAdmissionLFirstPass:
     closure this evaluation created**. Any other scope, and each of its
     ``kind:"entity"`` bindings, is admitted only when *supplied* (in the
     request's ``included`` under the hash the peer computes) or *readable*
-    (bound at a path this evaluation read). A held-but-inadmissible env answers
-    as an unheld one (§4.3 ``not_found``); a held-but-inadmissible binding
-    answers as an unheld one (N8 ``scope_unreachable``)."""
+    (bound at a path this evaluation read). A held-but-inadmissible env, and a
+    held-but-inadmissible binding, each answer as an unheld one: N8's
+    ``scope_unreachable`` (the env's was §4.3's ``not_found`` until
+    road-and-memo DRAFT 1 R1 moved it)."""
 
     UNHELD = b"\x00" + b"\xfe" * 32
 
@@ -3944,7 +3945,8 @@ class TestScopeAdmissionLFirstPass:
         env_h = ctx.content_store.put(self._scope_naming(self.UNHELD))
         held = _load_scope(env_h, ctx)
         unheld = _load_scope(self.UNHELD, self._ctx())
-        assert is_error(held) and held["data"]["code"] == ERR_NOT_FOUND
+        # N8's code for the env too (road-and-memo DRAFT 1 R1, §4.3).
+        assert is_error(held) and held["data"]["code"] == ERR_SCOPE_UNREACHABLE
         assert held == unheld
         assert env_h not in ctx._encountered
 

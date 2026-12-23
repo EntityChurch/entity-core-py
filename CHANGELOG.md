@@ -38,7 +38,7 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4.13** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25** and
+_Protocol: Entity Core Protocol **0.8.4.15** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25** and
 `EXTENSION-COMPUTE` **3.41**. 0.8.4.10 folded the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to
 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the authority it
 runs under*; 0.8.4.11 folded **`-E`** E2 to E8, **`-A`** R1 to R4, R6, R8 and R9, and **`POST-0.8.3.38-D`** D1 to D4;
@@ -46,11 +46,16 @@ runs under*; 0.8.4.11 folded **`-E`** E2 to E8, **`-A`** R1 to R4, R6, R8 and R9
 one and never dials*; 0.8.4.13 folded **`-J`** (*an entity-native handler runs the expression `register` recorded*),
 **`-K`** (*a caveat binds delegation from its carrier, the chain step runs its passes in one order*), `-C` Amendment 4
 and `-38-B` Amendment 1, with `EXTENSION-COMPUTE` 3.41 (*code that arrives as data runs with no authority*, *the
-content-store allowance is `true`*). This peer built each before its fold. Also built, ahead of their fold: core
-**`-L`** DRAFT 1 (*the code names what the peer cannot do*), core **`-M`** DRAFT 1 (*what a reader verifies with
-travels to it, and two results are named*), `-C` Amendment 5 rows 59 and 60, the `EXTENSION-TREE` draft *a trie key is
-routed by its own bytes*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read. Wire
-identifier `entity-core/1.0`._
+content-store allowance is `true`*); 0.8.4.14 folded **`-L`** (*the code names what the peer cannot do*); 0.8.4.15 removed `-I` from the core (*when a
+host dials is the host's*), and this peer keeps that mode as its own (below). This peer built each before its fold. Also built, ahead of their fold: core **`-M`** DRAFT 1 with Amendment 1 (*what a reader
+verifies with travels to it, and two results are named*), core **`-N`** DRAFT 1 (*a mint at a caller's request passes
+on no more than the capability could*), `-C` Amendment 5 rows 59 and 60 and Amendment 6 rows 63 and 64, the `EXTENSION-COMPUTE` draft *a closure's
+authority follows its road, never its bytes, and a memo never crosses an authority*, the `EXTENSION-CONTINUATION` draft
+*a resume is judged before it consumes, keeps its chain and mints its delivery token*, **`EXTENSION-CONTENT` v3.9** (the
+drafts *the blob carries its chunk sizes* DRAFT 2, *one chunker for all content* DRAFT 1 with Amendment 1, and *a chunk
+size is the sender's claim*), the `EXTENSION-TREE` draft *a trie key is routed by its own bytes*, `local/files:get-request`
+from the `DOMAIN-LOCAL-FILES` v1.6 draft, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree
+read. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
 
@@ -62,6 +67,27 @@ identifier `entity-core/1.0`._
   request's `resource`, under the `resume` request's `bounds` (absent members take the peer's defaults) with
   `chain_depth` rooted at 0. It answered a `system/continuation/resume-result` wrapper, a type no specification
   defines, and dropped both the resource and `bounds`.
+- **`resume` judges its request before it reads or consumes the suspended entry.** A request that is not a
+  `system/continuation/resume-request` (a non-map `bounds` or `resolution`, a mistyped bound) is `400 invalid_params`,
+  also at a path holding nothing, where it answered `404`; a mistyped bound was dispatched. The resumed dispatch runs on
+  the suspended entry's `chain_id`, with each absent `bounds` member taking this peer's default. The `deliver_to` token is
+  minted from the resumer's capability **before** the entry is deleted: a window already closed is
+  `403 capability_expired`, and an inbox the resumer cannot mint for is `403 scope_exceeds_authority`, with the entry
+  still bound. The entry was deleted and the resumer answered `202` for a delivery that could not be made.
+- **`system/continuation:advance` answers its `{advanced, …}` map as `primitive/any`**, and the manifest declares no
+  output type for it. It named `system/continuation/advance-result`, a type no specification defines.
+- **CONTENT v3.9: a blob carries `sizes`, and every producer writes FastCDC at 1 MiB.** The `system/content/blob` type
+  gains the required `sizes` member, so its definition hash changes, and **every blob hash changes once**. Content
+  written by this peer is now the same blob whoever writes the same bytes. `build_blob(data)` takes no chunking
+  parameters; `build_fixed_size`, `build_fastcdc`, `DEFAULT_CHUNK_SIZE`, `MIN_CHUNK_SIZE` and `MAX_CHUNK_SIZE` are
+  removed, and `CHUNK_SIZE`, `INLINE_THRESHOLD`, `recompute_blob` (the reader's recompute at a blob's declared
+  chunking), `blob_defect` and `chunks_covering` are added. Empty content is `chunks: []`, `sizes: []`.
+- **`system/type:validate` names `field: ""` for a failure inside no member** (a type or an `extends` chain that does not
+  resolve, `data` that is not a map), and `"fields"` for a narrowing violation; it named `type`, `extends`, `data` or the
+  narrowed member. A type that is or extends a primitive validates `data` as that primitive. A value nested deeper than
+  64, or an `extends` chain longer than 64, is `valid: false`: it was `valid: true` with the depth left unchecked.
+- **`connect:renew` with nothing to grant answers `200`** with a grant whose token's `grants` is empty, signed and
+  recorded, at either end. It answered `403`.
 - **`resume` and `abandon` take the suspended path from the request's one effective resource target** and answer
   `400 path_required`, `ambiguous_resource` or `malformed_resource` when it is absent, several or a pattern, and
   `400 not_suspended` for an entity of another type. They read `params.suspended_path` or `params.suspension_id` when
@@ -217,8 +243,38 @@ identifier `entity-core/1.0`._
 
 ### Fixed
 
-- **A response to a request authored by another identity than the session's peer, or naming `deliver_to`, carries
-  this peer's `system/peer`**, so its author can verify it without having met this peer. A response to a request sent
+- **An in-process sub-dispatch is checked under its own authority, never the capability its caller presented.** The
+  child's checks read the capability the dispatching handler supplied, else that handler's grant; the caller's
+  capability travels down the chain for attribution only. A handler whose own grant did not cover an act, serving a
+  caller whose capability did, could `revoke`, `configure`, `register`, write to the tree or read through every
+  handler-side check with the caller's authority. A value recorded at a sub-dispatch (`minted_under`, a subscription's
+  owner) now names that authority.
+- **A mint at a caller's request is judged as a delegation from the capability presented.** `capability:request`,
+  `configure`, `handlers:register` and IDENTITY `configure` refused nothing for `no_delegation` or an exhausted
+  `max_delegation_depth`: a holder whose capability forbade delegation could mint itself a caveat-free one. Now
+  `403 capability_denied`, before scope; the minted token carries the depth that remains and expires within the least
+  `max_delegation_ttl`. A mint whose `grants` is empty is never refused. The handshake, `renew` and the dialer's grant
+  carry what their policy entry's chain allows, and a held handshake token is reused only while its caveats match.
+- **A handshake token renewed or granted at the dialing end could outlive its policy entry by milliseconds**: the
+  entry's remaining lifetime was read before the mint's own clock. Both are now one reading.
+- **A compute closure read from the tree no longer runs with authority because its bytes match one the evaluation
+  built.** Authority was keyed by the closure's hash, and anything that reproduced the bytes received it. It now
+  follows the road the closure came by, and a captured environment is restored as it was bound. An environment that is
+  not held and one held but not admitted answer alike, `scope_unreachable`; the first answered `not_found`, which told
+  a caller which it was.
+- **A value a compute `store` wrote is recorded as created by the evaluation**, whichever write path ran.
+- **At the dialing end, `renew` is rate-limited per session peer.** Every dialed session shared one bucket.
+- **A content-mode `local/files` write of a malformed blob, or of a chunk whose length is not its `sizes` entry, is
+  `400 invalid_params`, and nothing lands.** Reassembly and verification refuse both.
+- **A zero-byte `local/files` write writes an empty file.** It was `400 missing_input`.
+- **`system/inbox:receive` stores the message entity as it arrived.** A message that was not a
+  `system/inbox/delivery` was re-wrapped as a new delivery holding it in `result`, so whoever read the inbox path found
+  a delivery where the message should be; a delivery also lost any member beyond its three. Both are stored as sent.
+- **The peer's own `system/capability:revoke` passes the path check**, as its own `configure` already did.
+- **A suspension written by the depth brake carries its chain's `original_author`**, and omits an absent `resource`.
+- **A response to a request authored by another identity than the session's peer carries this peer's
+  `system/peer`**, so its author can verify it without having met this peer: the `202` and every refusal from member
+  types on. Naming `deliver_to` alone no longer carries it; a delivery is an EXECUTE, judged as one. A response to a request sent
   to a peer other than the session's is verified under a carried `system/peer` whose derived `peer_id` is the request's
   `audience`; the session's key decides nothing about it.
 - **A compute expression read through the tree can no longer resolve, by hash, a scope the evaluation captured with
@@ -264,6 +320,12 @@ identifier `entity-core/1.0`._
 
 ### Added
 
+- **`local/files:get-request`**, which serves only the chunks of the blob the request's path holds, judged by this
+  handler's own record of that path and never by a binding a caller can write. The `local/files/get-request` type is
+  installed.
+- `entity_handlers.type_handler.value_type_violation(value, type_name, ctx)`: a value judged against a registered type,
+  as `validate` judges it.
+
 - `entity_core.handlers.context.constraint_keys_declared(ctx, handler_pattern)`, the `constraints` keys a handler
   declares as a context resolves them (the empty set when it cannot), and `ExtensionContext.constraint_keys_for`, the
   resolver an extension receives.
@@ -272,7 +334,9 @@ identifier `entity-core/1.0`._
 - `system/handler` carries `expression` (see above). It is stored, and not yet part of the published
   `system/type/system/handler` definition.
 
-- **A dispatch that may not open a connection** (post-0.8.4 `-I`; `EXTENSION-NETWORK` §10.4). A dispatch marked
+- **A dispatch that may not open a connection.** Built as post-0.8.4 `-I` and `EXTENSION-NETWORK` §10.4; core 0.8.4.15
+  and NETWORK 1.26 withdrew both, ruling that when a host dials is the host's own business. This peer keeps the mode
+  as its own policy, and `no_open_connection` is this peer's code, not the protocol's; no other peer observes it. A dispatch marked
   `open_connection_only` reaches a remote peer only over a session that is already open, in either direction —
   including one the other peer opened to this one — and otherwise fails `503 no_open_connection` without dialing,
   writing a peer status or arming a retry. Every sub-dispatch it causes on this peer carries the mark, an

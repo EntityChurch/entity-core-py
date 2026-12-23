@@ -11,7 +11,7 @@ This package exports:
 
 * :data:`LOCAL_FILES_HANDLER_PATTERN` — registration pattern (``local/files``).
 * :func:`local_files_handler` — the EXECUTE dispatcher (``read`` / ``write`` /
-  ``list`` / ``delete`` / ``watch``).
+  ``list`` / ``delete`` / ``get-request``).
 * :class:`LocalFilesExtension` — root-mapping store, reverse-write
   subscription, type registration. Initialized via ``PeerBuilder``.
 * :data:`LOCAL_FILES_TYPE_DEFS` — the eight domain types installed at
@@ -31,6 +31,7 @@ from entity_handlers.local_files.types import (
     TYPE_DIRECTORY_ENTRY,
     TYPE_APP_FILE,
     TYPE_FILE,
+    TYPE_GET_REQUEST,
     TYPE_ROOT_CONFIG,
     TYPE_WATCH_REQUEST,
     TYPE_WATCHER_CONFIG,
@@ -58,6 +59,7 @@ __all__ = [
     "TYPE_DIRECTORY_ENTRY",
     "TYPE_APP_FILE",
     "TYPE_FILE",
+    "TYPE_GET_REQUEST",
     "TYPE_ROOT_CONFIG",
     "TYPE_WATCH_REQUEST",
     "TYPE_WATCHER_CONFIG",

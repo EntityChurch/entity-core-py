@@ -63,6 +63,7 @@ from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
 from tests.peer_ids import fixture_peer_id
+from tests.source_index import cached_walk, source_ast
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = sorted((ROOT / "packages").glob("*/src/**/*.py"))
@@ -92,8 +93,8 @@ OPEN = {"grants": [_g(["*"], ["*"], ["*"])]}
 
 def _calls(name: str):
     for path in SOURCES:
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(tree):
+        tree = source_ast(path)
+        for node in cached_walk(tree):
             if not isinstance(node, ast.Call):
                 continue
             fn = node.func

@@ -22,9 +22,11 @@ from pathlib import Path
 
 from entity_handlers.content import chunking
 from entity_handlers.content.chunking import (
+    CHUNK_SIZE,
     CHUNKING_FASTCDC_NC2,
-    build_fastcdc,
-    build_fixed_size,
+    CHUNKING_FIXED_SIZE,
+    build_blob,
+    recompute_blob,
 )
 from tests.unit.test_local_files_content_mode_admits_by_l import _cap, _supplied
 from tests.unit.test_local_files_handler import _make_env
@@ -34,12 +36,19 @@ from tests.unit.test_local_files_reverse_write_admits_for_the_writer import _put
 def _claiming(body: bytes, *, chunk_size: int, chunking_id: int = CHUNKING_FASTCDC_NC2):
     """A blob of ``body`` whose chunk list is real and whose ``chunk_size`` /
     ``chunking`` say whatever the row needs. Returns ``(blob, chunks)``."""
-    built = build_fastcdc(body)
+    built = build_blob(body)
     blob = chunking._blob_entity(
         total_size=len(body), chunk_size=chunk_size, chunking=chunking_id,
         chunk_hashes=[c.compute_hash() for c in built.chunks],
+        sizes=built.blob.data["sizes"],
     )
     return blob, list(built.chunks)
+
+
+def _fixed(body: bytes, chunk_size: int):
+    """A sender's fixed-size blob of ``body``: what another peer may claim.
+    No producer here writes one (CONTENT v3.9 OC2); a reader meets it."""
+    return recompute_blob(body, chunking=CHUNKING_FIXED_SIZE, chunk_size=chunk_size)
 
 
 async def _wait_for(pred, *, ticks: int) -> bool:
@@ -74,7 +83,7 @@ def test_cs_3_a_chunk_size_0_blob_of_different_bytes_is_written(tmp_path):
 def test_cs_3_also_for_an_unknown_chunking(tmp_path):
     """Guards the C4 path, not the old defect: before C4 the recompute ignored
     `chunking`, so this row was green by accident. With C4, `chunking: 256`
-    reaches `build_blob`, which cannot chunk, and C3 must answer differs."""
+    reaches `recompute_blob`, which cannot chunk, and C3 must answer differs."""
     async def go():
         env = _make_env(tmp_path)
         path = _seed(env, "x.txt", b"old\n")
@@ -107,7 +116,7 @@ def test_cs_6_a_fixed_size_blob_of_the_files_bytes_is_skipped(tmp_path):
         body = b"identical bytes, fixed-size blob\n" * 4
         path = _seed(env, "x.txt", body)
         inode = os.stat(path).st_ino
-        built = build_fixed_size(body, 64)
+        built = _fixed(body, 64)
         _put(env, "x.txt", built.blob_hash, len(body), cap=_cap(env),
              included=_supplied(built.blob, *built.chunks))
         await _wait_for(lambda: os.stat(path).st_ino != inode, ticks=20)
@@ -120,7 +129,7 @@ def test_cs_6_control_a_fixed_size_blob_of_other_bytes_is_written(tmp_path):
         env = _make_env(tmp_path)
         path = _seed(env, "x.txt", b"old bytes\n")
         new = b"new bytes, fixed-size blob\n" * 4
-        built = build_fixed_size(new, 64)
+        built = _fixed(new, 64)
         _put(env, "x.txt", built.blob_hash, len(new), cap=_cap(env),
              included=_supplied(built.blob, *built.chunks))
         assert await _wait_for(lambda: path.read_bytes() == new, ticks=50)
@@ -166,7 +175,7 @@ def test_cs_6_as_the_wire_row_drives_it_a_cache_warmed_by_a_local_save_is_not_re
         assert resp["status"] == 200, resp
         path = Path(env.fs_root) / "x.txt"
         inode = os.stat(path).st_ino
-        built = build_fixed_size(body, chunking.DEFAULT_CHUNK_SIZE)
+        built = _fixed(body, CHUNK_SIZE)
         _put(env, "x.txt", built.blob_hash, len(body), cap=_cap(env),
              included=_supplied(built.blob, *built.chunks))
         await _wait_for(lambda: os.stat(path).st_ino != inode, ticks=30)

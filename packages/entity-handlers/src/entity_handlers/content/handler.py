@@ -10,7 +10,7 @@ at the cap-scope level per the v3.5 §6.2 / §6.3 normative tightening:
   resolved entities ride in the response envelope's ``included``
   map. The §4.3 small-content optimization is applied here: if a
   resolved entity is a ``system/content/blob`` with ``total_size <=
-  MIN_CHUNK_SIZE`` (64 KiB), its chunks are also inline-included.
+  INLINE_THRESHOLD`` (64 KiB), its chunks are also inline-included.
 
 * ``system/content:ingest`` — content-store writes. Envelope mode stores
   root + every included entity, hash-validating each. Entity mode stores
@@ -49,7 +49,7 @@ from entity_handlers._common import (
     normalize_hash,
     require_single_resource_target,
 )
-from entity_handlers.content.chunking import MIN_CHUNK_SIZE
+from entity_handlers.content.chunking import INLINE_THRESHOLD
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +158,7 @@ async def _handle_get(
     target, this returns ``path_required``.
 
     §4.3 inline-include extension: when a resolved entity is a
-    ``system/content/blob`` and its ``total_size <= MIN_CHUNK_SIZE`` (64
+    ``system/content/blob`` and its ``total_size <= INLINE_THRESHOLD`` (64
     KiB), its chunks are ALSO included — the small-content
     one-round-trip optimization. Applied here on the system content
     handler's ``get`` because it's idempotent w/r/t correctness and
@@ -288,7 +288,7 @@ def _inline_chunks_if_small(
     fill: _frame_budget.BudgetFill,
 ) -> None:
     """§4.3: when a returned blob's ``total_size`` is at or below
-    ``MIN_CHUNK_SIZE`` (64 KiB), also include its chunk entities in the
+    ``INLINE_THRESHOLD`` (64 KiB), also include its chunk entities in the
     response envelope, under the response's budget.
 
     Pragmatic SHOULD: a chunk that is not admitted is not an error here —
@@ -305,7 +305,7 @@ def _inline_chunks_if_small(
     resuming from what it holds could be sent again what it already had.
     """
     total_size = blob.data.get("total_size")
-    if not isinstance(total_size, int) or total_size > MIN_CHUNK_SIZE:
+    if not isinstance(total_size, int) or total_size > INLINE_THRESHOLD:
         return
     for chunk_hash in blob.data.get("chunks") or []:
         if not isinstance(chunk_hash, (bytes, bytearray)):

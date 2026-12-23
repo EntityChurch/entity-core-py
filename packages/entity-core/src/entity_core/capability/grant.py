@@ -48,6 +48,7 @@ def create_capability_token(
     algorithm: int | None = None,
     now_ms: int | None = None,
     nonce: bytes | None | object = DRAW_NONCE,
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> tuple[Entity, Entity, Entity]:
     """Create a capability token with supporting entities.
 
@@ -70,6 +71,8 @@ def create_capability_token(
 
         nonce: -K §3.4. Drawn fresh by default; pass ``None`` only for a
             mint that is not a runtime mint.
+        delegation_caveats: what the token carries, or ``None`` for none —
+            core ``-N`` rule 4's carry at a handshake mint (§4.4).
 
     Returns:
         Tuple of (capability_entity, granter_identity, signature_entity).
@@ -154,7 +157,10 @@ def create_capability_token(
         elif expiry <= _UINT64_MAX:
             cap_data["expires_at"] = expiry
         # else: unrepresentable -> omitted, per §5.6.
-    # Note: delegation_caveats is also optional, omitted when empty
+    # Optional, omitted when absent (§3.6). Core -N rule 4: the depth that
+    # remains under the chain a handshake mint is bounded by (§4.4).
+    if delegation_caveats is not None:
+        cap_data["delegation_caveats"] = delegation_caveats
 
     # Create capability entity to compute hash
     cap_for_signing = Entity(

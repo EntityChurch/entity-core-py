@@ -54,6 +54,8 @@ import ast
 import collections
 import pathlib
 
+from tests.source_index import source_nodes
+
 PACKAGES = pathlib.Path(__file__).resolve().parents[2] / "packages"
 
 #: Spellings that are **defined**, each naming the section that defines it.
@@ -116,7 +118,7 @@ def _calls_at_500() -> list[tuple[str, int, str, ast.expr | None]]:
     """
     out: list[tuple[str, int, str, ast.expr | None]] = []
     for path in sorted(PACKAGES.glob("*/src/**/*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
+        for node in source_nodes(path):
             if not isinstance(node, ast.Call) or len(node.args) < 2:
                 continue
             status, code = node.args[0], node.args[1]
@@ -243,6 +245,9 @@ class TestTheLine836SplitIsByConditionNotByHandler:
             "entity-handlers/src/entity_handlers/identity.py",
             # Installing the reconnect/resubscribe continuation graphs — tree puts.
             "entity-handlers/src/entity_handlers/network.py",
+            # `local/files:get-request` reading the content store: the blob its own
+            # record names, and a chunk an index just persisted. Store reads.
+            "entity-handlers/src/entity_handlers/local_files/get_request.py",
         }
         actual = {
             path for path, _, code, _ in _calls_at_500() if code == "storage_error"
@@ -263,13 +268,19 @@ class TestTheLine836SplitIsByConditionNotByHandler:
         reading arch's own worklist item made and line 836 refutes.
         """
         local_files = [
-            (code, line) for path, line, code, _ in _calls_at_500()
+            (code, path) for path, line, code, _ in _calls_at_500()
             if "local_files" in path
         ]
         codes = {code for code, _ in local_files}
         assert "io_error" in codes, "local-files lost its OS-syscall arm"
-        assert "storage_error" not in codes, (
-            "a `storage_error` appeared in local-files: that is correct ONLY if the failing "
-            "operation is a tree bind or store access. If it is, add it to the ledger above "
-            "with the operation named; if it is an OS syscall it is `io_error`."
+        # `get-request` reads the content store, and those two sites are `storage_error`
+        # beside its own `io_error` syscall sites: the split on the CONDITION, inside one
+        # module. Anywhere else in local-files, a `storage_error` is the collapse.
+        stray = sorted({p for code, p in local_files if code == "storage_error"} - {
+            "entity-handlers/src/entity_handlers/local_files/get_request.py",
+        })
+        assert not stray, (
+            f"a `storage_error` appeared in local-files at {stray}: that is correct ONLY if "
+            "the failing operation is a tree bind or store access. If it is, add it to the "
+            "ledger above with the operation named; if it is an OS syscall it is `io_error`."
         )

@@ -189,11 +189,13 @@ class TestStructural:
         assert r["violations"][0]["kind"] == "structural"
 
     @pytest.mark.asyncio
-    async def test_unknown_type_path_reports_structural_on_type(self, peer):
+    async def test_unknown_type_reports_structural_on_no_member(self, peer):
+        """Core -M Am. 1 §9.5 (e): no member of `data` failed, so `field`
+        is `""` — it named `type`, the entity's, not its data's."""
         r = await _validate(peer, {"type": "app/never-bound", "data": {}})
         assert r["valid"] is False
         v = r["violations"][0]
-        assert v["field"] == "type"
+        assert v["field"] == ""
         assert v["kind"] == "structural"
         assert "not found" in v["reason"]
 
@@ -230,7 +232,7 @@ class TestStructural:
         )
         assert r["status"] == 200, r
         assert r["result"]["data"]["valid"] is False
-        assert r["result"]["data"]["violations"][0]["field"] == "type"
+        assert r["result"]["data"]["violations"][0]["field"] == ""
 
     @pytest.mark.asyncio
     async def test_a_type_name_that_is_not_a_name_is_400(self, peer):
@@ -417,7 +419,8 @@ class TestExtendsChain:
         r = await _validate(peer, {"type": "app/a", "data": {}})
         assert r["valid"] is False
         v = r["violations"][0]
-        assert v["field"] == "extends"
+        # -M Am. 1 §9.5 (e): the type's chain failed, no member of `data`.
+        assert v["field"] == ""
         assert "cycle" in v["reason"]
 
     @pytest.mark.asyncio
@@ -430,6 +433,7 @@ class TestExtendsChain:
         r = await _validate(peer, {"type": "app/orphan", "data": {}})
         assert r["valid"] is False
         assert "parent not resolvable" in r["violations"][0]["reason"]
+        assert r["violations"][0]["field"] == ""
 
 
 # ---------------------------------------------------------------------------

@@ -31,6 +31,7 @@ import re
 import pytest
 
 from entity_core.storage.retention import Effect, Retentions
+from tests.source_index import cached_walk, parse_source, source_text
 
 PACKAGES = pathlib.Path(__file__).resolve().parents[2] / "packages"
 
@@ -151,7 +152,7 @@ KINDS_WITH_NO_SITE_HERE = {
 
 def _sources() -> dict[pathlib.Path, str]:
     return {
-        p: p.read_text()
+        p: source_text(p)
         for p in PACKAGES.rglob("*.py")
         if "__pycache__" not in p.parts
     }
@@ -185,10 +186,10 @@ def _effect_kinds(source: str, func_name: str) -> set[str]:
     """
     found: set[str] = set()
     try:
-        tree = ast.parse(source)
+        tree = parse_source(source)
     except SyntaxError:  # pragma: no cover
         return found
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if not isinstance(node, ast.Call):
             continue
         name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
@@ -313,13 +314,13 @@ def _keep_follows_the_write(source: str, kind: str) -> bool:
     above.
     """
     try:
-        tree = ast.parse(source)
+        tree = parse_source(source)
     except SyntaxError:  # pragma: no cover
         return False
 
     def _calls(node) -> list[str]:
         out = []
-        for inner in ast.walk(node):
+        for inner in cached_walk(node):
             if isinstance(inner, ast.Call):
                 name = (
                     getattr(inner.func, "id", None)
@@ -329,7 +330,7 @@ def _keep_follows_the_write(source: str, kind: str) -> bool:
                     out.append(name)
         return out
 
-    for func in ast.walk(tree):
+    for func in cached_walk(tree):
         if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         body_kinds = _effect_kinds(ast.unparse(func), "effect_at")
@@ -377,14 +378,14 @@ def _releases_in_a_finally(source: str) -> bool:
     A declaration whose check cannot fail is not a check.
     """
     try:
-        tree = ast.parse(source)
+        tree = parse_source(source)
     except SyntaxError:  # pragma: no cover
         return False
-    for node in ast.walk(tree):
+    for node in cached_walk(tree):
         if not isinstance(node, ast.Try):
             continue
         for stmt in node.finalbody:
-            for inner in ast.walk(stmt):
+            for inner in cached_walk(stmt):
                 if (
                     isinstance(inner, ast.Call)
                     and getattr(inner.func, "attr", None) == "release"

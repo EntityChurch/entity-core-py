@@ -28,6 +28,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from tests.source_index import cached_walk, source_ast
+
 ROOT = Path(__file__).resolve().parents[2] / "packages"
 
 #: ``(relative path, function)`` → why this site does not take the conjunction.
@@ -49,7 +51,7 @@ def _reads_operations(fn: ast.AST) -> bool:
     trigger: manifests and interfaces carry the same key and decide nothing.
     A grant loop reading the raw field would escape this census, and is a
     defect of its own (``get_scope`` is what applies §3.6's scope shape)."""
-    for node in ast.walk(fn):
+    for node in cached_walk(fn):
         if isinstance(node, ast.Call):
             name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
             args = [a.value for a in node.args if isinstance(a, ast.Constant)]
@@ -60,7 +62,7 @@ def _reads_operations(fn: ast.AST) -> bool:
 
 def _calls(fn: ast.AST) -> set[str]:
     out: set[str] = set()
-    for node in ast.walk(fn):
+    for node in cached_walk(fn):
         if isinstance(node, ast.Call):
             name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
             if name:
@@ -72,7 +74,7 @@ def _reads_peers(fn: ast.AST) -> bool:
     if "grant_allows_peer" in _calls(fn):
         return True
     return any(
-        isinstance(node, ast.Constant) and node.value == "peers" for node in ast.walk(fn)
+        isinstance(node, ast.Constant) and node.value == "peers" for node in cached_walk(fn)
     )
 
 
@@ -80,8 +82,8 @@ def _sites() -> dict[tuple[str, str], list[str]]:
     """Every function reading a grant's ``operations``, with what it is missing."""
     sites: dict[tuple[str, str], list[str]] = {}
     for path in sorted(ROOT.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for fn in ast.walk(tree):
+        tree = source_ast(path)
+        for fn in cached_walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             # The innermost function owns the read: skip a function whose read
