@@ -39,6 +39,18 @@ Nine instances of one class: a fixed port held by something that is not the peer
   but the two runs differed in what they ran, and a census that reads the spec could have read a moving one.
   **Check `ls -la ~/.cache/scratch/` for sibling-named entries before a run, and put the copy one level down.**
 
+- ⛔ **THE FROZEN COPY FREEZES GO, NOT PY: `ENTITY_PYTHON_DIR` IS THIS WORKING TREE, AND EVERY PASS
+  STARTS A PEER FROM IT.** *2026-12-09, the `3871582d` gate. Enforcement point: none mechanical. The
+  candidate is running the gate from a `git worktree` of py at the measured sha.*
+  A commit made in this tree while the SHA-384 run was live (`c2f082b`, in-process only) was in the
+  peer of every pass started after it, and the scoped tests run beside it loaded the box. The number
+  then names no single py tree. That run was not cited; SHA-384 was re-run with the tree still.
+  **Edit and test in a separate worktree while a gate runs, or wait.**
+- ⚠ **A ROW THAT FAILS ONLY AT SHA-384, IN `0s`, WITH A HARNESS-SIDE MESSAGE, IS THE HARNESS.** *2026-12-09.*
+  go's KEYTYPE-AUTHOR-1, -GRANTER-1 and -MULTI-1 at `3871582d` fail at SHA-384 with *"system/peer is
+  pinned to the ECFv1-SHA-256 floor … refusing to author it under 0x01"*: go's own entity builder
+  refuses to make the row's input, so no request reaches py. go ran that oracle at SHA-256 only. Read
+  the FAIL's detail line before reading py's code; route it to go with the line quoted.
 - ⛔ **RUN `validate-complete.sh` FROM A `tar` COPY OF GO'S TREE, NEVER IN `../entity-core-go`. GO MAY BE EDITING THE
   VALIDATOR WHILE YOU MEASURE.**
   *2026-11-25. Enforcement point: none mechanical. The candidate is a make target that copies go's tree into `/tmp` and

@@ -173,18 +173,35 @@ class TestMalformedVarints:
         with pytest.raises(ValueError):
             decode_peer_id(base58.b58encode(bytes([0xFE])).decode("ascii"))
 
-    def test_a_continuation_past_the_second_byte_does_not_decode(self):
-        with pytest.raises(ValueError):
-            decode_peer_id(
-                base58.b58encode(bytes([0xFE, 0x81, 0x01]) + bytes(32)).decode("ascii"),
-            )
+    def test_a_minimal_three_byte_varint_decodes(self):
+        """§7.3 *One encoding*: malformed is non-minimal or more than nine
+        bytes, nothing else. ``FE 81 01`` is minimal and carries 16638.
 
-    def test_a_value_above_uint8_does_not_decode(self):
-        """§1.5's codes are `uint8`; `0xFE 0x02` is 318."""
+        This asserted *does not decode* until 2026-12-09, from a two-byte
+        reader that cited a `uint8` bound §1.5 does not state. rust found the
+        same twin at its seat (rust `-09-b` §2 item 1)."""
+        key_type, hash_type, digest = decode_peer_id(
+            base58.b58encode(bytes([0xFE, 0x81, 0x01]) + bytes(32)).decode("ascii"),
+        )
+        assert key_type == 0x7E | (0x01 << 7) | (0x01 << 14)
+        assert (hash_type, digest) == (0x00, bytes(31))
+
+    def test_a_two_byte_varint_above_0xff_decodes(self):
+        """``FE 02`` is 382: decodes, and is no allocated code, so no form
+        predicate admits it (§1.5's refusal, not §7.4's)."""
+        peer_id = base58.b58encode(bytes([0xFE, 0x02, 0x01]) + bytes(32)).decode("ascii")
+        assert decode_peer_id(peer_id)[0] == 382
+        assert not is_canonical_peer_id(peer_id)
+
+    def test_a_nine_byte_minimal_varint_decodes_and_a_ten_byte_one_does_not(self):
+        """The bound §7.3 does state: more than nine bytes is malformed."""
+        nine = bytes([0x80] * 8 + [0x01])
+        assert decode_peer_id(
+            base58.b58encode(nine + bytes([0x00]) + bytes(32)).decode("ascii"),
+        )[0] == 1 << 56
+        ten = bytes([0x80] * 9 + [0x01])
         with pytest.raises(ValueError):
-            decode_peer_id(
-                base58.b58encode(bytes([0xFE, 0x02, 0x01]) + bytes(32)).decode("ascii"),
-            )
+            decode_peer_id(base58.b58encode(ten + bytes([0x00]) + bytes(32)).decode("ascii"))
 
     def test_an_empty_input_does_not_decode(self):
         with pytest.raises(ValueError):

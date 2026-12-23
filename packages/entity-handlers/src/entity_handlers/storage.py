@@ -104,16 +104,11 @@ async def storage_handler(
         if not result.ok:
             return _forward_refusal(result)
 
-        # Extract hash and uri from tree handler response
-        put_result = result.result or {}
-        put_data = put_result.get("data", put_result)
-        return {
-            "status": 200,
-            "result": {
-                "hash": put_data.get("hash"),
-                "uri": put_data.get("uri"),
-            },
-        }
+        # `put`'s result, forwarded as the read arm forwards `get`'s: a
+        # `system/hash` of the hash now bound (core §6.3, post-0.8.4 `-M` M4).
+        # This re-wrapped the tree's old `{path, hash, uri}` map into an
+        # untyped `{hash, uri}`, a second spelling of the one value.
+        return {"status": result.status, "result": result.result}
 
     if operation == "list":
         # Ensure trailing slash for listing

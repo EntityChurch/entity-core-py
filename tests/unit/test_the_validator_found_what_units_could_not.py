@@ -137,10 +137,15 @@ def test_register_handlers_carries_every_system_handler_field():
 
 def test_the_manifest_defines_every_field_the_handler_entity_carries():
     """The other direction: a `system/handler` field with no manifest source
-    can never be populated by `register` either."""
+    can never be populated by `register` either.
+
+    Two fields are not copied from the manifest and are exempt by name:
+    `interface` (the path `register` writes the interface at) and
+    `expression` (core 0.8.4.13 §6.2 write 2: the hash bound at the manifest's
+    `expression_path` when `register` ran)."""
     manifest_fields = set(type_system_handler_manifest().data["fields"])
     handler_fields = set(type_system_handler().data["fields"])
-    orphans = sorted(handler_fields - manifest_fields - {"interface"})
+    orphans = sorted(handler_fields - manifest_fields - {"interface", "expression"})
     assert orphans == [], (
         f"`system/handler` fields with no manifest field to come from: "
         f"{orphans}"

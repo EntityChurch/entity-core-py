@@ -56,6 +56,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from entity_core.utils.varint import decode_leb128, encode_leb128
+
 # Peer ID algorithm identifiers (V7 v7.67 §3.1 seed table).
 # Production / VALIDATE allocations:
 KEY_TYPE_ED25519 = 0x01  # PRODUCTION (v7.65 validated)
@@ -568,69 +570,45 @@ def encode_peer_id_varint(value: int) -> bytes:
     cohort probe drove is the one that drifted — the emitter's vectors never
     reached the peer's decoder.
 
-    Codes are `uint8` at this surface (§1.5), so the encoding is one byte
-    below `0x80` and two above it; the second byte is `0x01`.
+    It is :func:`encode_leb128`, §7.3's one varint. This was a third
+    derivation, bounded at `0xFF` by a `uint8` rule §1.5 does not state (the
+    reader beside it had the same bound and refused codes §7.4 decodes, rust
+    `-09-b` §2 item 1). ``tests/unit/test_one_varint_derivation.py`` refuses a
+    new one.
     """
-    if not 0 <= value <= 0xFF:
-        raise ValueError(
-            f"peer-id code {value} is out of the uint8 range §1.5 allocates",
-        )
-    if value < 0x80:
-        return bytes([value])
-    return bytes([(value & 0x7F) | 0x80, value >> 7])
+    return encode_leb128(value)
 
 
 def _read_peer_id_varint(data: bytes, pos: int) -> tuple[int, int]:
     """Read one §7.4 varint at ``pos``; return ``(value, next_pos)``.
 
-    Raises ``ValueError`` for *"the varint is malformed"* — §7.4's own
-    does-not-decode condition. Malformed here means: nothing to read, a
-    continuation bit with no following byte, or a value that does not fit the
-    `uint8` range §1.5 allocates (a continuation past the second byte, or a
-    second byte above `0x01`).
+    Raises ``ValueError`` for *"the varint is malformed"*, §7.4's own
+    does-not-decode condition, which §7.3 *One encoding* states exactly:
+    nothing to read, a continuation bit with no following byte, **a varint of
+    more than one byte whose final byte is ``0x00``** (non-minimal, Y-2), or
+    **one of more than nine bytes**. It is :func:`decode_leb128`, the reader
+    a ``content_hash`` format code uses, because §7.3 states one varint for
+    both.
 
-    ⚠ **A non-minimal two-byte encoding (`0x80 0x00` for `0`) is now
-    REFUSED (post-`0.8.3.25` Y-2).** It was accepted here, deliberately and
-    on the record, because `entity-core-go`'s `readVarintU8` accepted it and
-    §7.4 did not name minimality among its malformed cases — so a stricter
-    decoder would have refused a string a sibling peer admits. Y-2 settles it
-    the other way for the whole cohort, and go fixed its own decoder in the
-    same round: *"an encoder emits the minimal encoding and a decoder refuses
-    any other."* The observation we filed rather than settled is what the
-    rule now says.
+    ⛔ **This was a second derivation of that varint, and it refused every
+    code above ``0xFF``.** It read at most two bytes and refused a second
+    byte above ``0x01``, citing *"§1.5's codes are uint8"*, a sentence §1.5
+    does not contain. A minimal three-byte ``key_type`` (``80 80 01``) or
+    ``FE 02`` (382) at ``hello`` or ``authenticate`` was therefore
+    ``400 invalid_request`` (does not decode) where §7.4 decodes it and §1.5
+    answers ``400 unsupported_key_type``. rust found the same twin at its own
+    seat (rust ``-09-b`` §2 item 1) after go's G-09b-3 fixed the
+    ``content_hash`` side; no cohort row sends one. Its value is now
+    unbounded here, and an unallocated code fails the form predicates, which
+    is the refusal §1.5 names.
     """
     if pos >= len(data):
         raise ValueError("peer_id varint is empty (§7.4: does not decode)")
-    first = data[pos]
-    if first < 0x80:
-        return first, pos + 1
-    if pos + 1 >= len(data):
-        raise ValueError(
-            "peer_id varint is truncated: the continuation bit is set and no "
-            "byte follows (§7.4: does not decode)",
-        )
-    second = data[pos + 1]
-    if second >= 0x80:
-        raise ValueError(
-            "peer_id varint continues past the second byte; §1.5's codes are "
-            "uint8 (§7.4: does not decode)",
-        )
-    if second > 0x01:
-        raise ValueError(
-            f"peer_id varint second byte {second:#04x} exceeds the uint8 "
-            "range §1.5 allocates (§7.4: does not decode)",
-        )
-    if second == 0x00:
-        # Y-2. `0x80 0x00` and `0x00` both carry 0; two strings for one
-        # identity is the split this refusal closes. `0x81 0x00` carries 1,
-        # which `0x01` already carried — same case, which is why the test is
-        # on the terminating byte and not on the value.
-        raise ValueError(
-            f"peer_id varint {first:#04x} {second:#04x} is non-minimal: it "
-            f"encodes {first & 0x7F}, which one byte already encodes "
-            "(Y-2: one encoding per varint; §7.4: does not decode)",
-        )
-    return (first & 0x7F) | (second << 7), pos + 2
+    try:
+        value, consumed = decode_leb128(data, offset=pos)
+    except ValueError as e:
+        raise type(e)(f"peer_id varint: {e} (§7.4: does not decode)") from e
+    return value, pos + consumed
 
 
 def decode_peer_id(peer_id: str) -> tuple[int, int, bytes]:

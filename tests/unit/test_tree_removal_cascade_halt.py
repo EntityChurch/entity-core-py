@@ -95,4 +95,5 @@ async def test_a_removal_with_no_halt_still_answers_200() -> None:
     )
 
     assert result["status"] == 200, result
-    assert result["result"]["data"]["removed"] is True
+    # core §6.3 M4: a removal answers ZERO_HASH (§1.2), the hash bound after it
+    assert result["result"] == {"type": "system/hash", "data": b"\x00" * 33}

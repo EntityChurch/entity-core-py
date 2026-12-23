@@ -92,7 +92,8 @@ async def test_put_succeeds_when_expected_hash_matches(emit_pathway, tree_regist
     )
 
     assert result["status"] == 200
-    assert result["result"]["data"]["hash"] != h0
+    assert result["result"]["type"] == "system/hash"
+    assert result["result"]["data"] != h0
 
 
 @pytest.mark.asyncio
@@ -191,7 +192,7 @@ async def test_remove_with_matching_expected_hash(emit_pathway, tree_registry):
     )
 
     assert result["status"] == 200
-    assert result["result"]["data"]["removed"] is True
+    assert result["result"] == {"type": "system/hash", "data": ZERO_HASH}
     assert (
         emit_pathway.entity_tree.get(emit_pathway.entity_tree.normalize_uri(path))
         is None

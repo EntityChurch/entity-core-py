@@ -2164,6 +2164,27 @@ class TestCustomMergeHandlerDelegation:
         )
 
     @pytest.mark.asyncio
+    async def test_no_authority_dispatches_nothing_and_the_conflict_stands(self, handler_context):
+        """A merge with no principal (no capability, not the peer's own act)
+        would run the handler under the revision handler's grant, because an
+        absent capability reads as the handler's own. Red without the guard:
+        the handler is dispatched under the revision handler's grant."""
+        base, local, remote = self._entities(handler_context)
+        calls: list[dict] = []
+        handler_context.caller_capability = None
+        handler_context.handler_grant = {"grants": [{"resources": {"include": ["*"]}}]}
+        handler_context._execute_dispatcher = self._dispatcher(
+            ExecuteResult(status=200, result={"data": {"resolved": True, "entity": base}}),
+            record=calls,
+        )
+
+        got = await _dispatch_merge_handler(
+            handler_context, "app/merge/text", base, local, remote,
+        )
+        assert got is None
+        assert calls == []
+
+    @pytest.mark.asyncio
     async def test_unresolved_and_failed_responses_fall_through(self, handler_context):
         """`resolved: false` is the handler declining, not failing — and a
         non-2xx is a handler that could not run. Both land on the conflict."""

@@ -16,10 +16,10 @@ index, on demand.
 | [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 93 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 24 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 17 |
-| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 27 |
+| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 29 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 21 |
 
-⚠ **Measured, 2026-12-09 after the `d5f4d5cb` round** (**403** total, +1 — build; the round's other lesson, *a response wait resolved anywhere but `accept_response`*, is a check instead: `tests/unit/test_one_function_ends_a_response_wait.py`; after the no-resolver sweep: 402, +1 — authorization; the sweep's other
+⚠ **Measured, 2026-12-09 after the `3871582d` round** (**405** total, +2 — two validator; the round's two other lessons became checks instead, `tests/unit/test_one_varint_derivation.py` and `tests/unit/test_every_caller_capability_dispatch_guards_no_authority.py`, and one build entry was amended; after the `d5f4d5cb` round: 403, +1 — build; the round's other lesson, *a response wait resolved anywhere but `accept_response`*, is a check instead: `tests/unit/test_one_function_ends_a_response_wait.py`; after the no-resolver sweep: 402, +1 — authorization; the sweep's other
 lesson, *a resolver read anywhere but `constraint_keys_declared` is a private fail-open*, is a check instead:
 `test_the_resolver_is_read_only_through_the_helper`; after the `-08-u` pass: 401, +3 — routed-claims, testing, validator; the pass's
 two other lessons became checks instead: B-466's *the peer's own act read from the author* is

@@ -129,6 +129,7 @@ from entity_handlers._chain_proof import (
 )
 from entity_handlers._common import (
     at_a_callers_request,
+    caller_capability_data,
     caller_grants,
     caller_authority_refusal,
     require_single_resource_target,
@@ -3238,6 +3239,9 @@ def _servicing_delivery(
 
 def _bound_deliver_to_by_installer(
     ctx: HandlerContext, deliver_to_data: Any,
+    *,
+    requester: str = "installer",
+    malformed_code: str = "invalid_continuation",
 ) -> dict[str, Any] | None:
     """§3.6a *Bounded by the installer* [MUST] (v1.27) — the 403, or ``None``.
 
@@ -3250,6 +3254,12 @@ def _bound_deliver_to_by_installer(
     ⚠ **An install with no presented capability is the peer's own act** —
     a system-created continuation (§3.2) — and is bounded by what it declares,
     the same exemption `system/handler:register` applies (S-15).
+
+    ``requester``/``malformed_code``: `resume` (§3.7) names a ``deliver_to`` on
+    its request too, and this peer mints the same result deliver_token for it
+    at the resumer's request — so it is the same rule (core §6.2 *Mints at a
+    caller's request*), with the resumer's capability as the bound and §2.6's
+    request as the member that is malformed (``invalid_params``).
     """
     from entity_core.capability.delegation import mint_within_presented
 
@@ -3257,13 +3267,13 @@ def _bound_deliver_to_by_installer(
     # item 4) — it read as a system-created install and skipped the bound.
     if not at_a_callers_request(ctx):
         return None
-    refusal = caller_authority_refusal(ctx, "an install's deliver_to")
+    refusal = caller_authority_refusal(ctx, f"the {requester}'s deliver_to")
     if refusal is not None:
         return refusal
     presented = caller_grants(ctx)
     if not isinstance(deliver_to_data, dict) or not isinstance(deliver_to_data.get("uri"), str):
         return _error_response(
-            400, "invalid_continuation", "deliver_to must carry a uri (§2.1)",
+            400, malformed_code, "deliver_to must carry a uri (§2.1, §2.6)",
         )
     grant = _result_deliver_token_grant(ctx, DeliverySpec.from_dict(deliver_to_data))
     if grant is None:
@@ -3280,7 +3290,7 @@ def _bound_deliver_to_by_installer(
     if not bound.valid:
         return _error_response(
             403, "scope_exceeds_authority",
-            f"deliver_to {deliver_to_data['uri']!r} is beyond the installer's "
+            f"deliver_to {deliver_to_data['uri']!r} is beyond the {requester}'s "
             f"capability (§3.6a v1.27): {bound.error}",
         )
     return None
@@ -3796,59 +3806,40 @@ async def _handle_resume(
 ) -> dict[str, Any]:
     """Handle resume operation - resume a suspended continuation.
 
-    Per EXTENSION-CONTINUATION v1.9 §3.7:
-    - Path comes from resource.targets[0] (the suspended entity path)
-    - Read suspended state entity
-    - Re-dispatch the original request
-    - Delete suspended entity on success
+    Per EXTENSION-CONTINUATION §3.7, in the pseudocode's order:
+    - The suspended path is the ONE effective resource target (§5.2)
+    - Read it: absent → 404 ``not_found``; not suspended → 400 ``not_suspended``
+    - Reconstruct the suspended request — its target, operation, resource and
+      params — under ``params.bounds`` (or peer defaults), rooted at
+      ``chain_depth`` 0; merge ``params.resolution`` into its params; give it
+      ``params.deliver_to``
+    - Delete the suspended entity, then dispatch on the resumer's capability
 
     Args:
-        params: Resume parameters (may contain result).
-        ctx: Handler context with resource_targets[0] specifying suspended entity path.
+        params: The ``system/continuation/resume-request`` data (§2.6).
+        ctx: Handler context; its effective resource target is the suspended path.
 
     Returns:
-        Response dict with status and result.
+        The resumed dispatch's own response (§3.7 ``return dispatch(…)``).
     """
-    # §3.3 (0.8.2.24 N6): a `resource` PRESENT whose effective list is empty
-    # is not the absent case and MUST NOT fall through to the params path.
-    _emptied = _refuse_an_emptied_resource(
-        ctx, "this operation takes the suspended path from the resource target",
-    )
-    if _emptied is not None:
-        return _emptied
+    # The resumed dispatch runs on the resumer's capability (below), and
+    # `execute_with_capability` reads an absent one as the HANDLER's grant. A
+    # resume that presents none and is not the peer's own act therefore ran
+    # under this handler's whole-store grant: the confused deputy the
+    # resumer's capability exists to close, one branch over. Refused before
+    # the suspended state is read or consumed (core -C Amendment 1; rust found
+    # its twin, rust `-09-b` §2 item 3).
+    refusal = caller_authority_refusal(ctx, "resume")
+    if refusal is not None:
+        return refusal
 
-    # Per spec §3.6: path from resource.targets[0], fallback to params
-    suspended_path = None
-    if ctx.resource_targets and len(ctx.resource_targets) > 0:
-        suspended_path = ctx.resource_targets[0]
-    if not suspended_path:
-        suspended_path = params.get("suspended_path")
-    if not suspended_path:
-        # Legacy: try suspension_id
-        suspension_id = params.get("suspension_id")
-        if suspension_id:
-            suspended_path = f"system/continuation/suspended/{suspension_id}"
-
-    if not suspended_path:
-        return _error_response(400, "missing_path", "suspended entity path is required (via resource.targets[0])")
-
-    # Read suspended state
-    full_uri = ctx.emit_pathway.entity_tree.normalize_uri(suspended_path)
-    content_hash = ctx.emit_pathway.entity_tree.get(full_uri)
-
-    if content_hash is None:
-        return _error_response(404, "not_found", f"Suspended continuation not found: {suspended_path}")
-
-    suspended_entity = ctx.emit_pathway.content_store.get(content_hash)
-    if suspended_entity is None:
-        return _error_response(404, "not_found", f"Suspended continuation entity missing: {suspended_path}")
-
-    if suspended_entity.type != CONTINUATION_SUSPENDED_TYPE:
-        return _error_response(400, "invalid_type", f"Entity is not a suspended continuation: {suspended_entity.type}")
-
+    resolved = _resolve_suspended(ctx, "resume")
+    if isinstance(resolved, dict):
+        return resolved
+    suspended_path, full_uri, suspended_entity = resolved
     suspended_data = suspended_entity.data
 
-    # Per spec §3.6: re-dispatch original request stored in suspended entity
+    # §3.7: build the EXECUTE from the suspended state.
     target = suspended_data.get("target")
     operation = suspended_data.get("operation")
     resource = suspended_data.get("resource")
@@ -3857,17 +3848,82 @@ async def _handle_resume(
     if not target or not operation:
         return _error_response(400, "invalid_suspended", "Suspended continuation missing target or operation")
 
-    # Delete suspended entity first
+    # §3.7 `execute.bounds = root_chain_depth_0(params.bounds or
+    # peer_defaults)`: the REQUEST's bounds (§2.6 `resume-request.bounds`),
+    # never the bounds of the `resume` EXECUTE itself. This read `ctx.bounds`
+    # and never looked at `params.bounds`, so a resumer's `{budget: 1}`
+    # governed nothing (go `-09-e` §1.4; rust had the same defect).
+    request_bounds = params.get("bounds")
+    if request_bounds is not None and not isinstance(request_bounds, dict):
+        return _error_response(
+            400, "invalid_params",
+            "resume-request.bounds is a system/bounds (EXTENSION-CONTINUATION §2.6)",
+        )
+    resumed_bounds = Bounds.from_dict(request_bounds).apply_defaults()
+    # Resume roots chain_depth at 0 (§3.7, normative): an operator-authorized
+    # fresh dispatch, often *caused by* a depth suspension, would re-suspend at
+    # once if it inherited the suspending chain's depth. Stamped as 0, not left
+    # absent — a present `chain_depth` is what carries these bounds on a
+    # cross-peer dispatch (`_wire_bounds_for_dispatch`), and §3.7's
+    # `execute.bounds` is the request's whichever peer the target names.
+    resumed_bounds.chain_depth = 0
+    ctx.bounds = resumed_bounds
+
+    # §3.7 `execute.resource = suspended.data.resource`, reduced to its §5.2
+    # EFFECTIVE set exactly as an advance reduces a stored `resource`. This was
+    # read and never passed, so a suspended `system/compute:eval` came back
+    # `path_required` for a request that had named its path.
+    resource_targets = _effective_dispatch_targets(ctx, resource)
+
+    # §3.7 `if params.resolution != null: execute.params =
+    # merge(execute.params, params.resolution)`. §3.7 does not define
+    # `merge`; the one merge this extension defines is §2.1's Merge mode,
+    # `shallow_merge` — top-level key union, the merged-in keys win, a map on
+    # both sides — so that is the one applied, onto `{}` when the suspended
+    # request carried no params (§2.1's empty scaffold). See
+    # `_merge_resolution`.
+    dispatch_params = stored_params
+    resolution = params.get("resolution")
+    if resolution is not None:
+        dispatch_params, unmerged = _merge_resolution(stored_params, resolution)
+        if unmerged is not None:
+            return unmerged
+
+    # §3.7 `if params.deliver_to != null: execute.deliver_to =
+    # params.deliver_to`. This peer mints the result deliver_token the
+    # delivery runs under (§3.6a), at the resumer's request, so it is bounded
+    # by the resumer's capability exactly as an install's `deliver_to` is by
+    # the installer's — `403 scope_exceeds_authority` (§3.6a v1.27; core §6.2
+    # *Mints at a caller's request*). Judged before the delete, so a refused
+    # resume leaves the suspended entity resumable.
+    deliver_to_data = params.get("deliver_to")
+    if deliver_to_data is not None:
+        unbounded = _bound_deliver_to_by_installer(
+            ctx, deliver_to_data, requester="resumer", malformed_code="invalid_params",
+        )
+        if unbounded is not None:
+            return unbounded
+
+    # §3.7 `entity_tree.put(suspended_path, null)` — before the dispatch, in
+    # the pseudocode's order: a resume is spent once, whatever its dispatch
+    # answers.
     emit_ctx = EmitContext.from_handler_grant(ctx, "resume")
     ctx.emit_pathway.delete(full_uri, emit_ctx)
 
-    # §7: resume roots chain_depth at 0. Resume is an operator-authorized fresh
-    # dispatch (often *caused by* a chain_depth_exceeded suspension); if it
-    # inherited the suspending chain's depth it would immediately re-suspend.
-    # Fresh operator intent = fresh root, same as a fresh external trigger.
-    if ctx.bounds is not None and ctx.bounds.chain_depth is not None:
-        ctx.bounds = ctx.bounds.copy()
-        ctx.bounds.chain_depth = None
+    # The window the result deliver_token is bounded by (§3.6a `expires_at`):
+    # the authority this dispatch runs on, which for a resume is the
+    # resumer's capability.
+    window = Entity(
+        type="system/capability/token", data=caller_capability_data(ctx),
+    )
+    delivery_kwargs: dict[str, Any] = {}
+    if deliver_to_data is not None:
+        # §3.6 step 4, as an advance does it: a cross-peer target is given
+        # `deliver_to` and a deliver_token granted to its servicing peer, and
+        # delivers itself; a local one is delivered by this host, below.
+        delivery = _servicing_delivery(ctx, deliver_to_data, window, target)
+        if delivery is not None:
+            delivery_kwargs["result_delivery"] = delivery
 
     # ⭐ **`resume` dispatches under the RESUMER's presented capability —
     # revision 15 ruling 3 (`EXTENSION-CONTINUATION` §3.7).**
@@ -3897,29 +3953,165 @@ async def _handle_resume(
         dispatch_result = await ctx.execute_with_capability(
             target,
             operation,
-            stored_params,
+            dispatch_params,
             capability_data=ctx.caller_capability,
+            resource_targets=resource_targets,
             propagated_caller_capability=ctx.caller_capability,
             propagated_author_peer_id=ctx.remote_peer_id,
             propagated_author_identity_hash=ctx.author_identity_hash,
+            **delivery_kwargs,
         )
     except Exception as e:
         logger.error(f"Error re-dispatching suspended request to {target}: {e}")
         return _error_response(500, "dispatch_error", str(e))
 
-    return {
+    # A local target given `deliver_to`: core §3.2 — *"the handler delivers
+    # results as an EXECUTE to the delivery URI instead of returning an
+    # EXECUTE_RESPONSE"* — so the result goes to `deliver_to` under the token
+    # §3.6a mints for it, and the resumer is answered `202`, as the wire
+    # ingress answers an EXECUTE carrying `deliver_to`. A bodyless refusal is
+    # the dispatcher's, before any handler ran: nothing was accepted, so it is
+    # answered here, as ingress answers its own refusals synchronously.
+    if (
+        deliver_to_data is not None
+        and "result_delivery" not in delivery_kwargs
+        and not (dispatch_result.result is None and dispatch_result.status >= 400)
+    ):
+        await _deliver_result(
+            ctx, suspended_path, deliver_to_data, dispatch_result, window,
+        )
+        return {"status": 202, "result": None}
+
+    # §3.7 `return dispatch(execute, …)`: the resumer receives the dispatch's
+    # own response. This folded it into a `system/continuation/resume-result`
+    # that no specification defines (§7.3 lists none) under the dispatch's
+    # status, so a resumer read `400` carrying a wrapper.
+    return _dispatch_response(dispatch_result)
+
+
+def _resolve_suspended(
+    ctx: HandlerContext, operation: str,
+) -> tuple[str, str, Entity] | dict[str, Any]:
+    """§3.7 / §3.8's shared head: ``(suspended_path, full_uri, entity)``, or
+    the refusal.
+
+    Both operations resolve the suspended path *"through the EFFECTIVE set
+    (ENTITY-CORE-PROTOCOL.md §5.2) — never ctx.resource.targets[0]"*: none →
+    ``400 path_required``, more than one → ``400 ambiguous_resource``, a
+    pattern → ``400 malformed_resource`` — the §3.3 row
+    :func:`require_single_resource_target` is. Then nothing bound →
+    ``404 not_found``; bound but not ``system/continuation/suspended`` →
+    ``400 not_suspended``.
+
+    ⛔ **Both read ``resource.targets[0]`` and fell back to
+    ``params.suspended_path`` and then ``params.suspension_id``** — fields
+    §2.6's request types do not have — and answered ``400 missing_path`` when
+    all three were absent, ``invalid_type`` for the wrong type. A second
+    target was ignored, a pattern was looked up as a path, and a request with
+    no resource was resolved from its params.
+    """
+    suspended_path, refusal = require_single_resource_target(
+        ctx, f"{operation} requires a resource target (the suspended path)",
+    )
+    if refusal is not None:
+        return refusal
+    assert suspended_path is not None
+    full_uri = ctx.emit_pathway.entity_tree.normalize_uri(suspended_path)
+    content_hash = ctx.emit_pathway.entity_tree.get(full_uri)
+    suspended = (
+        ctx.emit_pathway.content_store.get(content_hash)
+        if content_hash is not None else None
+    )
+    if suspended is None:
+        return _error_response(
+            404, "not_found", f"no suspended continuation at {suspended_path}",
+        )
+    if suspended.type != CONTINUATION_SUSPENDED_TYPE:
+        return _error_response(
+            400, "not_suspended",
+            f"the entity at {suspended_path} is {suspended.type}, not "
+            f"{CONTINUATION_SUSPENDED_TYPE} (§3.7, §3.8)",
+        )
+    return suspended_path, full_uri, suspended
+
+
+def _merge_resolution(
+    stored_params: Any, resolution: Any,
+) -> tuple[Any, dict[str, Any] | None]:
+    """§3.7 ``merge(execute.params, params.resolution)`` — ``(params, None)``
+    or ``(None, refusal)``.
+
+    §3.7 names ``merge`` and does not define it. The only merge this
+    extension defines is §2.1's Merge mode (``shallow_merge(params, value)``:
+    *"top-level key union, no recursion; … keys win on collision"*, the value
+    *"MUST be a map"*, and absent ``params`` is the empty scaffold ``{}``), so
+    that is the reading taken: the narrowest one the text supports, and the
+    one an operator writing ``resolution: {choice: "theirs"}`` expects.
+
+    Where §2.1 degrades a non-map to static-only and binds a marker, an
+    operator's own request field is refused instead — ``400 invalid_params``
+    (core §3.3: ``params.data`` is the handler's to judge) — before the
+    suspended entity is spent, because silently dropping the resolution the
+    resumer sent would run the request it asked to change.
+    """
+    if not isinstance(resolution, dict):
+        return None, _error_response(
+            400, "invalid_params",
+            "resume-request.resolution is merged into the suspended params, "
+            "top level (§3.7, §2.1 shallow_merge), so it must be a map",
+        )
+    if stored_params is None:
+        return dict(resolution), None
+    if not isinstance(stored_params, dict):
+        return None, _error_response(
+            400, "invalid_params",
+            "the suspended params are not a map, so resume-request.resolution "
+            "cannot be merged into them (§3.7, §2.1 shallow_merge)",
+        )
+    return {**stored_params, **resolution}, None
+
+
+#: core §3.3's default `code` per status, for a forwarded refusal that
+#: arrived without one.
+_DEFAULT_CODE_FOR_STATUS = {
+    400: "invalid_request",
+    401: "authentication_failed",
+    403: "capability_denied",
+    404: "handler_not_found",
+    409: "conflict",
+    413: "payload_too_large",
+    429: "rate_limited",
+    500: "internal_error",
+    501: "unsupported_operation",
+    502: "bad_gateway",
+    503: "service_unavailable",
+    507: "storage_full",
+}
+
+
+def _dispatch_response(dispatch_result: ExecuteResult) -> dict[str, Any]:
+    """A sub-dispatch's response, returned as this handler's own (§3.7).
+
+    Forwarded, never re-minted: the result entity rides unchanged, with the
+    entities it points at (core §3.3 *dispatch-surface equivalence*). Only a
+    refusal that crossed in process with no body — the dispatcher's own
+    `ExecuteResult(status, code, error)` — is given its `system/protocol/error`
+    here, keeping its code, or §3.3's default for the status when it has none.
+    """
+    if dispatch_result.result is None and dispatch_result.status >= 400:
+        return _error_response(
+            dispatch_result.status,
+            dispatch_result.code
+            or _DEFAULT_CODE_FOR_STATUS.get(dispatch_result.status, "internal_error"),
+            dispatch_result.error or "",
+        )
+    response: dict[str, Any] = {
         "status": dispatch_result.status,
-        "result": {
-            "type": "system/continuation/resume-result",
-            "data": {
-                "resumed": True,
-                "target": target,
-                "operation": operation,
-                "dispatch_status": dispatch_result.status,
-                "dispatch_result": dispatch_result.result,
-            },
-        },
+        "result": dispatch_result.result,
     }
+    if dispatch_result.envelope_included:
+        response["envelope_included"] = dispatch_result.envelope_included
+    return response
 
 
 async def _handle_abandon(
@@ -3928,56 +4120,29 @@ async def _handle_abandon(
 ) -> dict[str, Any]:
     """Handle abandon operation - delete suspended continuation without dispatch.
 
-    Per EXTENSION-CONTINUATION v1.9 §3.8:
-    - Path comes from resource.targets[0] (the suspended entity path)
-    - Verify entity is a suspended continuation
-    - Delete entity from tree
-    - Return 200
+    Per EXTENSION-CONTINUATION §3.8:
+    - The suspended path is the ONE effective resource target (§5.2)
+    - Absent → 404 ``not_found``; not suspended → 400 ``not_suspended``
+    - Delete it, and answer ``{abandoned: true, path}``
 
     Args:
-        params: Abandon parameters (unused).
-        ctx: Handler context with resource_targets[0] specifying suspended entity path.
+        params: The ``system/continuation/abandon-request`` data (§2.6; no fields).
+        ctx: Handler context; its effective resource target is the suspended path.
 
     Returns:
         Response dict with status and result.
     """
-    # §3.3 (0.8.2.24 N6): a `resource` PRESENT whose effective list is empty
-    # is not the absent case and MUST NOT fall through to the params path.
-    _emptied = _refuse_an_emptied_resource(
-        ctx, "this operation takes the suspended path from the resource target",
-    )
-    if _emptied is not None:
-        return _emptied
+    # As at `resume`: the delete below runs under this handler's grant, so a
+    # dispatch with no authority (no capability, not the peer's own act) is
+    # refused before the suspended state is read (core -C Amendment 1).
+    refusal = caller_authority_refusal(ctx, "abandon")
+    if refusal is not None:
+        return refusal
 
-    # Per spec §3.7: path from resource.targets[0], fallback to params
-    suspended_path = None
-    if ctx.resource_targets and len(ctx.resource_targets) > 0:
-        suspended_path = ctx.resource_targets[0]
-    if not suspended_path:
-        suspended_path = params.get("suspended_path")
-    if not suspended_path:
-        # Legacy: try suspension_id
-        suspension_id = params.get("suspension_id")
-        if suspension_id:
-            suspended_path = f"system/continuation/suspended/{suspension_id}"
-
-    if not suspended_path:
-        return _error_response(400, "missing_path", "suspended entity path is required (via resource.targets[0])")
-
-    # Read suspended state to verify it exists and is correct type
-    full_uri = ctx.emit_pathway.entity_tree.normalize_uri(suspended_path)
-    content_hash = ctx.emit_pathway.entity_tree.get(full_uri)
-
-    if content_hash is None:
-        return _error_response(404, "not_found", f"Suspended continuation not found: {suspended_path}")
-
-    suspended_entity = ctx.emit_pathway.content_store.get(content_hash)
-    if suspended_entity is None:
-        return _error_response(404, "not_found", f"Suspended continuation entity missing: {suspended_path}")
-
-    # Per spec §3.7: verify type is suspended - reject with 400 if not
-    if suspended_entity.type != CONTINUATION_SUSPENDED_TYPE:
-        return _error_response(400, "invalid_type", f"Entity is not a suspended continuation: {suspended_entity.type}")
+    resolved = _resolve_suspended(ctx, "abandon")
+    if isinstance(resolved, dict):
+        return resolved
+    suspended_path, full_uri, _suspended = resolved
 
     # Delete suspended entity
     emit_ctx = EmitContext.from_handler_grant(ctx, "abandon")
@@ -3992,13 +4157,16 @@ async def _handle_abandon(
     # like one that worked. The ends that DO fire are the two exhaustion
     # deletes of the continuation binding itself.
 
+    # §3.8 `return {status: 200, result: {abandoned: true, path:
+    # suspended_path}}`. Core §3.3 makes `result` an entity "of the
+    # operation's declared output_type", and §3.1 declares none for `abandon`,
+    # so the map rides as `primitive/any`. ⛔ This was a
+    # `system/continuation/abandon-result`, which no specification defines
+    # (§7.3 lists none, and this peer's type registry never had it).
     return {
         "status": 200,
         "result": {
-            "type": "system/continuation/abandon-result",
-            "data": {
-                "abandoned": True,
-                "path": suspended_path,
-            },
+            "type": "primitive/any",
+            "data": {"abandoned": True, "path": suspended_path},
         },
     }

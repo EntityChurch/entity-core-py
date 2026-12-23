@@ -192,8 +192,11 @@ class _WirePeer:
                 {"type": "system/tree/put-request", "data": data},
                 resource={"targets": [path]},
             )
-            body = (result.result or {}).get("data") or {}
-            return int(result.status), body.get("code", "")
+            # A refusal's `data` is a map carrying `code`; a success's is the
+            # bound hash itself (core §6.3 M4), which carries no code.
+            body = (result.result or {}).get("data")
+            code = body.get("code", "") if isinstance(body, dict) else ""
+            return int(result.status), code
         finally:
             conn.close()
             await conn.wait_closed()

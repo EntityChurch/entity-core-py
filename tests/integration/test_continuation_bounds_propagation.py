@@ -74,7 +74,10 @@ def _make_ctx(bounds: Bounds | None):
         local_peer_id=kp.peer_id,
         remote_peer_id="remote-peer-id",
         handler_grant=permissive,
-        caller_capability=permissive,
+        # A capability's data, as a request carries it: a `grants` list. A
+        # bare `list[Grant]` is no shape the wire has, and `resume` refuses a
+        # presented capability that does not decode (-C Amendment 1).
+        caller_capability={"grants": [g.to_dict() for g in permissive]},
         emit_pathway=emit_pathway,
         bounds=bounds,
         chain_id=bounds.chain_id if bounds else None,
@@ -400,14 +403,22 @@ class TestResumeRootsChainDepth:
         uri = emit_pathway.entity_tree.normalize_uri(suspended_path)
         emit_pathway.emit(uri, suspended, EmitContext.from_handler_grant(ctx, "install"))
 
+        dispatched: list[Bounds] = []
+
+        async def _record(uri, operation, params, capability, bounds, *a, **k):
+            dispatched.append(bounds)
+            return ExecuteResult(status=200, result={})
+
+        ctx._execute_dispatcher = _record
         ctx.resource_targets = [suspended_path]
         resp = await _handle_resume({}, ctx)
 
         assert resp["status"] == 200
-        assert resp["result"]["data"]["resumed"] is True
-        # §7: the resume dispatch rooted fresh — a resumed chain that kept the
-        # suspending depth would immediately re-suspend.
-        assert ctx.bounds.chain_depth is None
+        assert len(dispatched) == 1
+        # §3.7: the resume dispatch rooted fresh — a resumed chain that kept the
+        # suspending depth would immediately re-suspend. Stamped 0, not absent,
+        # so a cross-peer resume carries its bounds (`_wire_bounds_for_dispatch`).
+        assert dispatched[0].chain_depth == 0
 
 
 class TestChainDepthWireField:

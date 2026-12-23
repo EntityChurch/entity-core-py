@@ -188,6 +188,35 @@ class TestTheResponderRefusesAWrongLengthPeerId:
         assert _pair(response) == (400, "unsupported_key_type")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("key_type_varint", [
+        bytes([0x80, 0x80, 0x01]),        # 16384, three bytes
+        bytes([0xFE, 0x02]),              # 382, two bytes above 0xFF
+        bytes([0x80] * 8 + [0x01]),       # 2**56, nine bytes
+    ])
+    async def test_a_minimal_multi_byte_key_type_is_unsupported_key_type(
+        self, server_peer: Peer, key_type_varint: bytes,
+    ) -> None:
+        """§7.3 *One encoding*: only a non-minimal varint or one of more than
+        nine bytes is malformed. These decode, name no allocated key type,
+        and take §4.7 step 7's `400 unsupported_key_type`.
+
+        py answered `400 invalid_request` (does not decode): its peer-id
+        reader read two bytes at most, the twin of the `content_hash` reader
+        G-09b-3 fixed. rust found the same at its seat (rust `-09-b` §2
+        item 1); no row of go's sends one."""
+        claimed = base58.b58encode(
+            key_type_varint + bytes([HASH_TYPE_IDENTITY]) + bytes(32),
+        ).decode("ascii")
+        session = await open_channel("127.0.0.1", RESPONDER_PORT)
+        try:
+            response = await _send(
+                session, _hello_execute(server_peer.peer_id, claimed), [],
+            )
+        finally:
+            await session.aclose()
+        assert _pair(response) == (400, "unsupported_key_type")
+
+    @pytest.mark.asyncio
     async def test_a_conformant_declaration_still_establishes(
         self, server_peer: Peer,
     ) -> None:

@@ -211,6 +211,22 @@ def _params_defect(value: Any) -> str | None:
             f"`params.content_hash` is {type(claimed).__name__}, and "
             f"`system/hash` is bytes"
         )
+    # ⭐ **A hash this peer cannot compute is not a hash that does not bind**
+    # (core `-L` L1; §1.2, §5.2 *How deep member types goes*). Under a format
+    # the peer does not run it is passed over HERE and refused by
+    # :func:`execute_params_format_defect`, after every member has typed —
+    # malformed wins. One that does not decode, or is the wrong width for a
+    # format the peer runs, is malformed and refused here.
+    from entity_core.utils.ecf import HASH_MALFORMED, HASH_UNSUPPORTED, hash_form
+
+    form = hash_form(bytes(claimed))
+    if form == HASH_UNSUPPORTED:
+        return None
+    if form == HASH_MALFORMED:
+        return (
+            "`params.content_hash` is not a `system/hash`: it does not decode, "
+            "or is the wrong width for its format (§1.2)"
+        )
     # ⚠ **Computed under the format the hash itself names**, not under this
     # peer's default: §1.2 dispatches on the leading format byte, and
     # recomputing under a local default would refuse every request authored
@@ -279,6 +295,10 @@ def execute_root_decode_defect(data: Any) -> str | None:
       :func:`_path_list_defect`;
     * it does **not** judge `params.data`, *"whose type is the operation's
       `input_type` and is the handler's to judge (`400 invalid_params`)"*;
+    * it does **not** refuse a `params` under a format this peer does not run
+      — that is member types' last test, :func:`execute_params_format_defect`
+      (core `-L` L1). Call :func:`execute_member_types_refusal`, never this
+      alone, on a path that admits a request;
 
     ⚠ **`bool` is checked before `int`** by listing it in its own row: in
     Python `True` *is* an `int`, so an `expires_at` of `True` would pass an
@@ -415,6 +435,55 @@ def execute_root_decode_defect(data: Any) -> str | None:
                     f"type declares "
                     f"{' or '.join(t.__name__ for t in expected)}"
                 )
+    return None
+
+
+def execute_params_format_defect(data: Any) -> str | None:
+    """§5.2 member types' LAST test: a `params` under a format not run here.
+
+    Core `-L` L1: *"A `params` whose `content_hash` is under a format the peer
+    does not run cannot be bound, and is refused here, `400
+    unsupported_content_hash_format` (§1.2), never as a hash that does not
+    bind. **Malformed wins `[MUST]`:** member types judges every member's type
+    first, … and only a request whose members all have their declared types
+    reaches this test, so its code does not depend on which formats a peer
+    runs."*
+
+    ⚠ **Call it only once :func:`execute_root_decode_defect` returned
+    ``None``** — :func:`execute_member_types_refusal` is the one caller that
+    owes the order, and both EXECUTE paths go through it.
+
+    "A format the peer runs" is :func:`~entity_core.utils.ecf.hash_form`'s,
+    the predicate the `author`, `capability` and grantee format arms read.
+    """
+    from entity_core.utils.ecf import HASH_UNSUPPORTED, hash_form
+
+    params = data.get("params") if isinstance(data, dict) else None
+    claimed = params.get("content_hash") if isinstance(params, dict) else None
+    if hash_form(claimed) == HASH_UNSUPPORTED:
+        return (
+            "`params.content_hash` names a content_hash_format this peer does "
+            "not run, so whether it binds cannot be known (§1.2; §5.2 member "
+            "types)"
+        )
+    return None
+
+
+def execute_member_types_refusal(data: Any) -> tuple[str, str] | None:
+    """§5.2's member types, entire: ``(code, reason)``, or ``None``.
+
+    Malformed first — :func:`execute_root_decode_defect`, `invalid_request` —
+    then, for a request whose every member typed,
+    :func:`execute_params_format_defect`, `unsupported_content_hash_format`
+    (core `-L` L1). One function so the order lives in one place: both the
+    request path (§5.2) and the connect path (§4.7 step 1a) read it.
+    """
+    defect = execute_root_decode_defect(data)
+    if defect is not None:
+        return "invalid_request", defect
+    unrun = execute_params_format_defect(data)
+    if unrun is not None:
+        return "unsupported_content_hash_format", unrun
     return None
 
 

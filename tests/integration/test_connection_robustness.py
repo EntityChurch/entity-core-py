@@ -89,15 +89,15 @@ async def test_reject_request_with_error_answers_execute(peer):
 
     # Capture what _send_locked would write.
     #
-    # ⚠ **`request_hash` is accepted and ASSERTED, not just tolerated.**
+    # ⚠ **`request` is accepted and ASSERTED, not just tolerated.**
     # `_reject_request_with_error` swallows every exception by design (it is
     # the path that keeps a bad request from tearing the connection down), so
     # a stub whose signature drifts from the real one makes this row read
     # *"nothing was sent"* — which is how it failed when §3a added the
     # keyword. The assert below is what makes the stub a check rather than a
     # silencer.
-    async def _capture(writer, conn_state, envelope, *, request_hash=None):
-        sent.append((envelope, request_hash))
+    async def _capture(writer, conn_state, envelope, *, request=None):
+        sent.append((envelope, request))
 
     peer._send_locked = _capture  # type: ignore[assignment]
 
@@ -110,10 +110,11 @@ async def test_reject_request_with_error_answers_execute(peer):
     await peer._reject_request_with_error(None, _Conn(), env, RuntimeError("boom"))
 
     assert len(sent) == 1
-    envelope, request_hash = sent[0]
+    envelope, request = sent[0]
     resp = envelope.root
     assert resp["data"]["status"] >= 400
-    # §3a: this refusal answers a decoded EXECUTE, so it names it. The root
-    # above carries no `content_hash`, which is the honest `None` case rather
-    # than a forgotten argument — and that distinction is the assert's point.
-    assert request_hash == env.root.get("content_hash")
+    # §3a: this refusal answers a decoded EXECUTE, so it is handed the
+    # envelope it answers, whose admission name `_send_locked` carries. This
+    # one was never admitted, so its name is the honest `None` — but the
+    # envelope is passed, not forgotten, and that is the assert's point.
+    assert request is env

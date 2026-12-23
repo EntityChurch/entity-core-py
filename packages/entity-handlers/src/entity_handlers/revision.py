@@ -31,7 +31,7 @@ from dataclasses import field as _field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from entity_core.handlers.context import HandlerContext, peer_own_act
+from entity_core.handlers.context import HandlerContext, no_authority, peer_own_act
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.trie import (
@@ -1227,6 +1227,13 @@ async def _dispatch_merge_handler(
     privilege escalation through a configuration file. This matches core-go's
     E4 disposition, published for the cohort to match or object.
     """
+    # `execute_with_capability` reads an absent capability as THIS handler's
+    # grant, so a merge with no principal (no capability, not the peer's own
+    # act) would run the named handler under the revision handler's grant:
+    # the escalation above, by the other door. It dispatches nothing, and the
+    # conflict stands (core -C Amendment 1; py `-09-b` §2 item 2's sibling).
+    if no_authority(ctx):
+        return None
     request = {
         "type": "system/revision/merge-request",
         "data": {

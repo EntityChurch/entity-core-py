@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-09 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.12 and `EXTENSION-NETWORK` 1.25, with core `-J` and `-K` and two `EXTENSION-COMPUTE` drafts ahead of their fold_
+_Updated: 2026-12-09 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.13 (suite 1.4), `EXTENSION-NETWORK` 1.25 and `EXTENSION-COMPUTE` 3.41, with core `-L` and `-M` ahead of their fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-09 at `7334 passed, 81 skipped, 2 xfailed in 222.67s`, exit 0.** The
+measured 2026-12-09 at `7466 passed, 81 skipped, 2 xfailed in 263.82s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,27 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A forged response no longer ends a wait, an oversize frame no longer ends a session (2026-12-09, latest)
+## Entity Core Protocol 0.8.4.13, and a `put` answers the hash it bound (2026-12-09, latest)
+
+Entity Core Protocol 0.8.4.13 with `EXTENSION-COMPUTE` 3.41, and the core proposals `-L` and `-M` built ahead of their
+fold. Each change is listed with what a caller must do in `CHANGELOG.md` under `[Unreleased]`.
+
+- **`system/tree:put` answers the hash now bound at the path** as a `system/hash`, `ZERO_HASH` after a removal.
+- **`system/type:validate` checks members declared as a record, a collection, a union or a primitive-extending type**,
+  and names the top-level member of a nested failure.
+- **A response to a request authored by someone other than the session's peer carries this peer's `system/peer`**, and
+  a forwarded response is verified under the carried identity whose `peer_id` is the request's `audience`.
+- **A `params` under a hash format this peer does not run is `400 unsupported_content_hash_format`**, and a `peer_id`
+  naming a key type above 255 decodes and is `400 unsupported_key_type`.
+- **`resume` and `abandon` follow `EXTENSION-CONTINUATION` §3.7 and §3.8**: `resume` re-issues the suspended request
+  with its resource under the request's `bounds` and answers that dispatch's response. A dispatch with no authority
+  can no longer resume, abandon, or run a configured merge handler under a handler's own grant.
+- **Compute code read through the tree can no longer resolve, by hash, a scope the evaluation captured with authority.**
+- **Measured with the Go implementation's cross-implementation validator** on its round check set: exit 0 at SHA-256,
+  pass 1 **`2006 · 1988 P · 17 W · 0 F · 1 S @ sha256:3e4b095f…226f5d`**. At SHA-384 the only failures are three
+  rows the validator itself cannot build at that format; the skip is the declared §3.3 row (`SA-PY-36`).
+
+## A forged response no longer ends a wait, an oversize frame no longer ends a session (2026-12-09)
 
 Fixes found by the Go implementation's cross-implementation validator at its newest check set, which added nine
 checks. Each change is listed in `CHANGELOG.md` under `[Unreleased]`.

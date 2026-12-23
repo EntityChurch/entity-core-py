@@ -38,19 +38,49 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4.12** and `EXTENSION-NETWORK` **1.25**. 0.8.4.10 folded the post-0.8.4 core
-proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction
-*a reactive re-evaluation verifies the authority it runs under*; 0.8.4.11 folded **`-E`** E2 to E8, **`-A`** R1 to R4,
-R6, R8 and R9, and **`POST-0.8.3.38-D`** D1 to D4; 0.8.4.12 folded **post-0.8.4 `-I`** with `EXTENSION-NETWORK`'s *a
-dispatch marked `open_connection_only` takes rung one and never dials*. This peer built each before its fold. Also
-built, ahead of their fold: core **`-J`** DRAFT 1 (*an entity-native handler runs the expression `register`
-recorded*), core **`-K`** DRAFT 1 (*a caveat binds delegation from its carrier, the chain step runs its passes in one
-order*), the `EXTENSION-COMPUTE` drafts *code that arrives as data runs with no authority* and *the content-store
-allowance is `true`, and `install` admits what it allows*, the `EXTENSION-TREE` draft *a trie key is routed by its own
-bytes*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read. Wire identifier
-`entity-core/1.0`._
+_Protocol: Entity Core Protocol **0.8.4.13** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25** and
+`EXTENSION-COMPUTE` **3.41**. 0.8.4.10 folded the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to
+3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the authority it
+runs under*; 0.8.4.11 folded **`-E`** E2 to E8, **`-A`** R1 to R4, R6, R8 and R9, and **`POST-0.8.3.38-D`** D1 to D4;
+0.8.4.12 folded **post-0.8.4 `-I`** with `EXTENSION-NETWORK`'s *a dispatch marked `open_connection_only` takes rung
+one and never dials*; 0.8.4.13 folded **`-J`** (*an entity-native handler runs the expression `register` recorded*),
+**`-K`** (*a caveat binds delegation from its carrier, the chain step runs its passes in one order*), `-C` Amendment 4
+and `-38-B` Amendment 1, with `EXTENSION-COMPUTE` 3.41 (*code that arrives as data runs with no authority*, *the
+content-store allowance is `true`*). This peer built each before its fold. Also built, ahead of their fold: core
+**`-L`** DRAFT 1 (*the code names what the peer cannot do*), core **`-M`** DRAFT 1 (*what a reader verifies with
+travels to it, and two results are named*), `-C` Amendment 5 rows 59 and 60, the `EXTENSION-TREE` draft *a trie key is
+routed by its own bytes*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read. Wire
+identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
+
+- **`system/tree:put` answers the hash now bound at the path**, as a `system/hash` entity whose `data` is the written
+  entity's content hash, or `ZERO_HASH` after a removal. It answered a `system/tree/put-result` map (`path`, `hash`,
+  `uri`, or `removed`). Pass the answer back as `expected_hash` for the next conditional write. Compute's `store` and
+  the `*` storage handler's `write` answer the same shape, and the SDK's `put` still returns the hash.
+- **`system/continuation:resume` answers with the resumed dispatch's own response**, and runs it on the suspended
+  request's `resource`, under the `resume` request's `bounds` (absent members take the peer's defaults) with
+  `chain_depth` rooted at 0. It answered a `system/continuation/resume-result` wrapper, a type no specification
+  defines, and dropped both the resource and `bounds`.
+- **`resume` and `abandon` take the suspended path from the request's one effective resource target** and answer
+  `400 path_required`, `ambiguous_resource` or `malformed_resource` when it is absent, several or a pattern, and
+  `400 not_suspended` for an entity of another type. They read `params.suspended_path` or `params.suspension_id` when
+  the resource named nothing, and answered `missing_path` and `invalid_type`. `resume` now merges `resolution` over the
+  suspended request's parameters (top-level keys, the resolution's win) and honours `deliver_to`, bounded by the
+  resumer's capability. `abandon` answers `{abandoned: true, path}` as `primitive/any`, not an undefined
+  `system/continuation/abandon-result`, and the manifest declares the `*-request` input types.
+- **`system/type:validate` checks members whose declared type is a record, a collection, a union, or a type that
+  extends a primitive.** A member holding a string where a record type is declared was `valid: true`. A nested failure
+  is reported once, with `field` naming the top-level member, never a dotted path. A member whose declared type does
+  not resolve on this peer is `valid: false`.
+- **A request whose `params` hash is under a content-hash format this peer does not run is refused
+  `400 unsupported_content_hash_format`**, carrying `request`, at member types and at a connect request. It was
+  `400 invalid_request`. A request with any mistyped member is still `400 invalid_request` first.
+- **`EntityClient.remove` raises `NotFound` for a path with nothing bound**, as the peer answers `404 not_found`. It
+  returned silently. `entity-core rm` reports it instead of printing *Deleted*.
+- **A `peer_id` whose key type or hash type is a code above 255 decodes**, as any minimal varint of up to nine bytes
+  does, and a code this peer does not run is `400 unsupported_key_type`. It was `400 invalid_request`. A
+  non-minimal varint, or one longer than nine bytes, is still `400 invalid_request`.
 
 - **`system/capability:revoke` judges its `token` as a hash in the operation's parameters.** A token that is absent,
   not a byte string, does not decode, or is the wrong length for its format is now `400 invalid_params`, and so is
@@ -186,6 +216,18 @@ bytes*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tre
 `system/protocol/connect:renew` is unchanged from 0.11.0: it takes empty params and needs no signature.
 
 ### Fixed
+
+- **A response to a request authored by another identity than the session's peer, or naming `deliver_to`, carries
+  this peer's `system/peer`**, so its author can verify it without having met this peer. A response to a request sent
+  to a peer other than the session's is verified under a carried `system/peer` whose derived `peer_id` is the request's
+  `audience`; the session's key decides nothing about it.
+- **A compute expression read through the tree can no longer resolve, by hash, a scope the evaluation captured with
+  authority.** Its hash can be computed from a guess at its bindings, so code without authority could test a guess and
+  return the answer as its value. A frame without authority now resolves by hash only what such a frame put.
+- **A `resume` or `abandon` that presents no capability, on a dispatch that is not this peer's own act, is refused
+  `403 capability_denied`** before the suspended request is read or consumed. Each ran under the continuation
+  handler's own grant.
+- **`system/handler`'s published type carries `expression`**, as core 0.8.4.13 writes it.
 
 - **A response to a request this peer sends back over a session the other end opened is accepted only if it passes
   the caller's test**: signed over its root by the peer the request was sent to, and naming that request. Any frame

@@ -31,6 +31,165 @@ deleting the thing.**
 
 ---
 
+## SA-PY-162 — CONTINUATION §3.7: `resume`'s `deliver_to` has no authority named, and core §3.3's `202` row says it carries a result
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found conforming `resume` to §3.7.
+
+**The text.** §3.7: `if params.deliver_to != null: execute.deliver_to = params.deliver_to`. §2.6 gives
+`resume-request` a `deliver_to` and no `deliver_token`. Core §3.2: a delivered result is sent *"instead of returning an
+EXECUTE_RESPONSE"*; §3.3's `202` row: it *"carries the operation's result entity"*.
+
+**Why it matters.** At ingress a `deliver_to` rides a `deliver_token`; here there is none, so what authorizes the
+delivery, and under which token it is made, is unstated. And the resumer's answer is `202` with no result (§3.2) or
+with one (§3.3's row).
+
+**What we do meanwhile.** py bounds `deliver_to` by the resumer's capability through §3.6a's installer rule (the
+resumer standing in for the installer) and delivers under the §3.6a result token this peer mints, as `advance` does;
+go does the same. The resumer gets `202` with no result, as py's ingress answers.
+
+**Proposed edit.** §3.7: *"`deliver_to` is bounded as §3.6a bounds an installer's, by the resumer's capability"*; core
+§3.3's `202` row: *"carries no result"* or names the case where it does.
+
+## SA-PY-161 — CONTINUATION §3.7: `merge(execute.params, params.resolution)` is not defined
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found conforming `resume` to §3.7.
+
+**The text.** §3.7 calls `merge`; the extension defines only §2.1's `shallow_merge`, which drops a non-map and binds a
+marker.
+
+**Why it matters.** Shallow or deep, over `params` or `params.data` when the stored params are an entity, absent params
+as `{}` or not, and a non-map: go answers `400 invalid_resolution`, a code no text names; py `400 invalid_params`.
+
+**What we do meanwhile.** §2.1's `shallow_merge` over the stored `params` value, the resolution's keys winning, absent
+read as `{}`, and a non-map on either side `400 invalid_params`, refused before the suspended entity is deleted.
+
+**Proposed edit.** §3.7: *"`merge` is §2.1's `shallow_merge`; a `resolution` that is not a map is
+`400 invalid_params`"*.
+
+## SA-PY-160 — CONTINUATION §3.7: `peer_defaults` against a partial `bounds`, and whether the resumed dispatch keeps `chain_id`
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found building G-09e-9.
+
+**The text.** §3.7: `bounds: root_chain_depth_0(params.bounds or peer_defaults)`. §3.9: *"`chain_id` stays stable"*.
+
+**Why it matters.** `or` reads as all-or-nothing: a `bounds` carrying only `budget` leaves `ttl` unset, or takes the
+peer default, and the text does not say which. §3.7's reconstructed EXECUTE names no `chain_id`, so a resumed dispatch
+starts a new chain at one reading and continues `suspended.data.chain_id` at the other.
+
+**What we do meanwhile.** py fills absent members from the peer defaults, as its wire ingress does
+(`Bounds.apply_defaults`), roots `chain_depth` at 0, and keeps the resume EXECUTE's own `chain_id`.
+
+**Proposed edit.** §3.7: *"`params.bounds`, each absent member taken from `peer_defaults`"*; and either
+`chain_id: suspended.data.chain_id` in the reconstructed EXECUTE, or a sentence that a resume starts a chain.
+
+## SA-PY-159 — core `-M` M1: the "grant whose token covers nothing" is not what any of py's three sites does
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Found building `-M` M1.
+
+**The text.** `-M` §4 (M1): *"A peer whose floor and policy give the other end nothing returns a grant whose token
+covers nothing, as its `authenticate` would."* §4.10(h) bounds `renew` per source.
+
+**Why it matters.** At py an empty assembly is three different answers: the dialer sends **no** `grant`; `renew`
+answers `403`; the acceptor's `authenticate` refuses only when the assembly is absent, never when it is empty. M1's
+sentence asserts one of them is what `authenticate` does, and it is none of py's. Separately, a dialed session has no
+observed source, so §4.10(h)'s per-source limb has nothing to key on at the dialer: py keys every dialed session's
+`renew` on one bucket.
+
+**What we do meanwhile.** Unchanged at all three; AUTH-GRANT-1 and RENEW-DIALER-1 pass at py with a non-empty grant.
+
+**Proposed edit.** State the empty case once in §4.4 (*a grant is sent whose token's `grants` is empty*, or *no `grant`
+is sent and `renew` answers `403`*), and §4.10(h): *"at the dialing end, the source is the session"*.
+
+## SA-PY-158 — core `-M` M3: descent is a MAY, and two validators that descend disagree on `valid`
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Found building `-M` M3 (go's G-09d2-3).
+
+**The text.** `ENTITY-NATIVE-TYPE-SYSTEM` §7.3: *"Implementations MAY recursively validate nested objects against their
+declared types."* Core §3.10: a structural violation is *"a member not of its declared type"*; *"Two validators agree
+on `valid`."* §5.5.2: a type extending a primitive is *"validated as the primitive type"*. §2.8: a named type is a
+record.
+
+**Why it matters.** VIOLATION-FIELD-1 asserts descent; §7.3 makes it optional, so a peer that does not descend is
+conformant and the row cannot be an assertion. And among peers that do, **`valid` — the one compared value — splits**:
+
+| input | py (`7ad9773`) | go (`791112cd`, per go `-09-d` §4) |
+|---|---|---|
+| a member whose `type_ref` names no type on the validating peer | `valid: false` (§6.1; EXTENSION-TYPE §1.5 inv. 3–4) | no fault |
+| a member typed by a type that extends a primitive | validated as the primitive (§5.5.2) | not descended |
+| a member typed by a named type with no fields (`system/deletion-marker`) | must be a map (§2.8) | not descended |
+
+Also unplaced: `field` when the failure is no member's (the type does not resolve, `data` is not a map: py reports
+`type`, `data`, `extends`), and §6.4 narrowing violations, which put the definition's field name in `field` and carry
+`constraint` on a `structural` kind, at py and at go, which M3's last sentence appears to forbid.
+
+**What we do meanwhile.** py descends records (through `extends`), `array_of`, `map_of` (keys and values) and
+`union_of`, bounded by value depth (64), cycle-safe, and reports the top-level member. A `type_param` and an over-deep
+value go to `unevaluated_fields`, not `valid`.
+
+**Proposed edit.** §7.3: *MUST* for a member whose declared type resolves, with one sentence each for an unresolvable
+`type_ref` (py proposes `valid: false`), a primitive-extending type (§5.5.2's reading), and `field` when no member
+failed (`data`).
+
+## SA-PY-157 — core `-L` L1: §4.7 step 1a, the order PARAMS-FMT-2 tests, and which formats a peer "runs"
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Found building `-L` L1.
+
+**The text.** `-L` amends §5.2 member types. §4.7 step 1a answers `400 invalid_request` for *"a member that does not
+have its declared type"* and calls itself *"§5.2's first step, here too"*. PARAMS-FMT-2's input is a non-text `uri`.
+
+**Why it matters.** (a) Whether a connect EXECUTE's `params` under an unrun format is L1's code is not said; py applies
+it (one rule for every EXECUTE). (b) py types `uri` and `operation` in its serve loop before member types, so a
+non-text `uri` is `invalid_request` in either order and PARAMS-FMT-2 cannot see an ordering defect here; a member judged
+after `params` can (`resource: {targets: 5}`, red under a format-first mutation at py). (c) *"A format the peer runs"*
+is py's static set at every format arm, not the `hash_formats` a session advertised.
+
+**What we do meanwhile.** L1 at both §5.2 and §4.7 step 1a; malformed wins over every member.
+
+**Proposed edit.** (a) §4.7 step 1a: *"a `params` under a format the peer does not run, `400
+unsupported_content_hash_format` (§5.2)"*. (b) Add PARAMS-FMT-3 with `resource.targets` mistyped. (c) One sentence:
+*runs* is the set the peer can compute, whatever it advertised.
+
+## SA-PY-156 — COMPUTE §4.2: a `store` that dispatches `system/tree:put` is both clauses of `created_by_evaluation`
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch, cc go). Found building G-09e-2.
+
+**The text.** 3.41 §4.2: `created_by_evaluation` holds for *"a value a `store` it ran wrote"*, and not for *"an entity
+a handler it dispatched wrote"*. SA-10: a `store` is dispatched as `system/tree:put`.
+
+**Why it matters.** Every `store` is both. py records neither the value a `store` wrote nor a construct it
+materialized at a dispatch crossing, so py is narrower than the text's first clause. Unobservable today (Tier 1 admits
+only compute types, and a frame without authority can put nothing), so no row separates the readings.
+
+**What we do meanwhile.** py records what a capture puts: the scope and its entity bindings, tagged with the frame kind.
+
+**Proposed edit.** §4.2: *"a value a `store` it ran wrote, though the write is dispatched (SA-10)"*.
+
+## SA-PY-155 — COMPUTE 3.41 CX-11 contradicts CX-8: the first body it must resolve is the tree-read lambda's own
+
+**Status:** open, **routed 2026-12-09** in py's `-09-b` (to arch and go). Answers go's G-09d2-1. **The one that matters.**
+
+**The text.** CX-11: `let s = literal(42) in let f = lambda() s in apply(fn: lookup/tree(P), args: {g: f})`; `P`
+holds `lambda(g) apply(fn: g, args: {})`; expected `42`. CX-8: `apply(fn: lookup/tree(P), args: {})`, `P` holding a
+lambda; expected *"`not_found`: the body does not resolve without authority"*. §4.8: *"Nothing that resolves another
+entity, reads, dispatches or writes succeeds."*
+
+**Why it matters.** go asked arch whether `f`'s **body** rides `f` into the frame without authority, as its bindings
+do, and recommended it does. **That is the second admission CX-11 needs, not the first.** Applying `lookup/tree(P)`'s
+closure resolves **P's lambda's body** (`apply(fn: g, args: {})`) by hash, in a frame without authority, and no frame
+put it: CX-8's refusal, on CX-8's own reason, before `f` is reached. So under 3.41 CX-11 is `not_found` at P's body.
+To reach `42` a frame without authority must resolve the sub-expressions of tree-read code, which turns CX-8's (and
+CX-3's, CX-6's, CX-12's) `not_found` into a body that runs and is refused later, and any general form of that rule
+also admits CX-10's `H`. go's row asserts only the substring *"closure body"*, which both bodies match.
+
+**What we do meanwhile.** py answers `compute/error{not_found}` at P's body, pinned by
+`test_cx_11_held_for_arch_ruling_py_refuses_at_the_tree_read_lambdas_own_body` (which hash is refused, and that `f`'s
+body is never looked up).
+
+**Proposed edit.** CX-11's expected becomes `not_found` (the text as written, and CX-8's reason), and §2's sentence
+*"a closure handed to code without authority still runs"* is qualified: *"its bindings resolve; code without authority
+can apply it only if that code's own structure resolves, which tree-read code's does not"*. Whether `f`'s body rides
+(go's G-09d2-1) then decides no row; py has no objection to either answer.
+
 ## SA-PY-154 — §6.2's path check at `revoke` and `configure`: is the peer's own act "a null caller capability"?
 
 **Status:** open, **routed 2026-12-09** in py's `-09-a` §3 item 1 (to go and arch). Found answering go's G-09b-6 (`e20493eb`, `HandlerContext.CheckActPath`).

@@ -1615,6 +1615,11 @@ def type_system_handler() -> Entity:
                 # manifest instead would let a caller who can rebind the
                 # manifest path widen what a grant entry may carry.
                 "constraint_keys": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
+                # `-J` J1, folded at core 0.8.4.13 (§3.7): the hash bound at
+                # `expression_path` when `register` ran, and the only
+                # expression dispatch runs (§6.1). Stored since `-J` was built,
+                # published since its fold.
+                "expression": {"type_ref": "system/hash", "optional": True},
             },
         },
     )

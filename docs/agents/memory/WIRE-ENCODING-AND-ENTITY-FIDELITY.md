@@ -210,6 +210,9 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
   drifted is the one no cohort probe drives**: vectors are compared as bytes by whoever consumes
   them, the peer's decoder is reachable only over the wire, and nothing had ever compared the
   two to each other. That comparison is now a test and it is three lines.
+  **Bit a second time, 2026-12-09, at the READER** (a two-byte peer-id reader under an invented
+  `uint8` bound; `06fbdeb`). Now a check: `tests/unit/test_one_varint_derivation.py` keeps 7-bit
+  group arithmetic in the codec and the emitter only, and the peer-id encoder is `encode_leb128`.
   **The general rule: wherever this repo encodes a wire value twice — once to emit a vector and
   once to speak the protocol — pin the two against each other over the whole input domain.**
   The emitter is written from the spec text and the peer is written from the surrounding code,

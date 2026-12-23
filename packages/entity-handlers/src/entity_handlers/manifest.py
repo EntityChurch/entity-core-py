@@ -187,17 +187,22 @@ CONTINUATION_HANDLER_MANIFEST = build_handler_manifest(
             "input_type": "primitive/any",
             "output_type": "system/continuation/install-result",
         },
+        # §3.1 names each `*-request` input type (§2.5, §2.6).
         "advance": {
-            "input_type": "primitive/any",
+            "input_type": "system/continuation/advance-request",
             "output_type": "system/continuation/advance-result",
         },
+        # CONTINUATION §3.1 declares no `output_type` for `resume`: §3.7
+        # answers with the resumed dispatch's own response, whose type is the
+        # suspended operation's.
         "resume": {
-            "input_type": "primitive/any",
-            "output_type": "system/continuation/advance-result",
+            "input_type": "system/continuation/resume-request",
         },
+        # Nor for `abandon`: §3.8 answers `{abandoned, path}`, carried as
+        # `primitive/any`. `system/continuation/abandon-result` was declared
+        # here and is defined by no specification.
         "abandon": {
-            "input_type": "primitive/any",
-            "output_type": "system/continuation/abandon-result",
+            "input_type": "system/continuation/abandon-request",
         },
     },
 )

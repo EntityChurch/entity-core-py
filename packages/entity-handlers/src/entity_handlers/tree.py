@@ -33,6 +33,7 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.utils.ecf import (
+    ZERO_HASH,
     Hash,
     UnsupportedContentHashFormatError,
     hash_to_display,
@@ -42,6 +43,7 @@ from entity_core.utils.ecf import (
 from entity_core.utils.path import validate_path_chars
 from entity_handlers._common import at_a_callers_request as _at_a_callers_request
 from entity_handlers._common import caller_authority_refusal as _caller_authority_refusal
+from entity_handlers._common import hash_result as _hash_result
 from entity_handlers._common import incomplete_walk_response as _incomplete_walk_response
 from entity_handlers._common import (
     refuse_an_emptied_resource as _refuse_an_emptied_resource,
@@ -366,13 +368,7 @@ async def _handle_get(
     # `{"content_hash": …}` and rust the bstr (go `-01-b`, R28-a). Our own
     # HTTP leaf route (`_handle_tree_entity`) already served the bstr.
     if mode == "hash":
-        return {
-            "status": 200,
-            "result": {
-                "type": "system/hash",
-                "data": bytes(content_hash),
-            },
-        }
+        return {"status": 200, "result": _hash_result(content_hash)}
 
     # Mode "entity" = return full entity
     entity = ctx.emit_pathway.content_store.get(content_hash)
@@ -846,13 +842,12 @@ async def _handle_put(
         )
         if removal.status == 207:
             return _cascade_halt_response(removal)
-        return {
-            "status": 200,
-            "result": {
-                "type": "system/tree/put-result",
-                "data": {"path": request_path, "removed": True},
-            },
-        }
+        # post-0.8.4 `-M` M4 (§6.3 *`put`'s result*): the hash bound at the
+        # path after the `put`, which after a removal is `ZERO_HASH` (§1.2) —
+        # the value a following CAS-create names in `expected_hash` (§3.9).
+        # This answered `system/tree/put-result {path, removed: true}`, a type
+        # no document defines (go G-09e-5, PUT-RESULT-2).
+        return {"status": 200, "result": _hash_result(ZERO_HASH)}
 
     # Store the entity admitted above. `entity` is non-None on this branch —
     # the removal arm returned, and admission either produced it or returned
@@ -939,13 +934,13 @@ async def _handle_put(
         _put_carried_included(params, ctx),
     )
 
-    return {
-        "status": 200,
-        "result": {
-            "type": "system/tree/put-result",
-            "data": {"path": request_path, "hash": emit_result.hash, "uri": full_uri},
-        },
-    }
+    # post-0.8.4 `-M` M4 (§6.3 *`put`'s result* `[MUST]`): a `system/hash`
+    # whose `data` is the hash now bound — the written entity's
+    # `content_hash`, byte string, never a map that carries it — so it is the
+    # `expected_hash` a following CAS-replace names (§3.9). This answered
+    # `system/tree/put-result {path, hash, uri}`, a map under a type no
+    # document defines (go G-09e-5, PUT-RESULT-1).
+    return {"status": 200, "result": _hash_result(emit_result.hash)}
 
 
 def _put_carried_included(params: dict[str, Any], ctx: HandlerContext) -> Any:

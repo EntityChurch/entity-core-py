@@ -79,6 +79,17 @@ def ok_response(
     return {"status": status, "result": {"type": result_type, "data": data}}
 
 
+def hash_result(bound: bytes) -> dict[str, Any]:
+    """A hash answered as a result: a ``system/hash`` entity whose ``data`` IS the hash.
+
+    The byte string itself (``ENTITY-NATIVE-TYPE-SYSTEM`` §4.5), never a map
+    that carries it — the shape §6.3 gives `get` ``mode: "hash"`` and, since
+    post-0.8.4 `-M` M4, every successful `put`. One builder, so the two results
+    cannot drift into two spellings of one value.
+    """
+    return {"type": "system/hash", "data": bytes(bound)}
+
+
 def params_data(params: Any) -> dict[str, Any]:
     """Extract the operation's data dict from EXECUTE params.
 

@@ -853,19 +853,33 @@ class TestP2TheMintSideGate:
             [_grant(peers=_scope([FOREIGN], exclude=[sha256_form_of_an_ed25519_key]))],
         ) == "unsupported_key_type"
 
-    def test_peer123_does_not_decode_so_it_is_invalid_request(self):
-        """⚠ **This row asserted ``unsupported_key_type`` for ``"peer123"``**
-        (in both positions), which is the defect arch ``-08-r`` §3 names: it
-        does not decode as a peer-id (§7.4), so it is not *"a peer-id in a
-        form §1.5 does not admit"* — rule 1's *"any other defect"*."""
+    def test_a_truncated_varint_does_not_decode_so_it_is_invalid_request(self):
+        """⚠ **This row asserted ``unsupported_key_type`` for a value that does
+        not decode** (in both positions), which is the defect arch ``-08-r`` §3
+        names: it is not *"a peer-id in a form §1.5 does not admit"*, it is
+        rule 1's *"any other defect"*. Its input was ``"peer123"``, which a
+        two-byte varint reader refused and §7.3 decodes (the next row); a
+        continuation bit with nothing after it is malformed under §7.3."""
+        import base58
+
         from entity_core.crypto.identity import decode_peer_id
 
+        truncated = base58.b58encode(bytes([0xFE])).decode("ascii")
         with pytest.raises(ValueError):
-            decode_peer_id("peer123")
-        assert self._code([_grant(peers=_scope(["peer123"]))]) == "invalid_request"
+            decode_peer_id(truncated)
+        assert self._code([_grant(peers=_scope([truncated]))]) == "invalid_request"
         assert self._code(
-            [_grant(peers=_scope([FOREIGN], exclude=["peer123"]))],
+            [_grant(peers=_scope([FOREIGN], exclude=[truncated]))],
         ) == "invalid_request"
+
+    def test_peer123_decodes_in_a_form_1_5_does_not_admit(self):
+        """``"peer123"`` is the bytes ``01 A6 57 5E AB 14``: Ed25519, a minimal
+        two-byte ``hash_type`` (11174) and a three-byte digest. §7.3 decodes
+        it, and §1.5 admits no such form: ``unsupported_key_type``."""
+        from entity_core.crypto.identity import decode_peer_id
+
+        assert decode_peer_id("peer123") == (0x01, 11174, bytes([0x5E, 0xAB, 0x14]))
+        assert self._code([_grant(peers=_scope(["peer123"]))]) == "unsupported_key_type"
 
     @pytest.mark.parametrize("value", [
         "0OIl-not-base58",   # outside the Base58 alphabet

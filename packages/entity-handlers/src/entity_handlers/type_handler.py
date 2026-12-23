@@ -6,13 +6,14 @@ in T4 alongside this module).
 
 Phase 1 — structural validation. Resolve the type definition (Strategy
 1 path-convention lookup per §1.5: ``system/type/{name}``), then
-check required-field presence and (where the field-spec has a
-``type_ref`` to a primitive) check the value's shape. The
-structural-validation surface is intentionally modest — the goal is
-"a Level-2 conformant implementation of the spec's structural pass,"
-not a full inferential type-checker. The deeper structural surfaces
-(generic resolution, union matching, recursive type_ref walks) are
-NATIVE-TYPE-SYSTEM §7 concerns that compose on top of this op.
+check required-field presence and that each member is of its declared
+type — NATIVE-TYPE-SYSTEM §7.3's ``validate_value``: a primitive (or a
+type extending one, §5.5.2) by its value, a record type by descending
+into it, ``array_of`` / ``map_of`` element by element, ``union_of`` by
+matching a variant (§7.3.1). A failure inside a member is reported under
+that top-level member's name (core §3.10, core -M M3). Generic
+resolution (§6.6) is not built: a ``type_param`` member is reported in
+``unevaluated_fields`` rather than judged.
 
 Phase 2 — constraint dispatch. For each field-spec whose
 ``constraints`` array is non-empty, the type handler dispatches each
@@ -32,9 +33,11 @@ field-specs on key collision.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from entity_core.conformance.strict import MAX_RECEIVE_NESTING_DEPTH
 from entity_core.types.registry import get_type_entity
 from entity_handlers._common import error_response as _error
 from entity_handlers.type_analysis import (
@@ -493,9 +496,11 @@ async def _op_validate(
 
     violations: list[_Violation] = []
 
-    # Phase 1: structural validation. Required fields present + the
-    # subset of shape checks this Level-2 surface owns.
-    violations.extend(_structural_check(entity_data, fields))
+    # Phase 1: structural validation. Required fields present, and every
+    # member of its declared type, descending into it (core §3.10, -M M3).
+    structural, unchecked = _structural_check(entity_data, fields, ctx)
+    violations.extend(structural)
+    unevaluated.update(f"fields.{name}" for name in unchecked)
 
     # Phase 2: constraint dispatch — only run when structural is clean
     # per §2.3. The spec permits early termination *or* comprehensive
@@ -621,76 +626,270 @@ def _effective_fields(
 # ---------------------------------------------------------------------------
 
 
+#: NATIVE-TYPE-SYSTEM §3.1 — the eight primitives. A type whose ``extends``
+#: chain reaches one of these is an extended (§5.5.2) or structured (§5.5.3)
+#: primitive and is *"validated as the primitive type"*, never as a record —
+#: ``system/hash`` declares ``fields`` and is still a byte string.
+_PRIMITIVES = frozenset({
+    "primitive/string",
+    "primitive/bytes",
+    "primitive/uint",
+    "primitive/int",
+    "primitive/float",
+    "primitive/bool",
+    "primitive/null",
+    "primitive/any",
+})
+
+#: The descent's bound, counted in nesting levels of the VALUE (a record's
+#: members, an array's elements and a map's values are one level below it),
+#: never in type references: a value is finite, so a self-referential record
+#: type is walked exactly as deep as the value goes and no further. Set to the
+#: §4.10(d) receive bound, which a member of a received entity's `data` sits
+#: several levels inside, so it binds only on a locally built value — and a
+#: member it cuts off is reported in ``unevaluated_fields``, never judged.
+_MAX_VALUE_DEPTH = MAX_RECEIVE_NESTING_DEPTH
+
+
+class _Unchecked:
+    """A member this validator could not judge — see :class:`_Descent`."""
+
+    __slots__ = ()
+
+
+#: The walk's third answer beside ``None`` (conforms) and a reason (does not).
+_UNCHECKED = _Unchecked()
+
+_Verdict = str | _Unchecked | None
+
+
+@dataclass
+class _Shape:
+    """What a ``type_ref`` names, as far as a value's shape is concerned.
+
+    Exactly one of the three is set: the primitive the value is validated as,
+    the record's effective fields, or why the name does not resolve.
+    """
+
+    primitive: str | None = None
+    fields: dict[str, dict[str, Any]] | None = None
+    unresolved: str | None = None
+
+
+class _Descent:
+    """NATIVE-TYPE-SYSTEM §7.3 ``validate_value``, descending (core -M M3).
+
+    Answers, for one value against one field-spec, ``None`` (of its declared
+    type), a reason (not), or :data:`_UNCHECKED` (not judged here).
+
+    **A definition the walk cannot resolve fails the member CLOSED** — a
+    ``type_ref`` naming no type, a broken or cyclic ``extends`` chain under it,
+    a field-spec with none of §4.2's five primary members or a ``union_of``
+    with no variants. NATIVE-TYPE-SYSTEM §6.1 makes an unresolvable name an
+    error and §6.2 a cycle one; EXTENSION-TYPE §1.5 invariant 3: *"A cycle in
+    the `extends` graph fails type resolution closed"*; and this op already
+    answers ``valid: false`` when the top-level type, or its own ``extends``
+    chain, does not resolve. A member whose declared type cannot be resolved
+    was not shown to be of it.
+
+    **Only this validator's own gaps are :data:`_UNCHECKED`** — reported in
+    ``unevaluated_fields`` (*"fields the validator could not interpret"*,
+    core §3.10) with ``valid`` unmoved: a ``type_param``, because §6.6's
+    ``resolve_generic`` is not built here, and a value nested past
+    :data:`_MAX_VALUE_DEPTH`. Neither is a defect in the entity or its type.
+    """
+
+    def __init__(self, ctx: HandlerContext) -> None:
+        self._ctx = ctx
+        self._shapes: dict[str, _Shape] = {}
+
+    # -- type_ref resolution (§1.5 Strategy 1, §5.5, §6.1) ---------------
+
+    def shape(self, name: str) -> _Shape:
+        if name in _PRIMITIVES:
+            return _Shape(primitive=name)
+        cached = self._shapes.get(name)
+        if cached is None:
+            cached = self._shapes[name] = self._resolve_shape(name)
+        return cached
+
+    def _resolve_shape(self, name: str) -> _Shape:
+        type_def = _resolve_type(name, self._ctx)
+        if type_def is None:
+            return _Shape(unresolved=f"type definition not found: system/type/{name}")
+        # §5.5.2 / §5.5.3: an extends chain reaching a primitive makes this
+        # type that primitive, whatever `fields` it declares. §6.2: the chain
+        # is walked with a visited set, and a cycle fails closed.
+        visited = {name}
+        cursor = type_def
+        while True:
+            parent = cursor.get("extends")
+            if not isinstance(parent, str) or not parent:
+                break
+            if parent in _PRIMITIVES:
+                return _Shape(primitive=parent)
+            if parent in visited:
+                return _Shape(unresolved=f"extends cycle detected at {parent}")
+            visited.add(parent)
+            nxt = _resolve_type(parent, self._ctx)
+            if nxt is None:
+                return _Shape(
+                    unresolved=f"extends parent not resolvable: system/type/{parent}"
+                )
+            cursor = nxt
+        fields, _unevaluated, error = _effective_fields(type_def, self._ctx)
+        if error is not None:
+            return _Shape(unresolved=error)
+        # §2.8: a named type that is not a primitive is a "bare value record"
+        # — a map — even when it declares no fields.
+        return _Shape(fields=fields)
+
+    # -- §7.3 validate_value --------------------------------------------
+
+    def value(self, value: Any, spec: Any, depth: int) -> _Verdict:
+        if depth > _MAX_VALUE_DEPTH:
+            return _UNCHECKED
+        if not isinstance(spec, dict):
+            return "field-spec is not a map"
+
+        if "array_of" in spec:
+            if not isinstance(value, list):
+                return "expected array (field has array_of)"
+            return _first(
+                (f"element {i}", self.value(el, spec["array_of"], depth + 1))
+                for i, el in enumerate(value)
+            )
+
+        if "map_of" in spec:
+            if not isinstance(value, dict):
+                return "expected map (field has map_of)"
+            key_spec = {"type_ref": spec.get("key_type", "primitive/string")}
+            return _first(
+                pair
+                for k, v in value.items()
+                for pair in (
+                    (f"key {k!r}", self.value(k, key_spec, depth + 1)),
+                    (f"value at {k!r}", self.value(v, spec["map_of"], depth + 1)),
+                )
+            )
+
+        if "union_of" in spec:
+            return self._union(value, spec["union_of"], depth)
+
+        if "type_ref" in spec:
+            ref = spec["type_ref"]
+            if not isinstance(ref, str):
+                return "type_ref is not a type name"
+            shape = self.shape(ref)
+            if shape.primitive is not None:
+                return _primitive_check(shape.primitive, value)
+            if shape.fields is None:
+                return f"declared type {ref} does not resolve ({shape.unresolved})"
+            if not isinstance(value, dict):
+                return f"declared {ref}, a record type, and the value is not a map"
+            return self.members(value, shape.fields, depth + 1)
+
+        if "type_param" in spec:
+            # §7.3 makes a `type_param` reaching validation an error, because
+            # §6.6's `resolve_generic` has substituted every bound one first.
+            # That substitution is not built here, so the gap is ours.
+            return _UNCHECKED
+
+        # §4.2: *"Implementations MUST reject field-specs that contain zero"*
+        # of the five primary members.
+        return "field-spec declares none of type_ref, array_of, map_of, union_of, type_param"
+
+    def _union(self, value: Any, variants: Any, depth: int) -> _Verdict:
+        """§7.3.1: the value is of the union's type when it is of ANY
+        variant's. Undecided — no variant matched and one could not be
+        judged — is :data:`_UNCHECKED`, not a failure."""
+        if not isinstance(variants, list) or not variants:
+            return "union_of declares no variants"
+        undecided = False
+        for variant in variants:
+            verdict = self.value(value, variant, depth)
+            if verdict is None:
+                return None
+            if isinstance(verdict, _Unchecked):
+                undecided = True
+        if undecided:
+            return _UNCHECKED
+        return "matches no variant of union_of"
+
+    def members(
+        self,
+        data: dict[str, Any],
+        fields: dict[str, dict[str, Any]],
+        depth: int,
+    ) -> _Verdict:
+        """A record's members: §7.2's presence rule, then each by its spec."""
+        return _first(
+            (f"member {name}", self.member(data, name, fields[name], depth))
+            for name in fields
+        )
+
+    def member(
+        self,
+        data: dict[str, Any],
+        name: str,
+        spec: dict[str, Any],
+        depth: int,
+    ) -> _Verdict:
+        optional = spec.get("optional") is True
+        if name not in data:
+            # §7.2: an absent member with a `default` is valid; one without
+            # is valid only when `optional`.
+            if optional or "default" in spec:
+                return None
+            return "required field is missing"
+        value = data[name]
+        # An optional array/map member holding null is accepted, as it was
+        # before the descent (§2.4 makes null distinct from absent; not
+        # moved here, because M3 does not ask it to be).
+        if value is None and optional and ("array_of" in spec or "map_of" in spec):
+            return None
+        return self.value(value, spec, depth)
+
+
+def _first(verdicts: Iterable[tuple[str, _Verdict]]) -> _Verdict:
+    """The first failure, prefixed with where it is; else unchecked if any
+    part was; else ``None``. Which nested failure is named, and how, is the
+    ``reason``'s business — *"for a person and never compared"* (core §3.10)."""
+    undecided = False
+    for where, verdict in verdicts:
+        if isinstance(verdict, _Unchecked):
+            undecided = True
+        elif verdict is not None:
+            return f"{where}: {verdict}"
+    return _UNCHECKED if undecided else None
+
+
 def _structural_check(
     entity_data: dict[str, Any],
     fields: dict[str, dict[str, Any]],
-) -> list[_Violation]:
-    """Required-field presence + the local shape checks this op owns.
+    ctx: HandlerContext,
+) -> tuple[list[_Violation], list[str]]:
+    """Required-field presence, and every member of its declared type.
 
-    Per §2.4: absent fields skip constraints; absent required fields
-    are a structural violation. Present-but-wrong-shape (e.g. an
-    ``array_of`` field carrying a non-list) is also structural.
+    Returns ``(violations, unchecked)`` — ``unchecked`` names the top-level
+    members the walk could not judge (:class:`_Descent`).
 
-    Anything beyond this surface — primitive type narrowing, generic
-    resolution, union matching — is NATIVE-TYPE-SYSTEM §7 territory
-    that composes on top of this op. We do the shape checks that
-    don't require resolving sub-types so this op is useful on its
-    own; deeper checks are out of scope for v1.1 §12.1.
+    **`field` is the TOP-LEVEL member** (core §3.10 as -M M3 states it):
+    *"`field` names the member of the entity's `data` whose check failed —
+    for a failure inside a member, that member."* A nested defect makes its
+    top-level member not of its declared type, so one violation per failing
+    member, never a dotted path — a `map_of` key may itself contain a `.`.
     """
+    descent = _Descent(ctx)
     out: list[_Violation] = []
-    for fname, fspec in fields.items():
-        optional = fspec.get("optional") is True
-        if fname not in entity_data:
-            if not optional:
-                out.append(
-                    _Violation(
-                        field=fname,
-                        kind="structural",
-                        reason="required field is missing",
-                    )
-                )
-            continue
-
-        value = entity_data[fname]
-
-        # array_of must carry a list (or null when optional).
-        if "array_of" in fspec:
-            if value is None and optional:
-                continue
-            if not isinstance(value, list):
-                out.append(
-                    _Violation(
-                        field=fname,
-                        kind="structural",
-                        reason="expected array (field has array_of)",
-                    )
-                )
-                continue
-
-        # map_of must carry a dict.
-        if "map_of" in fspec:
-            if value is None and optional:
-                continue
-            if not isinstance(value, dict):
-                out.append(
-                    _Violation(
-                        field=fname,
-                        kind="structural",
-                        reason="expected map (field has map_of)",
-                    )
-                )
-                continue
-
-        # Primitive type_ref — narrow check.
-        type_ref = fspec.get("type_ref")
-        if isinstance(type_ref, str) and type_ref.startswith("primitive/"):
-            err = _primitive_check(type_ref, value)
-            if err is not None:
-                out.append(
-                    _Violation(field=fname, kind="structural", reason=err)
-                )
-
-    return out
+    unchecked: list[str] = []
+    for fname in fields:
+        verdict = descent.member(entity_data, fname, fields[fname], 0)
+        if isinstance(verdict, _Unchecked):
+            unchecked.append(fname)
+        elif verdict is not None:
+            out.append(_Violation(field=fname, kind="structural", reason=verdict))
+    return out, unchecked
 
 
 def _primitive_check(type_ref: str, value: Any) -> str | None:
@@ -729,7 +928,7 @@ def _primitive_check(type_ref: str, value: Any) -> str | None:
         return (
             None if isinstance(value, (int, float)) else "expected float"
         )
-    return None  # non-primitive type_refs are out of v1.1 §12.1 scope
+    return None  # :class:`_Descent` passes only the eight, each handled above
 
 
 # ---------------------------------------------------------------------------

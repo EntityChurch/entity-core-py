@@ -503,13 +503,9 @@ class Connection:
             )
         # §3a / DRAFT 6: **the name of the envelope we are about to send**,
         # kept beside the Future because the caller's test is *"`request` equals
-        # that name"*. Computed from the wire form — `to_dict()` — so it is a
-        # name over the bytes that actually cross, and by the same function the
-        # responder uses, because a caller-side name that drifts from the
-        # responder's reads as every response being forged.
-        self._pending[request_id] = PendingCall(
-            future, request_name(wire_envelope.to_dict()),
-        )
+        # that name"* — and, for `-M` M2, the `audience` the response is
+        # verified under, read off the same envelope (`PendingCall.sent`).
+        self._pending[request_id] = PendingCall.sent(future, wire_envelope)
 
         try:
             # Per-connection write serialization so frame bytes from

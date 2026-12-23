@@ -49,7 +49,6 @@ from entity_core.handlers.context import (
     capability_absent,
 )
 from entity_core.protocol.first_frame import build_responder_first_frame
-from entity_core.protocol.request_name import request_name
 from entity_core.protocol.session_transport import (
     SessionStream,
     SessionTransportError,
@@ -209,7 +208,7 @@ from entity_core.protocol.framing import (
 from entity_core.protocol.messages import (
     Execute,
     ExecuteResponse,
-    execute_root_decode_defect,
+    execute_member_types_refusal,
     readable_request_id,
 )
 from entity_core.storage.content_store import NotifyingContentStore
@@ -1145,8 +1144,8 @@ class ReentryChannel:
             raise RuntimeError(
                 f"duplicate reentry request_id {request_id!r} on this connection"
             )
-        self.conn_state.pending_reentry[request_id] = PendingCall(
-            future, request_name(envelope.to_dict()),
+        self.conn_state.pending_reentry[request_id] = PendingCall.sent(
+            future, envelope,
         )
         try:
             async with self.conn_state.get_write_lock():
@@ -3125,7 +3124,7 @@ class Peer:
         # its request; anything else is §4.11's uncorrelated refusal.
         await self._send_locked(
             writer, conn_state, Envelope(root=response.to_entity()),
-            request_hash=envelope.name if is_execute else None,
+            request=envelope if is_execute else None,
         )
 
     def _is_remote_uri(self, uri: str) -> bool:
@@ -4799,7 +4798,7 @@ class Peer:
                                     ),
                                     code="invalid_request",
                                 ).to_entity()),
-                                request_hash=envelope.name,
+                                request=envelope,
                             )
                             continue
 
@@ -5089,7 +5088,7 @@ class Peer:
                             await self._send_locked(
                                 writer, conn_state,
                                 Envelope(root=response.to_entity()),
-                                request_hash=envelope.name,
+                                request=envelope,
                             )
                         except Exception as send_err:
                             logger.info(
@@ -5364,11 +5363,11 @@ class Peer:
                 return
             # G2: a non-text `request_id` is answered with `""`.
             request_id = readable_request_id(root.get("data"))
-            # §3a / DRAFT 6: **the envelope's name**, set at admission and
-            # nowhere else. Not the root's hash — F117's reading, withdrawn —
-            # because a name that does not cover `included` lets a broken copy
-            # of this request collect a refusal under its name (F120).
-            request_hash = envelope.name
+            # §3a / DRAFT 6: the refusal names **the envelope** (its `name`,
+            # set at admission and nowhere else, read by `_send_locked`). Not
+            # the root's hash — F117's reading, withdrawn — because a name
+            # that does not cover `included` lets a broken copy of this
+            # request collect a refusal under its name (F120).
             from entity_core.storage.errors import StorageError
 
             if isinstance(exc, StorageError):
@@ -5387,7 +5386,7 @@ class Peer:
                 )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
         except Exception:
             logger.debug(
@@ -5503,7 +5502,7 @@ class Peer:
         #
         # Every refusal reaching this seam is by definition short of that — it
         # is raised *by* the admission boundary — so there is no name to carry
-        # and the `request_hash` argument is omitted rather than computed.
+        # and the `request` argument is omitted rather than computed.
         #
         # ⛔ **F114 then F117 both named these refusals, and DRAFT 6 unnames
         # them.** F114 gave a decoded-but-unhashable root its `request_id`;
@@ -5558,7 +5557,7 @@ class Peer:
         conn_state: PeerConnectionState,
         envelope: Envelope,
         *,
-        request_hash: bytes | None = None,
+        request: Envelope | None = None,
     ) -> None:
         """Serialized outbound write helper (V7 v7.48 §4.8, A.2) — **and §3a**.
 
@@ -5586,29 +5585,54 @@ class Peer:
         added tomorrow is signed because it writes here, not because its
         author read §3a.
 
-        ``request_hash`` is the content hash of the EXECUTE being answered,
-        **as received** (F112). ``None`` is the two cases §3a allows — §4.11's
-        uncorrelated refusal and F114's id-only refusal — and is never *"the
-        caller did not thread it through"*: an unanswerable frame is the only
-        thing that reaches here without one, and the signature is produced
-        either way.
+        ``request`` is the envelope being answered, **as received**: its
+        :attr:`Envelope.name` (set at admission and nowhere else, F112) is the
+        `request` the response carries. ``None`` is §4.11's uncorrelated
+        refusal, a frame with nothing to answer, and is never *"the caller did
+        not thread it through"*; the signature is produced either way.
+
+        .. rubric:: `-M` M2 is applied here too, for the same reason
+
+        > *"A response whose responder is not the session's peer carries the
+        > responder's `system/peer` in `included` `[MUST]` — when the
+        > request's `author` is not the session's peer, or `deliver_to` is
+        > present. The responder decides this from its own state."* (§3.3)
+
+        The request and the session are both in hand here and nowhere else
+        that every response passes, so a refusal path added tomorrow carries
+        the identity because it writes here, as it is signed because it
+        writes here.
         """
         if (
             isinstance(envelope.root, dict)
             and envelope.root.get("type") == ExecuteResponse.TYPE
         ):
-            from entity_core.protocol.signed_response import sign_response_envelope
+            from entity_core.protocol.auth import create_identity_entity
+            from entity_core.protocol.signed_response import (
+                responder_identity_travels,
+                sign_response_envelope,
+            )
 
+            session = conn_state.session
+            responder_identity = (
+                create_identity_entity(self.keypair).to_dict(include_hash=True)
+                if responder_identity_travels(
+                    request,
+                    session.remote_identity_hash if session is not None else None,
+                )
+                else None
+            )
             # §4.5a item 1: framing follows the CONNECTION's format, never the
             # home. Before `authenticate` negotiates it this is the floor
             # default, which is item 1b's format for a pre-establishment
-            # refusal.
+            # refusal. The identity is item 1a's: pinned to the floor.
             envelope = sign_response_envelope(
                 self.keypair,
                 self._get_local_identity_hash(),
                 envelope,
-                request_hash,
+                request.name if request is not None else None,
                 algorithm=conn_state.connect.active_hash_format,
+                responder_identity=responder_identity,
             )
         async with conn_state.get_write_lock():
             await send_envelope(writer, envelope)
@@ -5674,8 +5698,8 @@ class Peer:
         # hashed under ECFv1-SHA-256 (§4.5a item 1b) even when the response is
         # authored under another format"* — which holds here by construction,
         # because the value is the one the wire carried and the admission
-        # boundary validated, not a local re-encode under the active format.
-        request_hash = envelope.name
+        # boundary validated (`envelope.name`), not a local re-encode under
+        # the active format. Every response below passes `request=envelope`.
         # Per §3.4, params is entity-shaped on the wire. We keep it
         # entity-shaped for handlers — connect authenticate needs the
         # envelope (including content_hash) for signature verification,
@@ -5736,19 +5760,23 @@ class Peer:
         # steps, and only the order tells them apart. Both of go's rows
         # drive exactly that pair.
         # ------------------------------------------------------------------
-        connect_member_defect = execute_root_decode_defect(data)
-        if connect_member_defect is not None:
+        # Core `-L` L1: a `params` under a format this peer does not run is
+        # member types' last test, `400 unsupported_content_hash_format`,
+        # reached only once every member typed (malformed wins).
+        connect_member_refusal = execute_member_types_refusal(data)
+        if connect_member_refusal is not None:
+            member_code, connect_member_defect = connect_member_refusal
             response = ExecuteResponse.bad_request(
                 request_id=readable_request_id(data),
                 message=(
                     f"{connect_member_defect} (§4.7 step 1a, §5.2's member "
                     f"types — judged before `501`, `409` and step 4)"
                 ),
-                code="invalid_request",
+                code=member_code,
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -5779,7 +5807,7 @@ class Peer:
                 message=f"Unimplemented connect operation: {operation}",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -5801,7 +5829,7 @@ class Peer:
                 code="connection_already_established",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -5815,7 +5843,7 @@ class Peer:
         if refusal is not None:
             await self._send_locked(
                 writer, conn_state, Envelope(root=refusal.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -5868,7 +5896,7 @@ class Peer:
                     await self._send_locked(
                         writer, conn_state,
                         Envelope(root=response.to_entity()),
-                        request_hash=request_hash,
+                        request=envelope,
                     )
                     return
 
@@ -6060,7 +6088,7 @@ class Peer:
                                     "recorded (§4.2)"
                                 ),
                             ).to_entity()),
-                            request_hash=request_hash,
+                            request=envelope,
                         )
                         return
 
@@ -6073,7 +6101,7 @@ class Peer:
                 )
 
                 await self._send_locked(writer, conn_state, response_envelope,
-                    request_hash=request_hash,
+                    request=envelope,
                 )
 
                 # Create session from connect state
@@ -6233,7 +6261,7 @@ class Peer:
                     result={"code": code, "message": str(e)},
                 )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
 
     async def establish_via_rendezvous(self, peer_id: str) -> Any:
@@ -6405,8 +6433,8 @@ class Peer:
         ping_envelope = Envelope(
             root=execute.to_entity(conn_state.connect.active_hash_format),
         )
-        conn_state.pending_reentry[request_id] = PendingCall(
-            future, request_name(ping_envelope.to_dict()),
+        conn_state.pending_reentry[request_id] = PendingCall.sent(
+            future, ping_envelope,
         )
         try:
             await self._send_locked(writer, conn_state, ping_envelope)
@@ -7234,7 +7262,7 @@ class Peer:
         conn_state: PeerConnectionState,
         writer: asyncio.StreamWriter,
         request_id: str,
-        request_hash: bytes | None = None,
+        request: Envelope | None = None,
     ) -> None:
         """S-6 — `connect:renew` on this established session `[MUST]`.
 
@@ -7292,7 +7320,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=request,
             )
             return
 
@@ -7319,7 +7347,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=request,
             )
             return
 
@@ -7338,7 +7366,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=request,
             )
             return
 
@@ -7400,7 +7428,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=request,
             )
             return
 
@@ -7431,13 +7459,13 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=request,
             )
             return
         await self._send_locked(
             writer, conn_state,
             Envelope(root=response.to_entity(), included=included),
-            request_hash=request_hash,
+            request=request,
         )
         logger.debug(
             "[connect] renew -> %s grant for %s",
@@ -8591,19 +8619,16 @@ class Peer:
         request_id = data.get("request_id", "")
         uri = data.get("uri", "")
         operation = data.get("operation", "")
-        # ⭐ **§3a — the hash every response from this function names.**
+        # ⭐ **§3a — every response from this function answers `envelope`**,
+        # and passes it as `request=envelope`: `_send_locked` reads its name
+        # and, for `-M` M2, its `author` and `deliver_to`.
         #
-        # **As received** (F112): the root decoded and the admission boundary
-        # validated its hash (§1.8 item 1, §5.2a), so this is the hash the
-        # author signed. §1.8's rule is not advice here — *"trust it: MUST NOT
-        # recompute"* — and a local re-encode under the connection's **active**
-        # format would answer a floor-authored request with a `request` naming
-        # bytes the author never signed.
-        #
-        # ⚠ **It is read ONCE, at the top, deliberately.** Twenty-four refusal
-        # and result paths leave this function, and a per-site read is a
-        # per-site chance to read it after something mutated `data`.
-        request_hash = envelope.name
+        # **As received** (F112): the name is `envelope.name`, set by the
+        # admission boundary over the envelope the author sent (§1.8 item 1,
+        # §5.2a) and never re-derived. §1.8's rule is not advice here — *"trust
+        # it: MUST NOT recompute"* — and a local re-encode under the
+        # connection's **active** format would answer a floor-authored request
+        # with a `request` naming bytes the author never signed.
         # Per §3.4, params is entity-shaped on the wire. Handlers use a
         # ``params.get("data", params)`` shim to extract the payload.
         params = data.get("params", {})
@@ -8645,20 +8670,33 @@ class Peer:
         # outstanding id* test** — and it is one rule instead of a judgement
         # about how far a frame decoded, which is a judgement three seats made
         # three ways.
-        decode_defect = execute_root_decode_defect(data)
-        if decode_defect is not None:
+        #
+        # ⭐ **Core `-L` L1: member types' last test** — a `params` whose
+        # `content_hash` is under a format this peer does not run is `400
+        # unsupported_content_hash_format`, carrying `request`, never `400
+        # invalid_request`: the peer cannot know whether it binds (§1.2). It
+        # is reached only by a request whose every member typed, so a
+        # mistyped `resource` or `bounds` beside it is still
+        # `invalid_request` (malformed wins, §5.2 *How deep member types
+        # goes*); a non-text `uri` never gets here (the serve loop's own
+        # member-types arm, above the address gate).
+        member_refusal = execute_member_types_refusal(data)
+        if member_refusal is not None:
+            member_code, decode_defect = member_refusal
             response = ExecuteResponse.bad_request(
                 request_id=readable_request_id(data),
                 message=(
                     f"the EXECUTE root does not decode: {decode_defect} "
                     f"(§4.11 pre-admission refusal; carried-request §3a, "
                     f"F114/F117)"
+                    if member_code == "invalid_request"
+                    else f"{decode_defect} (§5.2 member types; core `-L` L1)"
                 ),
-                code="invalid_request",
+                code=member_code,
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=envelope.name,
+                request=envelope,
             )
             return
 
@@ -8686,7 +8724,7 @@ class Peer:
                 code="invalid_path",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -8731,7 +8769,7 @@ class Peer:
                 code="invalid_request",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -8815,7 +8853,7 @@ class Peer:
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
             # **C-6, ruled: `audience` is required with `author` (§3.2), so
@@ -8834,7 +8872,7 @@ class Peer:
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
 
@@ -8867,7 +8905,7 @@ class Peer:
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
 
@@ -8896,7 +8934,7 @@ class Peer:
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
             # ⭐ **§4.7 STEP 3 — SESSION STATE, hoisted above step 4.**
@@ -8922,7 +8960,7 @@ class Peer:
                 )
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
 
@@ -8951,7 +8989,7 @@ class Peer:
                 await self._send_locked(
                     writer, conn_state,
                     Envelope(root=refusal.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
 
@@ -8982,12 +9020,12 @@ class Peer:
                 response = ExecuteResponse.success(request_id, pong)
                 await self._send_locked(
                     writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
             if operation == "renew":
                 await self._serve_connect_renew(
-                    conn_state, writer, request_id, request_hash,
+                    conn_state, writer, request_id, envelope,
                 )
                 return
             # ⛔ **The `401 invalid_nonce` arm for a second `authenticate`
@@ -9021,7 +9059,7 @@ class Peer:
                 code="connection_already_established",
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -9082,7 +9120,7 @@ class Peer:
                 code=TTL_EXHAUSTED_CODE,
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -9093,7 +9131,7 @@ class Peer:
                 code=BUDGET_EXHAUSTED_CODE,
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -9339,7 +9377,7 @@ class Peer:
                     request_id, msg, marker_hash,
                 )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -9448,7 +9486,7 @@ class Peer:
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -9536,7 +9574,7 @@ class Peer:
                     await self._send_locked(
                         writer, conn_state,
                         Envelope(root=response.to_entity()),
-                        request_hash=request_hash,
+                        request=envelope,
                     )
                     return
         # Steps 1-2: resolve handler (V7 §6.6) + handler-scope check (shared).
@@ -9581,7 +9619,7 @@ class Peer:
                     if isinstance(response.result.get("data"), dict):
                         response.result["data"]["code"] = resolved.code
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -9637,7 +9675,7 @@ class Peer:
                         request_id, msg, marker_hash,
                     )
                     await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                        request_hash=request_hash,
+                        request=envelope,
                     )
                     return
 
@@ -9712,7 +9750,7 @@ class Peer:
                 response.result["code"] = code
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -9740,7 +9778,7 @@ class Peer:
                     message="deliver_to requires deliver_token",
                 )
                 await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
 
@@ -9786,7 +9824,7 @@ class Peer:
                     message="deliver_token not found",
                 )
                 await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
 
@@ -9820,7 +9858,7 @@ class Peer:
                     request_id, msg, marker_hash,
                 )
                 await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                    request_hash=request_hash,
+                    request=envelope,
                 )
                 return
 
@@ -9882,7 +9920,7 @@ class Peer:
                 if isinstance(response.result.get("data"), dict):
                     response.result["data"]["code"] = refusal_code
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
         handler_grant, handler_grant_hash = authorized
@@ -9896,7 +9934,7 @@ class Peer:
                 request_id=request_id, message=no_body.message,
             )
             await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
             return
 
@@ -10009,7 +10047,7 @@ class Peer:
                 result=None,
             )
             await self._send_locked(writer, conn_state, Envelope(root=response_202.to_entity()),
-                request_hash=request_hash,
+                request=envelope,
             )
 
             # Launch async processing task
@@ -10092,7 +10130,7 @@ class Peer:
                 root=response.to_entity(),
                 included=wire_included_list,
             ),
-            request_hash=request_hash,
+            request=envelope,
         )
 
     async def _process_async_delivery(
@@ -11073,13 +11111,20 @@ class Peer:
                 code="unsupported_operation",
             )
 
-        # Check and decrement bounds
+        # Check and decrement bounds. The code is the wire ingress's for the
+        # same bounds (`_handle_execute`), so the in-process refusal is the
+        # same `(status, code)` pair — §3.3 dispatch-surface equivalence. It
+        # carried none, and `resume` forwards this refusal to a remote resumer.
         if bounds is not None:
             bounds = bounds.copy()  # Don't mutate caller's bounds
             if bounds.ttl_exhausted:
-                return ExecuteResult(status=400, error=TTL_EXHAUSTED_MESSAGE)
+                return ExecuteResult(
+                    status=400, error=TTL_EXHAUSTED_MESSAGE, code=TTL_EXHAUSTED_CODE,
+                )
             if bounds.budget_exhausted:
-                return ExecuteResult(status=400, error=BUDGET_EXHAUSTED_MESSAGE)
+                return ExecuteResult(
+                    status=400, error=BUDGET_EXHAUSTED_MESSAGE, code=BUDGET_EXHAUSTED_CODE,
+                )
             bounds.decrement_ttl()
 
         # Compute local peer identity hash for internal dispatch author tracking

@@ -19,6 +19,7 @@ Pinned behaviors:
 
 from __future__ import annotations
 
+import base58
 import pytest
 
 from entity_core.capability.token import CapabilityToken
@@ -962,7 +963,12 @@ def _sha256_form_of_an_ed25519_key() -> str:
 @pytest.mark.parametrize("value,code", [
     ("0OIl-not-base58", "invalid_request"),
     ("", "invalid_request"),
-    ("peer123", "invalid_request"),  # Base58, and a truncated varint
+    # Base58 of a truncated varint (continuation bit, nothing after), and of
+    # a ten-byte one: §7.3 *One encoding*'s malformed cases. This row used
+    # "peer123", which a two-byte reader refused and §7.3 decodes.
+    (base58.b58encode(bytes([0xFE])).decode("ascii"), "invalid_request"),
+    (base58.b58encode(bytes([0x80] * 9 + [0x01, 0x00]) + bytes(32)).decode("ascii"),
+     "invalid_request"),
     # Control: decodes as a peer-id, in a form §1.5 does not admit.
     (_sha256_form_of_an_ed25519_key(), "unsupported_key_type"),
 ])

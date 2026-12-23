@@ -147,7 +147,8 @@ async def test_unbind_emits_a_deleted_change_event(emit_pathway, tree_registry):
     ctx = _ctx(emit_pathway, tree_registry, "app/doomed")
     result = await tree_handler("system/tree", "put", {"data": {}}, ctx)
     assert result["status"] == 200, result
-    assert result["result"]["data"]["removed"] is True
+    # core §6.3 M4: a removal answers ZERO_HASH (§1.2), the hash bound after it
+    assert result["result"] == {"type": "system/hash", "data": b"\x00" * 33}
 
     full = emit_pathway.entity_tree.normalize_uri("app/doomed")
     assert (full, ChangeKind.DELETED) in seen, (

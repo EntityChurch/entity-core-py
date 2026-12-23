@@ -92,7 +92,7 @@ async def test_put_preserves_foreign_format_content_hash(emit_pathway, tree_regi
 
     result = await _put(emit_pathway, tree_registry, path, wire)
     assert result["status"] == 200
-    assert result["result"]["data"]["hash"] == authored
+    assert result["result"]["data"] == authored
 
     # The binding resolves to the AUTHORED hash — this is the reference other
     # peers hold, so a re-derived one strands every holder of it.
@@ -115,7 +115,7 @@ async def test_put_preserves_home_format_content_hash(emit_pathway, tree_registr
     wire = _wire_entity("same-format", ALG_ECFV1_SHA256)
     result = await _put(emit_pathway, tree_registry, path, wire)
     assert result["status"] == 200
-    assert result["result"]["data"]["hash"] == wire["content_hash"]
+    assert result["result"]["data"] == wire["content_hash"]
 
 
 @pytest.mark.asyncio

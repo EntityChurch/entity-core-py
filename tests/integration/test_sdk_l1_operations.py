@@ -138,22 +138,23 @@ class TestCoreTreeOperations:
         await client.remove("docs/intro")
         assert await client.has("docs/intro") is False
 
-    async def test_remove_is_idempotent(self, client):
-        """§3.4's 404 is a MAY, so the SDK picks the permissive branch once.
+    async def test_remove_of_an_unbound_path_raises_not_found(self, client):
+        """§3.4 `[MUST]`: the core's `404 not_found` for an unbound path is
+        surfaced, never a silent success. This row asserted the opposite,
+        from §3.4's earlier MAY."""
+        from entity_sdk.errors import NotFound
 
-        This peer silently succeeds on an unbound path; another conformant peer
-        may 404. Forwarding that choice would make the same caller code raise
-        against one peer and not another — nondeterminism discovered only on
-        contact with a second implementation. Absorbed here instead.
-        """
-        await client.remove("docs/nope")
+        with pytest.raises(NotFound):
+            await client.remove("docs/nope")
         await client.put("docs/x", "primitive/any", {})
         await client.remove("docs/x")
-        await client.remove("docs/x")
         assert await client.has("docs/x") is False
+        with pytest.raises(NotFound):
+            await client.remove("docs/x")
 
-    async def test_a_404_from_a_peer_that_reports_one_is_also_absorbed(self):
-        """The other side of the MAY, which this peer never produces."""
+    async def test_a_404_from_the_peer_is_surfaced(self):
+        """The same at a stand-in dispatcher: the SDK forwards the code."""
+        from entity_sdk.errors import NotFound
 
         class NotFoundDispatcher:
             async def execute(self, request):
@@ -166,7 +167,8 @@ class TestCoreTreeOperations:
                 )
 
         client = EntityClient(NotFoundDispatcher(), "peer-a")
-        await client.remove("docs/nope")
+        with pytest.raises(NotFound):
+            await client.remove("docs/nope")
 
     async def test_put_overwrites(self, client):
         await client.put("docs/intro", "primitive/any", {"body": "v1"})
@@ -198,7 +200,8 @@ class TestTheSDKConstructsTheEntity:
     """
 
     class _CapturingDispatcher:
-        """Records the request and answers a plausible put-result."""
+        """Records the request and answers a plausible `put` result: a
+        `system/hash` whose `data` is the bound hash (core §6.3, `-M` M4)."""
 
         def __init__(self) -> None:
             self.requests: list = []
@@ -209,10 +212,7 @@ class TestTheSDKConstructsTheEntity:
             self.requests.append(request)
             return ExecuteResult(
                 status=200,
-                result={
-                    "type": "system/tree/put-result",
-                    "data": {"hash": b"\x00" + b"\x11" * 32},
-                },
+                result={"type": "system/hash", "data": b"\x00" + b"\x11" * 32},
                 error=None,
             )
 
@@ -259,6 +259,28 @@ class TestTheSDKConstructsTheEntity:
 
         returned = await client.put("docs/authored", "app/note", {"v": 7})
         assert returned == Entity(type="app/note", data={"v": 7}).compute_hash()
+
+    async def test_a_put_answered_with_a_map_is_refused_not_read_leniently(self):
+        """Core §6.3 `-M` M4: `put` answers a `system/hash`, *"never a map that
+        carries it"*. The SDK read `data.hash` / `data.content_hash` out of the
+        retired `system/tree/put-result` map; reading both shapes would keep
+        alive a result no document defines, so the old shape is an error."""
+        from entity_core.handlers.context import ExecuteResult
+
+        class _MapAnswer(self._CapturingDispatcher):
+            async def execute(self, request):
+                self.requests.append(request)
+                return ExecuteResult(
+                    status=200,
+                    result={
+                        "type": "system/tree/put-result",
+                        "data": {"hash": b"\x00" + b"\x11" * 32},
+                    },
+                    error=None,
+                )
+
+        with pytest.raises(ValueError, match="system/hash"):
+            await EntityClient(_MapAnswer(), "peer-a").put("docs/x", "app/note", {"v": 1})
 
     async def test_a_two_key_entity_is_refused_by_our_own_peer(self, client, peer):
         """The other half of the pair, asserted from the SDK's side of it.

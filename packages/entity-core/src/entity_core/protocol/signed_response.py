@@ -67,6 +67,7 @@ __all__ = [
     "PendingCall",
     "ResponseVerdict",
     "accept_response",
+    "responder_identity_travels",
     "response_signatures",
     "sign_response_envelope",
     "verify_response",
@@ -105,6 +106,48 @@ class ResponseVerdict:
     UNMATCHED = "unmatched"
 
 
+def responder_identity_travels(
+    request: Envelope | None,
+    session_peer_identity: bytes | None,
+) -> bool:
+    """Does the response to ``request`` carry the responder's `system/peer`?
+
+    Core §3.3 *The responder's identity*, as `-M` M2 adds to it: *"**A
+    response whose responder is not the session's peer carries the
+    responder's `system/peer` in `included` `[MUST]`** — when the request's
+    `author` is not the session's peer, or `deliver_to` is present. The
+    responder decides this from its own state."*
+
+    The caller of such a response verifies it under the key of a carried
+    `system/peer` whose derived `peer_id` (§7.4) is the request's `audience`,
+    and for a SHA-256-form identity (§1.5) the key is not in the `peer_id`:
+    without the entity the verdict depends on whether that author happened to
+    have met this peer.
+
+    ``session_peer_identity`` is the identity hash the session authenticated
+    (`Session.remote_identity_hash`), ``None`` or empty with no session. An
+    `author` that is present and is not that hash — a hash of another
+    identity, or a value that is not a hash at all — is not the session's
+    peer. A request with neither `author` nor `deliver_to` (the session's own
+    connect operations, an unauthored read) is answered as on any session.
+    """
+    from entity_core.utils.ecf import normalize_hash
+
+    if request is None or not isinstance(request.root, dict):
+        return False
+    data = request.root.get("data")
+    if not isinstance(data, dict):
+        return False
+    if data.get("deliver_to") is not None:
+        return True
+    if data.get("author") is None:
+        return False
+    author = normalize_hash(data.get("author"))
+    if author is None or not session_peer_identity:
+        return True
+    return bytes(author) != bytes(session_peer_identity)
+
+
 def sign_response_envelope(
     keypair,
     identity_hash: bytes,
@@ -112,6 +155,7 @@ def sign_response_envelope(
     request_hash: bytes | None,
     *,
     algorithm: int | None = None,
+    responder_identity: dict[str, Any] | None = None,
 ) -> Envelope:
     """Set `request` on an EXECUTE_RESPONSE root and sign it (§3a).
 
@@ -138,13 +182,14 @@ def sign_response_envelope(
     caller that can hit that arm is the responder's `hello` first frame, which
     carries its own proof and is not a response to anything.
 
-    ⚠ **No identity entity is added.** The caller holds the responder's
-    `system/peer` from the handshake, and a response's signer is that peer by
-    definition (§3a: *"the session's peer for a response on a session; the
-    request's `audience` for one forwarded or delivered by `deliver_to`"*).
-    Including it would put a resolvable-looking identity in a frame whose
-    signer is already fixed by the session, which is a second way to answer
-    *"whose signature is this"* — and two ways is one too many.
+    ``responder_identity`` is this peer's own `system/peer` (wire dict), given
+    exactly when :func:`responder_identity_travels` says the response carries
+    it (core §3.3, `-M` M2), and ``None`` otherwise. On a session the caller
+    already verified this key at `authenticate`, so a response there carries
+    no identity (`-M` §3 M2-c, rejected). Off it — a request of another
+    author, or one that names `deliver_to` — the caller verifies under the key
+    of a carried `system/peer` whose derived `peer_id` is its `audience`, and
+    the entity proves itself by that derivation, so carrying it adds no trust.
     """
     root = envelope.root
     if not isinstance(root, dict) or root.get("type") != ExecuteResponse.TYPE:
@@ -169,9 +214,12 @@ def sign_response_envelope(
         keypair, response_entity.compute_hash(), identity_hash,
         algorithm=algorithm,
     )
+    carried = [*(envelope.included or [])]
+    if responder_identity is not None:
+        carried.append(responder_identity)
     return Envelope(
         root=response_entity.to_dict(include_hash=True),
-        included=[*(envelope.included or []), signature.to_dict(include_hash=True)],
+        included=[*carried, signature.to_dict(include_hash=True)],
     )
 
 
@@ -299,6 +347,90 @@ class PendingCall:
 
     future: asyncio.Future[Envelope]
     request_hash: bytes | None
+    #: The request's `audience` as sent: the peer the request was sent to,
+    #: which §3.3's acceptance rule verifies the response under. ``None`` for a
+    #: request with no `audience` — the session's own connect operations —
+    #: which only the session's peer answers.
+    audience: str | None = None
+
+    @classmethod
+    def sent(cls, future: asyncio.Future[Envelope], envelope: Envelope) -> PendingCall:
+        """The wait for ``envelope``, read off the envelope as it is sent.
+
+        Both values come from the one envelope, so the name the caller tests
+        `request` against and the `audience` it verifies under cannot describe
+        two different requests. The name is computed from the wire form, by
+        the function the responder uses: a caller-side name that drifts from
+        the responder's reads as every response being forged.
+        """
+        from entity_core.protocol.request_name import request_name
+
+        root = envelope.root if isinstance(envelope.root, dict) else {}
+        data = root.get("data") if isinstance(root.get("data"), dict) else {}
+        audience = data.get("audience")
+        return cls(
+            future,
+            request_name(envelope.to_dict()),
+            audience=audience if isinstance(audience, str) else None,
+        )
+
+
+def _identities_deriving_to(envelope: Envelope, peer_id: str) -> list[dict[str, Any]]:
+    """Every `system/peer` in `included` whose derived `peer_id` is ``peer_id``.
+
+    §7.4: *"A `system/peer`'s `peer_id` is derived, never read"*, by the one
+    derivation the handshake uses (`peer_id_from_identity_entity`). All of
+    them, never the first: a decoy sorted first must not decide which one is
+    tried, as with the response's signatures.
+    """
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+
+    out: list[dict[str, Any]] = []
+    for entity in envelope.included or []:
+        if not isinstance(entity, dict) or entity.get("type") != "system/peer":
+            continue
+        try:
+            derived = peer_id_from_identity_entity(entity)
+        except Exception:  # noqa: BLE001 — an entity that does not derive is no candidate
+            continue
+        if derived and derived == peer_id:
+            out.append(entity)
+    return out
+
+
+def _verify_under_carried(
+    envelope: Envelope,
+    *,
+    audience: str,
+    request_hash: bytes | None,
+) -> str | None:
+    """§3.3's test for a response not on a session: under a carried identity.
+
+    `-M` M2: *"otherwise the key of a carried `system/peer` whose derived
+    `peer_id` (§7.4) is the request's `audience`"*. The carried entity proves
+    itself by that derivation, so it adds no trust; one that does not derive
+    to `audience`, or whose key does not verify the response, decides
+    nothing. A response carrying no such entity is refused as a response
+    with no signature by the peer it was sent to.
+    """
+    verdicts = [
+        verify_response(
+            envelope, responder_identity=candidate, request_hash=request_hash,
+        )
+        for candidate in _identities_deriving_to(envelope, audience)
+    ]
+    if any(v is None for v in verdicts):
+        return None
+    # A candidate whose key verified and whose `request` did not match says
+    # more than one whose key did not: report that one.
+    for verdict in verdicts:
+        if verdict != ResponseVerdict.SIGNATURE:
+            return verdict
+    if not verdicts:
+        return verify_response(
+            envelope, responder_identity=None, request_hash=request_hash,
+        )
+    return ResponseVerdict.SIGNATURE
 
 
 def accept_response(
@@ -324,18 +456,44 @@ def accept_response(
     ⚠ **Peeked, not popped.** Popping first and refusing after would hand
     anyone on the path a one-frame denial of every request, which relocates
     the attack rather than closing it.
+
+    .. rubric:: Whose key — `-M` M2's acceptance rule
+
+    ``responder_identity`` is the `system/peer` **the session established**
+    (``None`` with no session). §3.3, as `-M` M2 amends it: the signature
+    verifies *"under the identity key of the peer the request was sent to —
+    on a session, the key the session established; otherwise the key of a
+    carried `system/peer` whose derived `peer_id` (§7.4) is the request's
+    `audience`"*. A request sent to the session's peer (its `audience` is
+    that peer, or it has none) is answered on the session and verifies under
+    the session's key only, whatever the response carries. A request whose
+    `audience` is another peer — forwarded, or answered by `deliver_to` — is
+    answered by that peer, so the session's key decides nothing about it:
+    a response the session's peer signed itself is discarded, and the
+    response verifies under a carried identity that derives to `audience`.
     """
+    from entity_core.crypto.identity import peer_id_from_identity_entity
+
     root = envelope.root if isinstance(envelope.root, dict) else {}
     data = root.get("data") if isinstance(root.get("data"), dict) else {}
     request_id = data.get("request_id", "")
     call = pending.get(request_id) if isinstance(request_id, str) else None
     if call is None:
         return ResponseVerdict.UNMATCHED
-    verdict = verify_response(
-        envelope,
-        responder_identity=responder_identity,
-        request_hash=call.request_hash,
+    session_peer_id = (
+        peer_id_from_identity_entity(responder_identity)
+        if isinstance(responder_identity, dict) else None
     )
+    if call.audience is None or call.audience == session_peer_id:
+        verdict = verify_response(
+            envelope,
+            responder_identity=responder_identity,
+            request_hash=call.request_hash,
+        )
+    else:
+        verdict = _verify_under_carried(
+            envelope, audience=call.audience, request_hash=call.request_hash,
+        )
     if verdict is not None:
         return verdict
     pending.pop(request_id, None)

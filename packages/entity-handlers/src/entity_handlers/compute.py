@@ -56,7 +56,7 @@ from entity_handlers._chain_proof import (
     make_bound_authority_reliance,
     release_chain_proof,
 )
-from entity_handlers._common import require_single_resource_target
+from entity_handlers._common import hash_result, require_single_resource_target
 
 if TYPE_CHECKING:
     from entity_core.handlers.context import HandlerContext
@@ -885,12 +885,19 @@ class EvalContext:
     #: hash (§2.3 N1), so a captured closure comes back without any in-flight
     #: mark. One set, shared by every frame of the evaluation.
     authorized_closures: set[bytes] = field(default_factory=set)
-    #: What this evaluation created (a captured scope and the entities it
-    #: stored): the only thing a frame without authority resolves (§4.8,
-    #: *"Tier 1 admits only entities this evaluation created"*). Shared by
-    #: every frame. ``_encountered`` is wider — it also holds what a tree read
+    #: What this evaluation put into the content store, in a frame of either
+    #: kind (a captured scope and the entities it stored). Shared by every
+    #: frame. ``_encountered`` is wider — it also holds what a tree read
     #: admitted — and is per frame.
     _created: set[bytes] = field(default_factory=set)
+    #: The part of ``_created`` a frame WITHOUT authority put. §4.2:
+    #: ``created_by_evaluation`` *"in a frame without authority … holds only
+    #: for what a frame without authority put"* — so each entry keeps the kind
+    #: of frame that put it. ⛔ One set for both kinds let tree-read code
+    #: resolve, by hash, a scope the frame with authority captured; a scope's
+    #: hash is computable from a guess at its bindings (CX-10). Shared by
+    #: every frame.
+    _created_without_authority: set[bytes] = field(default_factory=set)
     #: §5.6 ``constraints_declared``: the keys a handler declares, by pattern.
     #: Every grant-entry reader below passes them, so an entry carrying a key
     #: the named handler does not declare is skipped. ``None`` fails closed
@@ -905,8 +912,9 @@ class EvalContext:
         Its capability covers nothing, so every impure operation in it is
         ``permission_denied``; it reads no ``content_store_access`` allowance
         and no sealed set; nothing supplied in ``included`` is admitted; and
-        Tier 1 admits only what this evaluation created. Its scope is the
-        caller's business: a tree-read expression starts from an empty one.
+        Tier 1 admits only what a frame without authority in this evaluation
+        put (§4.2). Its scope is the caller's business: a tree-read expression
+        starts from an empty one.
         """
         if self.no_authority:
             return self
@@ -935,6 +943,7 @@ class EvalContext:
             no_authority=True,
             authorized_closures=self.authorized_closures,
             _created=self._created,
+            _created_without_authority=self._created_without_authority,
         )
 
     def authorize_closure(self, closure: Any) -> None:
@@ -954,11 +963,29 @@ class EvalContext:
         key = _closure_key(closure)
         return key is not None and key in self.authorized_closures
 
+    def closure_in_authorized_set(self, closure: Any) -> bool:
+        """§4.8 rule 3's set membership alone, whatever this frame's kind: the
+        test for whether a closure's bindings ride it into a frame without
+        authority (see :func:`_load_scope`)."""
+        key = _closure_key(closure)
+        return key is not None and key in self.authorized_closures
+
     def mark_created(self, h: bytes) -> None:
-        """An entity this evaluation computed and stored (N4): readable to the
-        evaluation in every frame, and encountered in this one."""
+        """An entity this evaluation computed and stored (N4), recorded with
+        the kind of frame that put it (§4.2), and encountered in this frame."""
         self._created.add(h)
+        if self.no_authority:
+            self._created_without_authority.add(h)
         self._encountered.add(h)
+
+    def created_by_evaluation(self, h: bytes) -> bool:
+        """§4.2 ``created_by_evaluation(hash, ctx)`` `[MUST]`: this evaluation's
+        own steps put the entity. A frame with authority counts a put by any
+        frame. A frame without authority counts only a put by a frame without
+        authority (§4.8: *"nothing a frame with authority produced"*)."""
+        if self.no_authority:
+            return h in self._created_without_authority
+        return h in self._created
 
     def resolve(self, h: bytes) -> Entity | None:
         """Resolve a hash, as :meth:`_resolve` does, and record a
@@ -984,13 +1011,15 @@ class EvalContext:
         evaluator from being used as a content store oracle.
 
         ⛔ **A frame without authority (§4.8) resolves only a compute-typed
-        entity this evaluation created** — nothing by readability, supply, the
-        allowance or the sealed set. That is why a ``store`` or a closure body
-        behind a tree read answers ``not_found``: its operands are referenced
-        by hash, and the refusal comes before any capability is consulted.
+        entity a frame without authority in this evaluation put** (§4.2
+        ``created_by_evaluation``) — nothing by readability, supply, the
+        allowance or the sealed set, and nothing a frame with authority put.
+        That is why a ``store`` or a closure body behind a tree read answers
+        ``not_found``: its operands are referenced by hash, and the refusal
+        comes before any capability is consulted.
         """
         if self.no_authority:
-            if h not in self._created:
+            if not self.created_by_evaluation(h):
                 return None
             entity = self.content_store.get(h)
             return entity if entity is not None and is_compute_type(entity) else None
@@ -1015,8 +1044,10 @@ class EvalContext:
         # evaluation created or read it (`_encountered`, N4), or it is bound
         # at a path this evaluation's grant may `get` — so a handler's own
         # program resolves only where its grant reaches (G-22a-5).
+        # `created_by_evaluation` (§4.2) adds what a frame WITHOUT authority
+        # put: that lands in its own frame's `_encountered`, not this one's.
         entity = None
-        if h in self._encountered:
+        if h in self._encountered or self.created_by_evaluation(h):
             entity = self.content_store.get(h)
         else:
             if self._tree_paths is None:
@@ -1071,8 +1102,9 @@ class EvalContext:
             return None
         key = bytes(h)
         if self.no_authority:
-            # §4.8: created by this evaluation, and nothing else.
-            return self.content_store.get(key) if key in self._created else None
+            # §4.8: put by a frame without authority in this evaluation, and
+            # nothing else (§4.2 `created_by_evaluation`).
+            return self.content_store.get(key) if self.created_by_evaluation(key) else None
         carried = self.included.get(key)
         if carried is not None and _hash_of_carried(carried, key) == key:
             return carried
@@ -1792,9 +1824,10 @@ def _eval_apply_closure(
     # ARGUMENTS are evaluated in the applying frame, unchanged.
     body_ctx = ctx if ctx.closure_runs_with_authority(fn_value) else ctx.without_authority()
 
-    # Load captured environment
+    # Load captured environment. An authorized closure's bindings ride it
+    # even into a frame without authority (§4.8); its body does not.
     env_hash = fn_data.get("env")
-    new_scope = _load_scope(env_hash, body_ctx)
+    new_scope = _load_scope(env_hash, body_ctx, rides=ctx.closure_in_authorized_set(fn_value))
     if is_error(new_scope):
         return new_scope
 
@@ -1856,7 +1889,9 @@ def _invoke_closure(
     # closures too, and a frame without authority confers none (rule 4).
     body_ctx = ctx if ctx.closure_runs_with_authority(fn_value) else ctx.without_authority()
 
-    new_scope = _load_scope(fn_data.get("env"), body_ctx)
+    new_scope = _load_scope(
+        fn_data.get("env"), body_ctx, rides=ctx.closure_in_authorized_set(fn_value),
+    )
     if is_error(new_scope):
         return new_scope
 
@@ -2289,8 +2324,11 @@ def _eval_builtin_store(args: dict[str, Any], ctx: EvalContext) -> Any:
     wrapped in a `primitive/any` entity (the wire shape primitives use); an
     entity-typed value is written as-is. When no dispatcher is wired (e.g. a
     bare eval context in a unit test), falls back to a direct, capability-gated
-    tree write — which returns the same `system/tree/put-result` shape the
-    dispatch does, so store has **one** return shape rather than one per path.
+    tree write — which returns the same shape the dispatch does, so store has
+    **one** return shape rather than one per path. COMPUTE pins no result of
+    its own for `store` (SA-10 names only the write mechanism, `tree:put`), so
+    that shape is `put`'s: a `system/hash` of the hash now bound (core §6.3,
+    post-0.8.4 `-M` M4).
 
     **A `compute/error` `value` is written, code-only, and the store succeeds**
     `[MUST]` (§2131's SA-9 worked example, ruled 2026-08-16). It is not
@@ -2353,14 +2391,12 @@ def _eval_builtin_store(args: dict[str, Any], ctx: EvalContext) -> Any:
     else:
         written_hash = ctx.content_store.put(entity)
         ctx.entity_tree.set(path_val, written_hash)
-    # Same shape the dispatch path returns (`system/tree:put`'s put-result), so
-    # a successful store never evaluates to an error just because the value it
-    # wrote was one — the divergence that a per-path return shape would smuggle
-    # back in on the very rule this function implements.
-    return {
-        "type": "system/tree/put-result",
-        "data": {"path": path_val, "hash": written_hash},
-    }
+    # Same shape the dispatch path returns (`system/tree:put`'s result, core
+    # §6.3 M4: a `system/hash` of the hash now bound), so a successful store
+    # never evaluates to an error just because the value it wrote was one —
+    # the divergence that a per-path return shape would smuggle back in on the
+    # very rule this function implements.
+    return hash_result(written_hash)
 
 
 def _eval_inline_alias(
@@ -3121,7 +3157,9 @@ def _hash_of_carried(entity: Entity, key: bytes) -> bytes:
     )
 
 
-def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, Any]:
+def _load_scope(
+    env_hash: bytes | None, ctx: EvalContext, *, rides: bool = False,
+) -> Scope | dict[str, Any]:
     """Load scope, decoding kind-tagged bindings (v3.19b N4/N6/N8), as -L bounds it.
 
     **N4 holds for a scope this evaluation created**: the closure is an entity
@@ -3145,6 +3183,16 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
 
     An entity binding is restored as its ``Entity`` so navigation reads it by
     kind, never by shape.
+
+    **In a frame without authority (§4.8)** both admissions above are §4.2's
+    frame-kind ``created_by_evaluation``, so a scope the frame with authority
+    captured is not admitted there. ``rides`` is the exception §4.8 names:
+    *"The bindings of a closure in the authorized set that it applies still
+    resolve as N4 says: they ride that closure."* The caller passes it for a
+    closure in the authorized set. A scope this evaluation captured (either
+    frame kind) is then read content-store-direct, with its entity bindings.
+    *"Any other closure's environment it cannot admit is `scope_unreachable`
+    (§2.3 N8)"*: there the env refusal is N8's, not §4.3's ``not_found``.
     """
     if env_hash is None:
         return Scope()
@@ -3157,9 +3205,30 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
     # caller's own scope at its own path (go's `v319b_scope_unreachable`).
     # Whether -L's "reachable by the structure the operation reads" admits
     # past a binding is SA-PY-134.
+    # Captured by this evaluation in a frame of EITHER kind — deliberately not
+    # §4.2's frame-kind predicate. This answers where the scope came from (the
+    # §4.8 rule 3 guard below: a capture authorizes nothing), not whether this
+    # frame may resolve it. The guard only acts in a frame with authority,
+    # where the two readings agree.
     created = env_hash in ctx._created
-    env = ctx.admit_named(env_hash) or ctx.resolve(env_hash)
+    # §4.8: an authorized closure's bindings ride it into a frame without
+    # authority — N4, for a scope this evaluation captured.
+    carried = rides and ctx.no_authority and created
+
+    def admit(h: Any) -> Entity | None:
+        if carried and isinstance(h, (bytes, bytearray)):
+            return ctx.content_store.get(bytes(h))
+        return ctx.admit_named(h)
+
+    env = admit(env_hash) or ctx.resolve(env_hash)
     if env is None:
+        if ctx.no_authority:
+            # §4.8: any other closure's environment a frame without authority
+            # cannot admit is N8's `scope_unreachable`.
+            return make_error(
+                ERR_SCOPE_UNREACHABLE,
+                "Closure scope entity is not admissible in a frame without authority",
+            )
         return make_error(ERR_NOT_FOUND, "Closure scope entity not found")
     ctx.mark_encountered(env_hash)
     env_data = _entity_data(env)
@@ -3174,7 +3243,7 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
                 resolved[name] = binding.get("value")
             elif kind == "entity":
                 bh = binding.get("entity_hash")
-                ent = ctx.admit_named(bh)
+                ent = admit(bh)
                 if ent is None:
                     # N8: unresolvable binding → error-as-value at apply time.
                     return make_error(

@@ -456,35 +456,21 @@ class EntityClient:
     async def remove(self, path: str) -> None:
         """Unbind ``path`` (§3.4). The entity remains in the content store.
 
-        **Idempotent: removing an unbound path succeeds.** §3.4 lists 404 and
-        then says *"implementations MAY silently succeed"* — which makes the
-        missing-binding case a genuine cross-peer coin flip. This peer's tree
-        handler silently succeeds; another conformant peer may 404.
-
-        **A MAY is nondeterminism the SDK absorbs, not nondeterminism it
-        forwards.** If ``remove`` passed the peer's choice through, the same
-        caller code would raise against one peer and not against another, and
-        the bug would surface only after someone pointed it at a second
-        implementation — the exact class of defect this repo exists to catch.
-        So the permissive branch is chosen once, here, and every peer looks the
-        same from above. Callers who need "did it exist?" have :meth:`has`,
-        which answers that question without racing the delete.
+        **An unbound path raises** :class:`~entity_sdk.errors.NotFound`.
+        §3.4: *"On a path with no binding the core answers `404 not_found` and
+        changes nothing `[MUST]` — a binding MUST surface it, not succeed
+        silently"* (core §6.3, *A removal answers for the binding it names*).
+        This swallowed the 404, reading an earlier §3.4 whose 404 was a MAY;
+        the text and every peer now give one answer, so there is no
+        nondeterminism left for the SDK to absorb.
 
         A put with no ``entity`` is the tree handler's own unbind form (§6.3),
         which keeps remove on the same handler and the same resource target as
         get and put — one capability check to reason about, not two.
         """
-        target = self.resolve(path)
-        try:
-            await self._tree(
-                target, "put", "system/tree/put-request", {"entity": None}
-            )
-        except Exception as exc:  # noqa: BLE001 - re-raised unless it is the 404
-            from entity_sdk.errors import NotFound
-
-            if isinstance(exc, NotFound):
-                return
-            raise
+        await self._tree(
+            self.resolve(path), "put", "system/tree/put-request", {"entity": None}
+        )
 
     # -- §3.5 has ------------------------------------------------------------
 
@@ -643,15 +629,18 @@ def _by_hash(entities: list[dict[str, Any]]) -> dict[bytes, dict[str, Any]]:
 
 
 def _extract_hash(result: Any) -> bytes:
-    """Pull the content hash out of a ``system/tree/put-result``."""
-    if isinstance(result, dict):
+    """The hash a ``put`` answered: a ``system/hash`` whose ``data`` IS the hash.
+
+    Core §6.3 *`put`'s result* (post-0.8.4 `-M` M4): the hash bound at the
+    path, a byte string, *"never a map that carries it"*. This read
+    ``data.hash`` / ``data.content_hash`` out of a ``system/tree/put-result``
+    map; a peer still answering a map is refused here, not read leniently.
+    """
+    if isinstance(result, dict) and result.get("type") == "system/hash":
         data = result.get("data")
-        if isinstance(data, dict):
-            for key in ("hash", "content_hash"):
-                value = data.get(key)
-                if isinstance(value, (bytes, bytearray)):
-                    return bytes(value)
-    raise ValueError(f"put returned no content hash: {result!r}")
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
+    raise ValueError(f"put answered no system/hash (core §6.3): {result!r}")
 
 
 def _project_listing(listing: Any, target: ResolvedPath) -> list[Entry]:

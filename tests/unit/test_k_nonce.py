@@ -49,6 +49,10 @@ MINT_SITES = {
     # when it hashes to the presented hash (compute proposal §3, stored as
     # presented)
     ("compute.py", "_presented_installation_token"): "not a mint",
+    # not a mint: wraps the resumer's PRESENTED capability as the window a
+    # result deliver_token is bounded by (§3.6a `expires_at`); the token
+    # itself is minted by `_mint_result_deliver_token`, which draws
+    ("continuation.py", "_handle_resume"): "not a mint",
 }
 
 

@@ -624,13 +624,13 @@ class TestContinuationHandler:
         # Verify it exists
         assert emit_pathway.entity_tree.get(full_uri) is not None
 
-        # Abandon
-        params = {"suspension_id": "test-suspend"}
+        # Abandon — the suspended path is the resource target (§3.8).
+        ctx.resource_targets = [suspended_path]
 
         response = await continuation_handler(
             "system/continuation",
             "abandon",
-            {"data": params},
+            {"data": {}},
             ctx,
         )
 
@@ -645,12 +645,12 @@ class TestContinuationHandler:
         """Abandon returns 404 for non-existent suspension."""
         _, ctx, _ = setup_context
 
-        params = {"suspension_id": "nonexistent"}
+        ctx.resource_targets = ["system/continuation/suspended/nonexistent"]
 
         response = await continuation_handler(
             "system/continuation",
             "abandon",
-            {"data": params},
+            {"data": {}},
             ctx,
         )
 

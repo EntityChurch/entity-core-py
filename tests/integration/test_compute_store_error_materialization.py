@@ -129,15 +129,13 @@ class _Fixture:
 
     def _dispatch(self, path, operation, params, ctx, cap, targets, exclude):
         """Stand-in for `system/tree:put` — records the entity it was handed and
-        performs the write, returning the handler's real put-result shape."""
+        performs the write, returning the handler's real result shape: a
+        `system/hash` of the hash now bound (core §6.3, `-M` M4)."""
         assert (path, operation) == ("system/tree", "put")
         self.put_entity = params["entity"]
         entity = Entity(type=self.put_entity["type"], data=self.put_entity["data"])
         emit_result = self.emit_pathway.emit(targets[0], entity)
-        return {
-            "type": "system/tree/put-result",
-            "data": {"path": targets[0], "hash": emit_result.hash},
-        }
+        return {"type": "system/hash", "data": bytes(emit_result.hash)}
 
     def put(self, entity: Entity) -> bytes:
         return self.content_store.put(entity)
@@ -211,8 +209,9 @@ class TestTheRulingTheWriteHappens:
     ):
         """"The store succeeds" is the other half of the ruling: `store`
         returns its write's result, not the error it wrote. Both wirings return
-        the one `system/tree/put-result` shape — a per-path return would put the
-        divergence straight back into the rule this file is about."""
+        the one shape, `put`'s (core §6.3, `-M` M4): a `system/hash` of the hash
+        now bound — a per-path return would put the divergence straight back
+        into the rule this file is about."""
         fx = _Fixture(dispatched=dispatched)
         expr = _apply_store(
             fx.put(_lit("corpus/error/store")), _error_value(fx, representation),
@@ -224,7 +223,8 @@ class TestTheRulingTheWriteHappens:
             "a store that writes an error is not itself an error — a nested "
             "consumer of this apply must see a successful write"
         )
-        assert result["type"] == "system/tree/put-result"
+        bound = fx.entity_tree.get(fx.entity_tree.normalize_uri("corpus/error/store"))
+        assert result == {"type": "system/hash", "data": bytes(bound)}
 
 
 class TestSection24CodeOnly:

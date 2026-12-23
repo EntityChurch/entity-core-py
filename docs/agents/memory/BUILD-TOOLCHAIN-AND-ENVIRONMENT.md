@@ -67,6 +67,12 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
   would have edited a tree without -K and our last two rounds,** and its *"N references
   removed"* and test counts would have described a different codebase. Nothing in the
   agent's report would show that except its base sha.
+  **Bit again 2026-12-09, at all seven of a round's agents**, each cut at `43e449b` (`master`),
+  72 commits behind `dev`. **Six of the seven briefs did not carry the check this entry names
+  as its enforcement point**; every agent noticed and fast-forwarded on its own. The
+  enforcement point is a sentence the briefing seat has to remember, and it was forgotten six
+  times in one message. Put *"fast-forward your branch to `dev` first and report the base"* in
+  every worktree brief, and read the base sha in each report before cherry-picking.
 
 
 - ⭐⭐ **`df` SAYS 73 GiB FREE AND EVERY WRITE FAILS `ENOSPC`: ON BTRFS THE NUMBER TO READ IS

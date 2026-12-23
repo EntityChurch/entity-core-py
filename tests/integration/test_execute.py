@@ -75,21 +75,19 @@ async def test_execute_storage_write_read(server_peer: Peer):
 
     try:
         # Write an entity
+        written = Entity(type="test-data", data={"message": "Hello from Python!"})
         write_response = await conn.execute(
             uri=f"entity://{server_peer.peer_id}/data/test",
             operation="write",
-            params={
-                "entity": Entity(
-                    type="test-data", data={"message": "Hello from Python!"}
-                ).to_dict()
-            },
+            params={"entity": written.to_dict()},
             authenticated=True,
         )
 
         assert write_response.status == 200
-        # Storage handler returns raw {hash, uri}; after §3.4 wire wrapping,
-        # the payload lives in result.data (or .result_data).
-        assert "hash" in write_response.result_data
+        # The storage handler forwards `system/tree:put`'s result: a
+        # `system/hash` whose `data` is the hash now bound (core §6.3, M4).
+        assert write_response.result["type"] == "system/hash"
+        assert write_response.result_data == written.compute_hash()
 
         # Read it back
         read_response = await conn.execute(

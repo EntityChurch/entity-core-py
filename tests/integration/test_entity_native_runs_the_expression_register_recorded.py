@@ -244,8 +244,9 @@ async def test_register_records_the_bound_hash_and_nothing_from_the_request(peer
     assert stored.data["expression"] == h.get(h.normalize_uri("app/pin4/expr"))
 
 
-def test_the_published_handler_type_does_not_carry_expression() -> None:
-    """Until ``-J`` folds, the published definition is §9.5's block."""
+def test_the_published_handler_type_carries_expression() -> None:
+    """``-J`` folded at core 0.8.4.13: §3.7's block carries ``expression``, and
+    the published definition is the block (§9.5)."""
     from entity_core.types.definitions import get_all_type_entities
 
     handler = [
@@ -253,4 +254,4 @@ def test_the_published_handler_type_does_not_carry_expression() -> None:
         if isinstance(e.data, dict) and e.data.get("name") == "system/handler"
     ]
     assert handler, "system/handler's type definition is not published"
-    assert "expression" not in handler[0].data.get("fields", {})
+    assert handler[0].data["fields"]["expression"] == {"type_ref": "system/hash", "optional": True}
