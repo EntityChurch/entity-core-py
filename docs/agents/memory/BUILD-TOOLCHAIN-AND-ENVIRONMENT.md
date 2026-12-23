@@ -10,6 +10,16 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⛔ **A BACKGROUND COMMAND CAN BE REPORTED "COMPLETED" WHILE IT IS STILL RUNNING. READ ITS `rc=` LINE OR WAIT ON
+  `/proc/<pid>`, NEVER ON THE NOTICE.**
+  *2026-12-09, the `d5f4d5cb` round. Enforcement point: every long run here appends `echo "<name> rc=$?"` to its log;
+  a log with no `rc=` line is a run that has not ended.*
+  Twice in one session a task notice said *completed (exit code 0)* for a command whose process was minutes into its
+  work: the full suite at 20%, and `validate-complete.sh` mid-pass. Read as finished, the first looked like a hang at
+  20% and nearly sent the session hunting a defect that did not exist. `ps -eo pid,etime,args` shows the truth; to
+  block until it ends, `while [ -e /proc/<pid> ]; do sleep 20; done`. **Not `kill -0 <pid>`**: the fleet's kill hook
+  denies the pattern even as a probe.
+
 - ⚠ **EDITING A SOURCE FILE WHILE THE FULL SUITE RUNS REDDENS THE `inspect.getsource` ROWS. RE-RUN THE REDS BEFORE
   READING THEM.**
   *2026-11-30. Enforcement point: none mechanical.*

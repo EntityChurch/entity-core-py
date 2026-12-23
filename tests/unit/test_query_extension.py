@@ -10,8 +10,12 @@ Tests cover:
 - Field filters (type scan fallback)
 """
 
+import functools
+from collections.abc import Callable
+
 import pytest
 
+from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import DispatchOrigin
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
@@ -37,6 +41,17 @@ from entity_core.storage.indexes import (
 # ============================================================================
 # Fixtures
 # ============================================================================
+
+
+@functools.cache
+def _production_resolver() -> Callable[[str], frozenset[str]]:
+    """The resolver a dispatch hands the query handler: a built peer's reading
+    of the stored `system/handler` (S-13, §5.6). The real one, so a row cannot
+    pass on a declaration production does not make. Read-only, so shared."""
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    return peer._declared_constraint_keys
 
 
 @pytest.fixture
@@ -1011,9 +1026,9 @@ class TestConstraintHandling:
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
-        # HandlerContext's default: no declarations resolved. A MagicMock
-        # would answer every key undeclared and refuse every grant.
-        ctx.constraint_keys_for = None
+        # The production resolver. `None` reads as declaring nothing (§5.6's
+        # skip fails closed), and a MagicMock would answer garbage.
+        ctx.constraint_keys_for = _production_resolver()
 
         grant: dict = {
             "handlers": {"include": ["system/query"]},
@@ -1145,6 +1160,35 @@ class TestConstraintHandling:
         assert len(result["result"]["data"]["matches"]) == 3
         assert result["result"]["data"]["total"] == 10
         assert result["result"]["data"]["has_more"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_context_with_no_resolver_declares_no_key(
+        self, indexed_emit: EmitPathway, index_manager: IndexManager
+    ) -> None:
+        """§5.6: with no resolver, ``system/query`` declares nothing, so the
+        lone entry carrying ``type_scope`` is unreadable and skipped, and the
+        query holds no grant.
+
+        Red on the ``None`` fallback query.py carried until 2026-12-09
+        (*resolver absent → do not skip*): the entry matched, and this
+        answered 200. Control: ``test_type_scope_filters_results``, the same
+        entry under the production resolver.
+        """
+        from entity_handlers.query import create_query_handler
+
+        handler = create_query_handler(index_manager)
+        indexed_emit.emit("u/alice", Entity(type="app/user", data={"name": "alice"}))
+        ctx = self._make_ctx_with_grant(indexed_emit, constraints={
+            "type_scope": {"include": ["app/user"]},
+        })
+        ctx.constraint_keys_for = None
+
+        result = await handler(
+            "system/query", "find", {"data": {"type_filter": "app/user"}}, ctx,
+        )
+
+        assert result["status"] == 403, result
+        assert result["result"]["data"]["code"] == "capability_denied"
 
     @pytest.mark.asyncio
     async def test_content_store_scope_requires_type_scope(

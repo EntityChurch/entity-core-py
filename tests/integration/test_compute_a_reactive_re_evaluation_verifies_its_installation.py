@@ -21,7 +21,9 @@ signed, recorded token, then through the tree's change events.
 
 from __future__ import annotations
 
+import functools
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -46,6 +48,18 @@ from entity_handlers.compute import (
 _WIDE = [Grant.create(handlers=["*"], operations=["*"], resources=["*"])]
 
 
+@functools.cache
+def _declarations() -> Callable[[str], frozenset[str]]:
+    """The resolver ``PeerBuilder`` hands compute: a built peer's reading of the
+    stored ``system/handler`` (S-13). The real one, so ``install`` and the
+    re-evaluation read what production reads; a rig with none reads every
+    constraint key undeclared (§5.6 fails closed)."""
+    from entity_core.peer import PeerBuilder
+
+    peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
+    return peer._declared_constraint_keys
+
+
 class _Rig:
     def __init__(self) -> None:
         self.kp = Keypair.generate()
@@ -55,7 +69,9 @@ class _Rig:
         self.me = create_identity_entity(self.kp)
         self.store.put(self.me)
         self.ext = ComputeExtension()
-        self.ext.initialize(ExtensionContext(keypair=self.kp, emit_pathway=self.ep))
+        self.ext.initialize(ExtensionContext(
+            keypair=self.kp, emit_pathway=self.ep, constraint_keys_for=_declarations(),
+        ))
 
     def emit(self, path: str, entity: Entity) -> None:
         self.ep.emit(path, entity, EmitContext.bootstrap())
@@ -88,6 +104,7 @@ class _Rig:
             keypair=self.kp,
             remote_identity_hash=self.me.compute_hash(),
             author_identity_hash=self.me.compute_hash(),
+            constraint_keys_for=_declarations(),
         )
         return await self.ext.handler()("system/compute", "install", {"data": {}}, ctx)
 
@@ -155,6 +172,7 @@ async def test_an_install_that_presents_no_capability_is_refused() -> None:
         handler_grant={"grants": []}, caller_capability=None,
         emit_pathway=rig.ep, handler_pattern="system/compute",
         resource_targets=["app/expr"], keypair=rig.kp,
+        constraint_keys_for=_declarations(),
     )
     result = await rig.ext.handler()("system/compute", "install", {"data": {}}, ctx)
     assert result["status"] == 403, result

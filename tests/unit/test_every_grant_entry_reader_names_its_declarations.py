@@ -40,10 +40,20 @@ LEDGER: dict[tuple[str, str], tuple[int, str]] = {
 }
 
 
+def _is_none(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
 def _names_declarations(call: ast.Call) -> bool:
+    """Passes ``declared_constraint_keys=``, and not as ``None`` — neither the
+    literal nor a conditional with a ``None`` arm (``f(p) if f else None``,
+    the shape query.py and the substitute consult carried)."""
     for kw in call.keywords:
         if kw.arg == "declared_constraint_keys":
-            return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+            value = kw.value
+            if isinstance(value, ast.IfExp):
+                return not (_is_none(value.body) or _is_none(value.orelse))
+            return not _is_none(value)
     return False
 
 
@@ -107,3 +117,70 @@ def test_the_census_sees_the_readers() -> None:
                 name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
                 calls += name in READERS
     assert calls >= 30, calls
+
+
+# ---------------------------------------------------------------------------
+# The resolver is read through one function
+# ---------------------------------------------------------------------------
+
+#: The one function that may read a context's ``constraint_keys_for``: it
+#: answers the empty set when there is none (fail closed).
+HELPER = ("entity-core/src/entity_core/handlers/context.py", "constraint_keys_declared")
+RESOLVER = "constraint_keys_for"
+
+
+def _resolver_reads(node: ast.AST) -> bool:
+    """A call of the resolver (``ctx.constraint_keys_for(p)``), a ``getattr``
+    of it, or a test of it against ``None`` — each the start of a private
+    *no resolver* answer. Passing it along (``constraint_keys_for=ctx.…``) is
+    not a read."""
+    if isinstance(node, ast.Call):
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr == RESOLVER:
+            return True
+        if (isinstance(f, ast.Name) and f.id == "getattr" and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant) and node.args[1].value == RESOLVER):
+            return True
+    if isinstance(node, ast.Compare):
+        sides = [node.left, *node.comparators]
+        return (any(isinstance(x, ast.Attribute) and x.attr == RESOLVER for x in sides)
+                and any(_is_none(x) for x in sides))
+    return False
+
+
+def _resolver_read_sites() -> Counter[tuple[str, str]]:
+    out: Counter[tuple[str, str]] = Counter()
+
+    def walk(node: ast.AST, owner: str, rel: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                walk(child, child.name, rel)
+                continue
+            if _resolver_reads(child):
+                out[(rel, owner)] += 1
+            walk(child, owner, rel)
+
+    for path in sorted(ROOT.rglob("*.py")):
+        walk(ast.parse(path.read_text()), "<module>", str(path.relative_to(ROOT)))
+    return out
+
+
+def test_the_resolver_is_read_only_through_the_helper() -> None:
+    """§5.6's skip fails closed only if *no resolver* means *nothing
+    declared* everywhere. ``query.py`` and the substitute consult each read
+    ``ctx.constraint_keys_for`` themselves and answered ``None`` — *do not
+    skip* — when it was absent, and the reader census above passed both,
+    because both named ``declared_constraint_keys``. It now sees query.py's
+    inline conditional; the consult's, through a local name, it cannot. Read
+    the resolver through ``constraint_keys_declared``, which answers the
+    empty set."""
+    sites = {site: n for site, n in _resolver_read_sites().items() if site != HELPER}
+    assert not sites, (
+        "a context's `constraint_keys_for` is read outside "
+        f"`constraint_keys_declared` — call that instead: {sites}"
+    )
+
+
+def test_the_resolver_census_sees_the_helper() -> None:
+    """Teeth: a census that matched nothing would pass the row above."""
+    assert _resolver_read_sites()[HELPER] >= 1

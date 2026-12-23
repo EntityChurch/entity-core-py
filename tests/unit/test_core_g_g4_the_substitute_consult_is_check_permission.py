@@ -28,6 +28,7 @@ from entity_handlers.substitute.chain import (
     _find_consult_grants,
     _grant_permits_substitute_type,
 )
+from tests.substitute_declarations import consult_declarations
 
 CLAIMED = b"\x00" + b"\x11" * 32
 OTHER = b"\x00" + b"\x22" * 32
@@ -57,6 +58,9 @@ def _consult(peer, grants: list[dict[str, Any]]) -> list[dict[str, Any]]:
         emit_pathway=peer.emit_pathway,
         resource_targets=["app/x"],
         caller_capability_granter_peer_id=peer.peer_id,
+        # Not the built peer's resolver: it declares neither key for the
+        # consult's handler (tests/substitute_declarations.py).
+        constraint_keys_for=consult_declarations,
     )
     return _find_consult_grants(ctx, CLAIMED, now_ms=0)
 

@@ -440,7 +440,10 @@ async def test_revoke_rejects_zero_token(peer) -> None:
         CAPABILITY_HANDLER_PATTERN, "revoke",
         {"data": {"token": bytes(33)}}, ctx,
     )
+    # G-09b-5: `params.data` is the handler's to judge (§4.11) — and ZERO_HASH
+    # at revoke is `invalid_params`, as at go's `handleRevoke`.
     assert result["status"] == 400
+    assert result["result"]["data"]["code"] == "invalid_params"
 
 
 @pytest.mark.asyncio

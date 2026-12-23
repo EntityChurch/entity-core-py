@@ -13,13 +13,15 @@ index, on demand.
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 34 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 47 |
 | [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 109 |
-| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 92 |
+| [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 93 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 24 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 17 |
 | [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 27 |
-| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 20 |
+| [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 21 |
 
-⚠ **Measured, 2026-12-08 after the `-08-u` pass** (**401** total, +3 — routed-claims, testing, validator; the pass's
+⚠ **Measured, 2026-12-09 after the `d5f4d5cb` round** (**403** total, +1 — build; the round's other lesson, *a response wait resolved anywhere but `accept_response`*, is a check instead: `tests/unit/test_one_function_ends_a_response_wait.py`; after the no-resolver sweep: 402, +1 — authorization; the sweep's other
+lesson, *a resolver read anywhere but `constraint_keys_declared` is a private fail-open*, is a check instead:
+`test_the_resolver_is_read_only_through_the_helper`; after the `-08-u` pass: 401, +3 — routed-claims, testing, validator; the pass's
 two other lessons became checks instead: B-466's *the peer's own act read from the author* is
 `tests/unit/test_no_new_own_act_is_read_from_the_author.py`, and §5.6's *a skip that every function owes* is
 `tests/unit/test_every_grant_entry_reader_names_its_declarations.py`, whose first run found 22 sites beside the one

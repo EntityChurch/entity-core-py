@@ -2011,3 +2011,19 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   `allowances` reader:** query compares `scope == "content_store"` exactly and delegation compares
   allowances by byte equality, so this was the one instance. 3.40 names no value; the reading is
   shared with go and routed.
+
+- **A FIXTURE WITH NO RESOLVER HID WHOSE DECLARATION A GRANT ENTRY IS READ UNDER.** *2026-12-09, the
+  no-resolver sweep after `-08-u`. Enforcement points: `test_every_grant_entry_reader_names_its_declarations.py`
+  (the resolver is read only through `constraint_keys_declared`), and two strict-xfail rows in
+  `tests/unit/test_substitute_consult_declarations.py`.* `query.py` and the substitute consult answered `None` — *do
+  not skip* — for a context with no `constraint_keys_for`, and ten fixtures relied on it. Given the **production**
+  resolver (a built peer's `_declared_constraint_keys`), the query rows pass and the consult rows cannot: a built
+  peer declares neither `source_peer_id` nor `substitute_types` for `system/substitute/sources`, so a constrained
+  consult entry is skipped. Two layers: py lists both keys on `system/substitute/http`'s manifest, and a
+  declaration stored at `system/substitute/sources` is not read either, because `_declared_constraint_keys`
+  reads the declaration of the runnable body `_resolve_handler` falls back to (`system/*`). Not wire-reachable
+  (py's content handler never runs the chain); the consult fixtures use `tests/substitute_declarations.py` until
+  both rows flip. **A hand-written resolver states what you think production declares; give a fixture the real
+  one and it tells you.** Same pass: compute's `_installation_entry` read `COMPUTE_HANDLER_MANIFEST`'s literal,
+  which a re-registration or `without_type_registration()` makes disagree with what `install` was decided
+  under; it reads the resolver now (`test_compute_installation_entry_reads_the_stored_declarations.py`).

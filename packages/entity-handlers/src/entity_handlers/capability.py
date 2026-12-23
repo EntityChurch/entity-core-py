@@ -49,11 +49,17 @@ from entity_core.capability.record_lifetime import (
 )
 from entity_core.capability.revocation import write_revocation_marker
 from entity_core.crypto.identity import is_canonical_peer_id
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, constraint_keys_declared
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-from entity_core.utils.ecf import validate_hash
+from entity_core.utils.ecf import (
+    HASH_MALFORMED,
+    HASH_UNSUPPORTED,
+    hash_form,
+    is_zero_hash,
+    validate_hash,
+)
 from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
@@ -1058,19 +1064,6 @@ async def _handle_delegate(
 # revoke (universal entry point)
 # ---------------------------------------------------------------------------
 
-def _capability_constraint_keys(ctx: HandlerContext) -> frozenset[str]:
-    """The `constraint_keys` `system/capability` declares, for §5.6's skip.
-
-    Resolved through the dispatch's ``constraint_keys_for``, as every other
-    handler-side reader of a grant entry resolves them. A context that
-    cannot resolve them (one built by hand, in process) gets the empty set:
-    the skip fails closed, because the alternative — ``None``, *do not skip*
-    — is the fail-open this exists to close.
-    """
-    resolve = getattr(ctx, "constraint_keys_for", None)
-    return resolve(CAPABILITY_HANDLER_PATTERN) if resolve is not None else frozenset()
-
-
 async def _handle_revoke(
     params: dict[str, Any], ctx: HandlerContext,
 ) -> dict[str, Any]:
@@ -1086,11 +1079,47 @@ async def _handle_revoke(
     """
     data = _params_data(params)
     token_hash = data.get("token")
-    if not isinstance(token_hash, bytes) or len(token_hash) == 0:
-        return _error(400, "invalid_request",
+    # ⭐ **G-09b-5: `token` is `params.data`, the handler's to judge, so its
+    # faults are `400 invalid_params`** — §4.11 *How deep member types goes*:
+    # member types *"stops at `params.data`, whose type is the operation's
+    # `input_type` and is the handler's to judge (`400 invalid_params`)"*.
+    # A hash that does not decode (an empty byte string, a format code with
+    # no digest) or is the wrong width for a format this peer runs is
+    # `invalid_params`; one under a format this peer does not run is `400
+    # unsupported_content_hash_format`; malformed wins — the same judgement
+    # `put`'s `expected_hash` grammar comment spells out (§4.11, §1.2).
+    #
+    # ⛔ This answered `400 invalid_request` for all of it, and read ANY run
+    # of zero bytes as the zero hash — `h''`, `h'00'`, 32 and 34 zero bytes
+    # (go `capability.revoke_token_other_zero_spellings_400_invalid_params`).
+    # §1.2: *"No other byte string is the zero hash"*.
+    #
+    # ⚠ **`ZERO_HASH` itself is `400 invalid_params` too**, aligned with go's
+    # `handleRevoke` (`rr.Token.IsZero()`). It is recognized by value before
+    # any format test (§1.2). Whether §6.2 means it to be refused at `revoke`
+    # at all is an open question at arch; nothing more is decided here.
+    #
+    # **Ahead of the path check below, which is the order §6.2 gives
+    # `configure`** (*"A pattern that classification refuses names no path,
+    # and it is the caller's own bytes, so §5.2 puts it before authority"*):
+    # the marker path is `revocations/{hex(params.token)}`, so a token that
+    # does not decode names no marker to authorize.
+    if not isinstance(token_hash, (bytes, bytearray)):
+        return _error(400, "invalid_params",
                       "revoke requires `token` (hash bytes of the target capability)")
-    if all(b == 0 for b in token_hash):
-        return _error(400, "invalid_request", "revoke target is the zero hash")
+    token_hash = bytes(token_hash)
+    if is_zero_hash(token_hash):
+        return _error(400, "invalid_params",
+                      "revoke-request.token is ZERO_HASH (§1.2), which names no token")
+    form = hash_form(token_hash)
+    if form == HASH_MALFORMED:
+        return _error(400, "invalid_params",
+                      "revoke-request.token is not a well-formed system/hash: it "
+                      "does not decode, or its length does not match its format")
+    if form == HASH_UNSUPPORTED:
+        return _error(400, "unsupported_content_hash_format",
+                      "revoke-request.token is under a content-hash format this "
+                      "peer does not run (§1.2)")
 
     # ⭐ **S-7 (revision 13), K-23 — `revoke`'s resource is the MARKER IT
     # WRITES**, so a grant's `resources` bound what it may revoke exactly as
@@ -1144,7 +1173,7 @@ async def _handle_revoke(
         # grant entry for a handler"*. ⛔ Omitted, `None` read every entry,
         # so one carrying a constraint `system/capability` does not declare
         # covered the marker and the revoke answered 200 (arch -08-r §3).
-        declared_constraint_keys=_capability_constraint_keys(ctx),
+        declared_constraint_keys=constraint_keys_declared(ctx, CAPABILITY_HANDLER_PATTERN),
     ):
         return _error(
             403, "capability_denied",
@@ -1388,7 +1417,7 @@ async def _handle_configure(
             handler_pattern=CAPABILITY_HANDLER_PATTERN,
             granter_peer_id=ctx.caller_capability_granter_peer_id,
             # §5.6's skip, as at `revoke` — the same omission.
-            declared_constraint_keys=_capability_constraint_keys(ctx),
+            declared_constraint_keys=constraint_keys_declared(ctx, CAPABILITY_HANDLER_PATTERN),
         ):
             return _error(
                 403, "capability_denied",

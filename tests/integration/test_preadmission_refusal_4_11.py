@@ -79,9 +79,10 @@ different frames with opposite stream dispositions:
   following frame's head as this frame's tail. The close is **forced**, so
   arm (f) is unsatisfiable on this half at any conformant peer.
 
-Same for arm **(c)**: oversize is detected at the length prefix with
-``length`` bytes still in the socket, and draining them to resynchronize is
-exactly the unbounded read §4.10(a) exists to refuse.
+Arm **(c)**, oversize, is NOT the truncated case, though this docstring said
+so until 2026-12-09: its length prefix completed, so after answering at the
+prefix the peer skips the body, unbuffered, and is back on a frame boundary.
+§9 binds (f) to it, and it is driven below.
 
 So §4.11's *"the close is its own choice"* is not a free choice — it is
 available precisely when the refusal left the stream synchronized, and that
@@ -418,6 +419,54 @@ class TestArmFTheConnectionSurvivesASYNCHRONIZEDRefusal:
             "the refusal itself is still owed: surviving the bad frame MUST "
             "NOT be implemented by ignoring it, which is the silent-drop "
             "failure §4.11 lists as the weaker of the two."
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_oversize_frame_between_two_valid_ones_costs_neither_a_response(
+        self, listening_peer, monkeypatch,
+    ):
+        """``[valid A][oversize prefix + its whole body][valid B]``: arm (f) for (c).
+
+        SUITE `CORE-PREADMISSION-REFUSAL-1` (f) binds *"the members whose
+        frame was consumed whole — (a1), (b), (c), (d)"*, oversize among them:
+        its length prefix completed, so the body can be skipped, unbuffered,
+        and the next frame read. py answered the `413` and then closed, as go
+        and rust did (go `-09-b` G-09b-2,
+        `core_preadmission_multiplex_inflight_survives` (c)).
+
+        The maximum is lowered for the row so the body is small; the code
+        path is the one a 16 MiB frame takes.
+        """
+        from entity_core.protocol import framing
+
+        limit = 4096
+        monkeypatch.setattr(framing, "MAX_MESSAGE_SIZE", limit)
+        _peer, port = listening_peer
+        session, _first = await open_established("127.0.0.1", port)
+        try:
+            oversize = struct.pack(">I", limit + 1) + b"\xa5" * (limit + 1)
+            await session.send_raw(
+                _valid_execute("req-A") + oversize + _valid_execute("req-B"),
+            )
+            seen = []
+            for _ in range(3):
+                payload = await _read_frame(session)
+                if payload is None:
+                    break
+                seen.append(_error_of(payload))
+        finally:
+            await session.aclose()
+
+        ids = [rid for _s, _c, rid in seen]
+        assert "req-A" in ids, "the request BEFORE the oversize frame was not answered"
+        assert (413, "payload_too_large") in [(s, c) for s, c, _rid in seen], (
+            f"the oversize frame was not refused 413 payload_too_large: {seen}"
+        )
+        assert "req-B" in ids, (
+            "the request AFTER the oversize frame was not answered: the peer "
+            "closed. Its length prefix completed, so the body can be skipped "
+            "and the stream stays on a frame boundary; §4.11 forbids the close "
+            "while an admitted request is in flight. §9 arm (f), member (c)."
         )
 
 

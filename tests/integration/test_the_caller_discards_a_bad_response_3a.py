@@ -70,10 +70,10 @@ def _outstanding(conn: Connection, request_hash: bytes | None):
     """
     loop = asyncio.get_running_loop()
     future: asyncio.Future[Envelope] = loop.create_future()
-    from entity_core.peer.connection import _PendingCall
+    from entity_core.protocol.signed_response import PendingCall
 
     request_id = "rid-forgery"
-    conn._pending[request_id] = _PendingCall(future, request_hash)
+    conn._pending[request_id] = PendingCall(future, request_hash)
     return request_id, future
 
 

@@ -52,6 +52,7 @@ from entity_handlers.substitute import (
     verify_manifest_signature,
 )
 from entity_handlers.substitute.chain import OperatorTrustPolicy
+from tests.substitute_declarations import consult_declarations
 
 # -----------------------------------------------------------------------------
 # Fixtures
@@ -160,6 +161,10 @@ def _make_ctx(
         resource_targets=resource_targets,
         keypair=kp,
         _execute_dispatcher=dispatcher,
+        # §5.6: the consult reads `source_peer_id` / `substitute_types` only
+        # where its handler declares them. See tests/substitute_declarations.py
+        # for why this is not a built peer's resolver yet.
+        constraint_keys_for=consult_declarations,
     )
     return _CtxBundle(keypair=kp, pathway=pathway, handler=handler)
 

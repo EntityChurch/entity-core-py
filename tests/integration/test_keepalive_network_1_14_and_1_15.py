@@ -162,7 +162,7 @@ class TestAnyCorrelatedResponseIsAnAnswer:
             for _ in range(200):
                 if conn_state.pending_reentry:
                     request_id = next(iter(conn_state.pending_reentry))
-                    future = conn_state.pending_reentry[request_id]
+                    future = conn_state.pending_reentry[request_id].future
                     if status == 200:
                         response = ExecuteResponse.success(
                             request_id,

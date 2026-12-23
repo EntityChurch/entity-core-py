@@ -105,7 +105,12 @@ from entity_core.protocol.session_transport import (
     SessionStream,
     TruncatedSessionError,
 )
-from entity_core.protocol.signed_response import verify_response
+from entity_core.protocol.signed_response import (
+    PendingCall,
+    ResponseVerdict,
+    accept_response,
+    verify_response,
+)
 from entity_core.utils.ecf import (
     ALG_ECFV1_SHA256,
     default_advertised_hash_formats,
@@ -159,26 +164,6 @@ def _ingest_handshake_envelope(
         logger.warning("envelope ingestion failed during handshake: %s", e)
 
 
-@dataclass
-class _PendingCall:
-    """One in-flight request: the Future to resolve, and what it sent.
-
-    ⭐ **The `request_hash` is why this is a pair and not a bare Future.**
-    §3a's caller test needs *"the name of an envelope the caller sent and has
-    not had answered"*, which only the sender knows — and `request_id` cannot
-    stand in for it: §4.2a now lets **two authors share one session**, so two
-    outstanding requests may carry the same `request_id`, and under DRAFT 6
-    *"nothing is matched by `request_id` alone"* at all.
-
-    ⚠ **It holds the ENVELOPE's name, not the root's hash** (DRAFT 6). The field
-    keeps its name because it is §3a's `request` and that is what the wire calls
-    it; what changed is what the value covers.
-    """
-
-    future: asyncio.Future[Envelope]
-    request_hash: bytes | None
-
-
 #: How long teardown waits for its `CLOSE` to drain, and for the transport to
 #: close, before it closes regardless (rust `-30-b` P-30b-2).
 CLOSE_DRAIN_TIMEOUT_S: float = 2.0
@@ -212,7 +197,7 @@ class Connection:
     # (must be inside the running event loop). Initialized by
     # :meth:`_ensure_reader_started`, which is called at the tail of
     # :meth:`connect` after the handshake-time recv() calls complete.
-    _pending: dict[str, _PendingCall] = field(default_factory=dict)
+    _pending: dict[str, PendingCall] = field(default_factory=dict)
     _reader_task: asyncio.Task[None] | None = None
     _write_lock: asyncio.Lock | None = None
     _closed: bool = False  # signature, granter identity, etc.
@@ -522,7 +507,7 @@ class Connection:
         # name over the bytes that actually cross, and by the same function the
         # responder uses, because a caller-side name that drifts from the
         # responder's reads as every response being forged.
-        self._pending[request_id] = _PendingCall(
+        self._pending[request_id] = PendingCall(
             future, request_name(wire_envelope.to_dict()),
         )
 
@@ -717,13 +702,14 @@ class Connection:
         > request's deadline it fails as §6.12's `recv_timeout`. **A forged
         > response must not be able to end a wait it could not answer.**"*
         """
+        verdict = accept_response(
+            self._pending, env,
+            responder_identity=self.session.remote_identity_entity(),
+        )
+        if verdict is None:
+            return
         rid = env.root.get("data", {}).get("request_id", "")
-        # ⚠ **PEEKED, not popped** — §3a. A response that fails the caller's
-        # test is discarded and the request stays outstanding. Popping first
-        # and then refusing would hand anyone on the path a one-frame denial
-        # of every request, which relocates the attack rather than closing it.
-        call = self._pending.get(rid)
-        if call is None:
+        if verdict == ResponseVerdict.UNMATCHED:
             # Unmatched response — the caller may have timed out and cleaned
             # up its pending entry, or the request_id is corrupted. Log;
             # don't crash.
@@ -732,26 +718,16 @@ class Connection:
                 "(no pending caller; likely timed out)", rid,
             )
             return
-        verdict = verify_response(
-            env,
-            responder_identity=self.session.remote_identity_entity(),
-            request_hash=call.request_hash,
+        # §3a: *"A caller SHOULD count the responses it discards. It is
+        # the only sign that someone on the path is writing them."* The
+        # request stays outstanding and ends as §6.12's `recv_timeout` if
+        # nothing valid arrives.
+        self.discarded_responses += 1
+        logger.warning(
+            "§3a: response to request_id=%r discarded (%s); the request "
+            "stays outstanding and will end as `recv_timeout` unless a "
+            "valid answer arrives", rid, verdict,
         )
-        if verdict is not None:
-            # §3a: *"A caller SHOULD count the responses it discards. It is
-            # the only sign that someone on the path is writing them."* The
-            # request stays outstanding and ends as §6.12's `recv_timeout` if
-            # nothing valid arrives.
-            self.discarded_responses += 1
-            logger.warning(
-                "§3a: response to request_id=%r discarded (%s); the request "
-                "stays outstanding and will end as `recv_timeout` unless a "
-                "valid answer arrives", rid, verdict,
-            )
-            return
-        self._pending.pop(rid, None)
-        if not call.future.done():
-            call.future.set_result(env)
 
     async def _reader_loop(self) -> None:
         """Read frames; demux ``EXECUTE_RESPONSE`` by request_id.

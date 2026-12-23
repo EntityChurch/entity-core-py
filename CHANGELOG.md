@@ -52,6 +52,11 @@ bytes*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tre
 
 ### Changed in ways that can break an existing caller
 
+- **`system/capability:revoke` judges its `token` as a hash in the operation's parameters.** A token that is absent,
+  not a byte string, does not decode, or is the wrong length for its format is now `400 invalid_params`, and so is
+  `ZERO_HASH`; one under a content-hash format this peer does not run is `400 unsupported_content_hash_format`. All of
+  these answered `400 invalid_request`, and any run of zero bytes, of any length, was read as the zero hash. The token
+  is still judged before the revocation marker's path is authorized.
 - **Compute code that arrives as data runs with no authority.** Three things change for an expression:
   - **A compute installation runs the expression it audited.** A reactive re-evaluation, and the rebuild of the
     dependency index at start-up, run the root expression recorded at `install`, not whatever is bound at the root path
@@ -182,6 +187,21 @@ bytes*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tre
 
 ### Fixed
 
+- **A response to a request this peer sends back over a session the other end opened is accepted only if it passes
+  the caller's test**: signed over its root by the peer the request was sent to, and naming that request. Any frame
+  carrying the request's `request_id` ended the wait, so a forged, unsigned response was accepted as the answer. A
+  response that fails is now discarded and counted, and the request stays outstanding until its deadline, as on
+  connections this peer opens.
+- **An oversize frame no longer ends the session.** It is answered `413 payload_too_large` as soon as its length is
+  read, its body is then read and discarded without being held, and the session continues, so requests already in
+  flight on it are answered. Before the session is established nothing changes.
+- **A compute installation's re-evaluations run under the grant entry `install` matched** when the stored
+  `system/handler` for `system/compute` declares different constraint keys from the built-in manifest (after
+  `system/handler:register` rewrote it, or on a peer built without type registration). They read the manifest's
+  keys, so they could run under another entry's budget.
+- **A `HandlerContext` with no constraint-key resolver reads no constraint key as declared** at the query and
+  substitute grant readers, as everywhere else: an entry carrying a constraint authorizes nothing there. Such a
+  context read every entry as declared. Contexts a peer builds always carry the resolver.
 - **`compute/lookup/tree` checks the handler's serve bound** as well as the reader's capability, on every road an
   expression runs (explicit `eval`, entity-native dispatch, reactive re-evaluation).
 - **`install` admits a hash lookup with no path hint when its authorizing grant entry carries

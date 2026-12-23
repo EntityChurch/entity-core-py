@@ -45,6 +45,11 @@ _normalize_hash = normalize_hash
 # Maximum message size (16 MB default)
 MAX_MESSAGE_SIZE = 16 * 1024 * 1024
 
+#: How much of a refused oversize body is held at once while it is skipped.
+#: The skip is what keeps the stream synchronized; this is what keeps it from
+#: being the buffering §4.10(a) refuses.
+OVERSIZE_SKIP_CHUNK = 64 * 1024
+
 logger = logging.getLogger(__name__)
 
 
@@ -81,10 +86,14 @@ class FramingError(Exception):
       fewer. There is no way to find the next boundary, so a peer that kept
       reading would interpret the *next* frame's bytes as the tail of this
       one. The close is forced, not chosen. ``stream_synchronized = False``.
-    * **oversize** — detected at the length prefix with ``length`` bytes still
-      in the socket. Draining them to resynchronize is exactly the unbounded
-      read §4.10(a) exists to refuse, so the close is forced here too.
-      ``stream_synchronized = False``.
+    * **oversize** — detected at the length prefix, with the body still in
+      the stream: ``stream_synchronized = False`` when raised. But the length
+      is known, so the serving loop answers and then **skips** the body
+      (:func:`skip_frame_body`: read and discarded in bounded chunks, never
+      assembled), which puts it back on a frame boundary, and arm (f) binds it
+      (SUITE `CORE-PREADMISSION-REFUSAL-1` (f) names (c) oversize among the
+      members consumed whole). Before establishment the session ends with no
+      byte (§4.2), so nothing is skipped.
 
     **This is routed (SA-PY-62).** §4.11 presents the class as uniform on the
     close and then asks arm (f) of the one arm — *"(a) a truncated /
@@ -144,9 +153,17 @@ class FramingError(Exception):
 class PayloadTooLargeError(FramingError):
     """The declared frame length exceeds the configured maximum (§4.10(a)).
 
-    **413** ``payload_too_large``, and the close is forced: the length prefix
-    has been consumed and ``length`` bytes remain unread, so the stream cannot
-    be resynchronized without performing the very read that was refused.
+    **413** ``payload_too_large``, raised at the length prefix with
+    ``declared_length`` body bytes still unread, so the stream is not
+    synchronized **when raised**. A reader that can afford it resynchronizes
+    with :func:`skip_frame_body` after answering.
+
+    ⛔ **Every kernel closed here** (go `-09-b` G-09b-2,
+    `session_layer.core_preadmission_multiplex_inflight_survives` (c):
+    *"connection reset by peer"*). The reasoning was that draining the body is
+    the read §4.10(a) refuses. It is not: §4.10(a) refuses *buffering or
+    decoding* it, and a skip does neither. §4.11 then forbids the close while
+    an admitted request is in flight.
 
     *(0.8.2.25 — §4.10(a)'s emission was `SHOULD` + `MAY close` and is now a
     `[MUST]` governed by §4.11. This peer previously answered this arm with
@@ -157,6 +174,11 @@ class PayloadTooLargeError(FramingError):
     status = 413
     code = "payload_too_large"
     stream_synchronized = False
+
+    def __init__(self, message: str, *, declared_length: int) -> None:
+        super().__init__(message)
+        #: The body bytes the prefix declared, all still unread.
+        self.declared_length = declared_length
 
 
 class FrameTruncatedError(FramingError):
@@ -827,6 +849,25 @@ async def send_raw_frame(writer: asyncio.StreamWriter, payload: bytes) -> None:
     await writer.drain()
 
 
+async def skip_frame_body(reader: asyncio.StreamReader, count: int) -> bool:
+    """Read and discard ``count`` bytes, never holding more than a chunk.
+
+    True when all of them arrived, which leaves the stream on the next frame
+    boundary; False when it ended first, inside the frame. Unbounded in time,
+    as every read of a frame body is: a sender that dribbles one holds only
+    its own session.
+    """
+    remaining = count
+    while remaining:
+        step = min(remaining, OVERSIZE_SKIP_CHUNK)
+        try:
+            await reader.readexactly(step)
+        except asyncio.IncompleteReadError:
+            return False
+        remaining -= step
+    return True
+
+
 async def recv_envelope(
     reader: asyncio.StreamReader,
     validate_hashes: bool = True,
@@ -841,7 +882,8 @@ async def recv_envelope(
         The received Envelope.
 
     Raises:
-        PayloadTooLargeError: Declared length over the maximum (413, §4.10(a)).
+        PayloadTooLargeError: Declared length over the maximum (413, §4.10(a)),
+            raised at the prefix; see :func:`skip_frame_body`.
         FrameTruncatedError: A frame was offered and the stream ended early.
         FramingError: The payload is whole and does not decode (400).
         HashValidationError: If any entity's content_hash doesn't match.
@@ -866,11 +908,12 @@ async def recv_envelope(
     length = struct.unpack(">I", length_bytes)[0]
 
     if length > MAX_MESSAGE_SIZE:
-        # §4.10(a)/§4.11 — 413, not the generic 400. `length` bytes are still
-        # in the socket and draining them is the read we are refusing, so
-        # `stream_synchronized` is False and the caller closes.
+        # §4.10(a)/§4.11 — 413, not the generic 400, raised from the declared
+        # length before a byte of the body is read, so the refusal can go out
+        # first. The body is the caller's to skip (`skip_frame_body`).
         raise PayloadTooLargeError(
             f"Message too large: {length} bytes (max {MAX_MESSAGE_SIZE})",
+            declared_length=length,
         )
 
     if length == 0:

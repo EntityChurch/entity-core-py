@@ -49,10 +49,12 @@ from entity_core.handlers.context import (
     capability_absent,
 )
 from entity_core.protocol.first_frame import build_responder_first_frame
+from entity_core.protocol.request_name import request_name
 from entity_core.protocol.session_transport import (
     SessionStream,
     SessionTransportError,
 )
+from entity_core.protocol.signed_response import PendingCall, accept_response
 from entity_core.utils.ecf import default_advertised_hash_formats
 
 #: §4.10 (g) — *"bytes received before establishment (RECOMMENDED 64 KiB)"*,
@@ -198,7 +200,12 @@ from entity_core.protocol.bounds import (
 )
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.envelope import Envelope
-from entity_core.protocol.framing import recv_envelope, send_envelope
+from entity_core.protocol.framing import (
+    PayloadTooLargeError,
+    recv_envelope,
+    send_envelope,
+    skip_frame_body,
+)
 from entity_core.protocol.messages import (
     Execute,
     ExecuteResponse,
@@ -797,7 +804,9 @@ class PeerConnectionState:
 
     connect: ConnectState = field(default_factory=ConnectState)
     #: ⭐ **§3.3's *"discarded **and counted**"*** — response frames that
-    #: failed the receive boundary and were therefore not answered.
+    #: failed the receive boundary and were therefore not answered, and
+    #: responses to this peer's own reentry requests that failed the caller's
+    #: test (`accept_response`).
     #:
     #: ⚠ **Counted because the discard is otherwise INVISIBLE**, which is
     #: the same argument §3a makes for the caller's own counter: *"it is
@@ -832,9 +841,11 @@ class PeerConnectionState:
     # frames that arrive on this *accepted* (inbound) connection in reply to an
     # outbound EXECUTE this peer originated back over the same wire (reentry to
     # a caller that dialed us and has no listener — the conformance validator's
-    # B-no-listener case). Keyed by request_id. Empty on connections that never
-    # reenter; the serve loop falls back to log-and-drop when no slot matches.
-    pending_reentry: dict[str, asyncio.Future[Envelope]] = field(
+    # B-no-listener case). Keyed by request_id, each slot holding the name of
+    # the envelope sent, because §3.3's caller test accepts a response only
+    # when its `request` is that name (`accept_response`). Empty on
+    # connections that never reenter.
+    pending_reentry: dict[str, PendingCall] = field(
         default_factory=dict,
     )
     #: `EXTENSION-NETWORK` 1.15 ① — has the INITIATOR shown it serves inbound
@@ -1134,7 +1145,9 @@ class ReentryChannel:
             raise RuntimeError(
                 f"duplicate reentry request_id {request_id!r} on this connection"
             )
-        self.conn_state.pending_reentry[request_id] = future
+        self.conn_state.pending_reentry[request_id] = PendingCall(
+            future, request_name(envelope.to_dict()),
+        )
         try:
             async with self.conn_state.get_write_lock():
                 await send_envelope(self.writer, envelope)
@@ -4631,15 +4644,28 @@ class Peer:
                     # * whole payload, bad CBOR -> synchronized, so we STAY.
                     #   Closing here would destroy every admitted request on a
                     #   multiplexed connection to punish one bad frame.
-                    # * truncated payload / oversize -> NOT synchronized. The
-                    #   next byte is not a length prefix, so a peer that kept
-                    #   reading would parse the following frame's head as this
+                    # * oversize -> answered at its prefix, then its body
+                    #   is skipped, unbuffered, and the session stays (go
+                    #   `-09-b` G-09b-2). If the stream ends inside the body
+                    #   it is truncated, and the close is forced.
+                    # * truncated payload -> NOT synchronized. The next byte
+                    #   is not a length prefix, so a peer that kept reading
+                    #   would parse the following frame's head as this
                     #   frame's tail. The close is forced, not chosen.
                     #
                     # ⚠ This peer closed on ALL of them, so the coded frame
                     # landed and the connection died anyway — arm (f) fails on
                     # a peer that emits the frame and closes, which is why the
                     # arm exists separately from (a).
+                    if isinstance(e, PayloadTooLargeError):
+                        if await skip_frame_body(reader, e.declared_length):
+                            logger.info(
+                                "[conn-rx] peer=%s refused an oversize frame "
+                                "(%d bytes), skipped its body and STAYED "
+                                "(§4.11 arm (f))", who, e.declared_length,
+                            )
+                            continue
+                        break
                     if getattr(e, "stream_synchronized", False):
                         logger.info(
                             "[conn-rx] peer=%s refused an undecodable frame "
@@ -4971,19 +4997,31 @@ class Peer:
                         # V7 §6.11(b) / GUIDE-CONFORMANCE §7a.2a: a response on
                         # an accepted connection is the reply to a reentry
                         # EXECUTE this peer originated back over the same wire
-                        # (outbound-to-a-caller-with-no-listener). Demux it to
-                        # the waiting Future. Absent a matching slot it is a
-                        # genuinely unexpected server-push — log and drop, as
-                        # before, rather than tearing the connection down.
-                        rid = envelope.root.get("data", {}).get("request_id", "")
-                        fut = conn_state.pending_reentry.pop(rid, None)
-                        if fut is not None:
-                            if not fut.done():
-                                fut.set_result(envelope)
-                        else:
+                        # (outbound-to-a-caller-with-no-listener), resolved
+                        # only if it passes §3.3's caller test.
+                        #
+                        # ⛔ **This popped by `request_id` and tested nothing**
+                        # (go `-09-b` G-09b-4): an unsigned forgery naming a
+                        # request py sent back over this session ended the
+                        # wait, while the dialer's reader loop, one function
+                        # away, ran the full test. One function now serves
+                        # both. A response that fails it is discarded and
+                        # counted, the request stays outstanding, and nothing
+                        # is written back (§3.3).
+                        verdict = accept_response(
+                            conn_state.pending_reentry, envelope,
+                            responder_identity=(
+                                conn_state.session.remote_identity_entity()
+                                if conn_state.session else None
+                            ),
+                        )
+                        if verdict is not None:
+                            conn_state.discarded_response_frames += 1
                             logger.warning(
-                                "Received unexpected EXECUTE_RESPONSE "
-                                "(request_id=%r; no pending reentry)", rid,
+                                "§3.3: EXECUTE_RESPONSE request_id=%r "
+                                "discarded (%s), %d so far on this connection",
+                                envelope.root.get("data", {}).get("request_id"),
+                                verdict, conn_state.discarded_response_frames,
                             )
 
                     else:
@@ -5091,9 +5129,9 @@ class Peer:
             # Wake any reentry waiter so an in-flight outbound-over-inbound
             # EXECUTE doesn't hang for its full deadline when the connection
             # drops (V7 §6.11(b)). Mirrors Connection._reader_loop's finally.
-            for rid, fut in list(conn_state.pending_reentry.items()):
-                if not fut.done():
-                    fut.set_exception(
+            for rid, call in list(conn_state.pending_reentry.items()):
+                if not call.future.done():
+                    call.future.set_exception(
                         ConnectionError(
                             "connection closed before reentry response for "
                             f"request_id={rid!r}"
@@ -6364,13 +6402,14 @@ class Peer:
         request_id = execute.request_id
         if request_id in conn_state.pending_reentry:
             return False
-        conn_state.pending_reentry[request_id] = future
+        ping_envelope = Envelope(
+            root=execute.to_entity(conn_state.connect.active_hash_format),
+        )
+        conn_state.pending_reentry[request_id] = PendingCall(
+            future, request_name(ping_envelope.to_dict()),
+        )
         try:
-            await self._send_locked(
-                writer, conn_state, Envelope(
-                    root=execute.to_entity(conn_state.connect.active_hash_format),
-                ),
-            )
+            await self._send_locked(writer, conn_state, ping_envelope)
             response_env = await asyncio.wait_for(future, timeout=timeout_s)
         finally:
             conn_state.pending_reentry.pop(request_id, None)

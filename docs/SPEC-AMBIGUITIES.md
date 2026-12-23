@@ -31,6 +31,29 @@ deleting the thing.**
 
 ---
 
+## SA-PY-154 — §6.2's path check at `revoke` and `configure`: is the peer's own act "a null caller capability"?
+
+**Status:** open, **routed 2026-12-09** in py's `-09-a` §3 item 1 (to go and arch). Found answering go's G-09b-6 (`e20493eb`, `HandlerContext.CheckActPath`).
+
+**The text.** §6.2 *"`revoke` and `configure` are authorized on the path they write `[MUST]`"*: *"A null caller
+capability is no authority here, as at §5.2: the peer's own withdrawal is a peer-level write (§6.8) or a dispatch
+presenting an authority that covers P."* §6.2 *Mints at a caller's request*: the peer's own acts *"are an explicit
+state of the dispatch, never a null capability (§5.2)."*
+
+**Why it matters.** One reading: a dispatch marked the peer's own is not a null capability, so it passes (go's
+`CheckActPath`: *"the peer's own act passes"*, at both). The other: the sentence names the peer's own withdrawal and
+sends it elsewhere, so a revoke or configure dispatch presenting nothing refuses whatever its origin. **py does both:**
+`_handle_revoke` refuses the peer's own act (`403 capability_denied`), and `_handle_configure` admits it unbounded,
+reading S-15's exemption (seeding a policy at bootstrap is local configuration).
+
+**What we do meanwhile.** Nothing changed. A handler acting on its own behalf is judged by its grant at both, as go now
+does (G-09b-6, `tests/integration/test_g09b6_an_own_behalf_act_is_judged_by_its_grant.py`); this is only the peer's
+own act. **Also open at arch, not ours to add to:** whether `ZERO_HASH` at `revoke` is refused at all. py answers
+`400 invalid_params`, with go (G-09b-5).
+
+**Proposed edit.** One sentence after the quoted one: *"A dispatch that is the peer's own act (§5.2) is not a null
+capability, and passes this check"*, or its negation. Either one makes the two operations agree.
+
 ## SA-PY-153 — core `-K` K2: two chain refusals sit outside §5.5's passes, so §5.2's first-failing-step rule does not place them
 
 **Status:** routed with our `-08-u` report to arch and go. **Built at py** as they stood: both run at collection,
@@ -357,7 +380,7 @@ and §4.2's reuse condition. Name C2's advertisement knob in §7.
 
 ## SA-PY-138 — what an ABSENT capability is, in process, is defined nowhere, and py read it as "no decodable `grants` list"
 
-**Status:** ✅ **RULED IN OUR SHAPE 2026-11-21** (`-C` Am. 1): an act is the peer's own only by its origin; an undecodable capability is `403`. ⚠ py has no origin marker, and three readers treat an *absent* capability as the peer's own act (`_subscriber_verdict`, revision's `_principal_may_get`, LOCAL-FILES/CONTENT `_admitted`); audit owed. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (py `ROUTING-2026-11-20-a-entity-core-go-entity-system-architecture-the-whole-round-is-built-at-py-and-the-text-does-not-say-ten-things-it-needs-to`). Found building go `-20-c` §3 item 4.
+**Status:** ✅ **RULED IN OUR SHAPE 2026-11-21** (`-C` Am. 1): an act is the peer's own only by its origin; an undecodable capability is `403`. ✅ **Re-audited 2026-12-09: built, and none of the three is a fail-open.** py carries the origin: `DispatchOrigin` on `HandlerContext`, read through `peer_own_act` / `no_authority` (`entity_core/handlers/context.py`, `ae0c76c`); the dispatcher sets `PEER` only where the peer marks its own act, and a sub-dispatch re-rooted at a presented capability is `REQUEST`. All three readers key on it, not on absence: `subscription._subscriber_verdict` (`peer_own_act`; an absent, unmarked capability is refused first by `caller_authority_refusal` at `subscribe`), revision `_principal_may_get` (through `_scoped` = `not peer_own_act`), and CONTENT `_admitted` / LOCAL-FILES `_admit_by_hash` (`peer_own_act`, else the principal's own `get`). Absent and unmarked reads as a principal holding nothing, so it never covers more than a present capability would; absent is unbounded only on a dispatch marked `PEER`. Gates: `tests/unit/test_dispatch_origin.py` (`TestSubscription`, `TestRevisionReaders`, `TestContentGet`, `TestLocalFilesAdmit`) and `ABSENT_CAP_ALLOWED` in `tests/unit/test_caller_capability_decode_refuses.py`, which also refuses the three local predicates named below. Still open upstream: our proposed sentence (P-20a-12). Was: ⚠ py had no origin marker, and three readers treated an *absent* capability as the peer's own act; audit owed. arch `ROUTING-2026-11-21-r-entity-core-go-THE-CORE-ROUND-ALL-EIGHT-RULED-H-10-WITHDRAWN-YOU-WERE-RIGHT-TWICE-AND-AN-ABSENT-PRINCIPAL-FAILS-OPEN-AT-GO` §7. Was: **open, routed** (py `ROUTING-2026-11-20-a-entity-core-go-entity-system-architecture-the-whole-round-is-built-at-py-and-the-text-does-not-say-ten-things-it-needs-to`). Found building go `-20-c` §3 item 4.
 
 **The text.** S-15: *"the peer's own acts are not at a caller's request"*, naming startup, local configuration and the
 peer's own registrations. go `-20-c` §3 item 4: *"A capability that is present and does not decode refuses; it never
@@ -4493,6 +4516,15 @@ the members whose frame was consumed whole** — `(a1)`, `(b)`, `(c)`, `(d)`, `(
 
 Filed independently by this seat and by `entity-core-rust`; arch's note records that *"all
 three ground-up implementations already carry the split in code; the text did not."*
+
+⛔ **2026-12-09: the filing's arm-(c) paragraph below was wrong, and py's code kept it after
+the ruling did not.** The ruling binds (f) to (c), and rightly: the length prefix completed, so
+the body can be **skipped**, read and discarded in bounded chunks, never buffered or decoded,
+which is all §4.10(a) refuses. py answered `413` and closed until go's
+`core_preadmission_multiplex_inflight_survives` (c) measured it (go `-09-b` G-09b-2; go and
+rust closed too). The serve loop now answers at the prefix, skips the body and stays
+(`skip_frame_body`), and
+`test_an_oversize_frame_between_two_valid_ones_costs_neither_a_response` drives it.
 
 ⚠ **The check-set half was verified here rather than assumed:** py's arm-(f) class is
 `TestArmFTheConnectionSurvivesASYNCHRONIZEDRefusal` and its truncated class asserts no

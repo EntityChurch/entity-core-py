@@ -862,6 +862,10 @@ SUBSTITUTE_HTTP_HANDLER_MANIFEST = build_handler_manifest(
     # S-13: `substitute/chain.py` reads both — `source_peer_id` pins which
     # peer a substitution may be sourced from, `substitute_types` which
     # types it may carry. Both narrow, so both are restrictions.
+    # ⚠ It reads them from a `system/substitute/sources:consult` entry, and
+    # §5.6 asks THAT handler's declaration, which this is not: a built peer
+    # declares neither key there, so a constrained consult entry is skipped.
+    # Held strict-xfail in tests/unit/test_substitute_consult_declarations.py.
     constraint_keys=["source_peer_id", "substitute_types"],
 )
 

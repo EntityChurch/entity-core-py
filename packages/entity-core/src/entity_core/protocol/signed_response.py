@@ -53,6 +53,9 @@ frame, which is the denial §3a is meant to remove rather than relocate.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import MutableMapping
+from dataclasses import dataclass
 from typing import Any
 
 from entity_core.protocol.auth import create_signature_entity
@@ -61,7 +64,9 @@ from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.messages import ExecuteResponse
 
 __all__ = [
+    "PendingCall",
     "ResponseVerdict",
+    "accept_response",
     "response_signatures",
     "sign_response_envelope",
     "verify_response",
@@ -95,6 +100,9 @@ class ResponseVerdict:
     #: Nothing depends on it"* — and *nothing depends on it* is the whole
     #: change. The wait now ends at §6.12's `recv_timeout`.
     UNNAMED = "unnamed"
+    #: No request outstanding under the response's `request_id`: answered
+    #: already, timed out, or never sent.
+    UNMATCHED = "unmatched"
 
 
 def sign_response_envelope(
@@ -276,4 +284,61 @@ def verify_response(
         return ResponseVerdict.UNNAMED
     if request_hash is None or bytes(carried_request) != bytes(request_hash):
         return ResponseVerdict.REQUEST
+    return None
+
+
+@dataclass
+class PendingCall:
+    """One request a caller is waiting on: the Future, and the name it sent.
+
+    The name is why this is a pair and not a bare Future. §3.3's caller test is
+    *"its `request` names an envelope the caller sent and has not had
+    answered"*, which only the sender knows, and *"no response is matched by
+    `request_id` alone"*.
+    """
+
+    future: asyncio.Future[Envelope]
+    request_hash: bytes | None
+
+
+def accept_response(
+    pending: MutableMapping[str, PendingCall],
+    envelope: Envelope,
+    *,
+    responder_identity: dict[str, Any] | None,
+) -> str | None:
+    """§3.3's caller test, applied: resolve the wait this response answers.
+
+    ``None`` means accepted: the call is removed from ``pending`` and its
+    Future resolved. Otherwise the :class:`ResponseVerdict` the response was
+    discarded for, and ``pending`` is unchanged, so the request stays
+    outstanding until its deadline.
+
+    ⭐ **Every path that waits on a response resolves it here**, the dialer's
+    reader loop and the serving loop's reentry slots both. The serving loop
+    had its own demux and it popped by `request_id` with no test at all, so a
+    forged, unsigned response naming a request py sent back over a session
+    the other end opened ended that wait (go `-09-b` G-09b-4,
+    `security.caller_discards_a_response_that_fails_acceptance`).
+
+    ⚠ **Peeked, not popped.** Popping first and refusing after would hand
+    anyone on the path a one-frame denial of every request, which relocates
+    the attack rather than closing it.
+    """
+    root = envelope.root if isinstance(envelope.root, dict) else {}
+    data = root.get("data") if isinstance(root.get("data"), dict) else {}
+    request_id = data.get("request_id", "")
+    call = pending.get(request_id) if isinstance(request_id, str) else None
+    if call is None:
+        return ResponseVerdict.UNMATCHED
+    verdict = verify_response(
+        envelope,
+        responder_identity=responder_identity,
+        request_hash=call.request_hash,
+    )
+    if verdict is not None:
+        return verdict
+    pending.pop(request_id, None)
+    if not call.future.done():
+        call.future.set_result(envelope)
     return None

@@ -21,6 +21,7 @@ from entity_core.capability.checking import (
     get_scope,
     matches_id_scope,
 )
+from entity_core.handlers.context import constraint_keys_declared
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.storage.indexes import (
     IndexManager,
@@ -375,10 +376,7 @@ def _resolve_grant_fields(
     # included (read in the granter's frame, as dispatch reads it).
     grant = find_matching_grant(
         ctx.caller_capability, operation, QUERY_HANDLER_PATTERN, ctx.local_peer_id,
-        declared_constraint_keys=(
-            ctx.constraint_keys_for(QUERY_HANDLER_PATTERN)
-            if ctx.constraint_keys_for is not None else None
-        ),
+        declared_constraint_keys=constraint_keys_declared(ctx, QUERY_HANDLER_PATTERN),
         resource_targets=ctx.resource_targets,
         granter_peer_id=ctx.caller_capability_granter_peer_id,
     )

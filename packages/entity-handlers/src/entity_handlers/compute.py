@@ -4577,12 +4577,19 @@ def _installation_entry(
     constraint keys — the same call :func:`_dispatch_matched_compute_entry`
     makes for an explicit request. ``None`` when no entry authorizes it, or
     the granter's frame cannot be resolved.
+
+    ⛔ **The keys are the stored ``system/handler``'s, through the peer's
+    resolver, as install's were** (S-13, §5.6). This read
+    ``COMPUTE_HANDLER_MANIFEST``'s literal, which agrees only while nothing
+    rewrote the stored entry: re-registered declaring no key, ``install``
+    skipped the budgeted entry and matched another, and every re-evaluation
+    ran under the budget it skipped
+    (``test_compute_installation_entry_reads_the_stored_declarations.py``).
     """
     from entity_core.capability.checking import (
         find_matching_grant,
         granter_frame_peer_id,
     )
-    from entity_handlers.manifest import COMPUTE_HANDLER_MANIFEST
 
     ep = state.emit_pathway
     if ep is None:
@@ -4601,9 +4608,7 @@ def _installation_entry(
         return None
     return find_matching_grant(
         grant_data, "install", "system/compute", local,
-        declared_constraint_keys=frozenset(
-            COMPUTE_HANDLER_MANIFEST.data.get("constraint_keys") or [],
-        ),
+        declared_constraint_keys=constraint_keys_declared(state, "system/compute"),
         resource_targets=[root_path],
         granter_peer_id=frame,
     )

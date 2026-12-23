@@ -114,9 +114,10 @@ def test_a_whole_frame_refusal_leaves_the_stream_synchronized(
     §9: arm (f) binds *"the members whose frame was consumed whole"*, and
     `0.8.2.26` **exempts (a2) structurally, not as a concession** — a
     desynchronized stream has no next frame boundary, so the admitted request's
-    response has no frame to travel in. Oversize is the same case: the payload
-    is still in the socket and draining it is the unbounded read §4.10(a)
-    exists to refuse.
+    response has no frame to travel in. Oversize is raised at its prefix with
+    the body still unread, so it too is ``False`` when raised; the serving
+    loop then skips the body (``skip_frame_body``) and stays, which is §9 (f)'s
+    member (c) and is driven in ``test_preadmission_refusal_4_11.py``.
 
     ⚠ So ``stream_synchronized = False`` is a claim that the frame was **not**
     consumed whole, and exactly two causes can make it. Listing them here

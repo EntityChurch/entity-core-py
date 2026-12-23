@@ -23,7 +23,7 @@ from typing import Any
 
 from entity_core.capability.checking import find_matching_grant
 from entity_core.capability.temporal import temporal_validity
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, constraint_keys_declared
 from entity_core.utils.ecf import Hash, compute_ecf_hash, hash_equals
 
 logger = logging.getLogger(__name__)
@@ -274,14 +274,10 @@ def _find_consult_grants(
     if not targets:
         return []
 
-    declared = (
-        ctx.constraint_keys_for(SUBSTITUTE_SOURCES_HANDLER)
-        if ctx.constraint_keys_for is not None else None
-    )
     entry = find_matching_grant(
         cap_data, CONSULT_OPERATION, SUBSTITUTE_SOURCES_HANDLER, ctx.local_peer_id,
         now=now_ms,
-        declared_constraint_keys=declared,
+        declared_constraint_keys=constraint_keys_declared(ctx, SUBSTITUTE_SOURCES_HANDLER),
         resource_targets=list(targets),
         granter_peer_id=ctx.caller_capability_granter_peer_id,
     )

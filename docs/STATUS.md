@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-08 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.12 and `EXTENSION-NETWORK` 1.25, with core `-J` and `-K` and two `EXTENSION-COMPUTE` drafts ahead of their fold_
+_Updated: 2026-12-09 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.12 and `EXTENSION-NETWORK` 1.25, with core `-J` and `-K` and two `EXTENSION-COMPUTE` drafts ahead of their fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-08 at `7283 passed, 81 skipped in 213.00s`, exit 0.** The
+measured 2026-12-09 at `7334 passed, 81 skipped, 2 xfailed in 222.67s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,22 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## Code that arrives as data runs with no authority, a handler runs the body it registered, and Entity Core Protocol 0.8.4.12 (2026-12-08, latest)
+## A forged response no longer ends a wait, an oversize frame no longer ends a session (2026-12-09, latest)
+
+Fixes found by the Go implementation's cross-implementation validator at its newest check set, which added nine
+checks. Each change is listed in `CHANGELOG.md` under `[Unreleased]`.
+
+- **A response is accepted only if it passes the caller's test on every connection.** Responses to requests this peer
+  sends back over a session the other end opened were matched by their `request_id` alone, so a forged, unsigned
+  response was accepted. One function now applies the test everywhere, and a test refuses any second one.
+- **An oversize frame is answered `413` and the session continues**, so requests already in flight on it are
+  answered. It was answered and the session closed.
+- **`system/capability:revoke` judges a malformed `token` `400 invalid_params`**, as it judges any other parameter.
+- **Two grant readers that read every constraint key as declared when handed a context with no resolver now read
+  none**, and compute's re-evaluations read the same declarations `install` did.
+- **Measured with the Go implementation's cross-implementation validator** at both content-hash formats: exit 0 on every pass that measures this peer. All-surfaces pass: **`1990 · 1971 P · 18 W · 0 F · 1 S @ sha256:0fcc138e…0e230`** at SHA-256 and `1972 P · 17 W` at SHA-384 on the same check set (the one extra warning is a timing signal under host load). The one skip is the declared §3.3 row (`SA-PY-36`).
+
+## Code that arrives as data runs with no authority, a handler runs the body it registered, and Entity Core Protocol 0.8.4.12 (2026-12-08)
 
 The batch that closes the post-0.8.4 round: Entity Core Protocol 0.8.4.11 and 0.8.4.12 with `EXTENSION-NETWORK` 1.25,
 and five drafts built ahead of their fold. Each change is listed with what a caller must do in `CHANGELOG.md` under
