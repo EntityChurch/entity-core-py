@@ -44,6 +44,7 @@ from entity_core.peer.extensions import Extension
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
+from entity_core.storage.own_code import OwnCodeWriteDeniedError, own_code_pathway
 from entity_core.utils.ecf import (
     compute_ecf_hash,
     ecf_encode,
@@ -5073,7 +5074,16 @@ def _freeze_subgraph(
         type="system/compute/subgraph",
         data={**subgraph.data, "status": "frozen"},
     )
-    ep.emit(subgraph_path, frozen_subgraph, EmitContext(source="handler"))
+    # The record is COMPUTE's bookkeeping, so its rewrite is COMPUTE's own
+    # code, under COMPUTE's grant (core -C Am. 8 §14). The result above is the
+    # installer's path, on the authority install recorded.
+    try:
+        own_code_pathway(ep, "system/compute").emit(
+            subgraph_path, frozen_subgraph,
+            EmitContext(source="handler", handler_pattern="system/compute", operation="freeze"),
+        )
+    except OwnCodeWriteDeniedError:
+        logger.warning("compute: the frozen record at %s was not written", subgraph_path, exc_info=True)
 
 
 # ---------------------------------------------------------------------------

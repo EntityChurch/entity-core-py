@@ -2077,3 +2077,18 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   `tests.continuation_caps.bind_as_installed` or `tests.identity_round_helpers.mark_configured`. A record that IS the
   authority (role data, a LOCAL-FILES root) is §22.0's administration kind and gets no proof — the observer that
   minted from it is what was removed.
+
+- ⚠ **A HOOK, SWEEP, TIMER OR RECOVERY WRITES THROUGH ITS HANDLER'S OWN-CODE PATHWAY AND DISPATCHES WITH `acting_as`
+  — NEVER THE RAW PATHWAY, NEVER A PEER GRANT.** *2026-12-11 (second session), core `-C` Am. 8 §14, arch `-10-c` ①,
+  G-10c-R1. Twelve sites wrote with no authority at once: IDENTITY ×3, ROLE's sweep, auto-version, CLOCK, HISTORY,
+  SUBSCRIPTION's markers and terminations, COMPUTE's freeze, DISCOVERY's candidates, and NETWORK's timer dispatched
+  under a full-access grant. Enforcement point: `entity_core/storage/own_code.py` (`own_code_pathway`,
+  `own_code_context`; `extension_execute(acting_as=…)`), the per-site arms in
+  `tests/integration/test_c_am8_row64d_own_code_writes.py`, the coverage row in `tests/unit/test_own_code.py`, and
+  `tests/unit/test_pathway_keyed_registries_key_on_the_real_pathway.py`. The candidate gate is a census of
+  `_add_internal_hook` registrants that write.* A new own-code site also needs its paths in the handler's declared grant
+  (`builtin_scopes`), and the fixtures that drive it over a bare `EmitPathway` need `tests.own_code_grants.grant_own_code`
+  — a bare pathway has no resolver, so own code there writes nothing (that is the point). **Not here:** a write FOR a
+  principal (a COMPUTE result, a delivery, REVISION's completion) runs on that principal's stored authority re-checked
+  at the write (arch `-10-s` G-10g-3), not on the handler's grant. CONTINUATION's grant is `*` on everything, so its
+  sweeps convert to a judge that refuses nothing until it narrows.

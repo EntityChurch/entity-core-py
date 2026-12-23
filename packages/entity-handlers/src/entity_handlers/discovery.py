@@ -66,12 +66,21 @@ from entity_core.crypto.identity import decode_peer_id
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from entity_core.storage.own_code import OwnCodeWriteDeniedError, own_code_pathway
 from entity_core.utils.ecf import ecf_encode
 from entity_handlers._common import (
     error_response as _error,
+)
+from entity_handlers._common import (
     normalize_hash as _normalize_hash,
+)
+from entity_handlers._common import (
     now_ms as _now_ms,
+)
+from entity_handlers._common import (
     ok_response as _ok,
+)
+from entity_handlers._common import (
     params_data as _params_data,
 )
 
@@ -414,6 +423,7 @@ class DiscoveryExtension(Extension):
         grace_multiplier: int = DEFAULT_GRACE_MULTIPLIER,
     ) -> None:
         self._emit_pathway: Any | None = None
+        self._own: Any | None = None
         self._local_peer_id: str | None = None
         self._backends: dict[str, DiscoveryBackend] = {}
         self._state: dict[str, _BackendState] = {}
@@ -432,6 +442,9 @@ class DiscoveryExtension(Extension):
             logger.warning("DiscoveryExtension: no emit_pathway; discovery disabled")
             return
         self._emit_pathway = ctx.emit_pathway
+        # The candidate surface is DISCOVERY's own code: it writes under
+        # DISCOVERY's grant (core -C Am. 8 §14), never as the peer.
+        self._own = own_code_pathway(ctx.emit_pathway, "system/discovery")
         self._local_peer_id = ctx.peer_id
         for backend in self._backends.values():
             try:
@@ -520,7 +533,13 @@ class DiscoveryExtension(Extension):
         chash = candidate.compute_hash()
         if self._emit_pathway is not None:
             uri = self._candidate_uri(backend, obs.candidate_id)
-            self._emit_pathway.emit(uri, candidate, EmitContext.bootstrap())
+            try:
+                self._own.emit(uri, candidate, EmitContext.bootstrap())
+            except OwnCodeWriteDeniedError:
+                # Not covered by DISCOVERY's grant: nothing is bound, so
+                # nothing is tracked (core -C Am. 8 §14).
+                logger.warning("discovery: candidate %r not written", uri, exc_info=True)
+                return None
         st.live[obs.candidate_id] = _CandidateState(
             candidate_hash=chash, last_seen=observed_at, ttl_ms=obs.ttl_ms,
         )
@@ -534,7 +553,7 @@ class DiscoveryExtension(Extension):
         if st is None or candidate_id not in st.live:
             return
         if self._emit_pathway is not None:
-            self._emit_pathway.entity_tree.remove(
+            self._own.entity_tree.remove(
                 self._candidate_uri(backend, candidate_id)
             )
         st.live.pop(candidate_id, None)
@@ -622,7 +641,7 @@ class DiscoveryExtension(Extension):
                     cid, old_ttl = k, cs.ttl_ms
                     break
         if cid is not None and st is not None:
-            self._emit_pathway.emit(
+            self._own.emit(
                 self._candidate_uri(backend, cid), successor, EmitContext.bootstrap(),
             )
             st.live[cid] = _CandidateState(

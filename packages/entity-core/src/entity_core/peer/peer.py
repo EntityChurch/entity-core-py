@@ -155,6 +155,12 @@ REFUSED_DRAIN_S = 2.0
 #: `Peer._close_refused_authenticate`.
 REFUSED_SESSION_BOUND_S = PRE_AUTHENTICATION_DEADLINE_S + REFUSED_DRAIN_S
 
+#: §4.0 *Close*: *"A drain MAY be cut off after a declared deadline
+#: (RECOMMENDED 30 s)"*. The deadline of :meth:`Peer.drain`, the drain of an
+#: established session, which may still owe answers to admitted requests.
+#: go's `drainDeadline` is the same.
+SESSION_DRAIN_DEADLINE_S = 30.0
+
 
 def _handshake_source(observed_address: str | None) -> str:
     """§4.10 (h)'s *"per source"* key: the host, without the port.
@@ -914,6 +920,19 @@ class PeerConnectionState:
     #: is lost — the dialer's loop runs from establishment, so its first ping
     #: arrives within one idle interval.
     initiator_serves_inbound: bool = False
+    #: ⭐ **§4.0 *Close* (1): this peer intends to close, so it admits
+    #: nothing new.** Set by :meth:`Peer.drain`; the serving loop then answers
+    #: every EXECUTE `503 session_closing` until its `CLOSE` is out, and
+    #: discards every one after it. ⛔ Nothing wrote that refusal until
+    #: 2026-12-11: `stop()` cancelled the serving loop, so an EXECUTE that
+    #: arrived while admitted ones were still being answered was never read,
+    #: and over `plain` its caller could not learn *not admitted*.
+    draining: bool = False
+    #: The handler tasks this session admitted and has not finished: the
+    #: *"admitted, unanswered"* requests a `CLOSE` must not be sent over.
+    pending_handlers: set[asyncio.Task[None]] = field(default_factory=set)
+    #: The task serving this session, which ends when the session does.
+    serve_task: asyncio.Task[Any] | None = None
     #: `EXTENSION-NETWORK` 1.12 — the acceptor half of the keepalive.
     #:
     #: ``last_activity`` is a monotonic stamp bumped by **inbound traffic we
@@ -1532,6 +1551,11 @@ class Peer:
         # Create handler grants per IMPLEMENTATION-SPEC §5.3
         # Each handler gets a grant stored at system/capability/grants/{pattern}
         peer._create_handler_grants(handler_grants_to_create)
+        # Core -C Am. 8 §14: a handler's own code writes under the grant just
+        # minted, resolved and verified exactly as dispatch resolves it.
+        peer.emit_pathway.handler_grant_resolver = (
+            lambda pattern: peer._resolve_handler_grant(pattern)[0]
+        )
 
         # V7 §6.9a peer-authority-bootstrap (F27): materialize the
         # principal-level owner cap + any declared seed-policy entries at
@@ -1572,8 +1596,9 @@ class Peer:
                 presenting: dict[str, Any] | None = None,
                 ceiling_pattern: str | None = None,
                 open_connection_only: bool = False,
+                acting_as: str | None = None,
             ) -> ExecuteResult:
-                """Execute a request from an extension using system grant.
+                """Execute a request from an extension's own code.
 
                 Extensions use a full-access grant for internal operations
                 like notification delivery. ``included`` carries request-side
@@ -1596,6 +1621,14 @@ class Peer:
 
                 ``open_connection_only`` (SDK open-only S1): an extension
                 starting a pass that may not dial — a timer's — marks it here.
+
+                ``acting_as`` (core -C Am. 8 §14, arch -10-c ①): with nothing
+                presented, the dispatch is the named handler's own code and
+                runs under that handler's grant, verified as dispatch verifies
+                it. ⛔ **It ran under a full-access grant of this peer's**: a
+                timer, *"dispatching or not"*, is its handler's act and never
+                the peer's (rust moved the same NETWORK timer off its peer
+                root). A non-presenting call that names no handler is refused.
                 """
                 if presenting is not None:
                     ceiling: dict[str, Any] = {}
@@ -1617,25 +1650,20 @@ class Peer:
                         presenting=presenting,
                         open_connection_only=open_connection_only,
                     )
-                # Use full access grant for extension operations
-                system_grant = {
-                    "grants": [g.to_dict() for g in create_full_access_grant()],
-                    "granter": peer.keypair.peer_id,
-                    "grantee": peer.keypair.peer_id,
-                }
-                # Core -C Amendment 1: the origin is stated, and it is a
-                # CALLER's request — the fail-closed default — because this
-                # one closure carries both the peer's own acts (re-arming its
-                # own timers) and acts FOR a principal (a subscriber's
-                # notification, a continuation poke), and it cannot tell them
-                # apart. It changes nothing today: the full-access grant above
-                # is PRESENTED, and a presented capability is a caller's
-                # whatever the origin says. Whether that grant is the peer's
-                # own act or the fail-open written another way is routed to
-                # arch as SA-PY-142 (`ROUTING-2026-11-23-a-…` §1.2); until it
-                # is ruled, the behaviour stays as it is.
+                if acting_as is None:
+                    return ExecuteResult(
+                        status=403, code="permission_denied",
+                        error="an extension's own dispatch names the handler it "
+                              "acts as (core -C Am. 8 §14)",
+                    )
+                own = peer._authorize_handler_grant(acting_as)
+                if isinstance(own, _DispatchDenied):
+                    return ExecuteResult(
+                        status=own.status, code="permission_denied", error=own.message,
+                    )
+                handler_grant = own[0]
                 return await peer._dispatch_local_execute(
-                    uri, operation, params, system_grant, bounds, None,
+                    uri, operation, params, handler_grant, bounds, None,
                     resource_targets=resource_targets,
                     included=included,
                     reactive_trigger=reactive_trigger,
@@ -3663,6 +3691,80 @@ class Peer:
             except Exception as e:
                 logger.warning(f"Extension shutdown error: {e}")
 
+    async def drain(self, deadline_s: float = SESSION_DRAIN_DEADLINE_S) -> None:
+        """§4.0 *Close*, both halves, on every established session it serves.
+
+        > *"(1) A peer that intends to close stops admitting: a later EXECUTE
+        > is refused `503 session_closing` … (2) When it holds no admitted,
+        > unanswered request, it sends `CLOSE` … afterwards it reads and
+        > discards every EXECUTE without admitting it, and still delivers to
+        > its caller a response that arrives for a request of its own."*
+
+        So a caller learns *not admitted* for what it sent late, rather than
+        *outcome unknown* when the transport goes. Returns when every session
+        it began draining has ended, or at ``deadline_s``, when what is left
+        is ended with no further byte. **It closes nothing else**:
+        :meth:`stop` follows it, as go's ``Drain`` precedes ``Close``. Not run
+        by :meth:`stop` itself, which must stay prompt for an embedder that
+        wants no drain.
+
+        Scope: the sessions this peer **accepted**. A dialed connection ends
+        through its own teardown, which sends its `CLOSE` (`Connection`).
+        """
+        sessions = [
+            conn_state
+            for conn_state, stream in list(self._live_sessions.values())
+            if isinstance(stream, SessionStream)
+            and conn_state.is_connected
+            and not stream.close_sent
+            and conn_state.serve_task is not None
+        ]
+        if not sessions:
+            return
+        deadline = asyncio.get_running_loop().time() + deadline_s
+        await asyncio.gather(
+            *(self._drain_session(c, deadline) for c in sessions),
+            return_exceptions=True,
+        )
+
+    async def _drain_session(
+        self, conn_state: PeerConnectionState, deadline: float,
+    ) -> None:
+        """One session's drain (:meth:`drain`), ended by ``deadline``."""
+        loop = asyncio.get_running_loop()
+        _, stream = self._live_sessions.get(id(conn_state), (None, None))
+        serve_task = conn_state.serve_task
+        if not isinstance(stream, SessionStream) or serve_task is None:
+            return
+        conn_state.draining = True
+        # A ping is a request of our own, and nothing is written after our
+        # `CLOSE`: the loop is the connection's, and the connection is ending.
+        self._cancel_accepted_keepalive(conn_state)
+        pending = set(conn_state.pending_handlers)
+        if pending:
+            await asyncio.wait(pending, timeout=max(0.0, deadline - loop.time()))
+        if not conn_state.pending_handlers and not serve_task.done():
+            # ⚠ **Under the session's write lock**: the serving loop may be
+            # writing a `503` at this moment, and a `CLOSE` must sit on a
+            # frame boundary. An admitted request still unanswered at the
+            # deadline gets no `CLOSE` at all — sending one would state that
+            # none is outstanding — and the session is ended below.
+            try:
+                async with conn_state.get_write_lock():
+                    await stream.send_close()
+            except Exception as exc:  # noqa: BLE001 — the transport went
+                logger.debug("[drain] no `CLOSE` sent (%s)", exc)
+        # The session ends at the other end's `CLOSE` (the loop reads it as
+        # the stream's clean end) — or at the deadline, with no more bytes.
+        remaining = max(0.0, deadline - loop.time())
+        done, _ = await asyncio.wait({serve_task}, timeout=remaining)
+        if not done:
+            logger.info(
+                "[conn-close] reason=drain_deadline — §4.0: the drain is cut "
+                "off at its declared deadline",
+            )
+            stream.end_now()
+
     async def serve_forever(self) -> None:
         """Serve until cancelled."""
         if self._server:
@@ -4400,7 +4502,9 @@ class Peer:
         conn_state.observed_address = _peername_of(writer)
         # Tracks in-flight handler tasks for this connection so we can
         # drain them on close (and so the GC doesn't reap them mid-run).
-        pending_handlers: set[asyncio.Task[None]] = set()
+        # On the state, because `Peer.drain` reads it too.
+        pending_handlers = conn_state.pending_handlers
+        conn_state.serve_task = task
 
         # ------------------------------------------------------------------
         # ⭐ **§4.10 (e), (f) and (h) — THE PRE-AUTHENTICATION BOUNDS**, each
@@ -4824,6 +4928,26 @@ class Peer:
                         # substrate ops see them regardless of arrival path.
                         self._store_included_entities(envelope)
                         self._keep_received_capability_chains(envelope)
+
+                    if msg_type == Execute.TYPE and conn_state.draining:
+                        # ⭐ **§4.0 *Close*: a closing session admits
+                        # nothing.** *"(1) … a later EXECUTE is refused
+                        # `503 session_closing` … (2) … afterwards it reads
+                        # and discards every EXECUTE without admitting it."*
+                        # §5.2 places it *"before anything in it is read"*,
+                        # so above member types: an EXECUTE whose `uri` is
+                        # not text is answered `503` here, not `400`.
+                        if not writer.close_sent:
+                            await self._send_locked(
+                                writer, conn_state,
+                                Envelope(root=ExecuteResponse.session_closing(
+                                    readable_request_id(
+                                        envelope.root.get("data"),
+                                    ),
+                                ).to_entity()),
+                                request=envelope,
+                            )
+                        continue
 
                     if msg_type == Execute.TYPE:
                         data = envelope.root.get("data", {})

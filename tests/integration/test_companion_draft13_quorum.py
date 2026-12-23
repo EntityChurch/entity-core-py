@@ -53,6 +53,7 @@ from entity_handlers.quorum import (
     quorum_handler,
 )
 from entity_handlers.tree import tree_handler
+from tests.own_code_grants import grant_own_code
 from tests.trie_envelopes import snapshot_envelope
 
 # ---------------------------------------------------------------------------
@@ -73,6 +74,9 @@ def _make_ctx(*, pattern: str = "system/quorum") -> Ctx:
     content_store = ContentStore()
     entity_tree = EntityTree(keypair.peer_id)
     pathway = EmitPathway(content_store, entity_tree)
+    # A merge runs IDENTITY's arrival pass, its own code, under its grant
+    # (core -C Am. 8 §14); a peer mints it at build.
+    grant_own_code(pathway, keypair, "system/identity")
     handler = HandlerContext(
         local_peer_id=keypair.peer_id,
         remote_peer_id=keypair.peer_id,

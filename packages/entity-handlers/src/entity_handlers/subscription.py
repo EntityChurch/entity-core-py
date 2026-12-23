@@ -37,6 +37,7 @@ from entity_core.storage.emit import (
     EmitContext,
     InternalHook,
 )
+from entity_core.storage.own_code import own_code_pathway
 from entity_core.utils.ecf import Hash, hash_equals
 from entity_handlers._chain_proof import (
     effect_at,
@@ -2080,7 +2081,9 @@ class SubscriptionExtension(Extension):
         # chain_id and request_id from its context.
         request_id = sub.subscription_id  # the chain-step identity for delivery
 
-        pathway = self._ctx.emit_pathway
+        # The engine is SUBSCRIPTION's own code: the marker is written under
+        # SUBSCRIPTION's grant (core -C Am. 8 §14), never as the peer.
+        pathway = own_code_pathway(self._ctx.emit_pathway, SUBSCRIPTION_HANDLER_PATTERN)
 
         class _Shim:
             emit_pathway = pathway
@@ -2133,7 +2136,10 @@ class SubscriptionExtension(Extension):
                 f"system/subscription/{subscription_id}"
             )
             ctx = EmitContext.protocol(author=self._ctx.peer_id)
-            self._ctx.emit_pathway.delete(uri, ctx)
+            # SUBSCRIPTION's own code (core -C Am. 8 §14).
+            own_code_pathway(
+                self._ctx.emit_pathway, SUBSCRIPTION_HANDLER_PATTERN,
+            ).delete(uri, ctx)
 
 
 def _liveness_unanswered(not_live: str) -> bool:

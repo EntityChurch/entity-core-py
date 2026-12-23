@@ -64,7 +64,7 @@ there is no second place a marker can live and no promotion to get right. See
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from typing import Any, Protocol, runtime_checkable
 
 from entity_core.protocol.entity import Entity
@@ -437,6 +437,14 @@ def write_revocation_marker(
         marker_data["reason"] = reason
 
     marker = _Entity(type="system/capability/revocation", data=marker_data)
+    # A marker write is a `revoke`: an extension's own code that only ever
+    # adds markers holds `system/capability: revoke` over `revocations/*` and
+    # never tree `put` there (core -C Am. 8 §14, ROLE R4;
+    # :mod:`entity_core.storage.own_code`).
+    # The act is a revoke whatever operation ran it (a sweep, an unassign),
+    # so the tag is set, never only defaulted.
+    if is_dataclass(emit_ctx) and getattr(emit_ctx, "operation", None) != "revoke":
+        emit_ctx = replace(emit_ctx, operation="revoke")
     try:
         result = emit_pathway.emit(path, marker, emit_ctx)
     except MemoryError as exc:

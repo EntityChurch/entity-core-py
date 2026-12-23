@@ -90,21 +90,14 @@ gate once the corrected harness lands.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
-import hashlib
 import secrets
 import time
 import weakref
 from typing import Any
 
-from entity_core.protocol.bounds import (
-    Bounds,
-    BUDGET_EXHAUSTED_CODE,
-    BUDGET_EXHAUSTED_MESSAGE,
-    TTL_EXHAUSTED_CODE,
-    TTL_EXHAUSTED_MESSAGE,
-)
 from entity_core.capability.checking import effective_resource_targets
 from entity_core.capability.delegation import (
     ChainCollectStatus,
@@ -112,9 +105,17 @@ from entity_core.capability.delegation import (
     collect_chain_bundle,
 )
 from entity_core.handlers.context import ExecuteResult, HandlerContext
-from entity_core.protocol.entity import Entity
+from entity_core.protocol.bounds import (
+    BUDGET_EXHAUSTED_CODE,
+    BUDGET_EXHAUSTED_MESSAGE,
+    TTL_EXHAUSTED_CODE,
+    TTL_EXHAUSTED_MESSAGE,
+    Bounds,
+)
 from entity_core.protocol.delivery import DeliverySpec
+from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from entity_core.storage.own_code import real_pathway
 from entity_core.storage.retention import Effect
 from entity_core.utils.ecf import Hash, is_hash_ref
 from entity_core.utils.path import invariant_signature_path, sanitize_path_segment
@@ -124,7 +125,6 @@ from entity_handlers._armed import (
     disarm_continuation,
 )
 from entity_handlers._chain_proof import (
-    find_request_signature,
     effect_at,
     hold_until_bound,
     is_pre_bind,
@@ -135,9 +135,9 @@ from entity_handlers._chain_proof import (
 )
 from entity_handlers._common import (
     at_a_callers_request,
+    caller_authority_refusal,
     caller_capability_data,
     caller_grants,
-    caller_authority_refusal,
     require_single_resource_target,
 )
 from entity_handlers._common import (
@@ -1256,10 +1256,10 @@ def _chain_authors_for(ctx: HandlerContext) -> _ChainAuthors | None:
     emit_pathway = ctx.emit_pathway
     if emit_pathway is None:
         return None
-    state = _chain_authors.get(emit_pathway)
+    state = _chain_authors.get(real_pathway(emit_pathway))
     if state is None:
         state = _ChainAuthors()
-        _chain_authors[emit_pathway] = state
+        _chain_authors[real_pathway(emit_pathway)] = state
     return state
 
 
@@ -1996,10 +1996,10 @@ _join_sweep_states: "weakref.WeakKeyDictionary[Any, _JoinSweepState]" = (
 
 def _join_sweep_state_for(ctx: HandlerContext) -> _JoinSweepState:
     emit_pathway = ctx.emit_pathway
-    state = _join_sweep_states.get(emit_pathway)
+    state = _join_sweep_states.get(real_pathway(emit_pathway))
     if state is None:
         state = _JoinSweepState()
-        _join_sweep_states[emit_pathway] = state
+        _join_sweep_states[real_pathway(emit_pathway)] = state
     return state
 
 
@@ -3647,10 +3647,10 @@ _marker_collect_states: weakref.WeakKeyDictionary[Any, _MarkerCollectState] = (
 
 
 def _marker_collect_state_for(emit_pathway: Any) -> _MarkerCollectState:
-    state = _marker_collect_states.get(emit_pathway)
+    state = _marker_collect_states.get(real_pathway(emit_pathway))
     if state is None:
         state = _MarkerCollectState()
-        _marker_collect_states[emit_pathway] = state
+        _marker_collect_states[real_pathway(emit_pathway)] = state
     return state
 
 

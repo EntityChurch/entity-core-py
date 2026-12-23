@@ -199,12 +199,23 @@ _declare(
            "one of the three go's gate went red on.",
 )
 _declare(
-    "system/history", serves=True, own=[],
-    reason="serves caller-directed paths; go's gate went red here.",
+    "system/history", serves=True,
+    own=[_g(["system/tree"], ["put"], ["system/history/head/*"])],
+    reason="serves caller-directed paths; go's gate went red here. Its own "
+           "grant is the recorder's (core -C Am. 8 §14, G-10c-R1): the "
+           "transition it binds at `system/history/head{uri}`, nothing else.",
 )
 _declare(
-    "system/compute", serves=True, own=[],
-    reason="serves caller-directed paths; go's gate went red here.",
+    "system/compute", serves=True,
+    own=[_g(["system/tree"], ["put"], ["system/compute/processes/*"])],
+    reason="serves caller-directed paths; go's gate went red here. Its own "
+           "grant is its bookkeeping's (core -C Am. 8 §14, G-10c-R1): a "
+           "freeze rewrites the installation record at "
+           "`system/compute/processes/*` (go's list). A result is the "
+           "installer's path, written on the installation grant re-verified "
+           "at every re-evaluation (arch -10-s G-10g-3), never on this. The "
+           "grant an entity-native handler evaluates under is that handler's "
+           "own, so this widens no evaluation.",
 )
 _declare(
     "system/local-files", serves=True, own=[],
@@ -229,7 +240,26 @@ _declare(
 )
 
 _declare(
-    "system/identity", serves=True, own=[],
+    "system/identity", serves=True,
+    own=[
+        _g(["system/tree"], ["put"], [
+            "system/identity/events/*",
+            "system/identity/granted-controller-caps/*",
+            "system/capability/grants/identity/peer-to-controller/*",
+            "system/capability/issued/*",
+            "/*/system/signature/*",
+            "/*/system/identity/internal/cert/*",
+            "/*/system/identity/public/cert/*",
+            "/*/system/identity/relationships/*",
+            "system/identity/contacts/*",
+            # The arrival pass judges a `quorum-publish` (it seeds a contact's
+            # anchor) and unbinds one it refuses, in any namespace. go seeds
+            # from a publish and never unbinds one, so go's list has no
+            # quorum path. A pattern takes a trailing `*` only.
+            "/*/system/quorum/*",
+        ]),
+        _g(["system/capability"], ["revoke"], ["system/capability/revocations/*"]),
+    ],
     reason="⭐ **Every path IDENTITY binds for a caller is DERIVED** — §5.3's "
            "tier paths, a lifecycle event's canonical path, "
            "`publish_attestation`'s new path — each containing the hash of an "
@@ -245,8 +275,16 @@ _declare(
            "declaration the ceiling is the empty own grant, which admits "
            "nothing**, so adding the checks without this line would refuse "
            "every `create_attestation` — the trap rust hit on item 44 and go "
-           "hit on item 45. Its own grant stays empty: the authority is the "
-           "caller's. The bound also has to cover `system/quorum/*` under "
+           "hit on item 45. What it binds for a caller stays under the "
+           "caller's authority. ⭐ **Its own grant is its own code's** (core "
+           "-C Am. 8 §14, G-10c-R1): the arrival pass, the revocation sweep "
+           "and the `peer_config` link cascade write through "
+           "`entity_core.storage.own_code` under exactly this — its event "
+           "log, the caps it mints, indexes and records as issued, the "
+           "signatures it keeps, the cert and relationship bindings an "
+           "arrival unbinds in any namespace, and `revoke` (never tree `put`) "
+           "over `revocations/*` (arch -10-s G-10g-1). go declares the same "
+           "paths (`ext/identity/own_code_scope.go`). The bound also has to cover `system/quorum/*` under "
            "`system/quorum` `create`, because `create_quorum` composes into "
            "QUORUM's namespace and is checked in QUORUM's frame; the "
            "serve-any-caller-path bound covers that by construction rather "
@@ -268,9 +306,9 @@ _declare(
            "`system/signature/*`: the signature it keeps is the peer's own "
            "`keep` through the execution context (Am. 1 §8.3), and ROLE never "
            "unbinds it. The serve bound is declared empty so it does not move "
-           "(go declared the same). ⚠ Data, not yet an enforcement point: "
-           "this seat's own-code writes are not checked against the "
-           "handler's grant (G-10c-R1, open).",
+           "(go declared the same). Enforced on ROLE's own code — the "
+           "exclusion sweep writes through `entity_core.storage.own_code` "
+           "(core -C Am. 8 §14, G-10c-R1).",
 )
 
 # --- the handlers that sub-dispatch, and therefore need authority -----------
@@ -290,8 +328,15 @@ _declare(
 )
 _declare(
     "system/clock", serves=True,
-    own=[_g(["system/subscription"], ["subscribe"], ["system/clock/tick/*"])],
-    reason="`tick` delegates through a subscription (go's table).",
+    own=[
+        _g(["system/subscription"], ["subscribe"], ["system/clock/tick/*"]),
+        _g(["system/tree"], ["put"],
+           ["system/clock/logical", "system/clock/vector", "system/clock/hlc"]),
+    ],
+    reason="`tick` delegates through a subscription (go's table). The second "
+           "entry is advancement's, CLOCK's own code (core -C Am. 8 §14, "
+           "G-10c-R1): the three clock states it binds on every write (go "
+           "`OwnCodePaths`).",
 )
 _declare(
     "system/inbox", serves=True,
@@ -303,16 +348,30 @@ _declare(
 )
 _declare(
     "system/subscription", bound=subscription_serve_bound(),
-    own=[_g(["*"], ["receive"], ["/*/*"])],
-    reason="delivery dispatches `receive` at the subscriber's handler. This "
-           "is reader (3): it presents its OWN grant, not the inbox's.",
+    own=[
+        _g(["*"], ["receive"], ["/*/*"]),
+        _g(["system/tree"], ["put"],
+           ["system/runtime/chain-errors/*", "system/subscription/*"]),
+    ],
+    reason="delivery dispatches `receive` at the subscriber's handler, "
+           "presenting the deliver token, and this grant is only the ceiling "
+           "on what may be sent (`ceiling_pattern`). The second entry is the "
+           "engine's own code (core -C Am. 8 §14, G-10c-R1): the §4.7 `lost` "
+           "markers it binds and the records a termination removes (go's "
+           "list). It covers no `receive`, so it widens no delivery.",
 )
 _declare(
     "system/revision", serves=True,
-    own=[_g(["system/tree"], ["get", "put", "merge"], ["/*/*"])],
-    reason="revision applies a checkout/merge through the tree. ⚠ go narrowed "
-           "its entry 1 from *\"the default self-grant, verbatim\"* to "
-           "`merge` — the declared-name trap, in go's own manifest.",
+    own=[_g(["system/tree"], ["put"], ["system/revision/*", "system/tree/tracking-config/*"])],
+    reason="⭐ **Its own code's writes, and nothing else** (core -C Am. 8 "
+           "§14, G-10c-R1): auto-version advances head and branch under "
+           "`system/revision/{ph}/` (§9.5); `system/tree/tracking-config/*` is "
+           "§9.5's addition for §6.1's config hook (rust R-10d-1; arch -10-s "
+           "§3m). It was tree `get`/`put`/`merge` on `/*/*`, which would have "
+           "let the own-code judge refuse nothing. ⚠ Narrowing it moved no "
+           "local row (the entry carries no `peers`, and the merge strategy "
+           "runs on the caller's capability); the cross-peer pull and push "
+           "rows are the gate's to confirm. go's entry 3 is the same.",
 )
 _declare(
     "system/network", serves=True,
@@ -431,6 +490,15 @@ _declare(
            "without running the gate.",
 )
 _declare(
+    "system/discovery",
+    own=[_g(["system/tree"], ["put"], ["system/discovery/candidate/*"])],
+    reason="announce and browse act on its own subtree; it makes no "
+           "sub-dispatch and serves no caller-named path under its own grant. "
+           "Its grant is the candidate surface's (core -C Am. 8 §14, "
+           "G-10c-R1): scan observations, goodbyes and successors, written "
+           "by its own code at `system/discovery/candidate/*` (go's list).",
+)
+_declare(
     "system/continuation", serves=True,
     own=[_g(["*"], ["*"], ["/*/*"])],
     reason="⚠ **The whole space, and the reason is a reading only go holds "
@@ -471,7 +539,6 @@ for _pattern, _why in (
     # Companion item 45. See its entry.
     ("system/attestation", "pure over the entity and signatures it is handed: it reaches no path of its own."),
     ("system/registry", "writes its own subtree directly."),
-    ("system/discovery", "announce and browse act on its own subtree; it makes no sub-dispatch and serves no caller-named path under its own grant."),
     # `system/relay` is declared below, not here — the reason it sat in this
     # list was true of ONE of its two hops. See its entry.
     # `system/network` is declared below, not here — it is the one built-in

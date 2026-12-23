@@ -36,6 +36,7 @@ from entity_handlers.compute import (
     ERR_ROOT_EXPRESSION_CHANGED,
     ComputeExtension,
 )
+from tests.own_code_grants import grant_own_code
 
 WILDCARD_CAP = {
     "grants": [{
@@ -61,6 +62,8 @@ def rig():
     content_store = ContentStore()
     entity_tree = EntityTree(keypair.peer_id)
     emit_pathway = EmitPathway(content_store, entity_tree)
+    # A freeze is COMPUTE's own code, under its grant (core -C Am. 8 §14).
+    grant_own_code(emit_pathway, keypair, "system/compute")
 
     ext = ComputeExtension()
     ext.initialize(ExtensionContext(keypair=keypair, emit_pathway=emit_pathway))

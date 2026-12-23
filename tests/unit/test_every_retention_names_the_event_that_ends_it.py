@@ -95,6 +95,12 @@ KINDS_ENDING_WITH_THE_CONNECTION = {
 #: the cost item 3c names is specific: every re-configure grew both what the
 #: peer holds and the set of signatures `keep` accepts over it.
 KINDS_ENDING_WHEN_THEIR_AUTHORITY_IS_UNBOUND = {
+    "revision": (
+        "the record at `system/revision/{H}/applying` — kept-version §3j.2: "
+        "the capability an apply ran under is kept while its record is bound, "
+        "and the record is removed when head advances, when a completion runs "
+        "or refuses, and by §3l when the apply did not write it"
+    ),
     "handler-grant": (
         "the grant at `system/capability/grants/{pattern}` — `unregister` "
         "unbinds it, a plain `tree:put` removal unbinds it, and a `register` "

@@ -1242,3 +1242,15 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
   targets and a pattern still owe `ambiguous_resource` and `malformed_resource`, and `put` answered `200` to both. **A
   census row has three arms; leaving one out of the set says nothing about the other two.** `tree:get`'s present arms
   are not settled: it has a set-valued absent case, and nothing ruled is sent to it.
+
+- **A WIRE-VISIBLE VALUE DERIVED BY FORMULA IS READ AGAINST THE SIBLING KERNELS BEFORE IT IS PINNED, AND A ROW THAT
+  CITES THE SPEC FOR A LITERAL READING DEFENDS THE READING, NOT THE SPEC.** *2026-12-11, REVISION DRAFT 2 review
+  (G-10o-2). SA-PY-181. Enforcement point for this instance:
+  `tests/unit/test_revision_keep_both_h8.py::TestTheName::test_hex8_is_the_digests_first_four_bytes`; for the class,
+  none mechanical.* `keep-both` names its copy `…keep-both-{hex8}`, and §5.1's pseudocode reads
+  `hex(remote_hash)[0:8]`. py took that literally, format code included, so every name began `00`. A row in
+  `test_revision_extension.py` pinned it as *"Per spec: … full hash including algorithm byte"*. go and rust both take
+  the digest. One pair of heads merged to two roots, and nothing local could see it, because the value only has to
+  agree with another kernel's. **When the value lands in a path, a key or a hash another peer computes too, open the
+  other kernels' line for it** (`grep` the literal, e.g. `keep-both-`) before writing the row. A reading only you hold
+  is a split, and your row will defend it.

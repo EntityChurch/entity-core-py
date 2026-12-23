@@ -27,11 +27,12 @@ from entity_core.handlers.context import peer_own_act
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
+from entity_core.storage.own_code import own_code_pathway
 from entity_handlers.manifest import error_response as _error_response
 
 if TYPE_CHECKING:
     from entity_core.handlers.context import HandlerContext
-    from entity_core.storage.emit import EmitPathway, InternalHook
+    from entity_core.storage.emit import EmitPathway
 
 logger = logging.getLogger(__name__)
 
@@ -270,7 +271,7 @@ class _TransitionRecorder:
             return
 
         # 5. Build transition entity
-        emit = ext._emit_pathway
+        emit = ext._own
         head_path = f"system/history/head{event.uri}"
         full_head_uri = emit.entity_tree.normalize_uri(head_path)
         previous_transition_hash = emit.entity_tree.get(full_head_uri)
@@ -655,6 +656,9 @@ class HistoryExtension(Extension):
 
         self._emit_pathway = ctx.emit_pathway
         self._local_peer_id = ctx.peer_id
+        # The recorder is HISTORY's own code: it writes under HISTORY's grant
+        # (core -C Am. 8 §14), never as the peer.
+        self._own = own_code_pathway(ctx.emit_pathway, "system/history")
         self._config_index = _ConfigIndex(ctx.peer_id)
 
         # Load existing configs from tree

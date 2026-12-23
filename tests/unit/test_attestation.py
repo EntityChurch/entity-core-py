@@ -1041,6 +1041,21 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _assert_answers(result: dict, result_type: str, hash_member: str) -> None:
+    """§6.1–§6.3: each operation answers its own result type, whose one
+    member names the hash — `revoke`'s is `revocation_hash`. All three
+    answered `create-result` with an undefined `stored_at` until 2026-12-11.
+    The published definition is held to the same members."""
+    from entity_core.types.definitions import get_all_type_entities
+
+    assert result["result"]["type"] == result_type
+    assert set(result["result"]["data"]) == {hash_member}
+    published = next(
+        e for e in get_all_type_entities() if e.data["name"] == result_type
+    )
+    assert set(published.data["fields"]) == {hash_member}
+
+
 class TestCreateHandler:
     def test_create_rejects_missing_resource_target(self):
         """Per SI-7/SI-22 (v1.1): :create without resource_targets MUST
@@ -1076,6 +1091,7 @@ class TestCreateHandler:
             "system/attestation", "create", params, ctx.handler,
         ))
         assert result["status"] == 200
+        _assert_answers(result, "system/attestation/create-result", "attestation_hash")
         h = result["result"]["data"]["attestation_hash"]
         full = ctx.pathway.entity_tree.normalize_uri(path)
         assert ctx.pathway.entity_tree.get(full) == h
@@ -1145,6 +1161,7 @@ class TestSupersedeHandler:
             "system/attestation", "supersede", params, ctx.handler,
         ))
         assert result["status"] == 200
+        _assert_answers(result, "system/attestation/supersede-result", "attestation_hash")
         h = result["result"]["data"]["attestation_hash"]
         new_att = ctx.pathway.content_store.get(h)
         assert new_att is not None
@@ -1183,7 +1200,8 @@ class TestRevokeHandler:
             "system/attestation", "revoke", params, ctx.handler,
         ))
         assert result["status"] == 200
-        h = result["result"]["data"]["attestation_hash"]
+        _assert_answers(result, "system/attestation/revoke-result", "revocation_hash")
+        h = result["result"]["data"]["revocation_hash"]
         rev = ctx.pathway.content_store.get(h)
         assert rev is not None
         assert rev.data["properties"]["kind"] == KIND_REVOCATION

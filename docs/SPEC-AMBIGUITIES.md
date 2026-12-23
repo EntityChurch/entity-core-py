@@ -31,6 +31,25 @@ deleting the thing.**
 
 ---
 
+## SA-PY-181 — `keep-both`'s `hex8`: the content hash's first four bytes, or its digest's
+
+**Status:** open. Found 2026-12-11 reviewing REVISION DRAFT 2 (G-10o-2); to be routed in py's next packet (to arch,
+go, rust).
+
+**The text.** `EXTENSION-REVISION` §2.3, *KeepBoth path naming*: *"the first 8 hex characters of the second entity's
+content hash"*; §5.1's pseudocode: `hash_prefix = hex(remote_hash)[0:8]`. Kept-version H-8 item 4: *"`hex8` is as
+today"*.
+
+**Why it matters.** A content hash is its format code then its digest, so read literally the eight characters start
+with the format code: `00…` for every name under ECFv1-SHA-256. go (`remote.Digest[:4]`) and rust
+(`second.digest()[0..4]`) take the digest. py took the format code, so the same pair of heads merged to two roots, and
+the kept copy's name carried no information in its first two characters.
+
+**What we do meanwhile.** The digest's first four bytes, as go and rust, with H-8's `{stem}.keep-both-{hex8}{ext}`.
+
+**Proposed edit.** *"the first 8 hex characters of the second entity's content hash **digest** (its bytes after the
+format code)"*, and `hex(digest(remote_hash))[0:8]` in the pseudocode.
+
 ## SA-PY-180 — undefined 404 codes this peer answers, beyond B-507's two
 
 **Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch). Found by the new 404 census (`tests/integration/test_undeclared_404_code_census.py`).
@@ -141,7 +160,7 @@ SDK input.
 
 ## SA-PY-173 — ROLE §5.5: a caller's chain that denies, against the cascade
 
-**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch). Joins go's `-10-b` §3 item 2 (b) and (c).
+**Status:** **drafted 2026-12-10, built** — arch `ROUTING-2026-12-10-s-entity-core-go-THE-BATCH-REPORTS-ARE-RULED-A-HOOKS-WRITE-FOR-A-PRINCIPAL-RUNS-ON-THAT-PRINCIPALS-STORED-AUTHORITY-A-ROLE-DEFINITION-MINTS-NOTHING-AND-THE-NEXT-BUILD` §6 G-10s-P2 (the ROLE draft R3, ROLE-CHAIN-DENY-1): a denying caveat on the caller's chain refuses the whole `define` before the definition is written. Built at `b7ea802`. Routed 2026-12-10 in py's `-10-a`; joined go's `-10-b` §3 item 2 (b) and (c).
 
 **The text.** §5.5's skip-and-continue covers per-assignee RL2 failures. `-N` rule 4 makes `re-derive` and `define`'s
 cascade a mint at the caller's request.
@@ -156,7 +175,7 @@ writes the definition and its cascade skips every assignee, who keeps `T_old`. A
 
 ## SA-PY-172 — `-N` rule 2 after rule 4's clamp: `max_delegation_ttl: 0` at an extension mint
 
-**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+**Status:** **drafted 2026-12-10, held here** — arch `ROUTING-2026-12-10-s-entity-core-go-THE-BATCH-REPORTS-ARE-RULED-A-HOOKS-WRITE-FOR-A-PRINCIPAL-RUNS-ON-THAT-PRINCIPALS-STORED-AUTHORITY-A-ROLE-DEFINITION-MINTS-NOTHING-AND-THE-NEXT-BUILD` §6 G-10s-P2 (core `-N` Am. 3, row CAVEAT-MINT-10): the clamp does not exempt a mint from rule 2, so a leaf with `max_delegation_ttl: 0` is `403 capability_expired` and nothing is minted. Py already answered so; the row is `tests/integration/test_n_caveat_mint_rows.py::TestCaveatMint10` (`0812c30`). Routed 2026-12-10 in py's `-10-a`.
 
 **The text.** Rule 2: a peer never stores a token whose `expires_at` is not after its `created_at`. Rule 4's clamp
 under `max_delegation_ttl: 0` gives `expires_at == created_at`.
@@ -170,7 +189,7 @@ mint the empty token. Three readings in one peer.
 
 ## SA-PY-171 — ROLE §5.6 `delegate` under `-N` rule 4
 
-**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+**Status:** **drafted 2026-12-10, built** — arch `ROUTING-2026-12-10-s-entity-core-go-THE-BATCH-REPORTS-ARE-RULED-A-HOOKS-WRITE-FOR-A-PRINCIPAL-RUNS-ON-THAT-PRINCIPALS-STORED-AUTHORITY-A-ROLE-DEFINITION-MINTS-NOTHING-AND-THE-NEXT-BUILD` §6 G-10s-P2 (the ROLE draft R2, CAVEAT-MINT-11): the leaf is the delegator's role-derived cap, and `delegate` judges the child as its child before writing anything (`403 capability_denied`, the lifetime clamped, the remaining depth carried). Built at `b7ea802`. Routed 2026-12-10 in py's `-10-a`.
 
 **The text.** `delegate` checks the new cap is attenuated from the delegator's role cap. Role-derived caps now carry
 `delegation_caveats` (rule 4).
@@ -747,7 +766,7 @@ two rows to `403 deliver_token_insufficient`. Wording only; no behaviour depends
 
 ## SA-PY-142 — `-C` Am. 1: is an extension's full-access dispatch on a principal's behalf the peer's own act?
 
-**Status:** ✅ **RULED** by arch `ROUTING-2026-11-24-a-entity-core-go-THE-RELEASE-SCORES-0-F-AND-ONE-ROUND-REMAINS-TWO-HOLES-AT-EVERY-SEAT-AND-THE-CARRIED-FORMAT-CLASS-RIDE-THE-TAG` §4: *"an act a peer performs for a principal is authorized by that principal's authority, here the stored deliver token, never a grant of the peer's own."* NETWORK's `_fire` is the peer's own act and keeps the closure. **Built** in `49dfcfd`: `extension_execute` takes `presenting=`, and subscription delivery passes the deliver token. Routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.2 (P-23a-5).
+**Status:** ✅ **RULED** by arch `ROUTING-2026-11-24-a-entity-core-go-THE-RELEASE-SCORES-0-F-AND-ONE-ROUND-REMAINS-TWO-HOLES-AT-EVERY-SEAT-AND-THE-CARRIED-FORMAT-CLASS-RIDE-THE-TAG` §4: *"an act a peer performs for a principal is authorized by that principal's authority, here the stored deliver token, never a grant of the peer's own."* NETWORK's `_fire` is the peer's own act and keeps the closure. **Built** in `49dfcfd`: `extension_execute` takes `presenting=`, and subscription delivery passes the deliver token. Routed 2026-11-23 in our `ROUTING-2026-11-23-a-entity-core-go-entity-system-architecture-the-absent-principal-hole-is-eleven-sites-not-three-and-o-draft-2-reviewed-py-re-addresses-carried-chains-at-c1` §1.2 (P-23a-5). ⚠ **Superseded for NETWORK's timer by arch `ROUTING-2026-12-10-c-entity-core-go-GO-S-EIGHT-READINGS-ARE-RULED-A-HOOK-S-WRITE-IS-ITS-HANDLER-S-A-DENYING-CHAIN-REFUSES-DEFINE-AND-NOT-APPLICABLE-IS-ESTABLISHED-BY-AN-ANSWER` ruling ①** (core `-C` Am. 8 §14): *"a hook, sweep, timer or recovery … is that handler's"*. The full-access closure is gone: `extension_execute` with nothing presented takes `acting_as` and runs under that handler's verified grant, and refuses a call naming none (2026-12-11, second session; rust moved the same timer off its peer root).
 
 **The text.** `-C` Am. 1: *"That origin is a property the dispatch carries, never one inferred from a capability being
 absent"*, and no ambient authority. **Nothing says what a dispatch the peer makes FOR a principal is.**

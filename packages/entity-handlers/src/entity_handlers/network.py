@@ -1027,6 +1027,9 @@ class NetworkExtension(Extension):
                     # follow-up Go's scope note names — so the owner-poke is not
                     # subject to the administrative caller-cap check.)
                     reactive_trigger=True,
+                    # NETWORK's own code: the dispatch runs under NETWORK's
+                    # grant, never a grant of the peer's (core -C Am. 8 §14).
+                    acting_as=NETWORK_HANDLER_PATTERN,
                 )
                 if not result.ok:
                     logger.debug(

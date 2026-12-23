@@ -35,11 +35,10 @@ from typing import TYPE_CHECKING
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
+from entity_core.storage.own_code import own_code_pathway
 from entity_core.storage.trie import build_trie, trie_diff, trie_put
 from entity_core.types.deletion_marker import deletion_marker_hash
-
 from entity_core.utils.ecf import compute_ecf_hash
-
 from entity_handlers.revision import (
     VERSION_ENTRY_TYPE,
     _active_branch_path,
@@ -74,6 +73,10 @@ def _prefix_hash_from_emit(emit: EmitPathway, prefix: str) -> str:
     """Compute hash-addressed prefix segment from an EmitPathway."""
     absolute = resolve_prefix(prefix, emit.entity_tree.local_peer_id)
     return compute_ecf_hash({"type": "system/tree/path", "data": absolute}).hex()
+
+
+#: The handler auto-version is the own code of (core -C Am. 8 §14).
+_REVISION_PATTERN = "system/revision"
 
 
 @dataclass
@@ -391,10 +394,13 @@ class AutoVersionExtension(Extension):
         config: _AutoVersionConfig,
         event: ChangeEvent,
     ) -> None:
-        """Produce a version entry for one tracked config, if applicable."""
-        emit = self._emit
-        if emit is None:
+        """Produce a version entry for one tracked config, if applicable.
+
+        REVISION's own code (core -C Am. 8 §14, arch -10-c ①): head and
+        branch are written under REVISION's grant, never as the peer."""
+        if self._emit is None:
             return
+        emit = own_code_pathway(self._emit, _REVISION_PATTERN)
 
         # The subject is the event's path relative to the ABSOLUTE prefix —
         # the subject `compute_versioned_bindings` filters on and the one the
@@ -555,7 +561,10 @@ class AutoVersionExtension(Extension):
         # (a `system/hash` wrapper entity) so revision handlers can read it
         # uniformly. Single-writer serialization under asyncio means CAS is
         # unnecessary here.
-        ectx = EmitContext(author=self._peer_id, source="handler")
+        ectx = EmitContext(
+            author=self._peer_id, source="handler",
+            handler_pattern=_REVISION_PATTERN, operation="auto-version",
+        )
         head_entity = Entity(type="system/hash", data={"hash": version_hash})
         emit.emit(head_path, head_entity, ectx)
 

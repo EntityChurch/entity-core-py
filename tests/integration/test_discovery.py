@@ -119,6 +119,9 @@ def peer():
         PeerBuilder()
         .with_keypair(Keypair.generate())
         .with_default_handlers()
+        # Registered so the peer mints DISCOVERY's grant: the candidate
+        # surface is its own code and writes under it (core -C Am. 8 §14).
+        .with_discovery_handler(enable_mdns=False)
         .build()
     )
 

@@ -49,22 +49,23 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from entity_core.capability.nonce import draw_nonce, terms_of
-from entity_core.capability.issuance import holds_issuance_record, record_issuance
 from entity_core.capability.delegation import MintCarry, mint_within_presented
+from entity_core.capability.issuance import holds_issuance_record, record_issuance
+from entity_core.capability.nonce import draw_nonce, terms_of
 from entity_core.capability.revocation import (
     REVOCATIONS_ROOT,
     marker_exists,
     write_revocation_marker,
 )
-from entity_core.handlers.context import DispatchOrigin, HandlerContext
+from entity_core.handlers.context import HandlerContext
+from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.auth import (
     create_identity_entity,
     create_signature_entity,
 )
 from entity_core.protocol.entity import Entity
-from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext, EmitPathway
+from entity_core.storage.own_code import own_code_context, own_code_pathway
 from entity_handlers._chain_proof import (
     Effect,
     effect_at,
@@ -3418,8 +3419,11 @@ class _PeerConfigLinkWatcher:
         if not event.uri.startswith(root):
             return None
         try:
+            # IDENTITY's own code: it marks under IDENTITY's grant (core -C
+            # Am. 8 §14), never as the peer.
             _cascade_peer_config_link(
-                ext._pathway, ext._local_peer_id,
+                own_code_pathway(ext._pathway, IDENTITY_HANDLER_PATTERN),
+                ext._local_peer_id,
             )
         except Exception:  # noqa: BLE001 — a hook must not halt the write
             logger.exception("identity: peer_config link cascade failed")
@@ -5776,19 +5780,10 @@ def converge_arriving_attestations(
     so narrowing phase 2a to the non-local path is deliberate and is recorded
     in `SA-PY-114` rather than assumed.
     """
-    identity_ctx = HandlerContext(
-        local_peer_id=ctx.local_peer_id,
-        remote_peer_id=ctx.remote_peer_id,
-        handler_grant={},
-        caller_capability={},
-        # Core -C Amendment 1: the peer judging what arrived is its own act
-        # (completing an act of its own, the merge's convergence), stated —
-        # never inferred from the empty capability above.
-        origin=DispatchOrigin.PEER,
-        emit_pathway=ctx.emit_pathway,
-        handler_pattern=IDENTITY_HANDLER_PATTERN,
-        keypair=getattr(ctx, "keypair", None),
-    )
+    # Core -C Am. 8 §14 (arch -10-c ①): the arrival pass is IDENTITY's own
+    # code, so it writes under IDENTITY's grant. It ran as the peer's own act,
+    # writing with no capability at all.
+    identity_ctx = _own_code_ctx(ctx)
     tree = ctx.emit_pathway.entity_tree
 
     candidates: list[tuple[str, Entity]] = []
@@ -5896,11 +5891,25 @@ def converge_arriving_attestations(
     _sweep_revoked_roads(identity_ctx)
 
 
+def _own_code_ctx(ctx: HandlerContext) -> HandlerContext:
+    """IDENTITY's own-code context (core -C Am. 8 §14, go ``OwnCodeContext``):
+    its writes are judged against IDENTITY's grant, it serves no caller, and
+    it is never the peer's own act."""
+    return own_code_context(
+        ctx.emit_pathway, IDENTITY_HANDLER_PATTERN,
+        local_peer_id=ctx.local_peer_id,
+        remote_peer_id=ctx.remote_peer_id,
+        keypair=getattr(ctx, "keypair", None),
+    )
+
+
 def _sweep_revoked_roads(ctx: HandlerContext) -> None:
     """:func:`_end_revoked_roads`, isolated (PI-5): a failure in it MUST NOT
-    fail the write that triggered it."""
+    fail the write that triggered it. It is IDENTITY's own code wherever it
+    is called from — an arrival's fixed point or `revoke-attestation` — so
+    it runs under IDENTITY's grant (core -C Am. 8 §14)."""
     try:
-        _end_revoked_roads(ctx)
+        _end_revoked_roads(_own_code_ctx(ctx))
     except Exception:
         logger.exception("identity revocation sweep failed")
 

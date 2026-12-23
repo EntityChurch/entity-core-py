@@ -62,6 +62,7 @@ from entity_handlers.role import (
     role_handler,
     startup_time_role_derived_token,
 )
+from tests.own_code_grants import grant_own_code
 
 
 # ---------------------------------------------------------------------------
@@ -1908,6 +1909,9 @@ class TestRoleExtensionFleetSweep:
         token_path = role_derived_token_path("admin", h, cap_hash)
         assert ctx.pathway.entity_tree.get(token_path) is not None
 
+        # The sweep is ROLE's own code, so it writes under ROLE's grant
+        # (core -C Am. 8 §14): the fixture binds the one ROLE declares.
+        grant_own_code(ctx.pathway, ctx.keypair, ROLE_HANDLER_PATTERN)
         ext = RoleExtension()
         ext.initialize(
             ExtensionContext(keypair=ctx.keypair, emit_pathway=ctx.pathway),
@@ -1923,6 +1927,49 @@ class TestRoleExtensionFleetSweep:
             EmitContext.bootstrap(),
         )
         assert ctx.pathway.entity_tree.get(token_path) is None
+        assert ctx.pathway.entity_tree.get(
+            f"system/capability/revocations/{cap_hash.hex()}",
+        ) is not None
+
+    @pytest.mark.parametrize("grants", [
+        None,
+        # Everything ROLE declares except the role-derived tokens and markers.
+        [{"handlers": {"include": ["system/tree"]}, "operations": {"include": ["get", "put"]},
+          "resources": {"include": ["system/role/*"]}}],
+    ], ids=["no-grant", "grant-not-covering-the-sweep"])
+    def test_the_sweep_writes_only_what_roles_grant_covers(self, grants):
+        """Core -C Am. 8 §14, row 64 (d) at ROLE (arch -10-c ①): the sweep
+        is ROLE's own code. With no ROLE grant, or one that covers neither the
+        marker nor the token's path, it writes nothing: the token stays bound
+        and no marker lands. It ran as the peer and wrote both."""
+        from entity_core.peer.extensions import ExtensionContext
+        ctx = _make_ctx()
+        role_def = Entity(
+            type=ROLE_TYPE,
+            data={"name": "operator", "grants": _full_access_grants()},
+        )
+        h = _hex_id("bob")
+        cap_hash = startup_time_role_derived_token(
+            ctx.pathway, ctx.keypair,
+            context="admin", role_def=role_def, assignee_peer_id_hex=h,
+        )
+        token_path = role_derived_token_path("admin", h, cap_hash)
+        if grants is not None:
+            grant_own_code(ctx.pathway, ctx.keypair, ROLE_HANDLER_PATTERN, grants)
+        ext = RoleExtension()
+        ext.initialize(
+            ExtensionContext(keypair=ctx.keypair, emit_pathway=ctx.pathway),
+        )
+        ctx.pathway.emit(
+            role_exclusion_path("admin", h),
+            Entity(type=ROLE_EXCLUSION_TYPE,
+                   data={"excluded_by": b"a", "excluded_at": 0}),
+            EmitContext.bootstrap(),
+        )
+        assert ctx.pathway.entity_tree.get(token_path) is not None
+        assert ctx.pathway.entity_tree.get(
+            f"system/capability/revocations/{cap_hash.hex()}",
+        ) is None
 
     def test_local_exclude_op_does_not_double_sweep(self):
         from entity_core.peer.extensions import ExtensionContext

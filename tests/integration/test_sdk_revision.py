@@ -970,6 +970,20 @@ class TestTheWireWeSend:
         assert params["data"]["remote"] == "entity://peer-b"
 
     @pytest.mark.asyncio
+    async def test_pull_carries_h8s_keep_both_fields_by_their_extension_names(self):
+        recorder = _Recorder()
+        rev = revision(recorder, PREFIX)
+
+        await rev.pull(
+            "entity://peer-b", strategy="keep-both",
+            keep_both_fields=["content"], keep_both_order="modified_at",
+        )
+
+        data = recorder.calls[0][2]["data"]
+        assert data["keep_both_fields"] == ["content"]
+        assert data["keep_both_order"] == "modified_at"
+
+    @pytest.mark.asyncio
     async def test_fetch_redirects_the_dispatch_rather_than_naming_a_peer_param(self):
         """§4's `fetch(peer, prefix)` has no counterpart in §4.4.6's params.
 

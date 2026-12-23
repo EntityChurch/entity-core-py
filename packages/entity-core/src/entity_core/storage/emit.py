@@ -482,6 +482,12 @@ class EmitPathway:
         # Which stored records a validating operation wrote (binding-admits
         # Am. 7 §20.1, Am. 9 §22.1). See :mod:`entity_core.storage.armed`.
         self._armed_records = ArmedRecords()
+        # The handler grant a handler's own code writes under (core -C Am. 8
+        # §14; :mod:`entity_core.storage.own_code`): the peer installs its
+        # dispatch resolver here at build. ``None`` — a pathway with no peer —
+        # resolves no grant, so own code writes nothing.
+        self.handler_grant_resolver: Callable[[str], dict[str, Any] | None] | None = None
+        self._own_code_grants: dict[str, tuple[Any, Any]] = {}
         self._subscriptions: list[_Subscription] = []
         self._internal_hooks: list[_InternalHookEntry] = []
         # Cascade depth: shared counter per SYSTEM-COMPOSITION §3.1

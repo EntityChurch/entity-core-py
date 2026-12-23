@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
+from entity_core.storage.own_code import real_pathway
 from entity_core.storage.trie import (
     IncompleteWalk,
     build_trie,
@@ -187,7 +188,7 @@ def tracked_root(emit: EmitPathway, prefix: str) -> bytes | None:
     this, not the tree.
     """
     uri = _storage_uri(emit, prefix)
-    wrote = _WRITTEN.get(emit, {}).get(uri)
+    wrote = _WRITTEN.get(real_pathway(emit), {}).get(uri)
     if wrote is None:
         return None
     bound = emit.entity_tree.get(uri)
@@ -215,7 +216,7 @@ def _write_root(emit: EmitPathway, prefix: str, root_hash: bytes) -> None:
     uri = _storage_uri(emit, prefix)
     # Recorded before the emit: the write fires the hooks, and the updater
     # must already read it as this tracker's.
-    _WRITTEN.setdefault(emit, {})[uri] = bytes(root_hash)
+    _WRITTEN.setdefault(real_pathway(emit), {})[uri] = bytes(root_hash)
     emit.emit(uri, trie_node, _tracker_context())
 
 
@@ -308,7 +309,7 @@ def _remove_root_for_prefix(
     for other in still_tracked or []:
         if _storage_uri(emit, other.prefix) == uri:
             return
-    _WRITTEN.get(emit, {}).pop(uri, None)
+    _WRITTEN.get(real_pathway(emit), {}).pop(uri, None)
     emit.delete(uri, _tracker_context())
 
 

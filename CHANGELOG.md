@@ -59,6 +59,33 @@ read. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
 
+- **`keep-both` merges field by field first, and names the kept copy so it keeps its extension** (kept-version H-8).
+  Both sides are kept only where a field `keep_both_fields` names conflicts (default: every field); a conflict only on
+  other fields binds one entity. `merge` and `pull` accept `keep_both_fields` and `keep_both_order`, per call; with an
+  order, the side whose `data` holds the greater unsigned value in that field keeps the path, otherwise the smaller
+  version hash. The copy is `{stem}.keep-both-{hex8}{ext}` (`notes.keep-both-0a1b2c3d.txt`), and `hex8` is now the
+  first four bytes of the digest, as other implementations compute it: it was taken with the format code, so every
+  name began `00` and two implementations merging one pair of heads made two versions.
+- **`system/revision:push` answers `501 unsupported_operation`.** It sent two operations no revision handler answers,
+  counted none as sent, and answered `200` with `status: "pushed"`. A `push` that cannot send never says it pushed
+  (FOLLOWING DRAFT 2 Amendment 2, R-8). To record what a remote holds, `fetch` from it.
+- **A `three-way` merge resolves a path whose two sides changed different fields of one entity** (`EXTENSION-REVISION`
+  §5.2); every path both sides changed was a conflict. A key one side removed and the other left unchanged is absent
+  from the result, a key set to null is not a removed one, and a path whose entity changed type on either side, or
+  whose `data` is not a map, stays a conflict (FOLLOWING DRAFT 2 Amendment 1, R-7). A dry run stores no merged entity.
+- **`system/attestation:supersede` and `:revoke` answer their own result types.** `supersede` answers
+  `system/attestation/supersede-result` `{attestation_hash}` and `revoke` answers `system/attestation/revoke-result`
+  `{revocation_hash}` (`EXTENSION-ATTESTATION` §6.2, §6.3); both answered `create-result`. `create-result` loses the
+  `stored_at` member §6.1 does not define, and the published definitions of all three types match.
+- **Security: a handler's own code writes under that handler's grant, and nothing else.** A hook, sweep, timer or
+  recovery used to write as the peer, with no authority checked. IDENTITY's arrival pass, revocation sweep and
+  `peer_config` link cascade, ROLE's exclusion sweep, REVISION's auto-version, CLOCK's advancement, HISTORY's
+  recorder, SUBSCRIPTION's `lost` markers and terminations, COMPUTE's freeze and DISCOVERY's candidates now write only
+  what their handler's declared grant covers; anything else is refused and not written. An extension's own dispatch
+  with nothing presented runs under the handler it names, never a full-access grant. Each built-in now declares the
+  grant its own code needs, and REVISION's narrows from the whole store to `system/revision/*` and its tracking
+  configuration. An application that installs an extension over a store with no peer behind it must bind that
+  handler's grant first.
 - **Security: a record a validating operation did not write runs nothing.** A continuation, a compute subgraph
   record, a REVISION `applying` record or an IDENTITY peer configuration bound by a plain `tree:put`, or arriving by
   sync, no longer advances, re-evaluates, completes an apply, mints or anchors recognition. Write them through
@@ -324,6 +351,12 @@ read. Wire identifier `entity-core/1.0`._
 
 ### Fixed
 
+- **A peer that is closing now tells its callers what it did not admit** (core §4.0 *Close*). A new EXECUTE on a
+  session this peer is closing is refused `503 session_closing`, signed and naming its request, so its caller may
+  send it again elsewhere. The peer still answers every request it admitted, sends `CLOSE` only once none is left,
+  and discards any EXECUTE after that. `entity-core start` closes its sessions this way on SIGTERM, SIGINT or the end
+  of `--max-lifetime`, for up to 30 s. A second signal stops at once. Before this, a request that arrived during
+  shutdown was never read, and a caller over `plain` could not learn that it had not been admitted.
 - **Security: on a connection this peer dialed over `plain`, a request from the other end with no `expires_at` was
   served.** It is refused `400 invalid_request`, as on connections this peer accepted (core §4.2a). And a request this
   peer sends back over a session the other peer opened now carries `expires_at` over `plain`; every conformant receiver
@@ -421,6 +454,8 @@ read. Wire identifier `entity-core/1.0`._
 
 ### Added
 
+- `Peer.drain(deadline_s=30.0)`: core §4.0's close of every session the peer accepted, run before `stop()`, and
+  `ExecuteResponse.session_closing(request_id)`, the refusal it answers with.
 - **`local/files:get-request`**, which serves only the chunks of the blob the request's path holds, judged by this
   handler's own record of that path and never by a binding a caller can write. The `local/files/get-request` type is
   installed.

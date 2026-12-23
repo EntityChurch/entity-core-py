@@ -24,12 +24,10 @@ from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import ChangeEvent, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
-
 from entity_core.utils.ecf import compute_ecf_hash
-
 from entity_handlers.auto_version import (
-    AutoVersionExtension,
     REVISION_CONFIG_TYPE,
+    AutoVersionExtension,
     _exclude_matches,
 )
 from entity_handlers.revision import (
@@ -45,7 +43,7 @@ from entity_handlers.root_tracker import (
     RootTrackerExtension,
     _root_binding_path,
 )
-
+from tests.own_code_grants import grant_own_code
 
 # ============================================================================
 # Fixtures
@@ -109,6 +107,9 @@ def _put_revision_config(
 def _setup_peer(
     emit: EmitPathway, keypair: Keypair,
 ) -> tuple[RootTrackerExtension, AutoVersionExtension]:
+    # Auto-version is REVISION's own code; it writes under REVISION's grant
+    # (core -C Am. 8 §14), which a peer mints at build.
+    grant_own_code(emit, keypair, "system/revision")
     rt = RootTrackerExtension()
     av = AutoVersionExtension()
     ctx = ExtensionContext(keypair=keypair, emit_pathway=emit)

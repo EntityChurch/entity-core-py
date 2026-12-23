@@ -44,6 +44,7 @@ from entity_handlers.compute import (
     ERR_INSTALLATION_GRANT_INVALID,
     ComputeExtension,
 )
+from tests.own_code_grants import grant_own_code
 
 _WIDE = [Grant.create(handlers=["*"], operations=["*"], resources=["*"])]
 
@@ -68,6 +69,8 @@ class _Rig:
         self.ep = EmitPathway(self.store, self.tree)
         self.me = create_identity_entity(self.kp)
         self.store.put(self.me)
+        # A freeze is COMPUTE's own code, under its grant (core -C Am. 8 §14).
+        grant_own_code(self.ep, self.kp, "system/compute")
         self.ext = ComputeExtension()
         self.ext.initialize(ExtensionContext(
             keypair=self.kp, emit_pathway=self.ep, constraint_keys_for=_declarations(),

@@ -2829,6 +2829,26 @@ def type_system_revision_config() -> Entity:
     )
 
 
+def type_system_revision_applying() -> Entity:
+    """The record an apply binds at `system/revision/{H}/applying` while it
+    transcribes (kept-version §3e.3 item 3; the name is §3g.4's `[MUST]`).
+    ``capability`` is the capability the apply ran under (§3j.2 `[MUST]`):
+    completing the apply is a row-1 access under it, and a record without one
+    completes nothing."""
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/revision/applying",
+            "fields": {
+                "prefix": {"type_ref": "system/tree/path"},
+                "version": {"type_ref": "system/hash"},
+                "from": {"type_ref": "system/hash", "optional": True},
+                "capability": {"type_ref": "system/hash", "optional": True},
+            },
+        },
+    )
+
+
 def type_system_revision_status() -> Entity:
     """Version status."""
     return Entity(
@@ -2917,6 +2937,9 @@ def type_system_revision_merge_params() -> Entity:
                 # H-7 (PROPOSAL-A-KEPT-VERSION-… §3c.3 item 2): the per-call
                 # delete-against-edit half beside the per-call `strategy`.
                 "deletion_resolution": {"type_ref": "primitive/string", "optional": True},
+                # H-8 item 2 (KEPT §3d.3): per call, like H-7's, never written.
+                "keep_both_fields": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
+                "keep_both_order": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )
@@ -3003,6 +3026,8 @@ def type_system_revision_pull_params() -> Entity:
                 "depth": {"type_ref": "primitive/uint", "optional": True},
                 "strategy": {"type_ref": "primitive/string", "optional": True},
                 "deletion_resolution": {"type_ref": "primitive/string", "optional": True},
+                "keep_both_fields": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
+                "keep_both_order": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )
@@ -4200,7 +4225,6 @@ def type_system_attestation_create_result() -> Entity:
             "name": "system/attestation/create-result",
             "fields": {
                 "attestation_hash": {"type_ref": "system/hash"},
-                "stored_at": {"type_ref": "system/tree/path", "optional": True},
             },
         },
     )
@@ -4225,14 +4249,13 @@ def type_system_attestation_supersede_request() -> Entity:
 
 
 def type_system_attestation_supersede_result() -> Entity:
-    """`system/attestation:supersede` result. Same shape as create-result."""
+    """`system/attestation:supersede` result (§6.2): `{attestation_hash}`."""
     return Entity(
         type="system/type",
         data={
             "name": "system/attestation/supersede-result",
             "fields": {
                 "attestation_hash": {"type_ref": "system/hash"},
-                "stored_at": {"type_ref": "system/tree/path", "optional": True},
             },
         },
     )
@@ -4255,14 +4278,14 @@ def type_system_attestation_revoke_request() -> Entity:
 
 
 def type_system_attestation_revoke_result() -> Entity:
-    """`system/attestation:revoke` result. Same shape as create-result."""
+    """`system/attestation:revoke` result (§6.3): `{revocation_hash}`, the
+    revocation attestation's hash. ⛔ It declared create-result's members."""
     return Entity(
         type="system/type",
         data={
             "name": "system/attestation/revoke-result",
             "fields": {
-                "attestation_hash": {"type_ref": "system/hash"},
-                "stored_at": {"type_ref": "system/tree/path", "optional": True},
+                "revocation_hash": {"type_ref": "system/hash"},
             },
         },
     )
@@ -7778,6 +7801,7 @@ ALL_TYPE_DEFINITIONS = [
     type_system_revision_merge_request,
     type_system_revision_merge_response,
     type_system_revision_config,
+    type_system_revision_applying,
     type_system_revision_status,
     type_system_revision_commit_params,
     type_system_revision_commit_result,

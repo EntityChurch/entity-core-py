@@ -737,6 +737,8 @@ class RevisionClient:
         *,
         strategy: str | None = None,
         deletion_resolution: str | None = None,
+        keep_both_fields: list[str] | None = None,
+        keep_both_order: str | None = None,
         dry_run: bool = False,
         **absorbed: Any,
     ) -> MergeResult:
@@ -747,6 +749,10 @@ class RevisionClient:
                 that spelling is absorbed (SA-PY-5).
             deletion_resolution: The delete-against-edit rule for this merge
                 only (H-7), beside ``strategy``; it outranks every config.
+            keep_both_fields: Under ``keep-both``, the fields whose conflict
+                keeps both sides; absent means every field (H-8).
+            keep_both_order: Under ``keep-both``, a field: the side whose
+                ``data`` holds the greater unsigned value there keeps the path.
             dry_run: Preview only — returns ``would_merge`` / ``would_conflict``
                 and writes nothing.
 
@@ -773,6 +779,7 @@ class RevisionClient:
             data["strategy"] = strategy
         if deletion_resolution is not None:
             data["deletion_resolution"] = deletion_resolution
+        _keep_both_params(data, keep_both_fields, keep_both_order)
         if dry_run:
             data["dry_run"] = True
         body, _ = _unwrap(await self._execute("merge", _MERGE_PARAMS, data))
@@ -931,6 +938,8 @@ class RevisionClient:
         depth: int | None = None,
         strategy: str | None = None,
         deletion_resolution: str | None = None,
+        keep_both_fields: list[str] | None = None,
+        keep_both_order: str | None = None,
     ) -> MergeResult:
         """Fetch from ``remote`` and merge its head — one handler dispatch.
 
@@ -938,8 +947,9 @@ class RevisionClient:
         (§4.4.8), so this is not the client-side orchestration §4 describes
         (SA-PY-6). The result is a merge result, including its conflict list.
 
-        ``strategy`` and ``deletion_resolution`` are a merge rule for this
-        pull only (H-7), passed to its merge unchanged and never written.
+        ``strategy``, ``deletion_resolution`` and H-8's two ``keep_both_*``
+        fields are a merge rule for this pull only, passed to its merge
+        unchanged and never written.
         """
         data: dict[str, Any] = {"prefix": self._prefix, "remote": remote}
         if remote_prefix is not None:
@@ -952,6 +962,7 @@ class RevisionClient:
             data["strategy"] = strategy
         if deletion_resolution is not None:
             data["deletion_resolution"] = deletion_resolution
+        _keep_both_params(data, keep_both_fields, keep_both_order)
         body, _ = _unwrap(await self._execute("pull", _PULL_PARAMS, data))
         return _merge_result_from(body)
 
@@ -1362,6 +1373,16 @@ def _binding_map(value: Any) -> dict[str, bytes]:
         for k, v in value.items()
         if isinstance(k, str) and isinstance(v, (bytes, bytearray))
     }
+
+
+def _keep_both_params(
+    data: dict[str, Any], fields: list[str] | None, order: str | None,
+) -> None:
+    """H-8's per-call `keep-both` fields, when given (never written)."""
+    if fields is not None:
+        data["keep_both_fields"] = list(fields)
+    if order is not None:
+        data["keep_both_order"] = order
 
 
 def _merge_result_from(body: dict[str, Any]) -> MergeResult:

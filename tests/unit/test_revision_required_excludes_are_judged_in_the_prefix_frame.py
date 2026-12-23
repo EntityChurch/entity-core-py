@@ -60,6 +60,7 @@ from entity_handlers.root_tracker import (
     TRACKING_CONFIG_TYPE,
     RootTrackerExtension,
 )
+from tests.own_code_grants import grant_own_code
 
 LOCAL = Keypair.generate().peer_id
 OTHER = Keypair.generate().peer_id
@@ -263,6 +264,9 @@ def _start(kp: Keypair, emit: EmitPathway, prefix: str, exclude: list[str]) -> N
         f"{TRACKING_CONFIG_PREFIX}under-test",
         Entity(type=TRACKING_CONFIG_TYPE, data={"prefix": prefix, "enabled": True}),
     )
+    # Auto-version is REVISION's own code; it writes under REVISION's grant
+    # (core -C Am. 8 §14), which a peer mints at build.
+    grant_own_code(emit, kp, "system/revision")
     ctx = ExtensionContext(keypair=kp, emit_pathway=emit)
     RootTrackerExtension().initialize(ctx)
     AutoVersionExtension().initialize(ctx)
@@ -381,6 +385,7 @@ async def test_a_config_set_through_the_handler_runs_with_its_excludes(peer):
     feeds itself. Every other row here writes the revision config first."""
     kp, emit, content_store = peer
     local = kp.peer_id
+    grant_own_code(emit, kp, "system/revision")
     ctx_ext = ExtensionContext(keypair=kp, emit_pathway=emit)
     RootTrackerExtension().initialize(ctx_ext)
     AutoVersionExtension().initialize(ctx_ext)

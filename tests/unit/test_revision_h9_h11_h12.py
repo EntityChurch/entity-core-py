@@ -21,7 +21,7 @@ from entity_core.handlers.context import ExecuteResult, HandlerContext
 from entity_core.peer.extensions import ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
-from entity_core.storage.emit import EmitPathway
+from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
 from entity_core.storage.trie import build_trie, collect_all_bindings
@@ -29,6 +29,7 @@ from entity_core.types.deletion_marker import is_deletion_marker
 from entity_handlers.auto_version import REVISION_CONFIG_TYPE, AutoVersionExtension
 from entity_handlers.revision import (
     _APPLYING_ARMED_KIND,
+    APPLYING_TYPE,
     CONFLICT_TYPE,
     VERSION_ENTRY_TYPE,
     _applying_generation,
@@ -44,6 +45,8 @@ from entity_handlers.root_tracker import (
     TRACKING_CONFIG_TYPE,
     RootTrackerExtension,
 )
+from tests.continuation_caps import host_grants, identity_hash, put_signed_cap
+from tests.own_code_grants import grant_own_code
 from tests.peer_ids import fixture_peer_id
 
 REMOTE_PEER = fixture_peer_id("revision_h9_h11_h12-remote-peer")
@@ -83,6 +86,9 @@ def _configure_auto_version(emit: EmitPathway, ctx: HandlerContext, prefix: str,
 
 
 def _start(emit: EmitPathway, keypair: Keypair) -> AutoVersionExtension:
+    # Auto-version is REVISION's own code; it writes under REVISION's grant
+    # (core -C Am. 8 §14), which a peer mints at build.
+    grant_own_code(emit, keypair, "system/revision")
     ext_ctx = ExtensionContext(keypair=keypair, emit_pathway=emit)
     RootTrackerExtension().initialize(ext_ctx)
     av = AutoVersionExtension()
@@ -135,7 +141,11 @@ def keypair() -> Keypair:
 
 @pytest.fixture
 def emit(keypair: Keypair) -> EmitPathway:
-    return EmitPathway(ContentStore(), EntityTree(keypair.peer_id))
+    ep = EmitPathway(ContentStore(), EntityTree(keypair.peer_id))
+    # The completion's record and head writes are REVISION's own code, under
+    # its grant (core -C Am. 8 §14), which a peer mints at build.
+    grant_own_code(ep, keypair, "system/revision")
+    return ep
 
 
 @pytest.fixture
@@ -298,11 +308,16 @@ class TestOneActIsOneVersion:
 
 
 def _interrupted_apply(
-    emit: EmitPathway, ctx: HandlerContext, *, armed: bool = True,
-) -> tuple[bytes, bytes]:
+    emit: EmitPathway, ctx: HandlerContext, keypair: Keypair, *,
+    armed: bool = True, capability: bool = True,
+) -> tuple[bytes, bytes, bytes | None]:
     """A peer that stopped partway through a fast-forward: the record names
     the target, one of its bindings landed, head still names the old version.
-    Written straight to the index — no hook ran, as no hook would after a kill."""
+    Written straight to the index — no hook ran, as no hook would after a kill.
+
+    The record names the capability the apply ran under (kept-version §3j.2),
+    kept as an apply keeps it: a root of this peer's covering its namespace,
+    signed, with its issuance record."""
     tree = emit.entity_tree
     cs = emit.content_store
     ph = _compute_prefix_hash(ctx, "proj/")
@@ -316,14 +331,20 @@ def _interrupted_apply(
     files.update({f"f{i}.txt": {"c": i} for i in range(N_FILES)})
     target = _remote_version(cs, files, [v1])
     _bind_remote_ref(ctx, "proj/", target)
-    record = Entity(type="system/hash", data={"hash": target})
+    cap = put_signed_cap(
+        emit, keypair, grantee=identity_hash(keypair), grants=host_grants(keypair),
+    ) if capability else None
+    data = {"prefix": tree.normalize_uri("proj/"), "version": target, "from": v1}
+    if cap is not None:
+        data["capability"] = cap
+    record = Entity(type=APPLYING_TYPE, data=data)
     record_uri = tree.normalize_uri(_applying_path(ph))
     tree.set(record_uri, cs.put(record))
     if armed:
         # The apply wrote this record, so it left the proof (kept-version §3l).
         emit.armed_records.arm(_APPLYING_ARMED_KIND, record_uri, _applying_generation(record))
     tree.set(tree.normalize_uri("proj/f0.txt"), cs.put(Entity(type="test/file", data={"c": 0})))
-    return v1, target
+    return v1, target, cap
 
 
 class TestAnApplyThatStoppedIsCompletedBeforeThePrefixIsServed:
@@ -331,7 +352,7 @@ class TestAnApplyThatStoppedIsCompletedBeforeThePrefixIsServed:
 
     def test_at_startup(self, emit, ctx, keypair):
         _configure_auto_version(emit, ctx, "proj/", "proj")
-        _v1, target = _interrupted_apply(emit, ctx)
+        _v1, target, _cap = _interrupted_apply(emit, ctx, keypair)
         before = {h for h, _ in _versions(emit.content_store)}
 
         _start(emit, keypair)
@@ -346,10 +367,10 @@ class TestAnApplyThatStoppedIsCompletedBeforeThePrefixIsServed:
         )
 
     @pytest.mark.asyncio
-    async def test_at_the_top_of_the_next_operation(self, emit, ctx):
+    async def test_at_the_top_of_the_next_operation(self, emit, ctx, keypair):
         """A prefix with no armed config completes at its next operation — here
         a `status`, which reads the prefix."""
-        _v1, target = _interrupted_apply(emit, ctx)
+        _v1, target, _cap = _interrupted_apply(emit, ctx, keypair)
 
         r = await revision_handler(
             "system/revision", "status", {"data": {"prefix": "proj/"}}, ctx,
@@ -367,8 +388,8 @@ class TestH11Auth3APlantedApplyingRecordAppliesNothing:
     apply wrote (REV-APPLY-RECOVERS above)."""
 
     @pytest.mark.asyncio
-    async def test_a_planted_record_is_removed_and_applies_nothing(self, emit, ctx):
-        v1, target = _interrupted_apply(emit, ctx, armed=False)
+    async def test_a_planted_record_is_removed_and_applies_nothing(self, emit, ctx, keypair):
+        v1, target, _cap = _interrupted_apply(emit, ctx, keypair, armed=False)
         ph = _compute_prefix_hash(ctx, "proj/")
 
         r = await revision_handler(
@@ -380,6 +401,72 @@ class TestH11Auth3APlantedApplyingRecordAppliesNothing:
         for i in range(1, N_FILES):
             assert emit.entity_tree.get(emit.entity_tree.normalize_uri(f"proj/f{i}.txt")) is None
         assert emit.entity_tree.get(emit.entity_tree.normalize_uri(_applying_path(ph))) is None
+
+
+class TestH11Auth2ACompletionRunsUnderTheCapabilityTheApplyRanUnder:
+    """H11-AUTH-2 (kept-version §3j.2 `[MUST]`): completing an unfinished apply
+    is a row-1 access under the capability the apply ran under, kept in its
+    record and verified again. When it no longer holds, the completion binds
+    nothing more: the landed binding stays, head stays at `from`, the record
+    is removed. The control is REV-APPLY-RECOVERS above.
+
+    ⛔ The completion took its authority from the record (§3j.1)."""
+
+    async def _settled(self, emit, ctx, keypair, **kw):
+        v1, target, cap = _interrupted_apply(emit, ctx, keypair, **kw)
+        return v1, target, cap
+
+    async def _status(self, ctx):
+        r = await revision_handler(
+            "system/revision", "status", {"data": {"prefix": "proj/"}}, ctx,
+        )
+        assert r["status"] == 200, r
+        return r["result"]["data"]
+
+    def _assert_nothing_more(self, emit, ctx, v1, head):
+        tree = emit.entity_tree
+        assert head == v1, "head moved off `from`"
+        assert tree.get(tree.normalize_uri("proj/f0.txt")) is not None, "the landed binding is kept"
+        for i in range(1, N_FILES):
+            assert tree.get(tree.normalize_uri(f"proj/f{i}.txt")) is None, f"f{i} was bound"
+        ph = _compute_prefix_hash(ctx, "proj/")
+        assert tree.get(tree.normalize_uri(_applying_path(ph))) is None, "the record stayed"
+
+    @pytest.mark.asyncio
+    async def test_the_capability_revoked_completes_nothing_more(self, emit, ctx, keypair):
+        from entity_core.capability.revocation import write_revocation_marker
+
+
+        v1, _target, cap = await self._settled(emit, ctx, keypair)
+        write_revocation_marker(emit, cap, emit_ctx=EmitContext.bootstrap(), revoked_at=1)
+        self._assert_nothing_more(emit, ctx, v1, (await self._status(ctx))["head"])
+
+    @pytest.mark.asyncio
+    async def test_a_record_naming_no_capability_completes_nothing(self, emit, ctx, keypair):
+        v1, _target, _cap = await self._settled(emit, ctx, keypair, capability=False)
+        self._assert_nothing_more(emit, ctx, v1, (await self._status(ctx))["head"])
+
+    @pytest.mark.asyncio
+    async def test_a_capability_not_covering_a_binding_completes_nothing_more(
+        self, emit, ctx, keypair,
+    ):
+        """§3j.2: *"does not cover a binding"*. The kept root covers only
+        `seed.txt` and `f0.txt`, so `f1…` are outside it."""
+        v1, target, _ = _interrupted_apply(emit, ctx, keypair, capability=False)
+        tree, cs = emit.entity_tree, emit.content_store
+        narrow = put_signed_cap(emit, keypair, grantee=identity_hash(keypair), grants=[{
+            "handlers": {"include": ["*"]}, "operations": {"include": ["*"]},
+            "resources": {"include": [tree.normalize_uri("proj/f0.txt")]},
+        }])
+        ph = _compute_prefix_hash(ctx, "proj/")
+        record = Entity(type=APPLYING_TYPE, data={
+            "prefix": tree.normalize_uri("proj/"), "version": target, "from": v1,
+            "capability": narrow,
+        })
+        uri = tree.normalize_uri(_applying_path(ph))
+        tree.set(uri, cs.put(record))
+        emit.armed_records.arm(_APPLYING_ARMED_KIND, uri, _applying_generation(record))
+        self._assert_nothing_more(emit, ctx, v1, (await self._status(ctx))["head"])
 
 
 class TestTheConflictNamesTheCallersSide:
@@ -531,3 +618,39 @@ class TestARevisionWalkThatDoesNotResolveIs502:
         assert data["code"] == "incomplete_walk"
         assert bytes(data["missing_hash"]) == bytes(base_root)
         assert bytes(data["declared_by"]) == bytes(base)
+
+
+class TestTheRecordNamesTheCapabilityTheApplyRanUnder:
+    """kept-version §3j.2 and §3g.4 `[MUST]`, the half the apply writes: an
+    apply that stops leaves a `system/revision/applying` record naming its
+    prefix, version, `from`, and the capability its bindings were checked
+    against, with that capability's chain kept."""
+
+    def test_an_apply_that_stops_leaves_the_record(self, emit, ctx, keypair):
+        from entity_handlers.revision import _transcribe
+
+        tree = emit.entity_tree
+        cap = put_signed_cap(emit, keypair, grantee=identity_hash(keypair), grants=host_grants(keypair))
+        ctx.caller_capability = emit.content_store.get(cap).data
+        ctx.caller_capability_hash = cap
+        ph = _compute_prefix_hash(ctx, "proj/")
+        v1 = emit.content_store.put(Entity(type=VERSION_ENTRY_TYPE, data={
+            "root": build_trie([], emit.content_store), "parents": [],
+        }))
+        tree.set(tree.normalize_uri(_head_path(ph)), emit.content_store.put(
+            Entity(type="system/hash", data={"hash": v1}),
+        ))
+        target = _remote_version(emit.content_store, {"a.txt": {"c": 1}}, [v1])
+
+        def _stop() -> list:
+            raise RuntimeError("the peer stopped")
+
+        with pytest.raises(RuntimeError):
+            _transcribe(ctx, "proj/", ph, target, EmitContext.bootstrap(), _stop)
+        bound = tree.get(tree.normalize_uri(_applying_path(ph)))
+        record = emit.content_store.get(bound)
+        assert record.type == APPLYING_TYPE
+        assert record.data == {
+            "prefix": tree.normalize_uri("proj/"), "version": target, "from": v1,
+            "capability": cap,
+        }

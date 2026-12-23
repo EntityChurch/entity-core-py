@@ -61,6 +61,7 @@ from entity_handlers.compute import (
     evaluate,
     is_error,
 )
+from tests.own_code_grants import grant_own_code
 
 ROOT_EXPRESSION_CHANGED = "root_expression_changed"
 STORE = "system/compute/builtins/store"
@@ -87,6 +88,8 @@ class _Rig:
         self.ep = EmitPathway(self.store, self.tree)
         self.me = create_identity_entity(self.kp)
         self.store.put(self.me)
+        # A freeze is COMPUTE's own code, under its grant (core -C Am. 8 §14).
+        grant_own_code(self.ep, self.kp, "system/compute")
         self.ext = ComputeExtension()
         self.ext.initialize(ExtensionContext(keypair=self.kp, emit_pathway=self.ep))
 

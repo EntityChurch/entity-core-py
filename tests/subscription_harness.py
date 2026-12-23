@@ -40,6 +40,7 @@ from entity_handlers.subscription import (
     SubscriptionExtension,
     subscription_handler,
 )
+from tests.own_code_grants import grant_own_code
 
 #: A serve bound that admits everything, so a row's verdict is the caller's
 #: capability and nothing else.
@@ -90,6 +91,9 @@ def build_harness(*, answer: ExecuteResult | None = None) -> Harness:
     # A peer holds its own identity from start (`Peer`'s init does this), and
     # load verifies a stored chain against the store alone.
     emit.content_store.put(create_identity_entity(engine))
+    # The engine is SUBSCRIPTION's own code: its markers and terminations are
+    # written under SUBSCRIPTION's grant (core -C Am. 8 §14), minted at build.
+    grant_own_code(emit, engine, "system/subscription")
     deliveries: list[Delivery] = []
 
     async def record(uri, operation, params, resource_targets=None, bounds=None,

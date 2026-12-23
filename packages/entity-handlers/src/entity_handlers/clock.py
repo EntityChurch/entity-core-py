@@ -22,7 +22,8 @@ from typing import Any
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
-from entity_core.storage.emit import ChangeEvent, EmitContext
+from entity_core.storage.emit import ChangeEvent
+from entity_core.storage.own_code import own_code_pathway
 
 logger = logging.getLogger(__name__)
 
@@ -588,7 +589,7 @@ class _ClockAdvancementHook:
         if peer_id and path.startswith(f"/{peer_id}/"):
             path = path[len(f"/{peer_id}/"):]
         try:
-            clock_state = advance_clock(self._ext._emit, peer_id, path)
+            clock_state = advance_clock(self._ext._own, peer_id, path)
             if clock_state is not None:
                 self._ext._emit.set_context_field(
                     self.CONTEXT_FIELD, clock_state, self.CONTEXT_OWNER,
@@ -607,6 +608,9 @@ class ClockExtension(Extension):
 
     def initialize(self, ctx: ExtensionContext) -> None:
         self._emit = ctx.emit_pathway
+        # Advancement is CLOCK's own code: it writes under CLOCK's grant
+        # (core -C Am. 8 §14), never as the peer.
+        self._own = own_code_pathway(ctx.emit_pathway, "system/clock")
         self._peer_id = ctx.peer_id
 
         ctx.emit_pathway.register_context_field(

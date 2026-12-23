@@ -20,35 +20,27 @@ from entity_core.peer.extensions import ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import (
-    ChangeEvent,
-    ChangeKind,
     EmitContext,
     EmitPathway,
 )
 from entity_core.storage.entity_tree import EntityTree
-
 from entity_handlers.history import (
+    CONFIG_TYPE,
     HISTORY_HANDLER_PATTERN,
     TRANSITION_TYPE,
-    CONFIG_TYPE,
-    QUERY_RESULT_TYPE,
-    ROLLBACK_RESULT_TYPE,
     HistoryConfig,
     HistoryExtension,
+    _config_order_key,
     _ConfigIndex,
-    _TransitionRecorder,
-    _ConfigWatcher,
     _is_local_history_path,
-    _prune_history,
     canonicalize_pattern,
     pattern_specificity,
-    _config_order_key,
 )
-
 
 # ============================================================================
 # Fixtures
 # ============================================================================
+from tests.own_code_grants import grant_own_code
 
 
 @pytest.fixture
@@ -67,8 +59,14 @@ def entity_tree(keypair: Keypair) -> EntityTree:
 
 
 @pytest.fixture
-def emit_pathway(content_store: ContentStore, entity_tree: EntityTree) -> EmitPathway:
-    return EmitPathway(content_store, entity_tree)
+def emit_pathway(
+    content_store: ContentStore, entity_tree: EntityTree, keypair: Keypair,
+) -> EmitPathway:
+    ep = EmitPathway(content_store, entity_tree)
+    # The recorder is HISTORY's own code; it writes under HISTORY's grant
+    # (core -C Am. 8 §14), which a peer mints at build.
+    grant_own_code(ep, keypair, "system/history")
+    return ep
 
 
 @pytest.fixture

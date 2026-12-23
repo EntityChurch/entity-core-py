@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-10 at `7921 passed, 81 skipped, 4 xfailed in 210.25s`, exit 0.** The
+measured 2026-12-11 at `8059 passed, 81 skipped, 4 xfailed in 231.00s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,36 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A record the peer did not write through its own operation runs nothing, and a role definition mints nothing (2026-12-11, latest)
+## A closing peer says what it did not admit, and two peers merging one pair of heads agree (2026-12-11, latest)
+
+- **A peer that is closing now tells its callers what it did not admit.** A request that reaches a closing session is
+  refused `503 session_closing`, signed and naming the request, so the caller can send it again elsewhere. The peer
+  still answers every request it admitted and closes the session only once none is left. `entity-core start` closes
+  its sessions this way on SIGTERM, SIGINT or the end of its lifetime.
+- **Two peers merging the same pair of revision heads now compute the same version in more cases.** A three-way merge
+  now combines two changes to different fields of one entity instead of reporting a conflict. `keep-both` merges field
+  by field first, and names its kept copy so the file keeps its extension. Its name is now derived the way other
+  implementations derive it; before, this peer's name differed from theirs, so the same merge produced two versions.
+- **`push` answers `501`**: it cannot send to a remote yet, and it used to answer that it had pushed.
+- `system/attestation:supersede` and `:revoke` answer their own result types, as the specification defines them.
+
+## Code a handler runs writes only what that handler's own grant covers (2026-12-11)
+
+Every hook, sweep, timer and recovery a handler runs now writes under that handler's own signed grant, checked at the
+write, and never as the peer. Before this, such code wrote with no authority checked at all, often triggered by data
+another party sent. Each built-in now declares the grant its own code needs, and nothing wider.
+
+- **Security:** IDENTITY's handling of arriving statements, its revocation sweep and its configuration cascade; ROLE's
+  exclusion sweep; REVISION's automatic versioning; the clock, the history recorder, the subscription engine's loss
+  markers and terminations, compute's freeze, and discovery's candidates. A write outside the handler's grant is
+  refused and nothing is written.
+- **Security:** an extension's own dispatch runs under the handler it acts for. It used to run under a full-access
+  grant of the peer's.
+- **Security:** finishing an interrupted revision apply runs under the capability the apply ran under, kept in its
+  record and checked again. When that capability has been revoked, or does not cover a path, nothing more is
+  applied. The record is now the `system/revision/applying` type the specification names.
+
+## A record the peer did not write through its own operation runs nothing, and a role definition mints nothing (2026-12-11)
 
 The next round's rulings for this peer, built ahead of their fold. Each change is listed with what a caller must do in
 `CHANGELOG.md` under `[Unreleased]`.

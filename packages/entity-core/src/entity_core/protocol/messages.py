@@ -1015,6 +1015,23 @@ class ExecuteResponse:
         return cls(request_id=request_id, status=Uint(500), result={"code": "internal_error", "message": message})
 
     @classmethod
+    def session_closing(cls, request_id: str) -> ExecuteResponse:
+        """A closing session's refusal of an EXECUTE: ``503 session_closing``.
+
+        Core §4.0 *Close* (1): the request was not admitted, and the caller
+        MAY send it again as a **new** request (§4.2a).
+        """
+        return cls(
+            request_id=request_id, status=Uint(503),
+            result={
+                "code": "session_closing",
+                "message": "this session is closing; the request was not "
+                           "admitted — resend it as a new request, under a "
+                           "new request_id (§4.0, §4.2a)",
+            },
+        )
+
+    @classmethod
     def accepted(
         cls,
         request_id: str,

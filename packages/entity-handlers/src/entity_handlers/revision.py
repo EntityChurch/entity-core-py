@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any
 from entity_core.handlers.context import HandlerContext, no_authority, peer_own_act
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from entity_core.storage.own_code import own_code_pathway, real_pathway
 from entity_core.storage.trie import (
     TRIE_NODE_TYPE,
     IncompleteWalk,
@@ -46,9 +47,16 @@ from entity_core.types.deletion_marker import (
     deletion_marker_hash,
     is_deletion_marker,
 )
+from entity_core.utils.ecf import (
+    compute_ecf_hash,
+    ecf_encode,
+    get_hash_digest,
+    hash_to_display,
+    is_zero_hash,
+)
 from entity_handlers import _frame_budget
+from entity_handlers._chain_proof import effect_at, keep_callers_chain, retain_while_bound
 from entity_handlers._common import caller_authority_refusal, incomplete_walk_response
-from entity_core.utils.ecf import compute_ecf_hash, hash_to_display, is_zero_hash
 from entity_handlers.manifest import error_response as _error_response
 from entity_handlers.root_tracker import resolve_prefix
 
@@ -1277,6 +1285,179 @@ async def _dispatch_merge_handler(
     return merged_hash
 
 
+_ABSENT = object()
+
+
+def _field_state(data: dict[str, Any], key: str) -> Any:
+    """A key's state, `(present, value)` as one comparable: absent, or the
+    value's ECF bytes. A null value is present, and differs from absent."""
+    if key not in data:
+        return _ABSENT
+    return ecf_encode(data[key])
+
+
+def _field_plan(
+    cs: Any,
+    ancestor_h: bytes | None,
+    first_h: bytes | None,
+    second_h: bytes | None,
+) -> tuple[Entity, dict[str, Any], list[str]] | None:
+    """§5.2's field merge, as FOLLOWING DRAFT 2 Am. 1 §11.1 (R-7) rules its
+    edges: ``(first, decided, conflicting keys)``, or ``None`` where the field
+    merge does not apply.
+
+    - Each key is compared as `(present, value)`, values equal when their ECF
+      bytes are; ``decided`` binds a key exactly when the chosen side binds
+      it, so a key one side removed and the other left unchanged is absent.
+    - Only within one type: ``ancestor``, ``first`` and ``second`` share it.
+      ``data`` that is not a map on any of the three, a side deleted, or no
+      ancestor: the field merge does not apply.
+    - A key both sides changed two ways is not in ``decided``: it is listed
+      among the conflicts, and the caller decides it.
+    """
+    if not (ancestor_h and first_h and second_h):
+        return None
+    if is_deletion_marker(first_h) or is_deletion_marker(second_h) or is_deletion_marker(ancestor_h):
+        return None
+    ancestor, first, second = cs.get(ancestor_h), cs.get(first_h), cs.get(second_h)
+    if ancestor is None or first is None or second is None:
+        return None
+    if not (ancestor.type == first.type == second.type):
+        return None
+    if not all(isinstance(e.data, dict) for e in (ancestor, first, second)):
+        return None
+    decided: dict[str, Any] = {}
+    conflicts: list[str] = []
+    for key in sorted(set(ancestor.data) | set(first.data) | set(second.data)):
+        a = _field_state(ancestor.data, key)
+        f = _field_state(first.data, key)
+        s_ = _field_state(second.data, key)
+        if f == s_ or s_ == a:
+            chosen = first.data
+        elif f == a:
+            chosen = second.data
+        else:
+            conflicts.append(key)
+            continue
+        if key in chosen:
+            decided[key] = chosen[key]
+    return first, decided, conflicts
+
+
+def _author(cs: Any, entity: Entity, *, store: bool) -> bytes:
+    """The merged entity's hash; stored unless this is a dry run."""
+    return cs.put(entity) if store else entity.compute_hash()
+
+
+def _three_way_fields(
+    cs: Any,
+    ancestor_h: bytes | None,
+    local_h: bytes | None,
+    remote_h: bytes | None,
+    *,
+    store: bool,
+) -> bytes | None:
+    """`three-way` (§5.2): the merged entity's hash, or ``None`` when the path
+    is not resolved — the field merge does not apply, or a field conflicts.
+
+    ⛔ **py had no field merge**: under `three-way` every path both sides
+    changed was a conflict, where landed §5.2 merges different fields of one
+    entity (`REV-THREE-WAY-FIELDS`). No validator row drives it.
+    """
+    plan = _field_plan(cs, ancestor_h, local_h, remote_h)
+    if plan is None or plan[2]:
+        return None
+    first, decided, _ = plan
+    return _author(cs, Entity(type=first.type, data=decided), store=store)
+
+
+def _uint_field(cs: Any, h: bytes, field: str) -> int | None:
+    """``field`` of the entity ``h`` names, when it is a `primitive/uint`."""
+    entity = cs.get(h)
+    if entity is None or not isinstance(entity.data, dict):
+        return None
+    value = entity.data.get(field)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _keep_both_ranked(
+    cs: Any, order: Any, local_h: bytes, remote_h: bytes, local_first: bool,
+) -> tuple[bytes, bytes]:
+    """Which side keeps the path (H-8 item 3, KEPT §3p.1): with a per-call
+    `keep_both_order`, the entity carrying the greater uint in that field;
+    otherwise, and where either lacks it or they are equal, the smaller
+    version hash, whatever the peer's own `merge_order` (``local_first``)."""
+    by_hash = (local_h, remote_h) if local_first else (remote_h, local_h)
+    if not isinstance(order, str):
+        return by_hash
+    lo, r = _uint_field(cs, local_h, order), _uint_field(cs, remote_h, order)
+    if lo is not None and r is not None and lo != r:
+        return (local_h, remote_h) if lo > r else (remote_h, local_h)
+    return by_hash
+
+
+def _keep_both_named(fields: Any) -> set[str] | None:
+    """`keep_both_fields` as a set, or ``None`` for *every field*: absent,
+    empty, or holding anything that is not a string (KEPT §3p.1)."""
+    if not isinstance(fields, list) or not fields:
+        return None
+    if not all(isinstance(f, str) for f in fields):
+        return None
+    return set(fields)
+
+
+def keep_both_name(path: str, hex8: str) -> str:
+    """The kept copy's name (H-8 item 4, KEPT §3d.3): `{stem}.keep-both-
+    {hex8}{ext}`, so `notes.txt` → `notes.keep-both-{hex8}.txt`. A last
+    segment with no `.`, or whose only `.` is its first character, keeps
+    `{path}.keep-both-{hex8}` (`Makefile`, `.profile`)."""
+    directory, _, segment = path.rpartition("/")
+    directory = f"{directory}/" if _ else ""
+    dot = segment.rfind(".")
+    if dot > 0:
+        return f"{directory}{segment[:dot]}.keep-both-{hex8}{segment[dot:]}"
+    return f"{path}.keep-both-{hex8}"
+
+
+def _keep_both(
+    cs: Any,
+    path: str,
+    ancestor_h: bytes | None,
+    local_h: bytes,
+    remote_h: bytes,
+    *,
+    local_first: bool,
+    fields: Any,
+    order: Any,
+    store: bool,
+) -> tuple[bytes, tuple[str, bytes] | None]:
+    """`keep-both` as H-8 has it: field by field first; both kept only where
+    a field `keep_both_fields` names conflicts. Returns the path's hash and
+    the kept copy, if any.
+
+    ⛔ py kept both sides whole, always, and named the copy from the first
+    four bytes of the hash **with its format code**, so `00` led every name;
+    go and rust take the digest's. One pair of heads gave two roots.
+    """
+    first, second = _keep_both_ranked(cs, order, local_h, remote_h, local_first)
+    plan = _field_plan(cs, ancestor_h, first, second)
+    if plan is not None:
+        first_entity, decided, conflicts = plan
+        named = _keep_both_named(fields)
+        if not any(named is None or k in named for k in conflicts):
+            # KEPT §3p.1 row 1: each conflicting field from the side that
+            # would keep the path, every other field as the merge decided.
+            data = dict(decided)
+            for key in conflicts:
+                if key in first_entity.data:
+                    data[key] = first_entity.data[key]
+            return _author(cs, Entity(type=first_entity.type, data=data), store=store), None
+    hex8 = get_hash_digest(second)[:4].hex()
+    return first, (keep_both_name(path, hex8), second)
+
+
 async def _merge_bindings(
     ctx: HandlerContext,
     ancestor_bindings: dict[str, bytes],
@@ -1285,6 +1466,11 @@ async def _merge_bindings(
     strategy: str,
     prefix: str = "",
     deletion_resolution: str | None = None,
+    dry_run: bool = False,
+    *,
+    local_first: bool = True,
+    keep_both_fields: Any = None,
+    keep_both_order: Any = None,
 ) -> tuple[dict[str, bytes], dict[str, dict[str, Any]], list[tuple[str, bytes]]]:
     """Three-way merge of flat binding sets (Phase 1: flatten-then-compare).
 
@@ -1399,15 +1585,24 @@ async def _merge_bindings(
                 continue
 
             if effective == "keep-both" and local_h is not None and remote_h is not None:
-                merged[path] = local_h
-                hash_prefix = remote_h[0:4].hex()
-                additional_bindings.append((path + ".keep-both-" + hash_prefix, remote_h))
+                merged[path], kept = _keep_both(
+                    ctx.emit_pathway.content_store, path, ancestor_h, local_h, remote_h,
+                    local_first=local_first, fields=keep_both_fields,
+                    order=keep_both_order, store=not dry_run,
+                )
+                if kept is not None:
+                    additional_bindings.append(kept)
             elif effective == "source-wins":
                 if remote_h:
                     merged[path] = remote_h
             elif effective == "target-wins":
                 if local_h:
                     merged[path] = local_h
+            elif effective == "three-way" and (merged_h := _three_way_fields(
+                ctx.emit_pathway.content_store, ancestor_h, local_h, remote_h,
+                store=not dry_run,
+            )) is not None:
+                merged[path] = merged_h
             else:
                 conflicts[path] = {
                     "base": ancestor_h,
@@ -1580,6 +1775,9 @@ def _applying_path(ph: str) -> str:
 #: otherwise chose the version this peer's own apply would bind.
 _APPLYING_ARMED_KIND = "revision/applying"
 
+#: kept-version §3g.4 `[MUST]`: the `applying` record's type.
+APPLYING_TYPE = "system/revision/applying"
+
 
 def _applying_generation(record: Entity) -> bytes:
     from entity_core.storage.armed import record_generation
@@ -1593,7 +1791,7 @@ def is_transcription_write(emit: EmitPathway, prefix_abs: str, event: ChangeEven
     the prefix must be the one being transcribed — so a parent config is never
     suppressed — and the write must be the transcription's — so a write of
     another kind landing in the window is still captured."""
-    held = _TRANSCRIBING.get(emit)
+    held = _TRANSCRIBING.get(real_pathway(emit))
     if not held or prefix_abs not in held:
         return False
     ectx = event.context
@@ -1603,7 +1801,7 @@ def is_transcription_write(emit: EmitPathway, prefix_abs: str, event: ChangeEven
 @contextmanager
 def _transcription(emit: EmitPathway, prefix: str):
     prefix_abs = resolve_prefix(prefix, emit.entity_tree.local_peer_id)
-    held = _TRANSCRIBING.setdefault(emit, set())
+    held = _TRANSCRIBING.setdefault(real_pathway(emit), set())
     nested = prefix_abs in held
     held.add(prefix_abs)
     try:
@@ -1614,7 +1812,7 @@ def _transcription(emit: EmitPathway, prefix: str):
 
 
 def _transcribe(
-    emit: EmitPathway,
+    ctx: HandlerContext,
     prefix: str,
     ph: str,
     target: bytes,
@@ -1626,11 +1824,35 @@ def _transcribe(
     ``apply`` writes the bindings and returns its cascade warnings. It runs
     with no await inside, so no other writer interleaves (§6.1's per-prefix
     serialization is asyncio's single thread here). If it raises, the record
-    stays and the apply is completed before the prefix is next served."""
-    record = Entity(type="system/hash", data={"hash": target})
-    record_uri = emit.entity_tree.normalize_uri(_applying_path(ph))
+    stays and the apply is completed before the prefix is next served.
+
+    ⛔ **The record carries the capability the apply ran under** (kept-version
+    §3j.2 `[MUST]`), and its chain is kept as stored authority (core §6.5):
+    completing the apply is a row-1 access under it, checked again then. It
+    was a bare `system/hash` of the version, and the completion took its
+    authority from the record."""
+    emit = ctx.emit_pathway
+    tree = emit.entity_tree
+    head_hash = tree.get(tree.normalize_uri(_head_path(ph)))
+    head = _unwrap_version_ref(emit.content_store, head_hash) if head_hash is not None else None
+    data: dict[str, Any] = {
+        "prefix": resolve_prefix(prefix, tree.local_peer_id),
+        "version": target,
+    }
+    if head is not None:
+        data["from"] = head
+    cap_hash = None if peer_own_act(ctx) else getattr(ctx, "caller_capability_hash", None)
+    if isinstance(cap_hash, (bytes, bytearray)) and cap_hash:
+        data["capability"] = bytes(cap_hash)
+    record = Entity(type=APPLYING_TYPE, data=data)
+    record_uri = tree.normalize_uri(_applying_path(ph))
     emit.emit(record_uri, record, emit_ctx)
     emit.armed_records.arm(_APPLYING_ARMED_KIND, record_uri, _applying_generation(record))
+    if "capability" in data:
+        # Retained while the record is bound; its removal ends it (whether
+        # the apply finishes, a completion runs or refuses, or §3l removes it).
+        retain_while_bound(ctx, "revision")
+        keep_callers_chain(ctx, effect_at(ctx, "revision", record_uri))
     with _transcription(emit, prefix):
         warnings = apply()
     _advance_head(emit, ph, target, emit_ctx)
@@ -1651,7 +1873,7 @@ def _transcribe_bindings(
     """`_transcribe` for an operation that applies a whole binding set."""
     emit_ctx = EmitContext.from_handler_grant(ctx, operation)
     return _transcribe(
-        ctx.emit_pathway, prefix, ph, target, emit_ctx,
+        ctx, prefix, ph, target, emit_ctx,
         lambda: _apply_bindings_on_pathway(
             ctx.emit_pathway, bindings, prefix, emit_ctx, preserve_unknown=True,
         )["cascade_warnings"],
@@ -1811,23 +2033,86 @@ def complete_pending_apply(
             "revision: the applying record at %s is not one an apply wrote: "
             "removed, nothing applied (kept-version §3l)", record_uri,
         )
-        emit.delete(record_uri, emit_ctx)
+        own_code_pathway(emit, REVISION_HANDLER_PATTERN).delete(record_uri, emit_ctx)
         return True
-    target = _unwrap_version_ref(cs, record_hash)
+    # The record and head are REVISION's own namespace (§9.5), written under
+    # its grant (core -C Am. 8 §14); the bindings are the principal's.
+    own = own_code_pathway(emit, REVISION_HANDLER_PATTERN)
+    target = record.data.get("version") if isinstance(record.data, dict) else None
     head_hash = tree.get(tree.normalize_uri(_head_path(ph)))
     head = _unwrap_version_ref(cs, head_hash) if head_hash is not None else None
-    if target is not None and head != target:
+    if isinstance(target, bytes) and head != target:
         target_bindings = _bindings_of_version(cs, target) or {}
         from_bindings = (_bindings_of_version(cs, head) or {}) if head is not None else {}
         moved = {
             p: h for p, h in target_bindings.items() if from_bindings.get(p) != h
         }
-        with _transcription(emit, prefix):
-            _apply_bindings_on_pathway(emit, moved, prefix, emit_ctx, preserve_unknown=True)
-        _advance_head(emit, ph, target, emit_ctx)
-    emit.delete(record_uri, emit_ctx)
+        why = _completion_refusal(emit, record, prefix, moved)
+        if why is not None:
+            # §3j.2: binds nothing more; head stays at `from`; the bindings
+            # that already landed stay (each was authorized when written).
+            logger.info(
+                "revision: the apply recorded at %s is not completed: %s "
+                "(kept-version §3j)", record_uri, why,
+            )
+        else:
+            with _transcription(emit, prefix):
+                _apply_bindings_on_pathway(emit, moved, prefix, emit_ctx, preserve_unknown=True)
+            _advance_head(own, ph, target, emit_ctx)
+    own.delete(record_uri, emit_ctx)
     emit.armed_records.disarm(_APPLYING_ARMED_KIND, record_uri)
     return True
+
+
+def _completion_refusal(
+    emit: EmitPathway, record: Entity, prefix: str, moved: dict[str, bytes],
+) -> str | None:
+    """Why completing the recorded apply would not be authorized, or ``None``
+    (kept-version §3j.2 `[MUST]`): a row-1 access under the standing
+    capability the apply ran under. It is verified from what was kept — held,
+    every link held, valid now, none revoked, its root's issuance record held
+    (core §6.5, :func:`stored_token_not_live`) — and every binding is `put` on
+    its path under it, in its granter's frame. A record naming no capability
+    completes nothing: the peer's own apply is the peer's to do again.
+
+    The serve-bound ceiling §3j.2 names is REVISION's declared bound, which is
+    the any-caller-path one, so it refuses nothing here and is not re-read."""
+    import time
+
+    from entity_core.capability.checking import check_path_permission, granter_frame_peer_id
+    from entity_core.capability.record_lifetime import stored_token_not_live
+
+    tree, cs = emit.entity_tree, emit.content_store
+    cap_hash = record.data.get("capability") if isinstance(record.data, dict) else None
+    if not isinstance(cap_hash, bytes):
+        return "the record names no capability"
+    try:
+        why = stored_token_not_live(cap_hash, tree, cs, now_ms=int(time.time() * 1000))
+    except Exception:  # noqa: BLE001 — a read that failed verifies nothing
+        return "the stored capability could not be read"
+    if why is not None:
+        return f"the capability it ran under is {why}"
+    cap = cs.get(cap_hash)
+    cap_data = cap.data if cap is not None and isinstance(cap.data, dict) else {}
+    local = tree.local_peer_id
+
+    def _identity(h: bytes) -> dict[str, Any] | None:
+        e = cs.get(bytes(h))
+        return e.to_dict() if e is not None else None
+
+    frame = granter_frame_peer_id(cap_data, local, _identity)
+    if frame is None:
+        return "the capability's granter frame does not resolve"
+    for rel in moved:
+        path = tree.normalize_uri(prefix + rel)
+        # No request, so no resolver: nothing declared, and an entry that
+        # carries a constraint is skipped (§5.6) — fail closed.
+        if not check_path_permission(
+            cap_data, "put", path, local, "system/tree", granter_peer_id=frame,
+            declared_constraint_keys=frozenset(),
+        ):
+            return f"the capability does not cover put on {path}"
+    return None
 
 
 def _settle_prefix(ctx: HandlerContext, prefix: Any) -> None:
@@ -2945,7 +3230,10 @@ async def _handle_merge(
     # Three-way merge
     merged_bindings, conflicts, additional_bindings = await _merge_bindings(
         ctx, ancestor_bindings, local_bindings, remote_bindings, strategy,
-        prefix=prefix, deletion_resolution=deletion_resolution,
+        prefix=prefix, deletion_resolution=deletion_resolution, dry_run=dry_run,
+        local_first=effective_local <= effective_remote,
+        keep_both_fields=params.get("keep_both_fields"),
+        keep_both_order=params.get("keep_both_order"),
     )
 
     for add_path, add_hash in additional_bindings:
@@ -3718,7 +4006,7 @@ async def _handle_cherry_pick(
         applied, warnings = _apply_version_diff(emit, prefix, diff, emit_ctx)
         return warnings
 
-    cp_cascade_warnings = _transcribe(emit, prefix, ph, cherry_hash, emit_ctx, _apply_cherry)
+    cp_cascade_warnings = _transcribe(ctx, prefix, ph, cherry_hash, emit_ctx, _apply_cherry)
 
     cp_result_data: dict[str, Any] = {
         "prefix": prefix,
@@ -3833,7 +4121,7 @@ async def _handle_revert(
         applied, warnings = _apply_version_diff(emit, prefix, diff, emit_ctx)
         return warnings
 
-    rv_cascade_warnings = _transcribe(emit, prefix, ph, revert_hash, emit_ctx, _apply_revert)
+    rv_cascade_warnings = _transcribe(ctx, prefix, ph, revert_hash, emit_ctx, _apply_revert)
 
     rv_result_data: dict[str, Any] = {
         "prefix": prefix,
@@ -4632,7 +4920,7 @@ async def _handle_pull(
     # What the remote sent in this same operation is supplied (A-67 §1:
     # *"received by pull"*); the reference just written also reaches it.
     merge_params: dict[str, Any] = {"prefix": prefix, "remote_version": head}
-    for name in ("strategy", "deletion_resolution"):
+    for name in ("strategy", "deletion_resolution", "keep_both_fields", "keep_both_order"):
         if params.get(name) is not None:
             merge_params[name] = params[name]
     return await _handle_merge(merge_params, ctx, transfer.received, as_operation="pull")
@@ -4882,160 +5170,32 @@ async def _handle_push(
     params: dict[str, Any],
     ctx: HandlerContext,
 ) -> dict[str, Any]:
-    """Update remote tracking pointer."""
-    prefix = params.get("prefix", "")
-    ph = _compute_prefix_hash(ctx, prefix)
+    """`501 unsupported_operation`: this peer's `push` cannot send.
 
-    # EXTENSION-REVISION / V7 §6.3: the prefix is CALLER-SUPPLIED params,
-    # not `resource.targets[0]` — this handler reads the resource field
-    # nowhere — so §5.2's resource arm never runs for a caller that simply
-    # omits the field, and this is the only thing authorizing the path.
-    # Eight of the nineteen operations carried no check at all; go checks
-    # sixteen. See tests/integration/test_revision_unchecked_operations.py.
+    FOLLOWING DRAFT 2 Am. 2 §12.2, R-8: *"A peer whose `push` cannot send
+    answers `501 unsupported_operation` … It never answers `pushed` for a
+    version only it holds"*, and `remotes/{peer_id}` is written only on
+    evidence the remote holds what it names. ⛔ This `push` sent
+    `receive-version` and `update-head`, operations no revision handler
+    answers (§4.4.9's `integrate` does not exist either), counted none as
+    sent, and answered `200 pushed`. What `push` is under R-1 is open (Q9);
+    until it sends, a follower records what a remote holds by `fetch`.
+    Authorized first, as go's: a foreign prefix is still `403`.
+    """
+    prefix = params.get("prefix", "")
     if not ctx.check_caller_permission("push", prefix):
         return _error_response(
             403, "capability_denied",
             f"Capability doesn't grant push on: {prefix}",
         )
-
-    remote_peer = params.get("remote")
-    remote_prefix = params.get("remote_prefix", prefix)
-    force = params.get("force", False)
-
-    if not remote_peer:
-        return _error_response(400, "invalid_params", "remote required")
-
-    if ctx._execute_dispatcher is None:
-        # `not_available` is named in §9.1 (0.8.2.7) as a non-conformant
-        # spelling of the 501 row's default.
-        return _error_response(
-            501,
-            "unsupported_operation",
-            "Remote operations require execute dispatcher",
-        )
-
-    # Get local HEAD
-    head_entity = _get_entity_at_path(ctx, _head_path(ph))
-    if head_entity is None:
-        return _error_response(400, "no_head", "No local commits to push")
-
-    local_head = head_entity.data.get("hash")
-
-    # Get remote status
-    status_result = await ctx.execute(
-        f"entity://{remote_peer}/system/revision",
-        "status",
-        {"prefix": remote_prefix},
+    if (err := _remote_name_error(params.get("remote"), "push")) is not None:
+        return err
+    return _error_response(
+        501, "unsupported_operation",
+        "revision/push: this peer's push cannot send to a remote yet, so it "
+        "writes no remote pointer (FOLLOWING R-8); fetch from the remote to "
+        "record what it holds",
     )
-
-    if not status_result.ok:
-        return _error_response(status_result.status, "push_failed",
-                               f"Failed to get remote status: {status_result.error}")
-
-    remote_status = status_result.result
-    remote_head = remote_status.get("data", {}).get("head")
-
-    if remote_head:
-        relationship = _check_relationship(ctx, local_head, remote_head)
-
-        if relationship == VersionRelationship.IN_SYNC:
-            return {
-                "status": 200,
-                "result": {
-                    "type": "system/revision/push-result",
-                    "data": {
-                        "prefix": prefix,
-                        "remote": remote_peer,
-                        "status": "up-to-date",
-                        "pushed": 0,
-                    },
-                },
-            }
-
-        if relationship == VersionRelationship.BEHIND:
-            # X-10 — `non_fast_forward` is in no spec code set; 409's
-            # default is `conflict` (§3.3).
-            return _error_response(
-                409, "conflict",
-                "Push rejected (non-fast-forward) - local is behind remote. "
-                "Fetch and merge first.",
-            )
-
-        if relationship == VersionRelationship.DIVERGED and not force:
-            # X-10, and this one go's whole-word search could not find:
-            # `diverged` DOES appear in `EXTENSION-REVISION`, as a
-            # **relationship value** in a push *result*, never as a 409 code.
-            # A spelling that exists in the prose as something else passes a
-            # text search and is still undefined as a code.
-            return _error_response(
-                409, "conflict",
-                "Push rejected (diverged) - histories have diverged. Use "
-                "force or fetch+merge first.",
-            )
-
-    # Walk local history to find versions to push
-    versions_to_push: list[bytes] = []
-    queue: deque[bytes] = deque([local_head])
-    seen: set[bytes] = set()
-
-    while queue:
-        version_hash = queue.popleft()
-        if version_hash in seen:
-            continue
-        seen.add(version_hash)
-
-        if remote_head and version_hash == remote_head:
-            continue
-
-        versions_to_push.append(version_hash)
-
-        version = _get_version_entity(ctx, version_hash)
-        if version:
-            for parent in version.data.get("parents", []):
-                if parent and parent not in seen:
-                    queue.append(parent)
-
-    # Push versions (oldest first)
-    pushed = 0
-    for version_hash in reversed(versions_to_push):
-        version = _get_version_entity(ctx, version_hash)
-        if not version:
-            continue
-
-        push_result = await ctx.execute(
-            f"entity://{remote_peer}/system/revision",
-            "receive-version",
-            {"version": version.to_dict()},
-        )
-
-        if push_result.ok:
-            pushed += 1
-
-    if pushed > 0:
-        await ctx.execute(
-            f"entity://{remote_peer}/system/revision",
-            "update-head",
-            {"prefix": remote_prefix, "hash": local_head},
-        )
-
-    return {
-        "status": 200,
-        "result": {
-            "type": "system/revision/push-result",
-            "data": {
-                "prefix": prefix,
-                "remote": remote_peer,
-                "status": "pushed",
-                "pushed": pushed,
-                "head": local_head,
-            },
-        },
-    }
-
-
-# =============================================================================
-# Configuration (PROPOSAL-REVISION-CONFIG-OPERATION §3.1, R1)
-# =============================================================================
 
 
 def _tracking_config_path(prefix: str) -> str:

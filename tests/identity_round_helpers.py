@@ -43,6 +43,7 @@ from entity_handlers.quorum import (
     quorum_entity_path,
     quorum_event_path,
 )
+from tests.own_code_grants import grant_own_code
 
 __all__ = [
     "Ctx",
@@ -79,6 +80,9 @@ class Ctx:
 def make_ctx(*, pattern: str = "system/identity") -> Ctx:
     keypair = Keypair.generate()
     pathway = EmitPathway(ContentStore(), EntityTree(keypair.peer_id))
+    # IDENTITY's own code (arrival pass, sweeps, cascades) writes under
+    # IDENTITY's grant (core -C Am. 8 §14); a peer mints it at build.
+    grant_own_code(pathway, keypair, "system/identity")
     handler = HandlerContext(
         local_peer_id=keypair.peer_id,
         remote_peer_id=keypair.peer_id,

@@ -115,6 +115,7 @@ from entity_core.protocol.auth import (
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.signature_binding import keep_signature
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext, EmitPathway
+from entity_core.storage.own_code import own_code_pathway
 from entity_handlers._chain_proof import mint_carry_under
 from entity_handlers._common import (
     at_a_callers_request,
@@ -2561,8 +2562,11 @@ class _RoleExclusionWatcher:
             handler_pattern=ROLE_HANDLER_PATTERN,
             operation=_OP_FLEET_SWEEP,
         )
+        # Core -C Am. 8 §14 (arch -10-c ①): the sweep is ROLE's own code, so
+        # it writes under ROLE's grant (R4: put on its records and the tokens
+        # it stores, revoke over revocations/*), never as the peer.
         _sweep_role_derived_paths(
-            self._ext._pathway,
+            own_code_pathway(self._ext._pathway, ROLE_HANDLER_PATTERN),
             context,
             peer_id,
             emit_ctx=emit_ctx,

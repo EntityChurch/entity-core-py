@@ -1278,9 +1278,15 @@ def _structurally_validate(
 
 async def _handle_create(
     ctx: HandlerContext, params: dict[str, Any],
+    *, answer: tuple[str, str] = ("system/attestation/create-result", "attestation_hash"),
 ) -> dict[str, Any]:
     """Per §6.1 (v1.1): produce an attestation entity. Validates
     structural invariants. Tree-binds at the resource target.
+
+    ``answer`` is the result type and the one member naming the hash: §6.1
+    `{attestation_hash}`, §6.2 `supersede-result` `{attestation_hash}`, §6.3
+    `revoke-result` `{revocation_hash}`. ⛔ All three answered
+    `create-result` with a `stored_at` no section defines until 2026-12-11.
 
     Per SI-7/SI-22: path-as-resource is REQUIRED (V7 §3.2 architectural-
     side MUST). `:create` without a resource target returns
@@ -1347,13 +1353,8 @@ async def _handle_create(
     # returns no error.
     keep_entitled_signatures(ctx, att, included=data.get("included"))
 
-    return _ok(
-        "system/attestation/create-result",
-        {
-            "attestation_hash": att.compute_hash(),
-            "stored_at": target_path,
-        },
-    )
+    result_type, hash_member = answer
+    return _ok(result_type, {hash_member: att.compute_hash()})
 
 
 def _admit_previous(ctx: HandlerContext, h: bytes) -> Entity | None:
@@ -1445,7 +1446,10 @@ async def _handle_supersede(
     if data.get("included") is not None:
         new_data["included"] = data["included"]
 
-    return await _handle_create(ctx, {"data": new_data})
+    return await _handle_create(
+        ctx, {"data": new_data},
+        answer=("system/attestation/supersede-result", "attestation_hash"),
+    )
 
 
 async def _handle_revoke(
@@ -1473,7 +1477,10 @@ async def _handle_revoke(
     }
     if data.get("included") is not None:
         create_data["included"] = data["included"]
-    return await _handle_create(ctx, {"data": create_data})
+    return await _handle_create(
+        ctx, {"data": create_data},
+        answer=("system/attestation/revoke-result", "revocation_hash"),
+    )
 
 
 async def _handle_verify(

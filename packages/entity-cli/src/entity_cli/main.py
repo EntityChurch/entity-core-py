@@ -1157,6 +1157,47 @@ async def cmd_start(args: argparse.Namespace) -> None:
     else:
         print("No admin peers configured (peers can connect but won't receive capabilities)")
 
+    # SIGTERM is how every supervisor asks a peer to stop — `podman stop`,
+    # systemd, a CI harness reaping its fixtures. The Dockerfile's ENTRYPOINT
+    # makes this process **PID 1**, and the kernel does not apply a signal's
+    # default disposition to PID 1: a SIGTERM with no *installed handler* is
+    # discarded outright. So without this the peer ignores every stop request,
+    # `podman stop` blocks for its full timeout and then SIGKILLs — which is a
+    # shutdown that never runs `stop()`, never closes connections, and taught
+    # everyone that reaping a peer means escalating to a kill.
+    loop = asyncio.get_running_loop()
+    stop_requested = asyncio.Event()
+    #: A second stop signal: end the drain now (go's `entity-peer` alike).
+    drain_cut = asyncio.Event()
+    signalled: list[str] = []
+    installed: list[signal.Signals] = []
+    for name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+
+        def _request_stop(signame: str = name) -> None:
+            if stop_requested.is_set():
+                drain_cut.set()
+                return
+            signalled.append(signame)
+            stop_requested.set()
+
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+        except (NotImplementedError, RuntimeError):
+            # Non-Unix, or not the main thread. The KeyboardInterrupt arm
+            # below stays as the fallback for SIGINT.
+            continue
+        installed.append(sig)
+    # ⛔ **Before the listener opens, never after.** These were installed some
+    # 250 lines below `peer.start`, so a stop that arrived once the port
+    # answered and before that point met Python's default SIGINT disposition
+    # and the process died `-2` with nothing stopped
+    # (`test_sigint_still_shuts_down_cleanly`, one `make test` on 2026-12-01
+    # and again on 2026-12-11). A stop requested during startup is seen the
+    # moment the serving loop starts waiting.
+
     await peer.start(host, port)
 
     # ⭐ **`ecs` over a WebSocket, on by default, no flag** — post-`0.8.3.30`
@@ -1384,36 +1425,6 @@ async def cmd_start(args: argparse.Namespace) -> None:
     if max_lifetime > 0:
         print(f"Max lifetime: {max_lifetime:g}s — the peer will stop itself")
 
-    # SIGTERM is how every supervisor asks a peer to stop — `podman stop`,
-    # systemd, a CI harness reaping its fixtures. The Dockerfile's ENTRYPOINT
-    # makes this process **PID 1**, and the kernel does not apply a signal's
-    # default disposition to PID 1: a SIGTERM with no *installed handler* is
-    # discarded outright. So without this the peer ignores every stop request,
-    # `podman stop` blocks for its full timeout and then SIGKILLs — which is a
-    # shutdown that never runs `stop()`, never closes connections, and taught
-    # everyone that reaping a peer means escalating to a kill.
-    loop = asyncio.get_running_loop()
-    stop_requested = asyncio.Event()
-    signalled: list[str] = []
-    installed: list[signal.Signals] = []
-    for name in ("SIGTERM", "SIGINT"):
-        sig = getattr(signal, name, None)
-        if sig is None:
-            continue
-
-        def _request_stop(signame: str = name) -> None:
-            if not stop_requested.is_set():
-                signalled.append(signame)
-                stop_requested.set()
-
-        try:
-            loop.add_signal_handler(sig, _request_stop)
-        except (NotImplementedError, RuntimeError):
-            # Non-Unix, or not the main thread. The KeyboardInterrupt arm
-            # below stays as the fallback for SIGINT.
-            continue
-        installed.append(sig)
-
     print("Press Ctrl+C to stop" + (" (SIGTERM honored)" if installed else ""))
 
     serve_task = asyncio.ensure_future(peer.serve_forever())
@@ -1445,6 +1456,19 @@ async def cmd_start(args: argparse.Namespace) -> None:
             if serve_exc is not None:
                 print(f"\nServer stopped with an error: {serve_exc!r}")
                 raise serve_exc
+        if not done or stop_task in done:
+            # Core §4.0 *Close*: each session refuses what arrives late `503
+            # session_closing`, answers what it admitted, then sends `CLOSE`,
+            # so a caller learns *not admitted* rather than *outcome
+            # unknown*. Bounded by the drain deadline; a second signal ends it.
+            drain_task = asyncio.ensure_future(peer.drain())
+            cut_task = asyncio.ensure_future(drain_cut.wait())
+            await asyncio.wait(
+                {drain_task, cut_task}, return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in (drain_task, cut_task):
+                task.cancel()
+            await asyncio.gather(drain_task, cut_task, return_exceptions=True)
     except KeyboardInterrupt:
         print("\nShutting down...")
     finally:

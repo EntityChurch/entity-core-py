@@ -15,6 +15,7 @@ from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
 from entity_core.storage.trie import build_trie, collect_all_bindings
+from entity_core.utils.ecf import get_hash_digest
 from entity_handlers.revision import (
     REVISION_HANDLER_PATTERN,
     VERSION_ENTRY_TYPE,
@@ -1868,7 +1869,8 @@ class TestKeepBoth:
         keep_both_found = False
         for uri in tree.list_prefix(prefix):
             relative = uri[len(prefix):]
-            if relative.startswith("data/shared.txt.keep-both-"):
+            # H-8 item 4: the copy keeps its extension.
+            if relative.startswith("data/shared.keep-both-") and relative.endswith(".txt"):
                 keep_both_found = True
                 assert tree.get(uri) is not None
                 break
@@ -1999,16 +2001,17 @@ class TestKeepBoth:
         for uri in tree.list_prefix(prefix):
             relative = uri[len(prefix):]
             if ".keep-both-" in relative:
-                suffix = relative.split(".keep-both-")[1]
+                # H-8 item 4: `{stem}.keep-both-{hex8}{ext}`.
+                assert relative.startswith("data/shared.keep-both-") and relative.endswith(".txt")
+                suffix = relative[len("data/shared.keep-both-"):-len(".txt")]
                 assert len(suffix) == 8
-                # Verify it's valid hex
                 int(suffix, 16)
-                # Per spec: hex(remote_hash)[0:8] — full hash including algorithm byte
+                # ⛔ The first four bytes of the DIGEST, as go and rust take
+                # them: §4.4.4's `hex(remote_hash)[0:8]` read literally takes
+                # the format code, which put `00` before every name here and
+                # gave one pair of heads two roots (SA-PY-181).
                 keep_both_hash = tree.get(uri)
-                expected_prefix = keep_both_hash[0:4].hex()
-                assert suffix == expected_prefix
-                # For ECFv1-SHA256, prefix always starts with "00"
-                assert suffix.startswith("00")
+                assert suffix == get_hash_digest(keep_both_hash)[:4].hex()
                 break
 
     @pytest.mark.asyncio

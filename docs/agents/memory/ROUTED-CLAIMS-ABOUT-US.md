@@ -803,3 +803,10 @@ the number they assumed.**
   acceptor could not reach back to a py dialer. A thirty-line probe found both; building what the packet described
   would have added a transitional resolver to a seat that never needed one. **Probe the premise, then answer the
   packet with what the probe found.**
+
+- **AN ASK RELAYED AS "OPEN" IS CHECKED AGAINST OUR ROWS BEFORE A HANDOFF CARRIES IT.** *2026-12-11, OO-2. Enforcement
+  point: none mechanical; the check is `grep -rn '<row id>' tests/` before an item goes on a handoff's open list.*
+  go's `-10-e` relayed arch's open-only rows 4 and 5 to py on 12-10, the day py pinned both (`523c1f1`). The tracker
+  row said **open**, and two handoffs carried OO-2 forward from it, so the next session planned work that existed.
+  The list was copied from the relay and never checked against the tree. Row ids exist so that this check is one
+  `grep`.
