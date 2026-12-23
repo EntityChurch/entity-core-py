@@ -38,8 +38,9 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4**, plus four post-0.8.4 core proposals built ahead of their fold: **`-F`**
-DRAFT 1 (F1, F3; F2, F4 and F5 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
+_Protocol: Entity Core Protocol **0.8.4**, plus five post-0.8.4 core proposals built ahead of their fold: **`-F`**
+DRAFT 1 with Amendments 1 and 2 (F1, F3 as widened, F6, F8, F9; F2, F4, F5 and F7 are text only), **`-G`** DRAFT 1
+(G1; G2 and G3 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
 here; E1 and its Amendment 1 are withdrawn; E8's vector set has not been published yet), **`-A`** DRAFT 1's R4 and
 R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
 
@@ -64,6 +65,14 @@ R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
   listing; `system/tree:get` still lists there.
 - **A signature under a key type this implementation does not verify is refused `400 unsupported_key_type`**, both
   for a request's author and for a delegation link's granter. It was `401` or `403`.
+- **A grant whose `peers` scope does not include this peer authorizes none of this peer's paths.** The per-path check
+  read a grant's `handlers`, `operations` and `resources` but not its `peers`, so a capability holding one grant valid
+  here and another scoped to a different peer could reach, through the second, paths the first excludes: listed,
+  read through `system/tree:extract` and written through `system/tree:merge`, each with `resource` omitted. Every
+  listing, bulk read and extension that checks a path now matches `peers` against this peer.
+- **The query handler applies only the `constraints` and `allowances` of a grant the request is authorized under.**
+  It could pick a grant scoped to another peer, or one whose `constraints` carry a key the handler does not declare,
+  and apply that grant's `allowances` (`scope: content_store` included).
 
 `system/protocol/connect:renew` is unchanged from 0.11.0: it takes empty params and needs no signature.
 
@@ -71,12 +80,16 @@ R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
 
 - **A capability created in the future is now judged not-yet-valid before anything else** about its time bounds.
   When its interval was also empty or already over, it was answered `capability_expired`.
+- **A policy entry checks every link of the capability it was configured under**, as a registered handler's grant
+  already did. An entry configured under a delegated token whose parent had expired kept granting.
 
 ### Added
 
 - `Peer.issued_roots_for(identity_hash)`: every unexpired, unrevoked root token this peer issued to an identity,
-  from its issuance records, whichever operation minted it. It raises `IssuedRootsUnreadableError` rather than skip a
-  record it cannot read, so a withdrawal never reports complete with a token still live.
+  whichever operation minted it. It reads the issuance records and also every stored handler grant, policy entry and
+  identity configuration that rests on a token, so a root whose record was dropped is still named while something
+  built under it survives. It raises `IssuedRootsUnreadableError` rather than skip an entry it cannot read, so a
+  withdrawal never reports complete with a token still live.
 
 ## [0.11.0] — 2026-12-03
 

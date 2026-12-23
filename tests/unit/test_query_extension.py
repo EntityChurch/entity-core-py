@@ -1011,6 +1011,9 @@ class TestConstraintHandling:
         ctx.emit_pathway = emit_pathway
         ctx.local_peer_id = "test-peer"
         ctx.check_caller_permission = MagicMock(return_value=True)
+        # HandlerContext's default: no declarations resolved. A MagicMock
+        # would answer every key undeclared and refuse every grant.
+        ctx.constraint_keys_for = None
 
         grant: dict = {
             "handlers": {"include": ["system/query"]},

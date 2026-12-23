@@ -31,10 +31,39 @@ deleting the thing.**
 
 ---
 
+## SA-PY-151 — core `-G`: a handler that selects its own grant entry is a check that decides from a grant, and `-G` does not name it
+
+**Status:** routed with our `-G` report to go and arch (go `-07-f` R-07f-5). **Built at py** (`6eb8ca2`), on the two
+extensions' own text.
+
+**The text.** `-G` §7: G1 moves *"`check_path_permission`, and any listing filter or precompiled view that does not
+call it"*. Its Requirement is wider: *"a grant whose `peers` scope does not include this peer authorizes nothing at
+this peer, **at every check that decides from a grant**"*. Two handlers decide from a grant without being either:
+
+- **`EXTENSION-QUERY` §656.** The query handler reads the matching grant's `constraints` and `allowances`; it *"MAY
+  re-evaluate grant matching internally — the result is the same since the same grant must match"*. py's
+  `find_matching_grant` matched `operations` and `handlers` only. With `-G`'s split (one grant here, one with
+  `peers: [Q]` and `allowances.scope: content_store`), dispatch passed on the first and the handler could be handed
+  the second's allowances: results from the content store, with no path filter, under a grant written for Q. It also
+  skipped no entry carrying an undeclared constraint key (§3.6, S-13), which `check_permission` skips, so an
+  unreadable entry's `allowances` applied with its narrowing unread.
+- **`EXTENSION-SUBSTITUTE` §382.** The consult grant is *"checked by V7 §5.2 `check_permission`"*. py's selector read
+  raw `grants`: no readability, no undeclared-key skip, no `peers`. Not wire-reachable at py, whose content handler
+  does not invoke the chain.
+
+**What py does now.** Each selector picks only among the entries `check_permission` would match: readable, no
+undeclared constraint key, `peers` matched against the local peer.
+
+**Proposed edit.** `-G` §7's first row: *"`check_path_permission`, any listing filter or precompiled view that does
+not call it, **and any handler that selects its own grant entry** (`EXTENSION-QUERY` §656, `EXTENSION-SUBSTITUTE`
+§382)"*. And `EXTENSION-QUERY` §656: replace *"the result is the same since the same grant must match"* with *"it
+selects only among the entries `check_permission` matches on all four dimensions, skipping any it skips (§3.6)"*. As
+written, that sentence states the result and not how to get it, and py's selector got it wrong.
+
 ## SA-PY-150 — §5.1 and §6.7 item 5 disagree on whether a `minted_under` grant reads its root's issuance record
 
-**Status:** routed with our `-F` report to go (R-07b-5), which carries one report to arch. **Built §5.1's reading at
-both sites**, on arch `-07-a` §6.
+**Status:** ✅ **ruled** by `-F` Amendment 1 F6 (§10.1): §6.8 item 5's record clause is struck and §5.1 governs.
+Built at py as one predicate, `record_lifetime.minted_under_is_live`, for every reader (`b85e289`).
 
 **The text** (`ENTITY-CORE-PROTOCOL` `0.8.4.9`). §5.1 *Issuance records*: *"A stored entry carrying `minted_under`
 (§6.2) does not read its root's record."* §6.7 item 5 *Provenance* (`0.8.3.42`, `-41-C` F9): what the check re-reads

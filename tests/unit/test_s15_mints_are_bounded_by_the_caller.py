@@ -675,3 +675,133 @@ def test_both_minted_under_readers_agree_on_a_dropped_root_record() -> None:
         emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
     )
     assert both() == (False, False)
+
+
+# ---------------------------------------------------------------------------
+# core `-F` Amendments 1 and 2 — one `minted_under` predicate, and a withdrawal
+# that reaches what a dropped record leaves (go `-07-f` R-07f-1, -2, -4)
+# ---------------------------------------------------------------------------
+
+
+def _policy_entry_under(peer, leaf_hash: bytes) -> dict:
+    """A policy entry `configure`d under ``leaf_hash``, bound where the naming
+    reads stored entries."""
+    entry = {"grants": [g.to_dict() for g in _NARROW], "minted_under": leaf_hash}
+    peer.emit_pathway.emit(
+        "system/capability/policy/f-rows",
+        Entity(type="system/capability/policy-entry", data=entry),
+        EmitContext.bootstrap(),
+    )
+    return entry
+
+
+def _leaf_of(peer) -> bytes:
+    tree = peer.entity_tree
+    grant = peer.content_store.get(
+        bytes(tree.get(tree.normalize_uri("system/capability/grants/app/f9"))),
+    )
+    return grant.data["minted_under"]
+
+
+def _drop_record(peer, root) -> None:
+    from entity_core.capability.issuance import issuance_record_path
+
+    peer.entity_tree.remove(
+        peer.entity_tree.normalize_uri(issuance_record_path(root.compute_hash())),
+    )
+
+
+def _grantee(peer) -> bytes:
+    return create_identity_entity(peer.keypair).compute_hash()
+
+
+def test_f8_a_policy_entry_reads_every_links_interval() -> None:
+    """`-F` F8 (§11.2): both readers judge every link of the `minted_under`
+    chain, not the named link alone. The policy reader checked the named
+    link's interval only, so an entry minted under a leaf whose root had
+    expired stayed live while the handler grant beside it was refused.
+
+    Mutation-red: judge the named link's interval alone in
+    ``minted_under_is_live`` and the entry reads live.
+    """
+    from entity_core.capability.record_lifetime import policy_entry_is_live
+
+    peer, _root = _f9_peer_with_grant_under(
+        lambda p: _two_link_chain(p, root_expires_at=int(time.time() * 1000) - 600_000),
+    )
+    entry = {"grants": [g.to_dict() for g in _NARROW], "minted_under": _leaf_of(peer)}
+    assert peer._get_handler_grant("app/f9") is None
+    assert policy_entry_is_live(entry, peer.entity_tree, peer.content_store) is False
+
+
+def test_f8_control_both_readers_admit_a_live_chain() -> None:
+    from entity_core.capability.record_lifetime import policy_entry_is_live
+
+    peer, _root = _f9_peer_with_grant_under(_two_link_chain)
+    entry = {"grants": [g.to_dict() for g in _NARROW], "minted_under": _leaf_of(peer)}
+    assert peer._get_handler_grant("app/f9") is not None
+    assert policy_entry_is_live(entry, peer.entity_tree, peer.content_store) is True
+
+
+def test_f_8_a_withdrawal_reaches_what_a_dropped_record_leaves() -> None:
+    """go's F-8 (`-F` §10.3), in process: under T1, a handler is registered
+    and a policy entry configured; T1's record is dropped; the identity is
+    withdrawn through the peer's own naming.
+
+    Before Amendment 1 the naming read the records alone, so it could not
+    name T1 once its record was gone, and what was built under T1 outlived a
+    complete withdrawal.
+    """
+    from entity_core.capability.record_lifetime import policy_entry_is_live
+    from entity_core.capability.revocation import write_revocation_marker
+
+    peer, root = _f9_peer_with_grant_under(_two_link_chain)
+    entry = _policy_entry_under(peer, _leaf_of(peer))
+    _drop_record(peer, root)
+    # F-7, the precondition: a drop ends nothing built under the token.
+    assert peer._get_handler_grant("app/f9") is not None
+    assert policy_entry_is_live(entry, peer.entity_tree, peer.content_store) is True
+
+    named = peer.issued_roots_for(_grantee(peer))
+    assert root.compute_hash() in named, "the naming missed a root a stored entry rests on"
+    for h in named:
+        write_revocation_marker(
+            peer.emit_pathway, h,
+            emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
+        )
+    _code = peer._resolve_handler_grant("app/f9")[1]
+    assert _code == "permission_denied"
+    assert policy_entry_is_live(entry, peer.entity_tree, peer.content_store) is False
+
+
+def test_f_10_the_naming_counts_an_entry_its_readers_refuse() -> None:
+    """go's F-10 (`-F` §11.3, F9): a link between the stored entry and T1 is
+    revoked and T1's record dropped; the naming still names T1. Its only
+    filter is the root's own state.
+
+    Mutation-red: filter stored entries through ``minted_under_is_live``.
+    """
+    from entity_core.capability.revocation import write_revocation_marker
+
+    peer, root = _f9_peer_with_grant_under(_two_link_chain)
+    leaf = _leaf_of(peer)
+    _policy_entry_under(peer, leaf)
+    _drop_record(peer, root)
+    assert root.compute_hash() in peer.issued_roots_for(_grantee(peer)), "control"
+    write_revocation_marker(
+        peer.emit_pathway, leaf,
+        emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
+    )
+    assert peer._get_handler_grant("app/f9") is None, "premise: its readers refuse it"
+    assert root.compute_hash() in peer.issued_roots_for(_grantee(peer))
+
+
+def test_f3_the_naming_fails_closed_on_a_stored_chain_it_cannot_resolve() -> None:
+    """`-F` F3 as widened: *"an entry that does not decode, or whose chain
+    does not resolve, still fails the naming closed"* (§11.3)."""
+    from entity_core.capability.issuance import IssuedRootsUnreadableError
+
+    peer, _root = _f9_peer_with_grant_under(_two_link_chain)
+    _policy_entry_under(peer, b"\x00" + b"\x42" * 32)
+    with pytest.raises(IssuedRootsUnreadableError):
+        peer.issued_roots_for(_grantee(peer))

@@ -1031,6 +1031,19 @@ def readable_grants(capability_data: Any) -> list[dict[str, Any]]:
     return [g for g in grants if grant_readable(g)]
 
 
+def entry_has_undeclared_constraint(
+    grant: dict[str, Any],
+    declared_constraint_keys: frozenset[str] | None,
+) -> bool:
+    """S-13's predicate for a handler that selects its own grant entry.
+
+    The same function the three authorization algorithms call (see
+    :func:`_entry_has_undeclared_constraint`), public so a handler's grant
+    selector skips exactly the entries `check_permission` skips.
+    """
+    return _entry_has_undeclared_constraint(grant, declared_constraint_keys)
+
+
 def grant_allows_peer(
     grant: dict[str, Any],
     target_peer: str,
@@ -1774,6 +1787,27 @@ def check_path_permission(
         if not matches_scope(handlers_scope, handler_pattern, local_peer_id):
             continue
 
+        # ⛔ core `-G` G1 — **`peers`, against the local peer, in the same
+        # grant.** A path check touches THIS peer's tree, so the peer under
+        # test is ``local_peer_id`` on every dispatch class (a path under a
+        # foreign peer-id prefix is local namespace, §6.3 *Peers vs
+        # resources*). Absent is the default, not a skip (§3.6). §6.8's
+        # relaxation of Dimension 4 is for an outbound sub-dispatch and never
+        # reaches here. Readability is ``readable_grants``'s, above.
+        #
+        # This loop matched three dimensions and `check_permission` four, so
+        # a token whose grants split them — A covering the prefix except
+        # `secret` here, B covering `secret` with `peers: [Q]` — passed
+        # dispatch on A and then let B authorize `secret` at this peer: listed,
+        # read through `extract` and written through `merge`, each with
+        # `resource` absent, where this check is the sole enforcement. The
+        # granter wrote *"at Q, and not here."*
+        peers_scope = grant.get("peers")
+        if peers_scope is None:
+            peers_scope = {"include": [local_peer_id]}
+        if not matches_id_scope(peers_scope, local_peer_id):
+            continue
+
         # V6.0: resources is now a CapabilityScope with include/exclude
         resources_scope = get_scope(grant, "resources")
 
@@ -1852,6 +1886,7 @@ def find_matching_grant(
     handler_pattern: str,
     local_peer_id: str,
     now: int | None = None,
+    declared_constraint_keys: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
     """Find the grant entry that authorizes an operation on a handler.
 
@@ -1859,6 +1894,22 @@ def find_matching_grant(
     of a boolean. Used by handlers that need to read grant constraints
     (e.g., the query handler reads type_scope and max_results from
     system/query/constraints).
+
+    ⛔ **It must pick a grant `check_permission` would match** —
+    `EXTENSION-QUERY` §656: *"the handler MAY re-evaluate grant matching
+    internally — the result is the same since the same grant must match."*
+    It matched `operations` and `handlers` only, so with a token of two
+    grants for one operation it could return one dispatch never admitted and
+    hand the handler that grant's `allowances`:
+
+    * **`peers`** (core `-G`'s defect, at a selector): a grant scoped to
+      another peer was chosen here, its `allowances.scope: content_store`
+      included. Matched against the local peer, as at the path check.
+    * **an undeclared constraint key** (§3.6, S-13): an entry the target
+      handler cannot read is skipped by `check_permission`, and was
+      returned here, its narrowing ignored and its `allowances` applied.
+      ``declared_constraint_keys`` is the handler's declaration; ``None``
+      skips the test, as at every other site.
 
     Args:
         capability_data: The "data" field of a capability token entity.
@@ -1883,12 +1934,20 @@ def find_matching_grant(
     # too. Returning an unreadable grant would hand a caller the narrowing
     # fields of a grant that satisfies nothing.
     for grant in readable_grants(capability_data):
+        if _entry_has_undeclared_constraint(grant, declared_constraint_keys):
+            continue
         operations_scope = get_scope(grant, "operations")
         if not matches_id_scope(operations_scope, operation):
             continue
 
         handlers_scope = get_scope(grant, "handlers")
         if not matches_scope(handlers_scope, handler_pattern, local_peer_id):
+            continue
+
+        peers_scope = grant.get("peers")
+        if peers_scope is None:
+            peers_scope = {"include": [local_peer_id]}
+        if not matches_id_scope(peers_scope, local_peer_id):
             continue
 
         return grant

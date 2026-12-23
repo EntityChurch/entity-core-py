@@ -23,9 +23,11 @@ from typing import Any
 
 from entity_core.capability.checking import (
     canonicalize,
+    entry_has_undeclared_constraint,
     matches_id_scope,
     matches_pattern,
     matches_scope,
+    readable_grants,
 )
 from entity_core.capability.temporal import temporal_validity
 from entity_core.capability.token import get_scope
@@ -276,14 +278,31 @@ def _find_consult_grants(
     canonical_targets = [canonicalize(t, local_peer_id) for t in targets]
 
     claimed_bytes = bytes(claimed_source_peer_id)
+    declared = (
+        ctx.constraint_keys_for(SUBSTITUTE_SOURCES_HANDLER)
+        if ctx.constraint_keys_for is not None else None
+    )
     matching: list[dict[str, Any]] = []
-    for grant in cap_data.get("grants") or []:
-        if not isinstance(grant, dict):
+    # ⛔ `EXTENSION-SUBSTITUTE` §382: the consult-cap is a grant *"checked by
+    # V7 §5.2 `check_permission`"*, so this selector skips what that check
+    # skips and matches what it matches. It read raw `grants` and never
+    # `peers`: an unreadable entry counted, an entry whose constraints this
+    # handler does not declare counted with its narrowing unread, and a grant
+    # scoped to another peer let a caller here trigger the outbound fetch
+    # and forced ingestion §382 exists to gate (core `-G`'s defect, at a
+    # selector).
+    for grant in readable_grants(cap_data):
+        if entry_has_undeclared_constraint(grant, declared):
             continue
         handlers_scope = get_scope(grant, "handlers")
         if not matches_scope(
             handlers_scope, SUBSTITUTE_SOURCES_HANDLER, local_peer_id,
         ):
+            continue
+        peers_scope = grant.get("peers")
+        if peers_scope is None:
+            peers_scope = {"include": [local_peer_id]}
+        if not matches_id_scope(peers_scope, local_peer_id):
             continue
         operations_scope = get_scope(grant, "operations")
         # ID-SCOPE dimension (§5.2) — the id matcher, not the path one. See

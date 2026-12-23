@@ -1932,72 +1932,27 @@ class Peer:
         # is a link that bounds nothing.
         parent = grant_entity.data.get("minted_under")
         if isinstance(parent, bytes) and parent:
-            from entity_core.capability.revocation import (
-                DefaultRevocationContext,
-                is_revoked,
-            )
-            from entity_core.capability.temporal import temporal_validity
+            # ⭐ **One predicate, every reader** (core `-F` F6 and F8,
+            # :func:`~entity_core.capability.record_lifetime.minted_under_is_live`):
+            # still held, EVERY link's revocation, EVERY link's interval
+            # (`-41-C` F9), and **not** the root's issuance record (§5.1; `-F`
+            # §10.1 strikes it from §6.8 item 5). This site had its own copy,
+            # which read the record while the policy-entry reader did not
+            # (SA-PY-150): two readings at one peer that no wire row could see.
+            # Signatures and linkage are named by content hash and cannot
+            # change; they are not re-read.
+            from entity_core.capability.record_lifetime import minted_under_is_live
 
-            parent_entity = self.content_store.get(parent)
-            if parent_entity is None:
-                logger.warning(
-                    "Handler grant for %s names an unresolvable `parent`: "
-                    "treated as revoked (S-15 rule 3)", handler_pattern,
-                )
-                return None, "permission_denied"
-            if is_revoked(
-                parent_entity.to_dict(),
-                DefaultRevocationContext(
-                    entity_tree=self.entity_tree,
-                    content_store=self.content_store,
-                ),
+            if not minted_under_is_live(
+                parent, self.entity_tree, self.content_store,
+                now_ms=int(time.time() * 1000),
             ):
                 logger.warning(
-                    "Handler grant for %s: the capability it was minted "
-                    "under is revoked (S-15 rule 3; F99 `permission_denied`)",
-                    handler_pattern,
-                )
-                return None, "permission_denied"
-            # ⛔ `-41-C` F9 (DRAFT 5): the check re-reads every fact about the
-            # kept chain that can change after the mint — still held, EVERY
-            # link's revocation (above), EVERY link's interval. This read the
-            # `minted_under` link's own interval only, so a grant minted under
-            # a token whose ancestor had expired kept dispatching. Signatures
-            # and linkage are named by content hash and cannot change; they
-            # are not re-read.
-            #
-            # ⚠ **The root's issuance record is NOT read** (§5.1: *"A stored
-            # entry carrying `minted_under` (§6.2) does not read its root's
-            # record"*; arch `-07-a` §6, and `-F` §5: *"a drop ends the
-            # token; a `revoke` ends both"*). §6.7 item 5 lists the record
-            # among what this check re-reads, and that clause contradicts
-            # §5.1 (SA-PY-150). This site read it while
-            # `policy_entry_is_live` did not, so py held both readings; after
-            # `-F` a peer SHOULD drop handshake-token records first, and on
-            # §6.7's reading each drop would end every handler registered
-            # under that token.
-            from entity_core.capability.revocation import resolve_chain_links
-
-            links = resolve_chain_links(
-                parent_entity.to_dict(include_hash=True),
-                self.entity_tree, self.content_store,
-            )
-            if not links:
-                logger.warning(
                     "Handler grant for %s: the chain it was minted under is "
-                    "no longer held (F9 `permission_denied`)", handler_pattern,
+                    "revoked, not held, or has a link outside its interval "
+                    "(S-15 rule 3; F99 `permission_denied`)", handler_pattern,
                 )
                 return None, "permission_denied"
-            now_ms = int(time.time() * 1000)
-            for link in links:
-                ok, _reason = temporal_validity(link.get("data") or {}, now_ms)
-                if not ok:
-                    logger.warning(
-                        "Handler grant for %s: a link of the capability it "
-                        "was minted under is expired or not yet valid (S-15 "
-                        "rule 3; F9 `permission_denied`)", handler_pattern,
-                    )
-                    return None, "permission_denied"
 
         return grant_entity.data, None
 

@@ -10,6 +10,16 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⛔ **TO QUEUE BEHIND ANOTHER SEAT'S GATE, WAIT ON ITS `rc` FILE, NEVER ON `pgrep -f validate-complete`: THE WAIT
+  LOOP'S OWN COMMAND LINE MATCHES, SO IT WAITS FOREVER.**
+  *2026-12-07, the `-G` pass. Enforcement point: none mechanical; the pattern below.*
+  go's gate held the fixed ports, so py's run was queued in one background command:
+  `until grep -q "384 rc=" <go>/rc && ! pgrep -f "validate-complete.sh"; do sleep 30; done; …`. go's pair finished
+  with `rc=0` inside 25 minutes; ours never started, and the harness killed the command at its two-hour limit. **The
+  `pgrep -f` pattern is in the waiting shell's own argv.** Use `ps -eo pid,args | grep "[v]alidate-complete"` (the
+  bracket keeps the grep and its parent from matching), or wait on the other seat's `rc` alone. **And run each
+  format as its own background command:** one pair can outlast the two-hour limit.
+
 - ⛔ **`~/.cache/scratch/` IS SHARED BY EVERY SEAT ON THIS BOX. FREEZE GO'S TREE INTO `~/.cache/scratch/py/`, OR ITS
   `../` RESOLVES INTO SOMEONE ELSE'S FILES.**
   *2026-12-07, the `-F` measurement. Enforcement point: none mechanical. The candidate is the same make target the

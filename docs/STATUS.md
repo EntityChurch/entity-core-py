@@ -50,7 +50,7 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 
 ## The post-0.8.4 core round: a new token revokes nothing, and six smaller rules (2026-12-07, latest)
 
-Built ahead of their adoption into the specification, from four post-0.8.4 core proposals; the protocol text moves
+Built ahead of their adoption into the specification, from five post-0.8.4 core proposals; the protocol text moves
 once two implementations agree. Each change is listed with what a caller must do in `CHANGELOG.md` under
 `[Unreleased]`.
 
@@ -71,6 +71,10 @@ once two implementations agree. Each change is listed with what a caller must do
 - **A signature under a key type this implementation does not verify is `400 unsupported_key_type`**, at a request's
   author and at a delegation link's granter.
 - **`system/type:validate` reads `type_name`.**
+- **A grant whose `peers` scope does not include this peer authorizes none of this peer's paths**, at every listing,
+  bulk read and extension path check, and at the query and substitute handlers' choice of grant.
+- **A withdrawal also names the tokens stored handlers, policy entries and identity configuration rest on**, so a
+  dropped issuance record no longer hides one; and every reader of such an entry checks every link of its chain.
 - **Measured with the Go implementation's cross-implementation validator**, at the round's oracle, at both
   content-hash formats: exit 0 on every pass that measures this peer. All-surfaces pass:
   **`1964 · 1943 P · 20 W · 0 F · 1 S @ sha256:c04b2288…7c1e`** (the check-set digest) at SHA-256, and

@@ -372,6 +372,10 @@ def _resolve_grant_fields(
 
     grant = find_matching_grant(
         ctx.caller_capability, operation, QUERY_HANDLER_PATTERN, ctx.local_peer_id,
+        declared_constraint_keys=(
+            ctx.constraint_keys_for(QUERY_HANDLER_PATTERN)
+            if ctx.constraint_keys_for is not None else None
+        ),
     )
     if grant is None:
         # A present capability with no READABLE grant for this operation

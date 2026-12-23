@@ -51,6 +51,7 @@ __all__ = [
     "PolicyMatch",
     "handshake_lifetime_ms",
     "match_policy_entry",
+    "minted_under_is_live",
     "policy_entry_is_live",
 ]
 
@@ -113,27 +114,56 @@ def policy_entry_is_live(
 
     parent = entry.get("minted_under")
     if isinstance(parent, (bytes, bytearray)) and parent:
-        from entity_core.capability.revocation import (
-            DefaultRevocationContext,
-            is_revoked,
-        )
-
-        parent_entity = content_store.get(bytes(parent))
-        if parent_entity is None:
-            # Unresolvable: a chain whose ancestry cannot be read cannot be
-            # shown to be unrevoked (S-7's `is_revoked`, same arm).
-            return False
-        if is_revoked(
-            parent_entity.to_dict(),
-            DefaultRevocationContext(
-                entity_tree=entity_tree, content_store=content_store,
-            ),
-        ):
-            return False
-        ok, _reason = temporal_validity(parent_entity.data, now)
-        if not ok:
-            return False
+        return minted_under_is_live(bytes(parent), entity_tree, content_store, now_ms=now)
     return True
+
+
+def minted_under_is_live(
+    link: bytes,
+    entity_tree: EntityTree,
+    content_store: ContentStore,
+    *,
+    now_ms: int,
+) -> bool:
+    """Does the chain a stored entry's `minted_under` names still stand?
+
+    ⭐ **The one predicate every reader of `minted_under` calls** (core `-F`
+    F6 and F8): handler-grant dispatch, a policy entry, and IDENTITY's
+    `peer_config` through :func:`policy_entry_is_live`. Three copies had been
+    two readings: dispatch re-read the root's issuance record and every
+    link's interval, a policy entry neither (SA-PY-150).
+
+    * **Every link's revocation** (§5.1 `is_revoked`), and an unresolvable
+      chain is revoked: ancestry that cannot be read cannot be shown to be
+      unrevoked (S-7, same arm).
+    * **Every link's validity** (§5.5 *Validity*), not the named link's alone
+      (`-F` §11.2: §5.6 bounds a child's expiry by its parent's and bounds no
+      start).
+    * **Not the root's issuance record** (§5.1: *"A stored entry carrying
+      `minted_under` (§6.2) does not read its root's record"*; `-F` §10.1). A
+      drop ends the root when presented; a `revoke` ends this too.
+    """
+    from entity_core.capability.revocation import (
+        DefaultRevocationContext,
+        is_revoked,
+        resolve_chain_links,
+    )
+    from entity_core.capability.temporal import temporal_validity
+
+    named = content_store.get(bytes(link))
+    if named is None:
+        return False
+    if is_revoked(
+        named.to_dict(),
+        DefaultRevocationContext(entity_tree=entity_tree, content_store=content_store),
+    ):
+        return False
+    links = resolve_chain_links(
+        named.to_dict(include_hash=True), entity_tree, content_store,
+    )
+    if not links:
+        return False
+    return all(temporal_validity(each.get("data") or {}, now_ms)[0] for each in links)
 
 
 @dataclass(frozen=True)

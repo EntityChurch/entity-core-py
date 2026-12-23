@@ -1211,6 +1211,15 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   `grant_readable` is now the precondition at **five** sites — `check_permission`,
   `check_grant_covers`, `check_path_permission` (so every §6.3 listing), `find_matching_grant`,
   and `grant_subset`. A predicate wired at four of five is one the fifth site's callers bypass.
+  ⭐ **It bit again, twice, in other dimensions, and is now a gate, not prose** (2026-12-07,
+  core `-G`; SA-PY-151). `check_path_permission` never matched `peers`; query's
+  `find_matching_grant` matched neither `peers` nor S-13's undeclared-key skip; substitute's
+  consult selector read raw `grants`. Each was invisible to every behavioural row, because
+  each row drove a dimension the site did match. **Enforcement point:**
+  `tests/unit/test_every_grant_loop_reads_the_same_conjunction.py`: every function that calls
+  `get_scope(<grant>, "operations")` decides from that grant, and must also iterate
+  `readable_grants`, match `peers` and skip undeclared constraint keys, or carry a ledger entry
+  saying why not. Mutation-checked: G1 removed fails it, naming the site.
 
 - ⛔ **READABILITY IS PER GRANT *PAIR*. REFUSING THE WHOLE TOKEN IS FAIL-CLOSED AND STILL
   WRONG.**
