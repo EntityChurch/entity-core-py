@@ -146,7 +146,6 @@ TREE_HANDLER_MANIFEST = build_handler_manifest(
         },
         "put": {
             "input_type": "system/tree/put-request",
-            "output_type": "system/tree/put-result",
         },
         # Extension operations (EXTENSION-TREE.md §9)
         "snapshot": {
@@ -660,7 +659,6 @@ HANDLERS_HANDLER_MANIFEST = build_handler_manifest(
         # is empty primitive/any.
         "unregister": {
             "input_type": "primitive/any",
-            "output_type": "system/protocol/status",
         },
     },
 )
@@ -823,13 +821,11 @@ CAPABILITY_HANDLER_MANIFEST = build_handler_manifest(
         # AND write the marker at system/capability/revocations/{hex}.
         "revoke": {
             "input_type": "system/capability/revoke-request",
-            "output_type": "system/protocol/status",
         },
         # V7 §6.2 (v7.62): configure writes a policy entry at
         # system/capability/policy/{peer_pattern}; consulted by request and §4.4.
         "configure": {
             "input_type": "system/capability/policy-entry",
-            "output_type": "system/protocol/status",
         },
     },
 )

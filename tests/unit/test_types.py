@@ -852,13 +852,10 @@ class TestTypeFieldsContent:
         authentication rests on got a `404`, and go's `types_all_present`
         scored a §9.5 core-floor type missing.
 
-        ⭐ **`channel` (K-1) and `declarations` (K-2) are declared optional
-        now, and the decision flipped on a measurement.** While go had built
-        neither, declaring them would have made our census disagree with the
-        landed §3.8 we cite; go has now built both and declares them optional,
-        so withholding them makes the census disagree the other way. The
-        constant rule is that the published type is a claim about the wire,
-        and this peer emits both.
+        ⭐ **`channel` (K-1) and `declarations` (K-2) are required, as §3.8's
+        block has them.** They were published optional while go had built
+        neither; since go's floor census compares the block exactly
+        (`227ca862`), any difference FAILs, and this peer emits both.
         """
         entities = get_all_type_entities()
         proof = next(
@@ -869,8 +866,8 @@ class TestTypeFieldsContent:
             "role": {"type_ref": "primitive/string"},
             "peer_id": {"type_ref": "system/peer-id"},
             "binding": {"type_ref": "primitive/bytes"},
-            "channel": {"type_ref": "primitive/string", "optional": True},
-            "declarations": {"type_ref": "system/hash", "optional": True},
+            "channel": {"type_ref": "primitive/string"},
+            "declarations": {"type_ref": "system/hash"},
         }
 
     def test_execute_fields(self):
@@ -965,45 +962,24 @@ class TestTypeFieldsContent:
         )
         assert execute_resp.data["fields"]["result"]["type_ref"] == "core/entity"
 
-    def test_handler_manifest_extends_interface(self):
-        """system/handler/manifest extends system/handler/interface AND
-        republishes the full effective field set on its own type entity.
+    def test_handler_manifest_publishes_its_own_fields_and_no_extends(self):
+        """system/handler/manifest is §3.7's block: its own field list, no `extends`.
 
-        Cross-impl validators (Go, Rust) compare local-registry shapes
-        field-by-field against the remote type entity. Go's local for
-        the manifest reflects the full Go struct (which has all 6
-        fields), so the remote type entity must publish all 6 fields
-        too — `extends` is metadata about the parent relationship, not
-        a substitute for the field list.
+        This pinned `extends: system/handler/interface` (PROPOSAL-HANDLER-
+        NORMALIZATION N1). §9.5 keeps `extends` *"only where the block has
+        it"*, and §3.7's block has none; the exact block is held by
+        `test_floor_types_are_their_blocks_9_5.py`.
         """
         entities = get_all_type_entities()
         manifest = next(
             e for e in entities if e.data["name"] == "system/handler/manifest"
         )
-        interface = next(
-            e for e in entities if e.data["name"] == "system/handler/interface"
-        )
-
-        assert manifest.data["extends"] == "system/handler/interface"
-
-        # Interface declares pattern/name/operations.
-        interface_fields = interface.data["fields"]
-        assert "operations" in interface_fields
-        assert "map_of" in interface_fields["operations"]
-        assert "pattern" in interface_fields
-        assert "name" in interface_fields
-
-        # Manifest republishes the inherited fields AND adds install-time
-        # ones. This is what Go's reflected local expects to compare
-        # against; trimming the inherited ones produces a structural
-        # mismatch (P-PY-1 in PATH-AS-RESOURCE-HYGIENE-PYTHON report).
+        assert "extends" not in manifest.data
         manifest_fields = manifest.data["fields"]
-        assert "pattern" in manifest_fields
-        assert "name" in manifest_fields
-        assert "operations" in manifest_fields
-        assert "max_scope" in manifest_fields
-        assert "internal_scope" in manifest_fields
-        assert "expression_path" in manifest_fields
+        for member in ("pattern", "name", "operations", "max_scope",
+                      "internal_scope", "expression_path", "constraint_keys"):
+            assert member in manifest_fields
+        assert manifest_fields["pattern"].get("optional") is True
 
     def test_new_types_registered(self):
         """All required types per TYPE-SYSTEM spec are registered."""

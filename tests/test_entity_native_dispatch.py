@@ -93,6 +93,26 @@ def _handler_ctx(
     return ctx
 
 
+def _registered_wrapper(ext, ep, pattern: str = "app/foo", expression_path: str = "app/foo/expr"):
+    """The wrapper for a handler REGISTERED over the body now bound.
+
+    Core ``-J`` J1: dispatch runs only the expression ``register`` recorded on
+    the stored ``system/handler``, so each row registers — the peer's own
+    seeding, ``register_handlers``, which reads the binding — after binding
+    its body and before dispatching. These rows used to build the wrapper with
+    no ``system/handler`` stored at all, which J1 refuses ``403``.
+    """
+    from entity_core.types.registry import register_handlers
+    from entity_handlers.manifest import build_handler_manifest
+
+    register_handlers(ep, [build_handler_manifest(
+        name=pattern, pattern=pattern,
+        operations={"compute": {"input_type": "primitive/any", "output_type": "primitive/any"}},
+        expression_path=expression_path,
+    )])
+    return ext.make_entity_native_handler(expression_path)
+
+
 def _store_lit(cs, value) -> bytes:
     return cs.put(Entity(type="compute/literal", data={"value": value}))
 
@@ -343,7 +363,7 @@ class TestFailClosedHandlerGrant:
         ext, cs, et, ep, keypair = setup
         et.set("app/foo/expr", _store_lit(cs, 99))
 
-        wrapper = ext.make_entity_native_handler("app/foo/expr")
+        wrapper = _registered_wrapper(ext, ep)
         ctx = _handler_ctx(
             ep, keypair.peer_id,
             handler_grant_hash=None,  # grant entity absent in tree — B-2
@@ -380,7 +400,7 @@ class TestFailClosedHandlerGrant:
         ext, cs, et, ep, keypair = setup
         et.set("app/foo/expr", _store_lit(cs, 99))
 
-        wrapper = ext.make_entity_native_handler("app/foo/expr")
+        wrapper = _registered_wrapper(ext, ep)
         ctx = _handler_ctx(
             ep, keypair.peer_id,
             handler_grant={"grants": []},  # present, valid, and empty
@@ -416,7 +436,7 @@ class TestFailClosedHandlerGrant:
             cs.put(Entity(type="compute/lookup/tree", data={"path": "secret/value"})),
         )
 
-        wrapper = ext.make_entity_native_handler("app/foo/expr")
+        wrapper = _registered_wrapper(ext, ep)
         ctx = _handler_ctx(ep, keypair.peer_id, handler_grant={"grants": []})
 
         result = await wrapper("app/foo", "compute", {}, ctx)
@@ -433,7 +453,7 @@ class TestFailClosedHandlerGrant:
         ext, cs, et, ep, keypair = setup
         et.set("app/foo/expr", _store_lit(cs, 99))
 
-        wrapper = ext.make_entity_native_handler("app/foo/expr")
+        wrapper = _registered_wrapper(ext, ep)
         ctx = _handler_ctx(ep, keypair.peer_id)
 
         result = await wrapper("app/foo", "compute", {}, ctx)
@@ -494,7 +514,7 @@ class TestContextPropagation:
         handler_grant = _grant(["system/tree"], ["get"], ["app/data/*"])
         handler_grant["grants"][0]["allowances"] = {"content_store_access": True}
 
-        wrapper = ext.make_entity_native_handler("app/foo/expr")
+        wrapper = _registered_wrapper(ext, ep)
         ctx = _handler_ctx(
             ep, keypair.peer_id,
             handler_grant=handler_grant,
@@ -573,7 +593,7 @@ class TestContextPropagation:
         handler_grant = _grant(["system/tree"], ["get"], ["app/data/*"])
         handler_grant["grants"][0]["allowances"] = {"content_store_access": True}
 
-        wrapper = ext.make_entity_native_handler("app/foo/expr")
+        wrapper = _registered_wrapper(ext, ep)
         ctx = _handler_ctx(
             ep, keypair.peer_id,
             handler_grant=handler_grant,

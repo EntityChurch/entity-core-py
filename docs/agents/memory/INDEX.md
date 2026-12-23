@@ -9,17 +9,21 @@ index, on demand.
 
 | file | open it when | entries |
 |---|---|---|
-| [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 30 |
+| [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 31 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 34 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 47 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 108 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 109 |
 | [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 92 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 24 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 17 |
-| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 26 |
+| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 27 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 20 |
 
-⚠ **Measured, 2026-12-08 after core `-I` and the 0.8.4.10 re-pin** (**398** total, +3 — two dispatch, one
+⚠ **Measured, 2026-12-08 after the `-08-u` pass** (**401** total, +3 — routed-claims, testing, validator; the pass's
+two other lessons became checks instead: B-466's *the peer's own act read from the author* is
+`tests/unit/test_no_new_own_act_is_read_from_the_author.py`, and §5.6's *a skip that every function owes* is
+`tests/unit/test_every_grant_entry_reader_names_its_declarations.py`, whose first run found 22 sites beside the one
+routed; after core `-I` and the 0.8.4.10 re-pin: 398, +3 — two dispatch, one
 authorization; after the last pass before the fold: 395, +1 — testing; the pass's other lesson,
 a ruling about SA-PY-57 written to go and never relayed, became a check instead: `scripts/inbound-scan.sh` now tags
 any packet citing an `SA-PY-N` as `SA-PY`, whoever it is addressed to; after core `-F` Am. 3, `-G` G4 and `-H`: 394, +2 — two authorization; after core `-G`: 392, +1 — validator; one authorization entry amended to point at its new gate; after core `-F`: 391, +2 — authorization, validator; one authorization entry rewritten, one routed-claims entry amended; after the round before the 41: 389, +3 — two authorization, routed-claims; after P-03a-1: 386, +2 — filing, testing; after `-42-A` DRAFT 6: 384, +2 — spec-reading, testing; after the release-prep round: 382, +2 — wire, testing; the round's third lesson, an inbound packet unread for three days, became `scripts/inbound-scan.sh` instead of an entry; after the `-30-n` round: 380, +3 — three authorization; after the `.41` round: 377, +4 — testing, authorization, two build; after the `once` removal: 373, +1 — build; after G-28a-1: 372, +1 — spec-reading; after -39-B B1: 371, +2 — authorization, build; after the release items and the deferred rollout's step 1: 369, +3 — routed-claims, testing, authorization; after the third-party and L-1/L-2 round: 366, +2 — authorization, testing; the line before it read 363 beside a column summing to 364, one entry unrecorded in the total; after the chunk-size and dial-grant round: 363, +2 — build, testing; after the pre-tag holes: 361, +2 — testing, validator; after the resolver-config read-back fix: 359, +1 — testing; after the renew-reuse fix: 358, +1 — authorization; after deliver-token DRAFT 2: 357, +3 — authorization, dispatch, testing; after the absent-principal fix: 354, +1 — authorization; after G-22d: 353, +1 — wire; after G-22c-1, SA-PY-135 and the SHA-384 pair: 352, +3 — authorization, testing, validator; after the -L round: 349, +3 — routed-claims, testing, build; after -K DRAFT 2: 346, +1 — build; after -K: 345, +2 — authorization, dispatch; after item 5: 343, +3 — authorization, testing, filing; after the `-H` review: 340, +1 — authorization; after cut H: 339, +1 — authorization; after cut G: 338, +1 — authorization; after cut F: 337, +1 — testing; after cut E: 336, +1 — testing; after cut D: 335, +1 — testing; after cut B: 334, +5 — one routed-claims, three testing,

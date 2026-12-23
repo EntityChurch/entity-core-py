@@ -31,9 +31,37 @@ deleting the thing.**
 
 ---
 
+## SA-PY-153 — core `-K` K2: two chain refusals sit outside §5.5's passes, so §5.2's first-failing-step rule does not place them
+
+**Status:** routed with our `-08-u` report to arch and go. **Built at py** as they stood: both run at collection,
+before the structural pass.
+
+**The text.** `-K` K2 makes §5.2's chain step *"in §5.5's passes"*: structure, then address format, then root trust,
+then link by link, *"the first failing test decides"*. Two refusals that judge a chain are in neither the pseudocode nor
+the list:
+
+- **The cap-chain format-code freeze** (§5.3, *"Implementations SHALL refuse to verify cap chains crossing
+  format-code boundaries"*): the links' own `content_hash` formats.
+- **`minted_under` on a presented link** (§5.2 step 3, *"a grant minted at a caller's request is never presented"*).
+
+**What py does now.** `verify_capability_chain` (`entity_core/capability/delegation.py`) runs both after collection
+and before pass 1, as it did before K2. A chain with a structural fault (M3, `NEVER_MATCH`) and either of these gets
+the freeze's or `minted_under`'s refusal, not pass 1's `403 capability_denied`. Both are `403`-class today, so the
+status agrees and only the message differs, but the freeze is inert only while every chain is single-format.
+
+**Proposed edit.** Name both in §5.5's pseudocode: the freeze with collection (it reads only the collected links'
+hashes), and `minted_under` in pass 1 with the type test (it is a test of what a presented link is). Either placement
+is fine if it is stated; the gap is that a second implementation building K2 from the list has no place to put them.
+
 ## SA-PY-152 — post-0.8.4 `-I`: what a marked `maintain-peer` with no open session does is not said, and two readings fit
 
-**Status:** routed with our `-I` report to go and arch. **Built at py** as reading (a), on the proposal's own words.
+**Status:** ✅ **RULED** by arch `ROUTING-2026-12-08-n-entity-core-go-entity-core-keystone-entity-core-formalization-CORE-0-8-4-12-FOLDS-I-A-FAILED-MARKED-SEND-IS-CONNECTION-BROKEN-NOT-503-AND-INSTALL-ADMITS-WHAT-THE-ALLOWANCE-ALLOWS`
+§3, folded at `EXTENSION-NETWORK` 1.25 §10.4: **reading (a), with py's behaviour and not py's wording.** With
+`reconnect` on and no session, a kept link's own retry dials at once, so declaring it under the mark is beginning a
+session one step removed: `503 no_open_connection`, nothing installed, an existing relationship keeps its own retry.
+*"Declaring a kept link is a person's act"* is not adopted: with an open session a marked `maintain-peer` is the
+ordinary one. py already behaves so; nothing moved. Row `NET-OPEN-ONLY-7`, built at all three kernels. Was: routed
+with our `-I` report to go and arch.
 
 **The text.** core `-I` I1: *"an outbound dispatch made under the context MUST NOT begin a session (§4), or dial a
 transport, to reach its target"*. `EXTENSION-NETWORK` §10.4 (as the NETWORK proposal adds it): the reconnect a kept

@@ -254,6 +254,51 @@ async def test_an_end_of_stream_without_a_close_is_a_truncation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_transport_end_mid_frame_is_a_truncated_frame() -> None:
+    """a2-end: half a frame, then the transport ends with no `CLOSE`.
+
+    §4.11's framing row: *"A truncated frame is one the transport ended
+    mid-frame"*, a pre-admission refusal owed a best-effort coded
+    `400 invalid_request`, unlike a frame cut by a `CLOSE` (the next row),
+    which ends the session with no byte. The reader reports a short read, which
+    `recv_envelope` makes a `FrameTruncatedError`, rather than a session
+    truncation, which the serve loop ends with no byte. py closed bare here
+    (arch `-08-r` §3).
+    """
+    client, server = await _streams()
+    try:
+        client.write(b"\x00\x00\x00\x08only-fo")
+        await client.drain()
+        client._writer.write_eof()
+
+        with pytest.raises(asyncio.IncompleteReadError) as caught:
+            await server.readexactly(4)
+            await server.readexactly(8)
+        assert not isinstance(caught.value, TruncatedSessionError)
+        assert server.close_received is False
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.asyncio
+async def test_a_transport_end_at_a_frame_boundary_is_a_session_truncation() -> None:
+    """The control: a whole frame, then the transport ends. Nothing is owed."""
+    client, server = await _streams()
+    try:
+        client.write(b"\x00\x00\x00\x02ok")
+        await client.drain()
+        client._writer.write_eof()
+
+        assert await server.readexactly(6) == b"\x00\x00\x00\x02ok"
+        with pytest.raises(TruncatedSessionError):
+            await server.readexactly(4)
+    finally:
+        client.close()
+        server.close()
+
+
+@pytest.mark.asyncio
 async def test_a_close_mid_frame_is_malformed() -> None:
     """The rule that needs the cursor.
 

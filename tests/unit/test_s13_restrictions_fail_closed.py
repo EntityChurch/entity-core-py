@@ -6,8 +6,9 @@
 
 Two containers, **two different scopes**, and the asymmetry is the item's:
 
-* an unknown `delegation_caveats` key denies the **whole link**
-  (`403 capability_denied`);
+* an unknown `delegation_caveats` key denies **every link delegated from
+  its carrier** (`403 capability_denied`) and never the carrier (core `-K`
+  K1);
 * a `constraints` key the target handler does not declare makes that **grant
   entry** unreadable, and `check_permission` skips it and tries the next.
 
@@ -52,20 +53,13 @@ def _child(**data) -> dict:
 
 
 def test_an_unknown_caveat_key_denies_the_link():
-    """`security.restriction_unknown_caveat_denied` — *"admitted"* here.
+    """The predicate: a key this verifier does not know is not understood.
 
     A delegator that writes a restriction the root verifier does not
-    implement has issued a link **wider than it wrote**, and no test at the
-    issuer can see it: the issuer's own peer understands the key.
-
-    ⚠ **Read on the LINK, not on a (parent, child) pair.** This row called
-    `check_caveats`, which the chain walk invokes as
-    `check_caveats(parent, child, …)` — so the whitelist only examined links
-    that HAVE a child, and a **leaf** carrying an unknown caveat was never
-    looked at. The leaf is the link a caller presents, and go measured the
-    row red against a build that had the whitelist and ran it in the wrong
-    place. The function under test is now
-    `unreadable_caveat_container`, called per link.
+    implement has issued a link **wider than it wrote** if the key is
+    skipped, and no test at the issuer can see it. ⚠ **Where it is read moved
+    at core `-K` K1:** on the PARENT, inside `check_caveats`, so it denies
+    what is delegated from the carrier and never the carrier itself.
     """
     reason = unreadable_caveat_container(
         {"delegation_caveats": {"max_geofence_radius_km": 5}},
@@ -110,47 +104,98 @@ def test_a_well_typed_caveat_container_is_read(caveats):
     assert unreadable_caveat_container({"delegation_caveats": caveats}) is None
 
 
-def test_a_leaf_with_an_unknown_caveat_is_denied_by_the_chain_walk():
-    """The regression the split exists for, through the real walk.
+def _signed_chain(root_caveats, *, with_child: bool):
+    """A root this peer grants to E carrying ``root_caveats``, signed; with
+    ``with_child``, E's self-delegation beneath it, signed by E."""
+    from entity_core.crypto.identity import Keypair
+    from entity_core.protocol.auth import (
+        create_identity_entity,
+        create_signature_entity,
+    )
+    from entity_core.protocol.entity import Entity
 
-    A one-link chain has no (parent, child) pair at all, so this input
-    exercises exactly the gap: the whitelist must fire with nothing below the
-    link to compare it to.
+    local = Keypair.from_seed(b"g" * 32)
+    grantee = Keypair.from_seed(b"e" * 32)
+    g = create_identity_entity(local).to_dict(include_hash=True)
+    e = create_identity_entity(grantee).to_dict(include_hash=True)
+    grant = {
+        "handlers": {"include": ["*"]},
+        "resources": {"include": ["/*/*"]},
+        "operations": {"include": ["read"]},
+    }
+    root = Entity(type="system/capability/token", data={
+        "granter": g["content_hash"], "grantee": e["content_hash"],
+        "created_at": 1_000, "grants": [grant],
+        "delegation_caveats": root_caveats,
+    }).to_dict(include_hash=True)
+    entities = {x["content_hash"]: x for x in (g, e, root)}
+    sigs = [create_signature_entity(local, root["content_hash"], g["content_hash"]).to_dict()]
+    leaf = root
+    if with_child:
+        leaf = Entity(type="system/capability/token", data={
+            "granter": e["content_hash"], "grantee": e["content_hash"],
+            "parent": root["content_hash"], "created_at": 2_000, "grants": [grant],
+        }).to_dict(include_hash=True)
+        entities[leaf["content_hash"]] = leaf
+        sigs.append(create_signature_entity(
+            grantee, leaf["content_hash"], e["content_hash"],
+        ).to_dict())
+
+    def find(target, signer):
+        return [s for s in sigs if s["data"]["target"] == target
+                and s["data"]["signer"] == signer]
+
+    return leaf, entities.get, find, local.peer_id
+
+
+def test_a_carrier_is_not_denied_for_its_own_unknown_caveat():
+    """Core ``-K`` K1, through the real walk — and this row asserted the
+    opposite until -K.
+
+    It drove a one-link chain carrying an unknown caveat and wanted the walk
+    to refuse it, because go's oracle row did (and every measured peer
+    passed it). ``-K`` K1: *"an unknown key in a link's caveats denies every
+    link delegated from it … The carrier itself is not denied for its own
+    caveats."* The carrier is admitted for its grants; the caveat binds what
+    is delegated from it (the next row).
     """
     from entity_core.capability.delegation import verify_capability_chain
-    from entity_core.crypto.identity import Keypair
-    from entity_core.protocol.auth import create_identity_entity
 
-    granter = Keypair.from_seed(b"g" * 32)
-    grantee = Keypair.from_seed(b"e" * 32)
-    g_ident = create_identity_entity(granter).to_dict(include_hash=True)
-    e_ident = create_identity_entity(grantee).to_dict(include_hash=True)
-    resolvable = {
-        g_ident["content_hash"]: g_ident,
-        e_ident["content_hash"]: e_ident,
-    }
-
-    leaf = {
-        "type": "system/capability/token",
-        "data": {
-            "granter": g_ident["content_hash"],
-            "grantee": e_ident["content_hash"],
-            "created_at": 1_000,
-            "delegation_caveats": {"max_geofence_radius_km": 5},
-            "grants": [_grant()],
-        },
-        "content_hash": b"\x00" + b"\x03" * 32,
-    }
-    # No signature is supplied, and that is deliberate: S-13's refusal must
-    # come FIRST, because a link carrying a restriction this verifier cannot
-    # read confers nothing and there is nothing to verify about it. If the
-    # signature step won, the error below would name the signature.
+    leaf, lookup, find, local = _signed_chain(
+        {"max_geofence_radius_km": 5}, with_child=False,
+    )
     result = verify_capability_chain(
-        leaf, resolvable.get, lambda _t, _s: [], LOCAL, holds_issuance_record=None,
+        leaf, lookup, find, local, now=10_000, holds_issuance_record=None,
+    )
+    assert result.valid, result.error
+
+
+def test_a_link_delegated_from_the_carrier_is_denied():
+    """The other half of K1: the caveat is read on the PARENT at the
+    delegation step (§5.7 ``check_delegation_caveats``), ``403``."""
+    from entity_core.capability.delegation import verify_capability_chain
+
+    leaf, lookup, find, local = _signed_chain(
+        {"max_geofence_radius_km": 5}, with_child=True,
+    )
+    result = verify_capability_chain(
+        leaf, lookup, find, local, now=10_000, holds_issuance_record=None,
     )
     assert not result.valid
     assert "does not understand" in (result.error or ""), result.error
     assert result.error_code == "capability_denied"
+
+
+def test_control_a_child_under_known_caveats_verifies():
+    from entity_core.capability.delegation import verify_capability_chain
+
+    leaf, lookup, find, local = _signed_chain(
+        {"max_delegation_depth": 3}, with_child=True,
+    )
+    result = verify_capability_chain(
+        leaf, lookup, find, local, now=10_000, holds_issuance_record=None,
+    )
+    assert result.valid, result.error
 
 
 def test_a_known_caveat_that_passes_still_admits():

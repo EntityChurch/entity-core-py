@@ -10,6 +10,15 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⚠ **A "REFUSED AND CHANGES NOTHING" ROW MUST DRIVE EVERY OPTIONAL INPUT THAT WRITES. THE ONE IT OMITS IS THE ONE THAT
+  WRITES FIRST.**
+  *2026-12-08, `NET-OPEN-ONLY-7`. Enforcement point: none mechanical; the instance is
+  `TestMaintainPeerUnderTheMark::test_with_an_address_it_still_changes_nothing`.*
+  py's row for a marked `maintain-peer` with no session asserted `503`, no dial and no status write, and passed. It
+  named no `address`. With one, the handler published the address as a transport profile (a tree write) **before** it
+  consulted the mark, then refused. go had the same order and found it the same day. A refusal row's "nothing changed"
+  is only as wide as the inputs it sent: **list the request's optional members that cause a write, and send each.**
+
 - ⛔ **A REACTIVE TEST THAT ASSERTS "THE RESULT PATH IS BOUND" PASSES ON A FROZEN SUBGRAPH: THE FREEZE WRITES ITS
   ERROR TO THE SAME PATH. ASSERT THE VALUE. AND TO FIND EVERY TEST A NEW REFUSAL REACHES, PROBE THE BRANCH.**
   *2026-12-08, the compute re-evaluation verification (go `-07-j` row 8). Enforcement point:

@@ -212,6 +212,25 @@ def no_authority(ctx: Any) -> bool:
     return capability_absent(getattr(ctx, "caller_capability", None)) and not peer_own_act(ctx)
 
 
+def constraint_keys_declared(ctx: Any, handler_pattern: str) -> frozenset[str]:
+    """§5.6 `constraints_declared`: the keys ``handler_pattern`` declares.
+
+    *"The skip is in every function that decides from a grant entry for a
+    handler `[MUST]`"*, and the handler is the one ``handler_pattern`` names
+    — the tree handler for a tree read, ``system/content`` for a content
+    leaf — never the handler running the check. Resolved through the
+    context's ``constraint_keys_for`` (the peer's reading of the stored
+    ``system/handler``). A context with no resolver gets the empty set: the
+    skip fails closed, because ``None`` — *do not skip* — is the fail-open
+    this exists to close (arch ``-08-r`` §3, at ``revoke``).
+
+    Module-level so a shim that is not a :class:`HandlerContext` (an
+    :class:`~entity_core.peer.extensions.ExtensionContext`) answers the same
+    way."""
+    resolve = getattr(ctx, "constraint_keys_for", None)
+    return resolve(handler_pattern) if resolve is not None else frozenset()
+
+
 @dataclass
 class HandlerContext:
     """Context provided to handlers during execution.
@@ -832,6 +851,12 @@ class HandlerContext:
     def _caller_may_tree(self, operation: str, path: str) -> bool:
         from entity_core.capability.checking import check_path_permission
 
+        # §5.6's skip binds at both calls — §6.3's `check_caller_path` is
+        # two `check_path_permission`s, and each runs `constraints_declared`
+        # for `system/tree`. ⛔ Neither passed the keys, so an entry carrying
+        # a constraint the tree handler does not declare was read as
+        # unconstrained by every `caller_may_get` (listings, merge, history).
+        declared = constraint_keys_declared(self, "system/tree")
         if not check_path_permission(
             self.caller_capability,
             operation,
@@ -839,6 +864,7 @@ class HandlerContext:
             self.local_peer_id,
             handler_pattern="system/tree",
             granter_peer_id=self.caller_capability_granter_peer_id,
+            declared_constraint_keys=declared,
         ):
             return False
         if self.serve_bound_for is None:
@@ -849,6 +875,7 @@ class HandlerContext:
         return check_path_permission(
             bound, operation, path, self.local_peer_id,
             handler_pattern="system/tree",
+            declared_constraint_keys=declared,
         )
 
     def keep_signature(self, signature: Any, identity: Any) -> Any:
@@ -1087,10 +1114,8 @@ class HandlerContext:
             # listing reaches this check per entry, and an entry whose
             # constraint the target handler does not declare was read as
             # unconstrained (go `-30-d` F8-a: the listing showed P).
-            declared_constraint_keys=(
-                self.constraint_keys_for(frame)
-                if self.constraint_keys_for is not None else None
-            ),
+            # No resolver is the empty set, never `None` (do not skip).
+            declared_constraint_keys=constraint_keys_declared(self, frame),
         ):
             return False
 
@@ -1153,10 +1178,15 @@ class HandlerContext:
         # when it is not."* Reading the grant here makes a declared
         # `max_scope` do nothing at row 1, which is the only place it has any
         # effect at all.
+        #
+        # ⚠ **The skip binds at the ceiling too.** §6.3's `check_caller_path`
+        # is two `check_path_permission` calls, and the pseudocode runs
+        # `constraints_declared` in each, for the same frame.
         return check_path_permission(
             self.serve_bound,
             operation,
             path,
             self.local_peer_id,
             handler_pattern=frame,
+            declared_constraint_keys=constraint_keys_declared(self, frame),
         )

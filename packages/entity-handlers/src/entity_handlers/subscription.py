@@ -1313,6 +1313,7 @@ class SubscriptionExtension(Extension):
             granter_frame_peer_id,
         )
         from entity_core.capability.standing import verify_standing_capability
+        from entity_core.handlers.context import constraint_keys_declared
 
         if self._ctx is None or self._ctx.emit_pathway is None:
             return "no store to read it from"
@@ -1346,17 +1347,27 @@ class SubscriptionExtension(Extension):
         frame = granter_frame_peer_id(cap.data, local, _identity)
         if frame is None:
             return "capability's granter does not derive"
+        # §5.6: every check below skips an entry carrying a constraint its
+        # frame's handler does not declare, as `subscribe`'s own checks did.
+        # ⛔ Omitted, `None` read every entry, so the re-decision admitted
+        # (and disclosed at `hashes`) under an entry the dispatch skips.
         if not check_path_permission(
             cap.data, "subscribe", sub.pattern, local,
             handler_pattern="system/subscription", granter_peer_id=frame,
+            declared_constraint_keys=constraint_keys_declared(
+                self._ctx, "system/subscription",
+            ),
         ):
             return "capability grants no subscribe over the pattern"
+        tree_declared = constraint_keys_declared(self._ctx, "system/tree")
         may_get = check_path_permission(
             cap.data, "get", sub.pattern, local,
             handler_pattern="system/tree", granter_peer_id=frame,
+            declared_constraint_keys=tree_declared,
         ) and check_path_permission(
             {"grants": [g.to_dict() for g in subscription_serve_bound()]},
             "get", sub.pattern, local, handler_pattern="system/tree",
+            declared_constraint_keys=tree_declared,
         )
         if not may_get:
             sub.disclosure = DISCLOSURE_EVENT

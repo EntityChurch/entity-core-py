@@ -25,6 +25,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.entity_native_helpers import register_bound_body
 
 
 def _g(handlers, ops, resources, exclude=None) -> dict:
@@ -105,6 +106,8 @@ class TestAHandlersGrantCoversItsProgram:
         a = _emit(peer, "app/h/a", Entity(type="compute/literal", data={"value": 1}))
         b = _emit(peer, "app/h/b", Entity(type="compute/literal", data={"value": 2}))
         _emit(peer, "app/h/expr", Entity(type="compute/arithmetic", data={"op": "add", "left": a, "right": b}))
+        # core -J J1: bound after `build()` registered the handler, so re-register.
+        register_bound_body(peer, "app/h")
         return peer
 
     @staticmethod

@@ -369,6 +369,7 @@ def _admit_by_hash(ctx: HandlerContext, h: Hash) -> Entity | None:
     until 2026-11-23.
     """
     from entity_core.capability.checking import check_path_permission
+    from entity_core.handlers.context import constraint_keys_declared
     from entity_core.protocol.framing import HashValidationError, validate_entity_hash
     from entity_core.utils.ecf import hash_equals
 
@@ -392,6 +393,9 @@ def _admit_by_hash(ctx: HandlerContext, h: Hash) -> Entity | None:
         ctx.caller_capability, "get", leaf, ctx.local_peer_id,
         handler_pattern=_CONTENT_NAMESPACE,
         granter_peer_id=ctx.caller_capability_granter_peer_id,
+        # §5.6: the skip, for `system/content` — the handler that owns the
+        # leaf, not LOCAL-FILES. Omitted, `None` read every entry.
+        declared_constraint_keys=constraint_keys_declared(ctx, _CONTENT_NAMESPACE),
     ):
         return None
     return store.get(h)

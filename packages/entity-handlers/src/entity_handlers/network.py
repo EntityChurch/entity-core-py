@@ -505,6 +505,19 @@ class NetworkExtension(Extension):
                 "registered out-of-band first)",
             )
 
+        # ⛔ **Under the mark, the refusal comes before any write** (NETWORK
+        # 1.25 §10.4, row NET-OPEN-ONLY-7: *"refused … and changes
+        # nothing"*). The address below is a tree write, and it was published
+        # first and refused after, so a timer's pass naming an address
+        # rewrote the peer's transport profile (go had the same order, go
+        # `-08-i` §3). With an open session this is the ordinary
+        # `maintain-peer` (arch `-08-n` §3).
+        if ctx.open_connection_only:
+            try:
+                await peer.ensure_connected(peer_id, open_connection_only=True)
+            except NoOpenConnectionError:
+                return _no_open_connection(peer_id)
+
         # Publish the dial address as a transport profile so the pool (and
         # every later redial) can resolve it.
         address = params.get("address")

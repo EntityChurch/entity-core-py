@@ -1315,7 +1315,13 @@ class PeerBuilder:
                 pattern=pattern,
                 handler=wrapper,
                 priority=priority,
-                name=name,
+                # ⛔ Never empty: an unnamed manifest provider is SKIPPED at
+                # build ("ManifestProvider without name"), so an unnamed
+                # entity-native handler had no stored `system/handler` at all —
+                # no `expression_path` for §6.8 item 1 to read, and no
+                # `expression` for core -J J1's dispatch to compare (this
+                # registration is the handler's `register`).
+                name=name or pattern,
                 # §6.2 — `internal_scope` drives the handler's own grant and
                 # that is where it goes. It used to be passed as `max_scope`,
                 # i.e. into row 1's ceiling slot, which is a different rule

@@ -169,11 +169,31 @@ async def test_verification_precedes_the_reach_check() -> None:
 
 @pytest.mark.asyncio
 async def test_the_peers_own_keep_is_unchanged() -> None:
-    """§2.3: *"This road is unchanged"* — any signer, no resource, held anywhere."""
+    """§2.3: *"This road is unchanged"* — any signer, no resource, held anywhere.
+
+    ⚠ **The peer's own act is the dispatch's state, not its author** (B-466).
+    This row built the own road as *"the author is this peer"* with a
+    capability presented, which is the F17 shape: that now takes the caller's
+    road (the next row). The own road is no capability and ``origin=PEER``.
+    """
+    from entity_core.handlers.context import DispatchOrigin
+
     ep, thing = _world()
     ctx = _ctx(ep, [], author=PEER)
+    ctx.caller_capability = None
+    ctx.origin = DispatchOrigin.PEER
     ctx.resource_targets = []
     assert await _keep(ctx, thing, signer=Keypair.generate()) == (200, None)
+
+
+@pytest.mark.asyncio
+async def test_this_peers_author_under_a_capability_takes_the_callers_road() -> None:
+    """B-466 / F17: authored by this peer, presenting a capability, is a
+    caller's request. With no resource it is the caller's ``path_required``."""
+    ep, thing = _world()
+    ctx = _ctx(ep, [_KEEP, _GET_APP], author=PEER)
+    ctx.resource_targets = []
+    assert await _keep(ctx, thing, signer=Keypair.generate()) == (400, "path_required")
 
 
 def test_keep_is_not_in_the_discovery_floor() -> None:

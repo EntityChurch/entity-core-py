@@ -30,7 +30,6 @@ from entity_core.storage.trie import (
     K,
     TRIE_NODE_TYPE,
     build_trie,
-    canonical_normalize,
     collect_all_bindings,
     collect_trie_hashes,
     empty_trie,
@@ -125,9 +124,6 @@ class TestPositionAtLevel:
         # byte0=0b11100011 → low 3 bits = 011; byte1=0b11000000 → high 2 bits = 11
         # → 01111 = 15
         assert position_at_level(b"\xe3\xc0" + b"\x00" * 30, 1) == 15
-
-    def test_canonical_normalize_passthrough_ascii(self):
-        assert canonical_normalize("data/file") == "data/file"
 
 
 class TestJoinPath:

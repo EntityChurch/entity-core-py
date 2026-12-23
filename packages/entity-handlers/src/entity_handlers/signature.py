@@ -46,7 +46,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import HandlerContext, peer_own_act
 from entity_core.protocol.entity import Entity
 from entity_handlers._common import (
     error_response as _error,
@@ -121,21 +121,22 @@ def _as_signature_entity(value: Any) -> dict[str, Any] | None:
 
 
 def _is_the_peers_own(ctx: HandlerContext) -> bool:
-    """The peer's own `keep` — the EXECUTE's `author` is this peer.
+    """The peer's own `keep` — **the peer's own act, read from the dispatch**.
 
-    ``POST-0.8.3.31-A`` §2.3: *"The peer's own effect … This road is
-    unchanged"*; a remote caller is *"an EXECUTE whose `author` is not the
-    peer."* The peer's extensions normally keep through
-    `HandlerContext.keep_signature` and never reach this handler; an
-    in-process dispatch that does carries the local author.
+    §6.2: *"When the peer keeps a signature as its own effect … When a remote
+    caller asks …"*. The peer's extensions normally keep through
+    `HandlerContext.keep_signature` and never reach this handler; one that
+    does as its own act dispatches marked ``origin=PEER`` with no capability.
+
+    ⛔ **B-466: this read *the EXECUTE's `author` is this peer*.** The author
+    says who signed a request, not under what authority it runs: a request
+    this peer's own key authored under a capability (the F17 shape), and any
+    in-process sub-dispatch, whose author defaults to this peer, took the own
+    road — no resource, no reach check, held anywhere. Both take the caller's
+    road now (go ``-08-m`` §3: *"a request authored by this peer that is not
+    its own act now takes the caller's road"*).
     """
-    if ctx.keypair is None or ctx.author_identity_hash is None:
-        return False
-    from entity_core.protocol.auth import create_identity_entity
-
-    return bytes(ctx.author_identity_hash) == (
-        create_identity_entity(ctx.keypair).compute_hash()
-    )
+    return peer_own_act(ctx)
 
 
 def _bound_at(tree: Any, path: str) -> bytes | None:

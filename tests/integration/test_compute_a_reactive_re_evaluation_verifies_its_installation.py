@@ -69,6 +69,12 @@ class _Rig:
         return token
 
     async def install(self, token: Entity, root: str = "app/expr") -> dict[str, Any]:
+        result = await self.install_answer(token, root)
+        assert result["status"] == 200, result
+        return result["result"]["data"]
+
+    async def install_answer(self, token: Entity, root: str = "app/expr") -> dict[str, Any]:
+        """``install``'s whole answer, refusals included."""
         ctx = HandlerContext(
             local_peer_id=self.kp.peer_id,
             remote_peer_id=self.kp.peer_id,
@@ -83,9 +89,7 @@ class _Rig:
             remote_identity_hash=self.me.compute_hash(),
             author_identity_hash=self.me.compute_hash(),
         )
-        result = await self.ext.handler()("system/compute", "install", {"data": {}}, ctx)
-        assert result["status"] == 200, result
-        return result["result"]["data"]
+        return await self.ext.handler()("system/compute", "install", {"data": {}}, ctx)
 
     def read(self, path: str) -> Entity | None:
         h = self.tree.get(self.tree.normalize_uri(path))
@@ -349,54 +353,83 @@ def _cr4_token(rig: _Rig, *, matched_allows: bool, value: Any = True) -> Entity:
     ])
 
 
-async def _cr4_reads_a_non_compute_hash(rig: _Rig, token: Entity) -> Entity | None:
-    """Go's route to CR-4's input (`-08-b` §2.1): ``install`` refuses a
-    hint-less ``lookup/hash`` at every kernel, so the installed expression
-    reads ``app/data`` and the one bound at the same path afterwards looks up
-    a non-compute hash. A re-evaluation reads the expression bound at its root
-    when it runs (§7.2)."""
-    _reads_app_data(rig)
-    data = await rig.install(token)
-    note = Entity(type="app/note", data={"text": "behind the allowance"})
-    rig.store.put(note)
-    rig.emit("app/expr", Entity(type="compute/lookup/hash", data={"hash": note.compute_hash()}))
+#: CR-4's input, as arch `PROPOSAL-EXTENSION-COMPUTE-THE-CONTENT-STORE-ALLOWANCE-
+#: IS-TRUE-AND-INSTALL-ADMITS-WHAT-IT-ALLOWS` (C2) restates it: an installed
+#: expression that resolves a non-compute hash with NO path hint, and a
+#: dependency (``app/data``) whose change re-evaluates it.
+#:
+#: ⛔ **These rows used go's `-08-b` §2.1 route until B-474:** install an
+#: expression that reads ``app/data``, then REBIND the root path to the
+#: hint-less ``lookup/hash`` — a re-evaluation ran whatever the root held. K1
+#: closes that road (a rebound root freezes ``root_expression_changed``), and
+#: C2 opens the honest one: ``install`` admits the lookup when its authorizing
+#: entry carries the allowance.
+_NOTE = Entity(type="app/note", data={"text": "behind the allowance"})
+
+
+def _cr4_expression(rig: _Rig) -> None:
+    rig.store.put(_NOTE)
+    rig.emit("app/data", _value(1))
+    rig.emit("app/expr", Entity(type="compute/let", data={
+        "bindings": [{"name": "d", "value": rig.store.put(
+            Entity(type="compute/lookup/tree", data={"path": "app/data"}),
+        )}],
+        "body": rig.store.put(
+            Entity(type="compute/lookup/hash", data={"hash": _NOTE.compute_hash()}),
+        ),
+    }))
+
+
+def _assert_no_authorization_path(answer: dict[str, Any]) -> None:
+    assert answer["status"] == 400, answer
+    assert answer["result"]["data"]["code"] == "no_authorization_path", answer
+
+
+@pytest.mark.asyncio
+async def test_cr_4_the_allowance_on_the_authorizing_entry_admits_install() -> None:
+    """CR-4's control (C2): the allowance on the entry ``install`` matched →
+    ``install`` admits the hint-less lookup, and on the change the entity
+    resolves at Tier 0 from the same entry.
+
+    Red before C2: Phase 2b refused every hint-less lookup ``400
+    no_authorization_path`` without reading the allowance.
+    """
+    rig = _Rig()
+    _cr4_expression(rig)
+    data = await rig.install(_cr4_token(rig, matched_allows=True))
+
     rig.emit("app/data", _value(2))
-    return rig.read(data["result_path"])
 
-
-@pytest.mark.asyncio
-async def test_cr_4_the_allowance_is_the_authorizing_entrys() -> None:
-    """``content_store_access`` on the entry ``install`` matched: the
-    re-evaluation resolves a non-compute hash.
-
-    Mutation-red: read the allowance from no entry, or from another, and the
-    lookup is an error.
-    """
-    rig = _Rig()
-    written = await _cr4_reads_a_non_compute_hash(rig, _cr4_token(rig, matched_allows=True))
+    written = rig.read(data["result_path"])
     assert written is not None
-    assert written.type != "compute/error", written.data
+    assert written.type == "app/note", (written.type, written.data)
+    assert dict(written.data) == dict(_NOTE.data)
 
 
 @pytest.mark.asyncio
-async def test_cr_4_control_another_entrys_allowance_carries_nothing() -> None:
+async def test_cr_4_another_entrys_allowance_is_refused_at_install() -> None:
+    """CR-4 as restated: the token carries the allowance on an entry for
+    another resource, and the entry that authorizes ``install`` carries none →
+    ``install`` answers ``400 no_authorization_path``. With C2 the entry that
+    authorized install is the one whose allowance decides at both points."""
     rig = _Rig()
-    written = await _cr4_reads_a_non_compute_hash(rig, _cr4_token(rig, matched_allows=False))
-    assert written is not None
-    assert written.type == "compute/error", written
-
-
-@pytest.mark.parametrize("value", [1, "yes", [True]])
-@pytest.mark.asyncio
-async def test_cr_4_only_the_value_true_carries_the_allowance(value) -> None:
-    """A truthy value that is not ``true`` carries nothing: the allowance
-    widens access, and go reads ``true`` only (`-08-b` §2).
-
-    Mutation-red: read ``bool(...)`` again and the lookup resolves.
-    """
-    rig = _Rig()
-    written = await _cr4_reads_a_non_compute_hash(
-        rig, _cr4_token(rig, matched_allows=True, value=value),
+    _cr4_expression(rig)
+    _assert_no_authorization_path(
+        await rig.install_answer(_cr4_token(rig, matched_allows=False)),
     )
-    assert written is not None
-    assert written.type == "compute/error", written
+
+
+@pytest.mark.parametrize("value", [1, "yes", False, [True]])
+@pytest.mark.asyncio
+async def test_cr_5_only_the_value_true_carries_the_allowance(value) -> None:
+    """CR-5 (C1 at install): ``1``, ``"yes"``, ``false`` — and a truthy list —
+    on the authorizing entry each carry nothing, so ``install`` refuses. The
+    value ``true`` is the control above.
+
+    Mutation-red: read ``bool(...)`` and the truthy values are admitted.
+    """
+    rig = _Rig()
+    _cr4_expression(rig)
+    _assert_no_authorization_path(
+        await rig.install_answer(_cr4_token(rig, matched_allows=True, value=value)),
+    )

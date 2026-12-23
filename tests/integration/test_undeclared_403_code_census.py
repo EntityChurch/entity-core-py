@@ -89,6 +89,16 @@ DEFINED = {
     # prose: `capability_denied` is *a coverage check ran and denied*,
     # `permission_denied` is *the handler holds no credential to check*. If a
     # condition of the second kind ever returns, it earns its entry then.
+    #
+    # ⭐ **And one did (2026-12-08): core `-J` J1.** An entity-native dispatch
+    # whose `expression_path` holds a hash `register` did not record is
+    # refused before evaluating — the code did not come through `register`,
+    # and the handler's grant is evidence only for code that did. That is
+    # the second kind exactly: nothing of the caller's is checked.
+    "permission_denied":
+        "ENTITY-CORE-PROTOCOL §3.3's 403 row and §6.8 item 1; §6.1 "
+        "entity-native dispatch step 2 as core `-J` J1 adds it (`register` "
+        "recorded another expression, or none)",
     # Rule 2's born-empty refusal (revision 15 ruling 5): *"A mint whose
     # `expires_at` would not be later than its `created_at` (the mint time) is
     # refused, **403 `capability_expired`**; a peer never stores a grant that

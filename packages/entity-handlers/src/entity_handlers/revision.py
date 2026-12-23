@@ -1880,11 +1880,16 @@ def _history_refusal(ctx: HandlerContext, prefix: str) -> dict[str, Any] | None:
     if not _scoped(ctx):
         return None
     from entity_core.capability.checking import check_path_permission
+    from entity_core.handlers.context import constraint_keys_declared
 
     if check_path_permission(
         ctx.caller_capability, "get", prefix, ctx.local_peer_id,
         handler_pattern="system/tree",
         granter_peer_id=ctx.caller_capability_granter_peer_id,
+        # §5.6: the skip, for `system/tree`. Omitted, `None` read an entry
+        # carrying a constraint the tree handler does not declare as
+        # unconstrained, and `log` answered 200.
+        declared_constraint_keys=constraint_keys_declared(ctx, "system/tree"),
     ):
         return None
     return _error_response(

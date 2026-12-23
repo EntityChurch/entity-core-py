@@ -16,6 +16,7 @@ from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
+from tests.entity_native_helpers import register_bound_body
 
 _WILDCARD = {
     "grants": [{
@@ -59,6 +60,9 @@ async def test_compute_apply_to_entity_native_returns_wrapped_primitive():
     field_x = emit("app/native/field-x", Entity(type="compute/field", data={"name": "x", "entity": p_lookup}))
     one = emit("app/native/one", Entity(type="compute/literal", data={"value": 1}))
     emit("app/native/expr", Entity(type="compute/arithmetic", data={"op": "add", "left": field_x, "right": one}))
+    # core -J J1: the body is bound after `build()` registered the handler, so
+    # the handler is re-registered — the act that changes its body.
+    register_bound_body(peer, "app/native")
 
     # Caller: apply("app/native", "compute", {x: 41}).
     x_lit = peer.emit_pathway.content_store.put(Entity(type="compute/literal", data={"value": 41}))

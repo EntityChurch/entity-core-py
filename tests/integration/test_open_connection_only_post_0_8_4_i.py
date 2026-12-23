@@ -118,6 +118,31 @@ async def _tree_get(peer_a, b_peer_id: str, *, marked: bool):
     )
 
 
+async def _maintain_peer(peer_a, b_peer_id: str, *, marked: bool, address: str | None = None):
+    data = {"peer_id": b_peer_id}
+    if address is not None:
+        data["address"] = address
+    return await peer_a._dispatch_local_execute(
+        "system/network",
+        "maintain-peer",
+        {"type": "system/network/maintain-request", "data": data},
+        {"grants": [Grant.create(
+            handlers=["system/network"], operations=["maintain-peer"],
+            resources=["/*/*"],
+        ).to_dict()]},
+        None,
+        None,
+        open_connection_only=marked,
+    )
+
+
+def _transport_profiles(peer) -> dict:
+    return {
+        path: h for path, h in peer.entity_tree._tree.items()
+        if "/system/peer/transport/" in path
+    }
+
+
 def _status_hash(peer, counted: _Counted):
     path = peer.entity_tree.normalize_uri(liveness.peer_status_path(counted.identity_hash))
     return peer.entity_tree.get(path)
@@ -366,3 +391,36 @@ class TestMaintainPeerUnderTheMark:
         assert result.status == 503, result
         assert b.accepts == 0
         assert _status_hash(a.peer, b) == status_before
+
+    @pytest.mark.asyncio
+    async def test_with_an_address_it_still_changes_nothing(self, a_and_b):
+        """NET-OPEN-ONLY-7 (NETWORK 1.25 §10.4): *"refused … and changes nothing"*.
+
+        The row above names no `address`. With one, py published it as a
+        transport profile (a tree write) before the mark was consulted, and
+        then refused: go's `handleMaintainPeer` had the same order (go `-08-i`
+        §3).
+        """
+        a, b = a_and_b
+        profiles_before = _transport_profiles(a.peer)
+        result = await _maintain_peer(a.peer, b.peer_id, marked=True, address="127.0.0.1:19779")
+        await asyncio.sleep(QUIET_S)
+
+        assert (result.status, result.code) == (503, "no_open_connection"), result
+        assert b.accepts == 0
+        assert _transport_profiles(a.peer) == profiles_before, (
+            "a marked maintain-peer with no session wrote a transport profile"
+        )
+
+    @pytest.mark.asyncio
+    async def test_with_an_open_session_it_is_the_ordinary_maintain_peer(self, a_and_b):
+        """The ruling's other half (arch `-08-n` §3): marked, over an open session, 200."""
+        a, b = a_and_b
+        opened = await _tree_get(a.peer, b.peer_id, marked=False)
+        assert opened.status in (200, 404), opened
+        before = b.accepts
+
+        result = await _maintain_peer(a.peer, b.peer_id, marked=True)
+
+        assert result.status == 200, result
+        assert b.accepts == before, "the marked maintain-peer dialed a second session"

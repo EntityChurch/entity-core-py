@@ -63,24 +63,27 @@ from entity_core.types.definitions import (
 # link's grant. Case (b) is withdrawn, every request is scope-checked again,
 # and `revoke`'s own resource is now its **marker path**.
 
-def test_the_caveat_whitelist_is_not_called_per_pair():
-    """`restriction_unknown_caveat_denied` — *"ACCEPTED with status 200"*.
+def test_the_caveat_whitelist_is_read_on_the_parent_and_only_there():
+    """⚠ **This row asserted the opposite until core `-K` K1.**
 
-    The whitelist was inside `check_caveats`, which the chain walk calls as
-    `check_caveats(parent, child, …)`. A **one-link chain has no pair at
-    all**, and the leaf is the link a caller presents — so the check never
-    ran on the only link that matters.
-
-    The unit test beside it passed because it called `check_caveats` directly
-    with a (parent, child) pair it constructed, which is the one shape the
-    walk does not produce for a leaf.
+    `restriction_unknown_caveat_denied` once measured a leaf carrying an
+    unknown caveat *"ACCEPTED with status 200"*, and the fix moved the
+    whitelist out of `check_caveats` onto every link. `-K` K1 rules that
+    reading wrong: a caveat restricts delegation FROM its carrier, so the
+    container is read on the parent at the delegation step, as §5.7's
+    `check_delegation_caveats` does, and a carrier alone is admitted.
+    The oracle's row now drives the carrier with a child.
     """
     from entity_core.capability import delegation
 
     walk = inspect.getsource(delegation.verify_capability_chain)
-    assert "unreadable_caveat_container(current.get(\"data\", {}))" in walk, (
-        "the walk must read the container on EVERY link; a per-pair call "
-        "skips the leaf"
+    assert "unreadable_caveat_container(" not in walk, (
+        "the walk reads a link's OWN caveats, which refuses the carrier: "
+        "-K K1 binds a caveat to delegation from its carrier only"
+    )
+    pair = inspect.getsource(delegation.check_caveats)
+    assert "unreadable_caveat_container(parent_data)" in pair, (
+        "check_caveats must read the parent's container before any caveat"
     )
     # And the predicate is a per-link function, not a per-pair one.
     sig = inspect.signature(unreadable_caveat_container)

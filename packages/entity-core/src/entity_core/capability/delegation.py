@@ -34,7 +34,14 @@ from entity_core.capability.token import (
     validate_multi_granter,
 )
 from entity_core.protocol.entity import Entity
-from entity_core.utils.ecf import hash_equals, hash_to_display, normalize_hash
+from entity_core.utils.ecf import (
+    HASH_OK,
+    HASH_UNSUPPORTED,
+    hash_equals,
+    hash_form,
+    hash_to_display,
+    normalize_hash,
+)
 
 # Use shared normalize_hash from ecf module
 _normalize_hash = normalize_hash
@@ -118,32 +125,6 @@ class ChainCollectResult:
 
 #: The one type a chain link may have (core `-H` H1).
 CAPABILITY_TOKEN_TYPE = "system/capability/token"
-
-
-def _address_refusal(h: Any, depth: int, member: str) -> DelegationResult | None:
-    """G4 at an address the chain step resolves (post-`0.8.3.41` -B DRAFT 6).
-
-    Malformed wins: a value that does not decode is the chain step's `403
-    capability_denied`; one under a format this peer does not run is `400
-    unsupported_content_hash_format`, never looked up or read as a miss.
-    """
-    from entity_core.utils.ecf import HASH_MALFORMED, HASH_UNSUPPORTED, hash_form
-
-    form = hash_form(h)
-    if form == HASH_UNSUPPORTED:
-        return DelegationResult(
-            valid=False,
-            error=f"a {member} names a content_hash_format this peer does not run (depth {depth}, §1.2)",
-            chain_depth=depth,
-            error_code="unsupported_content_hash_format",
-        )
-    if form == HASH_MALFORMED:
-        return DelegationResult(
-            valid=False,
-            error=f"a {member} is not a well-formed system/hash (depth {depth})",
-            chain_depth=depth,
-        )
-    return None
 
 
 def collect_authority_chain(
@@ -704,6 +685,120 @@ def _check_chain_format_code_freeze(
     return None
 
 
+def _unrun_format_refusal(h: Any, depth: int, member: str) -> DelegationResult | None:
+    """§5.5's address-format pass at one address: ``400
+    unsupported_content_hash_format`` when ``h`` decodes under a format this
+    peer does not run, else ``None``.
+
+    ⚠ **Only the unrun format.** §5.2 ``unsupported_format`` is true *"when h
+    decodes, is not ZERO_HASH, and names a format code this peer does not
+    run"*; a hash that does not decode *"is judged as malformed at the step
+    that reads it"* — the root's trust, a signature or a grantee — and so is
+    not refused here, ahead of a later link's unrun format.
+    """
+    if hash_form(h) != HASH_UNSUPPORTED:
+        return None
+    return DelegationResult(
+        valid=False,
+        error=f"a {member} names a content_hash_format this peer does not run (depth {depth}, §1.2)",
+        chain_depth=depth,
+        error_code="unsupported_content_hash_format",
+    )
+
+
+def _root_trust_refusal(
+    chain: list[dict[str, Any]],
+    lookup: EntityLookup,
+    find_signatures_by_signer: SignaturesBySignerFinder,
+    local_peer_id: str,
+    local_system_peer_hash: bytes | None,
+) -> DelegationResult | None:
+    """§5.5 *Root trust* (M6 for a multi-granter root): pass 3 of the walk.
+
+    Single-sig: the root's granter resolves and is the local peer. Multi-sig:
+    S-7 / §5.5 M6 — **the local peer is in `signers` AND has signed.**
+
+    ⚠ **The `audience` checks are GONE and this is landed §5.5 again**
+    (revision 12). Revision 4 made M6 *"`local_peer_id = audience`, and the
+    local peer has signed"* to close an exposure — a K-of-N root minted for
+    constituent A honoured at constituent B. The exposure is the text's, and a
+    group that wants authority at several peers issues one root per peer.
+
+    ⭐ **Keystone's C-2 still binds.** *"And has signed"* is not redundant with
+    membership: a root naming the local peer in `signers` that it never signed
+    is `403`, or a coordinator mints authority at a victim by naming it.
+
+    ⛔ **This ran at the root's own step, after every other link's tests**
+    (go `-08-m` §2's second shape, and py's): an untrusted root answered
+    whatever a lower link failed first. §5.5 runs it before the per-link loop.
+    """
+    depth = len(chain) - 1
+    root = chain[depth]
+    root_data = root.get("data", {})
+    root_hash = _normalize_hash(root.get("content_hash"))
+    multi = get_multi_granter(root_data.get("granter"))
+    if multi is not None:
+        # (1) The local peer is a member of `signers`.
+        local_identity_hash = local_system_peer_hash
+        if local_identity_hash is None or not any(
+            hash_equals(h, local_identity_hash)
+            for h in (_normalize_hash(s) for s in multi.signers) if h is not None
+        ):
+            return DelegationResult(
+                valid=False,
+                error="Multi-granter root does not name this peer in `signers` (§5.5 M6)",
+                chain_depth=depth,
+            )
+        # (2) And the local peer has signed — keystone's C-2. F159: any
+        # signature over the root by this peer that verifies discharges it; a
+        # first match let a decoy naming this peer refuse a root it signed.
+        local_identity = lookup(local_identity_hash)
+        if (
+            local_identity is None
+            or not root_hash
+            or not _any_signature_verifies(
+                root_hash, local_identity_hash,
+                find_signatures_by_signer(root_hash, local_identity_hash),
+                local_identity,
+            )
+        ):
+            return DelegationResult(
+                valid=False,
+                error=(
+                    f"Multi-granter root names this peer in `signers` and this "
+                    f"peer has not signed it (local={local_peer_id}); §5.5 M6"
+                ),
+                chain_depth=depth,
+            )
+        return None
+
+    granter_hash = _normalize_hash(root_data.get("granter"))
+    granter_identity = (
+        lookup(granter_hash) if hash_form(granter_hash) == HASH_OK else None
+    )
+    if granter_identity is None:
+        return DelegationResult(
+            valid=False,
+            error="Root capability granter identity not found",
+            chain_depth=depth,
+        )
+    # v7.65 §2: peer_id is not in entity data — it is derived (§7.4).
+    try:
+        granter_peer_id = _peer_id_from_identity_entity(granter_identity)
+    except Exception:  # noqa: BLE001 — an identity that does not derive is no one
+        granter_peer_id = None
+    if granter_peer_id != local_peer_id:
+        return DelegationResult(
+            valid=False,
+            error=(
+                f"Root capability not granted by local peer: "
+                f"granter={granter_peer_id}, local={local_peer_id}"
+            ),
+            chain_depth=depth,
+        )
+    return None
+
+
 def verify_capability_chain(
     capability: dict[str, Any],
     lookup: EntityLookup,
@@ -726,13 +821,15 @@ def verify_capability_chain(
     max_depth bound (enforced by collect_authority_chain) keeps the
     pre-validation cost bounded.
 
-    Validations performed (preserved from V7 §5.5):
-    - Every level: signature exists, sig.signer == cap.granter, signature
-      cryptographically verifies, temporal bounds (not_before / expires_at).
-    - Non-root levels: current.granter == parent.grantee, attenuation
-      against parent, delegation caveats.
-    - Root level: granter.peer_id == local_peer_id (local peer is the
-      sole root authority).
+    After collection and the ``minted_under`` test, §5.5's passes in order
+    (core ``-K`` K2), each over every link before the next begins:
+
+    1. structural — the type, M3, a ``NEVER_MATCH`` pattern (403);
+    2. the format of every granter, signer and grantee (400 named);
+    3. the root's trust — granter.peer_id == local_peer_id, or M6;
+    4. link by link from the leaf — signature (granter first), grantee
+       (``401 unresolvable_grantee``), validity, and below the root the
+       delegation: linkage, attenuation, the PARENT's caveats (``-K`` K1).
 
     V7.35 (PROPOSAL-MULTISIG-CORE-PRIMITIVE):
     - M3 (chain-walk entry): every chain entry whose granter is a
@@ -849,30 +946,6 @@ def verify_capability_chain(
     if not chain:
         return DelegationResult(valid=False, error="Empty chain", chain_depth=0)
 
-    # ⛔ **Core `-H` H1: every entity a chain collects is a
-    # `system/capability/token` `[MUST]`** — refused at the chain step, `403
-    # capability_denied`, as the FIRST per-link test (with M3's structural
-    # checks) and before any signature. §7.3 separates signed entities by
-    # type, *"which is inside the hashed bytes"*, and nothing here read it:
-    # anything a granter signed for another purpose whose `data` reads as a
-    # token (an open-typed document, a message) verified as a delegation from
-    # them (keystone F336). Every link, not the presented one alone: a parent
-    # fetched by hash is as attacker-chosen as the leaf (-H §2 item 4). Every
-    # caller inherits it — a request's chain, stored authority, and §1.4's
-    # presented-authority arm.
-    for depth, current in enumerate(chain):
-        if current.get("type") != CAPABILITY_TOKEN_TYPE:
-            return DelegationResult(
-                valid=False,
-                error=(
-                    f"The entity at depth {depth} is a {current.get('type')!r}, "
-                    f"not a system/capability/token: a signature over another "
-                    f"type is never a delegation (core -H H1, §7.3)"
-                ),
-                chain_depth=depth,
-                error_code="capability_denied",
-            )
-
     # ⭐ **C-10's REFUSAL (proposal B DRAFT 3, ruled; §5.2 step 3, one new row
     # in §5.2a): a presented capability that carries `minted_under` is
     # `403 capability_denied`.**
@@ -956,18 +1029,81 @@ def verify_capability_chain(
                 except Exception:
                     continue
 
-    # §5.4 (0.8.2.21): a capability any of whose scope patterns canonicalizes
-    # to NEVER_MATCH is INVALID — at mint, at delegation, AND here at chain
-    # verification. Checked over EVERY link, not just the leaf: an unmatchable
-    # `exclude` on an ancestor is an exclusion that carves out nothing, and the
-    # widening it hides is inherited by every descendant.
+    # ⭐ **Core `-K` K2: §5.5's passes, in §5.5's order, and each pass over
+    # EVERY link before the next begins** — §5.2 *The order*, *"the first
+    # failing test decides"*:
     #
-    # This is the third of the rule's three moments and the only one that binds
-    # a capability minted by a peer that does not implement the other two — so
-    # it is what makes the refusal hold against a FOREIGN granter rather than
-    # only against our own authoring surface.
+    #   1. structural — the type, M3, a pattern that is NEVER_MATCH (403);
+    #   2. the format of every address a link carries (400 named);
+    #   3. the root's trust;
+    #   4. link by link from the leaf: signature, grantee, validity,
+    #      delegation.
+    #
+    # ⛔ **py ran a grantee-resolution pass over every link ahead of M3 and
+    # of every granter lookup, and the root's trust at the root's own step.**
+    # So an M3 root under a leaf whose granter was under an unrun format
+    # answered the format's `400` (CHAIN-PASS-1), an interior link whose
+    # granter did not resolve answered its parent's `401 unresolvable_grantee`
+    # (arch `-08-r` §3; `401` is the leaf's only), and an untrusted root
+    # answered whatever a lower link failed first (go `-08-m` §2's second
+    # shape). One input, a different code at each seat that ran another order.
+
+    # ── Pass 1: structural, over every link ─────────────────────────────
     for depth, current in enumerate(chain):
-        found = unmatchable_scope_pattern(current.get("data", {}).get("grants"))
+        # ⛔ **Core `-H` H1: every entity a chain collects is a
+        # `system/capability/token` `[MUST]`**, `403 capability_denied`, with
+        # M3's structural checks and before any signature. §7.3 separates
+        # signed entities by type, *"which is inside the hashed bytes"*:
+        # anything a granter signed for another purpose whose `data` reads as
+        # a token verified as a delegation from them (keystone F336). Every
+        # link: a parent fetched by hash is as attacker-chosen as the leaf.
+        if current.get("type") != CAPABILITY_TOKEN_TYPE:
+            return DelegationResult(
+                valid=False,
+                error=(
+                    f"The entity at depth {depth} is a {current.get('type')!r}, "
+                    f"not a system/capability/token: a signature over another "
+                    f"type is never a delegation (core -H H1, §7.3)"
+                ),
+                chain_depth=depth,
+                error_code="capability_denied",
+            )
+        current_data = current.get("data", {})
+        granter_value = current_data.get("granter")
+        # M3 (PROPOSAL §3.3): a multi-granter is valid, root-only, and its
+        # grantee a single hash — before any signature or temporal work.
+        if is_multi_granter(granter_value):
+            ok, err = validate_multi_granter(granter_value)
+            if not ok:
+                return DelegationResult(
+                    valid=False,
+                    error=f"Invalid multi-granter (depth {depth}): {err}",
+                    chain_depth=depth,
+                )
+            if current_data.get("parent"):
+                return DelegationResult(
+                    valid=False,
+                    error=(
+                        f"Multi-sig capability must be root (parent=null), "
+                        f"got non-null parent (depth {depth})"
+                    ),
+                    chain_depth=depth,
+                )
+            if not isinstance(current_data.get("grantee"), (bytes, bytearray)):
+                return DelegationResult(
+                    valid=False,
+                    error=(
+                        f"Multi-sig capability grantee must be a single hash "
+                        f"(depth {depth})"
+                    ),
+                    chain_depth=depth,
+                )
+        # §5.4 (0.8.2.21): a pattern that canonicalizes to NEVER_MATCH makes
+        # the capability INVALID — at mint, at delegation, and here. Every
+        # link: an unmatchable `exclude` on an ancestor carves out nothing,
+        # and every descendant inherits the widening. This moment is the one
+        # that binds a FOREIGN granter's capability.
+        found = unmatchable_scope_pattern(current_data.get("grants"))
         if found is not None:
             dimension, side, pattern = found
             return DelegationResult(
@@ -981,104 +1117,46 @@ def verify_capability_chain(
                 error_code="invalid_path",
             )
 
-    # PR-3 (V7 v7.39 §3.6): per-link grantee resolution. Every cap in the
-    # chain has its own `grantee`, and each MUST resolve to a `system/identity`
-    # entity via the same lookup used for granter resolution. Caps whose
-    # grantee is unresolvable (zero-hash bearer caps, malformed hashes,
-    # references to absent identities) are rejected with `unresolvable_grantee`
-    # — closes the bearer-cap surface SEC-18 surfaced. Self-caps
-    # (grantee == granter) trivially pass because granter resolution at
-    # M4/M6 below requires the same identity to be present.
-    for depth, current in enumerate(chain):
-        current_data = current.get("data", {})
-        grantee_value = current_data.get("grantee")
-        grantee_hash = _normalize_hash(grantee_value)
-        if grantee_hash is None:
-            return DelegationResult(
-                valid=False,
-                error=f"Capability grantee is missing or malformed (depth {depth})",
-                chain_depth=depth,
-                error_code="unresolvable_grantee",
-            )
-        # G4 (post-`0.8.3.41` -B DRAFT 6) for an address inside the chain:
-        # malformed wins — one that does not decode is the chain step's
-        # `403`; one under an unrun format is the named `400`, never a miss.
-        # (The leaf's own grantee tests ran in `verify_request`.)
-        if depth > 0:
-            grantee_judged = _address_refusal(grantee_hash, depth, "grantee")
-            if grantee_judged is not None:
-                return grantee_judged
-        if lookup(grantee_hash) is None:
-            return DelegationResult(
-                valid=False,
-                error=(
-                    f"Capability grantee does not resolve to a system/identity "
-                    f"entity (depth {depth}, hash={hash_to_display(grantee_hash)})"
-                ),
-                chain_depth=depth,
-                error_code="unresolvable_grantee",
-            )
-
-    # ⭐ **S-13 — the caveat container is read on EVERY link, including the
-    # leaf.** Before any signature or temporal work, like M3 below and for
-    # the same reason: a link carrying a restriction this verifier cannot
-    # read confers nothing, so there is nothing to verify about it.
-    #
-    # ⚠ **Per-link, not per-pair.** The first build ran this inside
-    # `check_caveats`, which the walk calls as `check_caveats(parent, child)`
-    # — so it only examined links that HAVE a child, and a **leaf** carrying
-    # an unknown caveat was never looked at. The leaf is the link a caller
-    # presents. go measured it red against a build that had the whitelist
-    # and ran it in the wrong place.
-    for depth, current in enumerate(chain):
-        unreadable = unreadable_caveat_container(current.get("data", {}))
-        if unreadable is not None:
-            return DelegationResult(
-                valid=False,
-                error=f"{unreadable} (depth {depth})",
-                chain_depth=depth,
-                error_code="capability_denied",
-            )
-
-    # M3 (PROPOSAL §3.3): MUST validate multi-granter constraints at chain-walk
-    # entry, before any signature or temporal work. Multi-sig caps must also
-    # have parent=null (root-only) and a single-hash grantee.
+    # ── Pass 2: every address a link carries, for its format ────────────
+    # A single-sig granter, EVERY listed signer (G4-a (h): a test made only
+    # where the counting loop looks one up answered one root two ways by the
+    # order of its list), and the grantee. Only an UNRUN format is refused
+    # here (§5.2 `unsupported_format`); a value that does not decode is
+    # *"judged as malformed at the step that reads it"* — the root's trust,
+    # the signature or the grantee below.
     for depth, current in enumerate(chain):
         current_data = current.get("data", {})
         granter_value = current_data.get("granter")
-        if not is_multi_granter(granter_value):
-            continue
-        ok, err = validate_multi_granter(granter_value)
-        if not ok:
-            return DelegationResult(
-                valid=False,
-                error=f"Invalid multi-granter (depth {depth}): {err}",
-                chain_depth=depth,
-            )
-        # M3 root-only: parent MUST be null.
-        if current_data.get("parent"):
-            return DelegationResult(
-                valid=False,
-                error=(
-                    f"Multi-sig capability must be root (parent=null), "
-                    f"got non-null parent (depth {depth})"
-                ),
-                chain_depth=depth,
-            )
-        # Grantee remains a single hash (M3); a non-bytes grantee here means a
-        # malformed token slipped past schema — fail closed.
-        grantee_value = current_data.get("grantee")
-        if not isinstance(grantee_value, (bytes, bytearray)):
-            return DelegationResult(
-                valid=False,
-                error=(
-                    f"Multi-sig capability grantee must be a single hash "
-                    f"(depth {depth})"
-                ),
-                chain_depth=depth,
-            )
+        multi = get_multi_granter(granter_value)
+        addresses = (
+            [("signer", s) for s in multi.signers] if multi is not None
+            else [("granter", granter_value)]
+        )
+        addresses.append(("grantee", current_data.get("grantee")))
+        for member, address in addresses:
+            refused = _unrun_format_refusal(address, depth, member)
+            if refused is not None:
+                return refused
 
-    # Phase 2: per-level validation. Index 0 is leaf, len-1 is root.
+    # ── Pass 3: the root's trust (M6 for a multi-granter root) ──────────
+    root_trust = _root_trust_refusal(
+        chain, lookup, find_signatures_by_signer, local_peer_id,
+        local_system_peer_hash,
+    )
+    if root_trust is not None:
+        return root_trust
+    # -K §5.5: **and the local peer holds its issuance record of the root**
+    # — reported, not refused. DRAFT 3 makes the record its own step
+    # immediately after revocation, so no earlier step's code depends on it.
+    root_hash = _normalize_hash(chain[-1].get("content_hash"))
+    if holds_issuance_record is not None and (
+        not root_hash or not holds_issuance_record(bytes(root_hash))
+    ):
+        record_missing = True
+
+    # ── Pass 4: link by link from the leaf ──────────────────────────────
+    # Each link's signature (its granter first), grantee, validity and, below
+    # the root, delegation. Index 0 is the leaf, len-1 the root.
     last_index = len(chain) - 1
     for depth, current in enumerate(chain):
         current_data = current.get("data", {})
@@ -1088,24 +1166,15 @@ def verify_capability_chain(
 
         granter_value = current_data.get("granter")
         multi = get_multi_granter(granter_value)
+        granter_identity = None
 
         # M4 (PROPOSAL §4.1) — Site 1: per-link signature verification.
         # Branch on granter shape; multi-sig path runs the K-of-N inner loop.
+        # Every listed signer's format was tested in pass 2, threshold met or
+        # not (G4-a (h)): a test inside this loop, which `break`s at the
+        # threshold, answered one root two ways by the order of its list.
         if current_hash:
             if multi is not None:
-                # ⛔ G4-a (h), `-41-B` G4 (arch `-30-n` §1 item 6): EVERY
-                # listed signer is tested, threshold met or not, BEFORE any
-                # count. The test sat inside the counting loop, which `break`s
-                # at the threshold — so a root whose `0x02` signer was listed
-                # first was `400` and the same root with it listed last was
-                # admitted. One input, two answers, chosen by list order.
-                for candidate in multi.signers:
-                    candidate_hash = _normalize_hash(candidate)
-                    if candidate_hash is None:
-                        continue
-                    signer_judged = _address_refusal(candidate_hash, depth, "signer")
-                    if signer_judged is not None:
-                        return signer_judged
                 seen: set[bytes] = set()
                 valid_count = 0
                 for candidate in multi.signers:
@@ -1157,11 +1226,15 @@ def verify_capability_chain(
                 # observable only once a lookup has committed to one
                 # candidate, and committing is the defect. The emitted
                 # `(status, code)` is unchanged — `403 capability_denied`.
+                #
+                # A granter that does not decode is judged here, where it is
+                # read: it resolves to nothing, `403` (§5.2 `unsupported_format`;
+                # an unrun format was refused in pass 2).
                 granter_hash = _normalize_hash(granter_value)
-                granter_judged = _address_refusal(granter_hash, depth, "granter")
-                if granter_judged is not None:
-                    return granter_judged
-                granter_identity = lookup(granter_hash)
+                granter_identity = (
+                    lookup(granter_hash)
+                    if hash_form(granter_hash) == HASH_OK else None
+                )
                 if granter_identity is None:
                     return DelegationResult(
                         valid=False,
@@ -1203,6 +1276,28 @@ def verify_capability_chain(
                         ),
                         chain_depth=depth,
                     )
+
+        # PR-3 (V7 v7.39 §3.6): the link's grantee resolves (§5.5, after the
+        # signature). Every link has its own, and an unresolvable one —
+        # absent, ZERO_HASH, malformed, or naming nothing carried — is `401
+        # unresolvable_grantee`. ⚠ **After the granter, never before it**:
+        # an interior link's grantee is its child's granter, which the
+        # child's signature step read first (`403`), so `401` is the leaf's
+        # only (arch `-08-r` §3). A pass over every grantee ahead of the
+        # signatures made an interior granter that does not resolve `401`.
+        grantee_hash = _normalize_hash(current_data.get("grantee"))
+        if grantee_hash is None or lookup(grantee_hash) is None:
+            return DelegationResult(
+                valid=False,
+                error=(
+                    f"Capability grantee does not resolve to a system/identity "
+                    f"entity (depth {depth}"
+                    + (f", hash={hash_to_display(grantee_hash)})"
+                       if grantee_hash is not None else ")")
+                ),
+                chain_depth=depth,
+                error_code="unresolvable_grantee",
+            )
 
         # Temporal validity (every level): representability first, then bounds.
         #
@@ -1330,121 +1425,9 @@ def verify_capability_chain(
             if deferred_error is None:
                 deferred_error, deferred_error_code = verdict_error, verdict_code
 
-
         if depth == last_index:
-            # Root level. M6 — the root granter must "be" the local peer.
-            # Single-sig: literal identity match. Multi-granter: S-7 / §5.5 M6
-            # as revision 4 rewrites it — **`local_peer_id = audience`, and the
-            # local peer has signed.**
-            #
-            # ⚠ **The `audience` checks are GONE and this is landed §5.5
-            # again** (revision 12): *"the local peer is in `signers` AND has
-            # signed."*
-            #
-            # Revision 4 rewrote M6 as **`local_peer_id = audience`, and the
-            # local peer has signed**, to close a real exposure: under landed
-            # text a K-of-N root minted for constituent A is honoured at
-            # constituent B, which never agreed to serve it. go measured both
-            # halves red here (`multisig.audience_other_constituent_rejected`,
-            # `audience_absent_rejected`) and recorded that **neither was a
-            # defect under landed text**. Revision 6 then typed the field a
-            # `system/hash` so the membership test was a byte compare, which
-            # was our `SA-PY-74` taken.
-            #
-            # Revision 12 withdraws the field. The exposure is the text's and
-            # a seat must not patch it locally — a group that wants authority
-            # at several peers issues one root per peer.
-            #
-            # ⭐ **Keystone's C-2 still binds, and it is the half that
-            # survives.** *"And has signed"* is not redundant with membership:
-            # a root naming the local peer in `signers` that the local peer
-            # never signed must be `403`, or a coordinator mints authority at
-            # a victim by naming it.
-            if multi is not None:
-                # (1) The local peer is a member of `signers`.
-                local_identity_hash = local_system_peer_hash
-                if local_identity_hash is None:
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            "Multi-granter root does not name this peer in "
-                            "`signers` (§5.5 M6)"
-                        ),
-                        chain_depth=depth,
-                    )
-                signer_hashes = [
-                    h for h in (_normalize_hash(s) for s in multi.signers)
-                    if h is not None
-                ]
-                if not any(
-                    hash_equals(h, local_identity_hash) for h in signer_hashes
-                ):
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            f"Multi-granter root does not name this peer "
-                            f"{hash_to_display(local_identity_hash)} in "
-                            "`signers`; §5.5 M6 requires it"
-                        ),
-                        chain_depth=depth,
-                    )
-
-                # (2) And the local peer has signed — keystone's C-2.
-                # F159: any signature over the root by this peer that
-                # verifies discharges it. A first match by signer let a
-                # decoy naming this peer — which anyone can write, since
-                # the peer's `system/peer` is public — refuse a root this
-                # peer really had signed.
-                local_identity = lookup(local_identity_hash)
-                if (
-                    local_identity is None
-                    or not current_hash
-                    or not _any_signature_verifies(
-                        current_hash,
-                        local_identity_hash,
-                        find_signatures_by_signer(
-                            current_hash, local_identity_hash,
-                        ),
-                        local_identity,
-                    )
-                ):
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            f"Multi-granter root names this peer in `signers` "
-                            f"and this peer has not signed it "
-                            f"(local={local_peer_id}); §5.5 M6"
-                        ),
-                        chain_depth=depth,
-                    )
-            else:
-                granter_hash = _normalize_hash(granter_value)
-                granter_identity = lookup(granter_hash)
-                if granter_identity is None:
-                    return DelegationResult(
-                        valid=False,
-                        error="Root capability granter identity not found",
-                        chain_depth=depth,
-                    )
-                # v7.65 §2: peer_id no longer in entity data — derive
-                granter_peer_id = _peer_id_from_identity_entity(granter_identity)
-                if granter_peer_id != local_peer_id:
-                    return DelegationResult(
-                        valid=False,
-                        error=(
-                            f"Root capability not granted by local peer: "
-                            f"granter={granter_peer_id}, local={local_peer_id}"
-                        ),
-                        chain_depth=depth,
-                    )
-            # -K §5.5 (both branches): **and the local peer holds its
-            # issuance record of the root** — reported, not refused. DRAFT 3
-            # makes the record its own step immediately after revocation, so
-            # no earlier step's code depends on it; see `record_missing`.
-            if holds_issuance_record is not None and (
-                not current_hash or not holds_issuance_record(bytes(current_hash))
-            ):
-                record_missing = True
+            # The root has no parent, so no delegation step. Its trust was
+            # pass 3, ahead of every link's own tests (-K K2).
             continue
 
         # Non-root level — verify delegation against parent at chain[depth+1].
@@ -2236,6 +2219,20 @@ def check_caveats(
         # No caveats - delegation allowed
         return CaveatResult(valid=True)
 
+    # ⭐ **Core `-K` K1: before any caveat is read, the PARENT's container
+    # must be understood** — an unknown key, a container that is not a map,
+    # or a defined caveat not of its declared type denies this delegation,
+    # `403 capability_denied` (§5.7 `check_delegation_caveats`, §2.10). It
+    # binds every link delegated FROM the carrier and never the carrier: a
+    # caveat restricts delegation, and using the carrier is not delegation.
+    unreadable = unreadable_caveat_container(parent_data)
+    if unreadable is not None:
+        return CaveatResult(
+            valid=False,
+            error=f"the parent's {unreadable}",
+            error_code="capability_denied",
+        )
+
     # V4 §5.7: no_delegation - if true, cannot delegate further
     if caveats.get("no_delegation") is True:
         return CaveatResult(
@@ -2304,30 +2301,27 @@ def check_caveats(
                 ),
             )
 
-    # S-13's unknown-key check is **not here** — see
-    # :func:`unreadable_caveat_container`. This function only runs on a link
-    # that HAS a child, so a leaf carrying an unknown caveat would never
-    # reach it.
     return CaveatResult(valid=True)
 
 
 def unreadable_caveat_container(capability_data: dict[str, Any]) -> str | None:
-    """S-13: the unknown `delegation_caveats` key(s) on **this** link, if any.
+    """S-13 / §5.7: what in ``capability_data``'s `delegation_caveats` this
+    verifier cannot read, or ``None``.
 
-    ⭐ **Separate from `check_caveats`, and the separation is the defect this
-    fixes.** The first build put the unknown-key test inside `check_caveats`,
-    which the chain walk calls as `check_caveats(parent, child, …)` — so it
-    only ever examines a link that **has a child**. A leaf carrying an
-    unknown caveat was never looked at, and the leaf is the link a caller
-    presents. go measured it: `restriction_unknown_caveat_denied` —
-    *"ACCEPTED with status 200 — MUST be denied"*, against a build that had
-    the whitelist and ran it in the wrong place.
+    ⭐ **Read on the PARENT, at the delegation step — core `-K` K1.** The
+    caller is :func:`check_caveats`, which the walk runs once per (parent,
+    child) pair, exactly as §5.7's `check_delegation_caveats` reads
+    `parent.data.delegation_caveats`. A carrier is **never** refused for its
+    own caveats: they restrict delegation from it, and its own use is not
+    delegation, so refusing it refuses an access no caveat restricts — and
+    makes every new caveat break use at every verifier that has not learnt it
+    (`-K` §2 items 1–2).
 
-    The distinction worth keeping: **enforcing** a known caveat is a
-    parent→child question (`no_delegation`, `max_delegation_depth`,
-    `max_delegation_ttl` all constrain what a parent permits below it), but
-    **reading** the container is a property of one link on its own. Two
-    questions, two call sites.
+    ⛔ **This ran on every link, the leaf included, from 2026-10 until -K**,
+    because go's oracle row `restriction_unknown_caveat_denied` drove a leaf
+    alone and wanted a refusal, and every measured peer gave it one. `-K` ruled
+    that reading wrong; the row now drives the carrier with a child, and
+    CAV-CARRIER-1/-2 assert the carrier alone is admitted.
 
     Landed §5.7 said unknown caveat fields *"follow standard open type rules
     (§2.10): preserved on forwarding, **not enforced by peers that do not
@@ -2343,9 +2337,10 @@ def unreadable_caveat_container(capability_data: dict[str, Any]) -> str | None:
     `delegation_caveats` is a restriction. An allowance goes in a field of
     its own *outside* the container, where MUST-ignore still governs.
 
-    Scope: an unknown caveat key denies the **whole link**, unlike an
-    undeclared `constraints` key, which makes one grant entry unreadable and
-    is skipped. A caveat binds the link; an entry is one term of a union.
+    Scope: an unknown caveat key denies **every delegation from the link**,
+    unlike an undeclared `constraints` key, which makes one grant entry
+    unreadable and is skipped. A caveat binds delegation from its carrier; an
+    entry is one term of a union.
     """
     if not isinstance(capability_data, dict):
         return None

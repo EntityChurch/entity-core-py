@@ -46,7 +46,11 @@ from typing import Any
 
 from entity_core.capability.checking import check_handler_scope
 from entity_core.crypto.identity import decode_peer_id, peer_id_from_identity_entity
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import (
+    HandlerContext,
+    constraint_keys_declared,
+    peer_own_act,
+)
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
@@ -2245,10 +2249,18 @@ def _lookup_binding(ctx: HandlerContext, data: dict[str, Any]) -> tuple[bytes | 
 
 
 def _is_operator(ctx: HandlerContext) -> bool:
-    """The operator is the registry peer acting on itself (a local-origin
-    request). Fine-grained operator caps (``registry-issue-binding``) gate this
-    at dispatch; here the self-origin check is the in-handler floor."""
-    return ctx.remote_peer_id == ctx.local_peer_id
+    """The registry peer acting on its own: **the peer's own act**, read from
+    the dispatch (core §5.2, §6.2), and only that.
+
+    ⛔ **B-466: this read ``remote_peer_id == local_peer_id``.** The author
+    says who sent a request, not under what authority it runs, and an
+    autonomous sub-dispatch defaults its author to this peer — so any
+    in-process dispatch, and any request this peer's own key authored under a
+    capability (the F17 shape), revoked or renewed a binding with no
+    registrant's proof. The peer's own act is an explicit state of the
+    dispatch, never a null capability and never an author.
+    """
+    return peer_own_act(ctx)
 
 
 async def _handle_revoke_request(ctx: HandlerContext, params: dict[str, Any]) -> dict[str, Any]:
@@ -2387,7 +2399,13 @@ def _load_for_decision(
     vectors. Origin is not authority; the grant is."""
     cap = ctx.caller_capability if isinstance(ctx.caller_capability, dict) else {}
     cap_data = cap.get("data") if isinstance(cap.get("data"), dict) else cap
-    if not check_handler_scope(cap_data, REGISTRY_HANDLER_PATTERN, op, ctx.local_peer_id):
+    # §5.6 `[MUST]`: the skip is in every function that decides from a grant
+    # entry for a handler — this one included, though dispatch has asked the
+    # same question with it; `None` here would read every entry.
+    if not check_handler_scope(
+        cap_data, REGISTRY_HANDLER_PATTERN, op, ctx.local_peer_id,
+        declared_constraint_keys=constraint_keys_declared(ctx, REGISTRY_HANDLER_PATTERN),
+    ):
         return None, None, _error(
             403, "not_entitled",
             f"{op} requires {CAP_REGISTRY_ISSUE_BINDING} (§6a.9.3)",
@@ -2707,6 +2725,10 @@ async def _handle_set_resolver_config(
         cap_data = cap.get("data") if isinstance(cap.get("data"), dict) else cap
         if not check_handler_scope(
             cap_data, REGISTRY_HANDLER_PATTERN, _OP_PIN_BINDINGS, ctx.local_peer_id,
+            # §5.6: the skip. ⛔ Omitted, an entry granting `pin-bindings`
+            # under a constraint `system/registry` does not declare minted
+            # the pin (200), where it covers nothing (403 not_entitled).
+            declared_constraint_keys=constraint_keys_declared(ctx, REGISTRY_HANDLER_PATTERN),
         ):
             return _error(
                 403, "not_entitled",

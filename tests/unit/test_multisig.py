@@ -981,9 +981,14 @@ class TestM3PrecedenceOverSignatures:
         cap = _multi_sig_root_cap(
             signers=signer_hashes, threshold=2, grantee=peers["d"][2],
         )
-        # No signatures attached.
+        # Only the local constituent `a` signs: one of two. ⚠ With NO
+        # signature this row now meets the root's trust first — core -K K2
+        # runs §5.5's pass 3 (M6: the local peer is in `signers` AND has
+        # signed) before the per-link K-of-N count — and answers M6's
+        # refusal. Same `403`, but not the path this row is about.
+        a_sig = _sign_cap_by(cap["content_hash"], peers["a"][0], peers["a"][2])
         included = _included_map(
-            cap, peers["a"][1], peers["b"][1], peers["c"][1], peers["d"][1],
+            cap, peers["a"][1], peers["b"][1], peers["c"][1], peers["d"][1], a_sig,
         )
         lookup, find_sigs = _make_finders(included)
 

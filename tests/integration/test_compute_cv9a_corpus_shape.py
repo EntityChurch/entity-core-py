@@ -26,9 +26,11 @@ Measured both ways, which is what turns that from an argument into a result:
 
   * go-wire ↔ py-wire cross-bless: **LOCKED, 362/362 byte-identical**
     (corpus `333de571b27c513c`, go `e777412`, 2026-08-22).
-  * py in-process at the vector's real budget produces boundary
-    `0028…2017f`, which is **go's in-process emission for CV-9a, byte for
-    byte** — pinned below.
+  * py in-process at the vector's real budget produced boundary
+    `0028…2017f`, which was **go's in-process emission for CV-9a, byte for
+    byte** — pinned here until B-474 (see the note above ``_ctx``: the
+    vector's `f` recursed through the tree, and the rows now recurse by
+    self-application).
 
 **The half that matters for the ruling:** over the wire CV-9a produces no error
 at all. So on the route both siblings actually use to cross-bless, *the vector
@@ -40,6 +42,8 @@ budget is ours to set. Routed to core-go.
 
 from __future__ import annotations
 
+import pytest
+
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
@@ -47,6 +51,7 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_handlers.compute import (
     BUILTIN_MAP,
     ERR_DEPTH_EXCEEDED,
+    ERR_NOT_FOUND,
     Budget,
     EvalContext,
     Scope,
@@ -59,13 +64,18 @@ from entity_handlers.compute import (
 PEER_ID = "test-peer"
 FN_PATH = "corpus/fn/depth"
 
-#: `entity-core-go`'s in-process emission for CV-9a, measured 2026-08-22 at go
-#: `e777412` over wire corpus `333de571b27c513c`. This is an ORACLE PIN, not a
-#: value read off our own output: it is what the sibling answered, and the row
-#: below asserts we produce the same bytes at the vector's real budget.
-GO_CV9A_BOUNDARY = (
-    "00289092cbaba3250e385cecca471fe3437c781f3463c08d95426494000972017f"
-)
+# ⛔ **B-474 (arch `-08-o`, go `-08-j`) took this file's recursion away.** The
+# vector recursed through the TREE — `f` bound at `corpus/fn/depth`, applied as
+# `apply(lookup/tree(corpus/fn/depth), …)` — and a closure read from the tree
+# now runs with no authority (EXTENSION-COMPUTE §4.8 rule 3): its body does not
+# resolve, so every element answers `not_found` and the depth ruling is never
+# reached. The rows below restate CV-9a by self-application (`f(self, k)`), the
+# road §4 G teaches, and `TestTheFrozenVectorStillRecursesThroughTheTree` pins
+# what the frozen shape answers now. The go oracle pin that stood here
+# (`00289092…2017f`, go `e777412`) was go's emission of the tree-recursive shape
+# under the old rule; it describes removed behaviour and is withdrawn, not
+# re-pinned — go's corpus at `39194adb…` still carries that shape (only
+# `worked/recurse/tail-sum` moved), which is routed rather than papered over.
 
 
 def _ctx() -> EvalContext:
@@ -127,18 +137,45 @@ def _apply_closure(ctx: EvalContext, fn: bytes, args: dict[str, bytes]) -> bytes
     return _put(ctx, Entity(type="compute/apply", data={"fn": fn, "args": args}))
 
 
-def _build_recursive_depth_fn(ctx: EvalContext) -> None:
-    """`f(k) = if k <= 0 then 0 else 1 + f(k-1)`, bound at `corpus/fn/depth`."""
+def _build_recursive_depth_fn(ctx: EvalContext) -> bytes:
+    """`f(self, k) = if k <= 0 then 0 else 1 + self(self, k-1)` — non-tail, so
+    depth grows per level — reaching itself as its first argument (B-474's
+    self-application). Returns the lambda's hash."""
+    self_ = _scope(ctx, "self")
+    recur = _arith(ctx, "add", _lit(ctx, 1), _apply_closure(
+        ctx, self_,
+        {"self": self_, "k": _arith(ctx, "sub", _scope(ctx, "k"), _lit(ctx, 1))},
+    ))
+    guard = _cmp(ctx, "lte", _scope(ctx, "k"), _lit(ctx, 0))
+    return _lambda(ctx, ["self", "k"], _if(ctx, guard, _lit(ctx, 0), recur))
+
+
+def _map_over(ctx: EvalContext, collection: list[int]) -> bytes:
+    """`let f = <fn> in map(collection, λx. f(f, x))`."""
+    fn = _build_recursive_depth_fn(ctx)
+    f = _scope(ctx, "f")
+    map_fn = _lambda(ctx, ["x"], _apply_closure(
+        ctx, f, {"self": f, "k": _scope(ctx, "x")},
+    ))
+    mapped = _put(ctx, Entity(type="compute/apply", data={
+        "path": BUILTIN_MAP,
+        "operation": "eval",
+        "args": {"collection": _lit(ctx, collection), "fn": map_fn},
+    }))
+    return _put(ctx, Entity(type="compute/let", data={
+        "bindings": [{"name": "f", "value": fn}], "body": mapped,
+    }))
+
+
+def _map_over_the_frozen_shape(ctx: EvalContext, collection: list[int]) -> bytes:
+    """The vector as go's corpus still freezes it: `f(k)` bound at
+    `corpus/fn/depth` and reached by `lookup/tree`, there and in the map's fn."""
     recur = _arith(ctx, "add", _lit(ctx, 1), _apply_closure(
         ctx, _tree(ctx, FN_PATH),
         {"k": _arith(ctx, "sub", _scope(ctx, "k"), _lit(ctx, 1))},
     ))
     guard = _cmp(ctx, "lte", _scope(ctx, "k"), _lit(ctx, 0))
-    f = _lambda(ctx, ["k"], _if(ctx, guard, _lit(ctx, 0), recur))
-    ctx.entity_tree.set(FN_PATH, f)
-
-
-def _map_over(ctx: EvalContext, collection: list[int]) -> bytes:
+    ctx.entity_tree.set(FN_PATH, _lambda(ctx, ["k"], _if(ctx, guard, _lit(ctx, 0), recur)))
     map_fn = _lambda(ctx, ["x"], _apply_closure(
         ctx, _tree(ctx, FN_PATH), {"k": _scope(ctx, "x")},
     ))
@@ -159,7 +196,6 @@ def _probe(ctx: EvalContext, value: bytes) -> Entity:
 class TestCv9aAtTheVectorsRealBudget:
     def test_the_array_is_one_error_one(self):
         ctx = _ctx()
-        _build_recursive_depth_fn(ctx)
         result = evaluate(
             ctx.content_store.get(_map_over(ctx, [1, 60, 1])),
             Scope(), Budget(operations=100_000, depth=24), ctx,
@@ -171,30 +207,47 @@ class TestCv9aAtTheVectorsRealBudget:
         assert is_error(result[1])
         assert error_data(result[1]).get("code") == ERR_DEPTH_EXCEEDED
 
-    def test_the_boundary_is_byte_identical_to_core_gos_emission(self):
-        """The cross-impl assertion, oracle-pinned rather than self-measured.
-
-        The boundary is the **constructed entity's** hash, so a contained
+    def test_the_contained_error_is_code_only_at_the_boundary(self):
+        """The boundary is the **constructed entity's** hash, so a contained
         error's bytes are in it — which is why §2.4's code-only materialization
         is load-bearing here and not tidiness: `message` would put each seat's
         prose into the hash. Note the reduction happens at the crossing
         (`_materialize_bare`), **not** in `evaluate`'s return — a row that reads
         the raw result sees `{code, message}` and concludes we diverge, which is
         a mistake this file made once before it read the right stage.
+
+        This row also asserted the boundary's bytes against go's in-process
+        emission of the tree-recursive shape; that pin is withdrawn (see the
+        note above ``_ctx``) and the code-only half stands.
         """
         ctx = _ctx()
-        _build_recursive_depth_fn(ctx)
         built = evaluate(
             _probe(ctx, _map_over(ctx, [1, 60, 1])),
             Scope(), Budget(operations=100_000, depth=24), ctx,
         )
         boundary = _materialize_bare(built, ctx)
 
-        assert boundary.compute_hash().hex() == GO_CV9A_BOUNDARY
         contained = ctx.content_store.get(boundary.data["value"][1])
         assert dict(contained.data) == {"code": ERR_DEPTH_EXCEEDED}, (
             "the contained error carries prose into the hashed bytes"
         )
+
+
+class TestTheFrozenVectorStillRecursesThroughTheTree:
+    """What go's frozen CV-9a answers once B-474 is built: its `f` is read
+    through the tree, so the closure the map applies runs with no authority and
+    its body does not resolve. Every element is `not_found`, at either budget —
+    the vector no longer reaches the depth ruling it was authored for."""
+
+    @pytest.mark.parametrize("depth", [24, 1024])
+    def test_every_element_is_not_found(self, depth):
+        ctx = _ctx()
+        result = evaluate(
+            ctx.content_store.get(_map_over_the_frozen_shape(ctx, [1, 60, 1])),
+            Scope(), Budget(operations=100_000, depth=depth), ctx,
+        )
+        assert isinstance(result, list) and len(result) == 3, result
+        assert all(is_error(r) and error_data(r).get("code") == ERR_NOT_FOUND for r in result), result
 
 
 class TestWhyRouteBCannotDriveThisVector:
@@ -204,7 +257,6 @@ class TestWhyRouteBCannotDriveThisVector:
 
     def test_at_the_peers_default_depth_the_error_never_happens(self):
         ctx = _ctx()
-        _build_recursive_depth_fn(ctx)
         result = evaluate(
             ctx.content_store.get(_map_over(ctx, [1, 60, 1])),
             Scope(), Budget(operations=100_000), ctx,  # default depth
@@ -220,13 +272,11 @@ class TestWhyRouteBCannotDriveThisVector:
         give different answers, therefore an emission that does not carry the
         budget cannot be compared against one that does."""
         ctx = _ctx()
-        _build_recursive_depth_fn(ctx)
         at_vector = evaluate(
             ctx.content_store.get(_map_over(ctx, [1, 60, 1])),
             Scope(), Budget(operations=100_000, depth=24), ctx,
         )
         ctx2 = _ctx()
-        _build_recursive_depth_fn(ctx2)
         at_default = evaluate(
             ctx2.content_store.get(_map_over(ctx2, [1, 60, 1])),
             Scope(), Budget(operations=100_000), ctx2,

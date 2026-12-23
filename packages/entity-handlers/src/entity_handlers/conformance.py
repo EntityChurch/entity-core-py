@@ -437,6 +437,16 @@ def _relay_outbound_refusal(result: Any, arm: str) -> dict[str, Any] | None:
             f"{arm} outbound sub-dispatch marked open_connection_only found "
             f"no open session: {result.error or ''}".strip(),
         )
+    if result.status == 503 and result.code in ("connection_broken", "recv_timeout"):
+        # Core §6.12's caller-side codes, relayed for the same reason: a send
+        # that failed under the request has an unknown outcome, which a `502`
+        # would not say. NET-OPEN-ONLY-2 reads this code, marked and unmarked
+        # (core 0.8.4.12 §6.8; go relays it too, `-08-i` §3).
+        return _error(
+            503, result.code,
+            f"{arm} outbound sub-dispatch send failed under the request: "
+            f"{result.error or ''}".strip(),
+        )
     if not result.ok:
         return _error(
             502, "reentry_dispatch_failed",

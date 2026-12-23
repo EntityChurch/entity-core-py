@@ -296,7 +296,7 @@ class TestSuspectOnTransportError:
                 result = await client._remote_execute(
                     f"entity://{server.peer_id}/system/status", "get", None
                 )
-                assert result.status == 502
+                assert (result.status, result.code) == (503, "connection_broken")  # core 0.8.4.12 §6.12
 
                 status = _read_status(client, server_kp)
                 assert status.data["status"] == STATUS_SUSPECT
@@ -586,7 +586,7 @@ class TestEscalationOwedByTheEpisode:
                 result = await client._remote_execute(
                     f"entity://{server.peer_id}/system/status", "get", None
                 )
-                assert result.status == 502
+                assert (result.status, result.code) == (503, "connection_broken")  # core 0.8.4.12 §6.12
                 suspect = _read_status(client, server_kp)
                 assert suspect.data["status"] == STATUS_SUSPECT
                 assert suspect.data["reason"] == "transport-error"

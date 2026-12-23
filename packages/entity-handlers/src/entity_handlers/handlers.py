@@ -19,7 +19,7 @@ from entity_core.capability.grant_signing import (
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
-from entity_core.types.registry import _normalize_pattern
+from entity_core.types.registry import _normalize_pattern, bound_expression
 from entity_handlers._chain_proof import (
     effect_at,
     keep_callers_chain,
@@ -78,12 +78,18 @@ def _register_type_defs(emit_pathway: Any) -> None:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _decompose_manifest(manifest_data: dict[str, Any]) -> tuple[Entity, Entity, str, str]:
+def _decompose_manifest(
+    manifest_data: dict[str, Any], entity_tree: Any = None,
+) -> tuple[Entity, Entity, str, str]:
     """Decompose a manifest into (interface_entity, handler_entity,
     interface_path, storage_pattern) per V7 §6.2 process_registration.
 
     Returns the storage_pattern (canonical pattern path with trailing /*
     stripped) — that's where the handler entity is bound.
+
+    ``entity_tree`` is the registering peer's: an entity-native handler's
+    ``expression`` is the hash bound at its ``expression_path`` NOW, read
+    there (core ``-J`` J1) — never taken from the manifest.
     """
     pattern = manifest_data["pattern"]
     storage_pattern = _normalize_pattern(pattern)
@@ -105,6 +111,18 @@ def _decompose_manifest(manifest_data: dict[str, Any]) -> tuple[Entity, Entity, 
         handler_data["internal_scope"] = manifest_data["internal_scope"]
     if manifest_data.get("expression_path") is not None:
         handler_data["expression_path"] = manifest_data["expression_path"]
+        # ⛔ core -J J1 (§6.2 write 2): `register` records the hash bound at
+        # `expression_path`, and dispatch runs only that expression (§6.1).
+        # Absent when nothing is bound. A later `tree:put` at the path is a
+        # different party's act — authority to `put` there is not authority
+        # to `register` — and runs nothing. Stored, never published: the
+        # `system/type/system/handler` block stays §9.5's until -J folds.
+        recorded = (
+            bound_expression(entity_tree, manifest_data["expression_path"])
+            if entity_tree is not None else None
+        )
+        if recorded is not None:
+            handler_data["expression"] = recorded
     # S-13: carry the declared constraint keys through to the entity the
     # dispatcher reads. A handler that declares none simply omits the field,
     # which is a *different* state from the dispatcher not having resolved
@@ -244,7 +262,7 @@ async def _handle_register(
     pattern = derived_pattern
 
     interface_entity, handler_entity, interface_path, storage_pattern = (
-        _decompose_manifest(manifest_data)
+        _decompose_manifest(manifest_data, ctx.emit_pathway.entity_tree)
     )
 
     # ⭐ **S-15 (revision 14) — `grant_scope = requested_scope or

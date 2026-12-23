@@ -209,7 +209,11 @@ def writer_admission(ctx: Any) -> Callable[[bytes], Any] | None:
     snapshotted now. The peer's own act (`-C` Am. 1, by origin) admits what
     the peer holds; any other write with no capability admits nothing.
     """
-    from entity_core.handlers.context import capability_absent, peer_own_act
+    from entity_core.handlers.context import (
+        capability_absent,
+        constraint_keys_declared,
+        peer_own_act,
+    )
 
     capability = getattr(ctx, "caller_capability", None)
     pathway = getattr(ctx, "emit_pathway", None)
@@ -223,6 +227,10 @@ def writer_admission(ctx: Any) -> Callable[[bytes], Any] | None:
     included = dict(getattr(ctx, "included", None) or {})
     granter = getattr(ctx, "caller_capability_granter_peer_id", None)
     local_peer_id = getattr(ctx, "local_peer_id", None)
+    # §5.6: the leaf's `get` decides from the writer's grant entries for
+    # `system/content`, so an entry carrying a constraint `system/content`
+    # does not declare is skipped (snapshotted with the rest).
+    declared = constraint_keys_declared(ctx, _CONTENT_NAMESPACE)
 
     def admit(h: bytes) -> Any:
         from entity_core.capability.checking import check_path_permission
@@ -251,6 +259,7 @@ def writer_admission(ctx: Any) -> Callable[[bytes], Any] | None:
                 capability, "get", leaf, local_peer_id,
                 handler_pattern=_CONTENT_NAMESPACE,
                 granter_peer_id=granter,
+                declared_constraint_keys=declared,
             )
         except Exception:  # noqa: BLE001 — an undecodable grant reads nothing
             return None

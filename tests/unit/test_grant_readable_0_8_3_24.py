@@ -848,11 +848,48 @@ class TestP2TheMintSideGate:
         assert self._code(
             [_grant(peers=_scope([sha256_form_of_an_ed25519_key]))],
         ) == "unsupported_key_type"
-        assert self._code([_grant(peers=_scope(["peer123"]))]) == "unsupported_key_type"
         # Either position — §3.6 rule 2 binds both.
         assert self._code(
-            [_grant(peers=_scope([FOREIGN], exclude=["peer123"]))],
+            [_grant(peers=_scope([FOREIGN], exclude=[sha256_form_of_an_ed25519_key]))],
         ) == "unsupported_key_type"
+
+    def test_peer123_does_not_decode_so_it_is_invalid_request(self):
+        """⚠ **This row asserted ``unsupported_key_type`` for ``"peer123"``**
+        (in both positions), which is the defect arch ``-08-r`` §3 names: it
+        does not decode as a peer-id (§7.4), so it is not *"a peer-id in a
+        form §1.5 does not admit"* — rule 1's *"any other defect"*."""
+        from entity_core.crypto.identity import decode_peer_id
+
+        with pytest.raises(ValueError):
+            decode_peer_id("peer123")
+        assert self._code([_grant(peers=_scope(["peer123"]))]) == "invalid_request"
+        assert self._code(
+            [_grant(peers=_scope([FOREIGN], exclude=["peer123"]))],
+        ) == "invalid_request"
+
+    @pytest.mark.parametrize("value", [
+        "0OIl-not-base58",   # outside the Base58 alphabet
+        "a/b",               # a `/` is no Base58 character
+        "",                  # decodes to no bytes: no varint at all
+        5,                   # not a text string
+    ])
+    def test_a_peers_value_that_does_not_decode_is_invalid_request(self, value):
+        """arch ``-08-r`` §3: *"a `peers` value that does not decode as a
+        peer-id, at mint"* answered ``400 unsupported_key_type`` here.
+
+        §3.6 rule 1 keeps ``unsupported_key_type`` for a grant unreadable
+        **only** because a `peers` value *"decodes as a peer-id in a form §1.5
+        does not admit"*; a value that does not decode at all is any other
+        defect, ``400 invalid_request`` — as §1.2 keeps ``invalid_request``
+        for *"a `peer_id` that does not decode — not Base58, a truncated
+        varint, an empty digest"*. The remedies differ: *send a peer-id*,
+        not *use another key type*.
+        """
+        assert self._code([_grant(peers=_scope([value]))]) == "invalid_request"
+        # Beside a value that does decode in a refused form, still any
+        # other defect.
+        refused_form = _peer_id(0x01, HASH_TYPE_SHA256, b"\xab" * 32)
+        assert self._code([_grant(peers=_scope([refused_form, value]))]) == "invalid_request"
 
     def test_any_OTHER_defect_present_wins_the_code(self):
         """⭐ The precedence half, and it was free to get wrong.

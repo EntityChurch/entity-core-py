@@ -42,6 +42,7 @@ from entity_core.protocol.auth import create_identity_entity, create_signature_e
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.path import invariant_signature_path
+from tests.entity_native_helpers import register_bound_body
 
 #: The ambient ceiling — deliberately wide, so the F2 half of the AND passes and
 #: whatever the assertions see is attributable to the *provided* capability.
@@ -92,6 +93,8 @@ def _build(peer, provided_resources: list[str]):
     one = emit("app/native/one", Entity(type="compute/literal", data={"value": 1}))
     emit("app/native/expr",
          Entity(type="compute/arithmetic", data={"op": "add", "left": field_x, "right": one}))
+    # core -J J1: bound after `build()` registered the handler, so re-register.
+    register_bound_body(peer, "app/native")
 
     store = peer.emit_pathway.content_store
     x_lit = store.put(Entity(type="compute/literal", data={"value": 41}))

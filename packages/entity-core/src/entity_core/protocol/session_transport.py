@@ -371,10 +371,26 @@ class SessionStream:
                 the signature `recv_envelope` already treats as *"the peer
                 hung up cleanly between frames"*, so the existing
                 pre-admission accounting is unchanged.
-            TruncatedSessionError: on an end of stream with no `CLOSE`.
+            TruncatedSessionError: on an end of stream with no `CLOSE`, **at a
+                frame boundary**. Mid-frame the same end is §4.11's *truncated
+                frame* (*"one the transport ended mid-frame"*), owed a
+                best-effort coded `400 invalid_request`, so it is reported as
+                a short read, which `recv_envelope` makes a
+                `FrameTruncatedError`. A frame cut by a `CLOSE` is §4.0's
+                malformed message instead (`_fill`). This raised
+                `TruncatedSessionError` mid-frame too until 2026-12-08, and the
+                serve loop closed bare (arch `-08-r` §3, a2-end).
         """
         while len(self._buffer) < count:
-            if not await self._fill():
+            try:
+                filled = await self._fill()
+            except TruncatedSessionError as exc:
+                if self._inbound.at_boundary:
+                    raise
+                partial = bytes(self._buffer)
+                self._buffer.clear()
+                raise asyncio.IncompleteReadError(partial, count) from exc
+            if not filled:
                 if len(self._buffer) == 0:
                     raise asyncio.IncompleteReadError(b"", count)
                 partial = bytes(self._buffer)

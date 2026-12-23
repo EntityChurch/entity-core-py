@@ -39,6 +39,7 @@ from entity_core.capability.checking import (
     check_resource_scope,
     effective_resource_targets,
 )
+from entity_core.handlers.context import constraint_keys_declared
 from entity_core.peer.extensions import Extension
 from entity_core.protocol.entity import Entity
 from entity_core.storage.content_store import ContentStore
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from entity_core.storage.emit import ChangeEvent, EmitPathway
 
 logger = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -190,6 +192,9 @@ ERR_INVALID_EXPRESSION = "invalid_expression"
 ERR_CASCADE_LIMIT = "cascade_limit"
 ERR_PERMISSION_DENIED = "permission_denied"
 ERR_INSTALLATION_GRANT_INVALID = "installation_grant_invalid"
+#: §9.1 (B-474 K1): an installed subgraph's root path holds an expression whose
+#: hash is not `root_expression`; the subgraph freezes (§7.2).
+ERR_ROOT_EXPRESSION_CHANGED = "root_expression_changed"
 
 #: §3.3's wire code for *a coverage check ran and denied* — used by
 #: `_handle_install`'s refusals, which carry a **403 status** and therefore
@@ -764,12 +769,19 @@ def _operand_int(value: Any, is_unsigned: bool) -> int:
 # ---------------------------------------------------------------------------
 
 class _TailCall:
-    """Sentinel returned from tail positions to signal the trampoline."""
-    __slots__ = ("entity", "scope")
+    """Sentinel returned from tail positions to signal the trampoline.
 
-    def __init__(self, entity: Entity, scope: Scope) -> None:
+    ``ctx``, when set, is the context the continuation runs in — a frame
+    without authority (§4.8, B-474 K2/K3). ``None`` keeps the current one.
+    """
+    __slots__ = ("entity", "scope", "ctx")
+
+    def __init__(
+        self, entity: Entity, scope: Scope, ctx: EvalContext | None = None,
+    ) -> None:
         self.entity = entity
         self.scope = scope
+        self.ctx = ctx
 
 
 # ---------------------------------------------------------------------------
@@ -853,8 +865,112 @@ class EvalContext:
     _encountered: set[bytes] = field(default_factory=set)
     _tree_paths: dict[bytes, list[str]] | None = field(default=None, repr=False)
     authorized_data_hashes: set[bytes] = field(default_factory=set)
+    #: §6.3 ``serve_bound`` of the handler whose authority this evaluation
+    #: runs under — compute's for explicit eval and reactive, the entity-native
+    #: handler's own for entity-native dispatch (EXTENSION-COMPUTE §4.1,
+    #: §10.1: *"`compute/lookup/tree` MUST check `ctx.capability` and
+    #: `ctx.serve_bound` cover the target path"*). The ceiling beside the
+    #: principal's capability on every tree read; ``{"grants": …}``-shaped,
+    #: as :attr:`HandlerContext.serve_bound`. ``None`` only on a hand-built
+    #: context — every construction in this module passes one.
+    serve_bound: dict[str, Any] | None = None
+    #: §4.8 (B-474 K2/K3): this frame runs code that arrived as data. Set only
+    #: by :meth:`without_authority`, never cleared — inside it, authority is
+    #: not regained (rule 4).
+    no_authority: bool = False
+    #: §4.8 rule 3: the evaluation's authorized set — the content hash of
+    #: every closure a `compute/lambda` built in a frame with authority, and
+    #: of every `compute/closure` such a frame reached by hash (§2.3 SA-1).
+    #: Keyed by HASH, never a mark on the value: an environment is stored by
+    #: hash (§2.3 N1), so a captured closure comes back without any in-flight
+    #: mark. One set, shared by every frame of the evaluation.
+    authorized_closures: set[bytes] = field(default_factory=set)
+    #: What this evaluation created (a captured scope and the entities it
+    #: stored): the only thing a frame without authority resolves (§4.8,
+    #: *"Tier 1 admits only entities this evaluation created"*). Shared by
+    #: every frame. ``_encountered`` is wider — it also holds what a tree read
+    #: admitted — and is per frame.
+    _created: set[bytes] = field(default_factory=set)
+    #: §5.6 ``constraints_declared``: the keys a handler declares, by pattern.
+    #: Every grant-entry reader below passes them, so an entry carrying a key
+    #: the named handler does not declare is skipped. ``None`` fails closed
+    #: (``constraint_keys_declared`` answers the empty set).
+    constraint_keys_for: Callable[[str], frozenset[str]] | None = None
+
+    def without_authority(self) -> EvalContext:
+        """§4.8's frame without authority over this one: the same stores and
+        the same evaluation (what it created, its authorized set, its
+        dependencies), and none of the reader's authority.
+
+        Its capability covers nothing, so every impure operation in it is
+        ``permission_denied``; it reads no ``content_store_access`` allowance
+        and no sealed set; nothing supplied in ``included`` is admitted; and
+        Tier 1 admits only what this evaluation created. Its scope is the
+        caller's business: a tree-read expression starts from an empty one.
+        """
+        if self.no_authority:
+            return self
+
+        def _refuse(path: str, operation: str, *_a: Any, **_k: Any) -> dict[str, Any]:
+            return make_error(
+                ERR_PERMISSION_DENIED,
+                f"code that arrived as data runs with no authority "
+                f"(EXTENSION-COMPUTE §4.8): {path}:{operation}",
+            )
+
+        return EvalContext(
+            content_store=self.content_store,
+            entity_tree=self.entity_tree,
+            local_peer_id=self.local_peer_id,
+            capability={"grants": []},
+            caller_capability=None,
+            emit_pathway=None,
+            included={},
+            dependencies=self.dependencies,
+            has_content_store_access=False,
+            subgraph_root=self.subgraph_root,
+            _execute_fn=_refuse,
+            authorized_data_hashes=set(),
+            serve_bound={"grants": []},
+            no_authority=True,
+            authorized_closures=self.authorized_closures,
+            _created=self._created,
+        )
+
+    def authorize_closure(self, closure: Any) -> None:
+        """§4.8 rule 3: a closure this frame built, or reached by hash, joins
+        the authorized set — when, and only when, the frame has authority."""
+        if self.no_authority:
+            return
+        key = _closure_key(closure)
+        if key is not None:
+            self.authorized_closures.add(key)
+
+    def closure_runs_with_authority(self, closure: Any) -> bool:
+        """§4.8 rule 3 at an application: this (applying) frame has authority
+        and the closure's content hash is in the authorized set."""
+        if self.no_authority:
+            return False
+        key = _closure_key(closure)
+        return key is not None and key in self.authorized_closures
+
+    def mark_created(self, h: bytes) -> None:
+        """An entity this evaluation computed and stored (N4): readable to the
+        evaluation in every frame, and encountered in this one."""
+        self._created.add(h)
+        self._encountered.add(h)
 
     def resolve(self, h: bytes) -> Entity | None:
+        """Resolve a hash, as :meth:`_resolve` does, and record a
+        ``compute/closure`` reached by hash from a frame with authority in the
+        authorized set (§2.3 SA-1, §4.8 rule 3): its bytes are fixed by the
+        supplied code that names it."""
+        entity = self._resolve(h)
+        if entity is not None and entity.type == "compute/closure":
+            self.authorize_closure(entity)
+        return entity
+
+    def _resolve(self, h: bytes) -> Entity | None:
         """Resolve hash to entity (§4.2 v3.6).
 
         Three-tier resolution with expression-graph scoping (D2):
@@ -866,7 +982,19 @@ class EvalContext:
         Post-resolution: validate_compute_resolvable rejects non-compute
         entities when content_store_access is absent, preventing the
         evaluator from being used as a content store oracle.
+
+        ⛔ **A frame without authority (§4.8) resolves only a compute-typed
+        entity this evaluation created** — nothing by readability, supply, the
+        allowance or the sealed set. That is why a ``store`` or a closure body
+        behind a tree read answers ``not_found``: its operands are referenced
+        by hash, and the refusal comes before any capability is consulted.
         """
+        if self.no_authority:
+            if h not in self._created:
+                return None
+            entity = self.content_store.get(h)
+            return entity if entity is not None and is_compute_type(entity) else None
+
         # Tier 1: envelope included
         entity = self.included.get(h)
         if entity is not None:
@@ -942,6 +1070,9 @@ class EvalContext:
         if not isinstance(h, (bytes, bytearray)) or not h:
             return None
         key = bytes(h)
+        if self.no_authority:
+            # §4.8: created by this evaluation, and nothing else.
+            return self.content_store.get(key) if key in self._created else None
         carried = self.included.get(key)
         if carried is not None and _hash_of_carried(carried, key) == key:
             return carried
@@ -1001,11 +1132,35 @@ class EvalContext:
         scoped to *any* handler authorize the read — the widening direction.
         §7.2's Phase 2b already carried the literal here; this site lost it to
         the wrapper.
+
+        ⛔ **And the serve bound is the second half** (§4.1's
+        ``check_caller_path("get", path, ctx.capability, ctx.serve_bound, …)``,
+        §10.1). This read the capability alone, so a handler's declared
+        ``max_scope`` bounded nothing a compute read reached (arch ``-08-o`` §4
+        item 2).
         """
-        return check_path_permission(
-            self.capability, "get", path, self.local_peer_id,
+        return self._check_caller_path("get", path)
+
+    def _check_caller_path(self, operation: str, path: str) -> bool:
+        """§6.3 ``check_caller_path``: the principal's capability, in its
+        granter's frame, AND the serve bound. A frame without authority holds
+        a capability that covers nothing (§4.8)."""
+        if self.no_authority:
+            return False
+        declared = constraint_keys_declared(self, "system/tree")
+        if not check_path_permission(
+            self.capability, operation, path, self.local_peer_id,
             handler_pattern="system/tree",
             granter_peer_id=self._granter_frame(),
+            declared_constraint_keys=declared,
+        ):
+            return False
+        if self.serve_bound is None:
+            return True
+        return check_path_permission(
+            self.serve_bound, operation, path, self.local_peer_id,
+            handler_pattern="system/tree",
+            declared_constraint_keys=declared,
         )
 
     def check_write_permission(self, path: str) -> bool:
@@ -1017,12 +1172,9 @@ class EvalContext:
         (widening) default through the SA-PY-58 sweep that fixed its sibling
         one method up: the sweep was censused on the *read* input of a rule
         whose sentence covers *"a tree read, a tree write"* (§6.3, 0.8.2.23).
+        With the serve bound as the ceiling (§6.2's ``store`` row).
         """
-        return check_path_permission(
-            self.capability, "put", path, self.local_peer_id,
-            handler_pattern="system/tree",
-            granter_peer_id=self._granter_frame(),
-        )
+        return self._check_caller_path("put", path)
 
 
 # ---------------------------------------------------------------------------
@@ -1056,6 +1208,8 @@ def evaluate(
         if isinstance(result, _TailCall):
             entity = result.entity
             scope = result.scope
+            if result.ctx is not None:
+                ctx = result.ctx  # §4.8 — a frame without authority
             continue
 
         budget.depth += 1
@@ -1163,7 +1317,13 @@ def _eval_lookup_tree(
         return make_error(ERR_NOT_FOUND, f"No entity at path: {path}")
 
     if is_compute_expression(tree_entity):
-        return _TailCall(tree_entity, scope)
+        # ⛔ §4.8 (B-474 K2): code read from the tree is data from whoever
+        # bound it. It is evaluated with NO authority and in an EMPTY scope —
+        # never under the reader's capability, and never handed the reader's
+        # bindings to return in place of the value asked for. A literal still
+        # yields its value; anything that resolves another entity, reads,
+        # dispatches or writes does not.
+        return _TailCall(tree_entity, Scope(), ctx.without_authority())
 
     return tree_entity
 
@@ -1473,10 +1633,12 @@ def _eval_apply_handler(
         # Full-resolution check: handler+operation+resource on both caps.
         # resource_targets is non-None here (F5 guarantees res_ref present).
         assert resource_targets is not None
+        target_declared = _target_declarations(ctx, path)
         if not check_resource_scope(
             ctx.capability, path, operation,
             resource_targets, resource_exclude, ctx.local_peer_id,
             granter_peer_id=ctx._granter_frame(),
+            declared_constraint_keys=target_declared,
         ):
             return make_error(
                 ERR_PERMISSION_DENIED,
@@ -1486,6 +1648,7 @@ def _eval_apply_handler(
             cap_data, path, operation,
             resource_targets, resource_exclude, ctx.local_peer_id,
             granter_peer_id=ctx._granter_frame(cap_data),
+            declared_constraint_keys=target_declared,
         ):
             return make_error(
                 ERR_PERMISSION_DENIED,
@@ -1535,6 +1698,15 @@ def _eval_apply_handler(
                 )
 
         dispatch_cap = cap_data
+
+    if ctx.no_authority:
+        # §4.8: a frame without authority dispatches nothing (§6.2's impure
+        # operations are `permission_denied` there).
+        return make_error(
+            ERR_PERMISSION_DENIED,
+            f"code that arrived as data runs with no authority "
+            f"(EXTENSION-COMPUTE §4.8): {path}:{operation}",
+        )
 
     if ctx._execute_fn is not None:
         # V30 params assembly (§2.1, §4.1): construct the dispatched EXECUTE's
@@ -1613,9 +1785,16 @@ def _eval_apply_closure(
     if fn_data is None:
         return make_error(ERR_TYPE_MISMATCH, "Closure has no data")
 
+    # ⛔ §4.8 rule 3 (B-474 K3): a closure this evaluation did not build from
+    # supplied code — read from the tree, returned by a dispatch, received in
+    # params, built in a frame without authority — runs with none. Its
+    # environment and its body are reached in the frame it runs in; its
+    # ARGUMENTS are evaluated in the applying frame, unchanged.
+    body_ctx = ctx if ctx.closure_runs_with_authority(fn_value) else ctx.without_authority()
+
     # Load captured environment
     env_hash = fn_data.get("env")
-    new_scope = _load_scope(env_hash, ctx)
+    new_scope = _load_scope(env_hash, body_ctx)
     if is_error(new_scope):
         return new_scope
 
@@ -1643,11 +1822,11 @@ def _eval_apply_closure(
     if body_hash is None:
         return make_error(ERR_INVALID_EXPRESSION, "Closure has no body")
 
-    body_target = ctx.resolve_or_error(body_hash, "closure body")
+    body_target = body_ctx.resolve_or_error(body_hash, "closure body")
     if is_error(body_target):
         return body_target
 
-    return _TailCall(body_target, new_scope)
+    return _TailCall(body_target, new_scope, body_ctx if body_ctx is not ctx else None)
 
 
 # ---------------------------------------------------------------------------
@@ -1673,7 +1852,11 @@ def _invoke_closure(
     if fn_data is None:
         return make_error(ERR_TYPE_MISMATCH, "closure has no data")
 
-    new_scope = _load_scope(fn_data.get("env"), ctx)
+    # §4.8 rule 3, as at `_eval_apply_closure`: the collection builtins apply
+    # closures too, and a frame without authority confers none (rule 4).
+    body_ctx = ctx if ctx.closure_runs_with_authority(fn_value) else ctx.without_authority()
+
+    new_scope = _load_scope(fn_data.get("env"), body_ctx)
     if is_error(new_scope):
         return new_scope
 
@@ -1689,10 +1872,10 @@ def _invoke_closure(
     body_hash = fn_data.get("body")
     if not isinstance(body_hash, bytes):
         return make_error(ERR_INVALID_EXPRESSION, "closure has no body")
-    body_target = ctx.resolve_or_error(body_hash, "closure body")
+    body_target = body_ctx.resolve_or_error(body_hash, "closure body")
     if is_error(body_target):
         return body_target
-    return evaluate(body_target, new_scope, budget, ctx)
+    return evaluate(body_target, new_scope, budget, body_ctx)
 
 
 def _eval_builtin(path: str, args: dict[str, Any], budget: Budget, ctx: EvalContext) -> Any:
@@ -2326,7 +2509,7 @@ def _eval_lambda(
     # closure is itself captured into an enclosing scope, capture tags it
     # kind:"entity" (stored by hash, resolvable as a closure) rather than
     # inlining it as a record.
-    return Entity(
+    closure = Entity(
         type="compute/closure",
         data={
             "params": params,
@@ -2334,6 +2517,49 @@ def _eval_lambda(
             "env": env_hash,
         },
     )
+    # §4.8 rule 3: a closure built in a frame with authority is supplied code.
+    ctx.authorize_closure(closure)
+    return closure
+
+
+def _compute_serve_bound() -> dict[str, Any]:
+    """Compute's §6.3 serve bound as declared (``max_scope``), for the road
+    with no dispatch to hand one over: the reactive re-evaluation. Unreadable
+    → a bound that admits nothing, never *"no ceiling"*."""
+    from entity_core.capability.builtin_scopes import declared_scopes_for
+
+    found = declared_scopes_for("system/compute")
+    if found is None or found[0] is None:
+        return {"grants": []}
+    return {"grants": [g.to_dict() if hasattr(g, "to_dict") else g for g in found[0]]}
+
+
+def _serve_bound_of(handler_ctx: Any) -> dict[str, Any] | None:
+    """The dispatching handler's §6.3 serve bound, as dispatch computed it
+    (:attr:`HandlerContext.serve_bound`). ``None`` only for a context that is
+    not a :class:`HandlerContext` (a unit test's mock), which reads as no
+    ceiling — every dispatch builds a real one."""
+    from entity_core.handlers.context import HandlerContext
+
+    if not isinstance(handler_ctx, HandlerContext):
+        return None
+    bound = handler_ctx.serve_bound
+    return bound if isinstance(bound, dict) else {"grants": []}
+
+
+def _closure_key(closure: Any) -> bytes | None:
+    """The content hash §4.8's authorized set is keyed by — over
+    ``{type, data}`` only, computed here and never taken from a carried
+    ``content_hash`` (the claim of whoever handed the value over)."""
+    if _entity_type(closure) != "compute/closure":
+        return None
+    data = _entity_data(closure)
+    if data is None:
+        return None
+    try:
+        return compute_ecf_hash({"type": "compute/closure", "data": data})
+    except Exception:  # noqa: BLE001 — a value that does not encode names no closure
+        return None
 
 
 def _eval_arithmetic(
@@ -2857,7 +3083,7 @@ def _capture_scope(scope: Scope, ctx: EvalContext) -> bytes | None:
             # is stored in its bare, deterministic, CBOR-safe form (identity for
             # an already-bare entity).
             ent_hash = ctx.content_store.put(_materialize_bare(value, ctx))
-            ctx.mark_encountered(ent_hash)
+            ctx.mark_created(ent_hash)
             bindings[name] = {"kind": "entity", "entity_hash": ent_hash}
         elif isinstance(value, list):
             # An ARRAY-valued binding is the same crossing as the branch above,
@@ -2880,7 +3106,7 @@ def _capture_scope(scope: Scope, ctx: EvalContext) -> bytes | None:
 
     scope_entity = Entity(type="compute/scope", data={"bindings": bindings})
     h = ctx.content_store.put(scope_entity)
-    ctx.mark_encountered(h)
+    ctx.mark_created(h)
     return h
 
 
@@ -2931,6 +3157,7 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
     # caller's own scope at its own path (go's `v319b_scope_unreachable`).
     # Whether -L's "reachable by the structure the operation reads" admits
     # past a binding is SA-PY-134.
+    created = env_hash in ctx._created
     env = ctx.admit_named(env_hash) or ctx.resolve(env_hash)
     if env is None:
         return make_error(ERR_NOT_FOUND, "Closure scope entity not found")
@@ -2955,6 +3182,17 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
                         f"Scope binding '{name}' references an unresolvable entity",
                     )
                 ctx.mark_encountered(bh)
+                if not created and ent.type == "compute/closure":
+                    # §4.8 rule 3 (B-474 K3): a closure reached by content hash
+                    # — here through a stored environment whose hash the
+                    # closure that names it fixes — joins the authorized set
+                    # when this frame has authority, as at `resolve` (SA-1);
+                    # go's `LoadScope` admits such a binding through its
+                    # `resolve`. NOT for a scope this evaluation captured: its
+                    # bindings were in-flight values whose authority was decided
+                    # where each was built, and recording them here would
+                    # launder a closure a frame without authority built.
+                    ctx.authorize_closure(ent)
                 resolved[name] = ent
             else:
                 return make_error(
@@ -2982,6 +3220,18 @@ def _entry_has_content_store_access(entry: dict[str, Any]) -> bool:
     """
     allowances = entry.get("allowances")
     return isinstance(allowances, dict) and allowances.get("content_store_access") is True
+
+
+def _target_declarations(ctx: Any, path: str) -> frozenset[str]:
+    """§5.2 ``constraints_declared`` for a dispatch target: the keys the
+    handler at ``path`` declares, or none for a handler on another peer, whose
+    declarations this peer cannot read (§5.2's pseudocode)."""
+    from entity_core.capability.checking import extract_peer
+    from entity_core.utils.path import extract_handler_path
+
+    if extract_peer(path, ctx.local_peer_id) != ctx.local_peer_id:
+        return frozenset()
+    return constraint_keys_declared(ctx, extract_handler_path(path))
 
 
 def _dispatch_matched_compute_entry(
@@ -3017,10 +3267,7 @@ def _dispatch_matched_compute_entry(
     entry = find_matching_grant(
         caller_capability_data(handler_ctx), operation, pattern,
         handler_ctx.local_peer_id,
-        declared_constraint_keys=(
-            handler_ctx.constraint_keys_for(pattern)
-            if handler_ctx.constraint_keys_for is not None else None
-        ),
+        declared_constraint_keys=constraint_keys_declared(handler_ctx, pattern),
         resource_targets=handler_ctx.resource_targets,
         granter_peer_id=handler_ctx.caller_capability_granter_peer_id,
     )
@@ -3037,6 +3284,16 @@ def _dispatch_matched_compute_entry(
             }},
         }
     return entry, None
+
+
+def _install_entry_allows_content_store(handler_ctx: HandlerContext) -> bool:
+    """Does the entry ``install``'s ``check_permission`` matched carry
+    ``content_store_access: true`` (C1: ``true`` only)? The entry is the one
+    :func:`_installation_entry` re-derives for every re-evaluation, so install
+    and each later evaluation decide on one term. No matched entry carries
+    nothing."""
+    entry, refusal = _dispatch_matched_compute_entry(handler_ctx, "install")
+    return refusal is None and _entry_has_content_store_access(entry)
 
 
 def _narrowest_compute_entry(capability_data: Any) -> dict[str, Any]:
@@ -3546,6 +3803,58 @@ def _make_sync_dispatch(
 # Entity-native dispatch helpers (V7 §6.6)
 # ---------------------------------------------------------------------------
 
+def _pinned_entity_native_body(
+    handler_ctx: HandlerContext, expression_path: str,
+) -> bytes | dict[str, Any]:
+    """Core ``-J`` J1 at dispatch: the hash bound at ``expression_path``, when
+    it is the one ``register`` recorded; otherwise the refusal.
+
+    * Nothing bound → **501 ``unsupported_operation``**: §6.1 *No runnable
+      body*, unchanged by ``-J``. It is reached after ``check_permission`` and
+      the handler-grant validation, because this runs as the handler.
+    * Bound, and ``register`` recorded another hash, or none → **403
+      ``permission_denied``**: the code did not come through ``register``,
+      and the grant is evidence only for code that did (§6.8 item 1).
+
+    The record is read from the stored ``system/handler`` at the pattern
+    dispatch resolved — durable state, never the in-memory registry, for the
+    reason ``Peer._handler_is_entity_native`` gives.
+    """
+    from entity_core.types.registry import bound_expression, recorded_expression
+
+    ep = handler_ctx.emit_pathway
+    bound = bound_expression(ep.entity_tree, expression_path)
+    if bound is None:
+        return {
+            "status": 501,
+            "result": {"type": "system/protocol/error", "data": {
+                "code": "unsupported_operation",
+                "message": (
+                    f"No runnable body: nothing is bound at expression_path "
+                    f"{expression_path} (§6.1)"
+                ),
+            }},
+        }
+    pattern = handler_ctx.handler_pattern
+    recorded = (
+        recorded_expression(ep.content_store, ep.entity_tree, pattern)
+        if isinstance(pattern, str) and pattern else None
+    )
+    if recorded is None or recorded != bound:
+        return {
+            "status": 403,
+            "result": {"type": "system/protocol/error", "data": {
+                "code": "permission_denied",
+                "message": (
+                    f"the expression bound at {expression_path} is not the one "
+                    f"`register` recorded; re-register to run it (core -J J1, "
+                    f"§6.1, §6.8 item 1)"
+                ),
+            }},
+        }
+    return bound
+
+
 def _entity_native_error(status: int, code: str, message: str) -> dict[str, Any]:
     return {
         "status": status,
@@ -3706,6 +4015,8 @@ async def _handle_eval(
         has_content_store_access=has_cs_access,
         included=_included_entities(handler_ctx),  # §4.2 tier 1
         subgraph_root=expression_uri,
+        serve_bound=_serve_bound_of(handler_ctx),  # §4.1: compute's, as dispatch computed it
+        constraint_keys_for=handler_ctx.constraint_keys_for,
         _execute_fn=dispatch_fn,
     )
 
@@ -3856,6 +4167,7 @@ async def _handle_install(
         emit_pathway=ep,
         has_content_store_access=True,
         included=_included_entities(handler_ctx),  # §4.2 tier 1 / §2.3 N7 closure transfer
+        constraint_keys_for=handler_ctx.constraint_keys_for,
     )
 
     # Phase 1: Audit (relative paths resolved against root_path)
@@ -3943,6 +4255,10 @@ async def _handle_install(
 
     # Phase 2: Verify capability
     _caller_frame = handler_ctx.caller_capability_granter_peer_id  # V7 §PR-8
+    # §5.6: each check below decides from the caller's grant entries for a
+    # handler, so each skips an entry carrying a key that handler does not
+    # declare: `system/tree` for a path, the target's handler for a target.
+    _tree_declared = constraint_keys_declared(handler_ctx, "system/tree")
     for read_path in impure_ops.read_paths:
         # §7.2 Phase 2 — a tree read, so the frame is `system/tree` (§6.3,
         # 0.8.2.23). Phase 2b below already carried the literal; Phase 2's own
@@ -3951,6 +4267,7 @@ async def _handle_install(
             capability, "get", read_path, handler_ctx.local_peer_id,
             handler_pattern="system/tree",
             granter_peer_id=_caller_frame,
+            declared_constraint_keys=_tree_declared,
         ):
             return {
                 "status": 403,
@@ -3975,6 +4292,7 @@ async def _handle_install(
                 list(target_exclude) if target_exclude else None,
                 handler_ctx.local_peer_id,
                 granter_peer_id=_caller_frame,
+                declared_constraint_keys=_target_declarations(handler_ctx, target["path"]),
             ):
                 return {
                     "status": 403,
@@ -3996,6 +4314,7 @@ async def _handle_install(
         if not check_handler_scope(
             capability, target["path"], target["operation"],
             handler_ctx.local_peer_id,
+            declared_constraint_keys=_target_declarations(handler_ctx, target["path"]),
         ):
             return {
                 "status": 403,
@@ -4010,6 +4329,7 @@ async def _handle_install(
         capability, "put", result_path, handler_ctx.local_peer_id,
         handler_pattern="system/tree",
         granter_peer_id=_caller_frame,
+        declared_constraint_keys=_tree_declared,
     ):
         return {
             "status": 403,
@@ -4024,6 +4344,7 @@ async def _handle_install(
             capability, "put", wp, handler_ctx.local_peer_id,
             handler_pattern="system/tree",
             granter_peer_id=_caller_frame,
+            declared_constraint_keys=_tree_declared,
         ):
             return {
                 "status": 403,
@@ -4065,6 +4386,7 @@ async def _handle_install(
                 capability, "get", entry_path, handler_ctx.local_peer_id,
                 handler_pattern="system/tree",
                 granter_peer_id=_caller_frame,
+                declared_constraint_keys=_tree_declared,
             ):
                 return {
                     "status": 403,
@@ -4074,6 +4396,15 @@ async def _handle_install(
                     }},
                 }
             authorized_data_hashes.append(entry_hash)
+        elif _install_entry_allows_content_store(handler_ctx):
+            # ⭐ C2 (arch `…-THE-CONTENT-STORE-ALLOWANCE-IS-TRUE-AND-INSTALL-
+            # ADMITS-WHAT-IT-ALLOWS`): no path hint, but install's authorizing
+            # entry carries the allowance. Every re-evaluation of this
+            # installation resolves the hash at Tier 0, reading the same entry
+            # (§7.2 `_installation_entry`), so there is nothing to authorize
+            # here. This refused it anyway — an expression the allowance
+            # authorizes every time it runs.
+            continue
         else:
             return {
                 "status": 400,
@@ -4148,13 +4479,12 @@ async def _handle_install(
         handler_ctx, effect_at(handler_ctx, "compute", subgraph_path),
     )
 
-    # Phase 4: Register dependencies (relative paths resolved against root_path)
-    tree_deps = walk_tree_lookups(expression, eval_ctx, root_path)
-    dep_entry = DepEntry(expression_uri=root_path, subgraph_path=subgraph_path)
-    for dep_path in tree_deps:
-        state.dependency_index.add(
-            ep.entity_tree.normalize_uri(dep_path), dep_entry,
-        )
+    # Phase 4: Register dependencies (relative paths resolved against
+    # root_path), the root path among them (B-474 K1).
+    state.register_subgraph(
+        ep.entity_tree, root_path, subgraph_path,
+        walk_tree_lookups(expression, eval_ctx, root_path),
+    )
 
     return {
         "status": 200,
@@ -4354,13 +4684,29 @@ def _re_evaluate(
                          "Installation grant no longer authorizes its install", state)
         return
 
-    # Load expression
-    expr_h = ep.entity_tree.get(expression_uri)
+    # ⛔ **The installation runs the expression install audited, never another**
+    # (§4.8, §7.2; B-474 K1). This evaluated whatever the root path held when
+    # the trigger fired — and `root_expression`, written at install, was read
+    # by nothing — so whoever could write the root path ran their code under
+    # the installer's grant on the next change. A root bound to another hash is
+    # not run: the result path says so and the subgraph freezes; re-installing
+    # audits the new expression. After the token's verification, so a
+    # re-evaluation that finds both writes `installation_grant_invalid`.
+    root_path = subgraph.data.get("root_expression_path", expression_uri)
+    audited = subgraph.data.get("root_expression")
+    expr_h = ep.entity_tree.get(ep.entity_tree.normalize_uri(root_path))
     if expr_h is None:
         state.dependency_index.remove_subgraph(full_subgraph)
         return
+    if not isinstance(audited, bytes) or expr_h != audited:
+        _freeze_subgraph(full_subgraph, expression_uri, subgraph,
+                         ERR_ROOT_EXPRESSION_CHANGED,
+                         "The root path holds an expression install did not "
+                         "audit; re-install to run it", state)
+        return
 
-    expression = ep.content_store.get(expr_h)
+    expr_h = audited
+    expression = ep.content_store.get(audited)
     if expression is None or not is_compute_expression(expression):
         state.dependency_index.remove_subgraph(full_subgraph)
         return
@@ -4371,8 +4717,6 @@ def _re_evaluate(
     sealed_hashes_raw = subgraph.data.get("authorized_data_hashes", [])
     sealed_hashes = {h for h in sealed_hashes_raw if isinstance(h, bytes)}
 
-    re_eval_root = subgraph.data.get("root_expression_path", expression_uri)
-
     eval_ctx = EvalContext(
         content_store=ep.content_store,
         entity_tree=ep.entity_tree,
@@ -4381,7 +4725,11 @@ def _re_evaluate(
         emit_pathway=ep,
         has_content_store_access=reactive_cs_access,
         authorized_data_hashes=sealed_hashes,
-        subgraph_root=re_eval_root,
+        subgraph_root=root_path,
+        # On the reactive road the evaluation runs under compute's authority,
+        # so its serve bound is compute's (§4.1's `ctx.serve_bound` comment).
+        serve_bound=_compute_serve_bound(),
+        constraint_keys_for=state.constraint_keys_for,
     )
 
     entry_constraints = installation_entry.get("constraints")
@@ -4491,6 +4839,8 @@ class _ComputeState:
         self.dependency_index = DependencyIndex()
         self.emit_pathway: EmitPathway | None = None
         self.local_peer_id: str = ""
+        #: §5.6 declarations for the reactive road, from the extension context.
+        self.constraint_keys_for: Callable[[str], frozenset[str]] | None = None
 
     def rebuild(self, entity_tree: EntityTree, content_store: ContentStore) -> None:
         """Rebuild dependency index from existing subgraph metadata (§7.1)."""
@@ -4506,11 +4856,16 @@ class _ComputeState:
             if entity.data.get("status") != "active":
                 continue
 
+            # ⛔ The installation's expression is the one install audited
+            # (§7.1, §7.2; B-474 K1) — `root_expression`, never the current
+            # binding. This read the binding (*"the expression may have been
+            # modified since installation"*), so a restart registered the
+            # dependencies of code install never saw.
             root_path = entity.data.get("root_expression_path", "")
-            expr_h = entity_tree.get(root_path)
-            if expr_h is None:
+            audited = entity.data.get("root_expression")
+            if not isinstance(root_path, str) or not root_path or not isinstance(audited, bytes):
                 continue
-            expression = content_store.get(expr_h)
+            expression = content_store.get(audited)
             if expression is None or not is_compute_expression(expression):
                 continue
 
@@ -4522,12 +4877,24 @@ class _ComputeState:
                 has_content_store_access=True,
             )
 
-            tree_deps = walk_tree_lookups(expression, eval_ctx, root_path)
-            dep_entry = DepEntry(expression_uri=root_path, subgraph_path=uri)
-            for dep_path in tree_deps:
-                self.dependency_index.add(
-                    entity_tree.normalize_uri(dep_path), dep_entry,
-                )
+            self.register_subgraph(
+                entity_tree, root_path, uri,
+                walk_tree_lookups(expression, eval_ctx, root_path),
+            )
+
+    def register_subgraph(
+        self,
+        entity_tree: EntityTree,
+        root_path: str,
+        subgraph_path: str,
+        tree_deps: list[str],
+    ) -> None:
+        """§7.1 ``register_subgraph_dependencies``: every path the audited
+        graph reads, AND the root path itself (B-474 K1) — a rebinding of the
+        root is a trigger, and the re-evaluation it triggers freezes."""
+        dep_entry = DepEntry(expression_uri=root_path, subgraph_path=subgraph_path)
+        for dep_path in [root_path, *tree_deps]:
+            self.dependency_index.add(entity_tree.normalize_uri(dep_path), dep_entry)
 
 
 # ---------------------------------------------------------------------------
@@ -4857,6 +5224,7 @@ class ComputeExtension(Extension):
 
         self._state.emit_pathway = ctx.emit_pathway
         self._state.local_peer_id = ctx.peer_id
+        self._state.constraint_keys_for = ctx.constraint_keys_for
 
         self._hook = _ComputeHook(self._state)
         ctx.emit_pathway._add_internal_hook(self._hook, name="compute/reactive")
@@ -4945,6 +5313,17 @@ class ComputeExtension(Extension):
             # operation in the handler body still fails its own per-op
             # capability check against the empty authority below.
 
+            # ⛔ **core -J J1: run the expression `register` recorded `[MUST]`**
+            # (§6.1 entity-native dispatch, between the grant check and the
+            # evaluation). This loaded whatever was bound at `expression_path`
+            # when the request arrived, so a party holding tree write there —
+            # and not `register` — had its code run under the handler's grant
+            # at the next dispatch: the door §6.8 item 1's grant refusal
+            # guards, reopened one write later. Refused without evaluating.
+            pinned = _pinned_entity_native_body(ctx, expression_path)
+            if isinstance(pinned, dict):
+                return pinned
+
             # v3.19b N3: bind `params` as an entity value (Entity) so the
             # handler body navigates it by kind — `field(params,"x")` reads
             # `params.data.x` — and so capturing it into a closure tags it
@@ -4967,6 +5346,7 @@ class ComputeExtension(Extension):
                 scope_bindings=scope_bindings,
                 eval_capability=ctx.handler_grant,
                 handler_ctx=ctx,
+                expression_hash=pinned,
             )
 
         return entity_native_handler
@@ -4977,8 +5357,13 @@ class ComputeExtension(Extension):
         scope_bindings: dict[str, Any],
         eval_capability: dict[str, Any],
         handler_ctx: HandlerContext,
+        expression_hash: bytes | None = None,
     ) -> dict[str, Any]:
         """V7 §6.6 entity-native handler dispatch.
+
+        ``expression_hash`` is the body the dispatch wrapper pinned (core
+        ``-J`` J1: the one ``register`` recorded); when given it is evaluated,
+        and the path is not read again.
 
         Evaluate the compute expression at `expression_path` with:
           - ctx.capability = `eval_capability` (the handler grant ceiling)
@@ -4994,7 +5379,7 @@ class ComputeExtension(Extension):
           - any other value → {status: 200, result: <value>}
         """
         ep = handler_ctx.emit_pathway
-        h = ep.entity_tree.get(expression_path)
+        h = expression_hash if expression_hash is not None else ep.entity_tree.get(expression_path)
         if h is None:
             return _entity_native_error(
                 404, ERR_NOT_FOUND, f"No expression at path: {expression_path}",
@@ -5040,6 +5425,8 @@ class ComputeExtension(Extension):
             has_content_store_access=has_cs_access,
             included=_included_entities(handler_ctx),  # §4.2 tier 1
             subgraph_root=expression_path,
+            serve_bound=_serve_bound_of(handler_ctx),  # §4.1: the entity-native handler's own
+            constraint_keys_for=handler_ctx.constraint_keys_for,
             _execute_fn=dispatch_fn,
         )
 

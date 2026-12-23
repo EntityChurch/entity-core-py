@@ -38,9 +38,28 @@ class DelegationCaveats:
     no_delegation: bool | None = None
     max_delegation_depth: int | None = None
     max_delegation_ttl: int | None = None
+    #: The container **as received**, when anything in it is not understood:
+    #: a value that is not a map, an unknown key, or a defined caveat not of
+    #: its declared type (§5.7). Core ``-K`` K1: such a container is decoded,
+    #: never refused at decode — a carrier is not denied for its own caveats
+    #: — and it forbids delegation from its carrier. ``None`` when every key
+    #: was read.
+    unread: Any = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary (V4 flat struct format)."""
+        """Convert to dictionary (V4 flat struct format).
+
+        ⛔ **Refuses when something was not read** (``-K`` K1, as go builds
+        it): the typed fields hold only what was understood, so encoding them
+        would drop the rest and the re-encoded link would be wider than the
+        one its delegator signed.
+        """
+        if self.unread is not None:
+            raise ValueError(
+                "delegation_caveats carries a value this verifier did not "
+                "read; refusing to re-encode it, which would drop the value "
+                "and widen the link (-K K1, §2.10)"
+            )
         result: dict[str, Any] = {}
         if self.no_delegation is not None:
             result["no_delegation"] = self.no_delegation
@@ -51,22 +70,45 @@ class DelegationCaveats:
         return result
 
     def is_empty(self) -> bool:
-        """Check if all fields are None."""
+        """Check if all fields are None (and nothing is unread)."""
         return (
-            self.no_delegation is None
+            self.unread is None
+            and self.no_delegation is None
             and self.max_delegation_depth is None
             and self.max_delegation_ttl is None
         )
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any] | None) -> DelegationCaveats | None:
-        """Create DelegationCaveats from dictionary."""
+    def from_dict(cls, d: Any) -> DelegationCaveats | None:
+        """Decode a received container **tolerantly** (core ``-K`` K1).
+
+        A container that is not a map, or carries an unknown key or a defined
+        caveat not of its declared type, decodes: its readable caveats are
+        kept and the raw value is kept in :attr:`unread`. ⛔ A non-map raised
+        here, and ``{no_delegation: 1}`` was stored as ``1`` and read as
+        delegable — go's two traps, which made the carrier undecodable.
+        """
         if d is None:
             return None
+        # Local import: `delegation` imports this module.
+        from entity_core.capability.delegation import unreadable_caveat_container
+
+        if not isinstance(d, dict):
+            return cls(unread=d)
+        unread = d if unreadable_caveat_container({"delegation_caveats": d}) else None
+
+        def typed(key: str, test: Any) -> Any:
+            v = d.get(key)
+            return v if v is not None and test(v) else None
+
+        def is_uint(v: Any) -> bool:
+            return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
         return cls(
-            no_delegation=d.get("no_delegation"),
-            max_delegation_depth=d.get("max_delegation_depth"),
-            max_delegation_ttl=d.get("max_delegation_ttl"),
+            no_delegation=typed("no_delegation", lambda v: isinstance(v, bool)),
+            max_delegation_depth=typed("max_delegation_depth", is_uint),
+            max_delegation_ttl=typed("max_delegation_ttl", is_uint),
+            unread=unread,
         )
 
 
@@ -544,6 +586,10 @@ class CapabilityToken:
         if not self.delegation_caveats:
             return False
         if caveat_name == "no_delegation":
+            # A container not understood forbids delegation from its carrier
+            # (-K K1): reading it as permission is the one reading that widens.
+            if self.delegation_caveats.unread is not None:
+                return True
             return self.delegation_caveats.no_delegation is True
         elif caveat_name == "max_delegation_depth":
             return self.delegation_caveats.max_delegation_depth is not None

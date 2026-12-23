@@ -38,16 +38,71 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4.10**, which folds the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6),
-**`-G`** (1 to 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the
-authority it runs under* (`EXTENSION-COMPUTE` 3.40); this peer built each of them before the fold, and the folded text
-moved nothing here. Also built, ahead of their fold: **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no
-change here; E1 and its Amendment 1 are withdrawn; E8's vector set has not been published yet), **`-A`** DRAFT 1's R4
-and R8, **`POST-0.8.3.38-D`** D1–D3, the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read, and
-**post-0.8.4 `-I`** DRAFT 1 with `EXTENSION-NETWORK`'s *a dispatch marked `open_connection_only` takes rung one and
-never dials* DRAFT 1. Wire identifier `entity-core/1.0`._
+_Protocol: Entity Core Protocol **0.8.4.12** and `EXTENSION-NETWORK` **1.25**. 0.8.4.10 folded the post-0.8.4 core
+proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction
+*a reactive re-evaluation verifies the authority it runs under*; 0.8.4.11 folded **`-E`** E2 to E8, **`-A`** R1 to R4,
+R6, R8 and R9, and **`POST-0.8.3.38-D`** D1 to D4; 0.8.4.12 folded **post-0.8.4 `-I`** with `EXTENSION-NETWORK`'s *a
+dispatch marked `open_connection_only` takes rung one and never dials*. This peer built each before its fold. Also
+built, ahead of their fold: core **`-J`** DRAFT 1 (*an entity-native handler runs the expression `register`
+recorded*), core **`-K`** DRAFT 1 (*a caveat binds delegation from its carrier, the chain step runs its passes in one
+order*), the `EXTENSION-COMPUTE` drafts *code that arrives as data runs with no authority* and *the content-store
+allowance is `true`, and `install` admits what it allows*, the `EXTENSION-TREE` draft *a trie key is routed by its own
+bytes*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read. Wire identifier
+`entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
+
+- **Compute code that arrives as data runs with no authority.** Three things change for an expression:
+  - **A compute installation runs the expression it audited.** A reactive re-evaluation, and the rebuild of the
+    dependency index at start-up, run the root expression recorded at `install`, not whatever is bound at the root path
+    now. Rebinding the root path writes `root_expression_changed` at the result path and freezes the installation; to
+    change what runs, install again.
+  - **An expression read through `compute/lookup/tree` runs with no authority, in an empty scope.** It can compute
+    a value from what it is given, but every write, handler dispatch or further tree read in it is refused, and so is
+    any closure it builds. Code read this way had run under the reader's capability and scope.
+  - **A closure's body runs with authority only if this evaluation built it with authority, or reached it by its
+    hash.** A recursive function that found itself through a tree path now fails (`not_found` or
+    `permission_denied`); recurse by self-application instead, passing the function as its own first argument.
+- **An entity-native handler runs only the expression `register` recorded.** `register` now stores, on the handler's
+  `system/handler` entity, the hash of the expression bound at its `expression_path`. A dispatch finding another
+  expression there is refused `403 permission_denied` and nothing runs; to change a handler's body, `register` it
+  again. Nothing bound there is still `501 unsupported_operation`, and that answer now comes after the dispatch's
+  permission and handler-grant checks: a handler whose grant fails is `403 permission_denied` even with no body.
+- **A trie key is routed by its own bytes.** Keys were Unicode-normalized (NFC) before routing, so a key holding a
+  decomposed character produced a different root from other implementations. A tree holding such a key has a new
+  root; trees of NFC keys, which includes every ASCII key, are unchanged.
+- **A send that fails under a request answers `503 connection_broken`**, or `503 recv_timeout` when the request's
+  deadline passed, whether or not the dispatch was marked `open_connection_only`, and the request is not sent again.
+  An unmarked send answered `502 bad_gateway`; a marked one answered `503 no_open_connection`, or was sent a second
+  time over a session the target had opened, so a request the target may already have run could run twice. Resend
+  only as a new request. A peer that cannot be reached at all is still `502 bad_gateway`.
+- **A grant entry carrying a `constraints` key its handler does not declare authorizes nothing anywhere**, as the
+  dispatcher already treated it. The checks a handler makes on its caller's behalf (`HandlerContext`'s tree reads
+  and its serve-bound ceiling), `system/capability:revoke` and `:configure`, revision history reads, the registry's
+  resolver configuration and decisions, subscription re-arming, local-files admission, content-store admission, the
+  serving surface's scope check, and compute's tree reads and writes, `compute/apply` and `install` each read such an
+  entry as unconstrained. A grant that relied on one must drop the key or use a handler that declares it.
+- **An unknown, unreadable or mistyped key in a capability's `delegation_caveats` refuses only links delegated from
+  it** (`403 capability_denied`), not the capability itself, which is now admitted for its own grants. A
+  `DelegationCaveats` holding a value this implementation could not read refuses to re-encode (`to_dict` raises)
+  rather than drop it.
+- **A capability chain is judged in one order**: structure (type, multi-granter rules, unmatchable patterns) over
+  every link, then the address formats of every link, then the root's trust, then each link from the leaf. A chain
+  with faults in two of these now gets the earlier one's code: for example `403 capability_denied` for a structural
+  fault where an unsupported address format answered `400`, and the root's `403` where an unresolvable grantee
+  further down answered `401`.
+- **A `peers` value in a grant that does not decode as a peer id is `400 invalid_request`** at `request` and
+  `delegate`; `400 unsupported_key_type` is kept for one that decodes to a key type this implementation does not
+  support.
+- **A registry `revoke-request` or `renew-request`, and a `system/signature:keep`, are this peer's own act only when
+  the dispatch says so**, not when the request's author is this peer's identity. An in-process sub-dispatch, or a
+  request this peer's own key signed under a capability, now needs the registrant's proof, or takes the caller's road
+  for `keep`.
+- **Three published types match the protocol's definitions exactly.** `system/handler/manifest` has no `extends` and
+  an optional `pattern`; `system/protocol/connect/session-proof` requires `channel` and `declarations`;
+  `system/protocol/error` has only `code` and `message` (fields an extension adds to an error are still sent where
+  that extension says). The core handlers' manifests no longer name an output type for tree `put`, handler
+  `unregister`, or capability `revoke` and `configure`.
 
 - **A newly minted handshake token no longer revokes the earlier one.** A token delivered at `authenticate`, at
   `system/protocol/connect:renew`, or with the grant this peer sends when it dials stays valid until it expires or is
@@ -127,6 +182,15 @@ never dials* DRAFT 1. Wire identifier `entity-core/1.0`._
 
 ### Fixed
 
+- **`compute/lookup/tree` checks the handler's serve bound** as well as the reader's capability, on every road an
+  expression runs (explicit `eval`, entity-native dispatch, reactive re-evaluation).
+- **`install` admits a hash lookup with no path hint when its authorizing grant entry carries
+  `content_store_access: true`**, which every re-evaluation of it then reads. It was refused at `install`.
+- **A frame cut off by the transport ending is answered `400 invalid_request`** before the session closes. It was
+  closed with no answer, as a frame cut by a received `CLOSE` correctly still is.
+- **A `system/network:maintain-peer` marked `open_connection_only` with no open session changes nothing**, including
+  the transport address it names, which it wrote before refusing. With a session open it is the ordinary call.
+
 - **`allowances.content_store_access` is carried only by the value `true`.** A grant entry whose value was merely
   truthy (`1`, `"yes"`, a non-empty list) let a compute evaluation resolve any hash in the content store. An allowance
   widens access, so anything other than `true` now carries nothing; a grant that relied on another value must say
@@ -137,6 +201,14 @@ never dials* DRAFT 1. Wire identifier `entity-core/1.0`._
   already did. An entry configured under a delegated token whose parent had expired kept granting.
 
 ### Added
+
+- `entity_core.handlers.context.constraint_keys_declared(ctx, handler_pattern)`, the `constraints` keys a handler
+  declares as a context resolves them (the empty set when it cannot), and `ExtensionContext.constraint_keys_for`, the
+  resolver an extension receives.
+- `entity_core.types.registry.bound_expression` and `recorded_expression`: the expression hash bound at a path, and the
+  one `register` recorded for a handler.
+- `system/handler` carries `expression` (see above). It is stored, and not yet part of the published
+  `system/type/system/handler` definition.
 
 - **A dispatch that may not open a connection** (post-0.8.4 `-I`; `EXTENSION-NETWORK` §10.4). A dispatch marked
   `open_connection_only` reaches a remote peer only over a session that is already open, in either direction —

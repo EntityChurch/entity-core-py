@@ -76,6 +76,42 @@ def _walk(cap: dict[str, Any], included: list[dict[str, Any]], local_peer_id: st
 
 
 def test_a_link_granter_under_an_unverifiable_key_type_is_400() -> None:
+    """⚠ **The unverifiable granter is a LINK under a trusted root**, not the
+    root. This row used a root granted by that identity, with no local peer,
+    and so measured the signature step ahead of the root's trust. Core `-K`
+    K2 runs the root's trust (§5.5 pass 3) before the per-link loop, so that
+    input now answers the root's `403`: a root this peer did not grant is
+    refused before any link's signature is read."""
+    local = Keypair.generate()
+    local_ident = create_identity_entity(local).to_dict(include_hash=True)
+    lh = local_ident["content_hash"]
+    identity = _unverifiable_identity()
+    ih = identity["content_hash"]
+    root = _root(lh, ih)
+    root_sig = create_signature_entity(
+        local, target_hash=root["content_hash"], signer_identity_hash=lh,
+    ).to_dict(include_hash=True)
+    leaf = _wire(CapabilityToken(
+        grants=[Grant.create(handlers=["*"], resources=["*"], operations=["*"])],
+        granter=ih,
+        grantee=ih,
+        parent=root["content_hash"],
+        created_at=NOW,
+    ).to_entity())
+    sig = Entity(
+        type="system/signature",
+        data={"target": leaf["content_hash"], "signer": ih, "signature": os.urandom(64)},
+    ).to_dict(include_hash=True)
+    result = _walk(
+        leaf, [local_ident, identity, root, root_sig, leaf, sig], local.peer_id,
+    )
+    assert not result.valid
+    assert result.error_code == "unsupported_key_type", result.error
+
+
+def test_a_root_granted_by_an_unverifiable_key_type_is_the_roots_403() -> None:
+    """The input the row above used to be: the root's trust answers first
+    (`-K` K2), `403 capability_denied`, no subcode."""
     identity = _unverifiable_identity()
     ih = identity["content_hash"]
     cap = _root(ih, ih)
@@ -85,7 +121,7 @@ def test_a_link_granter_under_an_unverifiable_key_type_is_400() -> None:
     ).to_dict(include_hash=True)
     result = _walk(cap, [identity, cap, sig], "")
     assert not result.valid
-    assert result.error_code == "unsupported_key_type", result.error
+    assert result.error_code is None, (result.error_code, result.error)
 
 
 def test_a_link_signature_that_does_not_verify_is_the_unannotated_deny() -> None:

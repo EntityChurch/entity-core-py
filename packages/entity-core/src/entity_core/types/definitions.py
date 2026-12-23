@@ -690,9 +690,15 @@ def type_system_protocol_envelope() -> Entity:
 
 
 def type_system_protocol_error() -> Entity:
-    """Protocol error entity - used in EXECUTE_RESPONSE result for errors.
+    """§3.3 `system/protocol/error`, the block and nothing else (§9.5).
 
-    Per TYPE-SYSTEM spec §9.6.
+    ⛔ **Extensions' fields on an error are not this type's.** This published
+    five more, optional, that other documents put on an error:
+    `rejected_marker` (EXTENSION-CONTINUATION §3.10.4), `now` and `bound`
+    (S-5's `401 stale_request`), `missing_hash` and `declared_by`
+    (EXTENSION-TREE Appendix A's `502 incomplete_walk`). They are still
+    emitted where their documents say so. go's exact floor census FAILs any
+    difference from the block (`tests/unit/test_floor_types_are_their_blocks_9_5.py`).
     """
     return Entity(
         type="system/type",
@@ -701,41 +707,6 @@ def type_system_protocol_error() -> Entity:
             "fields": {
                 "code": {"type_ref": "primitive/string"},
                 "message": {"type_ref": "primitive/string", "optional": True},
-                # EXTENSION-CONTINUATION v1.18 §3.10.4 — receiver-side
-                # rejected-marker hash mirrored into the 403 response so the
-                # sender can bind a paired lost-marker. Additive optional.
-                "rejected_marker": {"type_ref": "system/hash", "optional": True},
-                # S-5 (rev 6 #1, our §2.1): the two values a `401
-                # stale_request` carries, both in **milliseconds** since the
-                # Unix epoch / in milliseconds of lifetime.
-                #
-                # ⭐ **We asked for the field names and the unit, and that is
-                # the whole item.** Revision 5 said the refusal *"carries the
-                # receiver's `now`"* and *"carries that bound"* and named no
-                # field and no unit — so a sender could not read either
-                # without guessing, and S-5's own *sender's offset* remedy
-                # (adjust my clock from an authenticated refusal's `now`) was
-                # unimplementable. Arch's rule: **every `stale_request`
-                # carries `now`; one refused for its lifetime also carries
-                # `bound`**, so a sender tells the two refusals apart by
-                # `bound`'s presence.
-                #
-                # ⚠ **The fields are declared here and emitted nowhere yet**,
-                # and that is honest rather than tidy: this seat has no
-                # request-freshness surface at all (S-5's `(author,
-                # request_id)` records are the session work, step 2). The
-                # type is the cohort's shared vocabulary and a type census
-                # compares definitions, so publishing it now is what lets
-                # another seat's `stale_request` be read here the day one
-                # arrives.
-                "now": {"type_ref": "primitive/uint", "optional": True},
-                "bound": {"type_ref": "primitive/uint", "optional": True},
-                # EXTENSION-TREE §3.8 R3 / Appendix A: `502 incomplete_walk`
-                # carries the declared node that did not resolve and the
-                # node that declared it — the cut point (go carries the same
-                # two, `types.ErrorData`).
-                "missing_hash": {"type_ref": "system/hash", "optional": True},
-                "declared_by": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -785,9 +756,10 @@ def type_system_protocol_connect_authenticate() -> Entity:
 def type_system_protocol_connect_session_proof() -> Entity:
     """§3.8 `system/protocol/connect/session-proof` — a §9.5 core-floor type.
 
-    `channel` (K-1) and `declarations` (K-2) are declared optional, matching
-    go. See :class:`ConnectSessionProof` for why that decision flipped and on
-    what measurement.
+    `channel` (K-1) and `declarations` (K-2) are required, as the block has
+    them. They were published optional while go had not built them (see
+    :class:`ConnectSessionProof`); this peer emits both, and §9.5 makes the
+    published entity the block.
     """
     return Entity(
         type="system/type",
@@ -797,8 +769,8 @@ def type_system_protocol_connect_session_proof() -> Entity:
                 "role": {"type_ref": "primitive/string"},
                 "peer_id": {"type_ref": "system/peer-id"},
                 "binding": {"type_ref": "primitive/bytes"},
-                "channel": {"type_ref": "primitive/string", "optional": True},
-                "declarations": {"type_ref": "system/hash", "optional": True},
+                "channel": {"type_ref": "primitive/string"},
+                "declarations": {"type_ref": "system/hash"},
             },
         },
     )
@@ -1649,24 +1621,21 @@ def type_system_handler() -> Entity:
 
 
 def type_system_handler_manifest() -> Entity:
-    """Type for handler registration input.
+    """§3.7 `system/handler/manifest`, the block (§9.5).
 
-    Per PROPOSAL-HANDLER-NORMALIZATION N1: extends `system/handler/interface`
-    with install-time fields (max_scope, internal_scope, expression_path).
-
-    The interface fields (pattern, name, operations) are republished here
-    as the manifest's own field list rather than relying on `extends`
-    alone — cross-impl validators (Go, Rust) expect the full effective
-    field shape on the type entity itself, with `extends` as additional
-    metadata about the parent relationship.
+    ⛔ **No `extends`, and `pattern` is optional** (*"Descriptive; the
+    install path is the resource's"*). This published `extends:
+    system/handler/interface` (PROPOSAL-HANDLER-NORMALIZATION N1) and a
+    required `pattern`; §9.5 keeps `extends` *"only where the block has it"*,
+    and go's exact floor census FAILs both differences. go published the same
+    `extends` and fixed it at `227ca862`.
     """
     return Entity(
         type="system/type",
         data={
             "name": "system/handler/manifest",
-            "extends": "system/handler/interface",
             "fields": {
-                "pattern": {"type_ref": "system/tree/path"},
+                "pattern": {"type_ref": "system/tree/path", "optional": True},
                 "name": {"type_ref": "primitive/string"},
                 "operations": {"map_of": {"type_ref": "system/handler/operation-spec"}},
                 "max_scope": {"array_of": {"type_ref": "system/capability/grant-entry"}, "optional": True},

@@ -1,6 +1,10 @@
 """`ecs` against the cohort's handshake vectors — the gate for §4.0's bytes.
 
-The vector file is `entity-core-go/core/session/testdata/nnhfs-vectors-go.json`,
+The vector file is the protocol corpus's
+`entity-core-protocol/specs/test-vectors/channel-bindings/ecs-session-vectors.json`
+(core 0.8.4.11, `-E` E8: byte-identical to the set go first published at
+`core/session/testdata/nnhfs-vectors-go.json`, and read from the corpus since
+go `-08-g` R-08g-2, so the rows no longer skip when go's tree is absent). It was
 built independently at go (stdlib `crypto/mlkem` for keygen-from-`d‖z`, the
 FIPS 203 §7.2 check and decapsulation; `circl` for the seeded encapsulation;
 `crypto/ecdh` X25519; `x/crypto/chacha20poly1305`) — and **matched field by
@@ -47,16 +51,17 @@ from entity_core.channel import ecs
 from entity_core.channel.noise import CipherState
 from entity_core.crypto import mlkem
 
-#: The sibling checkout, which `AGENTS.md` pins as a path because it is not
+#: The protocol corpus, which `AGENTS.md` pins as a path because it is not
 #: guessable. Read-only, always.
 _VECTORS = (
     pathlib.Path(__file__).resolve().parents[2].parent
-    / "entity-core-go" / "core" / "session" / "testdata"
-    / "nnhfs-vectors-go.json"
+    / "entity-core-protocol" / "specs" / "test-vectors"
+    / "channel-bindings" / "ecs-session-vectors.json"
 )
 
 
-#: The set `-E` E8 names, by its digest (go `-08-b` §3.1 item 2). The replay
+#: The set `-E` E8 names, by its digest (go `-08-b` §3.1 item 2; core 0.8.4.11
+#: ECS §7). The replay
 #: is of THAT set, not of whatever file sits at the path: a changed file fails
 #: here rather than replaying silently.
 _E8_SHA256 = "9039a18e24a9e549966259c2d77cefcb524b0782b0427bb8c3f8a20d028bf3a6"

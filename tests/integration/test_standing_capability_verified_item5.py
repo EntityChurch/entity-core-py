@@ -35,6 +35,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.sdk.dispatcher import ExecuteRequest, HandlerContextDispatcher
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.path import invariant_signature_path
+from tests.entity_native_helpers import register_bound_body
 
 _CEILING = {
     "grants": [{
@@ -135,6 +136,8 @@ def _build_apply(peer, cap: Entity) -> None:
     one = emit("app/native/one", Entity(type="compute/literal", data={"value": 1}))
     emit("app/native/expr",
          Entity(type="compute/arithmetic", data={"op": "add", "left": field_x, "right": one}))
+    # core -J J1: bound after `build()` registered the handler, so re-register.
+    register_bound_body(peer, "app/native")
 
     store = peer.emit_pathway.content_store
     x_lit = store.put(Entity(type="compute/literal", data={"value": 41}))

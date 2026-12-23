@@ -367,6 +367,33 @@ def _no_open_connection(uri: str) -> ExecuteResult:
     )
 
 
+def _send_failed(uri: str, cause: BaseException | None) -> ExecuteResult:
+    """A send that failed under a request: the transport's code (core §6.12).
+
+    ``recv_timeout`` when the request's deadline fired, else
+    ``connection_broken``: the transport closed under the request, so the
+    target may have admitted it and the outcome is unknown (§6.11(c)). Marked
+    or not, the code is the same, and nothing resends the request: a caller
+    resends only as a new request (core 0.8.4.12 §6.8, NETWORK 1.25 §10.4).
+
+    A ``RuntimeError`` is this peer refusing to send at all (no capability to
+    present), before any frame, and keeps §3.3's upstream default.
+    """
+    if isinstance(cause, TimeoutError):  # asyncio.TimeoutError since 3.11
+        return ExecuteResult(
+            status=503, code="recv_timeout",
+            error=f"no valid response from the peer named by {uri} before the deadline",
+        )
+    if isinstance(cause, RuntimeError):
+        return ExecuteResult(
+            status=502, code="bad_gateway", error=f"Remote execute failed: {cause}",
+        )
+    return ExecuteResult(
+        status=503, code="connection_broken",
+        error=f"the session to the peer named by {uri} closed under the request: {cause}",
+    )
+
+
 def _pre_establishment_refusal(
     request_id: str, *, uri: str = "", local_peer_id: str = "",
 ) -> ExecuteResponse:
@@ -577,6 +604,25 @@ async def _no_runnable_body(path, operation, params, ctx):  # noqa: ARG001
         "_no_runnable_body must never be dispatched — §6.1/0.8.3.6 requires "
         "501 at resolution-plus-permission, which _resolve_for_dispatch does"
     )
+
+
+def _no_runnable_body_denial(registered: Any) -> _DispatchDenied | None:
+    """§6.1 *No runnable body* — **501 `unsupported_operation`**, for a
+    resolved handler with no body (:func:`_no_runnable_body`), or ``None``.
+
+    Asked only AFTER ``check_permission`` (all four dimensions) and the
+    handler-grant validation: *"after `check_permission` and the handler-grant
+    validation (§6.5) — so a handler with neither a body nor a valid grant
+    answers `403 permission_denied`"* (§6.1; §5.2's order, *the handler's grant
+    → operation-existence*). Testing body-existence before permission would
+    also make the answer an oracle over which manifests have implementations.
+    """
+    if getattr(registered, "handler", None) is _no_runnable_body:
+        return _DispatchDenied(
+            501,
+            f"Handler {registered.pattern} has no runnable body (§6.1; 0.8.3.6)",
+        )
+    return None
 
 
 def _serve_bound_grants(registered: Any) -> list[dict[str, Any]] | None:
@@ -1540,6 +1586,7 @@ class Peer:
                     emit_pathway=peer.emit_pathway,
                     execute=extension_execute,
                     peer=peer,
+                    constraint_keys_for=peer._declared_constraint_keys,
                 )
                 ext_config.extension.initialize(ctx)
                 peer._extensions.append(ext_config.extension)
@@ -1706,7 +1753,12 @@ class Peer:
             if not grant_dicts:
                 grant_dicts = self._declared_grant_scope_from_tree(pattern)
 
-            if not grant_dicts:
+            # ⚠ B-2 as DRAFT 4 narrows it: *"An entity-native handler always
+            # receives its grant, empty or not"* — its grant is the only
+            # evidence its code came through `register` (§6.8 item 1), and
+            # dispatch refuses one without. Only a COMPILED own handler with an
+            # empty scope goes without.
+            if not grant_dicts and not self._handler_is_entity_native(pattern):
                 continue
 
             grant_entity, signature_entity, _ = build_signed_handler_grant(
@@ -3183,21 +3235,11 @@ class Peer:
                 logger.warning(
                     "Reentry execute to %s failed: %s", peer_id[:16], re,
                 )
-                # Y-1: **a `502` carries `bad_gateway`.** These three
-                # sites answered a bare status with a prose message and no
-                # code, so a caller keying on `code` saw `None` and could
-                # not tell an upstream failure from any other 502 — which
-                # is what Y-1's row exists for: *"this peer, acting for
-                # the caller, got no usable answer."*
-                #
-                # ⚠ `network_error` is **not a wire code** (go `-06-c`
-                # §1): an upstream failure answered on the wire is a
-                # `502`. The string here is the §3.3 default, not a
-                # synonym for the exception we caught.
-                return ExecuteResult(
-                    status=502, code="bad_gateway",
-                    error=f"Reentry execute failed: {re}",
-                )
+                # A send over the accepted session that failed under the
+                # request: the transport's code, as over a dialed one
+                # (core 0.8.4.12 §6.12). It was `502 bad_gateway` (Y-1),
+                # which §6.12's table now names more specifically.
+                return _send_failed(uri, re)
             return _remote_execute_result(response)
 
         async def via_pool(conn: Any) -> ExecuteResult | None:
@@ -3244,6 +3286,7 @@ class Peer:
         if open_connection_only:
             return await self._remote_execute_open_only(
                 uri, peer_id, reentry, via_pool, via_inbound,
+                lambda: transport_error,
             )
 
         # Resolve a dialable outbound connection. Pool first: a peer reachable
@@ -3274,7 +3317,10 @@ class Peer:
             logger.warning(
                 "Remote execute to %s failed (no route): %s", peer_id[:16], e,
             )
-            # Y-1: `502` default code — see the note at the reentry site.
+            # Y-1: **a `502` carries `bad_gateway`**: no route, so no frame
+            # was sent and this peer, acting for the caller, got no usable
+            # answer. A send that failed under a request is `_send_failed`'s.
+            # ⚠ `network_error` is **not a wire code** (go `-06-c` §1).
             return ExecuteResult(
                 status=502, code="bad_gateway",
                 error=f"Remote execute failed: {e}",
@@ -3283,11 +3329,7 @@ class Peer:
         result = await via_pool(conn)
         if result is not None:
             return result
-        # Y-1: `502` default code — see the note at the reentry site.
-        return ExecuteResult(
-            status=502, code="bad_gateway",
-            error=f"Remote execute failed: {transport_error}",
-        )
+        return _send_failed(uri, transport_error)
 
     async def _remote_execute_open_only(
         self,
@@ -3296,6 +3338,7 @@ class Peer:
         reentry: ReentryChannel | None,
         via_pool: Callable[[Any], Awaitable[ExecuteResult | None]],
         via_inbound: Callable[[ReentryChannel], Awaitable[ExecuteResult]],
+        transport_error_of: Callable[[], BaseException | None],
     ) -> ExecuteResult:
         """NETWORK §10 step 1a: a marked dispatch takes rung 1 or nothing.
 
@@ -3314,18 +3357,21 @@ class Peer:
 
         A transport error on rung 1's send is still the seam's demotion —
         ``via_pool`` has demoted and evicted before it returns ``None`` — and
-        the redispatch keeps the mark: it runs step 1a once more, which can
-        only find the accepted session or refuse. It never dials.
+        it answers the transport's code, ``connection_broken`` or
+        ``recv_timeout``, as an unmarked send does (core 0.8.4.12 §6.8,
+        NETWORK 1.25 §10.4; arch `-08-n` §2). ⛔ **There is no second pass
+        through step 1a.** This made one until 2026-12-08: it answered
+        ``503 no_open_connection``, whose *"no frame was sent"* is false once a
+        send failed, or it sent the request again over an accepted session, so
+        a request the target may have admitted ran twice. The caller's resend
+        is a new marked dispatch, which reaches step 1a and still dials nothing.
         """
         conn = self._remote_pool.open_connection(peer_id)
         if conn is not None:
             result = await via_pool(conn)
             if result is not None:
                 return result
-            logger.debug(
-                "[dispatch:open-only] the session to %s failed under the send "
-                "and was demoted; the redispatch keeps the mark", peer_id[:16],
-            )
+            return _send_failed(uri, transport_error_of())
         if reentry is None or peer_id != reentry.remote_peer_id:
             reentry = self._inbound_for_reentry(peer_id)
         if reentry is not None and peer_id == reentry.remote_peer_id:
@@ -7586,18 +7632,14 @@ class Peer:
                     if target_peer != self.peer_id else ""
                 ),
             )
-        # §6.1 / §3.3's 501 row (0.8.3.6), ordered AFTER the permission check
-        # (0.8.2.30, 0.8.3.13): *"a resolved handler with no runnable body →
-        # 501 unsupported_operation"*, and *"501 is reachable only after
-        # `check_permission` passes"* — testing body-existence first would
-        # make the response an oracle over which of this peer's manifests have
-        # implementations, for any caller holding any grant on the path.
-        if registered.handler is _no_runnable_body:
-            return _DispatchDenied(
-                501,
-                f"Handler {registered.pattern} has no runnable body "
-                f"(§6.1; 0.8.3.6)",
-            )
+        # ⚠ §6.1's *No runnable body* `501` is NOT answered here. It is
+        # operation-existence, which §5.2's order puts after ALL of
+        # `check_permission` (the resource dimension included) and after the
+        # handler's grant — so each dispatch site asks
+        # `_no_runnable_body_denial` once `_authorize_handler_grant` has passed.
+        # It was answered here, ahead of both, and a handler with neither a
+        # body nor a valid grant answered `501` where the text says `403
+        # permission_denied` (arch `-08-r` §3).
         return registered
 
     def _authorize_outbound_sub_dispatch(
@@ -9476,15 +9518,6 @@ class Peer:
                 response = ExecuteResponse.handler_not_found(
                     request_id=request_id, message=resolved.message,
                 )
-            elif resolved.status == 501:
-                # §6.1 (0.8.3.6) — resolved, authorized, nothing to run.
-                logger.debug(
-                    "[dispatch] -> response status=501 "
-                    "code=unsupported_operation"
-                )
-                response = ExecuteResponse.unsupported_operation(
-                    request_id=request_id, message=resolved.message,
-                )
             else:
                 logger.warning(
                     "[dispatch] handler scope denied: op=%s path=%s", operation, path
@@ -9814,6 +9847,19 @@ class Peer:
             )
             return
         handler_grant, handler_grant_hash = authorized
+
+        # §6.1 *No runnable body* / §5.2's order: operation-existence follows
+        # the handler's grant — see `_no_runnable_body_denial`.
+        no_body = _no_runnable_body_denial(resolved)
+        if no_body is not None:
+            logger.debug("[dispatch] -> response status=501 code=unsupported_operation")
+            response = ExecuteResponse.unsupported_operation(
+                request_id=request_id, message=no_body.message,
+            )
+            await self._send_locked(writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
+            )
+            return
 
         # Step 3: Dispatch to handler (handler does path-level checks)
         # Extract chain_id/parent_chain_id from bounds for tracing
@@ -10979,6 +11025,14 @@ class Peer:
                 code="permission_denied",
             )
         target_handler_grant, target_handler_grant_hash = authorized
+
+        # §6.1 *No runnable body*, after the handler's grant (the wire's twin).
+        no_body = _no_runnable_body_denial(resolved)
+        if no_body is not None:
+            return ExecuteResult(
+                status=no_body.status, error=no_body.message,
+                code="unsupported_operation",
+            )
 
         # Check and decrement bounds
         if bounds is not None:

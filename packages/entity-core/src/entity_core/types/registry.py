@@ -136,6 +136,37 @@ def _normalize_pattern(pattern: str) -> str:
     return pattern.rstrip("/*") if pattern.endswith("/*") else pattern
 
 
+def bound_expression(entity_tree: EntityTree, expression_path: object) -> bytes | None:
+    """The hash bound at an entity-native handler's ``expression_path`` now,
+    or ``None`` when it names nothing (core ``-J`` J1).
+
+    ``register`` records it as the stored ``system/handler``'s ``expression``
+    (§6.2 write 2), and dispatch runs only that expression (§6.1). The hash
+    is READ here, by the registering peer — never taken from the request.
+    """
+    if not isinstance(expression_path, str) or not expression_path:
+        return None
+    h = entity_tree.get(entity_tree.normalize_uri(expression_path))
+    return bytes(h) if h else None
+
+
+def recorded_expression(
+    content_store: ContentStore, entity_tree: EntityTree, handler_pattern: str,
+) -> bytes | None:
+    """The ``expression`` ``register`` recorded on the stored
+    ``system/handler`` at ``handler_pattern`` (core ``-J`` J1), or ``None``
+    when none was recorded — or there is no such handler entity, which
+    records nothing either."""
+    h = entity_tree.get(entity_tree.normalize_uri(_normalize_pattern(handler_pattern)))
+    if not h:
+        return None
+    entity = content_store.get(h)
+    if entity is None or entity.type != "system/handler" or not isinstance(entity.data, dict):
+        return None
+    recorded = entity.data.get("expression")
+    return bytes(recorded) if isinstance(recorded, (bytes, bytearray)) and recorded else None
+
+
 def register_handlers(
     emit_pathway: EmitPathway,
     manifests: list[Entity],
@@ -172,6 +203,16 @@ def register_handlers(
             handler_data["internal_scope"] = manifest.data["internal_scope"]
         if manifest.data.get("expression_path") is not None:
             handler_data["expression_path"] = manifest.data["expression_path"]
+            # core -J J1: this seeding is the handler's `register`; it records
+            # what is bound at `expression_path` now, and dispatch runs only
+            # that (§6.1). Absent when nothing is bound. NOT in the published
+            # `system/type/system/handler` definition until -J folds: the
+            # oracle's floor census fails any difference from §9.5's block.
+            recorded = bound_expression(
+                emit_pathway.entity_tree, manifest.data["expression_path"],
+            )
+            if recorded is not None:
+                handler_data["expression"] = recorded
         # ⭐ **S-13: carry `constraint_keys` through, or every built-in
         # handler declares none.**
         #

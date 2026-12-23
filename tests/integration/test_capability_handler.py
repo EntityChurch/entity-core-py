@@ -937,3 +937,47 @@ async def test_revoke_with_no_caller_capability_is_refused(peer) -> None:
     assert result["result"]["data"]["code"] == "capability_denied"
     marker_uri = peer.entity_tree.normalize_uri(f"{REVOCATIONS_ROOT}/{token_hash.hex()}")
     assert peer.entity_tree.get(marker_uri) is None
+
+
+# ---------------------------------------------------------------------------
+# arch -08-r §3: a `peers` value that does not decode as a peer-id, at mint
+# ---------------------------------------------------------------------------
+
+
+def _sha256_form_of_an_ed25519_key() -> str:
+    """Decodes as a peer-id (§7.4), in a form §1.5 does not admit."""
+    import base58
+
+    from entity_core.crypto.identity import encode_peer_id_varint
+
+    return base58.b58encode(
+        encode_peer_id_varint(0x01) + encode_peer_id_varint(0x01) + b"\xab" * 32,
+    ).decode("ascii")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value,code", [
+    ("0OIl-not-base58", "invalid_request"),
+    ("", "invalid_request"),
+    ("peer123", "invalid_request"),  # Base58, and a truncated varint
+    # Control: decodes as a peer-id, in a form §1.5 does not admit.
+    (_sha256_form_of_an_ed25519_key(), "unsupported_key_type"),
+])
+async def test_request_refuses_an_undecodable_peers_value_as_invalid_request(
+    peer, value, code,
+) -> None:
+    """§3.6 rule 1: ``unsupported_key_type`` only for a value that DECODES
+    in a form §1.5 does not admit; one that does not decode is any other
+    defect, ``400 invalid_request``. py answered the first for both."""
+    ctx = _ctx(peer)
+    result = await capability_handler(
+        CAPABILITY_HANDLER_PATTERN, "request",
+        {"data": {"grants": [{
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": ["app/*"]},
+            "operations": {"include": ["get"]},
+            "peers": {"include": [value]},
+        }]}}, ctx,
+    )
+    assert result["status"] == 400, result
+    assert result["result"]["data"]["code"] == code, result

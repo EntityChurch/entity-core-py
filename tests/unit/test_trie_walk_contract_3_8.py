@@ -315,12 +315,18 @@ class TestTheOperationsAnswer502:
         ), "nothing is bound from a walk that did not complete"
 
 
-def test_the_error_type_declares_the_cut_point():
+def test_the_cut_point_is_carried_not_declared_on_the_core_error_type():
+    """R3 is what the `502` carries (the rows above); the type is §3.3's block.
+
+    This asserted `missing_hash` and `declared_by` on the published
+    `system/protocol/error`. §9.5 makes a core block its published entity, and
+    go's exact floor census FAILs the two extra fields
+    (`test_floor_types_are_their_blocks_9_5.py`).
+    """
     from entity_core.types.definitions import type_system_protocol_error
 
     fields = type_system_protocol_error().data["fields"]
-    assert fields["missing_hash"] == {"type_ref": "system/hash", "optional": True}
-    assert fields["declared_by"] == {"type_ref": "system/hash", "optional": True}
+    assert set(fields) == {"code", "message"}
 
 
 # --------------------------------------------------------------------------

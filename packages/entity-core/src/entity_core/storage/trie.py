@@ -19,9 +19,10 @@ and each ``Entry`` is discriminated by its CBOR major type at decode:
   sorted lex by key.
 - CBOR bytes  → ``Link`` 33-byte ``system/hash`` of a sub-node entity.
 
-Routing uses 5-bit slices of
-``SHA-256(UTF-8-bytes(canonical_normalize(relative_key)))``, MSB-first per
-byte. The first 5 bits select the level-0 position; bits 5-9 (spanning bytes
+Routing uses 5-bit slices of ``SHA-256(UTF-8-bytes(relative_key))``, the key
+exactly as bound: no normalization, no case-folding (arch
+``PROPOSAL-A-TRIE-KEY-IS-ROUTED-BY-ITS-OWN-BYTES-AND-NO-PEER-NORMALIZES-IT``),
+MSB-first per byte. The first 5 bits select the level-0 position; bits 5-9 (spanning bytes
 0 and 1) select level-1; etc.
 
 Parameters are pinned in spec (MUST NOT be exposed per-tree)::
@@ -50,7 +51,6 @@ divergence surfaces at construction, not at fuzzer-touch time.
 from __future__ import annotations
 
 import hashlib
-import unicodedata
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
@@ -142,28 +142,21 @@ def join_path(prefix: str, suffix: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Canonical normalization for routing
+# Routing
 # ---------------------------------------------------------------------------
 
 
-def canonical_normalize(relative_key: str) -> str:
-    """Canonicalize a relative_key prior to hashing for routing (§3.1, §5.4).
-
-    The SHA-256 input for trie routing is
-    ``UTF-8-bytes(canonical_normalize(relative_key))``. Two impls using
-    different normalization would produce different positions and silently
-    divergent root hashes — pin this to NFC per core protocol §5.4.
-    """
-    return unicodedata.normalize("NFC", relative_key)
-
-
 def hash_bytes_of(relative_key: str) -> bytes:
-    """Return ``SHA-256(UTF-8(canonical_normalize(relative_key)))``.
+    """Return ``SHA-256(UTF-8-bytes(relative_key))``, the key as bound.
 
     The 32-byte routing hash whose 5-bit slices drive HAMT descent (§3.1,
-    §3.4.2).
+    §3.4.2). No implementation rewrites a key before routing, storing or
+    comparing it: a convention that wants one spelling per name rewrites the
+    name before it binds, at its own prefix. This applied NFC until
+    2026-12-08 and gave a key holding a decomposed character a different root
+    from go's and rust's (`tests/unit/test_trie_key_raw_bytes.py`).
     """
-    return hashlib.sha256(canonical_normalize(relative_key).encode("utf-8")).digest()
+    return hashlib.sha256(relative_key.encode("utf-8")).digest()
 
 
 def position_at_level(routing_hash: bytes, level: int) -> int:
@@ -399,7 +392,7 @@ def trie_put(
 ) -> Hash:
     """Insert or replace ``relative_key → value_hash`` in the trie (§3.4.2).
 
-    Walks 5-bit slices of ``SHA-256(canonical_normalize(relative_key))``
+    Walks 5-bit slices of ``SHA-256(UTF-8-bytes(relative_key))``
     descending into sub-nodes on bucket-overflow per §3.4.2. The result is
     hash-equivalent to ``build_trie`` over the updated binding set.
     """

@@ -220,12 +220,24 @@ def _peers_form_defect(grant: dict[str, Any]) -> str | None:
 
     Narrower than *"`peers` is unreadable"* on purpose: a `peers` that is not a
     map, or whose `include` is not an array, is a **shape** defect and takes
-    `invalid_request`. Only a *value* that fails the peer-id test is the
-    key-type fact §3.6 item 1 singles out for `unsupported_key_type`.
+    `invalid_request`. Only a *value* that **decodes** as a peer-id in a form
+    §1.5 does not admit is the key-type fact §3.6 rule 1 singles out for
+    `unsupported_key_type`.
+
+    ⛔ **A value that does not decode at all is not that fact** (arch `-08-r`
+    §3): not Base58, a truncated varint, an empty digest, not a string. §1.2
+    keeps `invalid_request` for *"a `peer_id` that does not decode"*, and
+    rule 1 gives it *"any other defect"*'s code. This answered
+    `unsupported_key_type` for it, pointing the granter at its key type when
+    what it sent named no key at all. So one undecodable value anywhere in
+    `peers` returns ``None`` here, and the grant takes `invalid_request`.
     """
+    from entity_core.crypto.identity import decode_peer_id
+
     peers_scope = grant.get("peers")
     if not isinstance(peers_scope, dict):
         return None
+    found: str | None = None
     for position in ("include", "exclude"):
         entry = peers_scope.get(position)
         if not isinstance(entry, list):
@@ -235,8 +247,15 @@ def _peers_form_defect(grant: dict[str, Any]) -> str | None:
                 continue
             if isinstance(value, str) and is_canonical_peer_id(value):
                 continue
-            return f"`peers.{position}` value {value!r}"
-    return None
+            if not isinstance(value, str):
+                return None
+            try:
+                decode_peer_id(value)
+            except Exception:  # noqa: BLE001 — every decode failure is the same verdict
+                return None
+            if found is None:
+                found = f"`peers.{position}` value {value!r}"
+    return found
 
 
 def _reject_unreadable_grants(grants: Any, operation: str) -> dict[str, Any] | None:
@@ -1039,6 +1058,19 @@ async def _handle_delegate(
 # revoke (universal entry point)
 # ---------------------------------------------------------------------------
 
+def _capability_constraint_keys(ctx: HandlerContext) -> frozenset[str]:
+    """The `constraint_keys` `system/capability` declares, for §5.6's skip.
+
+    Resolved through the dispatch's ``constraint_keys_for``, as every other
+    handler-side reader of a grant entry resolves them. A context that
+    cannot resolve them (one built by hand, in process) gets the empty set:
+    the skip fails closed, because the alternative — ``None``, *do not skip*
+    — is the fail-open this exists to close.
+    """
+    resolve = getattr(ctx, "constraint_keys_for", None)
+    return resolve(CAPABILITY_HANDLER_PATTERN) if resolve is not None else frozenset()
+
+
 async def _handle_revoke(
     params: dict[str, Any], ctx: HandlerContext,
 ) -> dict[str, Any]:
@@ -1108,6 +1140,11 @@ async def _handle_revoke(
         local_peer_id=ctx.local_peer_id,
         handler_pattern=CAPABILITY_HANDLER_PATTERN,
         granter_peer_id=ctx.caller_capability_granter_peer_id,
+        # §5.6 `[MUST]`: *"the skip is in every function that decides from a
+        # grant entry for a handler"*. ⛔ Omitted, `None` read every entry,
+        # so one carrying a constraint `system/capability` does not declare
+        # covered the marker and the revoke answered 200 (arch -08-r §3).
+        declared_constraint_keys=_capability_constraint_keys(ctx),
     ):
         return _error(
             403, "capability_denied",
@@ -1350,6 +1387,8 @@ async def _handle_configure(
             local_peer_id=ctx.local_peer_id,
             handler_pattern=CAPABILITY_HANDLER_PATTERN,
             granter_peer_id=ctx.caller_capability_granter_peer_id,
+            # §5.6's skip, as at `revoke` — the same omission.
+            declared_constraint_keys=_capability_constraint_keys(ctx),
         ):
             return _error(
                 403, "capability_denied",

@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-08 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.10, and post-0.8.4 `-I` ahead of its fold_
+_Updated: 2026-12-08 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.12 and `EXTENSION-NETWORK` 1.25, with core `-J` and `-K` and two `EXTENSION-COMPUTE` drafts ahead of their fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-08 at `7111 passed, 81 skipped in 218.99s`, exit 0.** The
+measured 2026-12-08 at `7283 passed, 81 skipped in 213.00s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,33 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A dispatch that may not open a connection, and Entity Core Protocol 0.8.4.10 (2026-12-08, latest)
+## Code that arrives as data runs with no authority, a handler runs the body it registered, and Entity Core Protocol 0.8.4.12 (2026-12-08, latest)
+
+The batch that closes the post-0.8.4 round: Entity Core Protocol 0.8.4.11 and 0.8.4.12 with `EXTENSION-NETWORK` 1.25,
+and five drafts built ahead of their fold. Each change is listed with what a caller must do in `CHANGELOG.md` under
+`[Unreleased]`.
+
+- **Compute code that arrives as data runs with no authority.** An installation re-evaluates the expression it
+  audited at `install`, and freezes with `root_expression_changed` if its root is rebound. An expression read through
+  `compute/lookup/tree` runs in an empty scope with no authority, and a closure's body runs with authority only if
+  the evaluation built it or reached it by hash. Recursion through a tree path stops working; recurse by
+  self-application.
+- **An entity-native handler runs only the expression `register` recorded.** Rebinding its `expression_path` makes
+  the next dispatch `403 permission_denied`; registering again changes the body.
+- **A capability's unreadable delegation caveat restricts only delegation from it**, and a chain is judged in one
+  order, so a chain with two faults gets the earlier one's code.
+- **A grant entry carrying a constraint its handler does not declare authorizes nothing at any check made from it**,
+  not only at dispatch. Twenty-four checks made on a handler's behalf read such an entry as unconstrained; a test now
+  refuses any new one that does.
+- **A failed send answers `connection_broken` or `recv_timeout`**, and is never sent again on the dispatcher's own
+  initiative. A trie key is routed by its own bytes, with no Unicode normalization.
+- **Measured with the Go implementation's cross-implementation validator** on the batch's check set, at both
+  content-hash formats: exit 0 on every pass that measures this peer. All-surfaces pass: **`1981 · 1963 P · 17 W · 0 F
+  · 1 S @ sha256:2bbcdc82…bf88`** (the check-set digest), identical at SHA-256 and SHA-384, the check set the Go
+  implementation reports. The one skip is the
+  declared §3.3 row (`SA-PY-36`).
+
+## A dispatch that may not open a connection, and Entity Core Protocol 0.8.4.10 (2026-12-08)
 
 Built ahead of its adoption into the specification, from the post-0.8.4 core proposal `-I` and its `EXTENSION-NETWORK`
 companion; the protocol text moves once two implementations agree. Each change is listed with what a caller must do in

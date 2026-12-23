@@ -14,6 +14,17 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⚠ **"MOVES NO KERNEL" IN A PROPOSAL IS A READING OF THE TEXT, NOT A MEASUREMENT OF US. BUILD THE ROW ANYWAY.**
+  *2026-12-08, core `-K` K2. Enforcement point: none mechanical; the instance is held by
+  `tests/unit/test_k2_the_chain_step_runs_its_passes_in_order.py` and `TestChainPass1` in
+  `tests/integration/test_k_caveat_carrier_and_chain_passes.py`.*
+  `-K` §7 said K2 moved *"nothing at an implementation that runs §5.5's pseudocode"*. Nobody had checked whether any
+  implementation ran it. go did not (two shapes), and **py did not either, in a third shape of its own**: a grantee pass
+  over every link ran ahead of M3 and of every granter lookup, and root trust ran as the root's own step, after the
+  other links' tests. CHAIN-PASS-1 answered `400` here, and go's root-trust shape `401`. A "no-op" claim produces no
+  task, so it is the flattering direction this file warns about. **Drive the proposal's rows at py before agreeing that
+  nothing moves.**
+
 - ⚠ **A RULING CAN REVERSE AN EXEMPTION WE ARGUED FOR IN A COMMENT. DELETE THE ARGUMENT WITH THE CODE.**
   *2026-12-06, core `-E` Amendment 1 ruling 1 and `-A` R8. Enforcement point: none mechanical; the rows that held
   the old answer now assert the new one (`test_s6_connect_renew.py`, `test_capability_handler.py::test_cap6_*`).*

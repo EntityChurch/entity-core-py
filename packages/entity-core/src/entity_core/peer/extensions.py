@@ -53,6 +53,12 @@ class ExtensionContext:
             needed / evict surface). The peer's core infrastructure
             (storage, pool, handler registry) is set up by the time
             extensions initialize; the peer is not yet started.
+        constraint_keys_for: The `constraints` keys a handler declares, by
+            pattern (S-13; §5.6) — the same resolver a
+            :class:`~entity_core.handlers.context.HandlerContext` carries,
+            for an extension that decides from a grant entry outside a
+            dispatch (a subscription re-armed at load). ``None`` (a context
+            built without a peer) reads as the empty set: fail closed.
     """
 
     keypair: Keypair
@@ -60,6 +66,7 @@ class ExtensionContext:
     execute: Callable[..., Awaitable[ExecuteResult]] | None = None
     emit_pathway: EmitPathway | None = None
     peer: Peer | None = None
+    constraint_keys_for: Callable[[str], frozenset[str]] | None = None
 
     @property
     def peer_id(self) -> str:

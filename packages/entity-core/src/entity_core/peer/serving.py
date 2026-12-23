@@ -203,6 +203,12 @@ class CapTokenScope:
             # authority is stated per §5.2, at the grant and auditable, rather
             # than by omitting the argument here where it would be invisible.
             handler_pattern="system/tree",
+            # §5.6: an entry carrying a constraint `system/tree` does not
+            # declare is skipped, as the live tree read skips it. The serving
+            # face holds no resolver, so it reads the empty set — fail closed,
+            # and exact while `system/tree` declares no key. Omitted, `None`
+            # read every entry as unconstrained.
+            declared_constraint_keys=frozenset(),
         )
 
     def prefix_in_scope(self, prefix: str) -> bool:

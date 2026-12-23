@@ -10,6 +10,14 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⛔ **GO'S `compute-corpus emit --peer` CANNOT DRIVE PY: IT OPENS NO CHANNEL BINDING, AND PY REFUSES A BARE CONNECTION.**
+  *2026-12-08, the corpus cross-bless at `39194adb…`. Enforcement point: none; routed to go in the `-08-u` report.*
+  The tool never calls `validate.EnableSessionDefaults`, so its first byte fits no binding (ENTITY-CHANNEL-PLAIN §2)
+  and py closes, even with `--accept-plain`. Past cross-blesses drove py this way (route B) before every connection
+  began with a key exchange; py has no in-tree harness for the in-process profile (route A). **Until go's tool opens a
+  binding, a cross-bless "at py" can only be reported as not run.** What can be measured without it: `generate` on
+  go's tree reproduces the corpus SHA, and go's own emission answers it.
+
 - ⛔ **TO QUEUE BEHIND ANOTHER SEAT'S GATE, WAIT ON ITS `rc` FILE, NEVER ON `pgrep -f validate-complete`: THE WAIT
   LOOP'S OWN COMMAND LINE MATCHES, SO IT WAITS FOREVER.**
   *2026-12-07, the `-G` pass. Enforcement point: none mechanical; the pattern below.*
