@@ -167,7 +167,22 @@ def minted_under_is_live(
     * **Not the root's issuance record** (§5.1: *"A stored entry carrying
       `minted_under` (§6.2) does not read its root's record"*; `-F` §10.1). A
       drop ends the root when presented; a `revoke` ends this too.
+    * **Every `minted_under` hop** (rule 3; arch `-21-h` A-21h-1, keystone
+      F371). Where a chain's root carries `minted_under` of its own — a grant
+      a handler minted on its own behalf — the walk goes on through it and
+      judges that chain the same way, as :func:`~entity_core.capability.
+      delegation.chain_of` does for rule 4: *"Revoking the caller's token
+      revokes what it minted"* holds only so. Fail-closed on a hop that does
+      not resolve, a cycle, or a walk past the bound.
+
+    ⛔ **This read stopped at the first chain's root**, so with C revoked, a
+    grant two own-behalf hops under it (G2 ``minted_under`` G1 ``minted_under``
+    C) stayed live: G1's own chain was read, and C, one ``minted_under``
+    further up, never was. go's ``CheckParentLink`` had the same shape until
+    ``658ddf1c``. No wire row reaches an own-behalf mint;
+    ``tests/unit/test_a21h1_rule3_reads_every_minted_under_hop.py`` holds it.
     """
+    from entity_core.capability.delegation import _MINT_CHAIN_MAX
     from entity_core.capability.revocation import (
         DefaultRevocationContext,
         is_revoked,
@@ -175,26 +190,45 @@ def minted_under_is_live(
     )
     from entity_core.capability.temporal import temporal_validity
 
-    named = content_store.get(bytes(link))
-    if named is None:
-        return False
-    if is_revoked(
-        named.to_dict(),
-        DefaultRevocationContext(entity_tree=entity_tree, content_store=content_store),
-    ):
-        return False
-    links = resolve_chain_links(
-        named.to_dict(include_hash=True), entity_tree, content_store,
+    revocation_ctx = DefaultRevocationContext(
+        entity_tree=entity_tree, content_store=content_store,
     )
-    if not links:
-        return False
-    # ⛔ **Core `-H` H1 at stored authority** (§6.5; row H-3): every link is a
-    # `system/capability/token`, or the chain grants nothing. Read without
-    # its type, an entity the granter signed for another purpose stood in a
-    # stored chain as a delegation.
-    if any(each.get("type") != "system/capability/token" for each in links):
-        return False
-    return all(temporal_validity(each.get("data") or {}, now_ms)[0] for each in links)
+    seen: set[bytes] = set()
+    walked = 0
+    hop: bytes = bytes(link)
+    while True:
+        if hop in seen:
+            return False
+        seen.add(hop)
+        named = content_store.get(hop)
+        if named is None:
+            return False
+        if is_revoked(named.to_dict(), revocation_ctx):
+            return False
+        links = resolve_chain_links(
+            named.to_dict(include_hash=True), entity_tree, content_store,
+        )
+        if not links:
+            return False
+        walked += len(links)
+        if walked > _MINT_CHAIN_MAX:
+            return False
+        # ⛔ **Core `-H` H1 at stored authority** (§6.5; row H-3): every link
+        # is a `system/capability/token`, or the chain grants nothing. Read
+        # without its type, an entity the granter signed for another purpose
+        # stood in a stored chain as a delegation.
+        if any(each.get("type") != "system/capability/token" for each in links):
+            return False
+        if not all(
+            temporal_validity(each.get("data") or {}, now_ms)[0] for each in links
+        ):
+            return False
+        under = (links[-1].get("data") or {}).get("minted_under")
+        if under is None:
+            return True
+        if not isinstance(under, (bytes, bytearray)) or not under:
+            return False
+        hop = bytes(under)
 
 
 def stored_token_not_live(

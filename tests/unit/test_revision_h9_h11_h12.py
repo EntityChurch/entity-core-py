@@ -30,13 +30,11 @@ from entity_handlers.auto_version import REVISION_CONFIG_TYPE, AutoVersionExtens
 from entity_handlers.revision import (
     _APPLYING_ARMED_KIND,
     APPLYING_TYPE,
-    CONFLICT_TYPE,
     VERSION_ENTRY_TYPE,
     _applying_generation,
     _applying_path,
     _compute_prefix_hash,
     _config_path_for_prefix,
-    _conflict_path,
     _head_path,
     revision_handler,
     sorted_parents,
@@ -467,54 +465,6 @@ class TestH11Auth2ACompletionRunsUnderTheCapabilityTheApplyRanUnder:
         self._assert_nothing_more(emit, ctx, v1, (await self._status(ctx))["head"])
 
 
-class TestTheConflictNamesTheCallersSide:
-    """H-9, `REV-CONFLICT-CALLER-SIDE`: both orders of one two-sided edit; in
-    each, `caller_side` names the merging peer's own entity."""
-
-    @pytest.mark.asyncio
-    async def test_both_orders(self, emit, ctx):
-        cs = emit.content_store
-        tree = emit.entity_tree
-        ph = _compute_prefix_hash(ctx, "doc/")
-        base = _remote_version(cs, {"x.txt": {"c": "base"}}, [])
-        sides_seen = set()
-        for attempt in range(12):
-            mine = _remote_version(cs, {"x.txt": {"c": f"mine-{attempt}"}}, [base])
-            theirs = _remote_version(cs, {"x.txt": {"c": f"theirs-{attempt}"}}, [base])
-            tree.set(
-                tree.normalize_uri(_head_path(ph)),
-                cs.put(Entity(type="system/hash", data={"hash": mine})),
-            )
-            _bind_remote_ref(ctx, "doc/", theirs)
-            r = await revision_handler(
-                "system/revision", "merge",
-                {"data": {"prefix": "doc/", "remote_version": theirs, "strategy": "manual"}},
-                ctx,
-            )
-            assert r["status"] == 200, r
-            conflict = cs.get(tree.get(tree.normalize_uri(_conflict_path(ph, "x.txt"))))
-            assert conflict.type == CONFLICT_TYPE
-            side = conflict.data["caller_side"]
-            assert side in ("local", "remote")
-            mine_entity = dict(collect_all_bindings(cs.get(mine).data["root"], "", cs))["x.txt"]
-            assert conflict.data[side] == mine_entity, (
-                f"caller_side={side!r} must name the merging peer's own entity"
-            )
-            # R18-7 (3.19 §2.2): the ordered sides' versions, never the
-            # caller's head beside `caller_side`. REVISION 3.21: the side is
-            # ordered at the path, by content, so `version_local` is the head
-            # whose entity is `local` there.
-            ordered = (mine, theirs) if side == "local" else (theirs, mine)
-            assert (conflict.data["version_local"], conflict.data["version_remote"]) == ordered
-            assert conflict.data[f"version_{side}"] == mine
-            sides_seen.add(side)
-            tree.remove(tree.normalize_uri(_conflict_path(ph, "x.txt")))
-        assert sides_seen == {"local", "remote"}, (
-            "the deterministic order put the caller's side on both sides across "
-            "the attempts; a row that only ever saw one proves nothing"
-        )
-
-
 def _peer(peer_id: str) -> tuple[EmitPathway, HandlerContext]:
     emit = EmitPathway(ContentStore(), EntityTree(peer_id))
     return emit, _ctx(emit, peer_id)
@@ -698,12 +648,19 @@ class TestTheTranscriptionIsConditionalAndCompareAndSwapsHead:
         emit.emit("proj/b.txt", Entity(type="test/file", data={"c": "b1"}))
         emit.emit("proj/b.txt", Entity(type="test/file", data={"c": "b2"}))
         v_b2 = _head(ctx, "proj/")
+        params: dict = {"prefix": "proj/", "version": v_b2}
+        if operation == "cherry-pick":
+            # REVISION 4.0 §4.4.16: a pick that writes no path mints nothing
+            # and transcribes nothing, and the head already holds `v_b2`'s
+            # change. So the head moves on at `b`, and the caller decides it.
+            emit.emit("proj/b.txt", Entity(type="test/file", data={"c": "b3"}))
+            params["strategy"] = "source-wins"
         live_b = emit.entity_tree.get(emit.entity_tree.normalize_uri("proj/b.txt"))
 
         # `sorted_parents` runs after the head read, before `_transcribe`.
         self._move_head_once(monkeypatch, emit, "sorted_parents")
         r = await revision_handler(
-            "system/revision", operation, {"data": {"prefix": "proj/", "version": v_b2}}, ctx,
+            "system/revision", operation, {"data": params}, ctx,
         )
         assert r["status"] == 200, r
         data = r["result"]["data"]
@@ -722,8 +679,11 @@ class TestTheTranscriptionIsConditionalAndCompareAndSwapsHead:
     async def test_a_three_way_merge_whose_head_moves_during_its_await(
         self, emit, ctx, keypair, monkeypatch,
     ):
-        """The window py really has: ``_merge_bindings`` is awaited between
-        the head read and the transcription."""
+        """A head that moves between the merge's head read and its
+        transcription. REVISION 4.0: going in reads the head, computes the
+        sync merge and `put`-checks its write set (``_binding_writes``), then
+        transcribes; the move lands at that check. It was 3.21's awaited
+        ``_merge_bindings``."""
         import entity_handlers.revision as rev
 
         _configure_auto_version(emit, ctx, "proj/", "proj")
@@ -736,14 +696,17 @@ class TestTheTranscriptionIsConditionalAndCompareAndSwapsHead:
         )
         _bind_remote_ref(ctx, "proj/", remote)
 
-        real = rev._merge_bindings
+        real = rev._binding_writes
+        fired: list[bool] = []
 
-        async def _moving(*a, **kw):
-            out = await real(*a, **kw)
-            emit.emit("proj/other.txt", Entity(type="test/file", data={"c": "moved"}))
+        def _moving(*a, **kw):
+            out = real(*a, **kw)
+            if not fired:
+                fired.append(True)
+                emit.emit("proj/other.txt", Entity(type="test/file", data={"c": "moved"}))
             return out
 
-        monkeypatch.setattr(rev, "_merge_bindings", _moving)
+        monkeypatch.setattr(rev, "_binding_writes", _moving)
         r = await revision_handler(
             "system/revision", "merge",
             {"data": {"prefix": "proj/", "remote_version": remote}}, ctx,
@@ -824,81 +787,3 @@ class TestRevApplyForeignHead:
         assert again["status"] == 200
 
 
-class TestAFastForwardRecordsTheFollowersOwnConflicts:
-    """REVISION 3.18 §4.4.4 `[MUST]` — ``REV-FF-RECORDS-OWN-CONFLICT``,
-    ``REV-FF-SETTLES-REBIND``, ``REV-FF-KEEPS-BOUND-SIDE``, in process: A is
-    this peer, B the remote whose versions are built as B would build them.
-
-    A and B edit ``a.txt`` from one base; B merges A's head with its own and
-    keeps its side at the path. A fast-forwards over that merge."""
-
-    @staticmethod
-    async def _over_bs_merge(emit, ctx, keypair):
-        _configure_auto_version(emit, ctx, "proj/", "proj")
-        _start(emit, keypair)
-        emit.emit("proj/a.txt", Entity(type="test/file", data={"c": "base"}))
-        v0 = _head(ctx, "proj/")
-        emit.emit("proj/a.txt", Entity(type="test/file", data={"c": "mine"}))
-        v_a = _head(ctx, "proj/")
-        v_b = _remote_version(emit.content_store, {"a.txt": {"c": "theirs"}}, [v0])
-        merged = _remote_version(emit.content_store, {"a.txt": {"c": "theirs"}}, [v_a, v_b])
-        _bind_remote_ref(ctx, "proj/", merged)
-        versions_before = len(_versions(emit.content_store))
-        r = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "proj/", "remote_version": merged}}, ctx,
-        )
-        assert r["status"] == 200 and r["result"]["data"]["status"] == "fast_forward", r
-        return v_a, merged, versions_before
-
-    @staticmethod
-    def _conflict(emit, ctx) -> Entity | None:
-        ph = _compute_prefix_hash(ctx, "proj/")
-        h = emit.entity_tree.get(emit.entity_tree.normalize_uri(_conflict_path(ph, "a.txt")))
-        return None if h is None else emit.content_store.get(h)
-
-    @pytest.mark.asyncio
-    async def test_rev_ff_records_own_conflict(self, emit, ctx, keypair):
-        """Mutation-red: drop the recording call and no conflict exists."""
-        v_a, merged, versions_before = await self._over_bs_merge(emit, ctx, keypair)
-        assert _head(ctx, "proj/") == merged, "its tip equals the merge version"
-        assert len(_versions(emit.content_store)) == versions_before, "no version minted"
-        conflict = self._conflict(emit, ctx)
-        assert conflict is not None and conflict.type == CONFLICT_TYPE
-        side = conflict.data["caller_side"]
-        mine = emit.content_store.get(conflict.data[side])
-        assert mine.data == {"c": "mine"}, "A's edit is reachable through its own conflict"
-        # R18-7 (3.19 §2.2): `version_local`/`version_remote` are the ordered
-        # sides; `caller_side` says which of them is A's previous head.
-        assert conflict.data[f"version_{side}"] == v_a, "the conflict names A's previous head"
-
-    @pytest.mark.asyncio
-    async def test_rev_ff_settles_rebind(self, emit, ctx, keypair):
-        """B settles to a value that rebinds the path; A's fast-forward to the
-        settlement removes A's conflict."""
-        _v_a, merged, _ = await self._over_bs_merge(emit, ctx, keypair)
-        settled = _remote_version(emit.content_store, {"a.txt": {"c": "settled"}}, [merged])
-        _bind_remote_ref(ctx, "proj/", settled)
-        r = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "proj/", "remote_version": settled}}, ctx,
-        )
-        assert r["result"]["data"]["status"] == "fast_forward", r
-        assert self._conflict(emit, ctx) is None
-
-    @pytest.mark.asyncio
-    async def test_rev_ff_keeps_bound_side(self, emit, ctx, keypair):
-        """B settles to the side the path already binds: nothing rebinds
-        ``a.txt``, so A keeps its conflict (A settles it by its own
-        ``resolve``)."""
-        _v_a, merged, _ = await self._over_bs_merge(emit, ctx, keypair)
-        kept = _remote_version(
-            emit.content_store, {"a.txt": {"c": "theirs"}, "b.txt": {"c": "more"}}, [merged],
-        )
-        _bind_remote_ref(ctx, "proj/", kept)
-        r = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "proj/", "remote_version": kept}}, ctx,
-        )
-        assert r["result"]["data"]["status"] == "fast_forward", r
-        assert self._conflict(emit, ctx) is not None

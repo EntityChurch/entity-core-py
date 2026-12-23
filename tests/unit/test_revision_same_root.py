@@ -11,6 +11,13 @@ the two mints, which the row's docstring names.
 
 Two peers here are two trees over one content store: each holds every version
 the other made, as a pull would leave it.
+
+**Restated for REVISION 4.0** (go restated its same-root rows the same way):
+*Two heads with one root* is no separate rule and `converged_identical` is
+retired. Two heads over one root are a sync merge, answered `merged`, naming
+the derived version `{root, parents: sorted(cover), derived: true}`; every
+property these rows hold (one hash each way, the lineage kept, the stale and
+ring cases settling) is the sync merge's.
 """
 
 from __future__ import annotations
@@ -76,16 +83,19 @@ class History:
         }))
 
     def cross_link(self, *parents: bytes) -> bytes:
+        """A sync merge of ``parents``, as a 4.0 peer mints it (§2.1, §3.6)."""
         root = self.cs.get(parents[0]).data["root"]
         return self.cs.put(Entity(type=VERSION_ENTRY_TYPE, data={
-            "root": root, "parents": sorted_parents(list(parents)),
+            "root": root, "parents": sorted_parents(list(parents)), "derived": True,
         }))
 
     def x(self, *content: bytes) -> bytes:
-        """§21.3 step 2's ``X`` for ``N`` = ``content``, by the text alone."""
+        """The sync merge of the cover ``content``, by the text alone:
+        `{root, parents: sorted(cover), derived: true}` (REVISION 4.0 §3.6).
+        Under 3.21 it was §21.3's ``X``, the same with no mark."""
         root = self.cs.get(content[0]).data["root"]
         return Entity(type=VERSION_ENTRY_TYPE, data={
-            "root": root, "parents": sorted_parents(list(content)),
+            "root": root, "parents": sorted_parents(list(content)), "derived": True,
         }).compute_hash()
 
 
@@ -154,8 +164,8 @@ class TestOneCrossLink:
 
         at_a = await _merge(pa, v["b0"])
         at_b = await _merge(pb, v["a"])
-        assert (at_a["status"], at_a["version"]) == ("converged_identical", x)
-        assert (at_b["status"], at_b["version"]) == ("converged_identical", x)
+        assert (at_a["status"], at_a["version"]) == ("merged", x)
+        assert (at_b["status"], at_b["version"]) == ("merged", x)
         assert _head(pa) == _head(pb) == x
 
         assert (await _merge(pa, _head(pb)))["status"] == "already_in_sync"
@@ -184,7 +194,7 @@ class TestStale:
 
         answer = await _merge(pa, v["b"])
         x = h.x(v["a"], v["b"])
-        assert (answer["status"], answer["version"]) == ("converged_identical", x)
+        assert (answer["status"], answer["version"]) == ("merged", x)
         assert _head(pa) == x
         assert h.cs.get(x).data["parents"] == sorted_parents([v["a"], v["b"]])
         for name in ("a", "b0", "b"):
@@ -244,7 +254,9 @@ class TestTheAnswer:
         x = h.x(v["a"], v["b0"])
 
         answer = await _merge(pa, v["b0"], dry_run=True)
-        assert (answer["status"], answer["version"]) == ("converged_identical", x)
+        # REVISION 4.0 §16.3: a dry run keeps nothing and names nothing it
+        # computed by hash, so it answers the word and no version.
+        assert answer["status"] == "would_merge" and "version" not in answer, answer
         assert _head(pa) == v["a"]
         assert h.cs.get(x) is None
 

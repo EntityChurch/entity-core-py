@@ -25,10 +25,8 @@ from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
 from entity_core.storage.trie import build_trie, collect_all_bindings, collect_trie_hashes
 from entity_handlers.revision import (
-    CONFLICT_TYPE,
     VERSION_ENTRY_TYPE,
     _compute_prefix_hash,
-    _conflict_path,
     _head_path,
     revision_handler,
     sorted_parents,
@@ -125,11 +123,20 @@ async def rig() -> Rig:
 
 
 def _plant_conflict(rig: Rig, prefix: str, path: str) -> None:
-    """A conflict record as `merge` writes one, at `path` under `prefix`."""
-    rig.emit.emit(
-        _conflict_path(_compute_prefix_hash(rig.c, prefix), path),
-        Entity(type=CONFLICT_TYPE, data={"path": path, "base": None, "local": None, "remote": None}),
-    )
+    """A conflict record as a merge transcribes one (REVISION 4.0 §2.2): at
+    `{prefix}.conflicts/{path}` in the live tree, naming a two-write frontier
+    and showing what the live tree binds at the path. It was the retired
+    peer-local store's shape and place."""
+    from entity_handlers import revision_perfile as pf
+
+    tree = rig.emit.entity_tree
+    shown = tree.get(tree.normalize_uri(prefix + path))
+    other = rig.emit.content_store.put(Entity(type="test/file", data={"other": path}))
+    record = pf.ConflictRecord(path, (
+        pf.FrontierMember(b"\x00" + b"\x01" * 32, shown),
+        pf.FrontierMember(b"\x00" + b"\x02" * 32, other),
+    ), shown)
+    rig.emit.emit(prefix + pf.CONFLICTS_DIR + path, record.to_entity())
 
 
 async def _identical(ctx: HandlerContext, operation: str, data: dict, key: str, held: bytes) -> dict:
@@ -666,6 +673,9 @@ class TestDiffAndStatusAnswerPerPath:
         rig.emit.emit("other/x", Entity(type="test/file", data={"secret": "pending"}))
         _plant_conflict(rig, "other/", "x")
         owner = (await _op(rig.owner, "status", {"prefix": "other/"}))["result"]["data"]
-        assert (owner["pending"], owner["conflicts"]) == (1, 1), "CONTROL"
+        # 2 pending: `x`, and the record planted beside it with no version
+        # behind it (a merge's records match the head they are transcribed
+        # from; this one is a live write the head does not hold).
+        assert (owner["pending"], owner["conflicts"]) == (2, 1), "CONTROL"
         c2 = (await _op(_ctx(rig.emit, C2), "status", {"prefix": "other/"}))["result"]["data"]
         assert (c2["pending"], c2["conflicts"]) == (0, 0), c2

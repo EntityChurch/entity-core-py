@@ -231,6 +231,33 @@ class TestCaveatMint1:
             assert token is None
 
     @pytest.mark.asyncio
+    async def test_an_empty_mint_under_it_is_admitted_and_carries_depth_zero(self) -> None:
+        """Core 0.8.4.18 §6.2 rule 4 and §5.7 (``-N`` Am. 5, go G-20i-1): a mint
+        whose ``grants`` is empty is not refused, and where the chain denies
+        the token carries ``max_delegation_depth: 0``. py minted it with no
+        caveats at all — a token its holder was free to delegate."""
+        async with _Rig() as rig:
+            leaf = rig.child(rig.root, delegation_caveats={"no_delegation": True})
+            status, code, token, _ = await rig.request([leaf, rig.root], grants=[])
+            assert status == 200, code
+            assert _carried(token) == {"max_delegation_depth": 0}
+
+    @pytest.mark.asyncio
+    async def test_and_lives_within_the_least_ttl(self) -> None:
+        """Arch A-21c-3 ②: the mint a denying chain does not refuse carries
+        depth 0 AND clamps by the chain's least `max_delegation_ttl`. (py's
+        role mints never reach this: a role's derived grants are never empty,
+        so under a denying chain `assign` and the cascade refuse.)"""
+        async with _Rig() as rig:
+            leaf = rig.child(rig.root, delegation_caveats={
+                "no_delegation": True, "max_delegation_ttl": 60_000})
+            status, code, token, _ = await rig.request([leaf, rig.root], grants=[])
+            assert status == 200, code
+            data = token["data"]
+            assert _carried(token) == {"max_delegation_depth": 0}
+            assert data["expires_at"] <= data["created_at"] + 60_000, data
+
+    @pytest.mark.asyncio
     async def test_control_the_same_leaf_without_caveats_mints(self) -> None:
         async with _Rig() as rig:
             leaf = rig.child(rig.root)

@@ -139,7 +139,8 @@ _MERGE_CONFIG_PARAMS = "system/revision/merge-config-params"
 _CONFIG_TYPE = "system/revision/config"
 _MERGE_CONFIG_TYPE = "system/revision/merge-config"
 
-#: §4.5 `merge-result.status` — the ten values the field can take (3.19). A string,
+#: §4.5 `merge-result.status` — the nine values the field can take (4.0, which
+#: retired `converged_identical`: two heads over one root answer `merged`). A string,
 #: never the 200/409 uint `SDK-EXTENSION-OPERATIONS` §4 shows (SA-PY-5).
 MERGE_STATUSES = (
     "already_in_sync",
@@ -149,7 +150,6 @@ MERGE_STATUSES = (
     "merged_with_conflicts",
     "would_merge",
     "would_conflict",
-    "converged_identical",
     "stale_local_head_retry",
     "remote_empty",
 )
@@ -162,7 +162,6 @@ CLEAN_MERGE_STATUSES = frozenset(
         "fast_forward",
         "merged",
         "would_merge",
-        "converged_identical",
     }
 )
 
@@ -1214,7 +1213,6 @@ class RevisionClient:
         exclude: list[str] | None = None,
         exclude_types: list[str] | None = None,
         auto_version: bool | None = None,
-        merge_order: str | None = None,
         expected_hash: bytes | None = None,
         **absorbed: Any,
     ) -> dict[str, Any]:
@@ -1261,8 +1259,6 @@ class RevisionClient:
             config["exclude_types"] = list(exclude_types)
         if auto_version is not None:
             config["auto_version"] = auto_version
-        if merge_order is not None:
-            config["merge_order"] = merge_order
 
         data: dict[str, Any] = {
             "name": name,

@@ -17,21 +17,14 @@ from entity_core.storage.tree_registry import TreeRegistry
 from entity_core.storage.trie import build_trie, collect_all_bindings
 from entity_core.utils.ecf import get_hash_digest
 from entity_handlers.revision import (
-    REVISION_HANDLER_PATTERN,
     VERSION_ENTRY_TYPE,
-    CONFLICT_TYPE,
-    VersionRelationship,
     revision_handler,
     sorted_parents,
     _compute_prefix_hash,
     _head_path,
-    _order_at_path,
-    _walk_history,
-    _check_relationship,
     _collect_missing_pull_hashes,
     _find_merge_strategy,
     _dispatch_merge_handler,
-    _merge_bindings,
 )
 from tests.peer_ids import fixture_peer_id
 
@@ -159,35 +152,6 @@ class TestSortedParents:
 # =============================================================================
 # Merge Side Normalization
 # =============================================================================
-
-
-class TestOrderAtPath:
-    """REVISION 3.21 §4.4.4 *The order at a path*: two entities, never two
-    version hashes, and absence after any entity."""
-
-    def test_caller_perspective(self):
-        cs = ContentStore()
-        h1 = b"\x00" + b"\x02" * 32
-        h2 = b"\x00" + b"\x01" * 32
-        assert _order_at_path(cs, h1, h2, "caller-perspective") == (h1, h2)
-
-    def test_deterministic_already_ordered(self):
-        cs = ContentStore()
-        h1 = b"\x00" + b"\x01" * 32
-        h2 = b"\x00" + b"\x02" * 32
-        assert _order_at_path(cs, h1, h2, "deterministic") == (h1, h2)
-
-    def test_deterministic_swaps(self):
-        cs = ContentStore()
-        h1 = b"\x00" + b"\x01" * 32
-        h2 = b"\x00" + b"\x02" * 32
-        assert _order_at_path(cs, h2, h1, "deterministic") == (h1, h2)
-
-    def test_absence_orders_after_any_entity(self):
-        cs = ContentStore()
-        h = b"\x00" + b"\xff" * 32
-        assert _order_at_path(cs, None, h, "deterministic") == (h, None)
-        assert _order_at_path(cs, h, None, "deterministic") == (h, None)
 
 
 # =============================================================================
@@ -718,18 +682,17 @@ class TestCherryPickAndRevert:
         )
         v2 = r2["result"]["data"]["version"]
 
-        # Cherry-pick V2's changes (single parent = current HEAD)
+        # Cherry-pick V2's changes onto a head that already holds them.
         result = await revision_handler(
             "system/revision", "cherry-pick",
             {"data": {"prefix": "", "version": v2}},
             handler_context,
         )
-        assert result["result"]["data"]["status"] == "cherry_picked"
-
-        # Verify the cherry-pick version has single parent
-        cp_hash = result["result"]["data"]["version"]
-        cp = handler_context.emit_pathway.content_store.get(cp_hash)
-        assert len(cp.data["parents"]) == 1
+        # REVISION 4.0 §4.4.16 (DRAFT 11 §19.5): a pick that writes no path
+        # mints no version and leaves the head where it is.
+        data = result["result"]["data"]
+        assert data["status"] == "cherry_picked" and data["applied"] == 0, data
+        assert "version" not in data
 
     @pytest.mark.asyncio
     async def test_cherry_pick_merge_version_requires_parent(self, handler_context, content_store):
@@ -1372,15 +1335,16 @@ class TestConfig:
         assert result["result"]["data"]["tracking_config_action"] == "created"
 
     @pytest.mark.asyncio
-    async def test_v4_invalid_merge_order(self, handler_context):
+    async def test_v4_is_retired_and_merge_order_is_not_refused(self, handler_context):
+        """REVISION 4.0 V4: `merge_order` is removed; a config carrying it,
+        any value, is not refused (it answered `400 config/invalid-merge-order`)."""
         config_data = {"prefix": "p/", "merge_order": "random"}
         result = await revision_handler(
             "system/revision", "config",
             {"data": {"name": "v4", "action": "set", "config": config_data}},
             handler_context,
         )
-        assert result["status"] == 400
-        assert result["result"]["data"]["code"] == "config/invalid-merge-order"
+        assert result["status"] == 200, result
 
     @pytest.mark.asyncio
     async def test_v5_is_retired_and_oscillation_depth_is_not_refused(self, handler_context):
@@ -1774,71 +1738,6 @@ class TestResolveRemainingConflicts:
 
 class TestKeepBoth:
     @pytest.mark.asyncio
-    async def test_keep_both_edit_edit(self, handler_context):
-        """R4: keep-both stores both versions for edit/edit conflicts."""
-        cs = handler_context.emit_pathway.content_store
-
-        handler_context.emit_pathway.emit(
-            "data/shared.txt", Entity(type="test/file", data={"content": "Original"}),
-        )
-        r1 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-        v1 = r1["result"]["data"]["version"]
-
-        # Local edit
-        handler_context.emit_pathway.emit(
-            "data/shared.txt", Entity(type="test/file", data={"content": "Local edit"}),
-        )
-        r_local = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-
-        # Remote edit + extra file to avoid oscillation
-        base_version = cs.get(v1)
-        base_bindings = dict(collect_all_bindings(base_version.data["root"], "", cs))
-        remote_entity = Entity(type="test/file", data={"content": "Remote edit"})
-        remote_h = cs.put(remote_entity)
-        remote_extra = Entity(type="test/file", data={"content": "Extra"})
-        remote_extra_h = cs.put(remote_extra)
-        remote_bindings = dict(base_bindings)
-        remote_bindings["data/shared.txt"] = remote_h
-        remote_bindings["data/extra.txt"] = remote_extra_h
-        remote_trie_root = build_trie(sorted(remote_bindings.items()), cs)
-        remote_version = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": remote_trie_root, "parents": sorted_parents([v1])},
-        )
-        v_remote = cs.put(remote_version)
-        _as_fetched(handler_context, "", v_remote)
-
-        result = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "", "remote_version": v_remote, "strategy": "keep-both"}},
-            handler_context,
-        )
-        data = result["result"]["data"]
-        assert data["status"] == "merged"
-        assert "conflicts" not in data or len(data.get("conflicts", [])) == 0
-
-        # Verify both versions exist in tree
-        tree = handler_context.emit_pathway.entity_tree
-        local_uri = tree.normalize_uri("data/shared.txt")
-        assert tree.get(local_uri) is not None
-
-        # Find the keep-both path
-        prefix = tree.normalize_uri("")
-        keep_both_found = False
-        for uri in tree.list_prefix(prefix):
-            relative = uri[len(prefix):]
-            # H-8 item 4: the copy keeps its extension.
-            if relative.startswith("data/shared.keep-both-") and relative.endswith(".txt"):
-                keep_both_found = True
-                assert tree.get(uri) is not None
-                break
-        assert keep_both_found, "Expected a keep-both path for data/shared.txt"
-
-    @pytest.mark.asyncio
     async def test_keep_both_delete_edit_falls_through_to_the_edit(self, handler_context):
         """R4 / EXTENSION-REVISION v3.1 §2.3 Amendment 4: delete-vs-edit
         is governed by `deletion_resolution`, not the generic `keep-both`
@@ -1979,60 +1878,6 @@ class TestKeepBoth:
                 keep_both_hash = tree.get(uri)
                 assert suffix == get_hash_digest(keep_both_hash)[:4].hex()
                 break
-
-    @pytest.mark.asyncio
-    async def test_status_surfaces_keep_both_paths(self, handler_context):
-        """R4: status includes keep_both_paths when present."""
-        cs = handler_context.emit_pathway.content_store
-
-        handler_context.emit_pathway.emit(
-            "data/shared.txt", Entity(type="test/file", data={"content": "Original"}),
-        )
-        r1 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-        v1 = r1["result"]["data"]["version"]
-
-        handler_context.emit_pathway.emit(
-            "data/shared.txt", Entity(type="test/file", data={"content": "Local edit"}),
-        )
-        await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-
-        base_version = cs.get(v1)
-        base_bindings = dict(collect_all_bindings(base_version.data["root"], "", cs))
-        remote_entity = Entity(type="test/file", data={"content": "Remote edit"})
-        remote_h = cs.put(remote_entity)
-        remote_extra = Entity(type="test/file", data={"content": "Extra"})
-        remote_extra_h = cs.put(remote_extra)
-        remote_bindings = dict(base_bindings)
-        remote_bindings["data/shared.txt"] = remote_h
-        remote_bindings["data/extra.txt"] = remote_extra_h
-        remote_trie_root = build_trie(sorted(remote_bindings.items()), cs)
-        remote_version = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": remote_trie_root, "parents": sorted_parents([v1])},
-        )
-        v_remote = cs.put(remote_version)
-        _as_fetched(handler_context, "", v_remote)
-
-        await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "", "remote_version": v_remote, "strategy": "keep-both"}},
-            handler_context,
-        )
-
-        status = await revision_handler(
-            "system/revision", "status",
-            {"data": {"prefix": ""}},
-            handler_context,
-        )
-        status_data = status["result"]["data"]
-        assert "keep_both_paths" in status_data
-        assert len(status_data["keep_both_paths"]) == 1
-        assert ".keep-both-" in status_data["keep_both_paths"][0]
-
 
 # =============================================================================
 # §5.3 — Custom merge handler delegation
@@ -2209,87 +2054,6 @@ class TestCustomMergeHandlerDelegation:
             assert await _dispatch_merge_handler(
                 handler_context, "app/merge/text", base, local, remote,
             ) is None, result
-
-    @pytest.mark.asyncio
-    async def test_cascade_reaches_the_handler_and_binds_the_result(
-        self, handler_context,
-    ):
-        """End-to-end through `_merge_bindings`: a per-type config carrying the
-        sentinel plus its companion path resolves a divergence the built-in
-        strategies would have conflicted on."""
-        cs = handler_context.emit_pathway.content_store
-        from entity_core.storage.emit import EmitContext
-        handler_context.emit_pathway.emit(
-            "system/revision/config/merge/type/test/file",
-            Entity(type="system/revision/merge-config", data={
-                "strategy": "handler", "handler": "app/merge/text"}),
-            EmitContext.protocol(author="operator"),
-        )
-        base, local, remote = self._entities(handler_context)
-        merged = cs.put(Entity(type="test/file", data={"content": "diff3 result"}))
-        handler_context._execute_dispatcher = self._dispatcher(
-            ExecuteResult(status=200, result={
-                "data": {"resolved": True, "entity": merged}}))
-
-        bindings, conflicts, _ = await _merge_bindings(
-            handler_context,
-            {"data/shared.txt": base},
-            {"data/shared.txt": local},
-            {"data/shared.txt": remote},
-            None,
-        )
-        assert conflicts == {}, "handler resolved it; nothing should conflict"
-        assert bindings["data/shared.txt"] == merged
-
-    @pytest.mark.asyncio
-    async def test_cascade_control_without_handler_conflicts(self, handler_context):
-        """The control. The row above passes for a peer that resolves this
-        divergence by any means — including one that never dispatches. Same
-        divergence, no merge config: it MUST conflict, and local stays bound."""
-        base, local, remote = self._entities(handler_context)
-        bindings, conflicts, _ = await _merge_bindings(
-            handler_context,
-            {"data/shared.txt": base},
-            {"data/shared.txt": local},
-            {"data/shared.txt": remote},
-            None,
-        )
-        assert "data/shared.txt" in conflicts
-        # 3.21: an unresolved conflict binds `low`, the smaller content hash.
-        assert bindings["data/shared.txt"] == min(local, remote)
-
-    @pytest.mark.asyncio
-    async def test_sentinel_without_companion_path_conflicts(self, handler_context):
-        """A config that bypassed the write-time check (raw `tree:put` on the
-        handler-owned namespace — §2.3 calls that a deployment
-        misconfiguration) reaches merge time with nothing to dispatch to. It
-        degrades to a conflict; it must not dispatch to a path-shaped nothing.
-        """
-        from entity_core.storage.emit import EmitContext
-        handler_context.emit_pathway.emit(
-            "system/revision/config/merge/type/test/file",
-            Entity(type="system/revision/merge-config", data={"strategy": "handler"}),
-            EmitContext.protocol(author="operator"),
-        )
-        base, local, remote = self._entities(handler_context)
-        calls: list[dict] = []
-        handler_context._execute_dispatcher = self._dispatcher(
-            ExecuteResult(status=200, result={"data": {"resolved": False}}),
-            record=calls,
-        )
-
-        bindings, conflicts, _ = await _merge_bindings(
-            handler_context,
-            {"data/shared.txt": base},
-            {"data/shared.txt": local},
-            {"data/shared.txt": remote},
-            None,
-        )
-        assert "data/shared.txt" in conflicts
-        # 3.21: an unresolved conflict binds `low`, the smaller content hash.
-        assert bindings["data/shared.txt"] == min(local, remote)
-        assert calls == [], "dispatched with no handler path"
-
 
 # =============================================================================
 # W5 — Per-path/per-type merge config cascade
@@ -2487,282 +2251,6 @@ class TestMergeSelectionIsATotalOrder:
             handler_context, "", "docs/x", None, None,
         ) == ("target-wins", None), "the by-name tiebreak did not run"
 
-    def test_deletion_resolution_uses_the_same_order(self, handler_context):
-        """One selection rule, two consumers. `deletion_resolution` was a
-        second copy of the walk and the compare until this change — and a
-        concept with two implementations in one process is the shape this repo
-        keeps finding on the wrong side of a boundary."""
-        self._put_config(handler_context, "kind", {
-            "pattern": "*.lock", "strategy": "three-way",
-            "deletion_resolution": "deletion-wins",
-        })
-        self._put_config(handler_context, "place", {
-            "pattern": "docs/*", "strategy": "three-way",
-            "deletion_resolution": "deterministic",
-        })
-        from entity_handlers.revision import _find_deletion_resolution
-        assert _find_deletion_resolution(
-            handler_context, "", "docs/a.lock",
-        ) == "deterministic"
-        # Under a prefix, the same trie-relative match (§5.1 *Path argument
-        # scope*); the lookup matched `prefix + path` until 2026-12-13.
-        assert _find_deletion_resolution(
-            handler_context, "notes/", "docs/a.lock",
-        ) == "deterministic"
-
-
-class TestMergeConfigCascade:
-    """Tests for §5.1 merge resolution cascade: type config → path config → default."""
-
-    def _create_diverged_merge(self, handler_context, shared_path="data/shared.txt"):
-        """Helper: sets up diverged branches that conflict on shared_path.
-
-        Returns (v1, v_local, v_remote) where v_local and v_remote diverge on shared_path.
-        """
-        cs = handler_context.emit_pathway.content_store
-
-        handler_context.emit_pathway.emit(
-            shared_path, Entity(type="test/file", data={"content": "Original"}),
-        )
-        return cs, shared_path
-
-    @pytest.mark.asyncio
-    async def test_per_type_config_keep_both(self, handler_context):
-        """W5: per-type merge config applies keep-both without request-level strategy."""
-        cs = handler_context.emit_pathway.content_store
-        emit = handler_context.emit_pathway
-
-        # Store a per-type merge config for "test/file"
-        from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
-        type_config = Entity(
-            type="system/revision/merge-config",
-            data={"strategy": "keep-both"},
-        )
-        emit.emit("system/revision/config/merge/type/test/file", type_config, emit_ctx)
-
-        # Create initial state
-        emit.emit("data/shared.txt", Entity(type="test/file", data={"content": "Original"}))
-        r1 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-        v1 = r1["result"]["data"]["version"]
-
-        # Local edit
-        emit.emit("data/shared.txt", Entity(type="test/file", data={"content": "Local edit"}))
-        await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-
-        # Remote edit + extra file to avoid oscillation
-        base_version = cs.get(v1)
-        base_bindings = dict(collect_all_bindings(base_version.data["root"], "", cs))
-        remote_entity = Entity(type="test/file", data={"content": "Remote edit"})
-        remote_h = cs.put(remote_entity)
-        remote_extra = Entity(type="test/file", data={"content": "Extra"})
-        remote_extra_h = cs.put(remote_extra)
-        remote_bindings = dict(base_bindings)
-        remote_bindings["data/shared.txt"] = remote_h
-        remote_bindings["data/extra.txt"] = remote_extra_h
-        remote_trie_root = build_trie(sorted(remote_bindings.items()), cs)
-        remote_version = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": remote_trie_root, "parents": sorted_parents([v1])},
-        )
-        v_remote = cs.put(remote_version)
-        _as_fetched(handler_context, "", v_remote)
-
-        # Merge WITHOUT specifying strategy — should discover keep-both from type config
-        result = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "", "remote_version": v_remote}},
-            handler_context,
-        )
-        data = result["result"]["data"]
-        assert data["status"] == "merged", f"Expected merged but got {data['status']}"
-        assert "conflicts" not in data or len(data.get("conflicts", [])) == 0
-
-        # Verify keep-both path was created
-        tree = handler_context.emit_pathway.entity_tree
-        prefix = tree.normalize_uri("")
-        found_keep_both = any(
-            ".keep-both-" in uri[len(prefix):]
-            for uri in tree.list_prefix(prefix)
-        )
-        assert found_keep_both, "Expected keep-both binding from per-type config"
-
-    @pytest.mark.asyncio
-    async def test_per_path_config_source_wins(self, handler_context):
-        """W5: per-path merge config applies source-wins for matching glob."""
-        cs = handler_context.emit_pathway.content_store
-        emit = handler_context.emit_pathway
-
-        from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
-        # `data/*` (form 2), not `data/*.txt` — the infix spelling this test
-        # carried is inert under §2.4's four forms, which is SA-PY-12's
-        # subject. Form 2 is the expressible way to say "under data/".
-        path_config = Entity(
-            type="system/revision/merge-config",
-            data={"pattern": "data/*", "strategy": "source-wins"},
-        )
-        emit.emit("system/revision/config/merge/path/data-files", path_config, emit_ctx)
-
-        emit.emit("data/shared.txt", Entity(type="test/file", data={"content": "Original"}))
-        r1 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-        v1 = r1["result"]["data"]["version"]
-
-        # Local edit
-        emit.emit("data/shared.txt", Entity(type="test/file", data={"content": "Local edit"}))
-        await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-
-        # Remote edit + extra
-        base_version = cs.get(v1)
-        base_bindings = dict(collect_all_bindings(base_version.data["root"], "", cs))
-        remote_entity = Entity(type="test/file", data={"content": "Remote edit"})
-        remote_h = cs.put(remote_entity)
-        remote_extra = Entity(type="test/file", data={"content": "Extra"})
-        remote_extra_h = cs.put(remote_extra)
-        remote_bindings = dict(base_bindings)
-        remote_bindings["data/shared.txt"] = remote_h
-        remote_bindings["data/extra.txt"] = remote_extra_h
-        remote_trie_root = build_trie(sorted(remote_bindings.items()), cs)
-        remote_version = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": remote_trie_root, "parents": sorted_parents([v1])},
-        )
-        v_remote = cs.put(remote_version)
-        _as_fetched(handler_context, "", v_remote)
-
-        result = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "", "remote_version": v_remote}},
-            handler_context,
-        )
-        data = result["result"]["data"]
-        assert data["status"] == "merged"
-        assert "conflicts" not in data or len(data.get("conflicts", [])) == 0
-
-    @pytest.mark.asyncio
-    async def test_type_config_takes_priority_over_path_config(self, handler_context):
-        """W5: per-type config (step 1) takes priority over per-path config (step 2)."""
-        cs = handler_context.emit_pathway.content_store
-        emit = handler_context.emit_pathway
-
-        from entity_core.storage.emit import EmitContext
-        emit_ctx = EmitContext.protocol(author=REMOTE_PEER)
-
-        # Per-path config: source-wins (would resolve without keep-both path)
-        path_config = Entity(
-            type="system/revision/merge-config",
-            data={"pattern": "data/*", "strategy": "source-wins"},
-        )
-        emit.emit("system/revision/config/merge/path/data-files", path_config, emit_ctx)
-
-        # Per-type config: keep-both (should take priority — produces .keep-both- path)
-        type_config = Entity(
-            type="system/revision/merge-config",
-            data={"strategy": "keep-both"},
-        )
-        emit.emit("system/revision/config/merge/type/test/file", type_config, emit_ctx)
-
-        emit.emit("data/shared.txt", Entity(type="test/file", data={"content": "Original"}))
-        r1 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-        v1 = r1["result"]["data"]["version"]
-
-        emit.emit("data/shared.txt", Entity(type="test/file", data={"content": "Local edit"}))
-        await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-
-        base_version = cs.get(v1)
-        base_bindings = dict(collect_all_bindings(base_version.data["root"], "", cs))
-        remote_entity = Entity(type="test/file", data={"content": "Remote edit"})
-        remote_h = cs.put(remote_entity)
-        remote_extra = Entity(type="test/file", data={"content": "Extra"})
-        remote_extra_h = cs.put(remote_extra)
-        remote_bindings = dict(base_bindings)
-        remote_bindings["data/shared.txt"] = remote_h
-        remote_bindings["data/extra.txt"] = remote_extra_h
-        remote_trie_root = build_trie(sorted(remote_bindings.items()), cs)
-        remote_version = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": remote_trie_root, "parents": sorted_parents([v1])},
-        )
-        v_remote = cs.put(remote_version)
-        _as_fetched(handler_context, "", v_remote)
-
-        result = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "", "remote_version": v_remote}},
-            handler_context,
-        )
-        data = result["result"]["data"]
-        assert data["status"] == "merged"
-
-        # If type config won (keep-both), a .keep-both- path exists.
-        # If path config won (source-wins), no keep-both path.
-        tree = handler_context.emit_pathway.entity_tree
-        prefix = tree.normalize_uri("")
-        found_keep_both = any(
-            ".keep-both-" in uri[len(prefix):]
-            for uri in tree.list_prefix(prefix)
-        )
-        assert found_keep_both, "Type config (keep-both) should take priority over path config (source-wins)"
-
-    @pytest.mark.asyncio
-    async def test_no_config_defaults_to_conflict(self, handler_context):
-        """W5: without any merge config, edit/edit conflict produces conflict entity."""
-        cs = handler_context.emit_pathway.content_store
-
-        handler_context.emit_pathway.emit(
-            "data/shared.txt", Entity(type="test/file", data={"content": "Original"}),
-        )
-        r1 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-        v1 = r1["result"]["data"]["version"]
-
-        handler_context.emit_pathway.emit(
-            "data/shared.txt", Entity(type="test/file", data={"content": "Local edit"}),
-        )
-        await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, handler_context,
-        )
-
-        base_version = cs.get(v1)
-        base_bindings = dict(collect_all_bindings(base_version.data["root"], "", cs))
-        remote_entity = Entity(type="test/file", data={"content": "Remote edit"})
-        remote_h = cs.put(remote_entity)
-        remote_extra = Entity(type="test/file", data={"content": "Extra"})
-        remote_extra_h = cs.put(remote_extra)
-        remote_bindings = dict(base_bindings)
-        remote_bindings["data/shared.txt"] = remote_h
-        remote_bindings["data/extra.txt"] = remote_extra_h
-        remote_trie_root = build_trie(sorted(remote_bindings.items()), cs)
-        remote_version = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": remote_trie_root, "parents": sorted_parents([v1])},
-        )
-        v_remote = cs.put(remote_version)
-        _as_fetched(handler_context, "", v_remote)
-
-        result = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "", "remote_version": v_remote}},
-            handler_context,
-        )
-        data = result["result"]["data"]
-        assert data["status"] == "merged_with_conflicts"
-        assert "data/shared.txt" in data.get("conflicts", [])
-
-
 # =============================================================================
 # H-7 — a merge rule for one call (PROPOSAL-A-KEPT-VERSION-… §3c.3)
 # =============================================================================
@@ -2832,25 +2320,6 @@ class TestPerCallMergeRule:
             "CONTROL: preserve-on-conflict deleted the edit with no per-call "
             "rule — the per-call row cannot be attributed to the per-call value"
         )
-
-    @pytest.mark.asyncio
-    async def test_a_per_call_deletion_resolution_outranks_the_cascade(
-        self, handler_context,
-    ):
-        self._match_all(handler_context, "preserve-on-conflict")
-        v_remote = await self._delete_against_edit(handler_context)
-        r = await revision_handler(
-            "system/revision", "merge",
-            {"data": {"prefix": "", "remote_version": v_remote,
-                      "deletion_resolution": "deletion-wins"}},
-            handler_context,
-        )
-        assert r["status"] == 200, r
-        assert not self._bound(handler_context, "data/f.txt"), (
-            "a merge carrying deletion_resolution: deletion-wins kept the edit "
-            "— the per-call delete half did not outrank the cascade"
-        )
-        assert self._bound(handler_context, "data/other.txt")
 
     @pytest.mark.parametrize("dr", ["keep-both", "lww", "no-such-rule"])
     @pytest.mark.asyncio

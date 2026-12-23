@@ -112,13 +112,41 @@ def test_the_depth_that_remains(caveats, want) -> None:
 @pytest.mark.parametrize("caveats", [
     pytest.param([{"max_delegation_depth": 0}, None], id="leaf-D0"),
     pytest.param([None, {"max_delegation_depth": 1}, None], id="j1-D1"),
+    pytest.param([{"no_delegation": True}, None], id="no-delegation"),
+    pytest.param(
+        [{"no_delegation": True}, {"max_delegation_depth": 9}, None],
+        id="no-delegation-under-a-deep-ancestor",
+    ),
+    pytest.param([{"k_unknown": True}, None], id="not-understood"),
+    pytest.param(
+        [{"max_delegation_depth": 5}, {"max_delegation_depth": 1}, None],
+        id="a-passing-leaf-over-a-denying-link",
+    ),
 ])
-def test_a_denying_link_never_carries_a_negative_depth(caveats) -> None:
-    """An empty mint is not refused (N-e), so what a denying chain carries can
-    reach the wire; a negative ``max_delegation_depth`` is no ``primitive/uint``."""
+def test_a_denying_chain_carries_depth_zero(caveats) -> None:
+    """Core 0.8.4.18 §5.7 (``-N`` Am. 5, go G-20i-1): where the chain denies,
+    ``mint_caveats`` gives ``{max_delegation_depth: 0}``, so a mint that does
+    not refuse (an empty ``grants``, a handshake) passes on nothing further.
+    It carried the least over the links that *passed* — ``None`` under
+    ``no_delegation``, ``4`` from a passing leaf over a denying link — so an
+    empty ``request`` under ``no_delegation`` minted a token free to delegate."""
     carry = mint_caveats(_chain(*caveats), T0)
     assert carry.denied
-    assert carry.depth is None or carry.depth >= 0
+    assert carry.depth == 0, carry
+    assert carry.caveats() == {"max_delegation_depth": 0}
+
+
+def test_a_denying_chain_still_clamps_by_its_least_ttl() -> None:
+    """Core 0.8.4.18 §5.7: the denial's answer carries the ttl in force, so a
+    caller that does not refuse clamps the lifetime as an admitted mint does."""
+    carry = mint_caveats(
+        _chain({"no_delegation": True, "max_delegation_ttl": 30_000},
+               {"max_delegation_ttl": 60_000}, None),
+        T0,
+    )
+    assert carry.denied
+    assert carry.ttl == 30_000
+    assert carry.clamp_expiry(T0, None) == T0 + 30_000
 
 
 def test_the_least_ttl_clamps_and_is_not_carried() -> None:

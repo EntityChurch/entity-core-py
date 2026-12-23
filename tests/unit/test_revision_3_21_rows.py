@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 import entity_handlers.revision as revision
+import entity_handlers.revision_perfile as revision_perfile
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import ExecuteResult, HandlerContext
 from entity_core.peer.extensions import ExtensionContext
@@ -47,17 +48,14 @@ from entity_core.utils.ecf import (
 )
 from entity_handlers.auto_version import REVISION_CONFIG_TYPE, AutoVersionExtension
 from entity_handlers.revision import (
-    CONFLICT_TYPE,
     VERSION_ENTRY_TYPE,
     VersionRelationship,
     _check_relationship,
     _compute_prefix_hash,
     _config_path_for_prefix,
-    _conflict_path,
     _find_merge_base,
     _head_path,
     _remote_head_path,
-    keep_both_name,
     revision_handler,
     sorted_parents,
 )
@@ -158,8 +156,10 @@ def _live(ctx: HandlerContext, path: str) -> bytes | None:
 
 
 def _conflict(ctx: HandlerContext, path: str) -> Entity | None:
+    """The live record at `{PREFIX}.conflicts/{path}` (REVISION 4.0 §2.2); the
+    peer-local store this read under 3.21 is retired, and nothing writes it."""
     tree = ctx.emit_pathway.entity_tree
-    h = tree.get(tree.normalize_uri(_conflict_path(_compute_prefix_hash(ctx, PREFIX), path)))
+    h = tree.get(tree.normalize_uri(PREFIX + ".conflicts/" + path))
     return ctx.emit_pathway.content_store.get(h) if h is not None else None
 
 
@@ -195,55 +195,8 @@ def _two_pairs(cs: ContentStore, base_extra: dict[str, bytes] | None = None):
             return {"base": base, "x": x, "y": y, "X": big_x, "Y": big_y, "X1": x1, "Y1": y1}
 
 
-class TestRevKeepBothByContent:
-    """`REV-KEEP-BOTH-BY-CONTENT`: one entity at the path at every peer, the
-    smaller content hash, and the other beside it under one name. Red under a
-    rank by version hash: the two pairs' version orders are opposite."""
-
-    @pytest.mark.asyncio
-    async def test_three_peers_two_orders_one_entity_at_the_path(self) -> None:
-        cs = ContentStore()
-        w = _two_pairs(cs)
-        low, high = sorted((w["x"], w["y"]))
-        copy = keep_both_name("f", _hex8(high))
-        for mine, theirs in ((w["X1"], w["Y"]), (w["Y1"], w["X"]), (w["X"], w["Y"])):
-            peer = _peer(cs)
-            _set_head(peer, mine)
-            data = await _merge(peer, theirs, strategy="keep-both")
-            assert data["status"] == "merged", data
-            merged = _bindings(cs, data["version"])
-            assert merged["f"] == low, "the path is not the smaller content hash"
-            assert merged[copy] == high, "the other is not beside it under the one name"
-            assert _live(peer, "f") == low
-
-
-class TestRevConflictSideByContent:
-    """`REV-CONFLICT-SIDE-BY-CONTENT`: one unresolved conflict reached by two
-    pairs of heads whose version-hash order is opposite binds one entity at
-    the path in both results, and that entity is the conflict's `local`."""
-
-    @pytest.mark.asyncio
-    async def test_both_pairs_bind_low(self) -> None:
-        cs = ContentStore()
-        w = _two_pairs(cs)
-        low, high = sorted((w["x"], w["y"]))
-        for mine, theirs, my_entity in ((w["X1"], w["Y"], w["x"]), (w["Y1"], w["X"], w["y"])):
-            peer = _peer(cs)
-            _set_head(peer, mine)
-            data = await _merge(peer, theirs, strategy="manual")
-            assert data["status"] == "merged_with_conflicts", data
-            assert _bindings(cs, data["version"])["f"] == low
-            conflict = _conflict(peer, "f")
-            assert conflict is not None and conflict.type == CONFLICT_TYPE
-            assert (conflict.data["local"], conflict.data["remote"]) == (low, high)
-            side = conflict.data["caller_side"]
-            assert conflict.data[side] == my_entity, "caller_side does not name this peer's entity"
-            heads = {"local": conflict.data["version_local"], "remote": conflict.data["version_remote"]}
-            assert heads[side] == mine
-
-
 class TestTheOrderIsTheFloorFormats:
-    """§4.4.4: *"the floor format, compared as unsigned bytes"*, for sides
+    """REVISION 4.0 §2.2 (was §4.4.4): *"the floor format, compared as unsigned bytes"*, for sides
     homed at SHA-384 too (FOLLOWING §24.6, rust's reading). Drawn so the two
     SHA-384 hashes and the two floor hashes order the sides opposite ways,
     which is where go's validator fixture at `b8589af0` (native hashes) and
@@ -260,8 +213,11 @@ class TestTheOrderIsTheFloorFormats:
             if (ha < hb) != (fa < fb):
                 break
         low = ha if fa < fb else hb
-        assert revision._order_at_path(cs, ha, hb, "deterministic")[0] == low
-        assert revision._order_at_path(cs, hb, ha, "deterministic")[0] == low
+        # REVISION 4.0 §2.2: the display shows the smallest content hash in
+        # the floor format; `PfWalk.content_key` is the order it ranks by.
+        walk = revision_perfile.PfWalk(cs)
+        assert min((ha, hb), key=walk.content_key) == low
+        assert min((hb, ha), key=walk.content_key) == low
 
 
 class TestPerCallStrategyDecidesOnlyEditAgainstEdit:
@@ -414,21 +370,6 @@ def _both_changed(cs: ContentStore) -> dict[str, Any]:
 class TestRevVirtualBaseDecidesNothing:
     """`REV-VIRTUAL-BASE-DECIDES-NOTHING` and `REV-VIRTUAL-BASE-CLEAN-TAKE`."""
 
-    def test_both_changed_binds_the_inner_base_and_no_copy(self) -> None:
-        """Under 23.2's inner result `k` would hold `low` with `high` beside
-        it, and `m` the merged record (asserted mergeable first)."""
-        cs = ContentStore()
-        w = _both_changed(cs)
-        peer = _peer(cs)
-        assert revision._three_way_fields(
-            cs, w["m0"], _bindings(cs, w["P"])["m"], _bindings(cs, w["Q"])["m"], store=False,
-        ) is not None, "the fixture's record must be one a deciding merge would merge"
-        _name, bindings, shallow = _find_merge_base(peer, frozenset({w["H1"]}), frozenset({w["H2"]}))
-        assert shallow is None and bindings is not None
-        assert bindings["k"] == w["k0"]
-        assert bindings["m"] == w["m0"]
-        assert not [p for p in bindings if ".keep-both-" in p]
-
     def test_clean_take_binds_the_change(self) -> None:
         """Red under the inner base's entity at every differing path."""
         cs = ContentStore()
@@ -489,52 +430,6 @@ def _delete_and_edit(cs: ContentStore, strategy: str, *, edit_after_marker: bool
         e1 = _version(cs, {**b, "f": e, "ee": _doc(cs, c=f"ee-{n}")}, [big_e])
         if (d1 < big_e) != (d < e1):
             return {"D": d, "E": big_e, "D1": d1, "E1": e1, "e": e}
-
-
-class TestRevFallthroughEditHolds:
-    """`REV-FALLTHROUGH-EDIT-HOLDS`: the edit is bound in both results, and
-    at each a conflict entity whose `local` is the edit and whose `remote` is
-    absent. Red under a rank by version hash: py bound the side the version
-    order put first, which in one of the two pairs is the deletion marker."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("strategy", ["three-way", "manual"])
-    async def test_the_edit_is_bound_from_both_pairs(self, strategy: str) -> None:
-        cs = ContentStore()
-        w = _delete_and_edit(cs, strategy)
-        for mine, theirs, editor in ((w["D1"], w["E"], False), (w["E1"], w["D"], True)):
-            peer = _peer(cs)
-            _set_head(peer, mine)
-            data = await _merge(peer, theirs)
-            assert data["status"] == "merged_with_conflicts", data
-            assert _bindings(cs, data["version"])["f"] == w["e"]
-            assert _live(peer, "f") == w["e"]
-            conflict = _conflict(peer, "f")
-            assert conflict is not None
-            assert conflict.data["local"] == w["e"] and conflict.data.get("remote") is None
-            assert conflict.data["caller_side"] == ("local" if editor else "remote")
-
-
-class TestRevKeepBothFallthroughEditHolds:
-    """`REV-KEEP-BOTH-FALLTHROUGH-EDIT-HOLDS`: under `keep-both`, the edit at
-    the path, no `.keep-both-` path and no conflict entity, with the edit
-    drawn to sort after the marker. Red under a marker ranked by content
-    hash, which would keep the marker at the path and the edit beside it."""
-
-    @pytest.mark.asyncio
-    async def test_the_edit_holds_from_both_ends(self) -> None:
-        cs = ContentStore()
-        w = _delete_and_edit(cs, "keep-both", edit_after_marker=True)
-        for mine, theirs in ((w["D"], w["E"]), (w["E"], w["D"])):
-            peer = _peer(cs)
-            _set_head(peer, mine)
-            data = await _merge(peer, theirs)
-            assert data["status"] == "merged", data
-            merged = _bindings(cs, data["version"])
-            assert merged["f"] == w["e"]
-            assert not [p for p in merged if ".keep-both-" in p]
-            assert not [h for h in merged.values() if is_deletion_marker(h)]
-            assert _conflict(peer, "f") is None
 
 
 # =============================================================================

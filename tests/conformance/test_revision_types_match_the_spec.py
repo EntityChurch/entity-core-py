@@ -47,10 +47,19 @@ _REQUIRED = re.compile(r"`([a-z_]+)` is required")
 Shape = tuple[str | None, str | None, bool]
 
 
+#: Names a spec block uses for a shape that is no type of its own, and what
+#: a peer publishes for it. `FrontierWrite` is *"a CBOR map inside the
+#: record's data, not an entity type"* (REVISION 4.0 §2.2).
+_INLINE = {"FrontierWrite": "primitive/any"}
+
+
 def _spec_shape(text: str) -> Shape:
     if text.count("{") != text.count("}"):
         return (None, None, "optional: true" in text)
     ref = re.search(r'"([^"]+)"', text)
+    if ref and ref.group(1) in _INLINE:
+        kind = next((k for k in ("array_of", "map_of") if text.startswith("{" + k)), "scalar")
+        return (kind, _INLINE[ref.group(1)], "optional: true" in text)
     kind = next((k for k in ("array_of", "map_of") if text.startswith("{" + k)), "scalar")
     return (kind, ref.group(1) if ref else None, "optional: true" in text)
 

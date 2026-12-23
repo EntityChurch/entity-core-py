@@ -31,6 +31,34 @@ deleting the thing.**
 
 ---
 
+## SA-PY-191 — COMPUTE §4.1 ceilings an entity-native handler's own reads by its serve bound; core §6.8 row 2 says its grant alone
+
+**Status:** open. Found 2026-12-21 fixing go `-21-q` G-21q-1; routed in py `-21-e` (to arch and go; cc rust,
+keystone). py now takes core's reading, which is go's.
+
+**The text.** `EXTENSION-COMPUTE` §4.1, `compute/lookup/tree`: *"`check_caller_path("get", path, ctx.capability,
+ctx.serve_bound, …)`"*, with *"`ctx.serve_bound` is the serve bound of the handler whose authority the evaluation
+runs under — … the entity-native handler's own for entity-native dispatch"*; §10.1 repeats it as a MUST. Core §6.8's
+table, row 2: a path the handler touches *"on its own behalf … the executing handler's own grant, and only that
+`[MUST]`"*; and of hashes, *"For an access a handler makes on its own behalf (row 2), every *readable* in this rule
+is judged under the executing handler's own grant."* On the entity-native road `ctx.capability` is the handler's
+grant, so §4.1 reads its own reads as row 1 with the grant standing in for a principal.
+
+**Where they differ.** Only where `max_scope` M is declared and is not a superset of grant G: §4.1 gives G ∩ M,
+core gives G. go's row `entity_native.caller_behalf_ceiling_is_the_serve_bound` (arm 1: M does not cover the
+handler's own program) needs core's reading. py applied §4.1 and was refused its own program,
+`compute/error{not_found}`, once the first defect behind G-21q-1 was fixed.
+
+**What we did.** `EvalContext._check_caller_path` skips the serve bound on the entity-native road (go:
+`ServeBound` nil there, `CallerBehalfCeiling` only on a caller-behalf `compute/apply`). Pinned by
+`tests/integration/test_c_row_70_caller_behalf_serve_bound_on_the_wire.py` arms 1 and 2.
+
+**Proposed edit** (§4.1's comment): *"`ctx.serve_bound` is compute's serve bound for explicit eval and reactive.
+On entity-native dispatch the evaluation is the handler's own act (core §6.8 row 2) and has no serve bound; the
+handler's serve bound ceilings only a `compute/apply` under a capability the expression supplies (row 1)."*
+
+---
+
 ## SA-PY-190 — per-file DRAFT 10 §18.3: a pick skips every path shaped like a kept copy, including a file a person kept
 
 **Status:** ✅ **ruled** by per-file DRAFT 11 §19.2 (arch `-18-l`), as proposed: a pick does not apply a record or a

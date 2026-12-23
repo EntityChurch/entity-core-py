@@ -1,9 +1,8 @@
 """The per-file merge's rows (per-file DRAFT 9 §8 and its amendments), in process.
 
 `PROPOSAL-EACH-FILE-IS-DECIDED-BY-ITS-OWN-WRITES-A-SYNC-MERGE-DECIDES-NOTHING-
-AND-A-CONFLICT-TRAVELS-IN-THE-VERSION` is a switch here, as at go and rust: a
-peer built with `RevisionPerFileExtension` runs it, every other peer runs
-`EXTENSION-REVISION` 3.22.
+AND-A-CONFLICT-TRAVELS-IN-THE-VERSION`, folded as `EXTENSION-REVISION` 4.0, is
+every peer's merge; the switch it ran behind is retired.
 
 The first twelve classes are go's `revision_perfile` wire rows
 (`cmd/internal/validate/revision_perfile.go`), driven the way go drives them:
@@ -60,14 +59,12 @@ _n = count()
 class Rig:
     """One peer, one prefix: writers are branches of it, as go's wire rig."""
 
-    def __init__(self, *, perfile: bool = True) -> None:
+    def __init__(self) -> None:
         cs = ContentStore()
         keypair = Keypair.generate()
         self._keypair = keypair
         self.emit = EmitPathway(cs, EntityTree(keypair.peer_id))
         grant_own_code(self.emit, keypair, "system/revision")
-        if perfile:
-            pf.enable(self.emit)
         self.cs = cs
         self.ctx = HandlerContext(
             local_peer_id=keypair.peer_id, remote_peer_id="caller",
@@ -306,6 +303,107 @@ class TestDeleteAgainstAnEdit:
             rule(strategy="manual", deletion_resolution="three-way-fallthrough"),
         )
         names(rig.record(root, "doc"), [d, ed], [None, e])
+
+    @pytest.mark.asyncio
+    async def test_under_keep_both_the_edit_holds_with_no_copy(self) -> None:
+        """`REV-KEEP-BOTH-FALLTHROUGH-EDIT-HOLDS`, restated from 3.21: under
+        `keep-both`, a delete against an edit keeps the edit at the path, no
+        copy beside it and no record (the default `preserve-on-conflict`)."""
+        rig, _d, _ed, e, _m, root = await self._run(rule(strategy="keep-both"))
+        assert rig.no_record(root, "doc")
+        assert not [k for k in _bindings(rig, root) if ".keep-both-" in k]
+
+
+def _bindings(rig: Rig, root: bytes) -> dict[str, bytes]:
+    return dict(collect_all_bindings(root, "", rig.cs))
+
+
+class TestWhatCountsAsARuleRecord:
+    """REVISION 4.0 §2.3a *What counts*, restated from 3.21's rule-from-base
+    rows (`REV-RULE-IN-THE-STATE` arm 3, `REV-RULE-MARKER-1`, the skipped
+    entry and the malformed record). The state's `.merge-rule` is read; a
+    `keep-both` entry is the tell, since it alone keeps a copy beside `doc`.
+    **Mutation:** a reader that takes any entity at `.merge-rule`."""
+
+    async def _copies(self, rig: Rig, extra: dict[str, Entity], remove_rule: bool = False) -> list[str]:
+        base = await rig.commit_at(None, {"doc": doc("base"), **extra})
+        a = await rig.commit_at(base, {"doc": doc("a")})
+        b = await rig.commit_at(base, {"doc": doc("b")}, delete=(".merge-rule",) if remove_rule else ())
+        m = await rig.merge(a, b)
+        root = rig.entry(m["version"])["root"]
+        assert not rig.no_record(root, "doc"), "CONTROL: doc is open"
+        return [k for k in _bindings(rig, root) if ".keep-both-" in k]
+
+    @pytest.mark.asyncio
+    async def test_control_a_keep_both_record_keeps_a_copy(self) -> None:
+        assert await self._copies(Rig(), {".merge-rule": rule(strategy="keep-both")})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("where,entity", [
+        pytest.param(".merge-rule", Entity(type="test/not-a-rule", data={
+            "rules": [{"pattern": "*", "strategy": "keep-both"}]}), id="another-type"),
+        pytest.param("notes/.merge-rule", rule(strategy="keep-both"), id="a-nested-rule"),
+    ])
+    async def test_another_type_or_a_nested_rule_is_no_record(self, where, entity) -> None:
+        assert await self._copies(Rig(), {where: entity}) == []
+
+    @pytest.mark.asyncio
+    async def test_rev_rule_marker_1_a_deletion_marker_is_no_record(self) -> None:
+        """`REV-RULE-MARKER-1`: one writer deletes `.merge-rule`, so the state
+        binds the marker there: no rule record, the default, no `409`."""
+        copies = await self._copies(Rig(), {".merge-rule": rule(strategy="keep-both")}, remove_rule=True)
+        assert copies == []
+
+    @pytest.mark.asyncio
+    async def test_a_skipped_entry_hands_the_path_to_the_next(self) -> None:
+        """§2.3a: a record that names a handler is skipped, and the next entry
+        decides. (Not `lww`: *"accepted and MUST NOT resolve"*, it decides.)"""
+        two = Entity(type=MERGE_RULE_TYPE, data={"rules": [
+            {"pattern": "*", "strategy": "handler", "handler": "app/merge/x"},
+            {"pattern": "*", "strategy": "keep-both"}]})
+        assert await self._copies(Rig(), {".merge-rule": two})
+
+    @pytest.mark.asyncio
+    async def test_malformed_rules_is_a_record_and_every_path_takes_the_default(self) -> None:
+        bad = Entity(type=MERGE_RULE_TYPE, data={"rules": "keep-both"})
+        assert await self._copies(Rig(), {".merge-rule": bad}) == []
+
+
+class TestTheDisplayIsByContent:
+    """`REV-CONFLICT-SIDE-BY-CONTENT` and `REV-KEEP-BOTH-BY-CONTENT`, restated
+    from 3.21 (REVISION 4.0 §2.2): an open path shows the edit with the
+    smallest content hash, never the one a version order puts first; under
+    `keep-both` the other is beside it, named from its own content. The two
+    writes are drawn so the version-hash order and the content-hash order are
+    opposite. **Mutation:** the display ranked by version hash."""
+
+    async def _opposite(self, rig: Rig, merge_rule: Entity | None):
+        set_ = {"doc": doc("base")}
+        if merge_rule is not None:
+            set_[".merge-rule"] = merge_rule
+        base = await rig.commit_at(None, set_)
+        for _ in range(64):
+            ea, eb = doc("a"), doc("b")
+            a = await rig.commit_at(base, {"doc": ea})
+            b = await rig.commit_at(base, {"doc": eb})
+            if (a < b) != (ea.compute_hash() < eb.compute_hash()):
+                return a, b, ea.compute_hash(), eb.compute_hash()
+        raise AssertionError("no opposite pair in 64 draws")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("merge_rule", [None, "keep-both"])
+    async def test_the_smaller_content_hash_is_shown_from_both_ends(self, merge_rule) -> None:
+        rig = Rig()
+        a, b, ha, hb = await self._opposite(
+            rig, rule(strategy=merge_rule) if merge_rule else None)
+        low, high = sorted((ha, hb))
+        for local, remote in ((a, b), (b, a)):
+            m = await rig.merge(local, remote)
+            root = rig.entry(m["version"])["root"]
+            assert rig.at(root, "doc") == low, (local == a, merge_rule)
+            assert rig.record(root, "doc").shown == low
+            copy = pf.copy_name("doc", high)
+            assert rig.at(root, copy) == (high if merge_rule == "keep-both" else None)
 
 
 class TestNoSpuriousConflict:
@@ -618,19 +716,16 @@ class TestKeepBoth:
         names(rig.record(nroot, "doc.txt"), [kept, c], [shown, ec.compute_hash()])
 
 
-class TestSwitchOff:
-    """A peer not built per-file runs `EXTENSION-REVISION` 3.22: no mark, no
-    record in the version."""
-
     @pytest.mark.asyncio
-    async def test_the_landed_merge(self) -> None:
-        rig = Rig(perfile=False)
-        _base, (a, b), _ents = await rig.fork("doc", 2)
-        m = await rig.merge(a, b)
-        ver = rig.entry(m["version"])
-        assert "derived" not in ver
-        assert rig.no_record(ver["root"], "doc")
-
+    async def test_status_names_the_kept_copy(self) -> None:
+        """py's `status.keep_both_paths` (no spec field; py's own surface)
+        names a kept copy the caller may read. Moved here from the retired
+        per-call keep-both row."""
+        rig = Rig()
+        _shown, _other, copy = await _keep_both_open(rig)
+        st = await rig.op("status")
+        assert st["status"] == 200, st
+        assert copy in (st["result"]["data"].get("keep_both_paths") or []), st
 
 class TestPullComputesTheDerivedTree:
     """§12.4 site 1, `REV-PULL-RACES-GOING-IN`'s condition: a receiver never
@@ -782,9 +877,8 @@ class TestADeepenFetchesTheTrees:
     `REV-SHALLOW-REFUSES` against py's per-file build)."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("perfile", [False, True])
-    async def test_every_admitted_version_has_its_tree(self, perfile: bool) -> None:
-        remote, follower = Rig(), Rig(perfile=perfile)
+    async def test_every_admitted_version_has_its_tree(self) -> None:
+        remote, follower = Rig(), Rig()
         _wire(follower, remote, entries_only=True)
         c1 = await remote.commit_at(None, {"x": doc("x")})
         pull = {"remote": remote.ctx.local_peer_id}
@@ -1433,6 +1527,104 @@ class TestOwnResolutionUnbindsCopies:
             assert rig.live(c) is None
 
 
+def _keep_both_naming(field_name: str) -> Entity:
+    """A keep-both rule. Two of these naming different fields agree on
+    `rules` and differ on `keep_both_fields`, so `.merge-rule` is open under
+    the default, and the edit it displays is a keep-both rule either way."""
+    return Entity(type=MERGE_RULE_TYPE, data={
+        "rules": [{"pattern": "*", "strategy": "keep-both"}], "keep_both_fields": [field_name],
+    })
+
+
+class TestMergeRuleTakesTheDefaultAndIsRecordedWhenOpen:
+    """REVISION 4.0 §3.6 step 2 (arch A-19h-3, B-607) and 4.1's *"an open
+    `.merge-rule` gives no rule to any reader"* (§2.3a; A-19l-4, rust
+    R-19f-1); go's `rev_pf_merge_rule_takes_the_default`. `.merge-rule` is
+    decided under the default rule and that decision is its state; open, it
+    is displayed like any path, its record at `.conflicts/.merge-rule`, and no
+    reader — the sync merge, the merge a person asks for, own resolution —
+    takes a rule from it. py re-decided it under the rule it yielded and
+    skipped its record, so an open rule was a divergence no peer showed.
+    **Mutations:** the record skipped; the asked merge reading the displayed
+    rule."""
+
+    @pytest.mark.asyncio
+    async def test_one_field_each_merges_to_one_record(self) -> None:
+        rig = Rig()
+        r0 = {"rules": [{"pattern": "*", "strategy": "three-way"}]}
+        base = await rig.commit_at(None, {"doc.txt": doc("base"),
+                                          ".merge-rule": Entity(type=MERGE_RULE_TYPE, data=r0)})
+        a = await rig.commit_at(base, {".merge-rule": Entity(type=MERGE_RULE_TYPE, data={
+            **r0, "keep_both_order": "edited_at"})})
+        b = await rig.commit_at(base, {".merge-rule": Entity(type=MERGE_RULE_TYPE, data={
+            **r0, "keep_both_fields": ["content"]})})
+        m = await rig.merge(a, b)
+        root = rig.entry(m["version"])["root"]
+        rec = rig.at(root, ".conflicts/.merge-rule")
+        assert rec is None or is_deletion_marker(rec), "the default merged the two fields"
+        merged = rig.cs.get(rig.at(root, ".merge-rule")).data
+        assert merged["keep_both_order"] == "edited_at" and merged["keep_both_fields"] == ["content"]
+
+    @pytest.mark.asyncio
+    async def test_the_same_field_is_open_recorded_and_gives_no_rule(self) -> None:
+        rig = Rig()
+        base = await rig.commit_at(None, {"doc.txt": doc("base"), ".merge-rule": rule(strategy="three-way")})
+        ea, eb = doc("a"), doc("b")
+        a = await rig.commit_at(base, {"doc.txt": ea, ".merge-rule": _keep_both_naming("x")})
+        b = await rig.commit_at(base, {"doc.txt": eb, ".merge-rule": _keep_both_naming("y")})
+        m = await rig.merge(a, b)
+        root = rig.entry(m["version"])["root"]
+        rec = rig.at(root, ".conflicts/.merge-rule")
+        assert rec is not None and not is_deletion_marker(rec), (
+            "an open `.merge-rule` travels in the version with its record (P-3)")
+        assert rig.live(".conflicts/.merge-rule") == rec
+        # The default rule decided `doc.txt`: open, recorded, no kept copy —
+        # neither keep-both's copies nor source-wins's pick.
+        doc_rec = rig.at(root, ".conflicts/doc.txt")
+        assert doc_rec is not None and not is_deletion_marker(doc_rec), m
+        for e in (ea, eb):
+            assert rig.at(root, pf.copy_name("doc.txt", e.compute_hash())) is None
+
+    @pytest.mark.asyncio
+    async def test_a_merge_a_person_asks_for_reads_no_rule_from_it(self) -> None:
+        """The asked merge's reader (§2.3a, 4.1): a call naming no `strategy`
+        takes each path's strategy from the rule record, and an open
+        `.merge-rule` gives none, so the default three-way leaves `doc.txt`
+        open. Read from the displayed rule, keep-both naming no field that
+        conflicts (`title`) would decide it, taking the shown `content`."""
+        rig = Rig()
+        base = await rig.commit_at(None, {"doc.txt": doc("base"), ".merge-rule": rule(strategy="three-way")})
+        ea, eb = doc("a"), doc("b")
+        a = await rig.commit_at(base, {"doc.txt": ea, ".merge-rule": _keep_both_naming("x")})
+        b = await rig.commit_at(base, {"doc.txt": eb, ".merge-rule": _keep_both_naming("y")})
+        m = await rig.merge(a, b, keep_both_fields=["title"])
+        root = rig.entry(m["version"])["root"]
+        assert "doc.txt" in (m.get("conflicts") or []), m
+        doc_rec = rig.at(root, ".conflicts/doc.txt")
+        assert doc_rec is not None and not is_deletion_marker(doc_rec), m
+        for e in (ea, eb):
+            assert rig.at(root, pf.copy_name("doc.txt", e.compute_hash())) is None
+
+    @pytest.mark.asyncio
+    async def test_a_peers_own_resolution_reads_no_rule_from_it(self) -> None:
+        """Own resolution's reader (§2.3a, 4.1): the peer's own `keep-both`
+        entry takes its `keep_both_*` from the rule record, and an open
+        `.merge-rule` gives none, so `keep_both_fields` is absent, names every
+        field, and the unit stays open: the derived version stands. Read from
+        the displayed rule (`keep_both_fields: ["x"]`, naming no field that
+        conflicts), the peer would write its own resolution."""
+        rig = Rig()
+        await _configure(rig, "doc.txt", strategy="keep-both")
+        base = await rig.commit_at(None, {"doc.txt": doc("base"), ".merge-rule": rule(strategy="three-way")})
+        a = await rig.commit_at(base, {"doc.txt": doc("a"), ".merge-rule": _keep_both_naming("x")})
+        b = await rig.commit_at(base, {"doc.txt": doc("b"), ".merge-rule": _keep_both_naming("y")})
+        m = await rig.merge(a, b)
+        assert rig.entry(m["version"]).get("derived") is True, "the peer resolved by the displayed rule"
+        root = rig.entry(m["version"])["root"]
+        doc_rec = rig.at(root, ".conflicts/doc.txt")
+        assert doc_rec is not None and not is_deletion_marker(doc_rec), m
+
+
 class TestAskedMergeUnbindsCopies:
     """§11.3, §16.4 in a merge a person asks for: `source-wins` over the
     `keep-both` unit the sync merge opens decides it, and the unit's kept
@@ -1504,6 +1696,45 @@ class TestAutoVersionKeepsNothingInStep:
         assert rig.at(root, "doc") == ex.compute_hash()
         assert is_deletion_marker(rig.at(root, ".conflicts/doc"))
         assert rig.live(".conflicts/doc") == live_record
+
+    async def _auto_versioned_write(self, rig: Rig) -> tuple[bytes, bytes]:
+        _base, writes, _ents = await rig.fork("doc", 2)
+        await rig.merge(writes[0], writes[1])
+        record = rig.live(".conflicts/doc")
+        assert record is not None, "CONTROL: the merge transcribed the record"
+        _start_auto_version(rig)
+        rig.put("doc", doc("written-under-auto-version"))
+        head = await _head(rig)
+        assert rig.live(".conflicts/doc") == record, "CONTROL: auto-version left the record"
+        return head, record
+
+    @pytest.mark.asyncio
+    async def test_a_dedup_commit_brings_the_live_record_into_step(self) -> None:
+        """DRAFT 13 §21.1 (arch A-19g-1, G-19c-1 ruled yes): *"`commit` keeps
+        the live tree in step with the version it answers, whether it moved
+        the head or found the head already there (§6.2)"*. The commit after an
+        auto-versioned write dedups and answers the head; py returned before
+        the record steps, so the closed conflict's record stayed in the live
+        tree. **Mutation:** the dedup road returns before the record steps."""
+        rig = Rig()
+        head, _record = await self._auto_versioned_write(rig)
+        r = await rig.op("commit")
+        assert r["status"] == 200, r
+        assert r["result"]["data"]["version"] == head, "CONTROL: the commit dedups"
+        assert rig.live(".conflicts/doc") is None
+
+    @pytest.mark.asyncio
+    async def test_a_dedup_commit_whose_caller_may_not_put_the_record_is_refused_whole(self) -> None:
+        """A-19g-1's denial arm on the dedup road: the same refusal whole
+        (§9.5), nothing written, head where it was."""
+        rig = Rig()
+        head, record = await self._auto_versioned_write(rig)
+        r = await revision_handler(
+            "system/revision", "commit", {"data": {"prefix": PREFIX}}, _scoped_ctx(rig, PUT_ELSEWHERE),
+        )
+        assert (r["status"], r["result"]["data"].get("code")) == (403, "capability_denied"), r
+        assert await _head(rig) == head
+        assert rig.live(".conflicts/doc") == record
 
 
 class TestCommitMovesTheLiveRecords:
@@ -1584,3 +1815,74 @@ class TestCommitWhoseCallerMayNotPutTheRecord:
         r = await self._commit(rig, PUT_ELSEWHERE)
         assert r["status"] == 200, r
         assert rig.live(".conflicts/doc") == record
+
+
+class TestBehindASyncMergeFastForwards:
+    """`REV-BEHIND-A-SYNC-MERGE-FAST-FORWARDS` (go
+    `rev_pf_behind_a_sync_merge_is_a_fast_forward`; 4.2 §4.4.4, workbench
+    G-21d-1): ``a`` and ``b`` write different paths and go in by a sync merge
+    ``M``. From ``a``, a merge of ``M`` answers `fast_forward` naming ``M``
+    whatever the call carries, dry or written. ``M``'s cover is its two
+    writing versions, so the cover's size is not the test. **Mutation:** the
+    fast-forward word tested on ``len(m.cover) == 1``, and every arm carrying
+    a strategy answers `merged`."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry", [True, False])
+    @pytest.mark.parametrize("strategy", [None, "three-way", "keep-both"])
+    async def test_every_call_from_behind_fast_forwards(self, strategy: str | None, dry: bool) -> None:
+        rig = Rig()
+        base = await rig.commit_at(None, {"stable": doc("stable")})
+        a = await rig.commit_at(base, {"a.txt": doc("a")})
+        b = await rig.commit_at(base, {"b.txt": doc("b")})
+        m = await rig.merge(b, a)
+        assert m["status"] == "merged" and m["version"] is not None, m
+        extra: dict[str, Any] = {"strategy": strategy} if strategy else {}
+        if dry:
+            extra["dry_run"] = True
+        got = await rig.merge(a, m["version"], **extra)
+        assert (got["status"], got.get("version")) == ("fast_forward", m["version"]), got
+        head = (await rig.op("status"))["result"]["data"].get("head")
+        assert head == (a if dry else m["version"])
+
+
+class TestAskedMergeNeverOwnResolution:
+    """`REV-ASKED-MERGE-NEVER-OWN-RESOLUTION` (go
+    `rev_pf_asked_merge_never_falls_to_own_resolution`; 4.2 §4.4.4 *"if asked
+    is not empty … elif len(N) > 1: own_resolution"*, §5.1 *"Nothing decided,
+    no version: the answer is the sync merge's"*). Under a `manual` rule
+    record, ``a`` and ``b`` change two different fields of ``aw/doc``; the
+    peer's own entry for it is `three-way`, which would merge the fields. A
+    call carrying `manual` decides nothing and answers the sync merge's
+    derived version, ``aw/doc`` open. Control: no per-call value, the peer's
+    own write on top. **Mutation:** own resolution gated on the call having
+    decided something, and the `manual` arm comes back `merged`."""
+
+    @staticmethod
+    def _doc(x: int, y: int) -> Entity:
+        return Entity(type="test/revision-perfile-doc", data={"x": x, "y": y})
+
+    async def _fork(self, rig: Rig) -> tuple[bytes, bytes]:
+        await _configure(rig, "aw/doc", strategy="three-way")
+        base = await rig.commit_at(None, {"aw/doc": self._doc(0, 0), ".merge-rule": rule(strategy="manual")})
+        a = await rig.commit_at(base, {"aw/doc": self._doc(1, 0)})
+        b = await rig.commit_at(base, {"aw/doc": self._doc(0, 1)})
+        return a, b
+
+    @pytest.mark.asyncio
+    async def test_a_call_that_decides_nothing_answers_the_sync_merge(self) -> None:
+        rig = Rig()
+        a, b = await self._fork(rig)
+        got = await rig.merge(a, b, strategy="manual")
+        assert got["status"] == "merged_with_conflicts" and "aw/doc" in got["conflicts"], got
+        ve = rig.entry(got["version"])
+        assert ve.get("derived") is True, "the peer's own configuration resolved an asked merge"
+        rig.record(ve["root"], "aw/doc")
+
+    @pytest.mark.asyncio
+    async def test_control_with_no_per_call_value_the_peer_resolves(self) -> None:
+        rig = Rig()
+        a, b = await self._fork(rig)
+        got = await rig.merge(a, b)
+        assert got["status"] == "merged" and not got.get("conflicts"), got
+        _own_write(rig, got["version"], "aw/doc")

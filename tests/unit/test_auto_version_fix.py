@@ -50,13 +50,11 @@ class TestRevisionConfigShape:
         fields = type_system_revision_config().data["fields"]
         assert "checkout_under_auto_version" in fields
 
-    def test_merge_order_default_is_deterministic(self):
-        # The effective default lives in _handle_merge's config.get
-        # fallback, which we verify by reading the module source.
-        import entity_handlers.revision as rev
-        import inspect
-        src = inspect.getsource(rev._handle_merge)
-        assert 'merge_order", "deterministic"' in src
+    def test_merge_order_removed(self):
+        """REVISION 4.0 V4: `merge_order` is removed, since no merge orders
+        sides by it; a config carrying it is not refused, and it is not read."""
+        fields = type_system_revision_config().data["fields"]
+        assert "merge_order" not in fields
 
 
 # =============================================================================
@@ -228,23 +226,29 @@ class TestOrderingHooks:
     async def test_cherry_pick_head_after_bindings(
         self, handler_context, emit_pathway, recorder,
     ):
+        # Versioned under `data/`, not the universal prefix: under REVISION 4.0
+        # a pick decides every path both sides changed (§4.4.16), and the
+        # universal prefix's versions carry this prefix's own head pointer,
+        # which the version being picked and the head changed two ways
+        # (`undecided`). 3.21's merge picked through it.
         emit_pathway.emit("data/a.txt", Entity(type="test/file", data={"c": "a"}))
-        await _commit(handler_context, "")
+        await _commit(handler_context, "data/")
         emit_pathway.emit("data/b.txt", Entity(type="test/file", data={"c": "b"}))
-        v2 = await _commit(handler_context, "")
+        v2 = await _commit(handler_context, "data/")
 
         # Remove b.txt and cherry-pick it back.
         emit_pathway.entity_tree.remove(
             emit_pathway.entity_tree.normalize_uri("data/b.txt")
         )
-        await _commit(handler_context, "")
+        await _commit(handler_context, "data/")
 
         recorder.clear()
         res = await revision_handler(
             "system/revision", "cherry-pick",
-            {"data": {"prefix": "", "version": v2}}, handler_context,
+            {"data": {"prefix": "data/", "version": v2}}, handler_context,
         )
         assert res["status"] == 200
+        assert res["result"]["data"]["status"] == "cherry_picked", res
         _assert_one_act_order(recorder, "/data/b.txt")
 
     @pytest.mark.asyncio

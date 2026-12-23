@@ -38,13 +38,15 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4.16** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25**,
-`EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **3.22**
-and `EXTENSION-HOST-FILESYSTEM` **0.5** (3.20 and 0.5 each folding the amendment this peer built ahead of it: *two
+_Protocol: Entity Core Protocol **0.8.4.20** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25**,
+`EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **4.2**
+and `EXTENSION-HOST-FILESYSTEM` **0.5**. REVISION 4.0 is the per-file merge, *each file is decided by its own writes*,
+built here ahead of its fold behind a switch and now the only merge (3.20 and 0.5 each folding the amendment this peer built ahead of it: *two
 heads with one root go in by one cross-link*, and HOST-FILESYSTEM's Amendment 10; 3.21, FOLLOWING Amendments 11 to 15,
 built here after its fold; 3.22, FOLLOWING Amendment 16, *`since` names what the caller holds, and a version asked for
-in `frontier` is served*, built here ahead of its fold). Built ahead of their fold: `EXTENSION-REVISION`'s per-file
-draft DRAFT 12 (*each file is decided by its own writes*), behind a switch and off by default, the `EXTENSION-TREE`
+in `frontier` is served*, built here ahead of its fold), `EXTENSION-ROLE` **2.11** (which folded the proposal *a
+role mints only under a caller's capability* with its Amendments 1 to 3, built here ahead of the fold). Built ahead of
+their fold: the `EXTENSION-TREE`
 draft *a tracked root leaves out one set, on both roads*, and `APP-CONVENTION-FILES` Amendment 14 (*a file is a
 file-bundle entry*, links and empty directories with it). 0.8.4.10 folded the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to
 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the authority it
@@ -54,9 +56,10 @@ one and never dials*; 0.8.4.13 folded **`-J`** (*an entity-native handler runs t
 **`-K`** (*a caveat binds delegation from its carrier, the chain step runs its passes in one order*), `-C` Amendment 4
 and `-38-B` Amendment 1, with `EXTENSION-COMPUTE` 3.41 (*code that arrives as data runs with no authority*, *the
 content-store allowance is `true`*); 0.8.4.14 folded **`-L`** (*the code names what the peer cannot do*); 0.8.4.15 removed `-I` from the core (*when a
-host dials is the host's*), and this peer keeps that mode as its own (below). This peer built each before its fold. Also built, ahead of their fold: core **`-M`** DRAFT 1 with Amendments 1 and 2 (*what a reader
-verifies with travels to it, and two results are named*), core **`-N`** DRAFT 1 with Amendment 1 (*a mint at a caller's request passes
-on no more than the capability could*), `-C` Amendment 5 rows 59 and 60, Amendment 6 row 63 and Amendment 7 row 64, the `EXTENSION-COMPUTE` draft *a closure's
+host dials is the host's*), and this peer keeps that mode as its own (below); 0.8.4.17 is wording only; 0.8.4.18
+folded **`-N`** with its Amendment 5 (*a mint at a caller's request passes on no more than the capability could*); 0.8.4.19
+folded **`-M`** with its Amendments 1 to 5 (*what a reader verifies with travels to it, and two results are named*); 0.8.4.20
+folded **`-C`** rows 57 to 70 (*where a copy disagrees with its home, the home governs*). This peer built each before its fold. Also built, ahead of their fold: the `EXTENSION-COMPUTE` draft *a closure's
 authority follows its road, never its bytes, and a memo never crosses an authority* with its Amendment 1, the `EXTENSION-CONTINUATION` draft
 *a resume is judged before it consumes, keeps its chain and mints its delivery token* with its Amendment 1, **`EXTENSION-CONTENT` v3.9** (the
 drafts *the blob carries its chunk sizes* DRAFT 2, *one chunker for all content* DRAFT 1 with Amendment 1, and *a chunk
@@ -69,6 +72,38 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 
 ### Changed in ways that can break an existing caller
 
+- **Every peer runs `EXTENSION-REVISION` 4.0's merge, and the 3.21 merge is gone.** A path's state is decided by its
+  own writes; going in is a sync merge that decides nothing and is named `{root, parents: sorted(cover), derived:
+  true}`, so peers holding the same writes hold one version; an open conflict is a record at `{prefix}.conflicts/{p}`
+  inside the version, and a person closes it by writing. What a caller sees move: `merge` no longer reads a merge base
+  or this peer's own merge configuration (that decides only in the peer's own resolution, as a write on top of the
+  derived version); two heads over one root answer `merged`, never `converged_identical`; a per-call `strategy`
+  decides only what the sync merge left open; `cherry-pick` and `revert` take `strategy` and answer `undecided`
+  where they need a decision, and a pick that writes nothing mints no version; the peer-local conflict store under
+  `system/revision/{H}/conflicts/` and its `caller_side` are gone. Read conflicts from `.conflicts/` instead.
+- **`merge_order` is removed** (REVISION 4.0, V4 retired). A config carrying it is no longer refused and is not read;
+  it answered `400 config/invalid-merge-order` for an unknown value. `RevisionClient.set_config(merge_order=…)` is
+  removed, and `converged_identical` is gone from the SDK's merge statuses.
+- **The `entity-core start --revision-perfile` flag and `ENTITY_REVISION_PERFILE` are removed**: what they switched
+  on is now the only merge. The build has one image again.
+- **Five published `system/revision/*` types move, and their hashes with them.** `conflict` is 4.0's record, `{path,
+  frontier, shown?}`, which is what the merge already wrote (the published type was the retired peer-local shape);
+  `entry` gains the optional `derived` the merge already wrote; `config` loses `merge_order`; `cherry-pick-params`
+  and `revert-params` gain `strategy`.
+- **`system/role:define` judges a proposed grant readable before it measures the caller's authority** (the `EXTENSION-
+  ROLE` proposal's Amendment 3): an unreadable grant, a `peers` template among them (`peers` takes no template), is
+  `400 invalid_request`, or `400 unsupported_key_type` where a `peers` value in a key form the core does not admit is
+  the only defect. It was `403 scope_exceeds_authority`, which told a definer holding `*` that it lacked authority.
+- **A mint a denying chain does not refuse passes on nothing further** (core 0.8.4.18 §5.7). Under `no_delegation`,
+  an exhausted depth or an unreadable caveat, a `request` whose `grants` is empty is still admitted, and the token it
+  mints now carries `max_delegation_depth: 0` and lives within the chain's least `max_delegation_ttl`. It carried no
+  delegation caveat, so its holder could delegate it.
+- **Revoking a capability ends every grant built under it, however many own-behalf hops down** (core §6.2 rule 3).
+  A handler registered at a caller's request may register another on its own behalf, and that grant names the
+  first handler's grant as its `minted_under`. The liveness read followed one such link and stopped at the chain's
+  root, so with the caller's token revoked or expired, handlers two or more hops below it kept dispatching. It now
+  follows `minted_under` at every hop, and refuses a hop it cannot resolve, a cycle, or a walk past 64 links. The
+  same read decides a policy entry's liveness and IDENTITY's configured grants.
 - **The published `system/revision/fetch-params`, `pull-params` and `merge-params` types are REVISION 3.21's**,
   so their hashes change. `since` is declared a list of hashes and `fetch-params` gains `frontier`; `pull-params`
   declares `remote` required, as `pull` already treated it; `merge-params` and `pull-params` gain
@@ -79,16 +114,8 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   place is dropped alone. With no `since`, `pull` passes the content versions under its pointer for that remote, not
   the pointer itself, so a follower whose pointer is a cross-link the remote has since replaced no longer gets the
   whole history again.
-- **A merge chooses at each path by content, never by version hash** (REVISION 3.21 §4.4.4, *The order at a path*).
-  Under `deterministic`, `low` is the entity with the smaller content hash: it keeps the path under `keep-both`, it is
-  bound at an unresolved conflict and is the conflict's `local`, `target-wins` takes it and `source-wins` takes the
-  other. Each conflict says, per path, which side was the caller's (`caller_side`, `version_local`). These were all
-  decided by which of the two heads had the smaller version hash, so peers that met the same writes in a different
-  order kept different entities.
-- **On a criss-cross the merge base is a virtual base** (§3.3): the maximal common ancestors folded together, taking
-  only what one side changed. `find-ancestor` answers its name, `{root, parents: sorted(M)}`, which is no version
-  this peer holds. It was the member with the smallest hash, which conflicted again on paths both sides had already
-  resolved alike.
+- **On a criss-cross, `find-ancestor` answers the virtual base's name** (§3.3), `{root, parents: sorted(M)}`, which
+  is no version this peer holds. It answered the member with the smallest hash. No merge reads a merge base.
 - **A version is placed by the content versions under it** (§3.4): a peer at a cross-link over more content versions
   is `ahead` of one over fewer, and a follower at the smaller fast-forwards. They read as `diverged`.
 - **`checkout` leaves a live write alone** (§4.4.4 invariant (2)): a path whose live value is not what the committed
@@ -115,12 +142,10 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   pages by `cursor` and `limit` (default 256, at most 1000) in the byte order of the names, and reports `total`.
   `--files-exclude` keeps a path or a name pattern (`.ssh`, `*.pem`) out of every root; the peer's own state is
   always kept out.
-- **Two diverged heads with one root merge into one version named by the content versions under them.** `merge`
-  answers `converged_identical` with that `version`; it used to mint a version for every pair of heads, which two
-  peers following each other could repeat without end. Oscillation detection is gone: the `oscillation_detected`
-  status, the `oscillation_depth` config member (accepted, not read) and `RevisionClient.set_config`'s
-  `oscillation_depth` argument. `MERGE_STATUSES` now lists `stale_local_head_retry` and `remote_empty`. A conflict's
-  `version_local`/`version_remote` name the merge's ordered sides; `caller_side` says which is this peer's.
+- **Oscillation detection is gone**: the `oscillation_detected` status, the `oscillation_depth` config member
+  (accepted, not read) and `RevisionClient.set_config`'s `oscillation_depth` argument. Two peers holding the same
+  writes hold one version, so following each other ends. `MERGE_STATUSES` now lists `stale_local_head_retry` and
+  `remote_empty`.
 - **A request's ask is read at most at the peer's default.** A query `limit` above the maximum, or an evaluation
   budget or depth above the default, no longer makes entry order decide which grant entry applies. **A query naming
   `scope: "content_store"` that a grant admits answers `501 unsupported_scope`**: this peer keeps no content-store
@@ -148,9 +173,8 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   reads as the default.
 - **REVISION 3.18.** A `merge`, `cherry-pick` or `revert` whose head moved after it was read answers `200` with
   `status: "stale_local_head_retry"` and no `version`, and applies nothing. A transcription leaves alone a path whose
-  live value is neither the target's nor the replaced head's, so an uncommitted edit is no longer overwritten. A
-  fast-forward over a merge of this peer's own head records this peer's conflicts there, and a later fast-forward
-  that rebinds a conflicted path settles it. `fetch` pages by the frame when no `depth` is named, serves a prefix that
+  live value is neither the target's nor the replaced head's, so an uncommitted edit is no longer overwritten.
+  `fetch` pages by the frame when no `depth` is named, serves a prefix that
   has a history and no head, and omits `head` rather than sending `null`.
 - **`Connection.connect` refuses a dial that names no peer** and makes no discovery decision: pass `expected_peer_id`,
   or `accept_identity` to decide on the identity that answered. It raises `ValueError` before dialing.
@@ -161,18 +185,16 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 - **A peer no longer publishes a `system/signaling` manifest unless it runs the signaling node**, and a stored
   handler that declares a grant scope and holds no grant is refused `403 permission_denied`, where it answered `501`.
 
-- **A merge has one base, and a shallow history is never merged on a guess** (FOLLOWING R-3, Amendments 2, 4 and 6).
-  The base is the smallest-hash member of the most recent common ancestors held, the same whichever head is local; it
-  was the first common ancestor a walk met. Where a cut history could hide the answer, `merge` and `find-ancestor`
-  answer `409 shallow_history` with `version`, the version whose parents are not held, instead of merging. `pull`
+- **A shallow history is never merged on a guess** (REVISION 4.2 §3.4, §3.5). Where a cut history could hide the
+  answer, `merge` and `find-ancestor` answer `409 shallow_history` with `version`, a version whose parents are not
+  held, instead of merging; `find-ancestor` answers one base, the same whichever head is local. `pull`
   then asks the remote for those parents once and merges again, and answers `502 incomplete_walk` if they are not
   served; a `404 version_not_found` to any frontier it sends is `incomplete_walk` too, never `remote_refused`.
   Independent histories are `diverged`, so `VersionRelationship.UNRELATED` is gone.
-- **The merge base's `.merge-rule` decides before peer-local configuration** (FOLLOWING R-4 and Amendment 5). A
-  `system/revision/merge-rule` bound at the prefix's top-level `.merge-rule` in the merge base decides each path by its
-  first matching entry; a path no entry matches takes the default three-way, never this peer's per-type or per-path
-  config. An entry naming a handler is skipped. A record bound in the base and not held is `409 shallow_history`
-  naming the base. `cherry-pick` and `revert` never read it.
+- **A `.merge-rule` in the history decides before peer-local configuration** (REVISION 4.0 §2.3a). The
+  `system/revision/merge-rule` that is the merge's state at the prefix's top-level `.merge-rule` decides each path by
+  its first matching entry; a path no entry matches takes the default three-way. An entry naming a handler is
+  skipped. This peer's per-type and per-path configuration decides only in its own resolution, as a write on top.
 - **A request whose `bounds.chain_depth` is past 64 is refused `429 bounds_exceeded` at the dispatch layer**, over the
   wire and in process (EXTENSION-CONTINUATION §3.9); it was served unless it reached a continuation's advance.
 - **NETWORK `close` no longer sends a `connect` `close` EXECUTE** (EXTENSION-NETWORK revision 4). It ends the session by
@@ -190,7 +212,7 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   Both sides are kept only where a field `keep_both_fields` names conflicts (default: every field); a conflict only on
   other fields binds one entity. `merge` and `pull` accept `keep_both_fields` and `keep_both_order`, per call; with an
   order, the side whose `data` holds the greater unsigned value in that field keeps the path, otherwise the smaller
-  version hash. The copy is `{stem}.keep-both-{hex8}{ext}` (`notes.keep-both-0a1b2c3d.txt`), and `hex8` is now the
+  content hash. The copy is `{stem}.keep-both-{hex8}{ext}` (`notes.keep-both-0a1b2c3d.txt`), and `hex8` is now the
   first four bytes of the digest, as other implementations compute it: it was taken with the format code, so every
   name began `00` and two implementations merging one pair of heads made two versions.
 - **`system/revision:push` answers `501 unsupported_operation`.** It sent two operations no revision handler answers,
@@ -477,6 +499,34 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 
 ### Fixed
 
+- **An entity-native handler registered over the wire is ceilinged by the `max_scope` it declared** (core §6.8 row
+  1, as `-C` rows 65 and 70 amend it). An act its expression makes on its caller's behalf, a `compute/apply` under
+  the caller's capability, was bounded by the handler's own grant whatever its manifest declared: the
+  `max_scope` that `system/handler:register` stored was dropped when dispatch resolved the handler. So the
+  handler was refused a path its `max_scope` covers and its grant does not, and allowed a path its grant
+  covers and a narrower `max_scope` does not. **And what the handler reads on its own behalf is judged by its
+  grant alone** (§6.8 row 2): a declared `max_scope` that did not cover the handler's own program refused it
+  that program, on every registration road. A handler declaring no `max_scope` is unchanged.
+- **A merge over a shallow history finds the state wherever REVISION 4.2 §3.5 says it can** (*At a shallow
+  boundary*). A boundary is a version held without all its parents. The merge refused `409 shallow_history` the
+  moment a walk met one. It now walks to the boundary and decides from what it knows there: a path whose writes
+  all lie above the boundary takes them; a path no head wrote takes the heads' common binding; and where both heads
+  changed a path over a boundary that wrote it, the boundary is the base, and a conflict that leaves open is the
+  answer. Everywhere else, including wherever that base would resolve the path, the answer is still `409`, naming
+  the boundary 4.2 names. So the answer is the one a peer holding the whole history gives, or `409`. A history with
+  no boundary is merged exactly as before.
+- **A `merge` from strictly behind answers `fast_forward` whatever per-call values it carries** (REVISION 4.2
+  §4.4.4). Where the remote was itself a sync merge, a call carrying a `strategy` answered `merged`, naming the same
+  version. **And a call whose per-call values decide nothing is never resolved by this peer's own merge
+  configuration**: it answers the sync merge's version, the conflict left open. It was resolved by the peer's
+  configuration whenever the call's values decided nothing.
+- **A commit that finds the head already there keeps the live tree in step** (REVISION 4.0 §4.4.1): after an
+  auto-versioned write, the commit that dedups now unbinds the closed conflict's live record, under the caller's
+  capability and refused whole as any commit is. It left the record until the next merge or checkout.
+- **An open `.merge-rule` is recorded, and no merge reads a rule from it** (REVISION 4.0 §3.6, 4.1 §2.3a): its state
+  is its default-rule decision, displayed with a record at `.conflicts/.merge-rule` like any open path, and the sync
+  merge, a merge a person asks for and the peer's own resolution each take the default rule while it is open.
+
 - **A `merge` or `pull` answering `already_in_sync` or `already_ahead` names no `version`**, as `merge-result`
   declares. It named the local head, though nothing was made and the head did not move.
 - **Under the per-file merge, `resolve`'s `remaining_conflicts` counts only the conflicts the caller may read**, as
@@ -490,8 +540,7 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   from it still stops at `since`. It was withheld and the page came back empty, so a caller that held a version
   without its history could get one missing ancestor only by fetching the whole history again.
 - **A delete against an edit left open keeps the edit at the path** (REVISION 3.21 §2.3). Under
-  `three-way-fallthrough` the path's strategy now decides it; left open, the edit is bound and is the conflict's
-  `local`, with no `remote`. About half the time the deletion marker was bound instead and the file vanished. Under
+  `three-way-fallthrough` the path's strategy now decides it; left open, the edit is the one shown. About half the time the deletion marker was bound instead and the file vanished. Under
   `keep-both` the edit holds the path with no copy and no conflict.
 - **A per-call `source-wins` or `target-wins` decides only paths both sides changed.** It overrode every path the two
   heads bound differently, so a file only this side had changed went back to the other side's older entity.
@@ -678,8 +727,8 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   written and is recorded. A deletion from elsewhere moves a link (never what it points at) to the trash when the disk
   holds that link, and removes a directory only while it is empty.
 - `merge` and `pull` accept `keep_both_order_beside`: `keep_both_order` is then read from the entity each side's head
-  binds at the smallest key under `{prefix}{beside}{entity_hex}/` (kept-version §3r.1); the merge base's `.merge-rule`
-  may carry it, with `keep_both_order` and `keep_both_fields`.
+  binds at the smallest key under `{prefix}{beside}{entity_hex}/` (kept-version §3r.1); a `.merge-rule` record may
+  carry it, with `keep_both_order` and `keep_both_fields`.
 - `entity_core.protocol.bounds.MAX_CHAIN_DEPTH`, `CHAIN_DEPTH_BRAKE_CODE` and `Bounds.chain_depth_exceeded`;
   `ExecuteResponse.bounds_exceeded(request_id, message)`.
 - `EntityTree.add_change_listener(listener)` and `ArmedRecords.end_at(path)`.

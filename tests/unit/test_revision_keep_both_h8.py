@@ -65,9 +65,11 @@ def _first(base: Any, a: Any, b: Any) -> Any:
     return a if ha < hb else b
 
 
-def _version(ctx: HandlerContext, path: str, entity: Entity, parents: list[bytes]) -> bytes:
+def _version(
+    ctx: HandlerContext, path: str, entity: Entity, parents: list[bytes], rule: Entity,
+) -> bytes:
     cs = ctx.emit_pathway.content_store
-    root = build_trie([(path, cs.put(entity))], cs)
+    root = build_trie(sorted([(path, cs.put(entity)), (".merge-rule", cs.put(rule))]), cs)
     return cs.put(Entity(
         type=VERSION_ENTRY_TYPE, data={"root": root, "parents": sorted_parents(parents)},
     ))
@@ -77,23 +79,35 @@ async def _keep_both(
     ctx: HandlerContext, base: Any, mine: Any, theirs: Any, *, path: str = "f.txt", **extra: Any,
 ) -> tuple[str, dict[str, Entity]]:
     """Merge ``theirs`` into a head at ``mine`` under `keep-both`; the merged
-    version's hash and its bindings, as entities."""
+    version's hash and its bindings, as entities, less `.merge-rule` and the
+    records under `.conflicts/`.
+
+    REVISION 4.0: the rule is the state's `.merge-rule` record (§2.3a), so
+    `keep-both` and its `keep_both_*` ride there, in every version; a merge's
+    per-call value only decides (§5), and displays come from the state's
+    rule. These rows passed them per call under 3.21."""
     cs = ctx.emit_pathway.content_store
     tree = ctx.emit_pathway.entity_tree
     ph = _compute_prefix_hash(ctx, PREFIX)
-    b = _version(ctx, path, Entity(type="test/file", data=base), [])
-    m = _version(ctx, path, Entity(type="test/file", data=mine), [b])
-    t = _version(ctx, path, Entity(type="test/file", data=theirs), [b])
+    rule = Entity(type="system/revision/merge-rule", data={
+        "rules": [{"pattern": "*", "strategy": "keep-both"}], **extra,
+    })
+    b = _version(ctx, path, Entity(type="test/file", data=base), [], rule)
+    m = _version(ctx, path, Entity(type="test/file", data=mine), [b], rule)
+    t = _version(ctx, path, Entity(type="test/file", data=theirs), [b], rule)
     tree.set(tree.normalize_uri(_head_path(ph)), cs.put(Entity(type="system/hash", data={"hash": m})))
     tree.set(tree.normalize_uri(f"system/revision/{ph}/remotes/other-peer"), t)
     answer = await revision_handler(
         "system/revision", "merge",
-        {"data": {"prefix": PREFIX, "remote_version": t, "strategy": "keep-both", **extra}}, ctx,
+        {"data": {"prefix": PREFIX, "remote_version": t}}, ctx,
     )
     assert answer["status"] == 200, answer
     version = answer["result"]["data"]["version"]
     bindings = dict(collect_all_bindings(cs.get(version).data["root"], "", cs))
-    return version, {p: cs.get(h) for p, h in bindings.items()}
+    return version, {
+        p: cs.get(h) for p, h in bindings.items()
+        if p != ".merge-rule" and not p.startswith(".conflicts/")
+    }
 
 
 class TestTheName:

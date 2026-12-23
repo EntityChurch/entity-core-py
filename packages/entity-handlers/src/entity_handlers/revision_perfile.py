@@ -1,7 +1,8 @@
-"""The per-file merge, behind a switch.
+"""The per-file merge: `EXTENSION-REVISION` 4.0's, and the only one.
 
-`PROPOSAL-EACH-FILE-IS-DECIDED-BY-ITS-OWN-WRITES-A-SYNC-MERGE-DECIDES-NOTHING-
-AND-A-CONFLICT-TRAVELS-IN-THE-VERSION`, DRAFT 9 with §17: a path's state is a
+Folded from `PROPOSAL-EACH-FILE-IS-DECIDED-BY-ITS-OWN-WRITES-A-SYNC-MERGE-
+DECIDES-NOTHING-AND-A-CONFLICT-TRAVELS-IN-THE-VERSION` (DRAFT 9 to 13, whose
+section numbers the comments below cite): a path's state is a
 function of its **frontier**, the writes to it that no later write to it
 descends from (§2.2). Going in is a **sync merge**, which decides nothing, so
 two peers holding the same writes mint one version (§3). An open conflict is
@@ -9,11 +10,8 @@ recorded **inside the version**, at ``.conflicts/{p}`` (§4), and a person
 closes it by writing. A merge a person asks for is the sync merge plus that
 person's decisions, each a write (§5).
 
-The draft is not folded (it folds as `EXTENSION-REVISION` 4.0), so it is a
-switch here as at go (``-tags spike_perfile``) and rust (``FEATURES=perfile``):
-:class:`RevisionPerFileExtension` turns it on for one peer, and every other
-peer runs `EXTENSION-REVISION` 3.22 exactly as before. ``entity-core start
---revision-perfile`` adds the extension.
+It ran behind a switch while the draft was unfolded; 4.0 retired the 3.21
+merge with no dual mode (arch A-19h-1), and the switch with it.
 
 What a version carries, and the draft's section for it:
 
@@ -37,11 +35,11 @@ version not held is :class:`_ShallowHistoryError`, an entity not held
 from __future__ import annotations
 
 import weakref
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.own_code import real_pathway
 from entity_core.storage.trie import (
@@ -80,7 +78,7 @@ from entity_handlers.revision import (
 )
 
 if TYPE_CHECKING:
-    from entity_core.storage.emit import EmitPathway
+    pass
 
 #: Where a prefix's conflict records live: the trie-relative top level only
 #: (§4, §9.5 item 1). A `.conflicts` inside a directory is an ordinary path.
@@ -92,31 +90,6 @@ _KEEP_BOTH_MARK = ".keep-both-"
 # =============================================================================
 # The switch
 # =============================================================================
-
-#: The pathways of the peers this process runs per-file. Keyed by pathway,
-#: because the tests run several peers in one process.
-_ENABLED: weakref.WeakSet[Any] = weakref.WeakSet()
-
-
-def enable(emit: EmitPathway) -> None:
-    """Run the per-file merge on the peer whose pathway this is."""
-    _ENABLED.add(real_pathway(emit))
-
-
-def enabled(emit: Any) -> bool:
-    """Whether the peer whose pathway this is runs the per-file merge."""
-    return emit is not None and real_pathway(emit) in _ENABLED
-
-
-class RevisionPerFileExtension(Extension):
-    """Switches the revision handler of the peer it is built into to the
-    per-file merge. It adds no handler and no state of its own: the switch
-    is read wherever the merge, a writer or an apply differs."""
-
-    def initialize(self, ctx: ExtensionContext) -> None:
-        if ctx.emit_pathway is not None:
-            enable(ctx.emit_pathway)
-
 
 # =============================================================================
 # Small readings
@@ -332,6 +305,27 @@ def cache_of(emit: Any) -> PfCache:
 # =============================================================================
 
 
+#: ``PfWalk.reach3``'s three answers (4.2 §3.4 ``descends``).
+YES, NO, UNKNOWN = "yes", "no", "unknown"
+
+
+class _BaseAtBoundaryError(_ShallowHistoryError):
+    """The per-path base walk reached a boundary no write common to the
+    frontier supersedes (4.2 §3.5 *At a shallow boundary*, the first case's
+    second clause). ``reached``: every boundary the walk reached; ``found``:
+    whether it found any write; ``names``: the boundaries a failure names.
+    :meth:`PfWalk.decide` tries the third case on it; any other reader of the
+    base meets it as the `409` it is."""
+
+    def __init__(self, reached: frozenset[bytes], found: bool, names: frozenset[bytes]) -> None:
+        super().__init__(min(names))
+        self.reached = reached
+        self.found = found
+        self.names = names
+
+
+
+
 class PfWalk:
     """One operation's walk over the history."""
 
@@ -347,6 +341,13 @@ class PfWalk:
         self._base: dict[bytes, bytes | None] = {}
         self._named: dict[bytes, bytes] = {}
         self._bindings: dict[bytes, dict[str, bytes]] = {}
+        # A shallow history (4.2 §3.4, §3.5 *At a shallow boundary*).
+        self._shallow = False
+        self._held: dict[bytes, bool] = {}
+        self._clear: dict[bytes, bool] = {}
+        self._r3: dict[tuple[bytes, bytes], tuple[str, frozenset[bytes]]] = {}
+        self._hp: dict[tuple[bytes, bytes], bool] = {}
+        self._base_at: dict[str, bytes] = {}
 
     # -- versions ----------------------------------------------------------
 
@@ -404,9 +405,15 @@ class PfWalk:
         return self._gens[v]
 
     def descends(self, b: bytes, a: bytes) -> bool:
-        """Whether ``b`` strictly descends from ``a`` (§3.2's walk)."""
+        """Whether ``b`` strictly descends from ``a`` (§3.2's walk). Over a
+        shallow history, three-valued: an unanswered descent is no answer."""
         if a == b:
             return False
+        if self._shallow:
+            answer, ends = self.reach3(b, a)
+            if answer is UNKNOWN:
+                raise _ShallowHistoryError(min(ends))
+            return answer is YES
         key = (b, a)
         if key in self._desc:
             return self._desc[key]
@@ -432,6 +439,8 @@ class PfWalk:
 
     def maximal(self, members: Iterable[bytes]) -> list[bytes]:
         """The members no other member descends from, sorted."""
+        if self._shallow:
+            return self.maximal3(members)
         uniq = set(members)
         return sorted(
             v for v in uniq if not any(o != v and self.descends(o, v) for o in uniq)
@@ -603,6 +612,8 @@ class PfWalk:
 
     def frontier(self, q: str, v: bytes) -> list[bytes]:
         """``q``'s frontier under ``v`` (§2.2)."""
+        if self._shallow:
+            return self._frontier_shallow(q, [v])
         key = (v, q)
         if key in self._fr:
             return self._fr[key]
@@ -655,8 +666,12 @@ class PfWalk:
     def per_path_base(self, q: str, frontier: list[bytes]) -> list[bytes]:
         """§9.3's ``B``: the writes to ``q`` every member of the frontier
         descends from, that no other such write descends from."""
+        if q in self._base_at:
+            return [self._base_at[q]]
         if not frontier:
             return []
+        if self._shallow:
+            return self._per_path_base_shallow(q, frontier)
         common = self.below_writes(q, frontier[0])
         for f in frontier[1:]:
             common &= self.below_writes(q, f)
@@ -790,7 +805,33 @@ class PfWalk:
 
     def decide(self, q: str, frontier: list[bytes], rule: Any) -> PfState:
         """The state at ``q`` from its frontier (§2.2, §9.3), under the rule
-        record bound in the state (``None``: the default three-way)."""
+        record bound in the state (``None``: the default three-way).
+
+        Over a shallow history, 4.2 §3.5's third case where the base walk
+        could not be certified: the frontier descends from **one writing
+        boundary that binds** ``q``, and the walk down from it found no write
+        and reached no other boundary. That boundary's binding is then a base
+        of one member. Where it leaves ``q`` open it is the state, since a base
+        of several leaves it open too; where it resolves there is no answer."""
+        try:
+            return self._decide(q, frontier, rule)
+        except _BaseAtBoundaryError as at:
+            x = next(iter(at.reached)) if len(at.reached) == 1 and not at.found else None
+            if x is None or self.is_derived(x) or not self.raw(self.root(x), q)[1]:
+                raise _ShallowHistoryError(min(at.names)) from None
+            names: set[bytes] = set()
+            if not all(self._yes(f, x, names) for f in frontier):
+                raise _ShallowHistoryError(min(names | {x})) from None
+            self._base_at[q] = x
+            try:
+                st = self._decide(q, frontier, rule)
+            finally:
+                del self._base_at[q]
+            if st.record is None:
+                raise _ShallowHistoryError(x) from None
+            return st
+
+    def _decide(self, q: str, frontier: list[bytes], rule: Any) -> PfState:
         if not frontier:
             return PfState()
         distinct = {self.ent_at(f, q) for f in frontier}
@@ -848,6 +889,8 @@ class PfWalk:
         every member where none does. Where every deciding member binds one
         entity at ``p`` and none a record for it, the state is that binding;
         elsewhere the frontier is read."""
+        if self._shallow:
+            return self._decide_at_shallow(p, cover, rule)
         frontier = self.frontier_of(p, cover)
         if len(cover) < 2 or not frontier or is_display_path(p):
             return self.decide(p, frontier, rule)
@@ -869,12 +912,29 @@ class PfWalk:
         ent = self.get(h)
         return _parse_rule_record(ent.data) if ent.type == MERGE_RULE_TYPE else None
 
+    def rule_in(self, root: bytes) -> _RuleRecord | None:
+        """The rule record a state gives — the ONE reader every merge reads
+        it through (§2.3a, v4.1; arch A-19l-4, rust R-19f-1). **`.merge-rule`
+        held open is no rule record, to every reader**: while the state binds
+        a record at `.conflicts/.merge-rule`, the entity at `.merge-rule` is
+        its display, and the default rule decides."""
+        rec = self.at(root, CONFLICTS_DIR + MERGE_RULE_PATH)
+        if rec is not None and not is_deletion_marker(rec):
+            return None
+        return self.read_rule(self.at(root, MERGE_RULE_PATH))
+
     def sync_merge(self, heads: list[bytes]) -> PfMerge:
         """§3 over ``heads``: the cover, and the state at every path where the
         cover's members differ or any of them records a conflict. The state
         is computed over the cover, never over the heads asked for: one
         cover, one version, so the peer that mints it and every peer that
         checks it compute from one input."""
+        # A history with a boundary under these heads is walked as 4.2 §3.5
+        # walks it; one with none, exactly as before (`reaches_boundary`).
+        with self.over(heads):
+            return self._sync_merge(heads)
+
+    def _sync_merge(self, heads: list[bytes]) -> PfMerge:
         under: list[bytes] = []
         for h in heads:
             under.extend(self.writing_under(h))
@@ -913,24 +973,28 @@ class PfWalk:
                 cand.add(k)
                 paths.add(k)
 
-        # The rule is the state at `.merge-rule`, decided first; a conflict
-        # there shows the default rule until it is resolved (§6.2, §9.3).
-        rule_hash = self.at(roots[0], MERGE_RULE_PATH)
+        # §3.6 step 2: the rule is the state at `.merge-rule`, decided first
+        # and under the default rule; open, it is no rule record, and the
+        # default decides every other path (§2.3a). Its decision is ITS state
+        # — never re-decided under the rule it yields, which would let that
+        # rule's entry for `.merge-rule` bind a record other than the one the
+        # rule was read from — and open, it is displayed like any path, with
+        # its record at `.conflicts/.merge-rule` (arch A-19h-3, B-607).
+        rule_state: PfState | None = None
         if MERGE_RULE_PATH in paths:
-            st = self.decide_at(MERGE_RULE_PATH, cover, None)
-            rule_hash = None if st.record is not None else st.bind
-        rule = self.read_rule(rule_hash)
+            rule_state = self.decide_at(MERGE_RULE_PATH, cover, None)
+            rule = None if rule_state.record is not None else self.read_rule(rule_state.bind)
+        else:
+            rule = self.rule_in(roots[0])
 
         state: dict[str, bytes | None] = {}
         dele: dict[str, bool] = {}
         display: dict[str, bytes] = {}
         open_paths: list[str] = []
         for p in sorted(paths):
-            st = self.decide_at(p, cover, rule)
+            st = rule_state if p == MERGE_RULE_PATH and rule_state is not None else self.decide_at(p, cover, rule)
             state[p] = st.bind
             dele[p] = st.delete
-            if p == MERGE_RULE_PATH:
-                continue
             if st.record is not None:
                 display[CONFLICTS_DIR + p] = self.cs.put(st.record.to_entity())
                 open_paths.append(p)
@@ -958,6 +1022,275 @@ class PfWalk:
                 unbind.append(k)
         root = _apply(self.cs, root, puts, unbind)
         return PfMerge(root=root, cover=cover, open=open_paths, differ=differ)
+
+    # -- a shallow history (4.2 §3.4, §3.5 *At a shallow boundary*) --------
+    #
+    # A boundary is a held version whose parents are not all held (§3.3). It
+    # stands for the history below it, of which a walk knows two things: every
+    # version there is the boundary's ancestor, and where the boundary binds
+    # `p` the writes to `p` at or below it are one write binding that, or
+    # several. **A walk never asks whether a boundary writes `p`**, and a
+    # descent test has three answers. The state at `p` is found in §3.5's three
+    # cases only; elsewhere, and wherever a descent the state needs has no
+    # answer, `_ShallowHistoryError` names a boundary and the merge answers `409
+    # shallow_history`. So a shallow peer's state is a deep peer's or none.
+    #
+    # Entered only where a boundary lies under the heads (`reaches_boundary`):
+    # a fully held history is walked by the code above, unchanged.
+
+    def held(self, v: bytes) -> bool:
+        got = self._held.get(v)
+        if got is None:
+            try:
+                self.entry(v)
+                got = True
+            except _ShallowHistoryError:
+                got = False
+            self._held[v] = got
+        return got
+
+    def is_boundary(self, v: bytes) -> bool:
+        """A held version whose parents are not all held (§3.3)."""
+        return any(not self.held(p) for p in self.parents(v))
+
+    def reaches_boundary(self, heads: Iterable[bytes]) -> bool:
+        """Whether any version under ``heads`` is a boundary. A version whose
+        generation a walk has computed had its whole history held then."""
+        for v in heads:
+            stack = [v]
+            while stack:
+                x = stack[-1]
+                if x in self._clear:
+                    stack.pop()
+                    continue
+                if self.cache is not None and x in self.cache.gens:
+                    self._clear[x] = True
+                    stack.pop()
+                    continue
+                if self.is_boundary(x):
+                    self._clear[x] = False
+                    stack.pop()
+                    continue
+                pending = [p for p in self.parents(x) if p not in self._clear]
+                if pending:
+                    stack.extend(pending)
+                    continue
+                stack.pop()
+                self._clear[x] = all(self._clear[p] for p in self.parents(x))
+            if not self._clear[v]:
+                return True
+        return False
+
+    def _held_path(self, t: bytes, v: bytes) -> bool:
+        """§3.4's ``held_path(t, v)``: ``v`` is ``t`` or its ancestor through
+        held versions only."""
+        key = (t, v)
+        got = self._hp.get(key)
+        if got is not None:
+            return got
+        got = False
+        if self.held(t):
+            seen: set[bytes] = set()
+            stack = [t]
+            while stack:
+                x = stack.pop()
+                if x == v:
+                    got = True
+                    break
+                if x in seen:
+                    continue
+                seen.add(x)
+                stack.extend(p for p in self.parents(x) if self.held(p))
+        self._hp[key] = got
+        return got
+
+    def reach3(self, u: bytes, t: bytes) -> tuple[str, frozenset[bytes]]:
+        """§3.4's ``descends(u, t)``: ``u`` is ``t`` or descends from it —
+        ``YES``, ``NO`` or ``UNKNOWN``, never ``NO`` for unknown — and, with
+        ``UNKNOWN``, the boundaries where a line ended with no answer. A line
+        that reaches a boundary ``t`` descends from through held versions
+        ends with *no*: ``t`` lies nowhere below it."""
+        if u == t:
+            return YES, frozenset()
+        key = (u, t)
+        got = self._r3.get(key)
+        if got is not None:
+            return got
+        seen: set[bytes] = set()
+        stack = [u]
+        ends: set[bytes] = set()
+        answer = NO
+        while stack:
+            v = stack.pop()
+            if v in seen:
+                continue
+            seen.add(v)
+            if v == t:
+                answer = YES
+                break
+            parents = self.parents(v)
+            held = [p for p in parents if self.held(p)]
+            if len(held) < len(parents):
+                if self._held_path(t, v):
+                    continue
+                ends.add(v)
+            stack.extend(held)
+        if answer is NO and ends:
+            answer = UNKNOWN
+        got = (answer, frozenset(ends) if answer is UNKNOWN else frozenset())
+        self._r3[key] = got
+        return got
+
+    def _yes(self, u: bytes, t: bytes, names: set[bytes]) -> bool:
+        """``reach3(u, t)`` is ``YES``; an unanswered one adds where its
+        lines ended to ``names``."""
+        answer, ends = self.reach3(u, t)
+        names |= ends
+        return answer is YES
+
+    def maximal3(self, members: Iterable[bytes]) -> list[bytes]:
+        """:meth:`maximal` over three-valued descent: a member is dropped only
+        where another is found to descend from it, and one neither found nor
+        ruled out is no answer."""
+        uniq = sorted(set(members))
+        out: list[bytes] = []
+        names: set[bytes] = set()
+        for v in uniq:
+            pending: set[bytes] = set()
+            if not any(o != v and self._yes(o, v, pending) for o in uniq):
+                if pending:
+                    names |= pending
+                else:
+                    out.append(v)
+        if names:
+            raise _ShallowHistoryError(min(names))
+        return out
+
+    @contextmanager
+    def over(self, heads: Iterable[bytes]) -> Iterator[None]:
+        """Walk the history under ``heads`` as 4.2 §3.5 walks it where a
+        boundary lies under them, and as before where none does."""
+        previous = self._shallow
+        self._shallow = self.reaches_boundary(list(heads))
+        try:
+            yield
+        finally:
+            self._shallow = previous
+
+    def _frontier_shallow(self, q: str, heads: list[bytes]) -> list[bytes]:
+        """``q``'s frontier under ``heads`` where every boundary the walk
+        reaches is superseded by a write it finds (§3.5's first case); else
+        no answer, naming the boundary."""
+        found, reached = self._walk_writes(q, heads, every=False)
+        frontier = self.maximal3(found)
+        for b in sorted(reached):
+            pending: set[bytes] = set()
+            if not any(self._yes(w, b, pending) for w in frontier):
+                raise _ShallowHistoryError(min(pending | {b}))
+        return frontier
+
+    def _walk_writes(
+        self, q: str, starts: Iterable[bytes], *, every: bool,
+    ) -> tuple[set[bytes], set[bytes]]:
+        """Walking down from ``starts``: the writes to ``q`` found (the first
+        on each line, or with ``every`` all of them) and the boundaries
+        reached. A boundary ends its line and is never asked whether it
+        writes ``q``."""
+        found: set[bytes] = set()
+        reached: set[bytes] = set()
+        seen: set[bytes] = set()
+        stack = list(starts)
+        while stack:
+            x = stack.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            if self.is_boundary(x):
+                reached.add(x)
+                continue
+            if q in self.write_set(x):
+                found.add(x)
+                if not every:
+                    continue
+            stack.extend(self.parents(x))
+        return found, reached
+
+    def _per_path_base_shallow(self, q: str, frontier: list[bytes]) -> list[bytes]:
+        """The per-path base where the rule reads it: §3.5's first case asks
+        that every boundary the walk down from the frontier reaches be
+        superseded by a write common to the frontier. Otherwise
+        :class:`_BaseAtBoundaryError`, for the third case to try."""
+        common: set[bytes] | None = None
+        reached: set[bytes] = set()
+        found_any = False
+        for f in frontier:
+            found, r = self._walk_writes(q, self.parents(f), every=True)
+            found_any = found_any or bool(found)
+            reached |= r
+            common = set(found) if common is None else common & found
+        common = common or set()
+        names: set[bytes] = set()
+        for b in sorted(reached):
+            pending: set[bytes] = set()
+            if not any(self._yes(c, b, pending) for c in common):
+                names |= {b} | pending
+        if names:
+            raise _BaseAtBoundaryError(frozenset(reached), found_any, frozenset(names))
+        return self.maximal3(common)
+
+    def _decide_at_shallow(self, p: str, cover: list[bytes], rule: Any) -> PfState:
+        """:meth:`decide_at` over a history with a boundary under the cover
+        (4.2 §3.5's three cases)."""
+        found, reached = self._walk_writes(p, cover, every=False)
+        frontier = self.maximal3(found)
+        unsuperseded: list[bytes] = []
+        names: set[bytes] = set()
+        for b in sorted(reached):
+            pending: set[bytes] = set()
+            if not any(self._yes(w, b, pending) for w in frontier):
+                unsuperseded.append(b)
+                names |= pending
+        if names:
+            # A descent the state needs has no answer.
+            raise _ShallowHistoryError(min(names | set(unsuperseded)))
+        if unsuperseded:
+            # The second case: every member descends from each boundary not
+            # superseded and holds every write found; where every member
+            # binds one entity at `p` and none a record, that binding.
+            fail = set(unsuperseded)
+            for b in unsuperseded:
+                for m in cover:
+                    if not self._yes(m, b, fail) or not all(self._yes(m, w, fail) for w in frontier):
+                        raise _ShallowHistoryError(min(fail))
+            bind: bytes | None = None
+            for i, m in enumerate(cover):
+                root = self.root(m)
+                h, bound = self.raw(root, p)
+                if not bound or self.at(root, CONFLICTS_DIR + p) is not None or (i > 0 and h != bind):
+                    raise _ShallowHistoryError(min(unsuperseded))
+                bind = h
+            if bind is not None and is_deletion_marker(bind):
+                return PfState(delete=True)
+            return PfState(bind=bind)
+        # The first case (and the third, through the base): every boundary
+        # the frontier walk reached is superseded by a write it found.
+        if len(cover) < 2 or not frontier or is_display_path(p):
+            return self.decide(p, frontier, rule)
+        names = set()
+        deciding = [m for m in cover if all(self._yes(m, f, names) for f in frontier)]
+        if names:
+            raise _ShallowHistoryError(min(names))
+        deciding = deciding or list(cover)
+        bind = None
+        for i, m in enumerate(deciding):
+            root = self.root(m)
+            h, bound = self.raw(root, p)
+            if not bound or self.at(root, CONFLICTS_DIR + p) is not None or (i > 0 and h != bind):
+                return self.decide(p, frontier, rule)
+            bind = h
+        if bind is not None and is_deletion_marker(bind):
+            return PfState(delete=True)
+        return PfState(bind=bind)
 
     # -- checks ------------------------------------------------------------
 
@@ -1074,12 +1407,20 @@ class PfWalk:
     def asked_merge(
         self, m: PfMerge, local: bytes, remote: bytes, call: dict[str, Any],
     ) -> tuple[bytes | None, list[str]]:
+        """:meth:`_asked_merge`, over the history under both heads as §3.5
+        walks it."""
+        with self.over([local, remote]):
+            return self._asked_merge(m, local, remote, call)
+
+    def _asked_merge(
+        self, m: PfMerge, local: bytes, remote: bytes, call: dict[str, Any],
+    ) -> tuple[bytes | None, list[str]]:
         """§5 as §16.4 states it: the caller's decision at each conflict the
         sync merge ``m`` leaves open. One writing version on the cover, or
         ``None`` where nothing was decided, and the paths still open."""
         if not m.open:
             return None, m.open
-        base = self.read_rule(self.at(m.root, MERGE_RULE_PATH))
+        base = self.rule_in(m.root)
         strategy = call.get("strategy")
         puts: list[tuple[str, bytes]] = []
         unbind: list[str] = []
@@ -1117,6 +1458,12 @@ class PfWalk:
         return self.cs.put(entry_), still
 
     async def own_resolutions(self, d: bytes, open_paths: list[str], own: OwnConfig) -> bytes | None:
+        """:meth:`_own_resolutions`, over the history under ``d`` as §3.5
+        walks it: a frontier or base a boundary leaves unanswered is `409`."""
+        with self.over([d]):
+            return await self._own_resolutions(d, open_paths, own)
+
+    async def _own_resolutions(self, d: bytes, open_paths: list[str], own: OwnConfig) -> bytes | None:
         """A peer's own resolution of what the sync merge ``d`` left open
         (§9.3): one version on top of ``d``, a write. Only where no frontier
         member is a resolution (§10.1). A handler is handed only two
@@ -1126,7 +1473,7 @@ class PfWalk:
         the peer's own `deletion_resolution`'s, never a handler's (§11.5).
         A resolved unit's kept copies are unbound (§11.3, §19.3)."""
         d_root = self.root(d)
-        rule = self.read_rule(self.at(d_root, MERGE_RULE_PATH))
+        rule = self.rule_in(d_root)
         puts: list[tuple[str, bytes]] = []
         unbind: list[str] = []
         for p in open_paths:

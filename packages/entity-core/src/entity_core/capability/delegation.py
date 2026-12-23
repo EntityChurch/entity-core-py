@@ -2391,7 +2391,8 @@ class MintCarry:
 
     ``denied`` is the reason a link of the chain forbids a child, or ``None``.
     ``depth`` is the ``max_delegation_depth`` the minted authority carries
-    (``None``: none in force). ``ttl`` is the least ``max_delegation_ttl`` in
+    (``None``: none in force; always ``0`` where ``denied``, core 0.8.4.18
+    §5.7). ``ttl`` is the least ``max_delegation_ttl`` in
     force; it **clamps** the minted lifetime and is **not** carried (``-N`` §9
     item 4). The carry is computed whether or not the chain denies, so a
     caller that does not refuse (an empty mint, the handshake) still clamps.
@@ -2483,13 +2484,17 @@ def mint_caveats(chain: list[dict[str, Any]], created_at: int) -> MintCarry:
     for j, link in enumerate(chain):
         verdict = check_caveats(link, child, j, created_at)
         if not verdict.valid:
+            # Core 0.8.4.18 §5.7 (`-N` Am. 5): a denying chain carries depth
+            # 0, never the least over the links that passed — that was `None`
+            # under `no_delegation`, so a caller that does not refuse (an
+            # empty mint, a handshake) minted a token free to delegate.
             return MintCarry(
                 denied=(
                     f"a delegation caveat of the presented chain forbids the "
                     f"mint (link {j}: {verdict.error}; §6.2 Mints at a "
                     f"caller's request, rule 4)"
                 ),
-                depth=depth,
+                depth=0,
                 ttl=ttl,
             )
     return MintCarry(depth=depth, ttl=ttl)

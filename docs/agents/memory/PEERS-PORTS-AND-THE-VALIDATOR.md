@@ -33,15 +33,23 @@ Nine instances of one class: a fixed port held by something that is not the peer
   never braked at the dispatch layer (go `-11-c`). Its skip text then read *"a SKIP until it is ruled"*, which made
   a py gap look like a row waiting on arch. Nothing in py's code was read before the red was assigned to go.
 
-- ⭐ **SCORING THE PER-FILE BUILD: A NATIVE PEER WITH `--revision-perfile`, AND `validate-peer -perfile`.**
-  *2026-12-18. Enforcement point: none; go's PASS 11 prints python NOT RUN until its peer-manager starts
-  `entity-core-py-perfile` (`make build PERFILE=1`), asked in py `-18-a`.*
-  `uv run entity-core start --listen 127.0.0.1:<free> -i <throwaway> --debug --validate --revision-perfile
-  --max-lifetime 900`, then from a frozen go copy `go run ./cmd/validate-peer -addr … -perfile -category
-  revision_perfile` (and `-category revision`, which a per-file build is not expected to pass whole: compare it with
-  go's own per-file build, `GOFLAGS=-tags=spike_perfile go run ./cmd/peer-manager start --type go --debug`, and read
-  the difference, never the count). Without `-perfile` the category is SKIP, not asked. ⚠ A peer you start to debug
-  keeps the code it imported: restoring the source after it starts does not change it, and a fix needs a new peer.
+- ⛔ **BEFORE ACCEPTING "YOUR HALF-EDITED TREE" FOR A GATE RED, ASK WHICH IMAGE THE PASS RAN: A RETIRED BUILD SWITCH
+  LEAVES ITS TAGGED IMAGE IN THE CACHE, AND THE GATE KEEPS SCORING IT.** *2026-12-21. Enforcement point: none here —
+  go's gate (routed as P-21b-1 in py `-21-b`).* go's pass 11 starts python with `ENTITY_PY_PERFILE=1`, so
+  `peer-manager` wants `entity-core-py-perfile`. py retired `PERFILE` with the 4.0 sweep, `make build PERFILE=1` no
+  longer makes that tag, and the image left from `9f296c3` passed the label check and was scored five hours later. go
+  read two rows red there as py's mid-edit tree; they were `fef448a`'s fixes, absent from the old image. **Read
+  `podman images --format '{{.Repository}}:{{.Tag}} {{.Created}}' | grep entity-core-py` against the pass's log
+  before attributing.** And when py retires a build switch, name every consumer of it in the routing packet that
+  retires it.
+
+- ⭐ **SCORING REVISION: ANY NATIVE PEER, `validate-peer -category revision_perfile` AND `-category revision`.**
+  *2026-12-21; supersedes the 12-18 per-file entry.* Since the 4.0 sweep the per-file merge is every build's, so
+  there is no `--revision-perfile`, no `make build PERFILE=1` and no `entity-core-py-perfile` image; go's validator
+  accepts and ignores `-perfile`, and runs `revision_perfile` against every target. `uv run entity-core start
+  --listen 127.0.0.1:<free> -i <throwaway> --debug --validate --max-lifetime 1500`, then from a frozen go copy
+  `go run ./cmd/validate-peer -addr … -identity framework-admin -category <c>`. ⚠ A peer you start to debug keeps
+  the code it imported: restoring the source after it starts does not change it, and a fix needs a new peer.
 
 - ⭐ **ONE CATEGORY, AGAINST THE WORKING TREE, IN MINUTES: `validate-peer -category <c>` BESIDE A `peer-manager` TARGET.**
   *2026-12-13.* A full gate is about 40 minutes per format; the revision category is about 2. Start a go reference and

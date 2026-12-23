@@ -29,3 +29,20 @@ tests/integration/test_durability_contract.py
 tests/integration/test_conformance_validate_handlers.py
 tests/integration/test_default_handler_self_grant_shape.py
 tests/integration/test_si11_dispatcher.py
+
+# ── 0.12.0 — `local/files` is re-homed at `host/filesystem` ──────────────────────
+# The handler that projects a host directory into the tree is now EXTENSION-HOST-
+# FILESYSTEM's `host/filesystem`, and a projected root lives at
+# `host/filesystem/{root}/`. Its code is in
+# packages/entity-handlers/src/entity_handlers/host_filesystem/, and its tests are the
+# tests/unit/test_host_filesystem_*.py files. See CHANGELOG.md, 0.12.0.
+packages/entity-handlers/src/entity_handlers/local_files/
+tests/unit/test_local_files_bound_record_l1_l2.py
+
+# ── 0.12.0 — the CONTENT v3.5 vectors are superseded ─────────────────────────────
+# EXTENSION-CONTENT v3.9 changed the blob (it carries its sizes) and every producer's
+# chunker (FastCDC at 1 MiB), so the v3.5 vectors no longer describe what this peer
+# writes. The chunker's rows are tests/conformance/test_content_chunker_oc.py and
+# tests/unit/test_content_fastcdc.py.
+tests/conformance/content-v3.5/
+tests/unit/test_content_conformance_vectors.py

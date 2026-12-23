@@ -28,7 +28,6 @@ from entity_handlers.revision import (
     MERGE_RULE_TYPE,
     VERSION_ENTRY_TYPE,
     _compute_prefix_hash,
-    _conflict_path,
     _head_path,
     revision_handler,
     sorted_parents,
@@ -106,7 +105,7 @@ class TestRevDeleteVsEditDefault:
         merged = dict(collect_all_bindings(cs.get(data["version"]).data["root"], "", cs))
         assert merged["p"] == edit.compute_hash(), "the edit is bound in the version"
         assert _live(emit, PREFIX + "p") == edit.compute_hash(), "and live"
-        assert _live(emit, _conflict_path(ph, "p")) is None, "no conflict entity"
+        assert _live(emit, PREFIX + ".conflicts/p") is None, "no conflict record"
 
     @pytest.mark.asyncio
     async def test_local_deletes(self) -> None:

@@ -2683,15 +2683,23 @@ def type_system_revision_entry() -> Entity:
             "fields": {
                 "root": {"type_ref": "system/hash"},
                 "parents": {"array_of": {"type_ref": "system/hash"}},
+                # REVISION 4.0 §2.1: written only when true, on a sync merge
+                # of its parents (§3.6). The merge wrote it; the type lacked it.
+                "derived": {"type_ref": "primitive/bool", "optional": True},
             },
         },
     )
 
 
 def type_system_revision_conflict() -> Entity:
-    """Conflict entity with version tracking and supersedes.
+    """The conflict record at `.conflicts/{p}` (EXTENSION-REVISION 4.0 §2.2).
 
-    Per EXTENSION-REVISION v2.1 section 2.2.
+    It names `p`'s frontier and what the display shows; it travels in the
+    version. `frontier` is an array of `FrontierWrite` maps — `{version,
+    entity?}`, a CBOR map inside the record and no entity type of its own, so
+    it is published as `primitive/any`. 4.0 retired the peer-local record
+    (`base`, `local`, `remote`, `strategy`, `version_local`, `version_remote`,
+    `supersedes`, `caller_side`), and the per-file merge never wrote it.
     """
     return Entity(
         type="system/type",
@@ -2699,18 +2707,8 @@ def type_system_revision_conflict() -> Entity:
             "name": "system/revision/conflict",
             "fields": {
                 "path": {"type_ref": "system/tree/path"},
-                "base": {"type_ref": "system/hash", "optional": True},
-                "local": {"type_ref": "system/hash", "optional": True},
-                "remote": {"type_ref": "system/hash", "optional": True},
-                "strategy": {"type_ref": "primitive/string"},
-                "version_local": {"type_ref": "system/hash"},
-                "version_remote": {"type_ref": "system/hash"},
-                "supersedes": {"type_ref": "system/hash", "optional": True},
-                # EXTENSION-REVISION 3.17 H-9: `local` | `remote` — which
-                # ordered side is the merging peer's own head. `local` is the
-                # side bound at the path, which is the caller's only when this
-                # says so.
-                "caller_side": {"type_ref": "primitive/string"},
+                "frontier": {"array_of": {"type_ref": "primitive/any"}},
+                "shown": {"type_ref": "system/hash", "optional": True},
             },
         },
     )
@@ -2821,7 +2819,6 @@ def type_system_revision_config() -> Entity:
                 "exclude": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
                 "exclude_types": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
                 "auto_version": {"type_ref": "primitive/bool", "optional": True},
-                "merge_order": {"type_ref": "primitive/string", "optional": True},
                 "checkout_under_auto_version": {"type_ref": "primitive/string", "optional": True},
             },
         },
@@ -3285,6 +3282,9 @@ def type_system_revision_cherry_pick_params() -> Entity:
                 "prefix": {"type_ref": "system/tree/path"},
                 "version": {"type_ref": "system/hash"},
                 "parent": {"type_ref": "system/hash", "optional": True},
+                # REVISION 4.0 §4.4.16: the caller's decision, source-wins or
+                # target-wins, where the pick needs one.
+                "strategy": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )
@@ -3314,6 +3314,9 @@ def type_system_revision_revert_params() -> Entity:
                 "prefix": {"type_ref": "system/tree/path"},
                 "version": {"type_ref": "system/hash"},
                 "parent": {"type_ref": "system/hash", "optional": True},
+                # REVISION 4.0 §4.4.16: the caller's decision, source-wins or
+                # target-wins, where the pick needs one.
+                "strategy": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )

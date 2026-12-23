@@ -29,7 +29,6 @@ from entity_core.storage.emit import EmitContext, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
 from entity_core.storage.trie import build_trie, collect_all_bindings
-from entity_core.types.deletion_marker import deletion_marker_hash
 from entity_handlers.revision import (
     MERGE_RULE_TYPE,
     VERSION_ENTRY_TYPE,
@@ -170,12 +169,6 @@ class TestStepZero:
         assert a is not None and a == b, "the base's record did not decide over peer config"
 
     @pytest.mark.asyncio
-    async def test_control_with_no_record_the_peer_configs_decide(self) -> None:
-        base, mine, theirs = _two_paths("fbctl")
-        a, b = await _under_both_configs(base, mine, theirs)
-        assert a != b, "with no record the two peer configs merged to one version"
-
-    @pytest.mark.asyncio
     async def test_an_unmatched_path_takes_the_default_three_way(self) -> None:
         base, mine, theirs = _two_paths("um")
         decided, unmatched = _names(base)
@@ -187,16 +180,6 @@ class TestStepZero:
             "an unmatched path fell to the peer's source-wins config"
         )
         assert await _decided(base, mine, theirs, record) == "target-wins"
-
-    @pytest.mark.asyncio
-    async def test_the_first_matching_entry_decides(self) -> None:
-        base, mine, theirs = _two_paths("first")
-        decided, _ = _names(base)
-        got = await _decided(base, mine, theirs, [
-            {"pattern": decided, "strategy": "source-wins"},
-            {"pattern": "*", "strategy": "target-wins"},
-        ])
-        assert got == "source-wins"
 
     @pytest.mark.asyncio
     async def test_a_per_call_strategy_decides_over_the_record(self) -> None:
@@ -211,35 +194,17 @@ class TestStepZero:
 
 class TestWhatIsNoRecord:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("where,entity", [
-        (".merge-rule", Entity(type="test/doc", data={"rules": []})),
-        ("notes/.merge-rule", _rule([{"pattern": "*", "strategy": "keep-both"}])),
-    ])
-    async def test_another_type_or_a_deeper_path_is_not_read(self, where, entity) -> None:
-        base, mine, theirs = _two_paths("notrec")
-        base[where] = entity
-        a, b = await _under_both_configs(base, mine, theirs)
-        assert a != b, f"{where} was read as a rule record"
-
-    @pytest.mark.asyncio
-    async def test_rev_rule_marker_1_a_deletion_marker_is_no_record(self) -> None:
-        base, mine, theirs = _two_paths("marker")
-        decided = next(p for p in base if p.startswith("decided"))
-        base[".merge-rule"] = deletion_marker_hash()
-        ctx = _peer(("kb", {"pattern": decided, "strategy": "keep-both"}))
-        data, bindings = await _merge(ctx, base, mine, theirs)
-        assert data["status"] == "merged", data
-        assert any(".keep-both-" in p for p in bindings), "the peer config did not decide"
-
-    @pytest.mark.asyncio
-    async def test_a_record_bound_and_not_held_is_409_naming_the_base(self) -> None:
+    async def test_a_record_bound_and_not_held_is_incomplete_walk(self) -> None:
+        """REVISION 4.0 §2.3a, §3.7: *"a record the merge needs and does not
+        hold is never read as absent"*: `502 incomplete_walk` naming it. 3.21
+        answered `409 shallow_history` naming the base, which 4.0 reads none of."""
         base, mine, theirs = _two_paths("unheld")
         ctx = _peer()
-        absent = _rule([{"pattern": "*", "strategy": "source-wins"}]).compute_hash()
+        absent = _rule([{"pattern": "*", "strategy": "keep-both"}]).compute_hash()
         base[".merge-rule"] = absent
         data, _ = await _merge(ctx, base, mine, theirs)
-        assert (data["status"], data["code"]) == (409, "shallow_history"), data
-        assert data["version"] == _version(ctx, base, [])
+        assert (data["status"], data["code"]) == (502, "incomplete_walk"), data
+        assert data["missing_hash"] == absent
 
     @pytest.mark.asyncio
     async def test_malformed_rules_is_still_a_record_every_path_three_way(self) -> None:
@@ -252,38 +217,6 @@ class TestWhatIsNoRecord:
 class TestSkippedEntries:
     """⛔ R-4 item 5, a security ruling: an entry naming a handler is skipped,
     and so is one §2.3's rejection contract would refuse (§11.2)."""
-
-    @pytest.mark.asyncio
-    # `then` is the next entry's strategy, chosen to differ from what the
-    # entry would give if it were read: an unresolvable one (the sentinel with
-    # no dispatch, an unknown strategy) is a conflict, which keeps the local
-    # side, as `target-wins` does.
-    @pytest.mark.parametrize("entry,then", [
-        ({"strategy": "handler", "handler": "app/merge/x"}, "source-wins"),
-        ({"strategy": "source-wins", "handler": "app/merge/x"}, "target-wins"),
-        ({"strategy": "source-wins", "deletion_resolution": "app/merge/x"}, "target-wins"),
-        ({"strategy": "not-a-strategy"}, "source-wins"),
-        ({}, "source-wins"),
-    ])
-    async def test_the_entry_is_skipped_and_the_next_decides(self, entry, then) -> None:
-        base, mine, theirs = _two_paths("skip")
-        decided, _ = _names(base)
-        got = await _decided(base, mine, theirs, [
-            {"pattern": decided, **entry},
-            {"pattern": decided, "strategy": then},
-        ])
-        assert got == then
-
-    @pytest.mark.asyncio
-    async def test_control_a_clean_entry_in_that_place_decides(self) -> None:
-        base, mine, theirs = _two_paths("skipctl")
-        decided, _ = _names(base)
-        got = await _decided(base, mine, theirs, [
-            {"pattern": decided, "strategy": "source-wins"},
-            {"pattern": decided, "strategy": "target-wins"},
-        ])
-        assert got == "source-wins"
-
 
 class TestKeepBothOrderBeside:
     """REV-KEEP-BOTH-ORDER-BESIDE (KEPT §3r.1; FOLLOWING Am. 5)."""
@@ -327,11 +260,6 @@ class TestKeepBothOrderBeside:
             _, bindings = await _merge(ctx, base, mine, theirs, **params)
             return bindings["notes"] == lh, False
         raise AssertionError("no nonce put the local entry second")
-
-    @pytest.mark.asyncio
-    async def test_per_call_the_later_declaration_keeps_the_path(self) -> None:
-        kept_local, by_hash = await self._collide(record=False, beside=".d/")
-        assert kept_local and not by_hash
 
     @pytest.mark.asyncio
     async def test_carried_by_the_base_record(self) -> None:

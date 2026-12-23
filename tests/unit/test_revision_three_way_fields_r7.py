@@ -27,7 +27,6 @@ from entity_handlers.revision import (
     CONFLICT_TYPE,
     VERSION_ENTRY_TYPE,
     _compute_prefix_hash,
-    _conflict_path,
     _head_path,
     revision_handler,
     sorted_parents,
@@ -88,11 +87,14 @@ async def _merge(
     assert answer["status"] == 200, answer
     version = answer["result"]["data"].get("version")
     bound = None
+    conflicted = False
     if version is not None and not extra.get("dry_run"):
         bindings = dict(collect_all_bindings(cs.get(version).data["root"], "", cs))
         bound = cs.get(bindings[PATH])
-    conflict_h = tree.get(tree.normalize_uri(_conflict_path(ph, PATH)))
-    conflicted = conflict_h is not None and cs.get(conflict_h).type == CONFLICT_TYPE
+        # REVISION 4.0 §2.2: the record travels in the version, at
+        # `.conflicts/{p}` inside the prefix; the peer-local store is retired.
+        record = bindings.get(".conflicts/" + PATH)
+        conflicted = record is not None and cs.get(record).type == CONFLICT_TYPE
     return answer, bound, conflicted
 
 

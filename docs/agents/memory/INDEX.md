@@ -12,14 +12,22 @@ index, on demand.
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 32 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 34 |
 | [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 51 |
-| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 120 |
+| [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 123 |
 | [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 101 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 25 |
 | [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 22 |
-| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 35 |
+| [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 36 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 25 |
 
-⚠ **Measured, 2026-12-19 after per-file DRAFT 12 and own resolution** (**445** total, +3 — two testing (a mutation that matches twice; a stub behind a swallowing `except`), one authorization (a display a commit moves is the caller's write); the testing entry *a destructive branch no row drives* amended with its second shape, a promotion candidate); after per-file DRAFT 11 (442, +1 — one validator (built ahead of the oracle, a red row may be an arm the amendment retires)); after per-file DRAFT 10 (441, +2 — one spec-reading (porting the first kernel's function ports its readings), one build (ruff from the dev image: pipe, never mount)); after per-file DRAFT 9 (439, +2 — one testing (a remote that sends more than the
+⚠ **Measured, 2026-12-21 (c), after G-21q-1** (**449** total, +1 — one testing (a context field set by hand in an in-process row says nothing about the wire road that fills it)); **2026-12-21 (b), after rule 3 at every hop, 4.2 §4.4.4's word and §3.5's shallow boundary** (448
+total, +1 — one validator (a gate red attributed to a tree was a stale image under a retired switch); the session's
+other lessons are checks instead: *two walks over one authority graph, one transitive and one not* is
+`tests/unit/test_a21h1_rule3_reads_every_minted_under_hop.py`, and *a proxy predicate in place of the pseudocode's*
+is `TestBehindASyncMergeFastForwards` / `TestAskedMergeNeverOwnResolution`); after the REVISION 4.0 sweep, core 0.8.4.18 and ROLE Am. 3 (447 total, +2 — two
+testing (an absence asserted where nothing writes any more; a sibling-reading row goes red only locally); one validator
+entry superseded in place (scoring revision with no per-file build); the session's other lesson, *a rule the spec puts in
+a shared function, patched at two of four call sites, is open at the other two* (`mint_caveats`'s depth 0), is a check
+instead: `tests/unit/test_n_mint_caveats.py::test_a_denying_chain_carries_depth_zero`); after per-file DRAFT 12 and own resolution (445, +3 — two testing (a mutation that matches twice; a stub behind a swallowing `except`), one authorization (a display a commit moves is the caller's write); the testing entry *a destructive branch no row drives* amended with its second shape, a promotion candidate); after per-file DRAFT 11 (442, +1 — one validator (built ahead of the oracle, a red row may be an arm the amendment retires)); after per-file DRAFT 10 (441, +2 — one spec-reading (porting the first kernel's function ports its readings), one build (ruff from the dev image: pipe, never mount)); after per-file DRAFT 9 (439, +2 — one testing (a remote that sends more than the
 minimum hides a receiver that fetches less), one validator (scoring the per-file build)); after FOLLOWING §28.2 (437, ±0 — one validator entry amended: name a frozen
 copy from the copy; the session's other lesson, *a published type that lags the spec while every behavior row passes*,
 is a check instead: `tests/conformance/test_revision_types_match_the_spec.py`, a census with a two-way ledger); after REVISION 3.21 and the direct-tree-write audit (437, ±0 — one spec-reading

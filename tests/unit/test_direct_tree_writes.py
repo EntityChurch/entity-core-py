@@ -33,10 +33,8 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import ChangeKind, EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from entity_core.storage.tree_registry import TreeRegistry
+from entity_handlers import revision_perfile as pf
 from entity_handlers.revision import (
-    CONFLICT_TYPE,
-    _compute_prefix_hash,
-    _conflict_path,
     revision_handler,
 )
 from tests.own_code_grants import grant_own_code
@@ -122,12 +120,13 @@ async def test_resolve_tells_subscribers_of_the_path_and_the_conflict() -> None:
     entity's removal was silent too."""
     ctx = _peer()
     emit = ctx.emit_pathway
-    ph = _compute_prefix_hash(ctx, "doc/")
     doc = emit.emit("doc/f", Entity(type="test/file", data={"c": "mine"})).hash
-    emit.emit(_conflict_path(ph, "f"), Entity(type=CONFLICT_TYPE, data={
-        "path": "f", "local": doc, "strategy": "manual", "caller_side": "local",
-        "version_local": doc, "version_remote": doc,
-    }))
+    other = emit.content_store.put(Entity(type="test/file", data={"c": "theirs"}))
+    # REVISION 4.0 §2.2: the record is at `.conflicts/f` inside the prefix.
+    emit.emit("doc/.conflicts/f", pf.ConflictRecord("f", (
+        pf.FrontierMember(b"\x00" + b"\x01" * 32, doc),
+        pf.FrontierMember(b"\x00" + b"\x02" * 32, other),
+    ), doc).to_entity())
     seen: list[tuple[str, ChangeKind]] = []
 
     class _Listen:
@@ -142,7 +141,7 @@ async def test_resolve_tells_subscribers_of_the_path_and_the_conflict() -> None:
     tree = emit.entity_tree
     want = {
         (tree.normalize_uri("doc/f"), ChangeKind.DELETED),
-        (tree.normalize_uri(_conflict_path(ph, "f")), ChangeKind.DELETED),
+        (tree.normalize_uri("doc/.conflicts/f"), ChangeKind.DELETED),
     }
     for _ in range(20):
         if want <= set(seen):

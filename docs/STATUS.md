@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-19 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-21 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.20 (suite 1.4), `EXTENSION-REVISION` 4.2 and `EXTENSION-CONTENT` v3.9, with the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-19 at `8430 passed, 83 skipped, 2 xfailed in 223.27s`, exit 0.** The
+measured 2026-12-21 at `8420 passed, 83 skipped, 2 xfailed in 233.23s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and five
 `tests/conformance/` rows read vectors or specification text from a sibling checkout the container cannot see.
@@ -48,7 +48,41 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A peer's own merge configuration resolves as the specification says, and a commit moves no record its caller may not write (2026-12-19, latest)
+## Every peer runs the revision 4.0 merge, and a token minted under a chain that forbids delegation cannot be delegated (2026-12-21, latest)
+
+- **The per-file merge is the only merge.** `EXTENSION-REVISION` 4.0 folded it: each file is decided by its own
+  writes, two peers holding the same writes hold one version whatever order they met them in, and an open conflict
+  travels inside the version as a record under `.conflicts/`. This peer had built it ahead of the fold behind a
+  switch; the switch and the 3.21 merge are now gone, along with `merge_order`, `converged_identical` and the
+  peer-local conflict store. The published conflict and version-entry types now say what the merge writes; both had
+  still described the retired shape. Measured against the Go implementation's validator, this peer's default build
+  passes every revision row except three about merging across a shallow history boundary, where it answers `409
+  shallow_history` and asks for more history rather than ever answering differently from a peer that holds it all.
+- **A commit that finds nothing new still brings the live tree's conflict records into step**, and **an open
+  `.merge-rule` is shown like any open conflict** and gives no rule to any reader until it is resolved.
+- **Entity Core Protocol 0.8.4.18**: a mint at a caller's request that a chain forbids but does not refuse (one
+  that passes on no grants) now carries `max_delegation_depth: 0` and lives within the chain's least
+  `max_delegation_ttl`. It carried no delegation limit at all, so the token it minted could be delegated.
+- **`system/role:define` judges a grant readable before it measures authority**, answering `400 invalid_request`
+  for a malformed grant (a `peers` template among them) where it answered `403 scope_exceeds_authority`.
+- **Revoking a capability now ends every handler grant built under it, however many hops down.** A handler
+  registered at a caller's request can register another on its own behalf. With the caller's token revoked or
+  expired, handlers two or more such hops below it kept running, because the liveness check stopped after the
+  first hop. It now follows every hop (core §6.2 rule 3), and so do the policy-entry and handshake readers that
+  share it.
+- **A `merge` from strictly behind answers `fast_forward` whatever it carries**, and a call whose per-call values
+  decide nothing is never resolved by the peer's own merge configuration (REVISION 4.2 §4.4.4). Both were found by
+  the Go implementation in its own code, and both were here too.
+- **A merge over a shallow history now finds the state wherever revision 4.2 says it can**, and still answers `409
+  shallow_history` everywhere else. Measured against the Go implementation's validator, every revision row passes.
+- **An entity-native handler registered over the wire is ceilinged by the `max_scope` it declared**, on an act
+  for its caller, and reads its own program under its grant alone. The `max_scope` was dropped when dispatch
+  resolved a handler registered by `system/handler:register`, so the handler's grant was the ceiling. The Go
+  implementation's validator found it with a new row; every `entity_native` row now passes.
+- **Still open:** `EXTENSION-HOST-FILESYSTEM`'s next amendments (the reserved `.entity/host-filesystem/` name and
+  its rows). It is an extension; nothing in the core is open.
+
+## A peer's own merge configuration resolves as the specification says, and a commit moves no record its caller may not write (2026-12-19)
 
 - **A peer's own merge configuration now resolves what going in leaves open the way the per-file draft says.** A
   configured built-in strategy decides as the version's rule would with it in. A conflict holding a delete goes to the

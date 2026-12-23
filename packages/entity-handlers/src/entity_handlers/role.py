@@ -1445,14 +1445,17 @@ async def _handle_define(
             400, "invalid_params",
             "grants must be a non-empty list of grant entries",
         )
-    # Each grant entry must be a dict — we don't enforce full schema here
-    # since downstream cap minting will fail loudly on malformed entries.
-    for g in grants:
-        if not isinstance(g, dict):
-            return _error(
-                400, "invalid_params",
-                "each grant entry must be a map (system/capability/grant-entry)",
-            )
+    # ROLE proposal Am. 3 §10.3 (arch A-20c-1): FIRST, each proposed grant is
+    # judged readable as core §3.6 judges a mint's — `400 invalid_request`, or
+    # `400 unsupported_key_type` where a `peers` value in a form §1.5 does not
+    # admit is the only defect. RL2 ran first and answered an unreadable grant
+    # (a `peers: ["{peer_id}"]` template among them, §10.2) `403
+    # scope_exceeds_authority`, telling a `*` definer it lacked authority.
+    from entity_handlers.capability import _reject_unreadable_grants
+
+    unreadable = _reject_unreadable_grants(grants, "define")
+    if unreadable is not None:
+        return unreadable
 
     # RL2 at definition-write time: caller's authority must cover every
     # grant entry that any future assignee would receive. Templates resolve

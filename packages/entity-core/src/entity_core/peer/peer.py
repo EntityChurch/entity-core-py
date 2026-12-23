@@ -2433,11 +2433,18 @@ class Peer:
                 return bound
             handler_fn = self._handler_for_tree_entity(handler_entity, pattern)
             if handler_fn is not None:
+                # ⛔ The manifest's `max_scope` rides along: it is §6.3
+                # `serve_bound`'s declared half, read off this object by
+                # `_serve_bound_grants`. Dropped, every handler registered
+                # over the wire was ceilinged by its grant on its caller's
+                # behalf whatever it declared (core -C rows 65/70; go -21-q
+                # G-21q-1, `test_c_row_70_caller_behalf_serve_bound_on_the_wire`).
                 return RegisteredHandler(
                     pattern=pattern,
                     priority=0,
                     handler=handler_fn,
                     name=f"tree-walked:{pattern}",
+                    max_scope=handler_entity.data.get("max_scope"),
                 )
             # Tree has a manifest and nothing can be bound to it. This IS a
             # resolved handler (§6.6's walk found it), so resolution stops

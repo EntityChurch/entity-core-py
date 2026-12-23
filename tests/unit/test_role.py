@@ -585,6 +585,97 @@ class TestDefineOp:
         assert result["status"] == 200, result
 
 
+def _with_peers(*values: str) -> list[dict[str, Any]]:
+    return [{**_full_access_grants()[0], "peers": {"include": list(values)}}]
+
+
+def _sha256_form_peer_id() -> str:
+    """Decodes as a peer-id, in a form §1.5 does not admit (the SHA-256 form
+    of an Ed25519 key)."""
+    import base58
+
+    from entity_core.crypto.identity import encode_peer_id_varint
+
+    return base58.b58encode(
+        encode_peer_id_varint(0x01) + encode_peer_id_varint(0x01) + b"\xab" * 32,
+    ).decode("ascii")
+
+
+class TestDefineReadsAGrantBeforeRL2:
+    """``ROLE-DEFINE-READABLE-1`` — ROLE proposal Amendment 3 §10.3 (arch
+    A-20c-1, G-18i-1 (b)): ``define`` judges each proposed grant readable as
+    core §3.6 states it, BEFORE RL2, so a caller whose capability is ``*``
+    is told its grant is malformed, never that it lacks authority. ``peers``
+    takes no template (§10.2): ``{peer_id}`` is not a peer-id. py had no
+    refusal here at all — a ``peers`` template was admitted (RL2 matches it
+    as an opaque string) and every assignee's token authorized nothing."""
+
+    def _define(self, ctx: Ctx, grants: list[dict[str, Any]]) -> dict[str, Any]:
+        path = role_definition_path("admin", "operator")
+        _set_resource(ctx, path)
+        return _run(role_handler(path, "define", {"data": {"grants": grants}}, ctx.handler))
+
+    def _assign_bob(self, ctx: Ctx) -> tuple[str, bytes]:
+        h = _hex_id("bob")
+        path = role_assignment_path("admin", h, "operator")
+        _set_resource(ctx, path)
+        result = _run(role_handler(path, "assign", {"data": {"role": "operator"}}, ctx.handler))
+        assert result["status"] == 200, result
+        return h, result["result"]["data"]["derived_tokens"][0]
+
+    def test_a_peers_template_is_400_invalid_request_and_nothing_moves(self) -> None:
+        ctx = _make_ctx()  # the caller's capability covers `*` on every dimension
+        assert self._define(ctx, _full_access_grants())["status"] == 200
+        _, token = self._assign_bob(ctx)
+        before = ctx.pathway.entity_tree.get(role_definition_path("admin", "operator"))
+        tokens_before = sorted(ctx.pathway.entity_tree.list_prefix("system/capability/grants/role-derived/admin/"))
+
+        result = self._define(ctx, _with_peers("{peer_id}"))
+
+        assert (result["status"], result["result"]["data"]["code"]) == (400, "invalid_request"), result
+        assert ctx.pathway.entity_tree.get(role_definition_path("admin", "operator")) == before
+        assert sorted(ctx.pathway.entity_tree.list_prefix("system/capability/grants/role-derived/admin/")) == tokens_before
+        assert ctx.pathway.content_store.get(token) is not None
+
+    def test_control_a_literal_peer_id_is_admitted_and_the_re_derived_token_carries_it(self) -> None:
+        ctx = _make_ctx()
+        assert self._define(ctx, _full_access_grants())["status"] == 200
+        _, old_token = self._assign_bob(ctx)
+        p = ctx.keypair.peer_id
+
+        result = self._define(ctx, _with_peers(p))
+
+        assert result["status"] == 200, result
+        assert result["result"]["data"]["re_derived_count"] == 1
+        ent = ctx.pathway.content_store.get(
+            ctx.pathway.entity_tree.get(role_definition_path("admin", "operator")))
+        assert ent.data["grants"][0]["peers"] == {"include": [p]}
+        tree = ctx.pathway.entity_tree
+        bound = {tree.get(path) for path in tree.list_prefix("system/capability/grants/role-derived/admin/")}
+        new = [
+            ent for h in bound if h is not None and h != old_token
+            if (ent := ctx.pathway.content_store.get(h)) is not None
+            and ent.type == "system/capability/token"
+        ]
+        assert len(new) == 1, bound
+        assert new[0].data["grants"][0]["peers"] == {"include": [p]}
+
+    def test_a_peers_value_in_a_form_1_5_does_not_admit_is_unsupported_key_type(self) -> None:
+        ctx = _make_ctx()
+        result = self._define(ctx, _with_peers(_sha256_form_peer_id()))
+        assert (result["status"], result["result"]["data"]["code"]) == (400, "unsupported_key_type"), result
+
+    @pytest.mark.parametrize("grant", [
+        pytest.param({"handlers": {"include": ["*"]}, "resources": {"include": ["*"]}}, id="no-operations"),
+        pytest.param("not-a-map", id="not-a-map"),
+        pytest.param({**_full_access_grants()[0], "constraints": 5}, id="constraints-not-a-map"),
+    ])
+    def test_any_other_unreadable_grant_is_400_invalid_request(self, grant) -> None:
+        ctx = _make_ctx()
+        result = self._define(ctx, [grant])
+        assert (result["status"], result["result"]["data"]["code"]) == (400, "invalid_request"), result
+
+
 # ---------------------------------------------------------------------------
 # Assign op
 # ---------------------------------------------------------------------------

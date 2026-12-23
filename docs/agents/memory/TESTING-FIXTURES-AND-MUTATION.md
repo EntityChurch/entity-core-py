@@ -10,6 +10,32 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **AN IN-PROCESS ROW THAT SETS A CONTEXT FIELD BY HAND PROVES NOTHING ABOUT THE ROAD THAT FILLS IT. WHEN A RULE
+  READS A FIELD DISPATCH DERIVES, DRIVE IT THROUGH THE REGISTRATION ROAD A WIRE CLIENT USES.**
+  *2026-12-21, go `-21-q` G-21q-1. Enforcement point:
+  `tests/integration/test_c_row_70_caller_behalf_serve_bound_on_the_wire.py`.*
+  `test_c_row_70_entity_native_caller_behalf_serve_bound.py` set `ctx.serve_bound_grants = max_scope` itself and passed.
+  On the wire, `system/handler:register` stores `max_scope` on the tree entity and `_resolve_handler` synthesizes a
+  `RegisteredHandler` from it, and that object dropped the field, so the ceiling was the grant. go's wire row found it
+  on its first run. **And a fix in the first layer exposed a second one, which the first had hidden:** with the ceiling
+  equal to the grant, applying it to the handler's own reads was G ∩ G = G. Run the wire row after each layer.
+
+- ⛔ **AN ABSENCE ASSERTED WHERE NOTHING WRITES ANY MORE PASSES FOREVER. WHEN A STORE OR A PATH RETIRES, DELETE ITS
+  PATH HELPER FIRST, SO EVERY ROW THAT READS IT FAILS TO IMPORT AND HAS TO BE RE-READ.**
+  *2026-12-21, the REVISION 4.0 sweep. Enforcement point: the deleted helper (`_conflict_path`); no check.*
+  `test_revision_3_19_rows.py` asserted *"no conflict entity"* as `_live(_conflict_path(ph, "p")) is None`, and
+  `test_revision_3_21_rows.py`'s `_conflict()` read the same place. Under the per-file merge nothing writes the
+  peer-local store at all, so both were green whatever the merge did. They surfaced only because the sweep deleted
+  `_conflict_path` once nothing in `packages/` used it. A negative assertion names a place; check that something
+  still writes there, or the row is a constant.
+
+- ⛔ **A ROW THAT READS A SIBLING'S SPEC GOES RED LOCALLY THE DAY THE SPEC FOLDS, AND `make test` NEVER SEES IT.**
+  *2026-12-21. Enforcement point: none; procedure — after an inbound fold, run `uv run pytest tests/conformance/`
+  locally before anything else.* `tests/conformance/test_revision_types_match_the_spec.py` skips in the container
+  (it cannot see the sibling) and went red locally when REVISION 4.0 folded on 12-19, finding two published types
+  (`conflict`, `entry`) that no longer said what the merge wrote. Two sessions cited the container's green. The
+  runtime skip is right (see BUILD-TOOLCHAIN); it means the local run is the only one that measures these rows.
+
 - ⛔ **A MUTATION WHOSE PATTERN MATCHES TWICE IS TWO MUTATIONS. COUNT THE SITES, AND EACH ONE MUST TURN SOMETHING RED.**
   *2026-12-19. Enforcement point: none (procedure); the gap it found is `TestAskedMergeUnbindsCopies`.*
   The copies mutation of own resolution was a `sed` on `unbind.extend(c for c in u.members …)`. The line exists twice,

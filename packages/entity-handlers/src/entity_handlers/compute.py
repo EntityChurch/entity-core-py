@@ -1243,7 +1243,14 @@ class EvalContext:
             declared_constraint_keys=declared,
         ):
             return False
-        if self.serve_bound is None:
+        # ⛔ On the entity-native road the capability is the handler's own
+        # grant and every read here is on its own behalf — §6.8 row 2, *"the
+        # executing handler's own grant, and only that"*; *"every readable …
+        # is judged under the executing handler's own grant"*. Its serve bound
+        # ceilings only the caller-behalf `compute/apply` (row 70, above).
+        # Applied here too, a declared `max_scope` narrower than the grant
+        # refused the handler its own program (go -21-q G-21q-1, arm 1).
+        if self.serve_bound is None or self.entity_native:
             return True
         return check_path_permission(
             self.serve_bound, operation, path, self.local_peer_id,
