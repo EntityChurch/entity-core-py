@@ -370,12 +370,17 @@ def _resolve_grant_fields(
     if refusal is not None:
         return {}, {}, refusal
 
+    # `-G` G4: the entry dispatch matched — the first in `grants` order that
+    # passes every test of `check_permission`'s loop, the request's resource
+    # included (read in the granter's frame, as dispatch reads it).
     grant = find_matching_grant(
         ctx.caller_capability, operation, QUERY_HANDLER_PATTERN, ctx.local_peer_id,
         declared_constraint_keys=(
             ctx.constraint_keys_for(QUERY_HANDLER_PATTERN)
             if ctx.constraint_keys_for is not None else None
         ),
+        resource_targets=ctx.resource_targets,
+        granter_peer_id=ctx.caller_capability_granter_peer_id,
     )
     if grant is None:
         # A present capability with no READABLE grant for this operation

@@ -68,6 +68,8 @@ def _handler_ctx(
 ):
     """Build a minimal HandlerContext for entity-native dispatch tests."""
     ctx = MagicMock()
+    ctx.handler_pattern = None  # a real context's default: no registered pattern
+    ctx.constraint_keys_for = None
     ctx.emit_pathway = ep
     ctx.local_peer_id = peer_id
     ctx.handler_grant = handler_grant if handler_grant is not None else WILDCARD_CAP
@@ -489,10 +491,8 @@ class TestContextPropagation:
         # sub-entities of the apply expression. Production handlers would
         # tree-bind their sub-entities; this is a unit-test simplification
         # that doesn't affect the propagation behavior under test.
-        handler_grant = {
-            **_grant(["system/tree"], ["get"], ["app/data/*"]),
-            "allowances": {"content_store_access": True},
-        }
+        handler_grant = _grant(["system/tree"], ["get"], ["app/data/*"])
+        handler_grant["grants"][0]["allowances"] = {"content_store_access": True}
 
         wrapper = ext.make_entity_native_handler("app/foo/expr")
         ctx = _handler_ctx(
@@ -570,10 +570,8 @@ class TestContextPropagation:
         # caller_capability — and what compute/apply.capability resolves to.
         # content_store_access is a unit-test simplification (see the
         # other propagation test).
-        handler_grant = {
-            **_grant(["system/tree"], ["get"], ["app/data/*"]),
-            "allowances": {"content_store_access": True},
-        }
+        handler_grant = _grant(["system/tree"], ["get"], ["app/data/*"])
+        handler_grant["grants"][0]["allowances"] = {"content_store_access": True}
 
         wrapper = ext.make_entity_native_handler("app/foo/expr")
         ctx = _handler_ctx(

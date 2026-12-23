@@ -62,8 +62,8 @@ WILDCARD_CAP = {
         "handlers": {"include": ["*"]},
         "operations": {"include": ["*"]},
         "resources": {"include": ["*"]},
+        "allowances": {"content_store_access": True},
     }],
-    "allowances": {"content_store_access": True},
 }
 
 #: The value-form error: it resolves cleanly, evaluates successfully under SA-1,

@@ -38,9 +38,10 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4**, plus five post-0.8.4 core proposals built ahead of their fold: **`-F`**
-DRAFT 1 with Amendments 1 and 2 (F1, F3 as widened, F6, F8, F9; F2, F4, F5 and F7 are text only), **`-G`** DRAFT 1
-(G1; G2 and G3 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
+_Protocol: Entity Core Protocol **0.8.4**, plus six post-0.8.4 core proposals built ahead of their fold: **`-H`**
+DRAFT 1 (H1; H2 needed no change here), **`-F`**
+DRAFT 1 with Amendments 1, 2 and 3 (F1, F3 as widened, F6, F8, F9, F10, F11, F12; F2, F4, F5, F7 and F13 are text
+only), **`-G`** DRAFT 1 with Amendment 1 (G1, G4; G2 and G3 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
 here; E1 and its Amendment 1 are withdrawn; E8's vector set has not been published yet), **`-A`** DRAFT 1's R4 and
 R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
 
@@ -73,6 +74,30 @@ R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
 - **The query handler applies only the `constraints` and `allowances` of a grant the request is authorized under.**
   It could pick a grant scoped to another peer, or one whose `constraints` carry a key the handler does not declare,
   and apply that grant's `allowances` (`scope: content_store` included).
+- **The query handler applies the first grant, in the capability's order, that authorizes the whole request — its
+  `resource` included.** With two grants for the same operation covering different paths, a request on a path only
+  the second covers was given the first grant's `allowances`.
+- **Every link of a capability chain must be a `system/capability/token`, or the chain is refused
+  `403 capability_denied`** — the presented capability and every parent it names, before any signature is checked.
+  The same holds for the chain a registered handler's grant or a policy entry rests on (the handler is refused
+  `403 permission_denied`, the entry grants nothing) and for a handler grant itself. An entity of any other type that
+  carried a token's fields and its granter's signature, a signed document for instance, was accepted as a
+  delegation from that granter.
+- **A policy entry that cannot be read grants nothing, and `default` no longer replaces it.** An entry whose
+  `minted_under`, `expires_at` or `ttl_ms` is malformed, whose `data` is not a map, that is not a
+  `system/capability/policy-entry`, whose `grants` is not an array, or whose bound content is not held, was either
+  applied as if it were valid or skipped so that `default` applied instead. It now matches the identity and grants
+  nothing beyond the floor. A `minted_under` of `null` is still read as absent. `capability:request` under such an
+  entry now answers `403 scope_exceeds_authority` rather than `500 internal_error`.
+- **The compute handler applies the `constraints` and `allowances` of the grant that authorizes the evaluation, not
+  fields beside `grants`.** It read `allowances` and `constraints` from the top level of the capability, which a
+  capability does not define, so a grant's `system/compute` operation and depth limits were never applied and
+  `content_store_access` could be granted by a field a delegation never checks. An `eval` under a capability with no
+  grant that authorizes it is refused `403 capability_denied`. Reactive re-evaluation and entity-native handler bodies
+  apply the tightest limit any grant carries, and `content_store_access` only when every grant carries it.
+- **The substitute chain is consulted under the first grant that authorizes the consult, and only that grant's
+  `source_peer_id` and `substitute_types` apply.** It combined every matching grant, so one grant's source and
+  another's substitute types could together permit a consult neither allowed.
 
 `system/protocol/connect:renew` is unchanged from 0.11.0: it takes empty params and needs no signature.
 
@@ -85,11 +110,13 @@ R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
 
 ### Added
 
-- `Peer.issued_roots_for(identity_hash)`: every unexpired, unrevoked root token this peer issued to an identity,
-  whichever operation minted it. It reads the issuance records and also every stored handler grant, policy entry and
-  identity configuration that rests on a token, so a root whose record was dropped is still named while something
-  built under it survives. It raises `IssuedRootsUnreadableError` rather than skip an entry it cannot read, so a
-  withdrawal never reports complete with a token still live.
+- `Peer.issued_roots_for(identity_hash)`: every unrevoked root token this peer issued to an identity, whichever
+  operation minted it, **expired ones included** — a clock that steps back makes an expired token valid again, so a
+  withdrawal revokes it too. It reads the issuance records and also every stored entry that rests on a token through
+  `minted_under`, wherever it is stored (handler grants, policy entries and identity configuration among them), so a
+  root whose record was dropped is still named while something built under it survives. It raises
+  `IssuedRootsUnreadableError` rather than skip an entry it cannot read, so a withdrawal never reports complete with
+  a token still live.
 
 ## [0.11.0] — 2026-12-03
 

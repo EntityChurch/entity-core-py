@@ -50,8 +50,8 @@ _CEILING = {
         "handlers": {"include": ["*"]},
         "operations": {"include": ["*"]},
         "resources": {"include": ["*"]},
+        "allowances": {"content_store_access": True},
     }],
-    "allowances": {"content_store_access": True},
 }
 
 TARGET = "app/data/secret"

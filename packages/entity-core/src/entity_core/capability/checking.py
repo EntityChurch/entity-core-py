@@ -1887,6 +1887,9 @@ def find_matching_grant(
     local_peer_id: str,
     now: int | None = None,
     declared_constraint_keys: frozenset[str] | None = None,
+    *,
+    resource_targets: list[str] | None = None,
+    granter_peer_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Find the grant entry that authorizes an operation on a handler.
 
@@ -1910,6 +1913,18 @@ def find_matching_grant(
       returned here, its narrowing ignored and its `allowances` applied.
       ``declared_constraint_keys`` is the handler's declaration; ``None``
       skips the test, as at every other site.
+
+    ⭐ **`-G` G4 (Amendment 1, §10.2) pins WHICH entry: the first in
+    `grants` order that passes every test of `check_permission`'s loop** —
+    *"A handler that applies a grant's `allowances` or `constraints` to the
+    request applies that entry's."* The loop tests ``resources`` whenever the
+    request carries a resource, and this did not: with A covering ``app/a/*``
+    and carrying ``allowances.scope: content_store`` and B covering
+    ``app/b/*`` with none, a request on ``app/b/x`` matched B at dispatch and
+    was handed A's allowances here. ``resource_targets`` is the handler's
+    ``ctx.resource_targets`` (the effective set dispatch checked), read with
+    the grant's patterns in ``granter_peer_id``'s frame (§5.5a surface 1), as
+    at dispatch; every target is covered by the one entry, as §5.2 says.
 
     Args:
         capability_data: The "data" field of a capability token entity.
@@ -1948,6 +1963,15 @@ def find_matching_grant(
         if peers_scope is None:
             peers_scope = {"include": [local_peer_id]}
         if not matches_id_scope(peers_scope, local_peer_id):
+            continue
+
+        # G4: the resources dimension, when the request carries a resource —
+        # the one test of `check_permission`'s loop this omitted.
+        if resource_targets and not check_resource_scope(
+            {"grants": [grant]}, handler_pattern, operation, list(resource_targets),
+            None, local_peer_id, now=now, granter_peer_id=granter_peer_id,
+            declared_constraint_keys=declared_constraint_keys,
+        ):
             continue
 
         return grant

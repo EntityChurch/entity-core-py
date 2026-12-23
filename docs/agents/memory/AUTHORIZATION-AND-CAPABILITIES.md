@@ -10,6 +10,27 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⛔ **A GRANT SELECTOR THAT RE-IMPLEMENTS `check_permission`'S LOOP DROPS A DIMENSION, AND EACH FIX FINDS ONE MORE.
+  WHEN A RULE SAYS "THE ENTRY DISPATCH MATCHED", ENUMERATE EVERY TEST OF THE LOOP AND ASSERT EACH ONE.**
+  *2026-12-07, core `-G` G4. Enforcement point:
+  `tests/unit/test_core_g_g4_a_handler_applies_the_entry_dispatch_matched.py::test_g4_the_entry_must_cover_the_requests_resource`.*
+  `find_matching_grant` was fixed for `peers` and the undeclared-key skip (G1, `6eb8ca2`), and was still not the
+  loop: it never ran `resources`, so a request on a path only the second grant covers was handed the first grant's
+  `allowances`. Two passes over one function, one dimension each. **And the build stage missed two more sites, which
+  an independent review found:** `substitute.chain._find_consult_grants` unioned every matching entry and selected by
+  a constraint (`d009846`, now `find_matching_grant`), and compute read `allowances`/`constraints` off the TOKEN's
+  top level, where no token carries them, so every `system/compute` limit was dropped (`6614deb`;
+  `test_core_g_g4_compute_applies_the_entry_dispatch_matched.py`). For a rule about "a handler that applies a grant's
+  X", **grep every handler for `"allowances"` and `"constraints"`** rather than starting from the one site the packet
+  names. That grep could become a gate, and it is not one yet.
+
+- ⛔ **A FIELD MEANS WHAT ITS TYPE SAYS. A VERIFIER THAT READS `data` WITHOUT `type` ACCEPTS EVERY STATEMENT THE KEY
+  EVER SIGNED.** *2026-12-07, core `-H` H1 (keystone F336). Enforcement point:
+  `tests/unit/test_core_h_a_capability_is_a_token_at_every_link.py`.* `verify_capability_chain`,
+  `minted_under_is_live` and `verify_handler_grant` all read a capability's fields and never its `type`; a
+  `primitive/any` carrying a token's fields and its granter's signature verified as a delegation at the leaf and as a
+  parent. When adding a reader of a signed entity's fields, test the type first.
+
 - ⛔ **ONE SPEC CONTRADICTION CAN BE BUILT BOTH WAYS AT ONE SEAT, ONE READING PER SITE. WHEN A RULE SAYS "A STORED
   ENTRY CARRYING X", FIND EVERY READER OF X AND MAKE THEM READ THE SAME FACTS.**
   *2026-12-07, go `-07-b` R-07b-5, SA-PY-150. Enforcement point:

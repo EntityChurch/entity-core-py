@@ -42,8 +42,8 @@ WILDCARD_CAP = {
         "handlers": {"include": ["*"]},
         "operations": {"include": ["*"]},
         "resources": {"include": ["*"]},
+        "allowances": {"content_store_access": True},
     }],
-    "allowances": {"content_store_access": True},
 }
 
 #: Loud prose, really in the stored bytes — so "only `code` survives" is a claim
@@ -71,6 +71,10 @@ def _handler_ctx(emit_pathway, peer_id, resource_targets=("app/expr",)):
     from unittest.mock import MagicMock
 
     ctx = MagicMock()
+
+    ctx.handler_pattern = None  # a real context's default: no registered pattern
+
+    ctx.constraint_keys_for = None
     ctx.emit_pathway = emit_pathway
     ctx.local_peer_id = peer_id
     ctx.caller_capability = WILDCARD_CAP

@@ -162,6 +162,16 @@ def verify_handler_grant(
     if now is None:
         now = int(time.time() * 1000)
 
+    # 0. Core `-H` H1: a grant is a capability, so it is a
+    #    `system/capability/token`. The peer's signature over an entity of
+    #    another type is never a grant (§7.3: separation is by type).
+    if getattr(grant_entity, "type", None) != "system/capability/token":
+        raise GrantValidationError(
+            "permission_denied",
+            f"Handler grant is a {getattr(grant_entity, 'type', None)!r}, not a "
+            "system/capability/token (core -H H1)",
+        )
+
     grant_data = grant_entity.data
     granter = grant_data.get("granter")
 

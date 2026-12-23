@@ -312,6 +312,9 @@ ABSENT_CAP_ALLOWED: dict[str, str] = {
         "absent one authorizes nothing in the scope it reaches",
     "packages/entity-handlers/src/entity_handlers/compute.py:_handle_eval":
         "`or {}` normalization: an absent capability evaluates with no grants",
+    "packages/entity-handlers/src/entity_handlers/compute.py:_dispatch_matched_compute_entry":
+        "an absent capability applies no entry (-G G4): no allowances, the peer's "
+        "default limits, as `_handle_eval`'s `or {}`; authorizes nothing",
     "packages/entity-handlers/src/entity_handlers/compute.py:_handle_install":
         "`or {}` normalization: an absent capability audits with no grants",
     "packages/entity-handlers/src/entity_handlers/compute.py:entity_native_handler":

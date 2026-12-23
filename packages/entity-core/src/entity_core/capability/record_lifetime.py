@@ -56,6 +56,7 @@ __all__ = [
 ]
 
 POLICY_ROOT = "system/capability/policy"
+POLICY_ENTRY_TYPE = "system/capability/policy-entry"
 
 
 def policy_entry_is_live(
@@ -106,16 +107,32 @@ def policy_entry_is_live(
     # parent get judged at different instants.
     now = int(time.time() * 1000)
 
-    expires_at = entry.get("expires_at")
-    if isinstance(expires_at, int) and not isinstance(expires_at, bool):
+    # ⛔ **An entry that does not decode is DEAD** (core `-F` F12, §12.3):
+    # *"losing state never widens authority"* (§5.1, `-K`) and *"a grant the
+    # verifier cannot read grants nothing"* (§3.6). Both fields below were
+    # read only when well-typed and otherwise SKIPPED, so a `minted_under`
+    # that is not a `system/hash` read as absent — the entry **live**, its
+    # grants applied with the authority it rests on unread — and so did an
+    # `expires_at` that is not a timestamp. Only a corrupted store reaches
+    # either, since `configure` validates what it stores. A present null is
+    # absent (§1.3), not undecodable.
+    if entry.get("expires_at") is not None:
         ok, _reason = temporal_validity(entry, now)
         if not ok:
             return False
+    # `ttl_ms` too: read only when an int, a malformed one supplied no
+    # lifetime, so a live entry's grants were minted with **no** `expires_at`
+    # — the widest token for the input the operator wrote least legibly.
+    ttl_ms = entry.get("ttl_ms")
+    if ttl_ms is not None and (not isinstance(ttl_ms, int) or isinstance(ttl_ms, bool)):
+        return False
 
     parent = entry.get("minted_under")
-    if isinstance(parent, (bytes, bytearray)) and parent:
-        return minted_under_is_live(bytes(parent), entity_tree, content_store, now_ms=now)
-    return True
+    if parent is None:
+        return True
+    if not isinstance(parent, (bytes, bytearray)) or not parent:
+        return False
+    return minted_under_is_live(bytes(parent), entity_tree, content_store, now_ms=now)
 
 
 def minted_under_is_live(
@@ -139,6 +156,7 @@ def minted_under_is_live(
     * **Every link's validity** (§5.5 *Validity*), not the named link's alone
       (`-F` §11.2: §5.6 bounds a child's expiry by its parent's and bounds no
       start).
+    * **Every link a `system/capability/token`** (core `-H` H1).
     * **Not the root's issuance record** (§5.1: *"A stored entry carrying
       `minted_under` (§6.2) does not read its root's record"*; `-F` §10.1). A
       drop ends the root when presented; a `revoke` ends this too.
@@ -162,6 +180,12 @@ def minted_under_is_live(
         named.to_dict(include_hash=True), entity_tree, content_store,
     )
     if not links:
+        return False
+    # ⛔ **Core `-H` H1 at stored authority** (§6.5; row H-3): every link is a
+    # `system/capability/token`, or the chain grants nothing. Read without
+    # its type, an entity the granter signed for another purpose stood in a
+    # stored chain as a delegation.
+    if any(each.get("type") != "system/capability/token" for each in links):
         return False
     return all(temporal_validity(each.get("data") or {}, now_ms)[0] for each in links)
 
@@ -210,10 +234,12 @@ class PolicyMatch:
 
     @property
     def grants_are_malformed(self) -> bool:
-        """`grants` present and not an array — the caller answers `500`.
+        """`grants` not an array on a LIVE entry.
 
-        Read off the live entry only: a dead entry grants nothing whatever
-        its `grants` field says, so there is nothing to be malformed about.
+        :func:`match_policy_entry` never returns one: since core `-F` F12 an
+        entry whose `grants` is not an array does not decode and matches
+        DEAD, so this is ``False`` for every match it makes. Kept for a
+        :class:`PolicyMatch` built by hand.
         """
         return self.live and not isinstance(self.data.get("grants"), list)
 
@@ -272,14 +298,35 @@ def match_policy_entry(
         if not pattern:
             continue
         bound = entity_tree.get(f"{POLICY_ROOT}/{pattern}")
-        if not isinstance(bound, (bytes, bytearray)) or not bound:
+        if bound is None:
             continue
-        entry = content_store.get(bytes(bound))
-        if entry is None:
-            continue
-        data = entry.data
-        if not isinstance(data, dict):
-            continue
+        # ⛔ **Bound and unreadable is DEAD, never absent** (core `-F` F12,
+        # §12.3): *"an entry is found by its path, so one that is stored there
+        # matches."* Each of these read as no entry and fell through to
+        # `default`, so a corrupted entry that RESTRICTED an identity lapsed
+        # into the wider baseline: a binding that is not a hash, an entity
+        # this peer does not hold, one of another type, one whose `data` is
+        # not a map. It now matches, grants nothing and supplies nothing.
+        entry = (
+            content_store.get(bytes(bound))
+            if isinstance(bound, (bytes, bytearray)) and bound else None
+        )
+        data = getattr(entry, "data", None)
+        if (
+            entry is None
+            or entry.type != POLICY_ENTRY_TYPE
+            or not isinstance(data, dict)
+        ):
+            return PolicyMatch(pattern=pattern, data={}, live=False)
+        # ⛔ **`grants` that is not an array does not decode as a policy
+        # entry** (§6.2 `system/capability/policy-entry`: `grants` is a
+        # required `array_of`), so F12 makes it DEAD too, at every reader.
+        # It read LIVE, and the readers split: `request` answered `500`
+        # while the handshake minted the floor capped by the live entry's
+        # `expires_at`. Dead keeps the entry's restrictions (`ttl_ms`, the
+        # suppression of `default`) and contributes no grants and no cap.
+        if not isinstance(data.get("grants"), list):
+            return PolicyMatch(pattern=pattern, data=data, live=False)
         return PolicyMatch(
             pattern=pattern,
             data=data,

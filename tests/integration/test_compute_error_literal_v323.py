@@ -45,19 +45,22 @@ from entity_handlers.compute import (
     evaluate,
     is_error,
 )
+from tests.peer_ids import fixture_peer_id
 
-PEER_ID = "2KTestComputeErrorLiteralPeerIdaaaaaaaaaaaaaa"
+#: Canonical, because since `-G` G4 eval selects the grant entry dispatch
+#: matched — resources included — and a non-canonical peer-id frames no path.
+PEER_ID = fixture_peer_id("compute-error-literal-v323")
 
 WILDCARD_CAP = {
     "grants": [{
         "handlers": {"include": ["*"]},
         "operations": {"include": ["*"]},
         "resources": {"include": ["*"]},
+        # §4.2 tier 2: without this the evaluator resolves only out of the EXECUTE
+        # envelope's `included` map, and a hash-referenced literal answers
+        # not_found before it can be an error of the interesting kind.
+        "allowances": {"content_store_access": True},
     }],
-    # §4.2 tier 2: without this the evaluator resolves only out of the EXECUTE
-    # envelope's `included` map, and a hash-referenced literal answers
-    # not_found before it can be an error of the interesting kind.
-    "allowances": {"content_store_access": True},
 }
 
 #: The stored error literal every case below is built around. It is a *value*:

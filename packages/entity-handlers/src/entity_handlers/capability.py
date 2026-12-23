@@ -808,9 +808,9 @@ async def _handle_request(
         ctx, caller_id, caller_peer_id_base58=ctx.remote_peer_id,
     )
     if policy_entry is not None:
-        if policy_entry.grants_are_malformed:
-            return _error(500, "internal_error",
-                          "policy entry malformed: `grants` not an array")
+        # Core `-F` F12: an entry whose `grants` is not an array matches DEAD
+        # (`match_policy_entry`), so it lands in the F98 arm below and is
+        # refused as every other dead entry is — it answered `500` here.
         # F98: a dead entry's contribution is `[]`, so the subset check
         # below refuses every non-empty request under it. That is the
         # withdrawal form's behaviour at this trigger point, reached by the

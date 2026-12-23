@@ -70,6 +70,15 @@ WILDCARD_CAP = {
     }],
 }
 
+#: WILDCARD_CAP whose one grant ENTRY carries `allowances.content_store_access`
+#: — an entry field (core §3.6), never a top-level token field (`-G` G4).
+CONTENT_STORE_CAP = {
+    "grants": [{
+        **WILDCARD_CAP["grants"][0],
+        "allowances": {"content_store_access": True},
+    }],
+}
+
 
 def _make_ctx(
     content_store: ContentStore | None = None,
@@ -1823,6 +1832,8 @@ class TestInstallWithLookupHash:
     def _make_handler_ctx(self, ep, peer_id, capability=None, *, resource_targets=None):
         from unittest.mock import MagicMock
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = peer_id
         ctx.caller_capability = capability or WILDCARD_CAP
@@ -2445,6 +2456,8 @@ class TestHandleEval:
     def _make_handler_ctx(self, ep, capability=None, *, resource_targets=None):
         from unittest.mock import MagicMock
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = PEER_ID
         ctx.caller_capability = capability or WILDCARD_CAP
@@ -2516,7 +2529,7 @@ class TestHandleEval:
 
         # content_store_access lets the inline child literals resolve so the
         # index actually evaluates (and overruns) rather than failing not_found.
-        cap = {**WILDCARD_CAP, "allowances": {"content_store_access": True}}
+        cap = CONTENT_STORE_CAP
         ctx = self._make_handler_ctx(ep, capability=cap, resource_targets=["test/oor"])
         result = await handler("system/compute/eval", "eval", {"data": {}}, ctx)
         assert result["status"] == 200
@@ -2608,6 +2621,8 @@ class TestInstallUninstall:
                           resource_targets=("app/expr",)):
         from unittest.mock import MagicMock
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = peer_id
         ctx.caller_capability = capability or WILDCARD_CAP
@@ -3086,6 +3101,8 @@ class TestReactiveReEvaluation:
     def _make_handler_ctx(self, ep, peer_id, *, resource_targets=("app/expr",)):
         from unittest.mock import MagicMock
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = peer_id
         ctx.caller_capability = WILDCARD_CAP
@@ -3266,6 +3283,8 @@ class TestResultWrapping:
 
         from unittest.mock import MagicMock
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = PEER_ID
         ctx.caller_capability = WILDCARD_CAP
@@ -3291,8 +3310,10 @@ class TestResultWrapping:
         et.set("test/expr", ch)
 
         from unittest.mock import MagicMock
-        cap_with_cs = {**WILDCARD_CAP, "allowances": {"content_store_access": True}}
+        cap_with_cs = CONTENT_STORE_CAP
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = PEER_ID
         ctx.caller_capability = cap_with_cs
@@ -3640,7 +3661,7 @@ class TestHandlerModeDispatchWiring:
         ext, cs, et, ep = setup
         handler = ext.handler()
 
-        cap_with_cs = {**WILDCARD_CAP, "allowances": {"content_store_access": True}}
+        cap_with_cs = CONTENT_STORE_CAP
 
         # Target expression: literal(50)
         target_expr = Entity(type="compute/literal", data={"value": 50})
@@ -3664,6 +3685,8 @@ class TestHandlerModeDispatchWiring:
 
         # Mock handler context with dispatcher
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = PEER_ID
         ctx.caller_capability = cap_with_cs
@@ -3696,7 +3719,7 @@ class TestHandlerModeDispatchWiring:
         ext, cs, et, ep = setup
         handler = ext.handler()
 
-        cap_with_cs = {**WILDCARD_CAP, "allowances": {"content_store_access": True}}
+        cap_with_cs = CONTENT_STORE_CAP
 
         uri_lit = Entity(type="compute/literal", data={"value": "some/path"})
         uri_h = cs.put(uri_lit)
@@ -3712,6 +3735,8 @@ class TestHandlerModeDispatchWiring:
 
         from unittest.mock import MagicMock
         ctx = MagicMock()
+        ctx.handler_pattern = None  # a real context's default: no registered pattern
+        ctx.constraint_keys_for = None
         ctx.emit_pathway = ep
         ctx.local_peer_id = PEER_ID
         ctx.caller_capability = cap_with_cs

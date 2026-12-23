@@ -21,16 +21,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from entity_core.capability.checking import (
-    canonicalize,
-    entry_has_undeclared_constraint,
-    matches_id_scope,
-    matches_pattern,
-    matches_scope,
-    readable_grants,
-)
+from entity_core.capability.checking import find_matching_grant
 from entity_core.capability.temporal import temporal_validity
-from entity_core.capability.token import get_scope
 from entity_core.handlers.context import HandlerContext
 from entity_core.utils.ecf import Hash, compute_ecf_hash, hash_equals
 
@@ -159,10 +151,10 @@ async def consult_substitute_chain(
         substitute_type = source_entity["data"].get("substitute_type")
         if not substitute_type:
             continue
-        # Per-entry `substitute_types` constraint (RULING §4). If no
-        # matching grant permits this type, skip the entry. If every
-        # matching grant constrains a disjoint type-set, this advances
-        # past every source — the chain returns a clean miss.
+        # Per-entry `substitute_types` constraint (RULING §4), read off the
+        # ONE entry the consult matched (`-G` G4) — never a union of several.
+        # A type it does not permit skips the source; if it permits none of
+        # them, the chain returns a clean miss.
         if not any(
             _grant_permits_substitute_type(g, substitute_type)
             for g in matching_grants
@@ -231,28 +223,35 @@ def _find_consult_grants(
     *,
     now_ms: int,
 ) -> list[dict[str, Any]]:
-    """Find grants permitting the consult op (RULING §4 + Chunk-C §D2).
+    """The grant entry that permits the consult, as a list of zero or one.
 
-    A grant matches iff:
-      - it covers handler `system/substitute/sources` (handlers scope)
-      - it covers operation `consult` (operations scope)
-      - **its `resources` scope covers at least one of the consumer's
-        target namespaces in `ctx.resource_targets`** (D2 — the resource
-        axis pins what the delegated consult grant applies to)
-      - if it carries a `source_peer_id` constraint, that value is
-        byte-equal to `claimed_source_peer_id` (V7 §5.6 delegation
-        byte-equality; mal-typed constraints fail closed)
-      - the capability's temporal bounds (`expires_at` / `not_before`)
-        are satisfied
+    ⭐ **Core `-G` Amendment 1 §10.2 G4 `[MUST]`:** *"Any further decision a
+    handler makes from the caller's grants — … a secondary operation such as
+    a consult — is made by `check_permission`, `check_grant_covers` or
+    `check_path_permission`, never by matching grant fields itself."* So the
+    entry is the one ``check_permission``'s loop matches for
+    ``(system/substitute/sources, consult, ctx.resource_targets)`` — the
+    first in ``grants`` order, every target covered by that one entry, read in
+    the granter's frame — which is
+    :func:`~entity_core.capability.checking.find_matching_grant`. Its
+    constraints are then applied to it:
 
-    The `substitute_types` constraint is per-entry and applied by the
-    caller against each source entity's `substitute_type` value.
+      - ``source_peer_id``, if present, byte-equal to the claimed source
+        (V7 §5.6 delegation byte-equality; a mal-typed value fails closed);
+      - ``substitute_types`` is per source entry, applied by the caller
+        through :func:`_grant_permits_substitute_type`.
 
-    Returns:
-        List of matching grant dicts. Empty list = no consultation
-        permitted (fail-closed per §6). Notably: if `ctx.resource_targets`
-        is empty or None, returns empty — the resource axis has nothing
-        to match and the chain is denied.
+    ⛔ **Until 2026-12-07 this re-implemented the match**: it returned EVERY
+    matching entry, selected entries by their ``source_peer_id`` constraint
+    instead of applying the matched entry's, canonicalized resources in the
+    local frame rather than the granter's, and the caller unioned their
+    ``substitute_types``. Two entries could each supply half of an authority
+    no granter signed — core ``-G``'s defect at a consult.
+
+    Returns ``[]`` (no consultation, fail closed per §6) when the capability
+    does not decode, is outside its bounds, the request names no resource
+    target, no entry authorizes the consult, or the matched entry's
+    ``source_peer_id`` does not name the claimed source.
     """
     cap = ctx.caller_capability or {}
     cap_data = cap.get("data") if isinstance(cap, dict) else None
@@ -274,89 +273,31 @@ def _find_consult_grants(
     targets = ctx.resource_targets or []
     if not targets:
         return []
-    local_peer_id = ctx.local_peer_id
-    canonical_targets = [canonicalize(t, local_peer_id) for t in targets]
 
-    claimed_bytes = bytes(claimed_source_peer_id)
     declared = (
         ctx.constraint_keys_for(SUBSTITUTE_SOURCES_HANDLER)
         if ctx.constraint_keys_for is not None else None
     )
-    matching: list[dict[str, Any]] = []
-    # ⛔ `EXTENSION-SUBSTITUTE` §382: the consult-cap is a grant *"checked by
-    # V7 §5.2 `check_permission`"*, so this selector skips what that check
-    # skips and matches what it matches. It read raw `grants` and never
-    # `peers`: an unreadable entry counted, an entry whose constraints this
-    # handler does not declare counted with its narrowing unread, and a grant
-    # scoped to another peer let a caller here trigger the outbound fetch
-    # and forced ingestion §382 exists to gate (core `-G`'s defect, at a
-    # selector).
-    for grant in readable_grants(cap_data):
-        if entry_has_undeclared_constraint(grant, declared):
-            continue
-        handlers_scope = get_scope(grant, "handlers")
-        if not matches_scope(
-            handlers_scope, SUBSTITUTE_SOURCES_HANDLER, local_peer_id,
-        ):
-            continue
-        peers_scope = grant.get("peers")
-        if peers_scope is None:
-            peers_scope = {"include": [local_peer_id]}
-        if not matches_id_scope(peers_scope, local_peer_id):
-            continue
-        operations_scope = get_scope(grant, "operations")
-        # ID-SCOPE dimension (§5.2) — the id matcher, not the path one. See
-        # the note at the subscription site: the path matcher canonicalizes,
-        # and an `operations` exclude that canonicalizes to NEVER_MATCH denies
-        # every operation (0.8.2.24 N2).
-        if not matches_id_scope(operations_scope, CONSULT_OPERATION):
-            continue
-        # D2: every target the consumer is reading into MUST be covered
-        # by this grant's resources scope. (Any-one-uncovered = no match.)
-        resources_scope = get_scope(grant, "resources")
-        if not _grant_covers_all_targets(
-            resources_scope, canonical_targets, local_peer_id
-        ):
-            continue
-        constraints = grant.get("constraints") or {}
-        constraint_peer = constraints.get("source_peer_id")
-        if constraint_peer is not None:
-            if not isinstance(constraint_peer, (bytes, bytearray)):
-                # Mal-typed constraint → fail closed; do not promote a
-                # malformed grant into a permissive one.
-                continue
-            if not hash_equals(bytes(constraint_peer), claimed_bytes):
-                continue
-        matching.append(grant)
-    return matching
+    entry = find_matching_grant(
+        cap_data, CONSULT_OPERATION, SUBSTITUTE_SOURCES_HANDLER, ctx.local_peer_id,
+        now=now_ms,
+        declared_constraint_keys=declared,
+        resource_targets=list(targets),
+        granter_peer_id=ctx.caller_capability_granter_peer_id,
+    )
+    if entry is None:
+        return []
 
-
-def _grant_covers_all_targets(
-    resources_scope: Any,
-    canonical_targets: list[str],
-    local_peer_id: str,
-) -> bool:
-    """True iff `resources_scope` (V7 capability scope) covers every
-    canonical target. Honors both `include` and `exclude` patterns.
-    """
-    include = list(getattr(resources_scope, "include", []) or [])
-    exclude = list(getattr(resources_scope, "exclude", []) or [])
-    if not include:
-        return False
-    for target in canonical_targets:
-        included = False
-        for pattern in include:
-            canonical_pattern = canonicalize(pattern, local_peer_id)
-            if matches_pattern(canonical_pattern, target):
-                included = True
-                break
-        if not included:
-            return False
-        for pattern in exclude:
-            canonical_pattern = canonicalize(pattern, local_peer_id)
-            if matches_pattern(canonical_pattern, target):
-                return False
-    return True
+    constraints = entry.get("constraints") or {}
+    constraint_peer = constraints.get("source_peer_id")
+    if constraint_peer is not None:
+        if not isinstance(constraint_peer, (bytes, bytearray)):
+            # Mal-typed constraint → fail closed; do not promote a
+            # malformed grant into a permissive one.
+            return []
+        if not hash_equals(bytes(constraint_peer), bytes(claimed_source_peer_id)):
+            return []
+    return [entry]
 
 
 def _grant_permits_substitute_type(

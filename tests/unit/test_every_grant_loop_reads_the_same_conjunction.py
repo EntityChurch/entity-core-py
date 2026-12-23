@@ -124,6 +124,11 @@ def test_the_ledger_overstates_nothing() -> None:
 
 
 def test_the_census_sees_the_known_sites() -> None:
-    """Teeth: a census that matched nothing would pass both rows above."""
+    """Teeth: a census that matched nothing would pass both rows above.
+
+    ``_find_consult_grants`` left the census on purpose (core `-G` G4): a
+    consult is decided by ``find_matching_grant``, never by a selector of its
+    own, so it no longer reads a grant's ``operations``."""
     names = {fn for _path, fn in _sites()}
-    assert {"check_path_permission", "find_matching_grant", "_find_consult_grants"} <= names
+    assert {"check_path_permission", "find_matching_grant"} <= names
+    assert "_find_consult_grants" not in names

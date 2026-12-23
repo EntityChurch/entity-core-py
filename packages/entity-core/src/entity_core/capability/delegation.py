@@ -116,6 +116,10 @@ class ChainCollectResult:
         return self.status == ChainCollectStatus.OK
 
 
+#: The one type a chain link may have (core `-H` H1).
+CAPABILITY_TOKEN_TYPE = "system/capability/token"
+
+
 def _address_refusal(h: Any, depth: int, member: str) -> DelegationResult | None:
     """G4 at an address the chain step resolves (post-`0.8.3.41` -B DRAFT 6).
 
@@ -834,6 +838,30 @@ def verify_capability_chain(
     chain = collect_result.chain
     if not chain:
         return DelegationResult(valid=False, error="Empty chain", chain_depth=0)
+
+    # ⛔ **Core `-H` H1: every entity a chain collects is a
+    # `system/capability/token` `[MUST]`** — refused at the chain step, `403
+    # capability_denied`, as the FIRST per-link test (with M3's structural
+    # checks) and before any signature. §7.3 separates signed entities by
+    # type, *"which is inside the hashed bytes"*, and nothing here read it:
+    # anything a granter signed for another purpose whose `data` reads as a
+    # token (an open-typed document, a message) verified as a delegation from
+    # them (keystone F336). Every link, not the presented one alone: a parent
+    # fetched by hash is as attacker-chosen as the leaf (-H §2 item 4). Every
+    # caller inherits it — a request's chain, stored authority, and §1.4's
+    # presented-authority arm.
+    for depth, current in enumerate(chain):
+        if current.get("type") != CAPABILITY_TOKEN_TYPE:
+            return DelegationResult(
+                valid=False,
+                error=(
+                    f"The entity at depth {depth} is a {current.get('type')!r}, "
+                    f"not a system/capability/token: a signature over another "
+                    f"type is never a delegation (core -H H1, §7.3)"
+                ),
+                chain_depth=depth,
+                error_code="capability_denied",
+            )
 
     # ⭐ **C-10's REFUSAL (proposal B DRAFT 3, ruled; §5.2 step 3, one new row
     # in §5.2a): a presented capability that carries `minted_under` is

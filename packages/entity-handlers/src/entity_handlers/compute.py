@@ -2969,6 +2969,108 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
 
 
 # ---------------------------------------------------------------------------
+# The grant entry compute applies (core -G Amendment 1 §10.2 G4)
+# ---------------------------------------------------------------------------
+
+def _entry_has_content_store_access(entry: dict[str, Any]) -> bool:
+    """``allowances.content_store_access`` on one grant ENTRY (§4.2 tier 0)."""
+    allowances = entry.get("allowances")
+    return isinstance(allowances, dict) and bool(allowances.get("content_store_access"))
+
+
+def _dispatch_matched_compute_entry(
+    handler_ctx: HandlerContext, operation: str,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The grant entry dispatch matched for this compute request, or a refusal.
+
+    ⭐ **`-G` Amendment 1 §10.2 G4 `[MUST]`:** *"A handler that applies a
+    grant's `allowances` or `constraints` to the request applies that
+    entry's"* — the first entry of the presented capability's ``grants``, in
+    order, that passes every test of ``check_permission``'s loop. That is
+    :func:`~entity_core.capability.checking.find_matching_grant` with the
+    request's effective resource targets, read in the granter's frame, as at
+    dispatch (the same call ``query`` makes).
+
+    ⛔ **This read the TOKEN's top-level ``allowances`` and ``constraints``
+    until 2026-12-07** — fields ``system/capability/token`` does not define
+    (§3.6). A matched entry's ``system/compute`` limits were never applied
+    (the default budget ran: fail open), and ``content_store_access`` was
+    read from a field delegation never compares (§5.6).
+
+    No caller capability → ``({}, None)``: nothing to apply, as before. A
+    present capability whose no entry authorizes this request answers ``403
+    capability_denied`` — dispatch would not have let it through, and
+    applying another entry's fields is the defect G4 closes.
+    """
+    from entity_core.capability.checking import find_matching_grant
+    from entity_handlers._common import caller_capability_data
+
+    if handler_ctx.caller_capability is None:
+        return {}, None
+    pattern = handler_ctx.handler_pattern or "system/compute"
+    entry = find_matching_grant(
+        caller_capability_data(handler_ctx), operation, pattern,
+        handler_ctx.local_peer_id,
+        declared_constraint_keys=(
+            handler_ctx.constraint_keys_for(pattern)
+            if handler_ctx.constraint_keys_for is not None else None
+        ),
+        resource_targets=handler_ctx.resource_targets,
+        granter_peer_id=handler_ctx.caller_capability_granter_peer_id,
+    )
+    if entry is None:
+        return {}, {
+            "status": 403,
+            "result": {"type": "compute/error", "data": {
+                "code": ERR_CAPABILITY_DENIED,
+                "message": (
+                    f"the presented capability holds no grant entry that "
+                    f"authorizes {operation} on this resource (-G G4: compute "
+                    f"applies the entry dispatch matched)"
+                ),
+            }},
+        }
+    return entry, None
+
+
+def _narrowest_compute_entry(capability_data: Any) -> dict[str, Any]:
+    """An entry-shaped view of a capability **no dispatch matched an entry of**.
+
+    Used where compute applies a stored capability with no request in hand —
+    §7.4's reactive re-evaluation (the installation grant) and §6.6's
+    entity-native body (the handler grant). G4 names no entry there, so the
+    reading only narrows: the tightest ``system/compute`` limit any readable
+    entry carries (as go's ``computeConstraintsOfToken``), and
+    ``content_store_access`` only when every readable entry carries it.
+    Fields come from grant ENTRIES (§3.6), never from the token's top level.
+    """
+    from entity_core.capability.checking import readable_grants
+
+    ops: Any = None
+    depth: Any = None
+    entries = readable_grants(capability_data)
+    for entry in entries:
+        constraints = entry.get("constraints")
+        cc = constraints.get("system/compute") if isinstance(constraints, dict) else None
+        if isinstance(cc, dict):
+            o = cc.get("max_compute_operations")
+            d = cc.get("max_compute_depth")
+            if isinstance(o, int) and not isinstance(o, bool) and (ops is None or o < ops):
+                ops = o
+            if isinstance(d, int) and not isinstance(d, bool) and (depth is None or d < depth):
+                depth = d
+    limits: dict[str, Any] = {}
+    if ops is not None:
+        limits["max_compute_operations"] = ops
+    if depth is not None:
+        limits["max_compute_depth"] = depth
+    view: dict[str, Any] = {"constraints": {"system/compute": limits} if limits else {}}
+    if entries and all(_entry_has_content_store_access(e) for e in entries):
+        view["allowances"] = {"content_store_access": True}
+    return view
+
+
+# ---------------------------------------------------------------------------
 # Budget initialization (§5.2)
 # ---------------------------------------------------------------------------
 
@@ -2977,7 +3079,17 @@ def init_budget(
     capability: dict[str, Any],
     bounds_budget: int | None = None,
 ) -> Budget:
-    """Initialize budget from params, capability constraints, and bounds."""
+    """Initialize budget from params, the grant entry's constraints, and bounds.
+
+    ``capability`` is the **grant entry** whose ``constraints`` apply — not
+    the token. ``constraints`` is a grant-entry field (ENTITY-CORE-PROTOCOL
+    §3.6, ``system/capability/grant-entry``); a token carries no top-level
+    one, so reading the token's own ``constraints`` read a field no
+    conformant capability has and dropped every ``system/compute`` limit
+    (fail open). ``-G`` Amendment 1 §10.2 G4 names the entry: the one
+    dispatch matched — :func:`_dispatch_matched_compute_entry` — or, where no
+    dispatch matched one, :func:`_narrowest_compute_entry`.
+    """
     request_budget = params.get("budget") if params else None
     if request_budget is None:
         request_budget = float("inf")
@@ -2985,7 +3097,12 @@ def init_budget(
     if bounds_budget is None:
         bounds_budget = DEFAULT_MAX_OPS
 
-    compute_constraints = capability.get("constraints", {}).get("system/compute", {})
+    constraints = capability.get("constraints") if isinstance(capability, dict) else None
+    compute_constraints = (
+        constraints.get("system/compute") if isinstance(constraints, dict) else None
+    )
+    if not isinstance(compute_constraints, dict):
+        compute_constraints = {}
     ops_limit = compute_constraints.get("max_compute_operations", DEFAULT_MAX_OPS)
     depth_limit = compute_constraints.get("max_compute_depth", DEFAULT_MAX_DEPTH)
 
@@ -3555,14 +3672,17 @@ async def _handle_eval(
         }
 
     capability = handler_ctx.caller_capability or {}
+    # `-G` G4: the entry dispatch matched supplies the limits and allowances.
+    entry, refusal = _dispatch_matched_compute_entry(handler_ctx, "eval")
+    if refusal is not None:
+        return refusal
     bounds_budget = None
     if handler_ctx.bounds is not None:
         bounds_budget = getattr(handler_ctx.bounds, "budget", None)
-    budget = init_budget(params_data, capability, bounds_budget)
+    budget = init_budget(params_data, entry, bounds_budget)
     scope = Scope()
 
-    allowances = capability.get("allowances", {})
-    has_cs_access = bool(allowances.get("content_store_access"))
+    has_cs_access = _entry_has_content_store_access(entry)
 
     dispatch_fn = None
     if handler_ctx._execute_dispatcher is not None:
@@ -4113,9 +4233,11 @@ def _re_evaluate(
         state.dependency_index.remove_subgraph(full_subgraph)
         return
 
-    # Evaluate
-    grant_allowances = grant_data.get("allowances", {})
-    reactive_cs_access = bool(grant_allowances.get("content_store_access"))
+    # Evaluate. No dispatch matched an entry for a reactive re-evaluation, so
+    # the installation grant is read narrowest-only, from its ENTRIES (§3.6;
+    # `-G` G4) — never from the token's top level, which carries neither.
+    grant_view = _narrowest_compute_entry(grant_data)
+    reactive_cs_access = _entry_has_content_store_access(grant_view)
 
     # Load sealed set from subgraph metadata (D5)
     sealed_hashes_raw = subgraph.data.get("authorized_data_hashes", [])
@@ -4134,7 +4256,7 @@ def _re_evaluate(
         subgraph_root=re_eval_root,
     )
 
-    compute_constraints = grant_data.get("constraints", {}).get("system/compute", {})
+    compute_constraints = grant_view["constraints"].get("system/compute", {})
     budget = Budget(
         operations=compute_constraints.get("max_compute_operations", DEFAULT_MAX_OPS),
         depth=compute_constraints.get("max_compute_depth", DEFAULT_MAX_DEPTH),
@@ -4760,14 +4882,16 @@ class ComputeExtension(Extension):
         bounds_budget = None
         if handler_ctx.bounds is not None:
             bounds_budget = getattr(handler_ctx.bounds, "budget", None)
-        budget = init_budget(None, eval_capability, bounds_budget)
+        # The handler grant is stored authority no dispatch matched an entry
+        # of: read narrowest-only, from its ENTRIES (§3.6; `-G` G4).
+        grant_view = _narrowest_compute_entry(eval_capability or {})
+        budget = init_budget(None, grant_view, bounds_budget)
 
         scope = Scope()
         for name, value in scope_bindings.items():
             scope.set(name, value)
 
-        allowances = eval_capability.get("allowances", {}) if eval_capability else {}
-        has_cs_access = bool(allowances.get("content_store_access"))
+        has_cs_access = _entry_has_content_store_access(grant_view)
 
         dispatch_fn = None
         if handler_ctx._execute_dispatcher is not None:

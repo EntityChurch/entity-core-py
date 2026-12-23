@@ -1,9 +1,8 @@
 """`issued_roots_for` — core `-F` F3: name every root issued to an identity.
 
 `PROPOSAL-POST-0.8.4-F-A-MINT-REVOKES-NOTHING-AND-A-WITHDRAWAL-REVOKES-EVERY-ROOT-ISSUED-TO-THE-IDENTITY`
-DRAFT 1 §6.2: *"an implementation MUST be able to name every unexpired, unrevoked
-root whose grantee is a given remote identity and whose issuance record it
-holds"*. The wire rows are in
+DRAFT 1 §6.2, as Amendment 3 (F10) amends it: *"every unrevoked root whose
+grantee is a given remote identity"*. The wire rows are in
 ``tests/integration/test_p_a_replaced_handshake_token_is_revoked.py``; these pin
 what the wire cannot reach: what is left out, and that an unreadable record
 fails the naming instead of being skipped (go's ``IssuedRootsFor`` likewise).
@@ -44,7 +43,10 @@ def _now() -> int:
     return int(time.time() * 1000)
 
 
-def test_names_only_live_roots_of_the_grantee() -> None:
+def test_names_only_unrevoked_roots_of_the_grantee() -> None:
+    """The one filter is a marker on the root (`-F` Amendment 3, F10): an
+    expired root is named too, since a clock that steps back makes it valid
+    again (``tests/unit/test_core_f_amendment_3.py`` carries row F-11)."""
     peer = _peer()
     r = create_identity_entity(Keypair.generate())
     q = create_identity_entity(Keypair.generate())
@@ -53,12 +55,15 @@ def test_names_only_live_roots_of_the_grantee() -> None:
     write_revocation_marker(
         peer.emit_pathway, revoked, emit_ctx=EmitContext.bootstrap(), revoked_at=_now(),
     )
-    _issue(peer, r, expires_in_ms=1, now_ms=_now() - 60_000)  # expired
+    expired = _issue(peer, r, expires_in_ms=1, now_ms=_now() - 60_000)
     _issue(peer, q)  # another grantee
     not_yet = _issue(peer, r, now_ms=_now() + 3_600_000)
 
     named = peer.issued_roots_for(r.compute_hash())
-    assert set(named) == {live, not_yet}, "a not-yet-valid root becomes live with no mint"
+    assert set(named) == {live, expired, not_yet}, (
+        "a not-yet-valid root becomes live with no mint, and an expired one "
+        "when the clock steps back"
+    )
 
 
 def test_a_record_whose_token_is_not_held_fails_the_naming() -> None:

@@ -81,8 +81,8 @@ WILDCARD_CAP = {
         "handlers": {"include": ["*"]},
         "operations": {"include": ["*"]},
         "resources": {"include": ["*"]},
+        "allowances": {"content_store_access": True},
     }],
-    "allowances": {"content_store_access": True},
 }
 
 #: Every builtin path shape this evaluator routes differently. `arithmetic` is
