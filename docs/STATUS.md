@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-14 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-16 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -27,7 +27,7 @@ dispatching to pattern strings rather than importing them.
   manifest, capability, role/role-policy, identity, attestation, quorum, subscription,
   inbox, continuation, history, revision, auto-version, compute, route, relay, discovery
   (incl. mDNS), registry (incl. peer-issued), type (handler/constraint/narrowing/
-  analysis), and the `content/`, `encryption/`, `local_files/`, and `substitute/`
+  analysis), and the `content/`, `encryption/`, `host_filesystem/`, and `substitute/`
   sub-packages.
 - **entity-sdk** — the L1 operation surface (`EntityClient`: get/put/put_cas/list/remove/
   has/watch/unwatch + `execute`), the §12 error hierarchy, path resolution, change events,
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-11 at `8059 passed, 81 skipped, 4 xfailed in 231.00s`, exit 0.** The
+measured 2026-12-16 at `8306 passed, 81 skipped, 2 xfailed in 334.03s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,41 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A grant grants what each of its entries grants, REVISION 3.18 is checked row by row, and a file root never reaches the peer's key (2026-12-14, latest)
+## A root's file watcher, links and empty directories, and a disk record that survives a restart (2026-12-16, latest)
+
+- **`host/filesystem:watch` is built** (EXTENSION-HOST-FILESYSTEM 0.5 §4.5, §6), on Linux through inotify. Starting
+  it binds what a root already holds and then binds each change on disk within its debounce window. The watcher
+  unbinds a file only on positive evidence: a complete enumeration of the root it was configured on, and the entity
+  bound there is the one this peer saw on its own disk. So an absent or unreadable root unbinds nothing, a delivery
+  that has not reached the disk is never taken for a deletion, and a scan that would unbind most of a root is held
+  until the owner confirms it by name. A dropped-event overflow triggers a full rescan both ways. A directory put in
+  the root's place stops the watcher until the owner configures the root again. On a host without inotify the
+  operation is not offered, as the specification requires.
+- **Links and empty directories are carried both ways** as the file bundle's other two entries: a link as written,
+  never followed, and an empty directory where it is empty. A link synced in whose target would leave the root is
+  not written, and is recorded.
+- **A root's record of its disk now lives in the peer's store** and survives a restart over it: the root's identity
+  as configured, pending deliveries, refusals, collisions and conflicts.
+- **A `delete` through the handler now reaches subscribers**; it was invisible to followers and to sync.
+- `EXTENSION-REVISION` 3.20 and `EXTENSION-HOST-FILESYSTEM` 0.5 are folded, each with an amendment this peer built
+  ahead of it. The next revision amendments, how a merge orders the two sides it keeps, are not built yet.
+
+## Host files move to `host/filesystem`, two same-root heads converge on one version, and a published root leaves out its own bookkeeping (2026-12-15)
+
+- **Files on the host are served at `host/filesystem/{root}/`** (EXTENSION-HOST-FILESYSTEM 0.4), replacing
+  `local/files`. A file is bound as a file-bundle entry — its bytes and whether it runs — so the same bytes are one
+  entity whoever wrote them. A deletion arriving from another peer moves the file to the root's trash instead of
+  removing it, and only when the disk still holds what was deleted. The operating system refusing an access is
+  answered as a refusal, never as "not found". Names are compared NFC-normalized; an exclusion list keeps paths and
+  name patterns out of every root. (The platform file watcher, `watch`, followed on 2026-12-16.)
+- **Two peers whose heads share one root merge into one version named by what is under them**, so two peers
+  following each other settle instead of minting versions without end.
+- **A request asking above a peer's default is read at the default**, and a content-store query this peer cannot
+  answer is `501 unsupported_scope`.
+- **Tracked and published roots leave out `system/history/`, the tracked roots, and the published root with its
+  signature**, so a history write no longer moves a peer's published root.
+
+## A grant grants what each of its entries grants, REVISION 3.18 is checked row by row, and a file root never reaches the peer's key (2026-12-14)
 
 - **Which grant entry applies is now the first that admits the request.** A capability with several entries that
   cover one access used to be decided by the first that covered it, so an entry granting less hid a later entry

@@ -500,6 +500,12 @@ class TestTheConflictNamesTheCallersSide:
             assert conflict.data[side] == mine_entity, (
                 f"caller_side={side!r} must name the merging peer's own entity"
             )
+            # R18-7 (3.19 §2.2): the ordered sides' versions, never the
+            # caller's head beside `caller_side`.
+            assert (conflict.data["version_local"], conflict.data["version_remote"]) == (
+                min(mine, theirs), max(mine, theirs),
+            )
+            assert conflict.data[f"version_{side}"] == mine
             sides_seen.add(side)
             tree.remove(tree.normalize_uri(_conflict_path(ph, "x.txt")))
         assert sides_seen == {"local", "remote"}, (
@@ -861,7 +867,9 @@ class TestAFastForwardRecordsTheFollowersOwnConflicts:
         side = conflict.data["caller_side"]
         mine = emit.content_store.get(conflict.data[side])
         assert mine.data == {"c": "mine"}, "A's edit is reachable through its own conflict"
-        assert conflict.data["version_local"] == v_a, "the conflict names A's previous head"
+        # R18-7 (3.19 §2.2): `version_local`/`version_remote` are the ordered
+        # sides; `caller_side` says which of them is A's previous head.
+        assert conflict.data[f"version_{side}"] == v_a, "the conflict names A's previous head"
 
     @pytest.mark.asyncio
     async def test_rev_ff_settles_rebind(self, emit, ctx, keypair):

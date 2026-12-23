@@ -14,6 +14,7 @@ from entity_core.protocol.entity import Entity
 # error_response lives in _common (shared with the handler modules); re-exported
 # here for the modules that import it from manifest.
 from entity_handlers._common import error_response  # noqa: F401
+from entity_handlers.host_filesystem.inotify import inotify_available as _hfs_watcher_runs
 from entity_handlers.reachability import OP_CHECK_REACHABILITY, OP_OBSERVE_ADDRESS
 
 
@@ -721,52 +722,60 @@ TYPE_CONSTRAINT_HANDLER_MANIFEST = build_handler_manifest(
 )
 
 
-# Local files handler manifest (DOMAIN-LOCAL-FILES v1.3 §3.1)
+# Host filesystem handler manifest (EXTENSION-HOST-FILESYSTEM 0.4 §3.1)
 #
-# `internal_scope` declares the four grants the handler relies on at
-# dispatch time: tree get/put for binding file/directory entities,
-# subscription subscribe/unsubscribe for the reverse-write hook,
-# content ingest/get for blob+chunk persistence, and tree put on the
-# system/content/descriptor namespace for the optional descriptor-
-# publication path (gated per-root by RootConfigData.publish_descriptors).
+# `internal_scope` is §3.1's six grants: tree get/put on host/filesystem/*,
+# subscription subscribe/unsubscribe for the reverse write, content
+# ingest/get, tree put on system/content/descriptor/* (used only where a root
+# sets publish_descriptors), tree get on the roots' configuration, and tree
+# get/put on the watcher state.
 #
-# **Watch is intentionally NOT advertised** per v1.3 §10.1 L2 MUST:
-# the platform-native filesystem-notification watcher (inotify /
-# FSEvents / ReadDirectoryChangesW) is not yet wired in this impl, so
-# advertising `watch` would publish a capability that returns success
-# but doesn't propagate on-disk edits to the tree — a silent
-# non-conformance the v1.3 amendment exists to prevent. Callers that
-# attempt `watch` against this handler get `unknown_operation` — the
-# deliberate visible signal the spec prescribes. Re-add once the
-# inotify driver (and overflow recovery per §10.2 L9) lands.
-LOCAL_FILES_HANDLER_MANIFEST = build_handler_manifest(
-    name="local-files",
-    pattern="local/files",
+# **`watch` is advertised exactly where the watcher runs** (§10.1): py's is
+# Linux inotify (`host_filesystem.watcher`). On any other host a `watch` that
+# answered success without propagating disk edits would be the silent
+# non-conformance §10.1 forbids, so the manifest omits it and a caller gets
+# `501 unsupported_operation`, the visible signal it prescribes.
+#
+# `get-request` is EXTENSION-CONTENT §4.2's domain read: a file's bytes are
+# read through its path, under a grant on that path.
+
+_HFS_WATCH_OPERATION = (
+    {"watch": {
+        "input_type": "host/filesystem/watch-request",
+        "output_type": "host/filesystem/watcher-config",
+    }}
+    if _hfs_watcher_runs() else {}
+)
+
+HOST_FILESYSTEM_HANDLER_MANIFEST = build_handler_manifest(
+    name="host-filesystem",
+    pattern="host/filesystem",
     operations={
-        "read": {"output_type": "local/files/file"},
+        **_HFS_WATCH_OPERATION,
+        "read": {"output_type": "host/filesystem/file"},
         "write": {
-            "input_type": "local/files/write-request",
-            "output_type": "local/files/file",
+            "input_type": "host/filesystem/write-request",
+            "output_type": "host/filesystem/file",
         },
-        "list": {"output_type": "local/files/directory"},
-        "delete": {"output_type": "local/files/deleted"},
-        # v1.6 DRAFT 4 §3.2 item 1 (MUST): a mounted file's bytes are read
-        # through its path, under a grant on that path. Advertised, it also
-        # reaches the session grant, which is built from these keys.
+        "list": {
+            "input_type": "host/filesystem/list-request",
+            "output_type": "host/filesystem/directory",
+        },
+        "delete": {"output_type": "host/filesystem/deleted"},
         "get-request": {
-            "input_type": "local/files/get-request",
+            "input_type": "host/filesystem/get-request",
             "output_type": "system/content/content-response",
         },
     },
     internal_scope=[
         {
             "handlers": {"include": ["system/tree"]},
-            "resources": {"include": ["local/files/*"]},
+            "resources": {"include": ["host/filesystem/*"]},
             "operations": {"include": ["get", "put"]},
         },
         {
             "handlers": {"include": ["system/subscription"]},
-            "resources": {"include": ["local/files/*"]},
+            "resources": {"include": ["host/filesystem/*"]},
             "operations": {"include": ["subscribe", "unsubscribe"]},
         },
         {
@@ -779,19 +788,15 @@ LOCAL_FILES_HANDLER_MANIFEST = build_handler_manifest(
             "resources": {"include": ["system/content/descriptor/*"]},
             "operations": {"include": ["put"]},
         },
-        # LF-3 (`PROPOSAL-WRITING-A-LOCAL-FILES-ROOT-IS-ADMINISTRATION-…`
-        # §3): reading the root mappings at startup, and the watcher
-        # configuration `watch` writes (§9). py builds no watcher yet; the
-        # entry is the declared grant, as §3.1 states it.
         {
             "handlers": {"include": ["system/tree"]},
-            "resources": {"include": ["system/config/local/files/*"]},
+            "resources": {"include": ["system/config/host/filesystem/root/*"]},
             "operations": {"include": ["get"]},
         },
         {
             "handlers": {"include": ["system/tree"]},
-            "resources": {"include": ["system/config/local/files/watch/*"]},
-            "operations": {"include": ["put"]},
+            "resources": {"include": ["system/config/host/filesystem/watch/*"]},
+            "operations": {"include": ["get", "put"]},
         },
     ],
 )
@@ -1078,7 +1083,7 @@ ALL_HANDLER_MANIFESTS = [
     TYPE_CONSTRAINT_HANDLER_MANIFEST,  # EXTENSION-TYPE v1.1 (standard constraint dispatch)
     CONTENT_HANDLER_MANIFEST,  # EXTENSION-CONTENT v3.5 (get + ingest)
     SUBSTITUTE_HTTP_HANDLER_MANIFEST,  # CDN corridor v1 (http:try)
-    LOCAL_FILES_HANDLER_MANIFEST,  # DOMAIN-LOCAL-FILES (read/write/list/delete/get-request)
+    HOST_FILESYSTEM_HANDLER_MANIFEST,  # EXTENSION-HOST-FILESYSTEM (read/write/list/delete/get-request)
     REGISTRY_HANDLER_MANIFEST,  # EXTENSION-REGISTRY v1.0 (substrate + local-name backend)
     DISCOVERY_HANDLER_MANIFEST,  # EXTENSION-DISCOVERY v1.0 (substrate + mDNS backend)
     RELAY_HANDLER_MANIFEST,  # EXTENSION-RELAY v1.0 (Mode F forward + Mode S store-and-poll)

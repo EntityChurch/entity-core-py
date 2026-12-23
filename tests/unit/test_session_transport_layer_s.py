@@ -183,7 +183,7 @@ async def test_a_frame_larger_than_the_largest_data_body_spans_messages() -> Non
 
     `write` put the caller's bytes in **one** `DATA` message and the binding
     refused anything over `len16` — so the first response larger than
-    65,518 bytes (a chunked `local/files` write, 66,285 bytes on the wire)
+    65,518 bytes (a chunked `host/filesystem` write, 66,285 bytes on the wire)
     raised inside the handler task and took the session with it. ~450 of the
     failures that followed read *"use of closed network connection"* and
     named checks that had nothing to do with it.

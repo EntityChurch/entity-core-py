@@ -118,6 +118,7 @@ def resource_target(ctx: HandlerContext) -> str | None:
 
 def require_single_resource_target(
     ctx: HandlerContext, what: str, *, result_type: str | None = None,
+    listing: bool = False,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """The §3.3 400-row split for an operation whose spec requires a resource.
 
@@ -227,7 +228,10 @@ def require_single_resource_target(
     # `/` was undecided at every resource-requiring operation. `tree:get` is
     # not one — absent, it lists the root, and a trailing `/` is how a listing
     # is asked for — and it does not come through here.
-    if first.endswith("/"):
+    if first.endswith("/") and not listing:
+        # ``listing``: an operation whose subject IS a listing (a directory
+        # list, HOST-FILESYSTEM §4.2), for which a trailing `/` is exactly
+        # what E7 says it names. Every other caller keeps the refusal.
         return None, _refuse(
             "malformed_resource",
             f"{what}, and a CONCRETE path — {first!r} ends in `/`, which "

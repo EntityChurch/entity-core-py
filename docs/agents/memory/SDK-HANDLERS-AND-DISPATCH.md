@@ -10,6 +10,33 @@
 
 ---
 
+- ⛔ **A WRITE A SUBSCRIBER MUST SEE GOES THROUGH THE EMIT PATHWAY, ON THE EVENT LOOP. OFF EITHER, NOBODY IS TOLD.**
+  *2026-12-16, the host/filesystem watcher. Enforcement point: `test_delete_unbinds_through_the_pathway_so_subscribers_see_it`
+  for the one fixed site; candidate gate, not built: a census of `entity_tree.set(`/`.remove(` in `entity-handlers`
+  with a ledger, as the 404 census keeps one.* Two shapes in one session. **(1)** `host/filesystem:delete` unbound
+  with `entity_tree.remove(...)`, so no follower, sync or revision tracker ever saw a host-file deletion. **(2)**
+  `EmitPathway` schedules subscribers with `asyncio.get_running_loop()` and **silently drops them** when there is
+  none, so an emit from an executor thread binds and tells nobody. The watcher reads and chunks on the executor and
+  writes on the loop for that reason. **Thirteen other handler sites mutate the tree directly, none audited for
+  *should a subscriber see this?*** (`clock.py` ×3, `capability.py`, `registry.py` ×3, `continuation.py`,
+  `discovery.py`, `revision.py` ×2, `compute.py` ×2, on 2026-12-16). Some are surely deliberate. That is the audit owed.
+
+- ⛔ **A HOOK THAT WAKES ON ANY PUT, BESIDE A RECORD KEPT IN THE STORE, WAKES ITSELF.**
+  *2026-12-16, HOST-FILESYSTEM §5.6. Enforcement point:
+  `test_a_refused_write_is_not_retried_by_bytes_arriving`.* The pending-write hook retried every pending reverse
+  write, the refused ones too, on any new content-store hash. Once the disk-state record was bound in the store, a
+  refusal's own record (a new time, so a new hash) fired the hook that retried and refused again: §5.3's *never in a
+  loop*, broken by the persistence that §5.6 asks for. A content hook filters by type, chunk and blob here, and a
+  retry names its trigger.
+
+- ⛔ **A ROAD THAT FORWARDS A REQUEST FORWARDS EVERY MEMBER THE REQUEST TYPE DECLARES — OR THE ROW THAT NEEDS ONE HAS
+  NO SITE.** *2026-12-15. Enforcement point:
+  `tests/unit/test_revision_fetch_frontier_and_since.py::TestRevFrontierCaller404` (it asserts what was sent).*
+  Client-mode `fetch` builds its outbound `fetch` from `since`, `depth` and a deepen, and dropped the caller's
+  `frontier`, a declared `fetch-params` member. So REVISION 3.19's `REV-FRONTIER-CALLER-404` could not be driven at
+  all, and the `incomplete_walk` arm it corrects looked right because nothing could reach it. Read the row's setup
+  as a request this peer must be able to send, and assert the bytes sent, not only the answer.
+
 - ⛔ **A REFUSAL THAT RUNS AFTER THE DELETE SPENDS. IN A CONSUMING OPERATION, EVERY STEP THAT CAN FAIL RUNS BEFORE IT.**
   *2026-12-09, CONTINUATION resume R1/R4. Enforcement point:
   `tests/integration/test_continuation_resume_is_judged_before_it_consumes.py`.* `resume`'s bound ran before the

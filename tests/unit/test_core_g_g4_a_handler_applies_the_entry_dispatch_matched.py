@@ -68,7 +68,10 @@ def _applied(peer, grants: list[dict[str, Any]], targets: list[str] | None = Non
     _entry, refusal = _authorizing_entry(
         ctx, "find", {"type_filter": "app/user", "scope": "content_store"},
     )
-    return "admitted" if refusal is None else refusal["result"]["data"]["code"]
+    code = refusal["result"]["data"]["code"] if refusal is not None else None
+    # QUERY 1.13 §5.2 (SA-PY-182): py keeps no content-store index, so an
+    # admitted content-store query is 501 unsupported_scope, after admission.
+    return "admitted" if code in (None, "unsupported_scope") else code
 
 
 _CONTENT_STORE = {"scope": "content_store", "content_store_types": {"include": ["*"]}}

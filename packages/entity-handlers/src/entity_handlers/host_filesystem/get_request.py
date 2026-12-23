@@ -1,4 +1,4 @@
-"""``local/files:get-request`` — a mounted file's bytes, read through its path.
+"""``host/filesystem:get-request`` — a mounted file's bytes, read through its path.
 
 `EXTENSION-CONTENT` §4.2's handler convention, as `DOMAIN-LOCAL-FILES` v1.6
 DRAFT 4 §3.2 adopts it (items 1-3) and §3.5 writes it out, with step 1 of
@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_handlers import _frame_budget
-from entity_handlers._common import error_response, require_single_resource_target
+from entity_handlers._common import error_response
 from entity_handlers.content.chunking import (
     BLOB_TYPE,
     CHUNK_SIZE,
@@ -45,11 +45,11 @@ from entity_handlers.content.chunking import (
     build_blob,
     recompute_blob,
 )
-from entity_handlers.local_files.config import find_root_mapping, resolve_fs_path
-from entity_handlers.local_files.types import TYPE_GET_REQUEST
+from entity_handlers.host_filesystem.operations import _absent, _disk_path, _os_refusal, _resolve
+from entity_handlers.host_filesystem.types import TYPE_GET_REQUEST
 
 if TYPE_CHECKING:
-    from entity_handlers.local_files.extension import LocalFilesExtension
+    from entity_handlers.host_filesystem.extension import HostFilesystemExtension
 
 
 class _RefusalError(Exception):
@@ -78,7 +78,7 @@ def _named_params(ctx: HandlerContext, blob_hash: bytes) -> tuple[Any, Any]:
 
 
 def _index(
-    ext: LocalFilesExtension, ctx: HandlerContext, fs_path: str,
+    ext: HostFilesystemExtension, ctx: HandlerContext, fs_path: str,
     chunking: Any, chunk_size: Any,
 ) -> bytes | None:
     """Read and chunk the file at ``(chunking, chunk_size)``, persist the blob
@@ -100,6 +100,11 @@ def _index(
                 403, "path_traversal_rejected",
                 "get-request: target is a symlink (leaf-symlink rejected)",
             ) from exc
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            # HOST-FILESYSTEM §4.0: the OS refusing is never 404, never 500.
+            raise _RefusalError(
+                403, "filesystem_refused", "get-request: the operating system refused it",
+            ) from exc
         raise _RefusalError(500, "io_error", f"read: {exc}") from exc
     try:
         if (chunking, chunk_size) == (CHUNKING_FASTCDC_NC2, CHUNK_SIZE):
@@ -117,7 +122,7 @@ def _index(
 
 
 def _reindexed(
-    ext: LocalFilesExtension, ctx: HandlerContext, fs_path: str,
+    ext: HostFilesystemExtension, ctx: HandlerContext, fs_path: str,
     record: bytes, chunking: Any, chunk_size: Any,
 ) -> None:
     """Re-cut the recorded blob's entities from the disk. Serves nothing unless
@@ -130,7 +135,7 @@ def _reindexed(
 
 
 async def handle_get_request(
-    ext: LocalFilesExtension, params: dict[str, Any], ctx: HandlerContext,
+    ext: HostFilesystemExtension, params: dict[str, Any], ctx: HandlerContext,
 ) -> dict[str, Any]:
     """Serve chunks of the blob THIS PATH holds, by the handler's own record.
 
@@ -146,17 +151,11 @@ async def handle_get_request(
     * The ``source`` member of a content-mode ``write`` (§3.2 item 6), the
       reverse write fetching through the author's ``get-request`` (§3.2 item 5,
       §7.3), ``retain_content`` and ``publish_namespace`` (§2.2, §3.4).
-    * §9's ``403 filesystem_refused``. The code is the draft's and in no landed
-      table (the 403 census refuses an undefined spelling), and this handler's
-      other operations answer an OS refusal ``500 io_error`` too; the arm moves
-      with §9, for every operation at once.
     """
-    tree_path, err = require_single_resource_target(
-        ctx, "local/files:get-request requires a resource target (LOCAL-FILES v1.6 §3.2 item 2)",
-    )
+    resolved, err = _resolve(ext, ctx, "get-request")
     if err is not None:
         return err
-    assert tree_path is not None
+    assert resolved is not None
 
     blob_hash = params.get("blob_hash")
     hashes = params.get("hashes")
@@ -172,20 +171,17 @@ async def handle_get_request(
     blob_hash = bytes(blob_hash)
     wanted = [bytes(h) for h in hashes]
 
-    root = find_root_mapping(ext.roots, tree_path)
-    if root is None:
-        return error_response(404, "root_mapping_not_found", f"no root mapping for path: {tree_path}")
-    try:
-        fs_path, relative_path = resolve_fs_path(root, tree_path)
-    except PermissionError as exc:
-        return error_response(403, "path_traversal_rejected", str(exc))
+    relative_path = resolved.relative_path
+    fs_path, _disk_relative = _disk_path(resolved)
+    if isinstance(fs_path, dict):
+        return fs_path
 
     try:
         st = os.stat(fs_path, follow_symlinks=False)
-    except FileNotFoundError:
-        return error_response(404, "file_not_found", f"file not found: {relative_path}")
     except OSError as exc:
-        return error_response(500, "io_error", f"stat: {exc}")
+        if _absent(exc):
+            return error_response(404, "file_not_found", f"file not found: {relative_path}")
+        return _os_refusal(exc, "stat")
     if stat_mod.S_ISDIR(st.st_mode):
         return error_response(400, "use_list_for_directories", "use list operation for directories")
     if stat_mod.S_ISLNK(st.st_mode):

@@ -24,9 +24,9 @@ import pytest
 
 from entity_core.protocol.entity import Entity
 from entity_handlers.content.chunking import CHUNK_SIZE, CHUNKING_FASTCDC_NC2
-from tests.unit.test_local_files_content_mode_admits_by_l import _cap, _supplied, _write
-from tests.unit.test_local_files_handler import _exec, _make_env
-from tests.unit.test_local_files_reverse_write_admits_for_the_writer import _put
+from tests.unit.test_host_filesystem_content_mode_admits_by_l import _cap, _supplied, _write
+from tests.unit.test_host_filesystem_handler import _exec, _make_env
+from tests.unit.test_host_filesystem_reverse_write_admits_for_the_writer import _put
 
 FIRST, SECOND = b"CT-SIZES: the first chunk, 34 b", b"and a second"
 

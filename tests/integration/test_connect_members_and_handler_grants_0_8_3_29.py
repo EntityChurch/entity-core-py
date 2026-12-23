@@ -278,7 +278,7 @@ def test_every_handler_that_declares_a_grant_scope_has_a_grant() -> None:
     is built from `requested_scope` (or `internal_scope` when absent)"*, on
     the manifest (§3.7).
 
-    `local/files` and `system/signaling` declared an `internal_scope` in
+    `host/filesystem` and `system/signaling` declared an `internal_scope` in
     their manifests and appeared in no table entry — so **the tree said they
     needed four grants and the install gave them none.** Dispatch ran them
     with `{"grants": []}`: no escalation, but every declared need silently

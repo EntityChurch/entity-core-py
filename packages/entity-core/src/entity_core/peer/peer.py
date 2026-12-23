@@ -1843,7 +1843,7 @@ class Peer:
             # absent)"*, on the manifest (§3.7) — so the table is the second
             # statement, and the second statement had drifted.
             #
-            # `local/files` and `system/signaling` declare an
+            # `host/filesystem` and `system/signaling` declare an
             # `internal_scope` in their manifests and appear in no table
             # entry, so **the tree said they needed four grants and the
             # install gave them none.** Dispatch then ran them with
@@ -2943,7 +2943,14 @@ class Peer:
         from entity_core.storage.trie import build_trie
 
         if root_hash is None:
-            bindings = sorted(self.entity_tree.all_bindings())
+            # The tracked-root set, left out by path on this road and the
+            # republisher's alike (`entity_core.storage.summary_set`).
+            from entity_core.storage.summary_set import summary_excludes
+
+            bindings = sorted(
+                (uri, h) for uri, h in self.entity_tree.all_bindings()
+                if not summary_excludes(uri, h, self.content_store)
+            )
             root_hash = build_trie(bindings, self.content_store)
 
         # Monotonic seq + predecessor chain from the prior published-root

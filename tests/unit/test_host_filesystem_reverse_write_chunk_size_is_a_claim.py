@@ -29,9 +29,9 @@ from entity_handlers.content.chunking import (
     build_blob,
     recompute_blob,
 )
-from tests.unit.test_local_files_content_mode_admits_by_l import _cap, _supplied
-from tests.unit.test_local_files_handler import _make_env
-from tests.unit.test_local_files_reverse_write_admits_for_the_writer import _put
+from tests.unit.test_host_filesystem_content_mode_admits_by_l import _cap, _supplied
+from tests.unit.test_host_filesystem_handler import _make_env
+from tests.unit.test_host_filesystem_reverse_write_admits_for_the_writer import _put
 
 
 def _claiming(body: bytes, *, chunk_size: int, chunking_id: int = CHUNKING_FASTCDC_NC2):
@@ -143,7 +143,7 @@ def test_cs_3_as_the_wire_row_drives_it_a_remote_write_just_after_a_local_save_l
     five seconds after this peer's own bind there, so B′ was dropped with no
     refire: live at py, *"after 10.077s the file still holds B"*. The rows
     above seed the disk directly and never reached the tracker."""
-    from tests.unit.test_local_files_handler import _exec
+    from tests.unit.test_host_filesystem_handler import _exec
 
     async def go():
         env = _make_env(tmp_path)
@@ -167,7 +167,7 @@ def test_cs_6_as_the_wire_row_drives_it_a_cache_warmed_by_a_local_save_is_not_re
     fixed-size blob of B hit it, compared unequal, and the file was rewritten:
     live at py, *"modified_at … → …"*. The row above seeds the disk directly,
     so its cache is cold and the recompute ran at the blob's own chunking."""
-    from tests.unit.test_local_files_handler import _exec
+    from tests.unit.test_host_filesystem_handler import _exec
 
     async def go():
         env = _make_env(tmp_path)

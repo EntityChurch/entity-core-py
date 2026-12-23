@@ -15,9 +15,10 @@ what `-P` changes is which of the entries dispatch passed the handler reads.
 **Py holds no ``host/process``**, so P-1…P-3 and P-9 are driven through
 QUERY's content-store allowances (the `-P` §5 rows name host/process; go's
 ``-14-b`` §5 says any handler with ``allowances`` will do). **Py's QUERY keeps
-no content-store index**, so a content-store query here returns tree-bound
-results only: the admission arms of Q-P-4 and Q-P-10 run, and their *"pathless
-results returned"* arms cannot. SUB-P-1 and SUB-P-2 are in
+no content-store index**, so an admitted content-store query here is ``501
+unsupported_scope``, answered after admission (SA-PY-182, ruled; ``Q-P-12``):
+that answer is what *admitted* reads as below. The admission arms of Q-P-4 and
+Q-P-10 run, and their *"pathless results returned"* arms cannot. SUB-P-1 and SUB-P-2 are in
 ``tests/unit/test_core_g_g4_the_substitute_consult_is_check_permission.py``;
 C-P-5 in ``tests/integration/test_compute_a_reactive_re_evaluation_verifies_its_installation.py``.
 
@@ -34,6 +35,7 @@ import pytest
 
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
+from entity_core.protocol.bounds import Bounds
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_handlers.compute import (
@@ -49,6 +51,8 @@ _TREE_READ = {
     "resources": {"include": ["*"]},
 }
 _ALL_TYPES = {"include": ["*"]}
+#: An admitted content-store query at a peer with no content-store index.
+_ADMITTED = (501, "unsupported_scope")
 
 
 def _q(*, constraints: dict | None = None, allowances: dict | None = None,
@@ -119,14 +123,14 @@ async def test_p_1_an_entry_that_grants_less_does_not_hide_one_that_grants_it(pe
     carries the content store. A query naming it is admitted. Control: the
     second entry removed → refused. Red on first-wins."""
     ask = {"type_filter": "app/user", "scope": "content_store"}
-    assert (await _query(peer, [_q(), _q(allowances=_cs())], ask))[0] == 200
+    assert await _query(peer, [_q(), _q(allowances=_cs())], ask) == _ADMITTED
     assert await _query(peer, [_q()], ask) == (403, "scope_not_authorized")
 
 
 @pytest.mark.asyncio
 async def test_p_2_order_does_not_decide_admission(peer) -> None:
     ask = {"type_filter": "app/user", "scope": "content_store"}
-    assert (await _query(peer, [_q(allowances=_cs()), _q()], ask))[0] == 200
+    assert await _query(peer, [_q(allowances=_cs()), _q()], ask) == _ADMITTED
 
 
 @pytest.mark.asyncio
@@ -196,8 +200,8 @@ async def test_p_9_a_holder_admits_what_its_delegate_admits(peer) -> None:
     (`-P` §0 item 2). The delegation's own validity is dispatch's (§5.6)."""
     ask = {"type_filter": "app/user", "scope": "content_store"}
     holder = [_q(), _q(allowances=_cs())]
-    assert (await _query(peer, holder, ask))[0] == 200
-    assert (await _query(peer, holder[1:], ask))[0] == 200
+    assert await _query(peer, holder, ask) == _ADMITTED
+    assert await _query(peer, holder[1:], ask) == _ADMITTED
 
 
 @pytest.mark.asyncio
@@ -228,8 +232,8 @@ async def test_q_p_4_the_content_store_is_named_by_the_query(peer) -> None:
     content-store one (QUERY 1.13 §1.6 — before, the entry decided)."""
     grants = [_q(), _q(allowances=_cs())]
     ask = {"type_filter": "app/user", "scope": "content_store"}
-    assert (await _query(peer, grants, ask))[0] == 200
-    assert (await _query(peer, list(reversed(grants)), ask))[0] == 200
+    assert await _query(peer, grants, ask) == _ADMITTED
+    assert await _query(peer, list(reversed(grants)), ask) == _ADMITTED
     status, data = await _query(peer, grants[1:], {"type_filter": "app/user"})
     assert status == 200 and all("path" in m for m in data["matches"])
 
@@ -294,8 +298,8 @@ async def test_q_p_10_content_store_types_admits_the_named_types_too(peer) -> No
     entry alone → ``type_not_authorized``, and the same for ``app/*``."""
     grants = [_q(allowances=_cs({"include": ["app/user"]})), _q(allowances=_cs())]
     ask = {"type_filter": "app/secret", "scope": "content_store"}
-    assert (await _query(peer, grants, ask))[0] == 200
-    assert (await _query(peer, list(reversed(grants)), ask))[0] == 200
+    assert await _query(peer, grants, ask) == _ADMITTED
+    assert await _query(peer, list(reversed(grants)), ask) == _ADMITTED
     assert await _query(peer, grants[:1], ask) == (403, "type_not_authorized")
     assert await _query(peer, grants[:1], {**ask, "type_filter": "app/*"}) == (
         403, "type_not_authorized")
@@ -319,10 +323,14 @@ def _bind_chain(peer, path: str, adds: int) -> None:
     peer.emit_pathway.entity_tree.set(path, node)
 
 
-async def _eval(peer, grants: list[dict], path: str, params: dict | None = None) -> Any:
+async def _eval(
+    peer, grants: list[dict], path: str, params: dict | None = None, *, budget: int | None = None,
+) -> Any:
     r = await peer._dispatch_local_execute(
         f"entity://{peer.peer_id}/system/compute", "eval", {"data": params or {}},
-        {"grants": [*grants, _TREE_READ]}, None, None, resource_targets=[path],
+        {"grants": [*grants, _TREE_READ]},
+        Bounds(ttl=8, budget=budget) if budget is not None else None, None,
+        resource_targets=[path],
     )
     if r.status != 200:
         return r.status
@@ -399,3 +407,60 @@ def test_p_10_c_p_4_a_limit_a_delegate_adds_admits_nothing_its_holder_is_refused
     assert (budget.operations, budget.depth) == (DEFAULT_MAX_OPS, DEFAULT_MAX_DEPTH)
     holder = init_budget({"budget": 500_000, "max_depth": 2000}, _c(), 500_000)
     assert (budget.operations, budget.depth) == (holder.operations, holder.depth)
+
+
+# --- companion Amendment 2 (QUERY 1.13, COMPUTE 3.42, core 0.8.4.16 §5.2) ------
+#
+# *"A request's ask for a narrowing term is read at most at what that term's
+# absence reads as."* An ask above the ceiling is one no entry admits, so the
+# selection fell through to the first entry that narrows, and order decided.
+
+
+@pytest.mark.asyncio
+async def test_q_p_11_a_limit_above_the_ceiling_reaches_the_entry_that_admits_the_ceiling(peer) -> None:
+    """Q-P-11: 60 ``app/user`` seeded, ``limit: 50000``, ``[{max_results:
+    10}, {}]`` in either order → 60. Control: the small entry alone → 10.
+    Red unclamped: the small entry first answers 10."""
+    grants = [_q(constraints={"max_results": 10}), _q()]
+    ask = {"type_filter": "app/user", "limit": 50_000}
+    for gs in (grants, list(reversed(grants))):
+        status, data = await _query(peer, gs, ask)
+        assert status == 200 and len(data["matches"]) == 60, (gs, data.get("total"))
+    status, data = await _query(peer, grants[:1], ask)
+    assert status == 200 and len(data["matches"]) == 10
+
+
+@pytest.mark.asyncio
+async def test_q_p_12_an_admitted_content_store_query_is_501_after_admission(peer) -> None:
+    """Q-P-12 (SA-PY-182, ruled): a peer that does not support content-store
+    queries answers an admitted one ``501 unsupported_scope`` — never a
+    ``200`` carrying tree-bound results only. After admission, so a query no
+    entry admits is still the refusal, and ``count`` answers the same."""
+    ask = {"type_filter": "app/user", "scope": "content_store"}
+    assert await _query(peer, [_q(allowances=_cs())], ask) == _ADMITTED
+    assert await _query(peer, [_q(allowances=_cs())], ask, op="count") == _ADMITTED
+    assert await _query(peer, [_q()], ask) == (403, "scope_not_authorized")
+    status, data = await _query(peer, [_q(allowances=_cs())], {"type_filter": "app/user"})
+    assert status == 200 and len(data["matches"]) == 60, "a tree query under it is unchanged"
+
+
+@pytest.mark.asyncio
+async def test_c_p_6_an_ask_above_the_default_reaches_the_entry_that_grants_the_default(peer) -> None:
+    """C-P-6: ``[{max_compute_operations: 10}, {}]`` with ``bounds.budget``
+    above the default reaches the second entry, either order; a depth arm,
+    ``[{max_compute_depth: 8}, {}]`` with ``max_depth`` 4× the default.
+    Controls: each small entry alone stops. Red unclamped: small first →
+    ``budget_exhausted`` / ``depth_exceeded``."""
+    _bind_chain(peer, "app/cp6", 25)
+    ops = [_c(max_compute_operations=10), _c()]
+    deep = [_c(max_compute_depth=8), _c()]
+    over_ops = {"budget": DEFAULT_MAX_OPS * 5}
+    over_depth = {"max_depth": DEFAULT_MAX_DEPTH * 4}
+    for gs in (ops, list(reversed(ops))):
+        assert await _eval(peer, gs, "app/cp6", over_ops, budget=DEFAULT_MAX_OPS * 5) == 26
+    for gs in (deep, list(reversed(deep))):
+        assert await _eval(peer, gs, "app/cp6", over_depth) == 26
+    assert await _eval(
+        peer, ops[:1], "app/cp6", over_ops, budget=DEFAULT_MAX_OPS * 5,
+    ) == "budget_exhausted"
+    assert await _eval(peer, deep[:1], "app/cp6", over_depth) == "depth_exceeded"

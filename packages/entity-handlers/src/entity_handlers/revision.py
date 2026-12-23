@@ -729,64 +729,80 @@ def _check_relationship(
     return VersionRelationship.DIVERGED, None
 
 
-def _detect_oscillation(
-    ctx: HandlerContext,
-    proposed_root: bytes,
-    local_head: bytes | None,
-    *,
-    proposed_parents: list[bytes] | None = None,
-    depth_limit: int = 4,
-) -> bool:
-    """Check if proposed full identity `{root, sorted_parents}` appeared
-    in recent ancestry.
+class _ShallowHistoryError(Exception):
+    """An ancestry walk §21.3 needs met a version whose parents are not all
+    held: the merge answers `409 shallow_history` naming it (§3.3)."""
 
-    Per EXTENSION-REVISION v3.2 invariant 3 (A.3):
-    oscillation MUST be detected on the **full identity** of a version
-    `{root, sorted_parents}`, NOT on the root hash alone. Same root with
-    a different parent set is a legitimate cross-link version (standard
-    CRDT convergence path: two branches that independently arrived at
-    the same logical state, recorded as separate version entries) — it
-    MUST NOT be classified as an oscillation. Pre-v3.2 implementations
-    that compared root-only would spuriously treat convergence as a
-    merge cycle.
-    """
-    if local_head is None:
+    def __init__(self, version: bytes) -> None:
+        super().__init__(version)
+        self.version = version
+
+
+def _descends(ctx: HandlerContext, descendant: bytes, ancestor: bytes) -> bool:
+    """Whether ``ancestor`` is a strict ancestor of ``descendant``; raises
+    :class:`_ShallowHistoryError` when the walk cannot tell."""
+    if descendant == ancestor:
         return False
-
-    proposed_sorted = sorted_parents(list(proposed_parents or []))
-
-    visited: set[bytes] = set()
-    queue: list[bytes] = [local_head]
-    depth = 0
-
-    while queue and depth < depth_limit:
-        next_queue: list[bytes] = []
-        for current in queue:
-            if current is None or current in visited:
-                continue
-            visited.add(current)
-
-            version = _get_version_entity(ctx, current)
-            if version is None:
-                continue
-            if version.data.get("root") == proposed_root:
-                # Full identity compare (v3.2 invariant 3): only oscillate
-                # if the parent set ALSO matches. Different parents at the
-                # same root = legitimate CRDT cross-link.
-                existing_parents = sorted_parents(
-                    list(version.data.get("parents") or [])
-                )
-                if existing_parents == proposed_sorted:
-                    return True  # True oscillation
-
-            for parent in version.data.get("parents", []):
-                if parent:
-                    next_queue.append(parent)
-
-        queue = next_queue
-        depth += 1
-
+    found, boundaries = _find_version(ctx, ancestor, descendant)
+    if found:
+        return True
+    if boundaries:
+        raise _ShallowHistoryError(min(boundaries))
     return False
+
+
+def _maximal(ctx: HandlerContext, members: set[bytes]) -> set[bytes]:
+    """The members no other member descends from."""
+    return {m for m in members if not any(_descends(ctx, n, m) for n in members if n != m)}
+
+
+def _under(ctx: HandlerContext, version: bytes, memo: dict[bytes, set[bytes]]) -> set[bytes]:
+    """FOLLOWING Am. 10 §21.3: the content versions under ``version``.
+
+    A **cross-link** is a version with two or more parents, each of whose
+    ``root`` is its own; every other version is a **content version**, and is
+    its own cover. A cross-link's cover is the union of its parents' covers,
+    keeping only the members no other member descends from."""
+    if version in memo:
+        return memo[version]
+    entity = _get_version_entity(ctx, version)
+    if entity is None:
+        raise _ShallowHistoryError(version)
+    parents = [p for p in (entity.data.get("parents") or []) if p]
+    cover: set[bytes] = {version}
+    if len(parents) >= 2:
+        parent_entities = [_get_version_entity(ctx, p) for p in parents]
+        missing = [p for p, e in zip(parents, parent_entities, strict=True) if e is None]
+        if missing:
+            raise _ShallowHistoryError(version)
+        root = entity.data.get("root")
+        if all(e.data.get("root") == root for e in parent_entities if e is not None):
+            union: set[bytes] = set()
+            for p in parents:
+                union |= _under(ctx, p, memo)
+            cover = _maximal(ctx, union)
+    memo[version] = cover
+    return cover
+
+
+def _same_root_target(
+    ctx: HandlerContext, root: bytes, local: bytes, remote: bytes,
+) -> tuple[bytes, Entity | None]:
+    """§21.3 steps 1-2: ``(X, entry)``. ``entry`` is the cross-link to store,
+    or ``None`` when ``X`` is ``N``'s one member, a version already held.
+
+    ``X`` is a content-addressed function of ``N`` alone, so two peers whose
+    heads cover the same content versions name one hash (§21.4 item 2). It
+    replaced a mint of ``{root, sorted[local, remote]}``, a cross-link of the
+    two heads themselves, which under a stale view is a new pair every round:
+    two peers following each other minted ~95 versions a second with nothing
+    written (go B-568)."""
+    memo: dict[bytes, set[bytes]] = {}
+    n = _maximal(ctx, _under(ctx, local, memo) | _under(ctx, remote, memo))
+    if len(n) == 1:
+        return next(iter(n)), None
+    entry = Entity(type=VERSION_ENTRY_TYPE, data={"root": root, "parents": sorted_parents(list(n))})
+    return entry.compute_hash(), entry
 
 
 def _normalize_merge_sides(
@@ -3383,7 +3399,7 @@ async def _handle_merge(
 
     Supports: three-way, source-wins, target-wins, manual strategies.
     No LWW (timestamps removed from version entries).
-    Includes oscillation detection and merge ordering modes.
+    Includes merge ordering modes and §21.3's same-root rule.
     """
     prefix = params.get("prefix", "")
     ph = _compute_prefix_hash(ctx, prefix)
@@ -3532,10 +3548,20 @@ async def _handle_merge(
         }
 
     # Diverged or unrelated -- need actual merge
+    # FOLLOWING Am. 10 §21.3 `[MUST]`: two diverged heads with one root go in
+    # by the one version named by the content versions under them — never a
+    # cross-link of the two heads (the storm) and never max(local, remote) (a
+    # dropped lineage). It needs no merge base, so it is decided before one.
+    local_version = _get_version_entity(ctx, local_hash)
+    remote_version = _get_version_entity(ctx, source_hash)
+    root = local_version.data.get("root") if local_version is not None else None
+    if (isinstance(root, bytes) and isinstance(local_hash, bytes)
+            and remote_version is not None and remote_version.data.get("root") == root):
+        return _merge_same_root(ctx, prefix, ph, root, local_hash, source_hash, dry_run=dry_run)
+
     # Get merge ordering config
     config = _get_config(ctx, ph)
     merge_order = config.get("merge_order", "deterministic")
-    oscillation_depth = config.get("oscillation_depth", 4)
 
     # Normalize merge sides
     effective_local, effective_remote = _normalize_merge_sides(
@@ -3568,37 +3594,6 @@ async def _handle_merge(
     if rule is _RuleNotHeld:
         return _shallow_history(ancestor_hash)
 
-    # Content-identity check: if both have same trie root, no merge needed
-    local_version = _get_version_entity(ctx, effective_local)
-    remote_version = _get_version_entity(ctx, effective_remote)
-    if (local_version and remote_version and
-            local_version.data.get("root") == remote_version.data.get("root")):
-        # Same content -- create merge version with both parents
-        if not dry_run:
-            content_store = ctx.emit_pathway.content_store
-            merge_version = Entity(
-                type=VERSION_ENTRY_TYPE,
-                data={
-                    "root": local_version.data["root"],
-                    "parents": sorted_parents([local_hash, source_hash]),
-                },
-            )
-            merge_hash = content_store.put(merge_version)
-            _update_head_and_branch(ctx, ph,merge_hash, "merge")
-
-            return {
-                "status": 200,
-                "result": {
-                    "type": "system/revision/merge-result",
-                    "data": {
-                        "prefix": prefix,
-                        "status": "merged",
-                        "version": merge_hash,
-                        "dry_run": dry_run,
-                    },
-                },
-            }
-
     # Three-way merge
     merged_bindings, conflicts, additional_bindings = await _merge_bindings(
         ctx, ancestor_bindings, local_bindings, remote_bindings, strategy,
@@ -3617,48 +3612,6 @@ async def _handle_merge(
     # Build merged trie
     content_store = ctx.emit_pathway.content_store
     merged_trie_root = build_trie(sorted(merged_bindings.items()), content_store)
-
-    # Oscillation detection — v3.2 invariant 3: compare full identity
-    # `{root, sorted_parents}`. The proposed merge version's parents are
-    # (local_hash, source_hash); same root with different parents is a
-    # legitimate cross-link and MUST NOT trip oscillation.
-    proposed_merge_parents = [local_hash, source_hash]
-    if _detect_oscillation(
-        ctx, merged_trie_root, local_hash,
-        proposed_parents=proposed_merge_parents,
-        depth_limit=oscillation_depth,
-    ):
-        if not dry_run:
-            # Create conflict entities for all divergent paths
-            emit_ctx = EmitContext.from_handler_grant(ctx, "merge")
-            diff = _compute_snapshot_diff(local_bindings, remote_bindings)
-            for path in list(diff["added"].keys()) + list(diff["removed"].keys()) + list(diff["changed"].keys()):
-                conflict_entity = Entity(
-                    type=CONFLICT_TYPE,
-                    data={
-                        "path": path,
-                        "base": ancestor_bindings.get(path),
-                        "local": local_bindings.get(path),
-                        "remote": remote_bindings.get(path),
-                        "strategy": strategy,
-                        "version_local": local_hash,
-                        "version_remote": source_hash,
-                        "caller_side": caller_side,
-                    },
-                )
-                ctx.emit_pathway.emit(_conflict_path(ph,path), conflict_entity, emit_ctx)
-
-        return {
-            "status": 200,
-            "result": {
-                "type": "system/revision/merge-result",
-                "data": {
-                    "prefix": prefix,
-                    "status": "oscillation_detected",
-                    "dry_run": dry_run,
-                },
-            },
-        }
 
     if not dry_run:
         # §9.5: the whole write set is `put`-checked before the first write —
@@ -3687,8 +3640,10 @@ async def _handle_merge(
                         "local": conflict_data.get("local"),
                         "remote": conflict_data.get("remote"),
                         "strategy": strategy,
-                        "version_local": local_hash,
-                        "version_remote": source_hash,
+                        # R18-7 (3.19 §2.2): the ordered sides' versions;
+                        # `caller_side` says which is this peer's head.
+                        "version_local": effective_local,
+                        "version_remote": effective_remote,
                         "caller_side": caller_side,
                         "supersedes": supersedes,
                     },
@@ -3765,6 +3720,45 @@ async def _handle_merge(
         }
 
 
+def _merge_same_root(
+    ctx: HandlerContext,
+    prefix: str,
+    ph: str,
+    root: bytes,
+    local_hash: bytes,
+    source_hash: bytes,
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """§21.3 steps 1-4. ``X`` is ``local_hash`` → nothing is written;
+    otherwise ``X`` is stored and head moves to it under invariant (2),
+    binding nothing (one root, so the live tree already matches). The answer
+    is ``converged_identical`` naming ``X``, dry run or not."""
+    try:
+        target, entry = _same_root_target(ctx, root, local_hash, source_hash)
+    except _ShallowHistoryError as at:
+        return _shallow_history(at.version)
+    if target != local_hash and not dry_run:
+        if entry is not None:
+            ctx.emit_pathway.content_store.put(entry)
+        if _transcribe_bindings(
+            ctx, prefix, ph, target, "merge", {}, from_head=local_hash,
+        ) is STALE:
+            return _stale_head("system/revision/merge-result", prefix, dry_run=dry_run)
+    return {
+        "status": 200,
+        "result": {
+            "type": "system/revision/merge-result",
+            "data": {
+                "prefix": prefix,
+                "status": "converged_identical",
+                "version": target,
+                "dry_run": dry_run,
+            },
+        },
+    }
+
+
 async def _record_fast_forward_conflicts(
     ctx: HandlerContext,
     prefix: str,
@@ -3804,7 +3798,8 @@ async def _record_fast_forward_conflicts(
 
     conflicts: dict[str, dict[str, Any]] = {}
     caller_side = "local"
-    other: bytes | None = None
+    eff_local: bytes | None = own_previous
+    eff_remote: bytes | None = None
     if len(parents) >= 2 and own_previous in parents:
         other = next(p_ for p_ in sorted(parents) if p_ != own_previous)
         config = _get_config(ctx, ph)
@@ -3854,8 +3849,8 @@ async def _record_fast_forward_conflicts(
             "local": cd.get("local"),
             "remote": cd.get("remote"),
             "strategy": strategy,
-            "version_local": own_previous,
-            "version_remote": other,
+            "version_local": eff_local,
+            "version_remote": eff_remote,
             "caller_side": caller_side,
             "supersedes": (
                 existing.compute_hash()
@@ -5262,7 +5257,11 @@ async def _fetch_one_page(
             503, "service_unavailable", f"revision/fetch on {remote}: {e}",
         )
     frontier = fetch_data.get("frontier") or []
-    if fetch_resp is not None and fetch_resp.status == 404 and frontier:
+    # R18-4 (3.19 §4.4.8): only a frontier a served version declared is an
+    # incomplete walk. A frontier the caller supplied was declared by no
+    # version, and the remote's 404 to it is the remote's refusal.
+    if (fetch_resp is not None and fetch_resp.status == 404 and frontier
+            and frontier_declarer is not None):
         refused = fetch_resp.result if isinstance(fetch_resp.result, dict) else {}
         if (refused.get("data") or {}).get("code") == "version_not_found":
             return {}, None, incomplete_walk_response(
@@ -5618,9 +5617,14 @@ async def _transfer(
     fetch_data: dict[str, Any] = {"prefix": remote_query_prefix}
     if deepen is not None:
         fetch_data["frontier"] = deepen[2]
-    elif params.get("since") is not None:
+    elif operation == "fetch" and params.get("frontier"):
+        # §4.4.6: client mode is the transfer `pull` runs, and `frontier` is a
+        # declared fetch-params field — the caller's, carried to the remote.
+        # It was dropped here, so REV-FRONTIER-CALLER-404 had no site.
+        fetch_data["frontier"] = list(params["frontier"])
+    if deepen is None and params.get("since") is not None:
         fetch_data["since"] = params["since"]
-    elif operation == "pull":
+    elif deepen is None and operation == "pull":
         # ⭐ kept-version H-15 (§3k.2) `[MUST]`: a `pull` whose caller passes
         # no `since` passes its remote pointer for `remote` in this prefix's
         # history — the last head it took from that remote, which the remote
@@ -5931,13 +5935,8 @@ async def _handle_config_set(
             f'merge_order must be "deterministic" or "caller-perspective", got {merge_order!r}',
         )
 
-    # V5: oscillation_depth minimum
-    osc_depth = cfg.get("oscillation_depth")
-    if osc_depth is not None and osc_depth < 2:
-        return _error_response(
-            400, "config/oscillation-depth-below-minimum",
-            f"oscillation_depth must be >= 2, got {osc_depth}",
-        )
+    # V5 is retired (3.19, R18-6): a config carrying `oscillation_depth` is
+    # not refused, and the member is not read.
 
     # CAS guard
     expected_hash = params.get("expected_hash")

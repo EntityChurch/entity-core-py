@@ -10,6 +10,14 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
 
 ---
 
+- ⛔ **`make test` RUNS AS ROOT. A PERMISSION FIXTURE THAT SKIPS UNDER ROOT SKIPS AT THE GATE AGENTS.MD CITES.**
+  *2026-12-16. Enforcement point: the skip count itself, read against AGENTS.md's named set; the rows'
+  `_unreadable`/`_shut` helpers.* The Dockerfile's `dev` stage builds from `builder`; `USER entity` belongs to the
+  runtime stage. A mode-000 file is readable to root, so HFS-12's two rows (12-15) and the watcher's three (12-16)
+  skipped in `make test` while passing locally: 81 skips became 86, five of them outside the expected set. Keep the
+  real `chmod`, and where the euid is 0 inject the kernel's `EACCES` for that one path. Normalize the path before
+  comparing: `list` passes a trailing slash.
+
 - ⚠ **`ruff check --fix` OVER A DIRECTORY FIXES EVERY FILE IN IT, NOT THE ONES YOU TOUCHED.** *2026-12-14.
   Enforcement point: `make lint-delta-native` names each file whose count moved; `git diff --stat` shows the rest.* A
   `--select I001,F401 --fix tests/`, run to sort the import a mechanical rewrite had added to 86 files, rewrote 191:

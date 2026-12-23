@@ -1,7 +1,7 @@
 """Unit tests for Revision Extension (EXTENSION-REVISION v2.1).
 
 Tests for structural version entries, sorted parents, trie-based snapshots,
-oscillation detection, and all operations (including fetch-diff, v3.4 §4.4.19).
+and all operations (including fetch-diff, v3.4 §4.4.19).
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ from entity_handlers.revision import (
     sorted_parents,
     _compute_prefix_hash,
     _head_path,
-    _detect_oscillation,
     _normalize_merge_sides,
     _walk_history,
     _check_relationship,
@@ -776,52 +775,6 @@ class TestCherryPickAndRevert:
 
 
 # =============================================================================
-# Oscillation Detection
-# =============================================================================
-
-
-class TestOscillationDetection:
-    def test_no_oscillation_fresh(self, handler_context):
-        assert _detect_oscillation(handler_context, b"\x00" * 33, None) is False
-
-    def test_detects_repeated_root(self, handler_context):
-        cs = handler_context.emit_pathway.content_store
-
-        # Create a version with a known root
-        root_hash = b"\x00" + b"\xaa" * 32
-        v1 = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": root_hash, "parents": []},
-        )
-        v1_hash = cs.put(v1)
-
-        # Proposing same root_hash should detect oscillation
-        assert _detect_oscillation(handler_context, root_hash, v1_hash) is True
-
-    def test_depth_limit(self, handler_context):
-        cs = handler_context.emit_pathway.content_store
-
-        root_hash = b"\x00" + b"\xbb" * 32
-
-        # Build a chain: v1 (has root_hash) <- v2 <- v3 <- v4 <- v5
-        v1 = Entity(type=VERSION_ENTRY_TYPE, data={"root": root_hash, "parents": []})
-        v1_hash = cs.put(v1)
-
-        prev = v1_hash
-        for i in range(4):
-            v = Entity(
-                type=VERSION_ENTRY_TYPE,
-                data={"root": b"\x00" + bytes([i]) * 32, "parents": [prev]},
-            )
-            prev = cs.put(v)
-
-        # At depth 4, v1 (depth 4) should not be found
-        assert _detect_oscillation(handler_context, root_hash, prev, depth_limit=4) is False
-        # At depth 5, it would be found
-        assert _detect_oscillation(handler_context, root_hash, prev, depth_limit=5) is True
-
-
-# =============================================================================
 # Fetch
 # =============================================================================
 
@@ -1422,15 +1375,16 @@ class TestConfig:
         assert result["result"]["data"]["code"] == "config/invalid-merge-order"
 
     @pytest.mark.asyncio
-    async def test_v5_oscillation_depth_below_minimum(self, handler_context):
+    async def test_v5_is_retired_and_oscillation_depth_is_not_refused(self, handler_context):
+        """3.19 (R18-6): V5 is retired; a config carrying `oscillation_depth`
+        is not refused, and the member is not read."""
         config_data = {"prefix": "p/", "oscillation_depth": 1}
         result = await revision_handler(
             "system/revision", "config",
             {"data": {"name": "v5", "action": "set", "config": config_data}},
             handler_context,
         )
-        assert result["status"] == 400
-        assert result["result"]["data"]["code"] == "config/oscillation-depth-below-minimum"
+        assert result["status"] == 200, result
 
     @pytest.mark.asyncio
     async def test_cas_guard_mismatch(self, handler_context):

@@ -5,7 +5,7 @@ the handler registry finds the appropriate handler based on the path.
 
 Pattern matching:
 - "system/*" matches system/status, system/peer/info, etc.
-- "local/files/*" matches local/files/doc.txt, local/files/subdir/file.txt
+- "host/filesystem/*" matches host/filesystem/doc.txt, host/filesystem/subdir/file.txt
 - "*" is a fallback that matches anything
 """
 
@@ -69,7 +69,7 @@ class HandlerRegistry:
         """Register a handler at a path pattern.
 
         Args:
-            pattern: Path pattern (e.g., "system/*", "local/files/*", "*").
+            pattern: Path pattern (e.g., "system/*", "host/filesystem/*", "*").
             handler: Async function to handle requests.
             priority: Higher = checked first. Default handlers use 0.
             name: Optional human-readable name for logging.

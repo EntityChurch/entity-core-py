@@ -42,7 +42,7 @@ def test_an_entry_naming_an_unregistered_handler_drops() -> None:
     """
     advertised = [_adv(["system/tree"]), _adv(["system/capability"])]
     entry = Grant.create(
-        handlers=["local/files"], resources=["*"], operations=["get"],
+        handlers=["host/filesystem"], resources=["*"], operations=["get"],
     )
     assert not advertised_covers(advertised, entry, PEER)
     assert filter_advertised_grants([entry], advertised, PEER) == []

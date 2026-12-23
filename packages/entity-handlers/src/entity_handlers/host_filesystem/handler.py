@@ -1,6 +1,6 @@
-"""Operation dispatcher for the ``local/files`` handler.
+"""Operation dispatcher for the ``host/filesystem`` handler.
 
-The handler binds at the literal prefix ``local/files`` per the §3.1
+The handler binds at the literal prefix ``host/filesystem`` per the §3.1
 manifest spec; the manifest's ``pattern`` field is identical
 advertisement. Operations are domain names (``read`` / ``write`` /
 ``list`` / ``delete`` / ``watch``) — not entity system names — because
@@ -16,8 +16,10 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable
 from entity_core.handlers.context import HandlerContext
 
 from entity_handlers._common import error_response
-from entity_handlers.local_files.get_request import handle_get_request
-from entity_handlers.local_files.operations import (
+from entity_handlers.host_filesystem.get_request import handle_get_request
+from entity_handlers.host_filesystem.inotify import inotify_available
+from entity_handlers.host_filesystem.watcher import handle_watch
+from entity_handlers.host_filesystem.operations import (
     handle_delete,
     handle_list,
     handle_read,
@@ -25,15 +27,15 @@ from entity_handlers.local_files.operations import (
 )
 
 if TYPE_CHECKING:
-    from entity_handlers.local_files.extension import LocalFilesExtension
+    from entity_handlers.host_filesystem.extension import HostFilesystemExtension
 
 logger = logging.getLogger(__name__)
 
 
-LOCAL_FILES_HANDLER_PATTERN: str = "local/files"
+HOST_FILESYSTEM_HANDLER_PATTERN: str = "host/filesystem"
 """Per §4.9 (GUIDE-EXTENSION-DEVELOPMENT) registration discipline: the
 handler binds at the literal prefix; the manifest's ``pattern`` field
-advertises the spec glob (here identical: ``local/files``). The
+advertises the spec glob (here identical: ``host/filesystem``). The
 dispatcher walks back from the request path to find this prefix.
 """
 
@@ -43,8 +45,8 @@ HandlerFn = Callable[
 ]
 
 
-def build_handler(extension: "LocalFilesExtension") -> HandlerFn:
-    """Bind an :class:`LocalFilesExtension` into a dispatch function.
+def build_handler(extension: "HostFilesystemExtension") -> HandlerFn:
+    """Bind an :class:`HostFilesystemExtension` into a dispatch function.
 
     Returns a coroutine that the peer's handler registry calls per
     EXECUTE. The closure captures ``extension`` so the operations can
@@ -52,7 +54,7 @@ def build_handler(extension: "LocalFilesExtension") -> HandlerFn:
     them through the call signature.
     """
 
-    async def local_files_handler(
+    async def host_filesystem_handler(
         path: str,
         operation: str,
         params: dict[str, Any],
@@ -68,32 +70,31 @@ def build_handler(extension: "LocalFilesExtension") -> HandlerFn:
         if operation == "write":
             return await handle_write(extension, params_data, ctx)
         if operation == "list":
-            return await handle_list(extension, ctx)
+            return await handle_list(extension, params_data, ctx)
         if operation == "delete":
             return await handle_delete(extension, ctx)
         if operation == "get-request":
             # v1.6 DRAFT 4 §3.2: a mounted file's bytes, read through its path.
             return await handle_get_request(extension, params_data, ctx)
-        # `watch` is intentionally omitted per v1.3 §10.1 L2: a
-        # config-only handler that returns success without monitoring
-        # the filesystem is non-conformant. Once the platform-native
-        # watcher lands (inotify on Linux, FSEvents on macOS,
-        # ReadDirectoryChangesW on Windows) re-route `watch` here.
+        if operation == "watch" and inotify_available():
+            # §4.5. §10.1: only where a platform-native watcher runs; on any
+            # other host the manifest omits it and this is §3.3's 501.
+            return await handle_watch(extension, params_data, ctx)
 
         # §3.3's 501 row: the default, never the `unknown_operation` synonym.
         return error_response(
             501,
             "unsupported_operation",
-            f"local/files handler does not support operation: {operation}",
+            f"host/filesystem handler does not support operation: {operation}",
         )
 
-    return local_files_handler
+    return host_filesystem_handler
 
 
 # Convenience: a bare dispatcher with no extension binding. Useful for
 # tests that mount the handler manually; the closure builder above is
 # what production wiring uses.
-async def local_files_handler(  # type: ignore[misc]
+async def host_filesystem_handler(  # type: ignore[misc]
     path: str,
     operation: str,
     params: dict[str, Any],
@@ -112,13 +113,13 @@ async def local_files_handler(  # type: ignore[misc]
     return error_response(
         501,
         "unsupported_operation",
-        "local/files handler invoked without a LocalFilesExtension; "
-        "use LocalFilesExtension.handler() to build a bound dispatcher",
+        "host/filesystem handler invoked without a HostFilesystemExtension; "
+        "use HostFilesystemExtension.handler() to build a bound dispatcher",
     )
 
 
 __all__ = [
-    "LOCAL_FILES_HANDLER_PATTERN",
+    "HOST_FILESYSTEM_HANDLER_PATTERN",
     "build_handler",
-    "local_files_handler",
+    "host_filesystem_handler",
 ]

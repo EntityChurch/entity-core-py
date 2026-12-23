@@ -23,18 +23,19 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_core.storage.emit import EmitContext
 from entity_handlers.content.chunking import build_blob
-from entity_handlers.local_files.types import TYPE_APP_FILE
-from tests.unit.test_local_files_content_mode_admits_by_l import (
+from entity_handlers.host_filesystem.types import TYPE_BUNDLE_FILE
+from tests.unit.test_host_filesystem_content_mode_admits_by_l import (
     _bind,
     _cap,
     _held_blob,
     _supplied,
 )
-from tests.unit.test_local_files_handler import _Env, _make_env
+from tests.unit.test_host_filesystem_handler import _Env, _make_env
 
 
 def _put(env: _Env, name: str, blob_hash: bytes, size: int, *, cap: dict | None,
-         included: dict | None = None, origin=None, record_type: str = TYPE_APP_FILE) -> Path:
+         included: dict | None = None, origin=None, record_type: str = TYPE_BUNDLE_FILE,
+         executable: bool = False) -> Path:
     """A tree write of a file entity at a mapped path, as `tree:put` makes it."""
     ctx = HandlerContext(
         local_peer_id=env.keypair.peer_id,
@@ -48,7 +49,10 @@ def _put(env: _Env, name: str, blob_hash: bytes, size: int, *, cap: dict | None,
         included=included,
         **({"origin": origin} if origin is not None else {}),
     )
-    file_entity = Entity(type=record_type, data={"size": size, "content": blob_hash})
+    data: dict = {"content": blob_hash}
+    if executable:
+        data["executable"] = True
+    file_entity = Entity(type=record_type, data=data)
     env.pathway.emit(f"{env.prefix}{name}", file_entity, EmitContext.from_handler_context(ctx, "put"))
     return Path(env.fs_root) / name
 

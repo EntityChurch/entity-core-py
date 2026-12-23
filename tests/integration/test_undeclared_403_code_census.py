@@ -120,8 +120,11 @@ DEFINED = {
     "not_entitled": "EXTENSION-REGISTRY §4.3",
     "policy_rejected": "EXTENSION-REGISTRY",
     "scope_exceeds_authority": "GUIDE-CAPABILITIES / EXTENSION-CAPABILITY",
-    "path_traversal_rejected": "DOMAIN-LOCAL-FILES",
-    "read_only_root": "DOMAIN-LOCAL-FILES",
+    "path_traversal_rejected": "EXTENSION-HOST-FILESYSTEM §8.3 and Appendix A",
+    "read_only_root": "EXTENSION-HOST-FILESYSTEM §4.3, §4.4 and Appendix A",
+    # §4.0: the operating system refused an access the grant covered — the
+    # extension's domain refusal, never a capability denial, never 404.
+    "filesystem_refused": "EXTENSION-HOST-FILESYSTEM §4.0 and Appendix A",
     # `access_denied` was here, for EXTENSION-HISTORY. **v1.11 retired it**:
     # §4.3.1/§4.3.2 and Appendix A spell both dual-check refusals
     # `capability_denied` — *"an extension-local synonym for it is not a richer

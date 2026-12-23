@@ -10,6 +10,14 @@ ECF/CBOR determinism, §1.8 byte fidelity, the hash preimage, tag policy, and th
 
 ---
 
+- ⛔ **A KEY THAT SAYS "THIS IS MY OWN ECHO" IS THE WHOLE ENTITY'S HASH, NEVER ONE OF ITS FIELDS.**
+  *2026-12-15. Enforcement point: `tests/unit/test_host_filesystem_bound_entry_a14.py::test_the_reverse_write_applies_the_entrys_flag`
+  (red with the key on `content`).* The host filesystem's recent-write tracker skipped an event whose `content` was
+  the one this peer had just bound. When the bound entry gained a second member (`executable`), an entry changing only
+  the flag carried the same `content`, read as this peer's own echo, and never reached the disk. The tracker now
+  keys on the event's `hash`. Any loop-breaker, dedup set or "already seen" cache keyed on a field silently widens
+  the day the entity gains a member.
+
 - ⭐⭐ **THE SERVE LOOP DISPATCHES ON EXCEPTION TYPE, SO THE CLASS DECIDES THE DISPOSITION — NOT ITS
   DOCSTRING.** *2026-12-01, conformance `ROUTING-2026-11-28-f-entity-core-py-five-session-rules-the-peer-breaks-at-0-8-3-40`.
   Enforcement points: `test_the_plain_binding_on_the_wire.py::test_an_empty_message_on_an_established_session_ends_it_with_no_byte`,

@@ -2822,7 +2822,6 @@ def type_system_revision_config() -> Entity:
                 "exclude_types": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
                 "auto_version": {"type_ref": "primitive/bool", "optional": True},
                 "merge_order": {"type_ref": "primitive/string", "optional": True},
-                "oscillation_depth": {"type_ref": "primitive/uint", "optional": True},
                 "checkout_under_auto_version": {"type_ref": "primitive/string", "optional": True},
             },
         },

@@ -38,8 +38,12 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4.15** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25** and
-`EXTENSION-COMPUTE` **3.41**. 0.8.4.10 folded the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to
+_Protocol: Entity Core Protocol **0.8.4.16** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25**,
+`EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **3.20**
+and `EXTENSION-HOST-FILESYSTEM` **0.5** (each folding the amendment this peer built ahead of it: *two heads with one
+root go in by one cross-link*, and HOST-FILESYSTEM's Amendment 10). Built ahead of their fold: the `EXTENSION-TREE`
+draft *a tracked root leaves out one set, on both roads*, and `APP-CONVENTION-FILES` Amendment 14 (*a file is a
+file-bundle entry*, links and empty directories with it). 0.8.4.10 folded the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to
 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the authority it
 runs under*; 0.8.4.11 folded **`-E`** E2 to E8, **`-A`** R1 to R4, R6, R8 and R9, and **`POST-0.8.3.38-D`** D1 to D4;
 0.8.4.12 folded **post-0.8.4 `-I`** with `EXTENSION-NETWORK`'s *a dispatch marked `open_connection_only` takes rung
@@ -62,6 +66,40 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 
 ### Changed in ways that can break an existing caller
 
+- **Host files are served at `host/filesystem`, and `local/files` is gone.** A root is a directory the peer's owner
+  names, served at `host/filesystem/{root}/`; its name is one lowercase path segment, and its configuration is at
+  `system/config/host/filesystem/root/{root}`. `HostFilesystemExtension.add_root(name, filesystem_root=…)` takes no
+  prefix, and the CLI's `--files` is `name:/path`. A path under no configured root answers `404
+  root_mapping_not_found`.
+- **A file under a root is bound as a file-bundle entry**, `app/file-bundle/file` `{content, ? executable: true}`:
+  its canonical blob and whether it runs, and nothing else. Size, times and media types are no longer in it, so the
+  same bytes are one entity whoever wrote them and when. A write that replaces a file keeps its mode, and a file
+  arriving from another peer gets the executable flag its entry carries.
+- **A deletion arriving from another peer never unlinks a file.** It moves the file into the root's
+  `.entity-trash/` (kept 30 days), and only when the disk still holds what was deleted; a file changed on this disk
+  since, or one this peer cannot compare, stays where it is and is recorded as a conflict. A file whose bytes have
+  not arrived yet is not written until they have, and then is written with no further change to the tree.
+- **The host filesystem's request rules.** An absent, multiple or wildcard resource answers `400 path_required`,
+  `ambiguous_resource` or `malformed_resource`; a path that is not NFC, or not valid UTF-8, is `400
+  malformed_resource`; two names on the disk that are one name once normalized are `409 conflict` for a write or a
+  delete. When the operating system refuses an access the answer is `403 filesystem_refused`, never `404`. `list`
+  pages by `cursor` and `limit` (default 256, at most 1000) in the byte order of the names, and reports `total`.
+  `--files-exclude` keeps a path or a name pattern (`.ssh`, `*.pem`) out of every root; the peer's own state is
+  always kept out.
+- **Two diverged heads with one root merge into one version named by the content versions under them.** `merge`
+  answers `converged_identical` with that `version`; it used to mint a version for every pair of heads, which two
+  peers following each other could repeat without end. Oscillation detection is gone: the `oscillation_detected`
+  status, the `oscillation_depth` config member (accepted, not read) and `RevisionClient.set_config`'s
+  `oscillation_depth` argument. `MERGE_STATUSES` now lists `stale_local_head_retry` and `remote_empty`. A conflict's
+  `version_local`/`version_remote` name the merge's ordered sides; `caller_side` says which is this peer's.
+- **A request's ask is read at most at the peer's default.** A query `limit` above the maximum, or an evaluation
+  budget or depth above the default, no longer makes entry order decide which grant entry applies. **A query naming
+  `scope: "content_store"` that a grant admits answers `501 unsupported_scope`**: this peer keeps no content-store
+  index, and answered such a query with tree results only.
+- **The published root, and every tracked root, leave out `system/history/`, `system/tree/root`, the published root
+  and its signature**, on the incremental road and on a full rebuild alike, so a peer's published root hash changes
+  and a history write no longer republishes it.
+- **Client-mode `fetch` sends the caller's `frontier`** (it was dropped), and a `404` to it is `502 remote_refused`.
 - **A grant grants what each of its entries grants.** Where several entries of one capability cover an access, the
   one that applies is the first whose terms admit what the request asks for, not the first that covers it. An entry
   that grants less no longer hides a later one that grants the access; an earlier entry meant to cap a later one no
@@ -87,10 +125,10 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   has a history and no head, and omits `head` rather than sending `null`.
 - **`Connection.connect` refuses a dial that names no peer** and makes no discovery decision: pass `expected_peer_id`,
   or `accept_identity` to decide on the identity that answered. It raises `ValueError` before dialing.
-- **`local/files` configures no root until the peer declares where its own state is**
-  (`LocalFilesExtension.declare_own_state`); the CLI declares `~/.entity`. No root then reaches that state, a link to
-  it included: every operation refuses it as a path outside the root, and a listing omits it. **Security:** a root
-  over a home directory served the peer's key.
+- **The host filesystem configures no root until the peer declares its exclusion list**
+  (`HostFilesystemExtension.declare_own_state` and `set_exclusions`, an empty list included); the CLI declares
+  `~/.entity`. No root then reaches the peer's own state, a link to it included: every operation refuses it as a path
+  outside the root, and a listing omits it. **Security:** a root over a home directory served the peer's key.
 - **A peer no longer publishes a `system/signaling` manifest unless it runs the signaling node**, and a stored
   handler that declares a grant scope and holds no grant is refused `403 permission_denied`, where it answered `501`.
 
@@ -167,7 +205,6 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   `system/protocol/resource-target` entity otherwise (it was a list).
 - **`validate` counts a member's `type_ref` as a level whatever it reaches**: a member 64 `extends` links above a
   primitive is invalid.
-- **LOCAL-FILES does not mount a root whose prefix its grant does not cover** (`add_root` raises; restart skips it).
 - **`install` of a continuation with a `deliver_to` under a chain that denies the result token is `403
   capability_denied`.**
 
@@ -182,9 +219,9 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
   keeps `400`.
 - **A dispatch to a path with no handler answers `404 handler_not_found` on every road**; under a deliverer's ceiling
   it answered `403 capability_denied`.
-- **`local/files` answers a path under no root mapping `404 root_mapping_not_found`** at every operation, as
-  `DOMAIN-LOCAL-FILES` Appendix A spells it; it answered `no_root_mapping`.
-- **`local/files:write` answers `400 ambiguous_input` when both `bytes` and `content` are present and
+- **The host filesystem answers a path under no root `404 root_mapping_not_found`** at every operation, as its
+  Appendix A spells it; it answered `no_root_mapping`.
+- **The host filesystem's `write` answers `400 ambiguous_input` when both `bytes` and `content` are present and
   `400 missing_input` when neither is**; both were `400 invalid_params`. Presence means not null, so an empty `content`
   is present (`{bytes, content: b""}` wrote the file). A present member of the wrong type is `400 invalid_params`.
 - **Security: `system/attestation:supersede` admits `previous_hash` only if the request carries it in `included`, or
@@ -411,6 +448,14 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 
 ### Fixed
 
+- **`host/filesystem:delete` tells subscribers the file was deleted.** It removed the binding without an event, so a
+  follower, a sync or a revision tracker never saw the deletion.
+- **A root's record of its disk survives a restart over the same store**: the identity recorded when the root was
+  configured (a directory put in its place while the peer was down is no longer taken for it), a reverse write still
+  waiting, the last refusal, name collisions and conflicts. A file a deletion from elsewhere kept as a conflict is
+  bound again.
+- **A reverse write the filesystem refused is retried when the root's watcher starts**, and no longer each time any
+  content arrives.
 - **`pull` reaches its remote.** The revision handler's own grant declares its outbound `fetch` and `fetch-entities`
   at every peer (FOLLOWING §17.1). Without it, this peer refused every `pull` `403 capability_denied` before asking the
   remote anything.
@@ -530,6 +575,21 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 
 ### Added
 
+- **`host/filesystem:watch`: a root's file watcher** (HOST-FILESYSTEM §4.5, §6), on Linux. `{action: "start"}` on
+  the resource `host/filesystem/{root}` binds what the root holds, then binds each change on disk within the debounce
+  window (`debounce_ms`, default 2000). The watcher's state is at `system/config/host/filesystem/watch/{root}`. It
+  reports `"active"` only after its first scan succeeded, and `"error"` with the reason otherwise. An absent or
+  unreadable root unbinds nothing. A scan that would unbind every file of the root, or more than
+  `max_unbind_fraction` of them, unbinds nothing: it reports `"held"` with `held_unbinds` and a `hold`, and the owner
+  releases it by writing `confirm_hold` equal to `hold`. A directory at the root's path that is not the one configured
+  stops the watcher (`"error"`, `root_identity_changed`), and `watch` answers `409 conflict` until the owner writes the
+  root's configuration again. A watcher that was running resumes when the peer restarts. On a host without inotify the
+  manifest omits `watch` and a caller gets `501 unsupported_operation`.
+- **Links and empty directories under a root are files' peers**: the watcher binds a link as written,
+  `app/file-bundle/link` `{target}`, never followed, and an empty directory as `app/file-bundle/directory` `{}`. One
+  synced in from another peer is written as a link or made as a directory; a link whose target leaves the root is not
+  written and is recorded. A deletion from elsewhere moves a link (never what it points at) to the trash when the disk
+  holds that link, and removes a directory only while it is empty.
 - `merge` and `pull` accept `keep_both_order_beside`: `keep_both_order` is then read from the entity each side's head
   binds at the smallest key under `{prefix}{beside}{entity_hex}/` (kept-version §3r.1); the merge base's `.merge-rule`
   may carry it, with `keep_both_order` and `keep_both_fields`.

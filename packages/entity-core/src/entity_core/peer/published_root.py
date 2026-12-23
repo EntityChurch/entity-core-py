@@ -229,16 +229,22 @@ class PublishedRootRepublisher:
         here is the same root a full rebuild would produce — at O(log N)
         per change instead of O(N log N).
 
-        The republisher's own two bindings never reach this method (the
-        self-write tag filters them upstream), so the committed set is the
-        tree minus the published-root and its signature. That is the set
-        the closure already assumed: both are published *after* the trie is
-        built, which is why ``ClosureScope`` carries them as
-        ``also_serve_hashes`` rather than finding them inside the walk.
+        ⛔ **The committed set is the tree less the tracked-root set, by
+        path** (:mod:`entity_core.storage.summary_set`): ``system/tree/root``
+        and ``system/history/`` and under, the published root, and its
+        signature, in every namespace. It was the tree less this
+        republisher's own two writes, skipped by tag, so the full build in
+        ``publish_root`` — which cannot see a tag — disagreed with it, and
+        py's root summarized every history head where go's and rust's do not.
+        The tag still keeps the republisher from waking on its own writes;
+        it no longer decides what the root holds. The published root and its
+        signature are published *after* the trie is built, which is why
+        ``ClosureScope`` carries them as ``also_serve_hashes``.
         """
         import logging
 
         from entity_core.storage.emit import ChangeKind
+        from entity_core.storage.summary_set import summary_change
         from entity_core.storage.trie import (
             IncompleteWalk,
             empty_trie,
@@ -247,10 +253,16 @@ class PublishedRootRepublisher:
         )
 
         cs = self._peer.content_store
+        action = summary_change(
+            event.uri, event.kind is ChangeKind.DELETED, event.hash,
+            getattr(event, "previous_hash", None), cs,
+        )
+        if action is None:
+            return
         if self._root is None:
             self._root = empty_trie(cs)
         try:
-            if event.kind is ChangeKind.DELETED:
+            if action == "remove":
                 self._root = trie_remove(self._root, event.uri, cs)
             elif event.hash is not None:
                 self._root = trie_put(self._root, event.uri, event.hash, cs)

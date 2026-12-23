@@ -9,7 +9,7 @@ by byte offset**, so py's numbers come from py's code and are compared with
 go's, never derived from them.
 
 * **The bytes go through the road a peer chunks a client's bytes on**:
-  `local/files write` in bytes mode, the blob read off the response's
+  `host/filesystem write` in bytes mode, the blob read off the response's
   `included`, exactly as go's rows drive a peer. OC-8 adds the read road
   (the handler chunks the file on disk), the streaming producer (the ≥ 64 MiB
   read road), and a content-mode write of the peer's own blob.
@@ -38,7 +38,7 @@ from entity_core.peer.extensions import ExtensionContext
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
-from entity_handlers import LocalFilesExtension
+from entity_handlers import HostFilesystemExtension
 from entity_handlers.content import fastcdc
 from entity_handlers.content.chunking import (
     CHUNK_SIZE,
@@ -46,7 +46,7 @@ from entity_handlers.content.chunking import (
     build_blob,
     build_blob_streaming,
 )
-from entity_handlers.local_files import LOCAL_FILES_HANDLER_PATTERN
+from entity_handlers.host_filesystem import HOST_FILESYSTEM_HANDLER_PATTERN
 
 # -----------------------------------------------------------------------------
 # The inputs, by their stated definitions
@@ -179,7 +179,7 @@ def first_boundary_diff(got: list[int], want: list[int]) -> str | None:
 
 
 # -----------------------------------------------------------------------------
-# The producer, over local/files write
+# The producer, over host/filesystem write
 # -----------------------------------------------------------------------------
 
 
@@ -202,15 +202,15 @@ def _write(env, path: str, data: bytes) -> tuple[bytes, dict]:
 
 
 def _make_env(fs_root: str):
-    """A peer's `local/files` handler over one writable root, as a peer runs it."""
+    """A peer's `host/filesystem` handler over one writable root, as a peer runs it."""
     kp = Keypair.generate()
     pathway = EmitPathway(ContentStore(), EntityTree(kp.peer_id))
-    ext = LocalFilesExtension()
+    ext = HostFilesystemExtension()
     ext.initialize(ExtensionContext(keypair=kp, emit_pathway=pathway))
     os.makedirs(fs_root, exist_ok=True)
-    prefix = "local/files/shared/"
+    prefix = "host/filesystem/shared/"
     ext.declare_own_state([])  # L-10: an in-memory peer keeps nothing on disk
-    ext.add_root("shared", prefix=prefix, filesystem_root=fs_root)
+    ext.add_root("shared", filesystem_root=fs_root)
     return SimpleNamespace(keypair=kp, pathway=pathway, handler_fn=ext.handler(), prefix=prefix)
 
 
@@ -222,7 +222,7 @@ async def _exec(env, operation: str, *, target: str, params: dict | None = None)
         caller_capability={},
         origin=DispatchOrigin.PEER,
         emit_pathway=env.pathway,
-        handler_pattern=LOCAL_FILES_HANDLER_PATTERN,
+        handler_pattern=HOST_FILESYSTEM_HANDLER_PATTERN,
         resource_targets=[target],
         keypair=env.keypair,
     )
@@ -241,7 +241,7 @@ def inputs() -> dict[str, bytes]:
 
 @pytest.fixture(scope="module")
 def produced(env, inputs) -> dict[str, tuple[bytes, dict]]:
-    """Every case written once through `local/files write`."""
+    """Every case written once through `host/filesystem write`."""
     return {cid: _write(env, _path(env, cid), inputs[cid]) for cid, *_ in CASES}
 
 
@@ -330,8 +330,8 @@ def test_oc_8_the_same_bytes_are_one_blob_through_every_road_of_one_peer(env, pr
 #: A principal granted the whole root, and nothing in `system/content`: what a
 #: content-mode write then admits is exactly what the request carries.
 _PRINCIPAL = {"grants": [{
-    "handlers": {"include": [LOCAL_FILES_HANDLER_PATTERN]},
-    "resources": {"include": ["local/files/shared/", "local/files/shared/*"]},
+    "handlers": {"include": [HOST_FILESYSTEM_HANDLER_PATTERN]},
+    "resources": {"include": ["host/filesystem/shared/", "host/filesystem/shared/*"]},
     "operations": {"include": ["*"]},
 }]}
 
@@ -344,7 +344,7 @@ async def _as_principal(env, operation: str, *, target: str, params: dict, inclu
         caller_capability=_PRINCIPAL,
         caller_capability_granter_peer_id=env.keypair.peer_id,
         emit_pathway=env.pathway,
-        handler_pattern=LOCAL_FILES_HANDLER_PATTERN,
+        handler_pattern=HOST_FILESYSTEM_HANDLER_PATTERN,
         resource_targets=[target],
         keypair=env.keypair,
         included=included,
@@ -361,7 +361,7 @@ def _fetch_chunks(env, path: str, blob_hash: bytes, blob: dict) -> dict[bytes, d
         if not pending:
             return out
         r = asyncio.run(_as_principal(env, "get-request", target=path, params={
-            "type": "local/files/get-request",
+            "type": "host/filesystem/get-request",
             "data": {"blob_hash": blob_hash, "hashes": pending},
         }))
         assert r["status"] == 200, r
@@ -377,7 +377,7 @@ def _fetch_chunks(env, path: str, blob_hash: bytes, blob: dict) -> dict[bytes, d
 
 def test_oc_8_get_request_serves_each_chunk_at_its_size_and_they_reassemble(env, produced, inputs):
     """go `content_chunker_oc.go` row OC-8, its get-request half: the chunks of
-    the blob the write road made, fetched through `local/files:get-request` at
+    the blob the write road made, fetched through `host/filesystem:get-request` at
     that path, are each the length `sizes` names (§2.1) and reassemble to the
     input; carried in a content-mode write, they land the same bytes."""
     data = inputs["OC-8"]

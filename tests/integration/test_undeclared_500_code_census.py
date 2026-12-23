@@ -245,9 +245,9 @@ class TestTheLine836SplitIsByConditionNotByHandler:
             "entity-handlers/src/entity_handlers/identity.py",
             # Installing the reconnect/resubscribe continuation graphs — tree puts.
             "entity-handlers/src/entity_handlers/network.py",
-            # `local/files:get-request` reading the content store: the blob its own
+            # `host/filesystem:get-request` reading the content store: the blob its own
             # record names, and a chunk an index just persisted. Store reads.
-            "entity-handlers/src/entity_handlers/local_files/get_request.py",
+            "entity-handlers/src/entity_handlers/host_filesystem/get_request.py",
         }
         actual = {
             path for path, _, code, _ in _calls_at_500() if code == "storage_error"
@@ -269,7 +269,7 @@ class TestTheLine836SplitIsByConditionNotByHandler:
         """
         local_files = [
             (code, path) for path, line, code, _ in _calls_at_500()
-            if "local_files" in path
+            if "host_filesystem" in path
         ]
         codes = {code for code, _ in local_files}
         assert "io_error" in codes, "local-files lost its OS-syscall arm"
@@ -277,7 +277,7 @@ class TestTheLine836SplitIsByConditionNotByHandler:
         # beside its own `io_error` syscall sites: the split on the CONDITION, inside one
         # module. Anywhere else in local-files, a `storage_error` is the collapse.
         stray = sorted({p for code, p in local_files if code == "storage_error"} - {
-            "entity-handlers/src/entity_handlers/local_files/get_request.py",
+            "entity-handlers/src/entity_handlers/host_filesystem/get_request.py",
         })
         assert not stray, (
             f"a `storage_error` appeared in local-files at {stray}: that is correct ONLY if "

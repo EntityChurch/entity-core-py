@@ -226,7 +226,8 @@ def _wire_follower(hist: History, *, refuse_op: str | None = None, withhold: boo
                          "data": {"missing": data.get("hashes") or []}},
                 "included": {},
             }}
-        return ExecuteResult(status=resp["status"], result=result, remote=True)
+        code = ((result or {}).get("data") or {}).get("code") if resp["status"] >= 400 else None
+        return ExecuteResult(status=resp["status"], result=result, remote=True, code=code)
 
     ctx._execute_dispatcher = dispatcher
     return ctx, sent
@@ -329,3 +330,44 @@ class TestH15APullStartsFromItsPointer:
         }))
         page = _page(await hist.fetch(since=other))
         assert hist.v0 in page["versions"], "v0 was treated as behind a since this history does not hold"
+
+
+class TestRevFrontierCaller404:
+    """`REV-FRONTIER-CALLER-404` (3.19, R18-4): only a frontier a served
+    version declared is an incomplete walk.
+
+    ⛔ py dropped a client-mode caller's `frontier` before it reached the
+    remote, and it read any `404 version_not_found` to a frontier as
+    `incomplete_walk`."""
+
+    @pytest.mark.asyncio
+    async def test_a_callers_frontier_the_remote_404s_is_remote_refused(self):
+        hist = History()
+        ctx, sent = _wire_follower(hist)
+        r = await revision_handler(
+            "system/revision", "fetch",
+            {"data": {"prefix": "", "remote": REMOTE_PEER, "frontier": [UNHELD]}}, ctx,
+        )
+        data = r["result"]["data"]
+        assert sent[0] == ("fetch", {"prefix": "", "frontier": [UNHELD]}), sent
+        assert (r["status"], data["code"]) == (502, "remote_refused"), r
+        assert (data["remote_status"], data["remote_code"]) == (404, "version_not_found"), data
+
+    @pytest.mark.asyncio
+    async def test_control_a_pull_pages_declared_frontier_404_is_incomplete_walk(self):
+        hist = History()
+        calls: list[int] = []
+
+        def rewrite(d):
+            if "frontier" in d:
+                calls.append(1)
+                return {**d, "frontier": [UNHELD]}
+            return d
+
+        ctx, _sent = TestPullDrivesTheFrontier._follower(hist, rewrite=rewrite)
+        r = await revision_handler(
+            "system/revision", "pull",
+            {"data": {"prefix": "", "remote": REMOTE_PEER, "depth": 2}}, ctx,
+        )
+        assert calls, "the second page carried the frontier [h, m] declared"
+        assert (r["status"], r["result"]["data"]["code"]) == (502, "incomplete_walk"), r

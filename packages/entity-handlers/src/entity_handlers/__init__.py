@@ -164,10 +164,10 @@ from entity_handlers.type_constraint import (
     type_constraint_handler,
     TYPE_CONSTRAINT_HANDLER_PATTERN,
 )
-from entity_handlers.local_files import (
-    LOCAL_FILES_HANDLER_PATTERN,
-    LOCAL_FILES_TYPE_DEFS,
-    LocalFilesExtension,
+from entity_handlers.host_filesystem import (
+    HOST_FILESYSTEM_HANDLER_PATTERN,
+    HOST_FILESYSTEM_TYPE_DEFS,
+    HostFilesystemExtension,
     add_root_mapping,
 )
 from entity_handlers.content import (
@@ -227,7 +227,7 @@ from entity_handlers.manifest import (
     TYPE_HANDLER_MANIFEST,
     TYPE_CONSTRAINT_HANDLER_MANIFEST,
     CONTENT_HANDLER_MANIFEST,
-    LOCAL_FILES_HANDLER_MANIFEST,
+    HOST_FILESYSTEM_HANDLER_MANIFEST,
     REGISTRY_HANDLER_MANIFEST,
     DISCOVERY_HANDLER_MANIFEST,
     RELAY_HANDLER_MANIFEST,
@@ -399,11 +399,11 @@ __all__ = [
     "verify_manifest_signature",
     "ManifestFreshness",
     "ManifestVerifyError",
-    # Local files (DOMAIN-LOCAL-FILES v1.2)
-    "LOCAL_FILES_HANDLER_PATTERN",
-    "LOCAL_FILES_HANDLER_MANIFEST",
-    "LOCAL_FILES_TYPE_DEFS",
-    "LocalFilesExtension",
+    # Host filesystem (EXTENSION-HOST-FILESYSTEM 0.4)
+    "HOST_FILESYSTEM_HANDLER_PATTERN",
+    "HOST_FILESYSTEM_HANDLER_MANIFEST",
+    "HOST_FILESYSTEM_TYPE_DEFS",
+    "HostFilesystemExtension",
     "add_root_mapping",
     # Shared utilities
     "error_response",

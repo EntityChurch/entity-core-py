@@ -120,6 +120,7 @@ SECTION_9_1_LISTED_501_SYNONYMS = frozenset({
 #: defines it, so a later seat cannot add one by asserting the code is fine.
 DEFINED_ELSEWHERE = {
     "unsupported_mode": "EXTENSION-REGISTRY §6a.9.2 (400 and 501, both MUST)",
+    "unsupported_scope": "EXTENSION-QUERY 1.13 §5.2 step 3 and its error table (501)",
 }
 
 SECTION_9_1_FORBIDDEN_501_SYNONYMS = (
@@ -470,7 +471,7 @@ class TestTheRowIsAuditedByItsInputNotByItsStatus:
         "entity-handlers/src/entity_handlers/continuation.py",
         "entity-handlers/src/entity_handlers/discovery.py",
         "entity-handlers/src/entity_handlers/handlers.py",
-        "entity-handlers/src/entity_handlers/local_files/handler.py",
+        "entity-handlers/src/entity_handlers/host_filesystem/handler.py",
         "entity-handlers/src/entity_handlers/network.py",
         "entity-handlers/src/entity_handlers/registry.py",
         "entity-handlers/src/entity_handlers/relay.py",

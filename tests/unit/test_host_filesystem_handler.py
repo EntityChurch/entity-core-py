@@ -2,8 +2,8 @@
 
 Covers the five §10.5 cross-impl gates + spec MUSTs:
 
-1. **Type registration.** All eight ``local/files/*`` types installed
-   at ``system/type/local/files/*`` after extension init (v1.2 §11).
+1. **Type registration.** All eight ``host/filesystem/*`` types installed
+   at ``system/type/host/filesystem/*`` after extension init (v1.2 §11).
 2. **Handler manifest.** The four ``internal_scope`` grants are
    present and the five operations are declared (v1.2 §3.1).
 3. **Read round-trip + inline-include boundary.**
@@ -20,7 +20,7 @@ Covers the five §10.5 cross-impl gates + spec MUSTs:
      neither → 400 ``missing_input``.
    * Write under a read-only root → 403 ``read_only_root``.
 5. **Cross-handler blob-hash convergence (§10.5 gate 1).** A blob built
-   via the shared content substrate matches what ``local/files:read``
+   via the shared content substrate matches what ``host/filesystem:read``
    produces for the same bytes.
 6. **Content-mode dedup preserves blob hash (§10.5 gate 5).**
 7. **Path traversal rejection (§8.3).** ``..`` escapes → 403.
@@ -49,7 +49,7 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 
-from entity_handlers import LOCAL_FILES_HANDLER_MANIFEST, LocalFilesExtension
+from entity_handlers import HOST_FILESYSTEM_HANDLER_MANIFEST, HostFilesystemExtension
 from entity_handlers.content.chunking import (
     CHUNK_SIZE,
     CHUNKING_FASTCDC_NC2,
@@ -57,12 +57,12 @@ from entity_handlers.content.chunking import (
     build_blob,
     recompute_blob,
 )
-from entity_handlers.local_files import (
-    LOCAL_FILES_HANDLER_PATTERN,
-    LOCAL_FILES_TYPE_DEFS,
+from entity_handlers.host_filesystem import (
+    HOST_FILESYSTEM_HANDLER_PATTERN,
+    HOST_FILESYSTEM_TYPE_DEFS,
     TYPE_DELETED,
     TYPE_DIRECTORY,
-    TYPE_APP_FILE,
+    TYPE_BUNDLE_FILE,
     TYPE_FILE,
 )
 
@@ -76,19 +76,19 @@ from entity_handlers.local_files import (
 class _Env:
     keypair: Keypair
     pathway: EmitPathway
-    extension: LocalFilesExtension
+    extension: HostFilesystemExtension
     handler_fn: object  # callable
     fs_root: str
     prefix: str
 
 
-def _make_env(tmp_path: Path, *, prefix: str = "local/files/shared/") -> _Env:
+def _make_env(tmp_path: Path, *, prefix: str = "host/filesystem/shared/") -> _Env:
     kp = Keypair.generate()
     content_store = ContentStore()
     entity_tree = EntityTree(kp.peer_id)
     pathway = EmitPathway(content_store, entity_tree)
 
-    ext = LocalFilesExtension()
+    ext = HostFilesystemExtension()
     ext_ctx = ExtensionContext(keypair=kp, emit_pathway=pathway)
     ext.initialize(ext_ctx)
 
@@ -96,9 +96,7 @@ def _make_env(tmp_path: Path, *, prefix: str = "local/files/shared/") -> _Env:
     os.makedirs(fs_root, exist_ok=True)
     ext.declare_own_state([])  # L-10: an in-memory peer keeps nothing on disk
     ext.add_root(
-        "shared",
-        prefix=prefix,
-        filesystem_root=fs_root,
+        "shared", filesystem_root=fs_root,
     )
     return _Env(
         keypair=kp,
@@ -118,7 +116,7 @@ def _ctx(env: _Env, *, resource_targets: list[str] | None = None) -> HandlerCont
         caller_capability={},
         origin=DispatchOrigin.PEER,  # the peer's own act (core -C Am. 1)
         emit_pathway=env.pathway,
-        handler_pattern=LOCAL_FILES_HANDLER_PATTERN,
+        handler_pattern=HOST_FILESYSTEM_HANDLER_PATTERN,
         resource_targets=resource_targets,
         keypair=env.keypair,
     )
@@ -142,7 +140,7 @@ async def _exec(env: _Env, operation: str, *, target: str, params: dict | None =
 def test_types_registered_in_tree(tmp_path):
     env = _make_env(tmp_path)
     tree = env.pathway.entity_tree
-    for type_def in LOCAL_FILES_TYPE_DEFS:
+    for type_def in HOST_FILESYSTEM_TYPE_DEFS:
         path = f"system/type/{type_def['name']}"
         h = tree.get(tree.normalize_uri(path))
         assert h is not None, f"type entity missing at {path}"
@@ -152,25 +150,25 @@ def test_types_registered_in_tree(tmp_path):
         assert entity.data["name"] == type_def["name"]
 
 
-def test_handler_manifest_declares_four_operations_and_six_grants():
-    """v1.3 L2: `watch` MUST be omitted from the manifest until the
-    platform-native watcher is implemented; this impl exposes the four
-    operations (`read`/`write`/`list`/`delete`) only.
-    """
-    data = LOCAL_FILES_HANDLER_MANIFEST.data
-    assert data["pattern"] == "local/files"
-    assert data["name"] == "local-files"
+def test_handler_manifest_declares_its_operations_and_six_grants():
+    """§10.1: `watch` is in the manifest iff a platform-native watcher runs
+    here (inotify) — never a config-only `watch` answering success."""
+    from entity_handlers.host_filesystem.inotify import inotify_available
+
+    data = HOST_FILESYSTEM_HANDLER_MANIFEST.data
+    assert data["pattern"] == "host/filesystem"
+    assert data["name"] == "host-filesystem"
     for op in ("read", "write", "list", "delete"):
         assert op in data["operations"], f"manifest missing op {op}"
-    assert "watch" not in data["operations"]
+    assert ("watch" in data["operations"]) == inotify_available()
     assert data["operations"]["read"]["output_type"] == TYPE_FILE
-    assert data["operations"]["write"]["input_type"] == "local/files/write-request"
+    assert data["operations"]["write"]["input_type"] == "host/filesystem/write-request"
     grants = data["internal_scope"]
     # §3.1's four, and LF-3's two: the root-mapping read and the watch write.
     assert len(grants) == 6
     resources = [tuple(g["resources"]["include"]) for g in grants]
-    assert ("system/config/local/files/*",) in resources
-    assert ("system/config/local/files/watch/*",) in resources
+    assert ("system/config/host/filesystem/root/*",) in resources
+    assert ("system/config/host/filesystem/watch/*",) in resources
     # Each grant declares its handlers/resources/operations triple
     handlers_seen = {g["handlers"]["include"][0] for g in grants}
     assert {"system/tree", "system/subscription", "system/content"} <= handlers_seen
@@ -261,7 +259,7 @@ _NO_ROOT_OPERATIONS = [
     # Well-formed, so the request's own shape is not what refuses it.
     pytest.param(
         "get-request",
-        {"type": "local/files/get-request",
+        {"type": "host/filesystem/get-request",
          "data": {"blob_hash": b"\x00" + b"\x11" * 32, "hashes": [b"\x00" + b"\x22" * 32]}},
         id="get-request",
     ),
@@ -276,7 +274,7 @@ def test_a_path_under_no_root_mapping_is_404_root_mapping_not_found(tmp_path, op
     `{noun}_not_found` way. go's rows read the code, so the old spelling was a
     defined condition answered in an undefined code."""
     env = _make_env(tmp_path)
-    resp = _run(_exec(env, operation, target="local/files/unknown/x", params=params))
+    resp = _run(_exec(env, operation, target="host/filesystem/unknown/x", params=params))
     assert (resp["status"], resp["result"]["data"]["code"]) == (404, "root_mapping_not_found"), resp
 
 
@@ -484,7 +482,7 @@ def test_create_dirs_creates_parent(tmp_path):
 
 
 def test_cross_handler_blob_hash_convergence(tmp_path):
-    """Same bytes through the CONTENT substrate and through local/files:read
+    """Same bytes through the CONTENT substrate and through host/filesystem:read
     must produce byte-identical blob hashes — the v1.2 load-bearing property.
     """
     env = _make_env(tmp_path)
@@ -510,7 +508,7 @@ def test_atomic_write_runs_directory_fsync(tmp_path):
     """
     import unittest.mock as _mock
 
-    from entity_handlers.local_files.operations import atomic_write_file
+    from entity_handlers.host_filesystem.operations import atomic_write_file
 
     target = str(tmp_path / "durable.bin")
     fsync_targets: list[int] = []
@@ -533,55 +531,39 @@ def test_atomic_write_runs_directory_fsync(tmp_path):
     assert Path(target).read_bytes() == b"durable\n"
 
 
-def test_read_normalizes_nfc(tmp_path):
-    """v1.3 §10.2 L8: filenames are NFC-normalized at the FS boundary.
-
-    The literal "café" written in NFD form (e + COMBINING ACUTE) is
-    stored on Linux ext4 as the NFD bytes. The handler reads the file,
-    NFC-normalizes the path component, and binds the file entity with
-    the NFC form ("café" as single composed character). This matches
-    APFS/NTFS VFS-layer behavior and converges with cross-platform
-    peers per UAX #15.
-    """
+def test_hfs_21_a_path_that_is_not_nfc_is_malformed_and_binds_nothing(tmp_path):
+    """Am. 10 A10-1 / ``HFS-21``: a request naming a decomposed form of a
+    name is ``400 malformed_resource`` — the handler never normalizes the
+    caller's path, since the answer would name a path the caller did not
+    send — and nothing is bound under it. Control: the NFC name reads the
+    disk's NFD file (§8.5a: a name the disk holds in another form is the
+    bound file, not a new one), and binds under the NFC name."""
     env = _make_env(tmp_path)
-    nfc = "café"  # é U+00E9
-    nfd = "café"  # e + COMBINING ACUTE ACCENT U+0301
-    # Write the file with the NFD form to disk
+    nfc = "caf\u00e9"
+    nfd = "cafe\u0301"
     (Path(env.fs_root) / nfd).write_bytes(b"hello\n")
-    # Read using the NFC form in the tree path — handler should find
-    # the file (since APFS-style normalization-insensitive lookup
-    # isn't available on ext4, we just exercise the read path with
-    # the on-disk NFD name).
+    tree = env.pathway.entity_tree
+
     resp = _run(_exec(env, "read", target=f"{env.prefix}{nfd}"))
+    assert (resp["status"], resp["result"]["data"]["code"]) == (400, "malformed_resource")
+    assert tree.get(tree.normalize_uri(f"{env.prefix}{nfd}")) is None
+
+    resp = _run(_exec(env, "read", target=f"{env.prefix}{nfc}"))
     assert resp["status"] == 200, resp
-    # The entity's path field MUST be NFC-normalized regardless of
-    # what was on disk.
-    returned_path = resp["result"]["data"]["path"]
-    assert returned_path == nfc, (
-        f"L8 SHOULD: relative_path must be NFC-normalized; got {returned_path!r}, "
-        f"expected {nfc!r}"
-    )
+    assert resp["result"]["data"]["path"] == nfc
+    assert tree.get(tree.normalize_uri(f"{env.prefix}{nfc}")) is not None
 
 
-def test_read_rejects_non_utf8_filename(tmp_path):
-    """v1.3 §10.2 L8: non-UTF-8 filenames (Linux surrogate-escape)
-    SHOULD be rejected with ``invalid_filename`` — ECF wire encoding
-    can't carry surrogate-escape strings.
-    """
+def test_a_path_that_is_not_utf8_is_malformed(tmp_path):
+    """§8.5a: a name that is not valid UTF-8 is never bound, so a request
+    naming one (a surrogate-escaped string) is ``400 malformed_resource``."""
     env = _make_env(tmp_path)
-    # Construct a filename with invalid UTF-8 bytes via the bytes API
     bad_name_bytes = b"bad\xff\xfename.bin"
-    bad_path = os.path.join(env.fs_root.encode(), bad_name_bytes)
-    with open(bad_path, "wb") as fp:
+    with open(os.path.join(env.fs_root.encode(), bad_name_bytes), "wb") as fp:
         fp.write(b"x")
-    # The tree-path-side representation of that filename uses
-    # surrogate-escape decoding (the default on POSIX); we pass it
-    # through to the handler, which MUST reject before binding into
-    # the tree.
     surrogate_name = bad_name_bytes.decode("utf-8", "surrogateescape")
     resp = _run(_exec(env, "read", target=f"{env.prefix}{surrogate_name}"))
-    assert resp["status"] == 400
-    assert resp["result"]["data"]["code"] == "invalid_filename"
+    assert (resp["status"], resp["result"]["data"]["code"]) == (400, "malformed_resource")
 
 
 def test_read_rejects_leaf_symlink(tmp_path):
@@ -659,7 +641,7 @@ def test_leaf_symlink_inside_root_is_not_a_traversal(tmp_path):
     refusal comes from the leaf-open policy, not from a traversal
     verdict that would also condemn in-root links for other callers.
     """
-    from entity_handlers.local_files.config import resolve_fs_path
+    from entity_handlers.host_filesystem.config import resolve_fs_path
 
     env = _make_env(tmp_path)
     (Path(env.fs_root) / "real.md").write_bytes(b"inside\n")
@@ -786,54 +768,24 @@ def test_edit_stability_retains_most_chunks(tmp_path):
 
 
 # -----------------------------------------------------------------------------
-# 9. Watch — config persistence (platform watcher is SHOULD, deferred)
+# 9. Watch where no watcher runs (§10.1) — the watcher itself is
+#    tests/unit/test_host_filesystem_watcher.py
 # -----------------------------------------------------------------------------
 
 
-def test_watch_returns_unsupported_operation_when_not_implemented(tmp_path):
-    """Per `DOMAIN-LOCAL-FILES` §10.1 L2 MUST: a handler that exposes `watch`
-    in its manifest MUST monitor the filesystem; one that doesn't implement the
-    watcher MUST omit `watch` from the manifest, so callers receive **`501
-    unsupported_operation` per `ENTITY-CORE-PROTOCOL` §3.3 / §6.2** — the
-    domain spec names the core row rather than a code of its own.
+def test_watch_where_no_watcher_runs_is_unsupported_operation(tmp_path, monkeypatch):
+    """§10.1: a host with no platform-native watcher omits `watch`, and a
+    caller receives `501 unsupported_operation` per `ENTITY-CORE-PROTOCOL`
+    §3.3 / §6.2 — never a config-only success. (The domain spec names the core
+    row, not a code of its own: this row asserted `unknown_operation` until
+    0.8.2.7, with a docstring that attributed that spelling to the spec.)"""
+    from entity_handlers.host_filesystem import handler as handler_mod
 
-    Our impl is in the "omit + reject" state until the platform-native
-    watcher (inotify/FSEvents/ReadDirectoryChangesW) lands. The
-    deliberate visible signal here is the V2 behavioral gate's
-    skip-with-WARN path.
-
-    **This row asserted `unknown_operation` until 0.8.2.7 and its docstring
-    attributed that spelling to the domain spec.** The domain spec never said
-    it — it has cited §3.3's row all along, and `d377a95` only tightened the
-    wording. So the citation was the thing that was wrong, and a wrong citation
-    is worse than a wrong assertion: it makes the defect read as compliance,
-    and a reader checking the row against its stated authority stops at the
-    docstring.
-    """
+    monkeypatch.setattr(handler_mod, "inotify_available", lambda: False)
     env = _make_env(tmp_path)
-    resp = _run(
-        _exec(
-            env,
-            "watch",
-            target="local/files",
-            params={"root_name": "shared", "action": "start"},
-        )
-    )
+    resp = _run(_exec(env, "watch", target=f"{env.prefix[:-1]}", params={"action": "start"}))
     assert resp["status"] == 501
     assert resp["result"]["data"]["code"] == "unsupported_operation"
-
-
-def test_watch_not_in_manifest(tmp_path):
-    """Manifest MUST NOT advertise watch while the watcher isn't wired
-    (v1.3 L2). The manifest is the authoritative discovery surface;
-    remote peers branch on it to decide whether to invoke the op.
-    """
-    from entity_handlers import LOCAL_FILES_HANDLER_MANIFEST
-    ops = LOCAL_FILES_HANDLER_MANIFEST.data["operations"]
-    assert "watch" not in ops, (
-        "v1.3 §10.1 L2: watch MUST be omitted from the manifest until "
-        "the platform-native watcher is implemented"
-    )
 
 
 # -----------------------------------------------------------------------------
@@ -905,9 +857,8 @@ def test_reverse_write_uses_incoming_chunk_size_for_circuit_breaker(tmp_path):
         # MUST rechunk at non_default (256 KiB), produce the same
         # hash as result.blob_hash, and skip the rewrite.
         file_entity = Entity(
-            type=TYPE_APP_FILE,
+            type=TYPE_BUNDLE_FILE,
             data={
-                "size": len(body),
                 "content": result.blob_hash,
             },
         )
@@ -945,7 +896,7 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
     """
     import unittest.mock as _mock
 
-    from entity_handlers.local_files import reverse as _reverse_mod
+    from entity_handlers.host_filesystem import reverse as _reverse_mod
 
     # Lower threshold so a tiny payload is "large enough" to stream.
     monkeypatch.setattr(_reverse_mod, "_STREAMING_THRESHOLD", 1024)
@@ -963,17 +914,16 @@ def test_streaming_reverse_write_above_threshold(tmp_path, monkeypatch):
         stream_calls = []
         real_stream_write = _reverse_mod.atomic_write_file_stream
 
-        def _spy(fs_path, blocks):
+        def _spy(fs_path, blocks, **kw):
             stream_calls.append(fs_path)
-            return real_stream_write(fs_path, blocks)
+            return real_stream_write(fs_path, blocks, **kw)
 
         with _mock.patch.object(
             _reverse_mod, "atomic_write_file_stream", side_effect=_spy
         ):
             file_entity = Entity(
-                type=TYPE_APP_FILE,
+                type=TYPE_BUNDLE_FILE,
                 data={
-                    "size": len(body),
                     "content": result.blob_hash,
                 },
             )
@@ -1022,7 +972,7 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
         #    rechunk path MUST NOT fire.
         import unittest.mock as _mock
 
-        from entity_handlers.local_files import reverse as _reverse_mod
+        from entity_handlers.host_filesystem import reverse as _reverse_mod
 
         # The recompute chunks through `recompute_blob` at the blob's own
         # `chunking` and `chunk_size` (LOCAL-FILES 1.6 §5.5).
@@ -1035,9 +985,8 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
 
         with _mock.patch.object(_reverse_mod, "recompute_blob", side_effect=_spy_build):
             file_entity = Entity(
-                type=TYPE_APP_FILE,
+                type=TYPE_BUNDLE_FILE,
                 data={
-                    "size": len(body),
                     "content": blob_hash,
                 },
             )
@@ -1088,9 +1037,8 @@ def test_reverse_write_rejects_path_traversal(tmp_path):
         escape_target = f"{env.prefix}../outside-root.txt"
 
         file_entity = Entity(
-            type=TYPE_APP_FILE,
+            type=TYPE_BUNDLE_FILE,
             data={
-                "size": len(body),
                 "content": result.blob_hash,
             },
         )
@@ -1118,20 +1066,21 @@ def test_reverse_write_rejects_path_traversal(tmp_path):
 
 
 def test_reverse_delete_uses_resolver(tmp_path):
-    """v1.3 §8.3 reverse-delete coverage MUST: reverse-delete also
-    goes through resolve_fs_path (Python is clean — line 334 in
-    reverse.py).
+    """v1.3 §8.3 reverse-delete coverage MUST: reverse-delete goes through a
+    containment resolver before it touches the disk.
 
-    Verifies via source inspection that the function calls
-    resolve_fs_path before any os.remove. This is a static guard so a
-    future refactor that bypasses the resolver fails CI.
+    Verifies via source inspection. A static guard so a future refactor that
+    bypasses the resolver fails CI. Since links are bundle entries (FILES
+    A14-1) the resolver is ``resolve_no_follow``: the parent-traversal defense
+    stands, and the leaf is never followed — a link is deleted as a link
+    (``test_host_filesystem_links_and_directories``).
     """
     import inspect
 
-    from entity_handlers.local_files import reverse as _reverse_mod
+    from entity_handlers.host_filesystem import reverse as _reverse_mod
 
     src = inspect.getsource(_reverse_mod._reverse_delete)
-    assert "resolve_fs_path" in src, (
+    assert "resolve_fs_path" in src or "resolve_no_follow" in src, (
         "v1.3 §8.3 reverse-delete MUST go through resolve_fs_path; "
         "bare path-join bypasses both parent-traversal and leaf-symlink "
         "defenses (Go's L5 audit found this in their impl)"
@@ -1162,9 +1111,8 @@ def test_reverse_write_projects_tree_to_disk(tmp_path):
         # tree under the mapped prefix (not via the handler — this
         # models an external sync delivery, not a local write).
         file_entity = Entity(
-            type=TYPE_APP_FILE,
+            type=TYPE_BUNDLE_FILE,
             data={
-                "size": len(body),
                 "content": result.blob_hash,
             },
         )
@@ -1211,7 +1159,7 @@ def test_reverse_write_projects_tree_to_disk(tmp_path):
 def test_sibling_root_with_shared_prefix_is_not_contained(tmp_path):
     """The go shape, on py's filesystem-side comparison: a sibling directory
     whose name merely *starts with* the root's name is outside it."""
-    from entity_handlers.local_files.config import RootMapping, resolve_fs_path
+    from entity_handlers.host_filesystem.config import RootMapping, resolve_fs_path
 
     root_dir = tmp_path / "peerroot"
     sibling = tmp_path / "peerroot-backup"
@@ -1220,41 +1168,41 @@ def test_sibling_root_with_shared_prefix_is_not_contained(tmp_path):
     (sibling / "secret.txt").write_text("not yours")
 
     root = RootMapping(
-        name="r", prefix="local/files/r/", filesystem_root=str(root_dir),
+        name="r", prefix="host/filesystem/r/", filesystem_root=str(root_dir),
     )
     # `..` back out and into the sibling — the resolved path is
     # `<tmp>/peerroot-backup/secret.txt`, which shares every byte of
     # `<tmp>/peerroot` as a raw string prefix.
     with pytest.raises(PermissionError):
-        resolve_fs_path(root, "local/files/r/../peerroot-backup/secret.txt")
+        resolve_fs_path(root, "host/filesystem/r/../peerroot-backup/secret.txt")
 
 
 def test_root_itself_is_contained(tmp_path):
     """The other half of the boundary: equality still counts as inside. A
     boundary check written as `startswith(root + sep)` alone would reject the
     root — over-strict is a defect too, just a quieter one."""
-    from entity_handlers.local_files.config import RootMapping, resolve_fs_path
+    from entity_handlers.host_filesystem.config import RootMapping, resolve_fs_path
 
     root_dir = tmp_path / "peerroot"
     root_dir.mkdir()
     (root_dir / "ok.txt").write_text("mine")
     root = RootMapping(
-        name="r", prefix="local/files/r/", filesystem_root=str(root_dir),
+        name="r", prefix="host/filesystem/r/", filesystem_root=str(root_dir),
     )
-    fs_path, rel = resolve_fs_path(root, "local/files/r/ok.txt")
+    fs_path, rel = resolve_fs_path(root, "host/filesystem/r/ok.txt")
     assert fs_path == str(root_dir / "ok.txt")
     assert rel == "ok.txt"
 
 
 def test_tree_prefix_match_respects_the_component_boundary():
     """The same rule on the *tree* side, which is where a mis-route rather than
-    an escape would happen: `local/files/shared/` must not claim a path under
-    `local/files/shared-evil/`."""
-    from entity_handlers.local_files.config import RootMapping, find_root_mapping
+    an escape would happen: `host/filesystem/shared/` must not claim a path under
+    `host/filesystem/shared-evil/`."""
+    from entity_handlers.host_filesystem.config import RootMapping, find_root_mapping
 
     shared = RootMapping(
-        name="shared", prefix="local/files/shared/", filesystem_root="/srv/shared",
+        name="shared", prefix="host/filesystem/shared/", filesystem_root="/srv/shared",
     )
     roots = {"shared": shared}
-    assert find_root_mapping(roots, "local/files/shared/a.txt") is shared
-    assert find_root_mapping(roots, "local/files/shared-evil/a.txt") is None
+    assert find_root_mapping(roots, "host/filesystem/shared/a.txt") is shared
+    assert find_root_mapping(roots, "host/filesystem/shared-evil/a.txt") is None

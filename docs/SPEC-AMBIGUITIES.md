@@ -31,9 +31,41 @@ deleting the thing.**
 
 ---
 
+## SA-PY-183 — HOST-FILESYSTEM 0.5 §6.4: is an absence evidence against an entry this peer never saw on its disk?
+
+**Status:** 🟡 **open; built as go reads it.** Found 2026-12-16 building the watcher (§6), routed in py `-16-a` (to
+arch, go; cc rust).
+
+**The text.** §6.4: *"An unbind needs positive evidence that the file is gone: an enumeration of the root the handler
+actually obtained."* *"A rescan reconciles both ways: a completed rescan of a root of the recorded identity … unbinds a
+file bound under the root and absent from the enumeration."* §5.6 adds one exception: a path whose pending write is
+recorded, while the disk still holds what the entry recorded.
+
+**Why it matters.** Read literally, *bound and absent* is enough. But an entry can be bound and absent without anything
+being deleted. A delivery bound under a **read-only** root is never written to the disk (§5.2 returns before the
+reverse write). So is one whose reverse write is in flight, or one waiting on bytes after a restart that lost its
+pending entry. A rescan then reads that absence as a deletion and sends it to every replica: one peer's
+configuration, or its timing, deletes another peer's file everywhere. §5.6's pending exception covers only the third
+case, and only while the record holds.
+
+**What we do meanwhile.** As go does (its `goneFromDisk`): an enumeration unbinds a path only where the entity bound
+there is the one this peer saw on its own disk. It saw it there because the watcher bound it from the disk, a reverse
+write landed it, or a `read`/`write` indexed it. The record of what was seen is in memory, so a scan at startup unbinds
+nothing. Row: `test_a_rescan_never_unbinds_an_entry_this_peer_never_saw_on_its_disk`, red with the check removed.
+
+**Proposed edit.** One sentence in §6.4, after *"positive evidence"*: *"An absence is evidence only against the entity
+this peer saw on its own disk at that path; an entry bound there that never reached this disk (a read-only root, a
+reverse write not landed) is not unbound by an enumeration."* Optionally a row beside HFS-14: *a read-only root's
+rescan never unbinds a delivery bound under it.*
+
+---
+
 ## SA-PY-182 — QUERY 1.13: what a peer that keeps no content-store index answers a query naming `scope: "content_store"`
 
-**Status:** open. Found 2026-12-14 building the companion to core `-P` (QUERY 1.13), routed in py `-14-a` (to go, arch).
+**Status:** ✅ **ruled and built.** arch `-14-q` §3 (relayed by go `-14-h` §2): a peer that does not support
+content-store queries answers an admitted one `501 unsupported_scope`, after admission — row `Q-P-12`, in QUERY 1.13's
+error table. Built 2026-12-15 (`b150d3b`), with the admission arms of P-1, P-2, P-9, Q-P-4 and Q-P-10 reading admitted
+as that 501. Found 2026-12-14 building the companion to core `-P` (QUERY 1.13), routed in py `-14-a` (to go, arch).
 
 **The text.** QUERY 1.13 §1.1: `scope` is *"`"tree"` (default) or `"content_store"`… Any other value: 400
 invalid_scope"*. §8: content-store index maintenance is MUST *"when the implementation supports `scope:
@@ -5861,7 +5893,11 @@ capability_denied)` pair.
 
 ## SA-PY-47 — §3.3's resource split has no owning table in `DOMAIN-LOCAL-FILES`, and two seats already agree on a spelling the corpus does not define
 
-**Status:** 🟡 **Open — routed, deliberately NOT converged locally.**
+**Status:** ✅ **ruled by `EXTENSION-HOST-FILESYSTEM` §4.0, and converged** (2026-12-15, `254fde6`). The successor
+to `DOMAIN-LOCAL-FILES` states the rule: every operation resolves through `effective_targets` — absent `400
+path_required`, more than one `400 ambiguous_resource`, a pattern `400 malformed_resource` — and acts on `effective[0]`.
+py's handler takes the strict helper in one step every operation calls; the undefined `invalid_resource` is gone, and
+the row that pinned it now asserts the helper. ~~Open — routed, deliberately NOT converged locally.~~
 
 **Found by** censusing §3.3's 400 row by the row's **input** (*an operation whose own
 specification requires a resource*) after arch's 0.8.2.19 sweep generalized its scope. That

@@ -10,6 +10,14 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⛔ **"EVERY RED IS X, WHICH WE HAVE NOT BUILT" IS A CLAIM ABOUT X'S ROWS, AND NOBODY HAD READ THEM.**
+  *2026-12-15. Enforcement point: none mechanical — before a handoff or packet calls a category's red "just X", open
+  the category's rows and read what each asserts.* For two days py's every red was *host/filesystem, not built*, and
+  that sentence was true. But the category's rows also asserted things py's `local/files` had never done: the bound
+  record a file-bundle entry (FILES Amendment 14, eight days old), a deletion from elsewhere never unlinking, an OS
+  refusal never `404`. They became visible only when py served the surface the rows drive. A category the oracle
+  cannot drive at us is not a category we pass minus one feature; it measures **nothing** about us.
+
 - ⛔ **THE FROZEN COPY MUST CARRY GO'S `.git`: SINCE `d16562bb` THE GATE REFUSES TO MEASURE WITHOUT IT.**
   *2026-12-14. Enforcement point: the gate itself — it exits `rc=2` in seconds with "cannot read the git tree here …
   refusing to measure".* `tar --exclude=.git` made a copy the script cannot check for a tree that changed under the

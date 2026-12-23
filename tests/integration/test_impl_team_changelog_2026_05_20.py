@@ -1009,61 +1009,6 @@ class TestMergeConfigOperation:
         assert r["result"]["data"]["code"] == "invalid_scope"
 
 
-class TestOscillationFullIdentity:
-    """REVISION v3.2 invariant 3 (A.3): oscillation is detected on the
-    full identity `{root, sorted_parents}`, NOT root alone. Same root +
-    different parents is a legitimate cross-link version (CRDT
-    convergence) and MUST NOT be flagged as oscillation."""
-
-    def test_same_root_different_parents_is_not_oscillation(self) -> None:
-        from entity_handlers.revision import (
-            VERSION_ENTRY_TYPE,
-            _detect_oscillation,
-        )
-
-        ctx = _make_handler_context()
-        cs = ctx.emit_pathway.content_store
-        shared_root = b"\x00" + b"\xaa" * 32
-
-        # An existing version with this root and one parent set.
-        existing = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": shared_root, "parents": [b"\x00" + b"\x01" * 32]},
-        )
-        existing_hash = cs.put(existing)
-
-        # Propose a NEW version with same root but DIFFERENT parents.
-        # Pre-v3.2 (root-only compare) would flag this as oscillation;
-        # under v3.2 it MUST be allowed as legitimate cross-link.
-        assert _detect_oscillation(
-            ctx, shared_root, existing_hash,
-            proposed_parents=[b"\x00" + b"\x02" * 32],
-        ) is False
-
-    def test_same_root_same_parents_is_oscillation(self) -> None:
-        from entity_handlers.revision import (
-            VERSION_ENTRY_TYPE,
-            _detect_oscillation,
-        )
-
-        ctx = _make_handler_context()
-        cs = ctx.emit_pathway.content_store
-        shared_root = b"\x00" + b"\xbb" * 32
-        parents = [b"\x00" + b"\x03" * 32, b"\x00" + b"\x04" * 32]
-
-        existing = Entity(
-            type=VERSION_ENTRY_TYPE,
-            data={"root": shared_root, "parents": parents},
-        )
-        existing_hash = cs.put(existing)
-
-        # Full identity match → true oscillation.
-        assert _detect_oscillation(
-            ctx, shared_root, existing_hash,
-            proposed_parents=parents,
-        ) is True
-
-
 class TestInboundConcurrency:
     def test_peer_constructs_inbound_semaphore_lazily(self) -> None:
         """A.2 semaphore is created in the running loop on first use —

@@ -1,14 +1,14 @@
-"""``LF-OWN-STATE`` — L-10 (``DOMAIN-LOCAL-FILES`` v1.6 draft §11c; go
-``-13-b`` §1 item 4, ``-13-e`` G-13e-1).
+"""EXTENSION-HOST-FILESYSTEM §8.4 — the exclusion list: what no root serves —
+and its ready entry, the peer's own state (§8.5; L-10's successor).
 
-The peer's own state — its key material, its store, its configuration, and
-those of any other peer the host runs — is never reached through a root,
-whatever the root contains. A path that resolves to it or beneath it, directly
-or through a link, is refused by every operation as a path outside the root
-is: ``403 path_traversal_rejected``, **in the same words**, so the refusal
-says nothing of where the state lives. A listing omits it. No configuration
-turns it off, and a peer that cannot say where its state is configures no
-root.
+A path that resolves to a listed path or beneath it, directly or through a
+link, is refused by every operation as a path outside the root is: ``403
+path_traversal_rejected``, **in the same words**, so the refusal says nothing
+of where the listed thing is. A listing omits it, and its ``total`` does not
+count it. A name pattern (``.ssh``, ``*.pem``) is matched against every
+component beneath the root; the list matches by name, so a copy under another
+name is not on it. Until the list is declared — even empty — no root is
+configured.
 
 The two traps go met are rows here: a root named through a link (Fedora's
 atomic desktops link ``/home`` to ``/var/home``), and a SQLite store's
@@ -29,30 +29,34 @@ from entity_core.peer.extensions import ExtensionContext
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
-from entity_handlers import LocalFilesExtension
-from entity_handlers.local_files import LOCAL_FILES_HANDLER_PATTERN
+from entity_handlers import HostFilesystemExtension
+from entity_handlers.host_filesystem import HOST_FILESYSTEM_HANDLER_PATTERN
 
-PREFIX = "local/files/home/"
+PREFIX = "host/filesystem/home/"
 
 
-def _ext(state: list[str] | None, root: Path) -> tuple[LocalFilesExtension, Keypair]:
+def _ext(
+    state: list[str] | None, root: Path, entries: list[str] | None = None,
+) -> tuple[HostFilesystemExtension, Keypair]:
     kp = Keypair.generate()
-    ext = LocalFilesExtension()
+    ext = HostFilesystemExtension()
     ext.initialize(ExtensionContext(
         keypair=kp, emit_pathway=EmitPathway(ContentStore(), EntityTree(kp.peer_id)),
     ))
     if state is not None:
         ext.declare_own_state(state)
-    ext.add_root("home", prefix=PREFIX, filesystem_root=str(root))
+    if entries is not None:
+        ext.set_exclusions(entries)
+    ext.add_root("home", filesystem_root=str(root))
     return ext, kp
 
 
-def _do(ext: LocalFilesExtension, kp: Keypair, op: str, rel: str, params: dict | None = None):
+def _do(ext: HostFilesystemExtension, kp: Keypair, op: str, rel: str, params: dict | None = None):
     target = PREFIX + rel
     ctx = HandlerContext(
         local_peer_id=kp.peer_id, remote_peer_id=kp.peer_id, handler_grant={},
         caller_capability={}, origin=DispatchOrigin.PEER, emit_pathway=ext.emit_pathway,
-        handler_pattern=LOCAL_FILES_HANDLER_PATTERN, resource_targets=[target], keypair=kp,
+        handler_pattern=HOST_FILESYSTEM_HANDLER_PATTERN, resource_targets=[target], keypair=kp,
     )
     return asyncio.run(ext.handler()(target, op, params or {}, ctx))
 
@@ -139,11 +143,63 @@ def test_a_root_at_the_state_reaches_nothing(home) -> None:
 def test_a_peer_that_cannot_say_where_its_state_is_configures_no_root(home) -> None:
     """Undeclared: ``add_root`` refuses, and a persisted root is not mounted
     at restart until the state is declared."""
-    with pytest.raises(ValueError, match="L-10"):
+    with pytest.raises(ValueError, match="exclusion list"):
         _ext(None, home)
     ext, kp = _ext([], home)
-    restarted = LocalFilesExtension()
+    restarted = HostFilesystemExtension()
     restarted.initialize(ExtensionContext(keypair=kp, emit_pathway=ext.emit_pathway))
     assert restarted.roots == {}
     restarted.declare_own_state([str(home / ".entity")])
     assert set(restarted.roots) == {"home"}
+
+
+# -----------------------------------------------------------------------------
+# §8.4's name patterns and the operator's paths
+# -----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def secrets_home(home: Path) -> Path:
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_ed25519").write_bytes(b"KEY")
+    (home / "deep" / "er").mkdir(parents=True)
+    (home / "deep" / "er" / "server.pem").write_bytes(b"PEM")
+    (home / "deep" / "er" / "server.pem.txt").write_bytes(b"a copy under another name")
+    return home
+
+
+@pytest.mark.parametrize("rel", [".ssh/id_ed25519", "deep/er/server.pem"])
+@pytest.mark.parametrize("op,params", [("read", {}), ("write", {"bytes": b"x"}), ("delete", {})])
+def test_a_name_pattern_is_refused_at_any_depth(secrets_home, rel, op, params) -> None:
+    ext, kp = _ext([], secrets_home, [".ssh", "*.pem"])
+    resp = _do(ext, kp, op, rel, params)
+    assert _code(resp) == (403, "path_traversal_rejected"), resp
+    assert (secrets_home / rel).exists()
+
+
+def test_a_listing_omits_a_listed_name_and_its_total_does_not_count_it(secrets_home) -> None:
+    ext, kp = _ext([], secrets_home, [".ssh", "*.pem"])
+    top = _do(ext, kp, "list", "")["result"]["data"]
+    assert ".ssh" not in {c["name"] for c in top["children"]}
+    assert top["total"] == len(top["children"])
+    deep = _do(ext, kp, "list", "deep/er/")["result"]["data"]
+    assert {c["name"] for c in deep["children"]} == {"server.pem.txt"}
+    assert deep["total"] == 1
+
+
+def test_the_list_matches_by_name_and_a_sibling_reads(secrets_home) -> None:
+    """A copy under another name is not on the list; and the control."""
+    ext, kp = _ext([], secrets_home, [".ssh", "*.pem"])
+    assert _do(ext, kp, "read", "deep/er/server.pem.txt")["status"] == 200
+    assert _do(ext, kp, "read", "notes.txt")["status"] == 200
+
+
+def test_an_operator_path_is_kept_out_with_everything_beneath_it(secrets_home) -> None:
+    ext, kp = _ext([], secrets_home, [str(secrets_home / "deep")])
+    assert _code(_do(ext, kp, "read", "deep/er/server.pem.txt")) == (403, "path_traversal_rejected")
+    assert "deep" not in {c["name"] for c in _do(ext, kp, "list", "")["result"]["data"]["children"]}
+
+
+def test_an_empty_list_declared_configures_roots(home) -> None:
+    ext, _kp = _ext(None, home, [])
+    assert set(ext.roots) == {"home"}

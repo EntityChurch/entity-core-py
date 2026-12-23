@@ -3478,17 +3478,26 @@ def _compute_ask(
 ) -> tuple[int, int, bool]:
     """What an evaluation asks of a grant entry (COMPUTE 3.42 §5.2 / §5.5):
 
-    ``asked_ops = min(params.budget or ∞, bounds.budget or default)``,
-    ``asked_depth = params.max_depth or default``, and the content-store
-    tier only when the request names ``content_store_access: true``. The
-    expression cannot say it: helpers are reached by hash at run time
-    (§4.8), so a pathless lookup in one is invisible when the entry is chosen.
+    ``asked_ops = min(params.budget or ∞, bounds.budget or default, default)``,
+    ``asked_depth = min(params.max_depth or default, default)``, and the
+    content-store tier only when the request names ``content_store_access:
+    true``. The expression cannot say it: helpers are reached by hash at run
+    time (§4.8), so a pathless lookup in one is invisible when the entry is
+    chosen.
+
+    ⛔ **An ask is read at most at the default** (companion Am. 2, core §5.2,
+    ``C-P-6``). No entry's limit is above it, so an ask above it is one no
+    entry admits, and the selection fell to the first entry that narrows:
+    ``[{eval, max_compute_operations: 10}, {eval}]`` with ``bounds.budget:
+    500000`` ran at 10 operations. Reading it so moves no budget, only which
+    entry is selected.
     """
     ops = bounds_budget if isinstance(bounds_budget, int) and bounds_budget > 0 else DEFAULT_MAX_OPS
     req = _request_knob(params, "budget")
     if req is not None and req < ops:
         ops = req
-    depth = _request_knob(params, "max_depth") or DEFAULT_MAX_DEPTH
+    ops = min(ops, DEFAULT_MAX_OPS)
+    depth = min(_request_knob(params, "max_depth") or DEFAULT_MAX_DEPTH, DEFAULT_MAX_DEPTH)
     asks_cs = isinstance(params, dict) and params.get("content_store_access") is True
     return ops, depth, asks_cs
 

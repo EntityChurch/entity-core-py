@@ -372,42 +372,30 @@ class TestThePatternArm:
         )
 
 
-class TestLocalFilesIsNotInTheSetAndThisIsWhy:
-    """SA-PY-47 — the one resource-requiring surface the census reached and
-    deliberately did not converge.
+class TestHostFilesystemTakesTheStrictHelper:
+    """SA-PY-47, ruled by EXTENSION-HOST-FILESYSTEM §4.0.
 
-    `DOMAIN-LOCAL-FILES` v1.2 requires a resource at all four operations
-    (`tree_path = ctx.resource.targets[0]`, §4.1-§4.4) and defines **no error
-    table**, so under §3.3's escape clause the defaults ought to bind. Both
-    `entity-core-py` and `entity-core-go` emit `400 invalid_resource` instead —
-    a spelling in no §3.3 code set — and neither refuses the more-than-one
-    case.
-
-    **Matching go here is a choice, and it is recorded as one.** Converging
-    unilaterally would refuse where a sibling accepts and manufacture a
-    cross-impl divergence out of a corpus gap. This is two seats not making the
-    surface worse while a ruling is pending — cohort-consistent, not
-    conformant. The row pins today's answer so a later seat "finishing the
-    census" has to change it on purpose.
+    `DOMAIN-LOCAL-FILES` defined no error table, so this surface and go's
+    answered an absent resource `400 invalid_resource`, a spelling in no
+    §3.3 code set, and neither refused the more-than-one case. HOST-FILESYSTEM
+    §4.0 states the rule: every operation resolves through `effective_targets`
+    — absent `path_required`, more than one `ambiguous_resource`, a pattern
+    `malformed_resource`. So the handler takes the strict helper, in one step
+    every operation calls, and the undefined spelling is gone.
     """
 
-    def test_the_absent_arm_still_answers_the_undefined_spelling(self):
+    def test_every_operation_resolves_through_the_strict_helper(self):
         import inspect
 
-        from entity_handlers.local_files import operations
+        from entity_handlers.host_filesystem import get_request, operations
 
         src = inspect.getsource(operations)
-        assert src.count('"invalid_resource"') == 4, (
-            "the local/files resource-absent spelling moved. If SA-PY-47 has "
-            "been ruled, update this row and sweep all four operations "
-            "together; if it has not, a unilateral change here refuses where "
-            "entity-core-go accepts"
+        assert '"invalid_resource"' not in src
+        assert src.count("require_single_resource_target(") == 1, (
+            "one resolution (`_resolve`), called by every operation"
         )
-        assert "require_single_resource_target" not in src, (
-            "local/files was migrated to the strict helper — that is the "
-            "SA-PY-47 convergence, and it is only correct once the ruling "
-            "says a domain spec with no error table inherits §3.3's defaults"
-        )
+        assert "resource_target(ctx)" not in src.replace("require_single_resource_target", "OK")
+        assert "_resolve(ext, ctx" in inspect.getsource(get_request)
 
 
 class TestTheClassClosesAtOneSite:

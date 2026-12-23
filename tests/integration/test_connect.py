@@ -519,7 +519,7 @@ async def test_malformed_request_path_rejected_400_not_dropped(server_peer: Peer
     client_keypair = Keypair.generate()
     conn = await Connection.connect("127.0.0.1", 19000, client_keypair, accept_identity=accept_any_peer)
     try:
-        for bad_uri in ("../secret", "*/local/files/x"):
+        for bad_uri in ("../secret", "*/host/filesystem/x"):
             response = await asyncio.wait_for(
                 conn.execute(uri=bad_uri, operation="get"), timeout=2.0,
             )

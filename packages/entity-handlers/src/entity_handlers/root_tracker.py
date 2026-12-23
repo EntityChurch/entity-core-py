@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from entity_core.peer.extensions import Extension, ExtensionContext
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext
 from entity_core.storage.own_code import own_code_pathway, real_pathway
+from entity_core.storage.summary_set import summary_change, summary_excludes
 from entity_core.storage.trie import (
     IncompleteWalk,
     build_trie,
@@ -239,10 +240,10 @@ def _initial_build_for_prefix(
     abs_prefix = _absolute_prefix(config.prefix, local_peer_id)
     bindings: list[tuple[str, bytes]] = []
     for uri in emit.entity_tree.list_prefix(abs_prefix):
-        if _is_root_binding_path(uri, local_peer_id):
-            continue
         h = emit.entity_tree.get(uri)
-        if h is None:
+        # The same set the incremental road leaves out, by path (TREE
+        # tracked-root set §2): a rebuild gives the root kept write by write.
+        if h is None or summary_excludes(uri, h, emit.content_store):
             continue
         bindings.append((uri[len(abs_prefix):], h))
     bindings.sort(key=lambda b: b[0])
@@ -278,14 +279,16 @@ def _apply_change_to_root(
         _initial_build_for_prefix(emit, config, local_peer_id)
         return
 
+    action = summary_change(
+        event.uri, event.kind == ChangeKind.DELETED, event.hash, event.previous_hash, cs,
+    )
     try:
-        if event.kind == ChangeKind.DELETED:
+        if action == "remove":
             new_root = trie_remove(current, relative, cs)
-        else:
-            # CREATED or UPDATED: event.hash is non-None
-            if event.hash is None:
-                return
+        elif action == "put" and event.hash is not None:
             new_root = trie_put(current, relative, event.hash, cs)
+        else:
+            return
     except IncompleteWalk as walk:
         # §3.8 R1: a node of the tracked trie no longer resolves. The
         # incremental update used to rebuild over an EMPTY subtree there and
@@ -385,8 +388,9 @@ class _RootUpdater:
     """Hook on every change. For each tracked prefix that contains the
     changed path, rebuild and re-emit the root binding.
 
-    Self-guards by skipping events at `system/tree/root/*` to prevent
-    recursion when the root hash itself is written.
+    Leaves out the tracked-root set (:mod:`entity_core.storage.summary_set`),
+    which includes `system/tree/root` and under in every namespace, so the
+    root hash itself being written never recurses.
     """
 
     def __init__(self, extension: RootTrackerExtension) -> None:
@@ -425,11 +429,12 @@ class _RootUpdater:
                     )
             return
 
-        # Skip config-path events; the config watcher handles those (it
-        # rebuilds explicitly). Rebuilding here would double-process.
-        config_prefix_abs = f"/{ext._local_peer_id}/{TRACKING_CONFIG_PREFIX}"
-        if event.uri.startswith(config_prefix_abs):
-            return
+        # ⛔ A tracking-config write is summarized like any other binding,
+        # after the tracked set reloads (TREE tracked-root set §2). The
+        # config watcher is registered first, so it has reloaded (and, for a
+        # new config, rebuilt) by now. It was skipped here, so a config write
+        # under another tracked prefix never reached that prefix's root,
+        # which a full build then disagreed with.
 
         # Once per storage path: two configs spelling one prefix two ways
         # maintain one root.

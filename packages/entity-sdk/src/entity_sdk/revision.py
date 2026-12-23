@@ -28,7 +28,7 @@ concern                 §4 (the SDK doc)              `EXTENSION-REVISION` (nor
 ======================  ============================  ==============================
 ``log`` paging          ``count`` / ``cursor``        ``limit`` / ``since``
 ``config`` excludes     ``exclude_patterns``          ``exclude`` (§2.4)
-``merge`` result        ``status: uint`` 200/409      ``status: string``, nine values
+``merge`` result        ``status: uint`` 200/409      ``status: string``, ten values
 ``status`` result       ``{head}`` alone              ``+ conflicts, pending, remotes``
 branch / tag storage    ``system/revision/branches/`` ``system/revision/{H}/branches/``
 ======================  ============================  ==============================
@@ -138,7 +138,7 @@ _MERGE_CONFIG_PARAMS = "system/revision/merge-config-params"
 _CONFIG_TYPE = "system/revision/config"
 _MERGE_CONFIG_TYPE = "system/revision/merge-config"
 
-#: §4.5 `merge-result.status` — the nine values the field can take. A string,
+#: §4.5 `merge-result.status` — the ten values the field can take (3.19). A string,
 #: never the 200/409 uint `SDK-EXTENSION-OPERATIONS` §4 shows (SA-PY-5).
 MERGE_STATUSES = (
     "already_in_sync",
@@ -149,7 +149,8 @@ MERGE_STATUSES = (
     "would_merge",
     "would_conflict",
     "converged_identical",
-    "oscillation_detected",
+    "stale_local_head_retry",
+    "remote_empty",
 )
 
 #: Statuses that mean "the merge completed and left nothing to resolve."
@@ -1207,7 +1208,6 @@ class RevisionClient:
         exclude_types: list[str] | None = None,
         auto_version: bool | None = None,
         merge_order: str | None = None,
-        oscillation_depth: int | None = None,
         expected_hash: bytes | None = None,
         **absorbed: Any,
     ) -> dict[str, Any]:
@@ -1256,8 +1256,6 @@ class RevisionClient:
             config["auto_version"] = auto_version
         if merge_order is not None:
             config["merge_order"] = merge_order
-        if oscillation_depth is not None:
-            config["oscillation_depth"] = oscillation_depth
 
         data: dict[str, Any] = {
             "name": name,

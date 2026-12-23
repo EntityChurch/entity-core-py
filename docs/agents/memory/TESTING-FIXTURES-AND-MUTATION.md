@@ -10,6 +10,14 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
 
 ---
 
+- ⛔ **A DESTRUCTIVE BRANCH NO ROW DRIVES IS A BRANCH NOBODY KNOWS.**
+  *2026-12-15. Enforcement point: `tests/unit/test_host_filesystem_disk_state.py` (red with the unlink restored).*
+  py's reverse delete unlinked whatever file sat at a path a remote tree delete named, for every version of
+  `local/files`. No row ever drove a tree delete through to the disk; the one reverse-delete test read the function's
+  source for its path resolver. HOST-FILESYSTEM §5.4 forbids exactly that (*a deletion from elsewhere never unlinks*),
+  and it went unnoticed because nothing exercised it. Before trusting a handler's destructive road, find the row that
+  drives it end to end; if there is none, that is the first row to write.
+
 - ⚠ **A MUTATION APPLIED IN THE SAME SECOND AS THE RESTORE BEFORE IT CAN RUN THE OLD BYTECODE AND READ GREEN. RE-RUN
   A GREEN MUTATION BEFORE CONCLUDING THE ROW HAS NO TEETH.**
   *2026-12-13 (b). Enforcement point: none mechanical; the candidate is a mutation helper that touches the file's mtime
@@ -47,7 +55,12 @@ The mutation discipline and its failure modes, fixtures that cannot discriminate
   the first page the way the gate's scripted remote does (`has_more: false`), and give the input under test a value it
   could wrongly carry. **The same session's rule-record rows compared against a "reference" merge whose own record
   changed the base. That changed both head hashes, so the reference's "local" was the other side.** Read each answer
-  against its own inputs.
+  against its own inputs. **Second shape, 2026-12-16 (the host/filesystem watcher):** §5.4's *"the watcher binds it
+  again"* row passed with `requeue` deleted. The disk edit's own inotify event re-bound the file, so the row never
+  took the reverse delete's road. Isolated by a deaf watcher (its reader removed before the edit), it went red. The
+  same session's evidence guard (`_gone`'s *seen on this disk*) had **no** row at all until its mutation stayed green.
+  ⭐ **Promotion candidate (second shape): mutate each new guard once and see its row go red before citing it.**
+  Enforcement point, not mechanical yet: a mutation table in the commit message, as the watcher's two commits carry.
 
 - ⛔ **A CENSUS THAT FINDS NOTHING PASSES. EVERY CENSUS NEEDS A FLOOR THAT IT STILL SEES THE SITES IT KNOWS.**
   *2026-12-09. Enforcement point: a live-floor row in `test_k_nonce.py`, `test_generic_400_code_is_invalid_request.py`,

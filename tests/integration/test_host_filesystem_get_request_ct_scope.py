@@ -13,7 +13,7 @@ built by hand, so they cannot see two things only the wire shows:
 * **The bind is a real `system/tree:put`** by the remote principal, so the
   reverse write runs with that writer's admission, as it does under go's row.
 
-The grant is narrow on purpose: `local/files` and `system/tree` by name, never
+The grant is narrow on purpose: `host/filesystem` and `system/tree` by name, never
 `handlers: ["*"]`, which the advertisement filter carves out and so would pass
 whatever the manifest says.
 """
@@ -32,14 +32,14 @@ from entity_core.peer.connection import Connection
 from entity_core.protocol.entity import Entity
 from tests.dial import accept_any_peer
 
-PREFIX = "local/files/shared/"
+PREFIX = "host/filesystem/shared/"
 BODY_A = b"CT-SCOPE: the bytes at resource A"
 BODY_B = b"CT-SCOPE: resource B's bytes, which a caller at A is not served"
 
 
 @pytest.fixture
 async def served(tmp_path):
-    from entity_handlers import LocalFilesExtension
+    from entity_handlers import HostFilesystemExtension
 
     peer = (
         PeerBuilder()
@@ -47,7 +47,7 @@ async def served(tmp_path):
         .with_all_handlers()
         .with_default_grants([
             Grant.create(
-                handlers=["local/files"],
+                handlers=["host/filesystem"],
                 resources=[PREFIX, f"{PREFIX}*"],
                 operations=["read", "write", "delete", "get-request"],
             ),
@@ -60,11 +60,11 @@ async def served(tmp_path):
         .debug_mode(True)  # what makes the default grants a connecting peer's
         .build()
     )
-    (ext,) = [e for e in peer._extensions if isinstance(e, LocalFilesExtension)]
+    (ext,) = [e for e in peer._extensions if isinstance(e, HostFilesystemExtension)]
     fs_root = tmp_path / "fs-root"
     fs_root.mkdir()
     ext.declare_own_state([])  # L-10: an in-memory peer keeps nothing on disk
-    ext.add_root("shared", prefix=PREFIX, filesystem_root=str(fs_root))
+    ext.add_root("shared", filesystem_root=str(fs_root))
     await peer.start("127.0.0.1", 0)
     port = peer._server.sockets[0].getsockname()[1]
     conn = await Connection.connect("127.0.0.1", port, Keypair.generate(), accept_identity=accept_any_peer)
@@ -78,13 +78,13 @@ async def served(tmp_path):
 
 async def _lf(peer, conn, operation: str, path: str, type_: str, data: dict):
     return await conn.execute(
-        f"entity://{peer.peer_id}/local/files", operation,
+        f"entity://{peer.peer_id}/host/filesystem", operation,
         {"type": type_, "data": data}, resource={"targets": [path]},
     )
 
 
 async def _write(peer, conn, name: str, body: bytes) -> tuple[bytes, list[bytes]]:
-    r = await _lf(peer, conn, "write", f"{PREFIX}{name}", "local/files/write-request", {"bytes": body})
+    r = await _lf(peer, conn, "write", f"{PREFIX}{name}", "host/filesystem/write-request", {"bytes": body})
     assert int(r.status) == 200, r.result
     h = bytes(r.result["data"]["content"])
     blob = r.envelope_included[h]
@@ -93,7 +93,7 @@ async def _write(peer, conn, name: str, body: bytes) -> tuple[bytes, list[bytes]
 
 async def _serves(peer, conn, name: str, blob: bytes, chunks: list[bytes]) -> tuple[bool, int, str]:
     """go's `servesB`: does a get-request at ``name`` carry any of ``chunks``?"""
-    r = await _lf(peer, conn, "get-request", f"{PREFIX}{name}", "local/files/get-request",
+    r = await _lf(peer, conn, "get-request", f"{PREFIX}{name}", "host/filesystem/get-request",
                   {"blob_hash": blob, "hashes": chunks})
     included = r.envelope_included or {}
     code = (r.result.get("data") or {}).get("code", "") if isinstance(r.result, dict) else ""
@@ -113,7 +113,7 @@ async def test_ct_scope_over_the_wire(served):
     assert await _serves(peer, conn, "a.txt", hb, chunks_b) == (False, 409, "hash_mismatch")
 
     # The caller binds at A a record naming B's blob, carrying none of B.
-    record = Entity(type="app/files/file", data={"content": hb, "size": len(BODY_B)})
+    record = Entity(type="app/file-bundle/file", data={"content": hb})
     put = await conn.execute(
         f"entity://{peer.peer_id}/system/tree", "put",
         {"type": "system/tree/put-request", "data": {"entity": record.to_dict()}},

@@ -39,13 +39,13 @@ from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitPathway
 from entity_core.storage.entity_tree import EntityTree
 from tests.subscription_harness import build_harness, grant
-from tests.unit.test_local_files_content_mode_admits_by_l import (
+from tests.unit.test_host_filesystem_content_mode_admits_by_l import (
     _bind,
     _g,
     _held_blob,
 )
-from tests.unit.test_local_files_handler import _make_env
-from tests.unit.test_local_files_reverse_write_admits_for_the_writer import _settle
+from tests.unit.test_host_filesystem_handler import _make_env
+from tests.unit.test_host_filesystem_reverse_write_admits_for_the_writer import _settle
 
 K = "k_undeclared"
 UNDECLARED = {K: 1}
@@ -162,13 +162,13 @@ class TestCheckCallerPermission:
 
 
 def _content_cap(env, *, constrained: bool) -> dict:
-    from entity_handlers.local_files import LOCAL_FILES_HANDLER_PATTERN
+    from entity_handlers.host_filesystem import HOST_FILESYSTEM_HANDLER_PATTERN
 
     content = _g(["system/content"], ["system/content", "system/content/*"], ["get"])
     if constrained:
         content["constraints"] = dict(UNDECLARED)
     return {"grants": [
-        _g([LOCAL_FILES_HANDLER_PATTERN], [env.prefix, f"{env.prefix}*"], ["*"]),
+        _g([HOST_FILESYSTEM_HANDLER_PATTERN], [env.prefix, f"{env.prefix}*"], ["*"]),
         content,
     ]}
 
@@ -190,14 +190,14 @@ def _content_ctx(env, cap: dict, *, handler_pattern: str, resolver: Any,
 
 
 def _content_write(env, *, constrained: bool, resolver: Any = _nothing_declared) -> dict:
-    from entity_handlers.local_files import LOCAL_FILES_HANDLER_PATTERN
+    from entity_handlers.host_filesystem import HOST_FILESYSTEM_HANDLER_PATTERN
 
     body = b"bound where only the constrained entry reads it\n"
     h, chunks, blob = _held_blob(env, body)
     _bind(env, blob, *chunks)
     target = f"{env.prefix}x.txt"
     ctx = _content_ctx(env, _content_cap(env, constrained=constrained),
-                       handler_pattern=LOCAL_FILES_HANDLER_PATTERN,
+                       handler_pattern=HOST_FILESYSTEM_HANDLER_PATTERN,
                        resolver=resolver, resource_targets=[target])
     return asyncio.run(env.handler_fn(target, "write", {"content": h}, ctx))
 
@@ -223,14 +223,14 @@ class TestLocalFilesContentWrite:
 def _reverse_write(env, *, constrained: bool, resolver: Any = _nothing_declared) -> Path:
     from entity_core.protocol.entity import Entity
     from entity_core.storage.emit import EmitContext
-    from entity_handlers.local_files.types import TYPE_APP_FILE
+    from entity_handlers.host_filesystem.types import TYPE_BUNDLE_FILE
 
     body = b"the writer reads this only through the constrained entry\n"
     h, chunks, blob = _held_blob(env, body)
     _bind(env, blob, *chunks)
     ctx = _content_ctx(env, _content_cap(env, constrained=constrained),
                        handler_pattern="system/tree", resolver=resolver)
-    entity = Entity(type=TYPE_APP_FILE, data={"size": len(body), "content": h})
+    entity = Entity(type=TYPE_BUNDLE_FILE, data={"content": h})
     env.pathway.emit(f"{env.prefix}x.txt", entity, EmitContext.from_handler_context(ctx, "put"))
     return Path(env.fs_root) / "x.txt"
 

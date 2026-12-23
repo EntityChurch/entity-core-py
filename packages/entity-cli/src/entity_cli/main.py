@@ -1094,43 +1094,47 @@ async def cmd_start(args: argparse.Namespace) -> None:
         )
     )
 
-    # Configure local/files root mappings if --files flags provided
+    # Configure host/filesystem root mappings if --files flags provided
     if getattr(args, "files", None):
-        from entity_handlers import LocalFilesExtension
+        from entity_handlers import HostFilesystemExtension
 
-        local_files_ext: LocalFilesExtension | None = None
+        hfs_ext: HostFilesystemExtension | None = None
         for ext in peer._extensions:
-            if isinstance(ext, LocalFilesExtension):
-                local_files_ext = ext
+            if isinstance(ext, HostFilesystemExtension):
+                hfs_ext = ext
                 break
-        if local_files_ext is None:
-            print("WARNING: --files set but no LocalFilesExtension installed; "
-                  "use a builder that calls with_local_files_handler().")
+        if hfs_ext is None:
+            print("WARNING: --files set but no HostFilesystemExtension installed; "
+                  "use a builder that calls with_host_filesystem_handler().")
         else:
-            # L-10: this peer's own state is the entity home — every
-            # identity's key on this host, its logs and configuration. No
-            # root reaches it, whatever the root contains. The store is in
-            # memory here, so there is no database to add.
-            local_files_ext.declare_own_state([str(Path.home() / ".entity")])
+            # §8.4 / §8.5: this peer's own state is the entity home — every
+            # identity's key on this host, its logs and configuration — and
+            # is the exclusion list's ready entry. The store is in memory
+            # here, so there is no database to add. `--files-exclude` adds
+            # the operator's entries.
+            hfs_ext.declare_own_state([str(Path.home() / ".entity")])
+            hfs_ext.set_exclusions(list(getattr(args, "files_exclude", None) or []))
             for spec in args.files:
-                parts = spec.split(":", 2)
-                if len(parts) != 3:
+                # The root's tree prefix is host/filesystem/{name}/ by
+                # construction (HOST-FILESYSTEM §2.5), so the spec names the
+                # root and its directory and nothing else, as go's and rust's.
+                root_name, sep, fs_path = spec.partition(":")
+                if not sep or not root_name or not fs_path:
                     print(f"WARNING: --files spec {spec!r} not in "
-                          "'name:/fs/path:tree/prefix/' form; skipping")
+                          "'name:/fs/path' form; skipping")
                     continue
-                root_name, fs_path, tree_prefix = parts
                 os.makedirs(fs_path, exist_ok=True)
                 try:
-                    local_files_ext.add_root(
+                    hfs_ext.add_root(
                         root_name,
-                        prefix=tree_prefix,
                         filesystem_root=fs_path,
                         publish_descriptors=bool(
                             getattr(args, "publish_descriptors", False)
                         ),
                     )
                     print(
-                        f"Files root '{root_name}': {fs_path} → {tree_prefix}"
+                        f"Files root '{root_name}': {fs_path} → "
+                        f"host/filesystem/{root_name}/"
                     )
                 except ValueError as exc:
                     print(f"WARNING: --files {root_name} skipped: {exc}")
@@ -1973,21 +1977,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     start_parser.add_argument(
         "--files",
-        metavar="NAME:FS_PATH:TREE_PREFIX",
+        metavar="NAME:FS_PATH",
         action="append",
         default=[],
-        help="Configure a local/files root mapping. Repeatable. "
-             "Format: 'name:/fs/path:tree/prefix/'. "
-             "Cross-impl alias for Go peer-manager's --files flag — "
-             "lets validate-peer's local_files category run against a "
-             "Python peer with a writable test root. "
-             "Example: --files 'test:/tmp/files:local/files/test/'",
+        help="Configure a host/filesystem root. Repeatable. "
+             "Format: 'name:/fs/path'; the root is served at "
+             "host/filesystem/{name}/, and its name is one lowercase "
+             "segment. The same form as go's and rust's --files. "
+             "Example: --files 'test:/tmp/files'",
+    )
+    start_parser.add_argument(
+        "--files-exclude",
+        dest="files_exclude",
+        metavar="PATH_OR_NAME",
+        action="append",
+        default=[],
+        help="EXTENSION-HOST-FILESYSTEM §8.4: keep a path (it holds a /) or a "
+             "name pattern ('.ssh', '*.pem') out of every --files root: "
+             "refused as outside the root, never listed. Repeatable. The "
+             "peer's own state (~/.entity) is always on the list. The same "
+             "form as go's -files-exclude.",
     )
     start_parser.add_argument(
         "--publish-descriptors",
         dest="publish_descriptors",
         action="store_true",
-        help="Arm DOMAIN-LOCAL-FILES v1.3 §10.5 V3 on every --files root: a "
+        help="Arm HOST-FILESYSTEM §10.5 V3 on every --files root: a "
              "file read writes system/content/descriptor/{hash} into the "
              "tree. Cross-impl alias for Go peer-manager's "
              "--publish-descriptors. Without it the V3 behavioural check "

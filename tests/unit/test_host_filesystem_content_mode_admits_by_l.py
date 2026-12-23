@@ -8,7 +8,7 @@ can read."* The blob and every chunk it lists now admit only when supplied in
 `system/content`'s frame; otherwise `404 content_not_found` and nothing is
 written. go's row: `local_files.write_content_mode_held_not_admitted`.
 
-Every row in `test_local_files_handler.py` runs with no presented capability
+Every row in `test_host_filesystem_handler.py` runs with no presented capability
 (the peer's own act), which -L does not judge — which is why none of them saw
 this. These run as a principal.
 """
@@ -21,8 +21,8 @@ from pathlib import Path
 from entity_core.handlers.context import HandlerContext
 from entity_core.protocol.entity import Entity
 from entity_handlers.content.chunking import build_blob
-from entity_handlers.local_files import LOCAL_FILES_HANDLER_PATTERN
-from tests.unit.test_local_files_handler import _Env, _make_env
+from entity_handlers.host_filesystem import HOST_FILESYSTEM_HANDLER_PATTERN
+from tests.unit.test_host_filesystem_handler import _Env, _make_env
 
 
 def _g(handlers: list[str], resources: list[str], ops: list[str], exclude=None) -> dict:
@@ -34,7 +34,7 @@ def _g(handlers: list[str], resources: list[str], ops: list[str], exclude=None) 
 
 def _cap(env: _Env, *, content_exclude: list[str] | None = None) -> dict:
     return {"grants": [
-        _g([LOCAL_FILES_HANDLER_PATTERN], [env.prefix, f"{env.prefix}*"], ["*"]),
+        _g([HOST_FILESYSTEM_HANDLER_PATTERN], [env.prefix, f"{env.prefix}*"], ["*"]),
         _g(["system/content"], ["system/content", "system/content/*"], ["get"], content_exclude),
     ]}
 
@@ -48,7 +48,7 @@ def _write(env: _Env, path: str, params: dict, *, cap: dict | None, included=Non
         caller_capability=cap or {},
         caller_capability_granter_peer_id=env.keypair.peer_id,
         emit_pathway=env.pathway,
-        handler_pattern=LOCAL_FILES_HANDLER_PATTERN,
+        handler_pattern=HOST_FILESYSTEM_HANDLER_PATTERN,
         resource_targets=[target],
         keypair=env.keypair,
         included=included,

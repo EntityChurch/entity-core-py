@@ -217,7 +217,7 @@ class TestPeerHandlerRegistration:
         # manifest that declares a grant scope for a handler this peer does
         # not run: it would hold no grant, a broken install (§6.8 item 1; go
         # `-13-e` §2 item 2). The default set runs none of system/inbox,
-        # system/network, local/files and system/signaling, all four of which
+        # system/network, host/filesystem and system/signaling, all four of which
         # declare one, so 25.
         assert len(patterns) == 25
         assert "system" in patterns
@@ -225,7 +225,7 @@ class TestPeerHandlerRegistration:
         assert "system/protocol/connect" in patterns
         assert "system/tree" in patterns
         assert "system/continuation" in patterns
-        for unrun in ("system/inbox", "system/network", "local/files", "system/signaling"):
+        for unrun in ("system/inbox", "system/network", "host/filesystem", "system/signaling"):
             assert unrun not in patterns, unrun
         assert "system/revision" in patterns
         assert "system/subscription" in patterns
@@ -244,7 +244,7 @@ class TestPeerHandlerRegistration:
             .with_signaling_node_handler().build()
         )
         patterns = list_handler_names(peer.entity_tree)
-        for run in ("system/inbox", "system/network", "local/files", "system/signaling"):
+        for run in ("system/inbox", "system/network", "host/filesystem", "system/signaling"):
             assert run in patterns, run
             assert peer._handler_is_installed(run), run
 

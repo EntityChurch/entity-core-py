@@ -318,7 +318,7 @@ class SessionStream:
         answers exactly that, and names the remedy: a direction that ends
         with no `CLOSE` was **truncated**.
         **Measured cost of the refusal**: against go's validator the first
-        chunked `local/files` write produced a 66,285-byte message, the
+        chunked `host/filesystem` write produced a 66,285-byte message, the
         binding raised, the handler task died, and the main session went with
         it — 494 checks failed, ~450 of them cascades reading *"use of closed
         network connection"*.

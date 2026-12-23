@@ -493,7 +493,7 @@ def _authorizing_entry(
             400, "invalid_scope", "scope is \"tree\" or \"content_store\"",
         )
     if not at_a_callers_request(ctx):
-        return _UNCONSTRAINED, None
+        return _supported(_UNCONSTRAINED, scope)
     refusal = caller_authority_refusal(ctx, f"a query {operation}")
     if refusal is not None:
         return _UNCONSTRAINED, refusal
@@ -513,18 +513,37 @@ def _authorizing_entry(
 
     type_filter = expr.get("type_filter")
     asked_types = type_filter or "*"
-    asked_count = (expr.get("limit") or DEFAULT_QUERY_LIMIT) if operation == "find" else 0
+    # Companion Am. 2 (core §5.2, `Q-P-11`): an ask for a narrowing term is
+    # read at most at what its absence reads as. A limit above the ceiling is
+    # one no entry admits, so order would pick the narrowing entry.
+    asked_count = (
+        min(expr.get("limit") or DEFAULT_QUERY_LIMIT, MAX_QUERY_LIMIT) if operation == "find" else 0
+    )
     read = [_read_query_entry(g) for g in passing]
     for e in read:
         if (e is not None and _admits_scope(e, scope)
                 and _admits_types(e, scope, asked_types)
                 and asked_count <= e.max_results):
-            return e, None
+            return _supported(e, scope)
     for e in read:
         if (e is not None and _admits_scope(e, scope)
                 and (type_filter is None or _admits_types(e, scope, asked_types))):
-            return e, None
+            return _supported(e, scope)
     return _UNCONSTRAINED, _refusal_of(passing[0], scope)
+
+
+def _supported(e: _QueryEntry, scope: str) -> tuple[_QueryEntry, dict[str, Any] | None]:
+    """QUERY 1.13 §5.2 (SA-PY-182, ruled; `Q-P-12`): this peer keeps no
+    content-store index, so an ADMITTED content-store query is ``501
+    unsupported_scope`` — after admission, so a refusal still reads as one,
+    and never a ``200`` carrying tree-bound results only, which a caller
+    cannot tell from *"no pathless entity of that type exists"*."""
+    if scope == "content_store":
+        return e, _error(
+            501, "unsupported_scope",
+            "this peer does not support content-store queries (QUERY §3.1)",
+        )
+    return e, None
 
 
 def _type_authorized_by_scope(

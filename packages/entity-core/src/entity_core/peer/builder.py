@@ -530,7 +530,7 @@ class PeerBuilder:
         - ManifestProvider: Emits manifest to system/handlers/{name}
 
         Args:
-            pattern: Path pattern (e.g., "system/*", "local/files/*", "*").
+            pattern: Path pattern (e.g., "system/*", "host/filesystem/*", "*").
             handler: Async function or handler object with __call__.
             priority: Higher = checked first.
             name: Optional human-readable name (auto-detected from NamedHandler).
@@ -1130,26 +1130,22 @@ class PeerBuilder:
             )
         return self
 
-    def with_local_files_handler(self) -> PeerBuilder:
-        """Register the local files handler (DOMAIN-LOCAL-FILES v1.2).
+    def with_host_filesystem_handler(self) -> PeerBuilder:
+        """Register the host filesystem handler (EXTENSION-HOST-FILESYSTEM 0.4).
 
-        Binds ``local_files_handler`` at the prefix ``local/files`` and
-        registers a :class:`LocalFilesExtension` to own root mappings,
-        the recent-write tracker, the reverse-write subscription on the
-        EmitPathway, and type registration for the eight domain types
-        at ``system/type/local/files/*``.
+        Binds ``host_filesystem_handler`` at the prefix ``host/filesystem`` and
+        registers a :class:`HostFilesystemExtension` to own the roots, the
+        recent-write tracker, the reverse-write subscription on the
+        EmitPathway, and the domain types at ``system/type/host/filesystem/*``.
 
-        Configured root mappings are added at runtime via
-        ``peer.extensions[...].add_root(...)`` — the builder method
-        only installs the handler + extension; mapping configuration is
-        a separate, post-build step (or rehydrated from existing
-        ``local/files/root-config`` entities at peer build).
+        Nothing is ambient (§1.2): roots are added after build via
+        ``HostFilesystemExtension.add_root(...)``, or rehydrated from the
+        ``host/filesystem/root-config`` entities at
+        ``system/config/host/filesystem/root/{root}``.
 
-        Priority 101 — above ``system/*`` (100) and below
-        ``system/content`` (102) so the literal-prefix dispatch lands
-        before the generic ``*`` storage fallback. The pattern
-        ``local/files`` is in the ``local/*`` namespace and won't
-        contend with ``system/*`` resolution.
+        Priority 101 — above ``system/*`` (100) and below ``system/content``
+        (102), so the literal-prefix dispatch lands before the ``*`` storage
+        fallback.
 
         Requires the entity-handlers package to be installed.
 
@@ -1157,23 +1153,23 @@ class PeerBuilder:
             Self for method chaining.
         """
         from entity_handlers import (
-            LOCAL_FILES_HANDLER_PATTERN,
-            LocalFilesExtension,
+            HOST_FILESYSTEM_HANDLER_PATTERN,
+            HostFilesystemExtension,
         )
 
         patterns = {h.pattern for h in self._state.handlers}
-        if LOCAL_FILES_HANDLER_PATTERN not in patterns:
-            ext = LocalFilesExtension()
+        if HOST_FILESYSTEM_HANDLER_PATTERN not in patterns:
+            ext = HostFilesystemExtension()
             self._state.handlers.append(
                 _HandlerConfig(
-                    pattern=LOCAL_FILES_HANDLER_PATTERN,
+                    pattern=HOST_FILESYSTEM_HANDLER_PATTERN,
                     handler=ext.handler(),
                     priority=101,
-                    name="local-files",
+                    name="host-filesystem",
                 )
             )
             extension_types = {type(e.extension) for e in self._state.extensions}
-            if LocalFilesExtension not in extension_types:
+            if HostFilesystemExtension not in extension_types:
                 self._state.extensions.append(_ExtensionConfig(ext))
         return self
 
@@ -1999,7 +1995,7 @@ class PeerBuilder:
             .with_type_handler()
             .with_content_handler()
             .with_substitute_handler()
-            .with_local_files_handler()
+            .with_host_filesystem_handler()
             .with_registry_handler()
             .with_discovery_handler()
             .with_relay_handler()

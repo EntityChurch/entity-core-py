@@ -444,7 +444,7 @@ class TestMerge:
         """SA-PY-5's most dangerous row, proved against the engine.
 
         §4 types `MergeResult.status` as a uint — *200 clean, 409 conflicts*.
-        The extension types it as a string with nine values. So
+        The extension types it as a string with ten values. So
         ``if result.status == 409: resolve_conflicts()`` never fires, and a
         merge that left unresolved conflicts in the tree reads as clean. There
         is no exception, no bad field, nothing to debug — just a branch that

@@ -328,7 +328,7 @@ class TestLocalFilesAdmit:
     store.get(h)`` — any held blob into a file, for no principal."""
 
     def _world(self):
-        from entity_handlers.local_files.operations import _admit_by_hash
+        from entity_handlers.host_filesystem.operations import _admit_by_hash
 
         emit = EmitPathway(ContentStore(), EntityTree("test-peer"))
         ent = Entity(type="test/blob", data={"held": "for someone else"})

@@ -59,6 +59,7 @@ DEFINED = {
     "file_not_found": "DOMAIN-LOCAL-FILES Appendix A `read`",
     "directory_not_found": "DOMAIN-LOCAL-FILES Appendix A `list`",
     "content_not_found": "DOMAIN-LOCAL-FILES Appendix A `write`",
+    "watcher_not_found": "EXTENSION-HOST-FILESYSTEM Appendix A `watch` (§4.5 `stop`)",
     "tree_not_found": "EXTENSION-TREE Appendix A",
     "snapshot_not_found":
         "EXTENSION-TREE Appendix A `diff` / `merge`; REVISION `fetch-entities` "
@@ -257,8 +258,11 @@ class TestThe404SlotIsLedgeredAndMonotone:
 class TestTheCensusSeesWhatItClaims:
     """Floors: a scanner that stopped reading would pass every row above."""
 
-    def test_the_local_files_miss_is_seen_at_all_five_sites(self) -> None:
-        assert _census().get("root_mapping_not_found", 0) == 5
+    def test_the_host_filesystem_miss_is_seen_at_its_one_site(self) -> None:
+        """Every operation resolves its root in one step (HOST-FILESYSTEM
+        §4.0, :func:`host_filesystem.operations._resolve`), so the miss is
+        emitted once; it was five copies, one per operation."""
+        assert _census().get("root_mapping_not_found", 0) == 1
 
     def test_each_emission_shape_is_seen(self) -> None:
         sites = collections.defaultdict(set)

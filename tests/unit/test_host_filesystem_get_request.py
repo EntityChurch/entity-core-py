@@ -1,4 +1,4 @@
-"""``local/files:get-request`` serves only what the request's RESOURCE holds.
+"""``host/filesystem:get-request`` serves only what the request's RESOURCE holds.
 
 `EXTENSION-CONTENT` 3.9 §4.4 step 1 states it, in `DOMAIN-LOCAL-FILES` v1.6 DRAFT 4 §3.2 / §3.5's
 shape. go's row `local_files.get_request_serves_only_what_the_resource_references`
@@ -22,16 +22,16 @@ import asyncio
 from pathlib import Path
 
 from entity_core.handlers.context import HandlerContext
-from entity_handlers import LOCAL_FILES_HANDLER_MANIFEST
-from entity_handlers.local_files import (
-    LOCAL_FILES_HANDLER_PATTERN,
-    LOCAL_FILES_TYPE_DEFS,
-    TYPE_APP_FILE,
+from entity_handlers import HOST_FILESYSTEM_HANDLER_MANIFEST
+from entity_handlers.host_filesystem import (
+    HOST_FILESYSTEM_HANDLER_PATTERN,
+    HOST_FILESYSTEM_TYPE_DEFS,
+    TYPE_BUNDLE_FILE,
     TYPE_GET_REQUEST,
 )
-from tests.unit.test_local_files_content_mode_admits_by_l import _cap
-from tests.unit.test_local_files_handler import _Env, _exec, _make_env
-from tests.unit.test_local_files_reverse_write_admits_for_the_writer import _put
+from tests.unit.test_host_filesystem_content_mode_admits_by_l import _cap
+from tests.unit.test_host_filesystem_handler import _Env, _exec, _make_env
+from tests.unit.test_host_filesystem_reverse_write_admits_for_the_writer import _put
 
 BODY_A = b"CT-SCOPE: the bytes at resource A"
 BODY_B = b"CT-SCOPE: resource B's bytes, which a caller at A is not served"
@@ -48,7 +48,7 @@ def _get_request(env: _Env, name: str, blob_hash: bytes, hashes: list[bytes]) ->
         caller_capability=_cap(env),
         caller_capability_granter_peer_id=env.keypair.peer_id,
         emit_pathway=env.pathway,
-        handler_pattern=LOCAL_FILES_HANDLER_PATTERN,
+        handler_pattern=HOST_FILESYSTEM_HANDLER_PATTERN,
         resource_targets=[target],
         keypair=env.keypair,
     )
@@ -120,7 +120,7 @@ def test_ct_scope_still_none_after_the_caller_binds_at_a_a_record_naming_bs_blob
         bound = env.pathway.content_store.get(tree.get(tree.normalize_uri(f"{env.prefix}a.txt")))
         # The probe below runs while the caller's binding is what A names —
         # or it would say nothing about a check that reads the binding.
-        assert bound.type == TYPE_APP_FILE and bytes(bound.data["content"]) == hb
+        assert bound.type == TYPE_BUNDLE_FILE and bytes(bound.data["content"]) == hb
         assert disk_a.read_bytes() == BODY_A
 
     asyncio.run(go())
@@ -185,7 +185,7 @@ def test_a_request_with_no_hashes_is_400_invalid_params(tmp_path):
 
 
 def test_the_manifest_declares_get_request():
-    op = LOCAL_FILES_HANDLER_MANIFEST.data["operations"]["get-request"]
+    op = HOST_FILESYSTEM_HANDLER_MANIFEST.data["operations"]["get-request"]
     assert op == {
         "input_type": TYPE_GET_REQUEST,
         "output_type": "system/content/content-response",
@@ -194,7 +194,7 @@ def test_the_manifest_declares_get_request():
 
 def test_the_input_type_is_installed(tmp_path):
     env = _make_env(tmp_path)
-    (defn,) = [d for d in LOCAL_FILES_TYPE_DEFS if d["name"] == TYPE_GET_REQUEST]
+    (defn,) = [d for d in HOST_FILESYSTEM_TYPE_DEFS if d["name"] == TYPE_GET_REQUEST]
     assert defn["fields"] == {
         "blob_hash": {"type_ref": "system/hash"},
         "hashes": {"array_of": {"type_ref": "system/hash"}},
