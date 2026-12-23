@@ -39,9 +39,11 @@ for added surface or a breaking change, and the patch for fixes.
 ## [Unreleased]
 
 _Protocol: Entity Core Protocol **0.8.4.16** (conformance suite **1.4**), `EXTENSION-NETWORK` **1.25**,
-`EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **3.20**
-and `EXTENSION-HOST-FILESYSTEM` **0.5** (each folding the amendment this peer built ahead of it: *two heads with one
-root go in by one cross-link*, and HOST-FILESYSTEM's Amendment 10). Built ahead of their fold: the `EXTENSION-TREE`
+`EXTENSION-COMPUTE` **3.42**, `EXTENSION-QUERY` **1.13**, `EXTENSION-SUBSTITUTE` **1.6**, `EXTENSION-REVISION` **3.21**
+and `EXTENSION-HOST-FILESYSTEM` **0.5** (3.20 and 0.5 each folding the amendment this peer built ahead of it: *two
+heads with one root go in by one cross-link*, and HOST-FILESYSTEM's Amendment 10; 3.21, FOLLOWING Amendments 11 to 15,
+built here after its fold). Built ahead of their fold: `EXTENSION-REVISION`'s following proposal Amendment 16
+(*`since` names what the caller holds, and a version asked for in `frontier` is served*), the `EXTENSION-TREE`
 draft *a tracked root leaves out one set, on both roads*, and `APP-CONVENTION-FILES` Amendment 14 (*a file is a
 file-bundle entry*, links and empty directories with it). 0.8.4.10 folded the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6), **`-G`** (1 to
 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the authority it
@@ -65,6 +67,32 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 `EXTENSION-TREE` 4.20 and `EXTENSION-CONTENT` 3.10** as folded. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
+
+- **The published `system/revision/fetch-params`, `pull-params` and `merge-params` types are REVISION 3.21's**,
+  so their hashes change. `since` is declared a list of hashes and `fetch-params` gains `frontier`; `pull-params`
+  declares `remote` required, as `pull` already treated it; `merge-params` and `pull-params` gain
+  `keep_both_order_beside`. The operations already read every one of these fields this way.
+- **`since` on `fetch` and `pull` is a list of version hashes** (REVISION 3.21 §4.4.6), on the wire and in the SDK:
+  `RevisionClient.fetch(since=…)` and `.pull(since=…)` take a sequence. A single hash is answered `400
+  invalid_params`. A version is left out when it is a member or an ancestor of one, and a member this peer cannot
+  place is dropped alone. With no `since`, `pull` passes the content versions under its pointer for that remote, not
+  the pointer itself, so a follower whose pointer is a cross-link the remote has since replaced no longer gets the
+  whole history again.
+- **A merge chooses at each path by content, never by version hash** (REVISION 3.21 §4.4.4, *The order at a path*).
+  Under `deterministic`, `low` is the entity with the smaller content hash: it keeps the path under `keep-both`, it is
+  bound at an unresolved conflict and is the conflict's `local`, `target-wins` takes it and `source-wins` takes the
+  other. Each conflict says, per path, which side was the caller's (`caller_side`, `version_local`). These were all
+  decided by which of the two heads had the smaller version hash, so peers that met the same writes in a different
+  order kept different entities.
+- **On a criss-cross the merge base is a virtual base** (§3.3): the maximal common ancestors folded together, taking
+  only what one side changed. `find-ancestor` answers its name, `{root, parents: sorted(M)}`, which is no version
+  this peer holds. It was the member with the smallest hash, which conflicted again on paths both sides had already
+  resolved alike.
+- **A version is placed by the content versions under it** (§3.4): a peer at a cross-link over more content versions
+  is `ahead` of one over fewer, and a follower at the smaller fast-forwards. They read as `diverged`.
+- **`checkout` leaves a live write alone** (§4.4.4 invariant (2)): a path whose live value is not what the committed
+  head binds is neither set nor removed, and the next version records it. It overwrote uncommitted changes. The landed
+  §4.4.12 still says it overwrites them; this peer follows invariant (2), as go does (SA-PY-185).
 
 - **Host files are served at `host/filesystem`, and `local/files` is gone.** A root is a directory the peer's owner
   names, served at `host/filesystem/{root}/`; its name is one lowercase path segment, and its configuration is at
@@ -447,6 +475,18 @@ Amendment 1 (`EXTENSION-QUERY` 1.13, `EXTENSION-COMPUTE` 3.42, `EXTENSION-SUBSTI
 `system/protocol/connect:renew` is unchanged from 0.11.0: it takes empty params and needs no signature.
 
 ### Fixed
+
+- **A version asked for in `fetch`'s `frontier` is served even when it is behind `since`**, and the walk
+  from it still stops at `since`. It was withheld and the page came back empty, so a caller that held a version
+  without its history could get one missing ancestor only by fetching the whole history again.
+- **A delete against an edit left open keeps the edit at the path** (REVISION 3.21 §2.3). Under
+  `three-way-fallthrough` the path's strategy now decides it; left open, the edit is bound and is the conflict's
+  `local`, with no `remote`. About half the time the deletion marker was bound instead and the file vanished. Under
+  `keep-both` the edit holds the path with no copy and no conflict.
+- **A per-call `source-wins` or `target-wins` decides only paths both sides changed.** It overrode every path the two
+  heads bound differently, so a file only this side had changed went back to the other side's older entity.
+- **A merge's binding at a path is one step with its check** (§4.4.4 invariant (2)): a write that lands after the
+  check is not overwritten.
 
 - **`host/filesystem:delete` tells subscribers the file was deleted.** It removed the binding without an event, so a
   follower, a sync or a revision tracker never saw the deletion.

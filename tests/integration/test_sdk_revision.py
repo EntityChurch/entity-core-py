@@ -783,7 +783,7 @@ class TestTransfer:
         await _write(client, "a.txt", "two")
         second = (await rev.commit()).version
 
-        result = await rev.fetch(since=first)
+        result = await rev.fetch(since=[first])
         assert result.versions == [second], "the walk stops at `since`, exclusive"
 
     @pytest.mark.asyncio
@@ -907,7 +907,7 @@ class TestSinceMeansTwoThingsAcrossTwoSections:
         assert second not in page.versions
 
         # And the operation that kept `since` still means the other thing.
-        assert list((await rev.fetch(since=first)).versions) == [second]
+        assert list((await rev.fetch(since=[first])).versions) == [second]
 
 
 # =============================================================================

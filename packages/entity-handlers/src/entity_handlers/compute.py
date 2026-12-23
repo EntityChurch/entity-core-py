@@ -4859,7 +4859,12 @@ async def _handle_uninstall(
     state.dependency_index.remove_subgraph(
         ep.entity_tree.normalize_uri(subgraph_path),
     )
-    ep.entity_tree.remove(subgraph_path)
+    # Through the pathway, as `install` wrote it. ⛔ A bare
+    # `entity_tree.remove`: a subscriber saw the subgraph installed and never
+    # uninstalled. The dependency index is already rid of it, so this
+    # extension's own hook reads nothing into the event.
+    from entity_core.storage.emit import EmitContext
+    ep.delete(subgraph_path, EmitContext(source="handler"))
     ep.armed_records.disarm(
         _SUBGRAPH_ARMED_KIND, ep.entity_tree.normalize_uri(subgraph_path),
     )

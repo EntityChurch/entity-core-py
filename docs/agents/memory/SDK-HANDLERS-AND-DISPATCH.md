@@ -10,17 +10,6 @@
 
 ---
 
-- ⛔ **A WRITE A SUBSCRIBER MUST SEE GOES THROUGH THE EMIT PATHWAY, ON THE EVENT LOOP. OFF EITHER, NOBODY IS TOLD.**
-  *2026-12-16, the host/filesystem watcher. Enforcement point: `test_delete_unbinds_through_the_pathway_so_subscribers_see_it`
-  for the one fixed site; candidate gate, not built: a census of `entity_tree.set(`/`.remove(` in `entity-handlers`
-  with a ledger, as the 404 census keeps one.* Two shapes in one session. **(1)** `host/filesystem:delete` unbound
-  with `entity_tree.remove(...)`, so no follower, sync or revision tracker ever saw a host-file deletion. **(2)**
-  `EmitPathway` schedules subscribers with `asyncio.get_running_loop()` and **silently drops them** when there is
-  none, so an emit from an executor thread binds and tells nobody. The watcher reads and chunks on the executor and
-  writes on the loop for that reason. **Thirteen other handler sites mutate the tree directly, none audited for
-  *should a subscriber see this?*** (`clock.py` ×3, `capability.py`, `registry.py` ×3, `continuation.py`,
-  `discovery.py`, `revision.py` ×2, `compute.py` ×2, on 2026-12-16). Some are surely deliberate. That is the audit owed.
-
 - ⛔ **A HOOK THAT WAKES ON ANY PUT, BESIDE A RECORD KEPT IN THE STORE, WAKES ITSELF.**
   *2026-12-16, HOST-FILESYSTEM §5.6. Enforcement point:
   `test_a_refused_write_is_not_retried_by_bytes_arriving`.* The pending-write hook retried every pending reverse

@@ -1,7 +1,8 @@
 """FOLLOWING R-3: one merge base, and no answer on a guess across a shallow boundary.
 
 > *"**The merge base is one version.** … the member of *M* whose hash is
-> smallest, compared as unsigned bytes. … A merge whose ancestor walk reaches a
+> smallest, compared as unsigned bytes. [REVISION 3.21: on a criss-cross, a
+> virtual base, `test_revision_3_21_rows.py`.] … A merge whose ancestor walk reaches a
 > shallow boundary before *M* is established does not merge."* — §3.3, with
 > §11.3, §12.1 (a boundary that decides), §13.2 (pull deepens), §14.1 and
 > §16.2 (the relationship is a walk too, and a boundary both walks reach hides
@@ -90,15 +91,25 @@ def _common_1(ctx: HandlerContext, *, u_held: bool) -> dict[str, bytes]:
 
 
 class TestTheBase:
-    def test_the_smallest_maximal_common_ancestor_from_either_side(self) -> None:
+    def test_a_criss_cross_has_one_virtual_base_from_either_side(self) -> None:
         """A criss-cross: both X and Y are maximal. The old BFS returned
-        whichever it met first."""
+        whichever it met first; R-3 then took the smaller hash, which 3.21
+        replaced with the virtual base (§3.3): ``{root, parents: sorted(M)}``,
+        here X's and Y's files, each a clean take over R."""
         ctx = _ctx()
+        cs = ctx.emit_pathway.content_store
         r = _v(ctx, [])
         x, y = _v(ctx, [r], tag="X"), _v(ctx, [r], tag="Y")
         a, b = _v(ctx, [x, y], tag="a"), _v(ctx, [x, y], tag="b")
-        assert _merge_base(ctx, a, b) == (min(x, y), None)
-        assert _merge_base(ctx, b, a) == (min(x, y), None)
+        bindings = {}
+        for v in (x, y):
+            bindings.update(collect_all_bindings(cs.get(v).data["root"], "", cs))
+        virtual = Entity(type=VERSION_ENTRY_TYPE, data={
+            "root": build_trie(sorted(bindings.items()), ContentStore()),
+            "parents": sorted_parents([x, y]),
+        }).compute_hash()
+        assert _merge_base(ctx, a, b) == (virtual, None)
+        assert _merge_base(ctx, b, a) == (virtual, None)
 
     def test_rev_shallow_common_1_a_deciding_boundary_is_named(self) -> None:
         ctx = _ctx()
@@ -263,7 +274,7 @@ class TestPullDeepens:
         ctx, fetches = _follower(remote)
         r = await self._pull(ctx)
         assert r["status"] == 200 and r["result"]["data"]["status"] == "merged", r
-        assert fetches[0].get("since") == remote.r0, "the first page had no since to leak"
+        assert fetches[0].get("since") == [remote.r0], "the first page had no since to leak"
         assert len(fetches) == 2 and not fetches[0].get("frontier"), fetches
         assert fetches[1]["frontier"] == [remote.r1], fetches[1]
         assert "since" not in fetches[1] and "depth" not in fetches[1], fetches[1]

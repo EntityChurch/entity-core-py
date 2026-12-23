@@ -12,6 +12,7 @@ the cohort validate-peer run.
 
 from __future__ import annotations
 
+import asyncio
 import unicodedata
 
 import pytest
@@ -21,7 +22,7 @@ from entity_core.handlers.context import HandlerContext
 from entity_core.peer.builder import PeerBuilder
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
-from entity_core.storage.emit import EmitContext
+from entity_core.storage.emit import ChangeKind, EmitContext
 
 BINDING_TYPE = "system/registry/binding"
 REVOCATION_TYPE = "system/registry/revocation"
@@ -96,6 +97,30 @@ def _emit_signed_binding(peer, issuer_kp, name, target, *, kind="peer-issued"):
 # ---------------------------------------------------------------------------
 # Petname backend (§6)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_unbind_tells_subscribers(peer):
+    """`unbind` removes the pointer through the pathway, as `bind` wrote it.
+    ⛔ It was a bare `entity_tree.remove`: a subscriber saw the name bound and
+    never saw it go."""
+    target = Keypair.generate().peer_id
+    await _call(peer, "bind", {"name": "carol", "target_peer_id": target}, uri="system/registry/local-name")
+    seen: list = []
+
+    class _Listen:
+        async def on_change(self, event):
+            if event.uri.endswith("/carol"):
+                seen.append(event.kind)
+
+    peer.emit_pathway.subscribe("*", _Listen())
+    r = await _call(peer, "unbind", {"name": "carol"}, uri="system/registry/local-name")
+    assert r["result"]["data"]["unbound"] is True
+    for _ in range(20):
+        if ChangeKind.DELETED in seen:
+            break
+        await asyncio.sleep(0.01)
+    assert ChangeKind.DELETED in seen
 
 
 @pytest.mark.asyncio

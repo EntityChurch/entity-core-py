@@ -11,15 +11,20 @@ index, on demand.
 |---|---|---|
 | [`ROUTED-CLAIMS-ABOUT-US.md`](ROUTED-CLAIMS-ABOUT-US.md) | A packet, ruling or fold arrived and you are about to act on it. | 32 |
 | [`FILING-AND-ARGUING-UPSTREAM.md`](FILING-AND-ARGUING-UPSTREAM.md) | You are routing a finding out, answering a poll, or holding on a ruling. | 34 |
-| [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 49 |
+| [`SPEC-READING-AND-CENSUS.md`](SPEC-READING-AND-CENSUS.md) | You are implementing a normative rule or walking an error table. | 50 |
 | [`TESTING-FIXTURES-AND-MUTATION.md`](TESTING-FIXTURES-AND-MUTATION.md) | You are writing a test, building a probe, or citing a result. | 117 |
 | [`AUTHORIZATION-AND-CAPABILITIES.md`](AUTHORIZATION-AND-CAPABILITIES.md) | You are touching a grant, a scope matcher or a permission check. | 100 |
 | [`WIRE-ENCODING-AND-ENTITY-FIDELITY.md`](WIRE-ENCODING-AND-ENTITY-FIDELITY.md) | You are touching ECF, hashing, the codec or a wire literal. | 25 |
-| [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 23 |
+| [`SDK-HANDLERS-AND-DISPATCH.md`](SDK-HANDLERS-AND-DISPATCH.md) | You are wrapping a handler operation, or changing the dispatcher. | 22 |
 | [`PEERS-PORTS-AND-THE-VALIDATOR.md`](PEERS-PORTS-AND-THE-VALIDATOR.md) | You are starting a peer or citing a validator number. | 33 |
 | [`BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`](BUILD-TOOLCHAIN-AND-ENVIRONMENT.md) | The build or the tooling is behaving oddly. | 24 |
 
-⚠ **Measured, 2026-12-16 after the host/filesystem watcher and links** (**437** total, +3 — `make test` runs as root, one build; two dispatch (a write a
+⚠ **Measured, 2026-12-17 (b) after FOLLOWING §28.2** (**437** total, ±0 — one validator entry amended: name a frozen
+copy from the copy; the session's other lesson, *a published type that lags the spec while every behavior row passes*,
+is a check instead: `tests/conformance/test_revision_types_match_the_spec.py`, a census with a two-way ledger); after REVISION 3.21 and the direct-tree-write audit (437, ±0 — one spec-reading
+added (read a folded row from the landed table); the dispatch entry *a write a subscriber must see goes through the
+pathway* retired into its check, `tests/unit/test_direct_tree_writes.py`, a census with a two-way ledger; one build
+entry amended with its fourth instance); after the host/filesystem watcher and links (437, +3 — `make test` runs as root, one build; two dispatch (a write a
 subscriber must see goes through the pathway on the loop; a hook that wakes on any put wakes itself); the testing
 entry *a row must show it took the road it names* was amended with its second shape, a promotion candidate); after REVISION 3.19 with FOLLOWING Am. 10, companion Am. 2, the TREE root set and the
 HOST-FILESYSTEM port** (**434** total, +4 — one validator (a category we cannot be driven through measures nothing

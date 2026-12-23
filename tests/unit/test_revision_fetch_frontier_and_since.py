@@ -104,7 +104,7 @@ class TestBehindSinceIsEveryAncestor:
     @pytest.mark.asyncio
     async def test_an_ancestor_of_since_through_another_parent_is_not_returned(self):
         hist = History()
-        page = _page(await hist.fetch(since=hist.s))
+        page = _page(await hist.fetch(since=[hist.s]))
         assert set(page["versions"]) == {hist.h, hist.m, hist.p, hist.q, hist.p2}, (
             "v0 is behind `since` (its ancestor) and was returned through `q`"
         )
@@ -113,7 +113,7 @@ class TestBehindSinceIsEveryAncestor:
     @pytest.mark.asyncio
     async def test_has_more_does_not_count_what_is_behind_since(self):
         hist = History()
-        page = _page(await hist.fetch(since=hist.s, depth=5))
+        page = _page(await hist.fetch(since=[hist.s], depth=5))
         assert len(page["versions"]) == 5 and page["has_more"] is False
 
     @pytest.mark.asyncio
@@ -135,7 +135,7 @@ class TestTheWalkBeginsAtTheFrontier:
     @pytest.mark.asyncio
     async def test_a_frontier_still_stops_at_since(self):
         hist = History()
-        page = _page(await hist.fetch(frontier=[hist.p, hist.q], since=hist.s))
+        page = _page(await hist.fetch(frontier=[hist.p, hist.q], since=[hist.s]))
         assert set(page["versions"]) == {hist.p, hist.q, hist.p2}
 
     @pytest.mark.asyncio
@@ -293,7 +293,7 @@ class TestH15APullStartsFromItsPointer:
             assert r["status"] == 200, r
         fetches = [d for op, d in sent if op == "fetch"]
         assert "since" not in fetches[0], "the first pull holds no pointer"
-        assert fetches[-1].get("since") == hist.h, (
+        assert fetches[-1].get("since") == [hist.h], (
             "the second pull walked the whole history again instead of starting "
             "from the head it last took"
         )
@@ -307,14 +307,14 @@ class TestH15APullStartsFromItsPointer:
         )
         await revision_handler(
             "system/revision", "pull",
-            {"data": {"prefix": "", "remote": REMOTE_PEER, "since": hist.s}}, ctx,
+            {"data": {"prefix": "", "remote": REMOTE_PEER, "since": [hist.s]}}, ctx,
         )
-        assert [d for op, d in sent if op == "fetch"][-1]["since"] == hist.s
+        assert [d for op, d in sent if op == "fetch"][-1]["since"] == [hist.s]
 
     @pytest.mark.asyncio
     async def test_an_unheld_since_walks_as_absent(self):
         hist = History()
-        unheld = _page(await hist.fetch(since=UNHELD))
+        unheld = _page(await hist.fetch(since=[UNHELD]))
         whole = _page(await hist.fetch())
         assert set(unheld["versions"]) == set(whole["versions"]), unheld
         assert unheld["has_more"] is whole["has_more"]
@@ -328,7 +328,7 @@ class TestH15APullStartsFromItsPointer:
         other = hist.emit.content_store.put(Entity(type=VERSION_ENTRY_TYPE, data={
             "root": None, "parents": sorted_parents([hist.v0]), "message": "elsewhere", "timestamp": 99,
         }))
-        page = _page(await hist.fetch(since=other))
+        page = _page(await hist.fetch(since=[other]))
         assert hist.v0 in page["versions"], "v0 was treated as behind a since this history does not hold"
 
 

@@ -553,9 +553,9 @@ class DiscoveryExtension(Extension):
         if st is None or candidate_id not in st.live:
             return
         if self._emit_pathway is not None:
-            self._own.entity_tree.remove(
-                self._candidate_uri(backend, candidate_id)
-            )
+            # ⛔ This was a bare `entity_tree.remove`, which fires no event:
+            # the DELETE this docstring promises never reached a subscriber.
+            self._own.delete(self._candidate_uri(backend, candidate_id), EmitContext.bootstrap())
         st.live.pop(candidate_id, None)
 
     def reap(self, backend: str, *, now: int | None = None) -> list[str]:

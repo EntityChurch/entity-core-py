@@ -501,10 +501,11 @@ class TestTheConflictNamesTheCallersSide:
                 f"caller_side={side!r} must name the merging peer's own entity"
             )
             # R18-7 (3.19 §2.2): the ordered sides' versions, never the
-            # caller's head beside `caller_side`.
-            assert (conflict.data["version_local"], conflict.data["version_remote"]) == (
-                min(mine, theirs), max(mine, theirs),
-            )
+            # caller's head beside `caller_side`. REVISION 3.21: the side is
+            # ordered at the path, by content, so `version_local` is the head
+            # whose entity is `local` there.
+            ordered = (mine, theirs) if side == "local" else (theirs, mine)
+            assert (conflict.data["version_local"], conflict.data["version_remote"]) == ordered
             assert conflict.data[f"version_{side}"] == mine
             sides_seen.add(side)
             tree.remove(tree.normalize_uri(_conflict_path(ph, "x.txt")))

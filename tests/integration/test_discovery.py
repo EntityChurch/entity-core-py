@@ -14,12 +14,15 @@ decision surface + refless bare-hash (§2.1), and the no-silent-admit MUSTs
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.builder import PeerBuilder
 from entity_core.peer.extensions import ExtensionContext
+from entity_core.storage.emit import ChangeKind
 
 from entity_handlers.discovery import (
     CANDIDATE_PREFIX,
@@ -279,6 +282,29 @@ async def test_browse_arrive_and_depart(ext, peer, backend):
     assert tree.get(uri) is not None  # arrival → written
     backend.depart("late")
     assert tree.get(uri) is None  # §3.0.1(1) goodbye → immediate removal
+
+
+async def test_a_departure_tells_subscribers(ext, peer, backend):
+    """§3.0.1(1): the removal fires a DELETE change event to subscribers, as
+    `_remove_candidate` says. ⛔ It was a bare `entity_tree.remove`, which
+    fires none: a watcher of the candidate prefix saw arrivals and never a
+    departure."""
+    await _call(ext, peer, "scan", {"backend": "fake"})
+    backend.arrive(_obs("brief"))
+    seen: list = []
+
+    class _Listen:
+        async def on_change(self, event):
+            if event.uri.endswith("/fake/brief"):
+                seen.append(event.kind)
+
+    peer.emit_pathway.subscribe("*", _Listen())
+    backend.depart("brief")
+    for _ in range(20):
+        if ChangeKind.DELETED in seen:
+            break
+        await asyncio.sleep(0.01)
+    assert ChangeKind.DELETED in seen
 
 
 # ---------------------------------------------------------------------------

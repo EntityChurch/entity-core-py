@@ -25,7 +25,7 @@ from entity_handlers.revision import (
     sorted_parents,
     _compute_prefix_hash,
     _head_path,
-    _normalize_merge_sides,
+    _order_at_path,
     _walk_history,
     _check_relationship,
     _collect_missing_pull_hashes,
@@ -161,27 +161,33 @@ class TestSortedParents:
 # =============================================================================
 
 
-class TestNormalizeMergeSides:
+class TestOrderAtPath:
+    """REVISION 3.21 §4.4.4 *The order at a path*: two entities, never two
+    version hashes, and absence after any entity."""
+
     def test_caller_perspective(self):
-        h1 = b"\x00" + b"\x01" * 32
-        h2 = b"\x00" + b"\x02" * 32
-        local, remote = _normalize_merge_sides(h1, h2, "caller-perspective")
-        assert local == h1
-        assert remote == h2
+        cs = ContentStore()
+        h1 = b"\x00" + b"\x02" * 32
+        h2 = b"\x00" + b"\x01" * 32
+        assert _order_at_path(cs, h1, h2, "caller-perspective") == (h1, h2)
 
     def test_deterministic_already_ordered(self):
+        cs = ContentStore()
         h1 = b"\x00" + b"\x01" * 32
         h2 = b"\x00" + b"\x02" * 32
-        local, remote = _normalize_merge_sides(h1, h2, "deterministic")
-        assert local == h1  # lower hash
-        assert remote == h2
+        assert _order_at_path(cs, h1, h2, "deterministic") == (h1, h2)
 
     def test_deterministic_swaps(self):
+        cs = ContentStore()
         h1 = b"\x00" + b"\x01" * 32
         h2 = b"\x00" + b"\x02" * 32
-        local, remote = _normalize_merge_sides(h2, h1, "deterministic")
-        assert local == h1  # lower hash
-        assert remote == h2
+        assert _order_at_path(cs, h2, h1, "deterministic") == (h1, h2)
+
+    def test_absence_orders_after_any_entity(self):
+        cs = ContentStore()
+        h = b"\x00" + b"\xff" * 32
+        assert _order_at_path(cs, None, h, "deterministic") == (h, None)
+        assert _order_at_path(cs, h, None, "deterministic") == (h, None)
 
 
 # =============================================================================
@@ -1831,12 +1837,14 @@ class TestKeepBoth:
         assert keep_both_found, "Expected a keep-both path for data/shared.txt"
 
     @pytest.mark.asyncio
-    async def test_keep_both_delete_edit_falls_to_conflict(self, handler_context):
+    async def test_keep_both_delete_edit_falls_through_to_the_edit(self, handler_context):
         """R4 / EXTENSION-REVISION v3.1 §2.3 Amendment 4: delete-vs-edit
         is governed by `deletion_resolution`, not the generic `keep-both`
-        strategy. Setting `deletion_resolution: three-way-fallthrough`
-        preserves the conflict-entity outcome operators expected from
-        pre-v3.1 keep-both."""
+        strategy. `three-way-fallthrough` hands it to the path's strategy,
+        and under `keep-both` the edit holds the path, with no copy and no
+        conflict entity (REVISION 3.21 §2.3; FOLLOWING §24.4). This asserted a
+        conflict until 3.21: keep-both meant *lose no content*, and the only
+        content in a delete against an edit is the edit."""
         from entity_core.storage.emit import EmitContext
         cs = handler_context.emit_pathway.content_store
 
@@ -1900,8 +1908,10 @@ class TestKeepBoth:
             handler_context,
         )
         data = result["result"]["data"]
-        assert data["status"] == "merged_with_conflicts"
-        assert "data/shared.txt" in data.get("conflicts", [])
+        assert data["status"] == "merged", data
+        assert not data.get("conflicts")
+        assert tree.get(tree.normalize_uri("data/shared.txt")) == remote_h
+        assert not [u for u in tree.list_prefix(tree.normalize_uri("data/")) if ".keep-both-" in u]
 
     @pytest.mark.asyncio
     async def test_keep_both_hash_prefix_correct(self, handler_context):
@@ -2224,7 +2234,7 @@ class TestCustomMergeHandlerDelegation:
             {"data/shared.txt": base},
             {"data/shared.txt": local},
             {"data/shared.txt": remote},
-            "three-way",
+            None,
         )
         assert conflicts == {}, "handler resolved it; nothing should conflict"
         assert bindings["data/shared.txt"] == merged
@@ -2240,10 +2250,11 @@ class TestCustomMergeHandlerDelegation:
             {"data/shared.txt": base},
             {"data/shared.txt": local},
             {"data/shared.txt": remote},
-            "three-way",
+            None,
         )
         assert "data/shared.txt" in conflicts
-        assert bindings["data/shared.txt"] == local
+        # 3.21: an unresolved conflict binds `low`, the smaller content hash.
+        assert bindings["data/shared.txt"] == min(local, remote)
 
     @pytest.mark.asyncio
     async def test_sentinel_without_companion_path_conflicts(self, handler_context):
@@ -2270,10 +2281,11 @@ class TestCustomMergeHandlerDelegation:
             {"data/shared.txt": base},
             {"data/shared.txt": local},
             {"data/shared.txt": remote},
-            "three-way",
+            None,
         )
         assert "data/shared.txt" in conflicts
-        assert bindings["data/shared.txt"] == local
+        # 3.21: an unresolved conflict binds `low`, the smaller content hash.
+        assert bindings["data/shared.txt"] == min(local, remote)
         assert calls == [], "dispatched with no handler path"
 
 

@@ -135,18 +135,17 @@ def _names(base: dict[str, Any]) -> tuple[str, str]:
 async def _decided(base, mine, theirs, record: list[dict[str, Any]], **params: Any) -> str:
     """Which strategy's answer the `decided` path got, on a peer with no
     config, under a base record with entries ``record``. Under the
-    `deterministic` merge order `target-wins` keeps the head with the smaller
-    version hash and `source-wins` the other, so the answer is read against
-    this merge's own heads: a record changes the base, and with it both
-    heads' hashes."""
+    `deterministic` merge order `target-wins` takes `low`, the entity at the
+    path whose content hash is smaller, and `source-wins` takes `high`
+    (REVISION 3.21 §4.4.4). Until 3.21 it was the head with the smaller
+    version hash."""
     decided, _ = _names(base)
     ctx = _peer()
     base = {**base, ".merge-rule": _rule(record)}
     data, bindings = await _merge(ctx, base, mine, theirs, **params)
     assert decided in bindings, data
-    b = _version(ctx, base, [])
-    m, t = _version(ctx, {**base, **mine}, [b]), _version(ctx, {**base, **theirs}, [b])
-    smaller, larger = (mine, theirs) if m < t else (theirs, mine)
+    lo = mine[decided].compute_hash() < theirs[decided].compute_hash()
+    smaller, larger = (mine, theirs) if lo else (theirs, mine)
     got = ctx.emit_pathway.content_store.get(bindings[decided]).data
     return {smaller[decided].data["a"]: "target-wins", larger[decided].data["a"]: "source-wins"}[got["a"]]
 
@@ -293,8 +292,9 @@ class TestKeepBothOrderBeside:
         """Two entries colliding on `content` at `notes`, each side's head
         declaring its own entry under `.d/{entry_hex}/`. The local side
         declares 300 at `k1` and 100 at `k9`, the remote 200, and the nonce is
-        chosen so the local version sorts second. Returns whether the local
-        entry keeps the path, and whether the hash order alone would give it."""
+        chosen so the local entry sorts second by content hash (REVISION 3.21
+        §4.4.4; it was the local version). Returns whether the local entry
+        keeps the path, and whether the hash order alone would give it."""
         for _ in range(64):
             ctx = _peer()
             cs = ctx.emit_pathway.content_store
@@ -322,12 +322,11 @@ class TestKeepBothOrderBeside:
                 params = {}
             else:
                 params.update(order)
-            b = _version(ctx, base, [])
-            if _version(ctx, {**base, **mine}, [b]) < _version(ctx, {**base, **theirs}, [b]):
-                continue
+            if lh < rh:
+                continue  # 3.21: the content order puts the local entry first
             _, bindings = await _merge(ctx, base, mine, theirs, **params)
             return bindings["notes"] == lh, False
-        raise AssertionError("no nonce put the local version second")
+        raise AssertionError("no nonce put the local entry second")
 
     @pytest.mark.asyncio
     async def test_per_call_the_later_declaration_keeps_the_path(self) -> None:

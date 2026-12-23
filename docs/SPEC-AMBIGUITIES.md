@@ -31,6 +31,90 @@ deleting the thing.**
 
 ---
 
+## SA-PY-186 — REVISION 3.21 §11.2a: `REV-CRISS-CROSS` still asserts the smallest-hash base
+
+**Status:** ✅ **ruled 2026-12-17: taken as proposed** (arch `-17-d` §2; FOLLOWING Am. 16 §28.3). Folds as 3.22 with the
+first Am. 16 part that does. Found 2026-12-17 building 3.21; routed in py `-17-a` (to arch; cc go, rust).
+
+**The text.** §11.2a's `REV-CRISS-CROSS`: *"a DAG with two maximal common ancestors: the same pair of heads merged at
+each implementation gives one version hash; `find-ancestor` returns the smaller hash at both."* §3.3 and §4.4.10, as
+3.21 lands them: on a criss-cross the base is a virtual base, and `find-ancestor` *"is the virtual base's name,
+`{root, parents: sorted(M)}`"*. The fold record (FOLLOWING §27) says *"the smallest-hash row replaced"* for §11.2; the
+§11.2a row was not.
+
+**Why it matters.** A check set built from the row asserts the rule 3.21 retired, and a kernel that builds §3.3 fails
+it. Read alone, the row is the R-3 rule.
+
+**What we do meanwhile.** §3.3. `find-ancestor` answers the virtual base's name
+(`TestRevVirtualBaseOrder`).
+
+**Proposed edit.** *"… `find-ancestor` returns one hash at both, the virtual base's name (§3.3)."*
+
+---
+
+## SA-PY-185 — REVISION 3.21: does `checkout` overwrite an uncommitted change, or leave it as a live write?
+
+**Status:** ✅ **ruled 2026-12-17: taken as proposed** (arch `-17-d` §2; FOLLOWING Am. 16 §28.3: checkout binds
+conditionally and leaves a live write). Our `test_a_write_before_the_checkout_stands` is `REV-CHECKOUT-LEAVES-A-LIVE-WRITE`,
+in go's check set at `6b611094`, passing at py. Found 2026-12-17 building `REV-CHECKOUT-LEAVES-A-LIVE-WRITE`; routed in
+py `-17-a` (to arch; cc go, rust).
+
+**The text.** §4.4.4 invariant (2) lists `checkout` among the head writers, and 3.21 adds: *"The check and the binding
+are one step against every other write to that path: a write that lands after the check is not overwritten."*
+FOLLOWING §25.2: *"`checkout` is in invariant (2)'s list of writers, so its bindings are already conditional under
+3.20 … A checkout that binds unconditionally is a defect against the landed text."* §4.4.12, unchanged: its pseudocode
+binds every differing path unconditionally, and *"**Uncommitted changes.** Checkout applies the target version's trie
+regardless of whether the current state has been committed. If there are uncommitted changes … those changes are
+overwritten. … MUST NOT refuse the checkout."*
+
+**Why it matters.** A conditional bind reads `from`'s trie, so a live value that differs from it is left alone
+whenever it landed: the edit made inside one path's read and write that §25.2 exists for, and equally an uncommitted
+edit made a minute before the checkout. The two texts give opposite live trees for the second, and the rows test
+only the first.
+
+**What we do meanwhile.** As go does (`bindIfLiveHolds`, *"a live write, made before the checkout or inside one path's
+read and write, stands"*): every checkout binding and force-removal is conditional against the committed head's trie.
+Rows: `TestRevCheckoutLeavesALiveWrite` (both cases).
+
+**Proposed edit.** §4.4.12's *Uncommitted changes* paragraph: *"A path whose live value differs from the committed
+head's is a live write and is left as it is (§4.4.4 invariant (2)); the next version records it. The caller commits
+first, or discards the change, to have checkout set that path."* And the pseudocode's two loops as
+`conditional_bind(prefix + path, current_bindings.get(path), …)`.
+
+---
+
+## SA-PY-184 — REVISION 3.21 §4.4.6: a cross-link behind `since` by cover, that a returned version names as a parent
+
+**Status:** ✅ **ruled 2026-12-17: both readings taken** (arch `-17-d` §2; FOLLOWING Am. 16 §28.1 *since excludes by
+ancestry*, §28.2 *a version listed in `frontier` is served even behind `since`*). Both built at py (`537f625`;
+`tests/unit/test_revision_am16_rows.py`). Found 2026-12-17 building `since` as a list; routed in py `-17-a` (to
+arch; cc go, rust). **rust reached it independently the same day** (rust `-17-a` R-17a-1, the same case and the same
+recommendation), so all three kernels read `since` by ancestry.
+
+**The text.** §4.4.6: *"**Behind `since`** is every version at or behind some member (§3.4): a version is placed by the
+content versions under it, never by its parents alone. The returned set is the versions reachable from the walk's start
+and behind no member."* And `frontier`: *"The walk begins AT each listed version … and still stops at `since`."*
+§4.4.8: *"`pull` repeats `fetch` with `frontier` set to the parents named by received versions that are neither
+received nor in the local history"*, carrying the caller's `since` on every page.
+
+**Why it matters.** A cross-link `X` can be behind a member by cover (every content version under it is an ancestor of
+the member) while `X` itself is no ancestor of the member, and so not in the follower's history: `X` = {`A`, `B`}, the
+follower holding `C`, a merge of `A` and `B` with another root. A version `Y` on top of `X` is not behind anything and
+is returned. Its parent `X` is then neither received nor held, so the next page's `frontier` names it, and that page,
+still under the same `since`, drops it again. The follower never receives a version its received history declares. Only
+a deepen (no `since`) serves it, and only once a merge meets it as a boundary.
+
+**What we do meanwhile.** As go does (`behindSince`): behind `since` is each member and every ancestor of one, so a
+cross-link is served unless it is such an ancestor. A `pull` passes content versions (§4.4.8), which an ancestry walk
+places exactly, so `REV-SINCE-IS-UNDER` holds (`TestRevSinceIsUnder`). The cost is at most the cross-links themselves.
+
+**Proposed edit.** §4.4.6 *The walk*: *"A version is behind `since` when it is a member or an ancestor of one; a
+cross-link is placed by the content versions under it (§3.4) only at the relationship. A `pull` names content versions
+(§4.4.8), which this places exactly."* Or, keeping the cover reading: *"…and a `frontier` version is served even when it
+is behind `since`."*
+
+---
+
 ## SA-PY-183 — HOST-FILESYSTEM 0.5 §6.4: is an absence evidence against an entry this peer never saw on its disk?
 
 **Status:** 🟡 **open; built as go reads it.** Found 2026-12-16 building the watcher (§6), routed in py `-16-a` (to

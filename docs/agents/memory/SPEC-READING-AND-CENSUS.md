@@ -10,6 +10,14 @@ How a spec sentence turns into a defect: rows with two inputs, codes with no cen
 
 ---
 
+- ⛔ **READ A FOLDED ROW FROM THE LANDED TABLE, NEVER FROM ITS AMENDMENT: THE FOLD CAN WIDEN IT.**
+  *2026-12-17, REVISION 3.21. Enforcement point: none mechanical; the rows file names the landed row it builds.*
+  Two of 3.21's §11.2a rows say more than the amendment that proposed them: `REV-APPLY-CONDITION-IS-ATOMIC` adds
+  *"the next auto-version holds it"*, and `REV-PULL-SINCE-POINTER` became two writers who each pull the other. py's
+  first build missed both, and go's did too (go `-17-b` §3, three rows). The fold can also leave a row behind:
+  `REV-CRISS-CROSS` still asserts the smallest-hash base 3.21 retired (SA-PY-186). **Build from the landed table, then
+  diff each row against its amendment, in both directions.**
+
 - ⛔ **A RULE STATED FOR "BOTH DIRECTIONS" IS TWO BUILDS, ONE AT EACH END. PY BUILT §4.0'S DRAIN WHERE IT ACCEPTS A
   SESSION AND NOT WHERE IT DIALS ONE, AND THE DIALED END'S TEARDOWN CUT WHAT IT HAD ADMITTED.**
   *2026-12-13 (b). Enforcement point: `tests/integration/test_network_close_at_the_dialing_end_net_close_1.py`.*

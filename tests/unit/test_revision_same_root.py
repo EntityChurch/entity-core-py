@@ -226,9 +226,12 @@ class TestTheAnswer:
         _set_head(pa, x_all)
         before = len(h.cs)
 
-        # A cross-link of two of the three is not an ancestor of x_all.
+        # A cross-link of two of the three is not an ancestor of x_all, and
+        # under 3.21 §3.4 it is behind it: every content version under it is
+        # under x_all, so local is `ahead` (it was `diverged`, and went in by
+        # §21.3 to the same head).
         answer = await _merge(pa, h.cross_link(v["a"], v["b0"]))
-        assert (answer["status"], answer["version"]) == ("converged_identical", x_all)
+        assert (answer["status"], answer["version"]) == ("already_ahead", x_all)
         assert _head(pa) == x_all
         assert len(h.cs) == before + 1  # only the remote's own cross-link
 

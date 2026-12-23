@@ -2939,6 +2939,7 @@ def type_system_revision_merge_params() -> Entity:
                 # H-8 item 2 (KEPT §3d.3): per call, like H-7's, never written.
                 "keep_both_fields": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
                 "keep_both_order": {"type_ref": "primitive/string", "optional": True},
+                "keep_both_order_beside": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )
@@ -3001,7 +3002,12 @@ def type_system_revision_fetch_params() -> Entity:
                 # to pull from; `fetch` itself ignores it (the remote is
                 # implicit in the EXECUTE target URI for plain fetch).
                 "remote": {"type_ref": "primitive/string", "optional": True},
-                "since": {"type_ref": "system/hash", "optional": True},
+                # REVISION 3.21 §4.4.6: what the caller holds; the walk returns
+                # no member and no ancestor of one (FOLLOWING Am. 16 §28.1).
+                "since": {"array_of": {"type_ref": "system/hash"}, "optional": True},
+                # Each listed version is returned, and the walk from it still
+                # stops at `since` (§28.2).
+                "frontier": {"array_of": {"type_ref": "system/hash"}, "optional": True},
                 "depth": {"type_ref": "primitive/uint", "optional": True},
             },
         },
@@ -3020,13 +3026,16 @@ def type_system_revision_pull_params() -> Entity:
             "fields": {
                 "prefix": {"type_ref": "system/tree/path"},
                 "remote_prefix": {"type_ref": "system/tree/path", "optional": True},
-                "remote": {"type_ref": "primitive/string", "optional": True},
-                "since": {"type_ref": "system/hash", "optional": True},
+                # REVISION 3.21 §4.4.8: every field of fetch-params except
+                # `frontier`, the cursor `pull` drives itself; `remote` required.
+                "remote": {"type_ref": "primitive/string"},
+                "since": {"array_of": {"type_ref": "system/hash"}, "optional": True},
                 "depth": {"type_ref": "primitive/uint", "optional": True},
                 "strategy": {"type_ref": "primitive/string", "optional": True},
                 "deletion_resolution": {"type_ref": "primitive/string", "optional": True},
                 "keep_both_fields": {"array_of": {"type_ref": "primitive/string"}, "optional": True},
                 "keep_both_order": {"type_ref": "primitive/string", "optional": True},
+                "keep_both_order_beside": {"type_ref": "primitive/string", "optional": True},
             },
         },
     )

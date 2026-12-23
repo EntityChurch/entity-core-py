@@ -107,7 +107,7 @@ What binds today:
   gate test.
 
 **Owed:** the anti-pattern catalog now exists as `docs/agents/memory/` — nine topic files,
-**437 entries** (measured 2026-12-16; `INDEX.md` carries the per-file counts and the command that
+**437 entries** (measured 2026-12-17; `INDEX.md` carries the per-file counts and the command that
 reproduces them), most naming an enforcement point. What is still owed is the **promotion pass**:
 walking it entry by entry asking *could this be a check instead?* and deleting the ones
 that become one.
@@ -135,11 +135,11 @@ make check     # lint + test
 make help      # every target
 ```
 
-**Measured with a fresh image, 2026-12-16 (`af3889a`): `8306 passed, 81 skipped, 2 xfailed
-in 334.03s`, exit 0.** (Local `--ignore=tests/interop` at the same tip: `8325 passed, 2 xfailed`.)
-A cold run adds the image build. **The 81 skips are `tests/interop/` with no sibling peer, the
+**Measured 2026-12-17 (`cc2ec76`): `8357 passed, 83 skipped, 2 xfailed
+in 228.38s`, exit 0.** (Local `--ignore=tests/interop` at the same tip: `8378 passed, 2 xfailed`.)
+A cold run adds the image build. **The 83 skips are `tests/interop/` with no sibling peer, the
 rows that only asserted live `http`** — withdrawn by the cohort's C-16 ruling, so they skip
-rather than lie — **and three `tests/conformance/` rows reading a vector file from a SIBLING
+rather than lie — **and five `tests/conformance/` rows reading a vector file or spec text from a SIBLING
 repository**, which the container cannot see. That is the expected state, and the one place a
 skip here is not a failure.
 

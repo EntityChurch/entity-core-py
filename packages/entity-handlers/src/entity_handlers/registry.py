@@ -1589,10 +1589,15 @@ async def _handle_unbind(ctx: HandlerContext, params: dict[str, Any]) -> dict[st
     local_name_cfg = _load_local_name_config(ctx)
     normalized = _normalize_local_name(name, local_name_cfg.get("case_normalization", "none"))
     pointer = LOCAL_NAME_POINTER_PREFIX + normalized
-    removed = ctx.emit_pathway.entity_tree.remove(pointer)
+    tree = ctx.emit_pathway.entity_tree
+    removed = tree.get(tree.normalize_uri(pointer)) is not None
+    if removed:
+        # Through the pathway, as `bind` wrote it: ⛔ a bare `entity_tree.remove`
+        # left a subscriber that saw the name bound never seeing it go.
+        ctx.emit_pathway.delete(pointer, EmitContext.from_handler_grant(ctx, "unbind"))
     # Binding body + supersedes-chain remain (auditable per ATTESTATION
     # discipline §6.5). Idempotent: unbinding an absent name is still ().
-    return _ok("system/protocol/ack", {"unbound": removed is not None})
+    return _ok("system/protocol/ack", {"unbound": removed})
 
 
 async def _handle_list(ctx: HandlerContext, params: dict[str, Any]) -> dict[str, Any]:

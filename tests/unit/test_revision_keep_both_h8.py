@@ -57,12 +57,12 @@ def _peer() -> HandlerContext:
 
 
 def _first(base: Any, a: Any, b: Any) -> Any:
-    """Whichever of two children of ``base`` has the smaller version hash."""
-    ctx = _peer()
-    b_v = _version(ctx, "f.txt", Entity(type="test/file", data=base), [])
-    va = _version(ctx, "f.txt", Entity(type="test/file", data=a), [b_v])
-    vb = _version(ctx, "f.txt", Entity(type="test/file", data=b), [b_v])
-    return a if va < vb else b
+    """Whichever of two children of ``base`` keeps the path: the entity whose
+    content hash is smaller (REVISION 3.21 §4.4.4, *The order at a path*). It
+    was the side whose VERSION hash was smaller (KEPT §3p.1 row three)."""
+    ha = Entity(type="test/file", data=a).compute_hash()
+    hb = Entity(type="test/file", data=b).compute_hash()
+    return a if ha < hb else b
 
 
 def _version(ctx: HandlerContext, path: str, entity: Entity, parents: list[bytes]) -> bytes:
@@ -169,8 +169,9 @@ class TestWhoKeepsThePath:
 
     @pytest.mark.asyncio
     async def test_keep_both_order_puts_the_greater_value_at_the_path_in_both_orders(self) -> None:
-        """The later `modified_at` on the side the hash order ranks SECOND, so
-        the order is what moves it; without the order, the hash order's side."""
+        """The later `modified_at` on the side the content order ranks SECOND,
+        so the order is what moves it; without the order, the content order's
+        side."""
         base = {"content": "base", "modified_at": 1}
         older = {"content": "old", "modified_at": 10}
         newer = next(
@@ -187,7 +188,7 @@ class TestWhoKeepsThePath:
             assert control["f.txt"].data == older
 
     @pytest.mark.asyncio
-    async def test_without_an_order_the_smaller_version_hash_keeps_the_path(self) -> None:
+    async def test_without_an_order_the_smaller_content_hash_keeps_the_path(self) -> None:
         base, a, b = {"c": "base"}, {"c": "a"}, {"c": "b"}
         for mine, theirs in ((a, b), (b, a)):
             _, bound = await _keep_both(_peer(), base, mine, theirs)

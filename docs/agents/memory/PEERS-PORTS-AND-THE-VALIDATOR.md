@@ -176,6 +176,9 @@ Nine instances of one class: a fixed port held by something that is not the peer
   ⚠ **Say which you measured.** *"At go `dev` @ `<sha>`"* and *"at a frozen copy of go's
   working tree taken at `<sha>`"* are different claims, and only the second is reproducible
   when the other seat is mid-round.
+  ⚠ **Name the copy from the copy, after the `tar`** (`git -C <copy> log -1`). *2026-12-17 (b):* go read `76c998b1`
+  before the copy and was `aee6d604` in it: its seat committed a handoff in between. The directory and the gate
+  script were first named for the tip read beforehand.
   ⛔ **And a frozen copy does not protect you from the box.** The run that used one still died:
   another seat's gate was building images in the same podman storage, and the host's btrfs
   metadata was exhausted. See `BUILD-TOOLCHAIN-AND-ENVIRONMENT.md`.

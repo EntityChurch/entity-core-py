@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 
 from entity_core.handlers.context import HandlerContext, no_authority, peer_own_act
 from entity_core.protocol.entity import Entity
+from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.own_code import own_code_pathway, real_pathway
 from entity_core.storage.trie import (
@@ -62,7 +63,6 @@ from entity_handlers.manifest import error_response as _error_response
 from entity_handlers.root_tracker import resolve_prefix
 
 if TYPE_CHECKING:
-    from entity_core.storage.content_store import ContentStore
     from entity_core.storage.emit import ChangeEvent, EmitPathway
     from entity_core.storage.entity_tree import EntityTree
 
@@ -612,28 +612,36 @@ def _held_ancestry(ctx: HandlerContext, head: bytes) -> tuple[set[bytes], set[by
     return ancestry, boundaries
 
 
-def _merge_base(
-    ctx: HandlerContext, a: bytes, b: bytes,
-) -> tuple[bytes | None, bytes | None]:
-    """FOLLOWING R-3 (§3.3, as Amendments 1 and 2 rule it): ``(base, shallow)``.
+def _side_ancestry(ctx: HandlerContext, side: frozenset[bytes]) -> tuple[set[bytes], set[bytes]]:
+    """:func:`_held_ancestry` of every member of a side, joined."""
+    ancestry: set[bytes] = set()
+    boundaries: set[bytes] = set()
+    for member in side:
+        a, b = _held_ancestry(ctx, member)
+        ancestry |= a
+        boundaries |= b
+    return ancestry, boundaries
 
-    C is every version that is an ancestor of both heads (each head included),
-    M the members of C that are an ancestor of no other member. **The base is
-    the member of M whose hash is smallest as unsigned bytes**, so no walk
-    order enters the answer. ⛔ This was a bidirectional BFS returning the
-    first common ancestor it met: two kernels, or one walking from swapped
-    sides, could merge one pair of heads against two bases.
 
-    Where history is not held there may be no answer (§12.1). A boundary
-    decides when it is outside C, or when it is in C and some member of M is
-    neither it nor a held descendant of it. Where any decides, ``shallow`` is
-    the smallest deciding one, and the caller answers `409 shallow_history`
-    naming it. ``(None, None)``: the histories share no version.
+def _maximal_common(
+    ctx: HandlerContext, side_a: frozenset[bytes], side_b: frozenset[bytes],
+) -> tuple[set[bytes], bytes | None]:
+    """§3.3's *M* for two sides, each a head or an inner merge's set of
+    members: ``(M, shallow)``.
+
+    C is every version that is an ancestor of both sides (a member counts as
+    its own ancestor), M the members of C that are an ancestor of no other
+    member. Where history is not held there may be no answer (FOLLOWING
+    §12.1). A boundary decides when it is outside C, or when it is in C and
+    some member of M is neither it nor a held descendant of it. Where any
+    decides, ``shallow`` is the smallest deciding one, and the caller answers
+    `409 shallow_history` naming it.
     """
-    if a == b:
-        return (None, a) if _get_version_entity(ctx, a) is None else (a, None)
-    ancestry_a, boundaries_a = _held_ancestry(ctx, a)
-    ancestry_b, boundaries_b = _held_ancestry(ctx, b)
+    if side_a == side_b:
+        unheld = sorted(m for m in side_a if _get_version_entity(ctx, m) is None)
+        return (set(), unheld[0]) if unheld else (set(side_a), None)
+    ancestry_a, boundaries_a = _side_ancestry(ctx, side_a)
+    ancestry_b, boundaries_b = _side_ancestry(ctx, side_b)
     common = ancestry_a & ancestry_b
 
     below: set[bytes] = set()  # every strict ancestor of a member of C
@@ -665,8 +673,104 @@ def _merge_base(
                 deciding.add(boundary)
                 break
     if deciding:
-        return None, min(deciding)
-    return (min(maximal) if maximal else None), None
+        return set(), min(deciding)
+    return maximal, None
+
+
+def _inner_merge(
+    base: dict[str, bytes], a: dict[str, bytes], b: dict[str, bytes],
+) -> dict[str, bytes]:
+    """REVISION 3.21 §3.3 `inner_merge` `[MUST]`: **decides nothing.** At each
+    path the members' entity where they agree, the changed member's where
+    exactly one differs from the inner base, and otherwise the inner base's
+    (or nothing). No strategy, field merge, deletion resolution, rule record or
+    handler runs, no `.keep-both-` path is made and no entity is minted, so
+    every peer computes one virtual base from the DAG alone.
+
+    ⛔ FOLLOWING Am. 12 §23.2 bound the inner merge's own result here, and was
+    withdrawn by §24: a binding a merge *decided* is agreement only at a side
+    that ran that merge, and three-way merge is not associative, so the base
+    claimed an agreement the sides did not have (S5/5 K3 red 7/30 against
+    0/30). ``REV-VIRTUAL-BASE-DECIDES-NOTHING`` is red under it.
+    """
+    out: dict[str, bytes] = {}
+    for path in base.keys() | a.keys() | b.keys():
+        va, vb, vbase = a.get(path), b.get(path), base.get(path)
+        if va == vb:
+            v = va
+        elif va == vbase:
+            v = vb  # only b changed it
+        elif vb == vbase:
+            v = va  # only a changed it
+        else:
+            v = vbase  # both changed it: the inner base's
+        if v is not None:
+            out[path] = v
+    return out
+
+
+def _find_merge_base(
+    ctx: HandlerContext,
+    side_a: frozenset[bytes],
+    side_b: frozenset[bytes],
+) -> tuple[bytes | None, dict[str, bytes] | None, bytes | None]:
+    """REVISION 3.21 §3.3 `find_merge_base`: ``(name, bindings, shallow)``.
+
+    One maximal common ancestor is the base. More than one (a criss-cross) is
+    a **virtual base**: *M* grouped by root and ordered by root (unsigned
+    bytes), members sharing a root folded in as one step, each step folded
+    into the running base by :func:`_inner_merge` over the base this same
+    rule finds for the members folded so far and the step. Its name is
+    ``{root, parents: sorted(M)}``, content-addressed, so every peer computes
+    one hash; it is never stored and never a head.
+
+    ⛔ **The base was the member of M whose hash is smallest** (R-3). It reads
+    a version hash, which a merge mints, so peers that met the same writes in
+    another order merged against different bases; and on a criss-cross it
+    conflicted on a path both sides had already resolved alike (FOLLOWING
+    §22.1, §22.4: ``REV-CRISS-CROSS-VIRTUAL-BASE`` is red under it).
+
+    ``(None, {}, None)``: independent histories. ``shallow`` names the
+    smallest deciding boundary at whatever depth of the recursion met it.
+    """
+    maximal, shallow = _maximal_common(ctx, side_a, side_b)
+    if shallow is not None:
+        return None, None, shallow
+    if not maximal:
+        return None, {}, None
+    if len(maximal) == 1:
+        (only,) = maximal
+        return only, _get_version_bindings(ctx, only) or {}, None
+    roots: dict[bytes, list[bytes]] = {}
+    for m in maximal:
+        entity = _get_version_entity(ctx, m)
+        root = entity.data.get("root") if entity is not None else None
+        roots.setdefault(root if isinstance(root, bytes) else b"", []).append(m)
+    steps = [frozenset(roots[r]) for r in sorted(roots)]
+    folded = steps[0]
+    # Members sharing a root share a tree.
+    bindings = _get_version_bindings(ctx, min(folded)) or {}
+    for step in steps[1:]:
+        _inner_name, inner, shallow = _find_merge_base(ctx, folded, step)
+        if shallow is not None:
+            return None, None, shallow
+        bindings = _inner_merge(inner or {}, bindings, _get_version_bindings(ctx, min(step)) or {})
+        folded = folded | step
+    # The name needs only the root's hash: a scratch store keeps the virtual
+    # trie's nodes out of this peer's content.
+    root_hash = build_trie(sorted(bindings.items()), ContentStore())
+    name = Entity(type=VERSION_ENTRY_TYPE, data={
+        "root": root_hash, "parents": sorted_parents(list(maximal)),
+    }).compute_hash()
+    return name, bindings, None
+
+
+def _merge_base(
+    ctx: HandlerContext, a: bytes, b: bytes,
+) -> tuple[bytes | None, bytes | None]:
+    """:func:`_find_merge_base` of two heads: ``(name, shallow)``."""
+    name, _bindings, shallow = _find_merge_base(ctx, frozenset({a}), frozenset({b}))
+    return name, shallow
 
 
 def _find_version(
@@ -710,6 +814,12 @@ def _check_relationship(
     boundary both walks reached hides neither head (§16.2). Otherwise there is
     no answer, and ``shallow`` is the smallest boundary exactly one walk
     reached. Two heads with no common ancestor are `diverged`.
+
+    ⭐ **REVISION 3.21 §3.4 `[MUST]`: a version is placed by the content
+    versions under it** (:func:`_at_or_behind`). ⛔ It read `is_ancestor`, so a
+    peer at the cross-link ``{A, B, C}`` and one at ``{A, B}`` were `diverged`:
+    a cross-link named by more content versions does not descend from one
+    named by fewer (FOLLOWING §26.2). ``REV-RELATIONSHIP-IS-UNDER``.
     """
     if local_hash == remote_hash:
         return VersionRelationship.IN_SYNC, None
@@ -717,12 +827,16 @@ def _check_relationship(
         return VersionRelationship.BEHIND, None
     if remote_hash is None:
         return VersionRelationship.AHEAD, None
-    found_local, boundaries_remote = _find_version(ctx, local_hash, remote_hash)
-    if found_local:
-        return VersionRelationship.BEHIND, None
-    found_remote, boundaries_local = _find_version(ctx, remote_hash, local_hash)
-    if found_remote:
-        return VersionRelationship.AHEAD, None
+    memo: dict[bytes, set[bytes]] = {}
+    try:
+        found_local, boundaries_remote = _at_or_behind(ctx, local_hash, remote_hash, memo)
+        if found_local:
+            return VersionRelationship.BEHIND, None
+        found_remote, boundaries_local = _at_or_behind(ctx, remote_hash, local_hash, memo)
+        if found_remote:
+            return VersionRelationship.AHEAD, None
+    except _ShallowHistoryError as at:
+        return None, at.version
     one_walk = boundaries_local ^ boundaries_remote
     if one_walk:
         return None, min(one_walk)
@@ -785,6 +899,27 @@ def _under(ctx: HandlerContext, version: bytes, memo: dict[bytes, set[bytes]]) -
     return cover
 
 
+def _at_or_behind(
+    ctx: HandlerContext, v: bytes, h: bytes, memo: dict[bytes, set[bytes]],
+) -> tuple[bool, set[bytes]]:
+    """REVISION 3.21 §3.4 `at_or_behind(v, h)`: whether every content version
+    under ``v`` is ``h`` or an ancestor of ``h``, and, when one is not, the
+    boundaries the walk from ``h`` reached (it walked everything held there).
+
+    A ``v`` this peer does not hold is its own cover: whether it is a
+    cross-link cannot be read, and a walk from ``h`` may still find it named
+    as a parent. Raises :class:`_ShallowHistoryError` where a cross-link's
+    parent is not held."""
+    cover = _under(ctx, v, memo) if _get_version_entity(ctx, v) is not None else {v}
+    for u in sorted(cover):
+        if u == h:
+            continue
+        found, boundaries = _find_version(ctx, u, h)
+        if not found:
+            return False, boundaries
+    return True, set()
+
+
 def _same_root_target(
     ctx: HandlerContext, root: bytes, local: bytes, remote: bytes,
 ) -> tuple[bytes, Entity | None]:
@@ -805,20 +940,45 @@ def _same_root_target(
     return entry.compute_hash(), entry
 
 
-def _normalize_merge_sides(
-    head_a: bytes, head_b: bytes, mode: str
-) -> tuple[bytes, bytes]:
-    """Normalize merge sides per merge ordering mode.
+def _floor_bytes(cs: Any, h: bytes) -> bytes:
+    """``h`` in the floor format (ECFv1-SHA-256): recomputed over `{type,
+    data}` where ``h`` is in another format and the entity is held."""
+    if h[:1] == bytes([ALG_ECFV1_SHA256]):
+        return h
+    entity = cs.get(h)
+    if entity is None:
+        return h
+    return compute_ecf_hash({"type": entity.type, "data": entity.data}, ALG_ECFV1_SHA256)
 
-    deterministic (default): lower hash = local, higher hash = remote
-    caller-perspective: (head_a, head_b) unchanged
+
+def _order_at_path(
+    cs: Any, caller_h: bytes | None, other_h: bytes | None, mode: str,
+) -> tuple[bytes | None, bytes | None]:
+    """REVISION 3.21 §4.4.4 `order_at_path` `[MUST]`: ``(local, remote)`` at
+    one path, read from the two entities and never from a version hash.
+
+    Under `deterministic` `local` is `low`, the entity whose floor-format
+    content hash is smaller as unsigned bytes, and absence orders after any
+    entity; under `caller-perspective` `local` is the caller's.
+
+    ⛔ **py ordered the two HEADS by version hash** (`_normalize_merge_sides`)
+    and every choice at every path followed: which side keep-both kept, which
+    an unresolved conflict bound, what source-wins and target-wins took. A
+    version hash is minted by merging, so it encodes the order merges ran in,
+    and at three or more peers the winner flipped from merge to merge and the
+    mesh never reached one root (FOLLOWING §22.1). ``REV-KEEP-BOTH-BY-CONTENT``,
+    ``REV-CONFLICT-SIDE-BY-CONTENT``.
     """
-    if mode == "deterministic":
-        if head_a <= head_b:
-            return head_a, head_b
-        else:
-            return head_b, head_a
-    return head_a, head_b
+    if mode == "caller-perspective":
+        return caller_h, other_h
+    # One entity homed at two formats has one floor key; its own bytes break
+    # the tie, so the order stays total and never falls back to the caller.
+    if other_h is None or (
+        caller_h is not None
+        and (_floor_bytes(cs, caller_h), caller_h) <= (_floor_bytes(cs, other_h), other_h)
+    ):
+        return caller_h, other_h
+    return other_h, caller_h
 
 
 # =============================================================================
@@ -1019,63 +1179,70 @@ def _is_reserved(uri: str) -> bool:
     return is_invariant_signature_path(uri)
 
 
-def _apply_bindings_to_tree(
-    ctx: HandlerContext,
-    bindings: dict[str, bytes],
-    prefix: str,
-    emit_ctx: EmitContext | None = None,
-    *,
-    preserve_unknown: bool = False,
-) -> dict[str, Any]:
-    """Apply bindings to tree under prefix, returning cascade warnings.
+_apply_gap_hook: Callable[[str], None] | None = None
+"""The seam of ``REV-APPLY-CONDITION-IS-ATOMIC``: when set, called with the
+path between a conditional bind's check and its write, where a test lands a
+write. Nothing in this package sets it."""
 
-    Per EXTENSION-REVISION v3.1 §4.4.4 Amendment 3 (apply translation,
-    A.8): bindings whose hash equals the canonical
-    `system/deletion-marker` are translated to live-tree UNBINDS — they
-    MUST NOT appear in the live location index. Direct hash equality
-    against the canonical constant is O(1) (no I/O).
 
-    Per EXTENSION-REVISION v3.2 §4.4.4 the version-transcription
-    invariant (A.3) requires callers that previously diffed
-    against the live tree (fast-forward, checkout) to diff against the
-    committed-local-head trie instead. Callers wanting the old
-    behavior — "remove every live path not in `bindings`" — pass
-    ``preserve_unknown=False`` (current behavior, used by merge); for
-    transcription callers that pass an already-correctly-augmented set
-    they pass ``preserve_unknown=True`` to skip the live-vs-set removal
-    pass. See `_handle_checkout` / fast-forward sites for usage.
+def _bind_if_live_holds(
+    emit: EmitPathway,
+    uri: str,
+    rel: str,
+    target: bytes | None,
+    from_bindings: dict[str, bytes],
+    emit_ctx: EmitContext | None,
+) -> tuple[bool, Any]:
+    """§4.4.4 `conditional_bind` (REVISION 3.21): move ``uri`` to ``target``
+    (``None`` or a deletion marker: unbound) only while live still holds what
+    the transcription read from the head it replaces (``from_bindings`` at
+    ``rel``, a marker read as unbound). Already at the target's value, or
+    holding anything else (a live write), it is left alone.
 
-    Writes go through emit pathway so cascade consumers fire. Returns
-    cascade_warnings for any writes that produced status 207.
+    Returns ``(bound, result)``: ``bound`` is whether a write was made, and
+    ``result`` the pathway's answer to it.
+
+    ⭐ **The check and the binding are one step `[MUST]`** (invariant (2),
+    FOLLOWING §25.2): a write landing after the check is not overwritten. The
+    comparison right before the write and the write itself run with nothing
+    between them on the one loop that owns every tree write, so nothing can
+    land there. ⛔ Read once and then written, a write landing after the read
+    is overwritten (go's S5/5 lost write: an apply overwrote a put 0.57 ms
+    after it landed, and no version ever held the put).
     """
-    return _apply_bindings_on_pathway(
-        ctx.emit_pathway, bindings, prefix, emit_ctx,
-        preserve_unknown=preserve_unknown,
-    )
-
-
-def _conditional_skip(
-    tree: Any, uri: str, rel: str, target: bytes | None,
-    from_bindings: dict[str, bytes] | None,
-) -> bool:
-    """§4.4.4 ``conditional_bind`` (REVISION 3.18): should the write of
-    ``target`` (``None`` = unbind) at ``uri`` be skipped?
-
-    *"if current == target_value: return — already the target's value;
-    if current != read_value: return — a live write: left alone."* The read
-    value is what the head the transcription replaces binds there, a
-    deletion marker read as unbound. ``from_bindings`` ``None`` is the old
-    unconditional apply, kept for no caller but an explicit opt-out.
-    """
-    if from_bindings is None:
-        return False
-    current = tree.get(uri)
-    if current == target:
-        return True
+    tree = emit.entity_tree
+    live_target = None if target is None or is_deletion_marker(target) else target
     read = from_bindings.get(rel)
     if read is not None and is_deletion_marker(read):
         read = None
-    return current != read
+    seen = tree.get(uri)
+    if seen == live_target or seen != read:
+        return False, None
+    if _apply_gap_hook is not None:
+        _apply_gap_hook(uri)
+    if tree.get(uri) != seen:
+        return False, None
+    if live_target is None:
+        return True, emit.delete(uri, emit_ctx)
+    return True, emit.emit_hash(uri, live_target, emit_ctx)
+
+
+def _cascade_warning(relative: str, result: Any) -> dict[str, Any] | None:
+    """A binding write's 207 halt, or its refusal, as a `cascade_warnings`
+    entry; ``None`` when it landed cleanly."""
+    if result.status == 207 and result.consumers_halted:
+        return {
+            "path": relative,
+            "consumer_halted": result.consumers_halted.name,
+            "error_code": f"cascade_halt/{result.consumers_halted.status}",
+        }
+    if result.status >= 400:
+        return {
+            "path": relative,
+            "consumer_halted": "",
+            "error_code": f"write_rejected/{result.status}",
+        }
+    return None
 
 
 def _apply_bindings_on_pathway(
@@ -1084,89 +1251,38 @@ def _apply_bindings_on_pathway(
     prefix: str,
     emit_ctx: EmitContext | None = None,
     *,
-    preserve_unknown: bool = False,
-    from_bindings: dict[str, bytes] | None = None,
+    from_bindings: dict[str, bytes],
 ) -> dict[str, Any]:
-    """`_apply_bindings_to_tree` with no handler context — the form startup
-    recovery (`complete_pending_apply`) can call.
+    """Transcribe ``bindings`` into the live tree under ``prefix``: each one
+    a :func:`_bind_if_live_holds` against ``from_bindings``, the trie of the
+    head the transcription replaces. A marker binding translates to an unbind
+    (§4.4.4 Amendment 3), and a live path in neither trie is preserved (A.3).
+    Every reserved subtree is left as it is (Rev 6 #10, `_is_reserved`).
 
-    ``from_bindings`` — the trie of the head the transcription replaces —
-    makes every write a §4.4.4 ``conditional_bind`` (REVISION 3.18): a path
-    whose live value is neither the target's nor the replaced head's is a
-    live write, and it is left alone."""
+    Writes go through the emit pathway so cascade consumers fire. Returns the
+    counts and ``cascade_warnings`` for any write answered 207 or refused."""
     tree = emit.entity_tree
-    full_prefix = resolve_prefix(prefix, tree.local_peer_id)
-
-    current_data_paths = set()
-    for uri in tree.list_prefix(full_prefix):
-        relative = uri[len(full_prefix):]
-        if not relative.startswith("system/"):
-            current_data_paths.add(relative)
-
     cascade_warnings: list[dict[str, Any]] = []
-
     applied = 0
-    marker_unbinds = 0
+    removed = 0
     reserved_skipped = 0
     for relative, h in bindings.items():
         uri = tree.normalize_uri(prefix + relative)
-        # Rev 6 #10: every reserved subtree is left as it is — see
-        # `_is_reserved` for why arch widened rust's A-1 from the signature
-        # slots to all five.
         if _is_reserved(uri):
             reserved_skipped += 1
             continue
-        if _conditional_skip(tree, uri, relative, None if is_deletion_marker(h) else h,
-                             from_bindings):
+        bound, result = _bind_if_live_holds(emit, uri, relative, h, from_bindings, emit_ctx)
+        if not bound:
             continue
+        if (warning := _cascade_warning(relative, result)) is not None:
+            cascade_warnings.append(warning)
         if is_deletion_marker(h):
-            # §4.4.4 Amendment 3: marker bindings translate to live-tree
-            # unbinds at apply time. Idempotent — `delete` on an absent
-            # path is a no-op at the pathway level.
-            if tree.get(uri) is not None:
-                result = emit.delete(uri, emit_ctx)
-                if result.status == 207 and result.consumers_halted:
-                    cascade_warnings.append({
-                        "path": relative,
-                        "consumer_halted": result.consumers_halted.name,
-                        "error_code": f"cascade_halt/{result.consumers_halted.status}",
-                    })
-            marker_unbinds += 1
-            continue
-        result = emit.emit_hash(uri, h, emit_ctx)
-        if result.status == 207 and result.consumers_halted:
-            cascade_warnings.append({
-                "path": relative,
-                "consumer_halted": result.consumers_halted.name,
-                "error_code": f"cascade_halt/{result.consumers_halted.status}",
-            })
-        elif result.status >= 400:
-            cascade_warnings.append({
-                "path": relative,
-                "consumer_halted": "",
-                "error_code": f"write_rejected/{result.status}",
-            })
-        applied += 1
-
-    removed = 0
-    if not preserve_unknown:
-        for relative in current_data_paths - set(bindings.keys()):
-            uri = tree.normalize_uri(prefix + relative)
-            if _is_reserved(uri):
-                reserved_skipped += 1
-                continue
-            result = emit.delete(uri, emit_ctx)
-            if result.status == 207 and result.consumers_halted:
-                cascade_warnings.append({
-                    "path": relative,
-                    "consumer_halted": result.consumers_halted.name,
-                    "error_code": f"cascade_halt/{result.consumers_halted.status}",
-                })
             removed += 1
-
+        else:
+            applied += 1
     return {
         "applied": applied,
-        "removed": removed + marker_unbinds,
+        "removed": removed,
         "reserved_skipped": reserved_skipped,
         "cascade_warnings": cascade_warnings,
     }
@@ -1639,16 +1755,18 @@ def _side_rank(
 
 
 def _keep_both_ranked(
-    cs: Any, order: Any, local_h: bytes, remote_h: bytes, local_first: bool,
+    cs: Any, order: Any, local_h: bytes, remote_h: bytes,
     *, beside: str | None = None,
     heads: tuple[dict[str, bytes], dict[str, bytes]] = ({}, {}),
 ) -> tuple[bytes, bytes]:
     """Which side keeps the path (H-8 item 3, KEPT §3p.1, §3r.1): with a
     `keep_both_order`, the side ranked greater; otherwise, and where either
-    lacks a rank or they are equal, the smaller version hash, whatever the
-    peer's own `merge_order` (``local_first``). ``heads`` are the two sides'
-    head bindings, `(local, remote)`, which a beside read ranks from."""
-    by_hash = (local_h, remote_h) if local_first else (remote_h, local_h)
+    lacks a rank or they are equal, `low` by content (REVISION 3.21 §2.3),
+    whatever the peer's own `merge_order`. ``heads`` are the two sides' head
+    bindings, `(local, remote)`, which a beside read ranks from.
+
+    ⛔ The fallback was the smaller VERSION hash (KEPT §3p.1 row three)."""
+    by_hash = _order_at_path(cs, local_h, remote_h, "deterministic")
     if not isinstance(order, str) or not order:
         return by_hash
     lo = _side_rank(cs, order, local_h, beside, heads[0])
@@ -1688,7 +1806,6 @@ def _keep_both(
     local_h: bytes,
     remote_h: bytes,
     *,
-    local_first: bool,
     fields: Any,
     order: Any,
     store: bool,
@@ -1704,7 +1821,7 @@ def _keep_both(
     go and rust take the digest's. One pair of heads gave two roots.
     """
     first, second = _keep_both_ranked(
-        cs, order, local_h, remote_h, local_first, beside=beside, heads=heads,
+        cs, order, local_h, remote_h, beside=beside, heads=heads,
     )
     plan = _field_plan(cs, ancestor_h, first, second)
     if plan is not None:
@@ -1722,46 +1839,55 @@ def _keep_both(
     return first, (keep_both_name(path, hex8), second)
 
 
+def _is_deleted(h: bytes | None) -> bool:
+    """A side is deleted when its hash is null or a deletion marker (§5.1)."""
+    return h is None or is_deletion_marker(h)
+
+
 async def _merge_bindings(
     ctx: HandlerContext,
     ancestor_bindings: dict[str, bytes],
-    local_bindings: dict[str, bytes],
-    remote_bindings: dict[str, bytes],
-    strategy: str,
+    caller_bindings: dict[str, bytes],
+    other_bindings: dict[str, bytes],
+    strategy: str | None,
     prefix: str = "",
     deletion_resolution: str | None = None,
     dry_run: bool = False,
     *,
-    local_first: bool = True,
+    merge_order: str = "deterministic",
     keep_both_fields: Any = None,
     keep_both_order: Any = None,
     keep_both_order_beside: Any = None,
     rule: _RuleRecord | None = None,
-    strategy_per_call: bool = False,
 ) -> tuple[dict[str, bytes], dict[str, dict[str, Any]], list[tuple[str, bytes]]]:
-    """Three-way merge of flat binding sets (Phase 1: flatten-then-compare).
+    """§4.4.4's merge loop over flat binding sets: the caller's head against
+    the other head, over the merge base's bindings.
 
-    ``deletion_resolution`` is the per-call delete-against-edit rule (H-7);
-    when given it decides every such path above §5.1's cascade.
+    ⭐ **REVISION 3.21: the two sides are ordered at each path, from the two
+    entities** (:func:`_order_at_path`), so `local` is `low` under
+    `deterministic` and the caller's side under `caller-perspective`. Each
+    conflict carries its own ``caller_side``.
 
-    ``rule`` is the merge base's rule record (FOLLOWING R-4, step 0). The
-    precedence is §4.3 item 3's, per field: a per-call value, then the record
-    (a path no entry matches takes the default three-way), and only where the
-    base binds no record, §5.1's per-type and per-path config.
-    ``strategy_per_call`` says ``strategy`` was given, so an explicit
-    `three-way` is told from none.
+    ``strategy`` and ``deletion_resolution`` are the per-call values (``None``
+    when the call names none): the strategy decides every edit-against-edit
+    path and the resolution every delete-against-edit path, above §5.1's
+    cascade. ⛔ A per-call `source-wins` or `target-wins` was applied to every
+    path the two heads bound differently, so a path only one side changed
+    took the other side's stale entity.
 
-    Async because §5.3's `handler` strategy dispatches to another handler to
-    resolve a path (`_dispatch_merge_handler`); every built-in strategy
-    resolves without awaiting anything.
+    ``rule`` is the merge base's rule record (FOLLOWING R-4, step 0): where it
+    is bound, a path no entry matches takes the default three-way, never the
+    peer-local config.
 
-    Returns (merged_bindings, conflicts, additional_bindings).
+    Async because §5.3's `handler` strategy dispatches to another handler.
+
+    Returns (merged_bindings, conflicts, additional_bindings). A conflict is
+    ``{base, local, remote, caller_side, strategy}``.
     """
+    cs = ctx.emit_pathway.content_store
     merged: dict[str, bytes] = {}
     conflicts: dict[str, dict[str, Any]] = {}
     additional_bindings: list[tuple[str, bytes]] = []
-
-    all_paths = set(local_bindings.keys()) | set(remote_bindings.keys())
 
     # keep-both's rule, each field the per-call value, else the record's
     # (Am. 5 §15); a per-call value read as absent gives none.
@@ -1773,135 +1899,127 @@ async def _merge_bindings(
         kb_order = kb_order or rule.keep_both_order
         kb_beside = kb_beside or rule.keep_both_order_beside
 
-    for path in all_paths:
-        ancestor_h = ancestor_bindings.get(path)
-        local_h = local_bindings.get(path)
-        remote_h = remote_bindings.get(path)
-
-        if local_h == remote_h:
-            # Both sides agree
-            if local_h:
-                merged[path] = local_h
-        elif strategy == "source-wins":
-            if remote_h:
-                merged[path] = remote_h
-        elif strategy == "target-wins":
-            if local_h:
-                merged[path] = local_h
-        elif local_h == ancestor_h:
-            # Only remote changed
-            if remote_h:
-                merged[path] = remote_h
-        elif remote_h == ancestor_h:
-            # Only local changed
-            if local_h:
-                merged[path] = local_h
+    async def by_strategy(
+        path: str, base_h: bytes | None, local_h: bytes | None, remote_h: bytes | None,
+        heads: tuple[dict[str, bytes], dict[str, bytes]],
+    ) -> tuple[str, tuple[bool, bytes | None]]:
+        """§5.1 `resolve_by_strategy`: ``(strategy, (resolved, hash))``."""
+        if strategy is not None:
+            effective, handler_path = strategy, None
+        elif rule is not None:
+            # Step 0: never names a handler (§2.3a).
+            effective, handler_path = rule.strategy_for(path), None
         else:
-            # Per EXTENSION-REVISION v3.1 §2.3 Amendment 4 (A.8):
-            # when EXACTLY ONE side is the canonical deletion marker and
-            # the other is a regular entity hash, this is a delete-vs-edit
-            # divergence — resolved by `deletion_resolution`, not the
-            # generic merge strategy. `keep-both` is meaningless when one
-            # side is a deletion (§2.3 Amendment 4 §215, §217); the
-            # default `preserve-on-conflict` silently drops the DELETE.
-            local_is_marker = is_deletion_marker(local_h)
-            remote_is_marker = is_deletion_marker(remote_h)
-            both_non_none = local_h is not None and remote_h is not None
-            if both_non_none and (local_is_marker ^ remote_is_marker):
-                dr = deletion_resolution or (
-                    rule.deletion_for(path) if rule is not None
-                    else _find_deletion_resolution(ctx, prefix, path)
+            effective, handler_path = _find_merge_strategy(ctx, prefix, path, local_h, remote_h)
+
+        if effective == MERGE_STRATEGY_HANDLER:
+            merged_h = (
+                await _dispatch_merge_handler(ctx, handler_path, base_h, local_h, remote_h)
+                if handler_path else None
+            )
+            return effective, (merged_h is not None, merged_h)
+        if effective == "source-wins":
+            return effective, (True, remote_h)
+        if effective == "target-wins":
+            return effective, (True, local_h)
+        if effective == "keep-both":
+            if _is_deleted(local_h) != _is_deleted(remote_h):
+                # REVISION 3.21 §2.3 (FOLLOWING §24.4): a deletion marker is
+                # never ranked, copied or bound while an edit is kept.
+                return effective, (True, remote_h if _is_deleted(local_h) else local_h)
+            if local_h is None or remote_h is None:
+                return effective, (False, None)
+            h, kept = _keep_both(
+                cs, path, base_h, local_h, remote_h,
+                fields=kb_fields, order=kb_order, store=not dry_run,
+                beside=kb_beside, heads=heads,
+            )
+            if kept is not None:
+                additional_bindings.append(kept)
+            return effective, (True, h)
+        if effective == "three-way":
+            merged_h = _three_way_fields(cs, base_h, local_h, remote_h, store=not dry_run)
+            return effective, (merged_h is not None, merged_h)
+        # `manual`, `lww` (accepted, never resolves: §2.3) and anything else.
+        return effective, (False, None)
+
+    for path in caller_bindings.keys() | other_bindings.keys():
+        base_h = ancestor_bindings.get(path)
+        caller_h = caller_bindings.get(path)
+        other_h = other_bindings.get(path)
+        if caller_h == other_h:
+            if caller_h:
+                merged[path] = caller_h
+            continue
+        if caller_h == base_h:
+            # Only the other side changed: take it (it may be a deletion).
+            if other_h:
+                merged[path] = other_h
+            continue
+        if other_h == base_h:
+            if caller_h:
+                merged[path] = caller_h
+            continue
+
+        local_h, remote_h = _order_at_path(cs, caller_h, other_h, merge_order)
+        heads = (
+            (caller_bindings, other_bindings) if local_h == caller_h
+            else (other_bindings, caller_bindings)
+        )
+        effective: str
+        resolved: bool
+        result: bytes | None
+        if _is_deleted(local_h) != _is_deleted(remote_h):
+            # A delete against an edit never reaches the default three-way
+            # (§5.1); `three-way-fallthrough` alone hands it to the strategy.
+            dr = deletion_resolution or (
+                rule.deletion_for(path) if rule is not None
+                else _find_deletion_resolution(ctx, prefix, path)
+            )
+            edit = remote_h if _is_deleted(local_h) else local_h
+            if dr == "three-way-fallthrough":
+                effective, (resolved, result) = await by_strategy(
+                    path, base_h, local_h, remote_h, heads,
                 )
-                if dr == "preserve-on-conflict":
-                    # Entity supersedes the marker; delete is dropped.
-                    entity_h = remote_h if local_is_marker else local_h
-                    merged[path] = entity_h  # type: ignore[assignment]
-                elif dr == "deletion-wins":
-                    # Marker propagates; later apply will translate to
-                    # live-tree unbind per §4.4.4 Amendment 3. Format-relative
-                    # to this peer's home format (V7 v7.70 §4.9).
-                    merged[path] = deletion_marker_hash()
-                elif dr == "three-way-fallthrough":
-                    conflicts[path] = {
-                        "base": ancestor_h,
-                        "local": local_h,
-                        "remote": remote_h,
-                    }
-                    if local_h:
-                        merged[path] = local_h
+            else:
+                effective, resolved = dr, True
+                if dr == "deletion-wins":
+                    result = deletion_marker_hash()
                 elif dr == "deterministic":
-                    # Stable cross-impl: lexicographic-min wins.
-                    pick = min(local_h, remote_h)  # type: ignore[type-var]
-                    merged[path] = pick
+                    # §2.3: the lower of the entity and the marker wins.
+                    assert edit is not None
+                    result = edit if edit < deletion_marker_hash() else deletion_marker_hash()
                 else:
-                    # `_effective_deletion_resolution` collapses unknowns
-                    # to the default already; defensive belt-and-braces.
-                    entity_h = remote_h if local_is_marker else local_h
-                    merged[path] = entity_h  # type: ignore[assignment]
-                continue
+                    # `preserve-on-conflict`, and any value the read-time
+                    # guard did not collapse.
+                    result = edit
+        else:
+            effective, (resolved, result) = await by_strategy(
+                path, base_h, local_h, remote_h, heads,
+            )
 
-            # Both changed differently — resolve via strategy cascade (§5.1)
-            if strategy != "three-way" or (strategy_per_call and rule is not None):
-                # Request-level strategy wins; it carries no companion field,
-                # so a request cannot name a custom handler (§2.3 puts the
-                # path in the CONFIG, which is what the cascade reads).
-                effective, handler_path = strategy, None
-            elif rule is not None:
-                # Step 0: never names a handler (§4.3 item 5).
-                effective, handler_path = rule.strategy_for(path), None
-            else:
-                effective, handler_path = _find_merge_strategy(
-                    ctx, prefix, path, local_h, remote_h)
+        if resolved:
+            if result is not None:
+                merged[path] = result
+            continue
 
-            if effective == MERGE_STRATEGY_HANDLER:
-                merged_h = (
-                    await _dispatch_merge_handler(
-                        ctx, handler_path, ancestor_h, local_h, remote_h)
-                    if handler_path
-                    else None
-                )
-                if merged_h is not None:
-                    merged[path] = merged_h
-                    continue
-                # Sentinel with no companion path, or a handler that could
-                # not resolve — fall through to the conflict entity below.
-                conflicts[path] = {
-                    "base": ancestor_h,
-                    "local": local_h,
-                    "remote": remote_h,
-                }
-                if local_h:
-                    merged[path] = local_h
-                continue
-
-            if effective == "keep-both" and local_h is not None and remote_h is not None:
-                merged[path], kept = _keep_both(
-                    ctx.emit_pathway.content_store, path, ancestor_h, local_h, remote_h,
-                    local_first=local_first, fields=kb_fields,
-                    order=kb_order, store=not dry_run,
-                    beside=kb_beside, heads=(local_bindings, remote_bindings),
-                )
-                if kept is not None:
-                    additional_bindings.append(kept)
-            elif effective == "source-wins":
-                if remote_h:
-                    merged[path] = remote_h
-            elif effective == "target-wins":
-                if local_h:
-                    merged[path] = local_h
-            elif effective == "three-way" and (merged_h := _three_way_fields(
-                ctx.emit_pathway.content_store, ancestor_h, local_h, remote_h,
-                store=not dry_run,
-            )) is not None:
-                merged[path] = merged_h
-            else:
-                conflicts[path] = {
-                    "base": ancestor_h,
-                    "local": local_h,
-                    "remote": remote_h,
-                }
-                if local_h:
-                    merged[path] = local_h
+        # Unresolved: `low` at an edit against an edit; the edit at a delete
+        # against an edit (REVISION 3.21 §2.2, §2.3). The bound side is
+        # `local`. ⛔ A delete left open bound `local` as ordered, which was
+        # the deletion marker about half the time (FOLLOWING §23.3, R-16a-1).
+        if _is_deleted(local_h):
+            local_h, remote_h = remote_h, None
+        elif _is_deleted(remote_h):
+            remote_h = None
+        if local_h is not None:
+            merged[path] = local_h
+        conflicts[path] = {
+            "base": base_h,
+            "local": local_h,
+            "remote": remote_h,
+            "caller_side": "local" if local_h == caller_h else "remote",
+            "strategy": effective,
+        }
 
     return merged, conflicts, additional_bindings
 
@@ -1924,16 +2042,16 @@ def _get_entity_at_path(ctx: HandlerContext, path: str) -> Entity | None:
     return None
 
 
-def _put_hash_at_path(ctx: HandlerContext, path: str, h: bytes) -> None:
-    tree = ctx.emit_pathway.entity_tree
-    uri = tree.normalize_uri(path)
-    tree.set(uri, h)
-
-
-def _remove_path(ctx: HandlerContext, path: str) -> None:
-    tree = ctx.emit_pathway.entity_tree
-    uri = tree.normalize_uri(path)
-    tree.remove(uri)
+def _remove_path(ctx: HandlerContext, path: str, operation: str) -> None:
+    """Unbind a revision metadata path through the pathway, under the
+    handler's grant (§9.5), so a subscriber sees it go as it saw it come.
+    ⛔ It was a bare `entity_tree.remove`: a settled conflict, a deleted branch
+    or tag, a cleared active branch, all bound with an event and removed
+    without one."""
+    emit = ctx.emit_pathway
+    uri = emit.entity_tree.normalize_uri(path)
+    if emit.entity_tree.get(uri) is not None:
+        emit.delete(uri, EmitContext.from_handler_grant(ctx, operation))
 
 
 def _list_prefix(ctx: HandlerContext, prefix: str) -> list[str]:
@@ -2195,8 +2313,7 @@ def _transcribe_bindings(
     return _transcribe(
         ctx, prefix, ph, target, emit_ctx,
         lambda read: _apply_bindings_on_pathway(
-            ctx.emit_pathway, bindings, prefix, emit_ctx, preserve_unknown=True,
-            from_bindings=read,
+            ctx.emit_pathway, bindings, prefix, emit_ctx, from_bindings=read,
         )["cascade_warnings"],
         from_head=from_head,
     )
@@ -2277,68 +2394,33 @@ def _apply_version_diff(
     prefix: str,
     diff: dict[str, Any],
     emit_ctx: EmitContext,
-    from_bindings: dict[str, bytes] | None = None,
+    from_bindings: dict[str, bytes],
 ) -> tuple[int, list[dict[str, Any]]]:
     """Apply a `_compute_snapshot_diff` result to the live tree — cherry-pick's
-    and revert's apply, which touch only the diff's paths.
+    and revert's apply, which touch only the diff's paths, each a
+    :func:`_bind_if_live_holds` against ``from_bindings``.
 
     Rev 6 #10 — checkout, revert, cherry-pick and merge leave **every reserved
     subtree** as it is (rust's A-1, widened by arch); this writes the live tree
-    directly rather than through `_apply_bindings_to_tree`, so the skip is owed
-    here too. The reservation's own choke point would turn the gap into a
+    directly rather than through `_apply_bindings_on_pathway`, so the skip is
+    owed here too. The reservation's own choke point would turn the gap into a
     FAILED operation rather than a bypass. A.8 / §4.4.4 Amendment 3:
     marker-valued target hashes translate to live-tree unbinds."""
     warnings: list[dict[str, Any]] = []
     applied = 0
-
-    def _note(path: str, r: Any) -> None:
-        if r.status == 207 and r.consumers_halted:
-            warnings.append({
-                "path": path, "consumer_halted": r.consumers_halted.name,
-                "error_code": f"cascade_halt/{r.consumers_halted.status}",
-            })
-
     tree = emit.entity_tree
-    for path, h in diff["added"].items():
-        uri = emit.entity_tree.normalize_uri(prefix + path)
+    moves = [(path, h) for path, h in diff["added"].items()]
+    moves += [(path, change["target_hash"]) for path, change in diff["changed"].items()]
+    moves += [(path, None) for path in diff["removed"]]
+    for path, target in moves:
+        uri = tree.normalize_uri(prefix + path)
         if _is_reserved(uri):
             continue
-        if _conditional_skip(tree, uri, path, None if is_deletion_marker(h) else h,
-                             from_bindings):
+        bound, result = _bind_if_live_holds(emit, uri, path, target, from_bindings, emit_ctx)
+        if not bound:
             continue
-        if is_deletion_marker(h):
-            # The version deletes a path the local base never had: nothing to
-            # do unless the live tree happens to bind it.
-            if emit.entity_tree.get(uri) is None:
-                applied += 1
-                continue
-            r = emit.delete(uri, emit_ctx)
-        else:
-            r = emit.emit_hash(uri, h, emit_ctx)
-        _note(path, r)
-        applied += 1
-    for path, change in diff["changed"].items():
-        uri = emit.entity_tree.normalize_uri(prefix + path)
-        if _is_reserved(uri):
-            continue
-        target_h = change["target_hash"]
-        if _conditional_skip(tree, uri, path,
-                             None if is_deletion_marker(target_h) else target_h,
-                             from_bindings):
-            continue
-        if is_deletion_marker(target_h):
-            r = emit.delete(uri, emit_ctx)
-        else:
-            r = emit.emit_hash(uri, target_h, emit_ctx)
-        _note(path, r)
-        applied += 1
-    for path in diff["removed"]:
-        uri = emit.entity_tree.normalize_uri(prefix + path)
-        if _is_reserved(uri):
-            continue
-        if _conditional_skip(tree, uri, path, None, from_bindings):
-            continue
-        _note(path, emit.delete(uri, emit_ctx))
+        if (warning := _cascade_warning(path, result)) is not None and result.status == 207:
+            warnings.append(warning)
         applied += 1
     return applied, warnings
 
@@ -2414,8 +2496,7 @@ def complete_pending_apply(
         else:
             with _transcription(emit, prefix):
                 _apply_bindings_on_pathway(
-                    emit, moved, prefix, emit_ctx, preserve_unknown=True,
-                    from_bindings=from_bindings,
+                    emit, moved, prefix, emit_ctx, from_bindings=from_bindings,
                 )
             _advance_head(own, ph, target, emit_ctx)
     own.delete(record_uri, emit_ctx)
@@ -3404,7 +3485,6 @@ async def _handle_merge(
     prefix = params.get("prefix", "")
     ph = _compute_prefix_hash(ctx, prefix)
     source_ref = params.get("remote_version")
-    strategy = params.get("strategy", "three-way")
     # H-7: the per-call delete-against-edit half; absent → the cascade decides.
     deletion_resolution = params.get("deletion_resolution")
     dry_run = params.get("dry_run", False)
@@ -3497,10 +3577,10 @@ async def _handle_merge(
         cascade_warnings_ff: list[dict[str, Any]] = []
         if not dry_run:
             # A.3 / v3.2 §4.4.4 (BEHIND branch): diff baseline is the
-            # committed local head trie, not the live tree. Use
-            # preserve_unknown so in-flight unversioned writes are NOT
-            # wiped by FF; explicit deletions in source come through as
-            # marker bindings and translate to live unbinds.
+            # committed local head trie, not the live tree, so in-flight
+            # unversioned writes are NOT wiped by FF; explicit deletions in
+            # source come through as marker bindings and translate to live
+            # unbinds.
             behind_bindings = _get_version_bindings(ctx, source_hash) or {}
             if (refused := _binding_write_refusal(
                 ctx, prefix, as_operation,
@@ -3513,8 +3593,7 @@ async def _handle_merge(
             if cascade_warnings_ff is STALE:
                 return _stale_head("system/revision/merge-result", prefix, dry_run=dry_run)
             await _record_fast_forward_conflicts(
-                ctx, prefix, ph, local_hash, source_hash, params, strategy,
-                deletion_resolution,
+                ctx, prefix, ph, local_hash, source_hash, params, deletion_resolution,
             )
 
         result_data_ff: dict[str, Any] = {
@@ -3559,51 +3638,42 @@ async def _handle_merge(
             and remote_version is not None and remote_version.data.get("root") == root):
         return _merge_same_root(ctx, prefix, ph, root, local_hash, source_hash, dry_run=dry_run)
 
-    # Get merge ordering config
+    # REVISION 3.21 §4.4.4 *The order at a path*: under `deterministic` it is
+    # read per path from the two entities; under `caller-perspective` the
+    # caller's side is local. Nothing here orders the two heads.
     config = _get_config(ctx, ph)
     merge_order = config.get("merge_order", "deterministic")
 
-    # Normalize merge sides
-    effective_local, effective_remote = _normalize_merge_sides(
-        local_hash, source_hash, merge_order
+    # The merge base (§3.3): one version or a virtual base, never guessed
+    # across a shallow boundary.
+    ancestor_hash, ancestor_bindings, shallow = _find_merge_base(
+        ctx, frozenset({local_hash}), frozenset({source_hash}),
     )
-    # H-9 (§3e.1 [MUST]): the conflict entity names which ordered side is the
-    # merging peer's own head. Under `deterministic` the side bound at the path
-    # (`local`) is whichever version hash sorts first, so in about half of all
-    # merges it is the OTHER peer's — and a host reading `local` as *mine*
-    # keeps the wrong version. The conflict is peer-local (§2.2), so this moves
-    # no version hash.
-    caller_side = "local" if effective_local == local_hash else "remote"
-
-    # Find common ancestor
-    # R-3: one base, whichever side is "local"; independent histories have none.
-    ancestor_hash, shallow = _merge_base(ctx, effective_local, effective_remote)
     if shallow is not None:
         return _shallow_history(shallow)
+    ancestor_bindings = ancestor_bindings or {}
 
     # Flatten tries (Phase 1 approach: flatten-then-compare)
-    local_bindings = _get_version_bindings(ctx, effective_local) or {}
-    remote_bindings = _get_version_bindings(ctx, effective_remote) or {}
-    ancestor_bindings = _get_version_bindings(ctx, ancestor_hash) if ancestor_hash else {}
-    if ancestor_bindings is None:
-        ancestor_bindings = {}
+    local_bindings = _get_version_bindings(ctx, local_hash) or {}
+    remote_bindings = _get_version_bindings(ctx, source_hash) or {}
 
-    # FOLLOWING R-4 step 0: the merge base's rule record. A fast-forward
-    # never gets here, and independent histories have no base (§4.3 item 4).
+    # FOLLOWING R-4 step 0: the merge base's rule record, a virtual base's
+    # too. A fast-forward never gets here, and independent histories have no
+    # base (§4.3 item 4).
     rule = _read_base_rule(ctx.emit_pathway.content_store, ancestor_bindings)
     if rule is _RuleNotHeld:
         return _shallow_history(ancestor_hash)
 
     # Three-way merge
     merged_bindings, conflicts, additional_bindings = await _merge_bindings(
-        ctx, ancestor_bindings, local_bindings, remote_bindings, strategy,
+        ctx, ancestor_bindings, local_bindings, remote_bindings,
+        params.get("strategy"),
         prefix=prefix, deletion_resolution=deletion_resolution, dry_run=dry_run,
-        local_first=effective_local <= effective_remote,
+        merge_order=merge_order,
         keep_both_fields=params.get("keep_both_fields"),
         keep_both_order=params.get("keep_both_order"),
         keep_both_order_beside=params.get("keep_both_order_beside"),
         rule=rule if isinstance(rule, _RuleRecord) else None,
-        strategy_per_call=params.get("strategy") is not None,
     )
 
     for add_path, add_hash in additional_bindings:
@@ -3624,31 +3694,8 @@ async def _handle_merge(
         emit_ctx = EmitContext.from_handler_grant(ctx, "merge")
 
         # Store conflicts as side-channel metadata
-        if conflicts:
-            for path, conflict_data in conflicts.items():
-                # Check if there's an existing conflict (supersedes)
-                existing_conflict = _get_entity_at_path(ctx, _conflict_path(ph,path))
-                supersedes = None
-                if existing_conflict and existing_conflict.type == CONFLICT_TYPE:
-                    supersedes = existing_conflict.compute_hash()
-
-                conflict_entity = Entity(
-                    type=CONFLICT_TYPE,
-                    data={
-                        "path": path,
-                        "base": conflict_data.get("base"),
-                        "local": conflict_data.get("local"),
-                        "remote": conflict_data.get("remote"),
-                        "strategy": strategy,
-                        # R18-7 (3.19 §2.2): the ordered sides' versions;
-                        # `caller_side` says which is this peer's head.
-                        "version_local": effective_local,
-                        "version_remote": effective_remote,
-                        "caller_side": caller_side,
-                        "supersedes": supersedes,
-                    },
-                )
-                ctx.emit_pathway.emit(_conflict_path(ph,path), conflict_entity, emit_ctx)
+        for path, conflict_data in conflicts.items():
+            _record_conflict(ctx, ph, path, conflict_data, local_hash, source_hash, emit_ctx)
 
         # Create merge version (structural: root + sorted parents)
         merge_version = Entity(
@@ -3759,6 +3806,37 @@ def _merge_same_root(
     }
 
 
+def _record_conflict(
+    ctx: HandlerContext,
+    ph: str,
+    path: str,
+    conflict: dict[str, Any],
+    caller_head: bytes,
+    other_head: bytes,
+    emit_ctx: EmitContext,
+) -> None:
+    """Bind §2.2's conflict entity for one path, superseding an open one.
+    ``conflict`` is :func:`_merge_bindings`'s; ``version_local`` is the head
+    whose side is `local` at this path (REVISION 3.21 §2.2), which
+    ``caller_side`` decides per path."""
+    existing = _get_entity_at_path(ctx, _conflict_path(ph, path))
+    callers = conflict["caller_side"] == "local"
+    ctx.emit_pathway.emit(_conflict_path(ph, path), Entity(type=CONFLICT_TYPE, data={
+        "path": path,
+        "base": conflict.get("base"),
+        "local": conflict.get("local"),
+        "remote": conflict.get("remote"),
+        "strategy": conflict["strategy"],
+        "version_local": caller_head if callers else other_head,
+        "version_remote": other_head if callers else caller_head,
+        "caller_side": conflict["caller_side"],
+        "supersedes": (
+            existing.compute_hash()
+            if existing is not None and existing.type == CONFLICT_TYPE else None
+        ),
+    }), emit_ctx)
+
+
 async def _record_fast_forward_conflicts(
     ctx: HandlerContext,
     prefix: str,
@@ -3766,7 +3844,6 @@ async def _record_fast_forward_conflicts(
     own_previous: bytes,
     tip: bytes,
     params: dict[str, Any],
-    strategy: str,
     deletion_resolution: str | None,
 ) -> None:
     """REVISION 3.18 §4.4.4 `[MUST]`: *"A fast-forward records the follower's
@@ -3780,9 +3857,10 @@ async def _record_fast_forward_conflicts(
        nothing: that peer settles its own conflict by ``resolve``.
     2. **Recording.** When the tip is a merge naming this peer's previous
        head as a parent, the merge's paths are classified three-way under
-       this peer's own configuration, and each conflicted path records a
-       conflict (§2.2) whose ``caller_side`` names this peer's previous head.
-       No binding changes and no version is minted (the classification runs
+       this peer's own configuration, as this peer's head against the other
+       parent, and each conflicted path records a conflict (§2.2) whose
+       ``caller_side`` names this peer's previous head's side there. No
+       binding changes and no version is minted (the classification runs
        dry). The trigger is the tip.
 
     Until 3.18 a follower that fast-forwarded over a merge of its own head
@@ -3797,32 +3875,27 @@ async def _record_fast_forward_conflicts(
     emit_ctx = EmitContext.from_handler_grant(ctx, "merge")
 
     conflicts: dict[str, dict[str, Any]] = {}
-    caller_side = "local"
-    eff_local: bytes | None = own_previous
-    eff_remote: bytes | None = None
+    other: bytes | None = None
     if len(parents) >= 2 and own_previous in parents:
         other = next(p_ for p_ in sorted(parents) if p_ != own_previous)
-        config = _get_config(ctx, ph)
-        eff_local, eff_remote = _normalize_merge_sides(
-            own_previous, other, config.get("merge_order", "deterministic"),
+        _name, base_b, shallow = _find_merge_base(
+            ctx, frozenset({own_previous}), frozenset({other}),
         )
-        caller_side = "local" if eff_local == own_previous else "remote"
-        base, shallow = _merge_base(ctx, eff_local, eff_remote)
         if shallow is None:
-            base_b = (_get_version_bindings(ctx, base) or {}) if base else {}
+            base_b = base_b or {}
             rule = _read_base_rule(ctx.emit_pathway.content_store, base_b)
             if rule is not _RuleNotHeld:
                 _merged, conflicts, _extra = await _merge_bindings(
                     ctx, base_b,
-                    _get_version_bindings(ctx, eff_local) or {},
-                    _get_version_bindings(ctx, eff_remote) or {},
-                    strategy, prefix=prefix, deletion_resolution=deletion_resolution,
-                    dry_run=True, local_first=eff_local <= eff_remote,
+                    _get_version_bindings(ctx, own_previous) or {},
+                    _get_version_bindings(ctx, other) or {},
+                    params.get("strategy"), prefix=prefix,
+                    deletion_resolution=deletion_resolution, dry_run=True,
+                    merge_order=_get_config(ctx, ph).get("merge_order", "deterministic"),
                     keep_both_fields=params.get("keep_both_fields"),
                     keep_both_order=params.get("keep_both_order"),
                     keep_both_order_beside=params.get("keep_both_order_beside"),
                     rule=rule if isinstance(rule, _RuleRecord) else None,
-                    strategy_per_call=params.get("strategy") is not None,
                 )
 
     # 1. Settlement: existing conflicts at paths the tip rebinds.
@@ -3838,25 +3911,12 @@ async def _record_fast_forward_conflicts(
         if not isinstance(path, str) or path in conflicts:
             continue
         if before.get(path) != after.get(path):
-            _remove_path(ctx, _conflict_path(ph, path))
+            _remove_path(ctx, _conflict_path(ph, path), "merge")
 
     # 2. Recording: this peer's own conflicts in a merge of its head.
-    for path, cd in conflicts.items():
-        existing = _get_entity_at_path(ctx, _conflict_path(ph, path))
-        ctx.emit_pathway.emit(_conflict_path(ph, path), Entity(type=CONFLICT_TYPE, data={
-            "path": path,
-            "base": cd.get("base"),
-            "local": cd.get("local"),
-            "remote": cd.get("remote"),
-            "strategy": strategy,
-            "version_local": eff_local,
-            "version_remote": eff_remote,
-            "caller_side": caller_side,
-            "supersedes": (
-                existing.compute_hash()
-                if existing is not None and existing.type == CONFLICT_TYPE else None
-            ),
-        }), emit_ctx)
+    if other is not None:
+        for path, cd in conflicts.items():
+            _record_conflict(ctx, ph, path, cd, own_previous, other, emit_ctx)
 
 
 async def _handle_resolve(
@@ -3895,16 +3955,21 @@ async def _handle_resolve(
         ):
             return _error_response(404, "resolved_not_found", "Resolved entity not found")
 
-    tree = ctx.emit_pathway.entity_tree
+    # ⛔ The resolution was a bare `entity_tree.set`/`.remove`: no event, so
+    # auto-version never recorded it (§4.4.5: *"the tree.put from resolve
+    # triggers auto-version"*), and no follower, sync or host/filesystem
+    # reverse write ever saw a resolved file.
+    emit = ctx.emit_pathway
+    tree = emit.entity_tree
     uri = tree.normalize_uri(prefix + path)
-
+    emit_ctx = EmitContext.from_handler_grant(ctx, "resolve")
     if resolved is not None:
-        tree.set(uri, resolved)
-    else:
-        tree.remove(uri)
+        emit.emit_hash(uri, resolved, emit_ctx)
+    elif tree.get(uri) is not None:
+        emit.delete(uri, emit_ctx)
 
     # Remove conflict entry
-    _remove_path(ctx, conflict_full_path)
+    _remove_path(ctx, conflict_full_path, "resolve")
 
     # Count remaining conflicts for this prefix
     conflicts_prefix = f"system/revision/{ph}/conflicts/"
@@ -4087,7 +4152,7 @@ async def _handle_branch(
         if _get_hash_at_path(ctx, bp) is None:
             return _error_response(404, "branch_not_found", f"Branch not found: {name}")
 
-        _remove_path(ctx, bp)
+        _remove_path(ctx, bp, "branch")
 
         return {
             "status": 200,
@@ -4195,52 +4260,34 @@ async def _handle_checkout(
         ab_entity = Entity(type="primitive/string", data=active_branch)
         ctx.emit_pathway.emit(_active_branch_path(ph), ab_entity, emit_ctx)
     else:
-        _remove_path(ctx, _active_branch_path(ph))
+        _remove_path(ctx, _active_branch_path(ph), "checkout")
 
-    # Apply bindings to tree. Per Python validator's `checkout_file3_removed`
-    # FAIL (post-v3.3): checkout's semantics differ from FF/three-way merge:
+    # Apply the diff, every binding conditional against the committed head's
+    # trie, the check and the write one step (§4.4.4 invariant (2); FOLLOWING
+    # §25.2): a path moves only while live still holds that trie's value, so
+    # a live write, made before the checkout or inside one path's read and
+    # write, stands and is versioned by the next auto-version.
+    # ``REV-CHECKOUT-LEAVES-A-LIVE-WRITE``. ⛔ Checkout bound and force-removed
+    # unconditionally, overwriting the live write: a defect against invariant
+    # (2) since 3.19, which lists checkout among its writers.
     #
-    # - FF/merge:   in-flight live paths NOT named by either side preserve
-    #               (A.3 invariant 1).
-    # - Checkout:   FORCE-STATE — paths present in the SOURCE version's
-    #               trie but absent from the TARGET version's trie MUST
-    #               be unbound from live. Paths in NEITHER version
-    #               (in-flight writes outside the prefix's tracked set)
-    #               still preserve.
-    #
-    # We implement this by passing `preserve_unknown=True` (so paths in
-    # neither version's trie are preserved) and then explicitly removing
-    # the source-only set (paths the source-trie acknowledged that the
-    # target-trie doesn't). Marker bindings in target's trie translate
-    # to live unbinds via `_apply_bindings_to_tree`'s normal path.
-    checkout_apply = _apply_bindings_to_tree(
-        ctx, version_bindings, prefix, emit_ctx,
-        preserve_unknown=True,
-    )
-    checkout_warnings = checkout_apply.get("cascade_warnings", [])
-
-    # Force-state removal: paths bound by the source version's trie but
-    # absent from the target version's trie. Skip source-side markers
-    # (they represented a delete in source; absence in target = same).
+    # Checkout is FORCE-STATE where FF/merge are not: a path the source trie
+    # binds and the target's lacks is removed. A path in neither trie (an
+    # in-flight write outside the tracked set) is preserved, and a marker in
+    # the target translates to an unbind.
+    checkout_warnings = _apply_bindings_on_pathway(
+        ctx.emit_pathway, version_bindings, prefix, emit_ctx, from_bindings=source_bindings,
+    )["cascade_warnings"]
     pathway = ctx.emit_pathway
-    full_prefix = resolve_prefix(prefix, pathway.entity_tree.local_peer_id)
-    removed_force = 0
     for relative in source_bindings.keys() - version_bindings.keys():
         if is_deletion_marker(source_bindings[relative]):
             continue
         uri = pathway.entity_tree.normalize_uri(prefix + relative)
-        if pathway.entity_tree.get(uri) is None:
+        if _is_reserved(uri):
             continue
-        r = pathway.delete(uri, emit_ctx)
-        if r.status == 207 and r.consumers_halted:
-            checkout_warnings.append({
-                "path": relative,
-                "consumer_halted": r.consumers_halted.name,
-                "error_code": f"cascade_halt/{r.consumers_halted.status}",
-            })
-        removed_force += 1
-    # Keep the prefix-scoping check explicit (avoid stray var warnings).
-    _ = full_prefix
+        bound, r = _bind_if_live_holds(pathway, uri, relative, None, source_bindings, emit_ctx)
+        if bound and (warning := _cascade_warning(relative, r)) is not None:
+            checkout_warnings.append(warning)
 
     # §4.5 `checkout-result` is {status, target_version, head, branch?} — two
     # fields, because under auto-version ON they differ: applying the bindings
@@ -4324,7 +4371,7 @@ async def _handle_tag(
         if _get_hash_at_path(ctx, tp) is None:
             return _error_response(404, "tag_not_found", f"Tag not found: {name}")
 
-        _remove_path(ctx, tp)
+        _remove_path(ctx, tp, "tag")
 
         return {
             "status": 200,
@@ -4648,6 +4695,8 @@ async def _handle_fetch(
     ph = _compute_prefix_hash(ctx, prefix)
     since = params.get("since")
     depth = params.get("depth")
+    if (err := _since_error(since)) is not None:
+        return err
 
     # EXTENSION-REVISION / V7 §6.3: the prefix is CALLER-SUPPLIED params,
     # not `resource.targets[0]` — this handler reads the resource field
@@ -4683,18 +4732,32 @@ async def _handle_fetch(
             return _version_not_found()
     starts = list(frontier) if frontier else ([head_hash] if head_hash else [])
 
-    # ⭐ kept-version H-15 (§3k.2) `[MUST]`: a `since` that is not a version
-    # of this prefix's history walks as if no `since` were given — a
-    # watermark the remote cannot place, never a fault (a follower's merge
-    # the remote has not seen yet). It was used as a stop point anyway.
-    if isinstance(since, bytes) and not _version_in_history(ctx, prefix, ph, since):
-        since = None
+    # ⭐ REVISION 3.21 §4.4.6 `[MUST]`: `since` is a list, and a member that
+    # is not a version of this prefix's history is a watermark this peer
+    # cannot place: it is dropped alone, never a fault (kept-version H-15 for
+    # one hash). With none left the walk runs as if no `since` were given.
+    members = [m for m in since or [] if _version_in_history(ctx, prefix, ph, m)]
 
-    # §3g.1: *behind `since`* is `since` and every ancestor of it by any
+    # §3g.1: *behind* a member is the member and every ancestor of it by any
     # parent. Stopping at `since` in walk order returned the ancestors a
     # merge's other parent reaches (G-21b-3).
-    behind: set[bytes] = set(_walk_history(ctx, since)) | {since} if isinstance(since, bytes) else set()
+    behind: set[bytes] = set(members)
+    for m in members:
+        behind |= set(_walk_history(ctx, m))
 
+    # ⭐ FOLLOWING Am. 16 §28.1 `[MUST]` (SA-PY-184): that is ancestry, never
+    # §3.4's cover. A cross-link under a member only by the content versions
+    # beneath it is served: a version the walk returns can name it as a
+    # parent, and `since` names what the caller holds, not where content is.
+    #
+    # ⭐ §28.2 `[MUST]`: *"A listed version is returned even when it is behind
+    # `since`. The walk from it still stops at `since`."* A caller can hold a
+    # version without its history and ask AT an unheld ancestor; this
+    # answered `[]` and left it a deepen (go `-17-d`, `REV-FRONTIER-BEHIND-
+    # SINCE`). Only the listed versions leave `behind`, so their parents
+    # still stop the walk, and `has_more` counts them as walked.
+    if frontier:
+        behind -= set(frontier)
     order = _fetch_walk_order(ctx, starts, behind)
 
     # Build the page: versions in walk order, each with its root trie node,
@@ -4746,6 +4809,14 @@ async def _handle_fetch(
             },
         },
     }
+
+
+def _since_error(since: Any) -> dict[str, Any] | None:
+    """`400 invalid_params` unless ``since`` is absent or an array of hashes
+    (REVISION 3.21 §4.4.6: `array_of system/hash`)."""
+    if since is None or (isinstance(since, list) and all(isinstance(m, bytes) for m in since)):
+        return None
+    return _error_response(400, "invalid_params", "since must be an array of version hashes")
 
 
 def _fetch_walk_order(
@@ -4808,6 +4879,8 @@ async def _handle_fetch_client(
         return _error_response(400, "invalid_params", "prefix is required")
     remote = params.get("remote")
     if (err := _remote_name_error(remote, "fetch")) is not None:
+        return err
+    if (err := _since_error(params.get("since"))) is not None:
         return err
     # ⛔ Authorized as `pull`, the operation whose effect it has (A-67 §14.1;
     # P-25c-3): client mode dials a third peer and writes this peer's
@@ -5413,6 +5486,8 @@ async def _handle_pull(
     # fetched — a pull that fetched first would refuse after moving bytes.
     if (err := _per_call_rule_error(params)) is not None:
         return err
+    if (err := _since_error(params.get("since"))) is not None:
+        return err
 
     if not ctx.check_caller_permission("pull", prefix):
         return _error_response(
@@ -5568,6 +5643,16 @@ def _versions_to_admit(
     return out
 
 
+def _content_versions_under(ctx: HandlerContext, version: bytes) -> list[bytes]:
+    """§3.4's content versions under ``version``, sorted; the version itself
+    where its cover cannot be read here (a cross-link with a parent not
+    held, or a version not held)."""
+    try:
+        return sorted(_under(ctx, version, {}))
+    except _ShallowHistoryError:
+        return [version]
+
+
 async def _transfer(
     ctx: HandlerContext,
     params: dict[str, Any],
@@ -5623,17 +5708,19 @@ async def _transfer(
         # It was dropped here, so REV-FRONTIER-CALLER-404 had no site.
         fetch_data["frontier"] = list(params["frontier"])
     if deepen is None and params.get("since") is not None:
-        fetch_data["since"] = params["since"]
+        fetch_data["since"] = list(params["since"])
     elif deepen is None and operation == "pull":
-        # ⭐ kept-version H-15 (§3k.2) `[MUST]`: a `pull` whose caller passes
-        # no `since` passes its remote pointer for `remote` in this prefix's
-        # history — the last head it took from that remote, which the remote
-        # served and so holds. It walked the whole history on every pull.
+        # ⭐ REVISION 3.21 §4.4.8 `[MUST]`: a `pull` whose caller passes no
+        # `since` passes the content versions under its remote pointer for
+        # `remote` in this prefix's history. ⛔ It passed the pointer, and a
+        # cross-link the remote has since replaced is in no reference's reach
+        # there: dropped as unplaceable, the walk served the whole history
+        # (FOLLOWING §26.1). Before kept-version H-15 it passed nothing.
         pointer = ctx.emit_pathway.entity_tree.get(ctx.emit_pathway.entity_tree.normalize_uri(
             _remote_head_path(_compute_prefix_hash(ctx, prefix), remote),
         ))
         if isinstance(pointer, (bytes, bytearray)):
-            fetch_data["since"] = bytes(pointer)
+            fetch_data["since"] = _content_versions_under(ctx, bytes(pointer))
     if params.get("depth") is not None and deepen is None:
         fetch_data["depth"] = params["depth"]
     # This prefix's history as it stood before any page lands: "in the local

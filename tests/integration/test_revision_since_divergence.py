@@ -92,7 +92,7 @@ class TestTheTwoOperationsNowCarryTwoNames:
         """Unchanged by the ruling — `fetch` genuinely wants a watermark."""
         v1, v2, v3 = await _three_versions(client, rev)
 
-        result = await rev.fetch(since=v2)
+        result = await rev.fetch(since=[v2])
 
         assert list(result.versions) == [v3], (
             f"expected only the version newer than v2; got "
@@ -128,7 +128,7 @@ class TestTheTwoOperationsNowCarryTwoNames:
         """
         _v1, v2, _v3 = await _three_versions(client, rev)
 
-        from_fetch = set((await rev.fetch(since=v2)).versions)
+        from_fetch = set((await rev.fetch(since=[v2])).versions)
         from_log = set((await rev.log(start_at=v2)).versions)
 
         assert from_fetch & from_log == set(), (
@@ -171,7 +171,7 @@ class TestTheOldSpellingIsRefusedRatherThanIgnored:
                 "system/revision", "log",
                 params={
                     "type": "system/revision/log-params",
-                    "data": {"prefix": PREFIX, "since": v2},
+                    "data": {"prefix": PREFIX, "since": [v2]},
                 },
             )
 

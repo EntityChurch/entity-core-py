@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-16 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-17 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -37,10 +37,10 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-16 at `8306 passed, 81 skipped, 2 xfailed in 334.03s`, exit 0.** The
+measured 2026-12-17 at `8357 passed, 83 skipped, 2 xfailed in 228.38s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
-asserted the withdrawn live `http` surface skip rather than pass falsely, and three
-`tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
+asserted the withdrawn live `http` surface skip rather than pass falsely, and five
+`tests/conformance/` rows read vectors or specification text from a sibling checkout the container cannot see.
 The current public release is **0.11.0**, which implements Entity Core Protocol **0.8.4** and is
 breaking at the wire: a 0.10.0 peer cannot connect to it (see `CHANGELOG.md`). The release number is this package set's own and is
 deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why. This is
@@ -48,7 +48,37 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A root's file watcher, links and empty directories, and a disk record that survives a restart (2026-12-16, latest)
+## A version asked for by name is served, and the revision types are checked against the specification (2026-12-17, latest)
+
+- **`fetch` serves a version listed in `frontier` even when it is behind `since`** (the following proposal's
+  Amendment 16, ahead of its fold), and the walk from it still stops at `since`. A follower that holds a version but
+  not its history can now ask for one missing ancestor without fetching the whole history again. `since` excludes a
+  version by ancestry only, as this peer already read it.
+- **The published `fetch-params`, `pull-params` and `merge-params` types now match `EXTENSION-REVISION` 3.21.** `since`
+  is declared as a list and `frontier` exists. The operations already behaved this way; only the published types, and
+  so their hashes, lagged. A new conformance test compares every `system/revision/*` type in the specification with
+  the one this peer publishes, field by field. It found 34 further differences, not yet traced, which it holds as a
+  list that may only shrink.
+
+## A merge decides from content, a criss-cross merges against a virtual base, and `since` is a list (2026-12-17)
+
+- **`EXTENSION-REVISION` 3.21 is built.** Wherever a merge chooses between the two sides' entities at a path, it
+  reads the two entities and never the versions they came in: the one with the smaller content hash keeps the path
+  under `keep-both`, is bound at an unresolved conflict, and is what `target-wins` takes. Peers that meet the same
+  concurrent writes through different merges now keep the same entity, which three or more peers following each other
+  need to reach one state.
+- **On a criss-cross the merge base is a virtual base** built from the common ancestors, taking only what one of them
+  changed and deciding nothing itself, so two sides that resolved a conflict alike no longer meet it again.
+- **A delete against an edit left open keeps the edit** visible at the path, as a question for a person, instead of
+  binding the deletion about half the time.
+- **A merge and a checkout never overwrite a live write**: each path is checked and bound in one step, and a path
+  whose live value is not the committed head's is left for the next version to record.
+- **A version is placed by the content versions under it**, so a peer that has only learned more reads as ahead, not
+  diverged, and `fetch`'s `since` is a list: a follower names what it holds and is no longer sent its whole history
+  again after the other side's cross-link moves on.
+- A per-call `source-wins` or `target-wins` now decides only paths both sides changed.
+
+## A root's file watcher, links and empty directories, and a disk record that survives a restart (2026-12-16)
 
 - **`host/filesystem:watch` is built** (EXTENSION-HOST-FILESYSTEM 0.5 §4.5, §6), on Linux through inotify. Starting
   it binds what a root already holds and then binds each change on disk within its debounce window. The watcher

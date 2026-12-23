@@ -622,8 +622,11 @@ def _canonicalize_policy_entry(
             effect_at(ctx, "capability-policy", _policy_path_for(base58_pattern)),
             effect_at(ctx, "capability-policy", _policy_path_for(hex_pattern)),
         )
-        tree.remove(_policy_path_for(base58_pattern))
-        _ = cs  # storage retains content (deduplication); only tree binding removed
+        # Through the pathway, as the hex form was written. ⛔ A bare
+        # `entity_tree.remove`: a subscriber saw the hex entry arrive and the
+        # Base58 one never leave.
+        ctx.emit_pathway.delete(_policy_path_for(base58_pattern), EmitContext.bootstrap())
+        _ = (tree, cs)  # storage retains content (deduplication); only tree binding removed
     except Exception:
         # Canonicalization is best-effort — match has already succeeded.
         pass

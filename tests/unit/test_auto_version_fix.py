@@ -26,7 +26,6 @@ from entity_handlers.revision import (
     REQUIRED_EXCLUDE_PATHS,
     _compute_prefix_hash,
     _head_path,
-    _normalize_merge_sides,
     revision_handler,
     validate_revision_config,
 )
@@ -52,11 +51,8 @@ class TestRevisionConfigShape:
         assert "checkout_under_auto_version" in fields
 
     def test_merge_order_default_is_deterministic(self):
-        # Distinct-prefix hashes: caller-perspective keeps them in the caller's
-        # order; deterministic swaps to lower-hash-first. The default is
-        # exercised via _normalize_merge_sides caller — but the effective
-        # default lives in _handle_merge's config.get fallback, which we
-        # verify by reading the module source at lines around merge handling.
+        # The effective default lives in _handle_merge's config.get
+        # fallback, which we verify by reading the module source.
         import entity_handlers.revision as rev
         import inspect
         src = inspect.getsource(rev._handle_merge)

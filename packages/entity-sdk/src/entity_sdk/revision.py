@@ -84,6 +84,7 @@ divergence, which is the one thing this implementation exists to surface.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field as _dc_field
 from typing import Any, Iterator
 
@@ -829,7 +830,7 @@ class RevisionClient:
         *,
         peer: str | None = None,
         remote_prefix: str | None = None,
-        since: bytes | None = None,
+        since: Sequence[bytes] | None = None,
         depth: int | None = None,
     ) -> FetchResult:
         """Get version-DAG metadata (entries + root trie nodes), no content.
@@ -838,14 +839,16 @@ class RevisionClient:
             peer: Whose DAG to read. ``fetch`` is served by the peer that holds
                 the versions, so this redirects the dispatch rather than riding
                 as a parameter. Omit for the local peer.
-            since: Latest version already held — the walk **stops** there
-                (§4.4.6, and unlike ``log``'s field of the same name: SA-PY-7).
+            since: Versions already held — the walk returns none at or
+                behind any of them (§4.4.6, and unlike ``log``'s field of the
+                same name: SA-PY-7). A list since REVISION 3.21; one the
+                responder cannot place is dropped alone.
             depth: Cap on versions returned; the oldest becomes a shallow
                 boundary whose parents may not be locally resolvable.
         """
         data: dict[str, Any] = {"prefix": remote_prefix or self._prefix}
         if since is not None:
-            data["since"] = bytes(since)
+            data["since"] = [bytes(h) for h in since]
         if depth is not None:
             data["depth"] = depth
         body, included = _unwrap(await self._execute("fetch", _FETCH_PARAMS, data, peer=peer))
@@ -935,7 +938,7 @@ class RevisionClient:
         remote: str,
         *,
         remote_prefix: str | None = None,
-        since: bytes | None = None,
+        since: Sequence[bytes] | None = None,
         depth: int | None = None,
         strategy: str | None = None,
         deletion_resolution: str | None = None,
@@ -950,13 +953,14 @@ class RevisionClient:
 
         ``strategy``, ``deletion_resolution`` and H-8's two ``keep_both_*``
         fields are a merge rule for this pull only, passed to its merge
-        unchanged and never written.
+        unchanged and never written. With no ``since`` the peer passes the
+        content versions under its pointer for ``remote`` (§4.4.8).
         """
         data: dict[str, Any] = {"prefix": self._prefix, "remote": remote}
         if remote_prefix is not None:
             data["remote_prefix"] = remote_prefix
         if since is not None:
-            data["since"] = bytes(since)
+            data["since"] = [bytes(h) for h in since]
         if depth is not None:
             data["depth"] = depth
         if strategy is not None:

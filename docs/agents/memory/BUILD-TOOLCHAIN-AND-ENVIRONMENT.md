@@ -117,6 +117,10 @@ The venv, the podman cache, ruff's non-cosmetic classes, and the shell hazards t
   run leaves dangling build layers and several were holding GiB each. Then the small-file
   sweeps: `uv cache prune` (28 757 files), `.pytest_cache`, `__pycache__`. **What actually fixes
   the allocation is `btrfs balance`, which needs root** — an operator ask, not a session task.
+  ⭐ **2026-12-17, the fourth instance, and the check paid for itself:** the gate's own py build died in `uv sync` with
+  *"No module named 'hatchling.build'"*. `scripts/check-uv-archive-cache.sh` named six truncated entries
+  (`hatchling` 16 of 67, `packaging` 0 of 22, …) in one run, `--fix` removed them, and the gate re-ran. Minutes, not a
+  session.
   ⛔ **And it poisons measurements before it blocks them.** Pass 7 of a gate run showed rows
   timing out at exactly 20 s with the peer at 14% CPU — reading like a slow peer or a new
   regression. It was the filesystem. **Before attributing a timeout to your diff, check this

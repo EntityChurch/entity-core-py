@@ -200,9 +200,20 @@ class TestApplyTranslation:
     async def test_checkout_marker_translates_to_unbind(self) -> None:
         """A version whose trie binds the canonical marker at a path MUST,
         on checkout, translate to a live-tree unbind — the marker MUST
-        NOT appear in the live location index."""
+        NOT appear in the live location index.
+
+        From v1, which binds the path, to v2, which binds the marker. This
+        re-bound the path by hand with head at v2: a live write the committed
+        head does not hold, which a checkout leaves alone since REVISION 3.21
+        (§4.4.4 invariant (2)). A branch keeps v2 in the prefix's history once
+        head is back at v1 (A-67 §1)."""
         ctx = _make_handler_context()
         pathway = ctx.emit_pathway
+
+        async def rev(op: str, **data: Any) -> dict[str, Any]:
+            r = await revision_handler("system/revision", op, {"data": {"prefix": "data/", **data}}, ctx)
+            assert r["status"] == 200, r
+            return r["result"]["data"]
 
         # Commit v1 with two paths bound.
         pathway.emit(
@@ -215,37 +226,21 @@ class TestApplyTranslation:
             Entity(type="test/file", data={"v": 1}),
             EmitContext.bootstrap(),
         )
-        r1 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, ctx,
-        )
-        v1 = r1["result"]["data"]["version"]
+        v1 = (await rev("commit"))["version"]
 
         # Now delete gone.txt and commit v2 — v2's trie should have the
-        # marker bound at data/gone.txt.
+        # marker bound at gone.txt.
         pathway.entity_tree.remove(
             pathway.entity_tree.normalize_uri("data/gone.txt"),
         )
-        r2 = await revision_handler(
-            "system/revision", "commit", {"data": {"prefix": ""}}, ctx,
-        )
-        v2 = r2["result"]["data"]["version"]
+        v2 = (await rev("commit"))["version"]
+        await rev("branch", name="at-v2")
 
-        # Manually re-bind data/gone.txt at the tree (simulating live
-        # state where the path exists) — checkout v2 should unbind it.
-        pathway.emit(
-            "data/gone.txt",
-            Entity(type="test/file", data={"v": "manual-restore"}),
-            EmitContext.bootstrap(),
-        )
+        await rev("checkout", version=v1)
         gone_uri = pathway.entity_tree.normalize_uri("data/gone.txt")
         assert pathway.entity_tree.get(gone_uri) is not None
 
-        co = await revision_handler(
-            "system/revision", "checkout",
-            {"data": {"prefix": "", "version": v2}},
-            ctx,
-        )
-        assert co["status"] == 200
+        await rev("checkout", version=v2)
 
         # Live invariant: the marker hash MUST NOT be the live binding.
         live_binding = pathway.entity_tree.get(gone_uri)
