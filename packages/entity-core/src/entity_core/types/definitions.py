@@ -782,26 +782,6 @@ def type_system_protocol_connect_authenticate() -> Entity:
     )
 
 
-def type_system_protocol_connect_renew() -> Entity:
-    """core `-E` E1 `system/protocol/connect/renew`, beside `authenticate`'s.
-
-    > ``replaces: {type_ref: "system/hash"}`` — *"the handshake token this
-    > renew replaces: the one the granter last delivered to this identity, or
-    > ZERO_HASH (§1.2) when it has delivered none."*
-
-    A floor type: the unconditional floor is 55 with it (`-E` E2a).
-    """
-    return Entity(
-        type="system/type",
-        data={
-            "name": "system/protocol/connect/renew",
-            "fields": {
-                "replaces": {"type_ref": "system/hash"},
-            },
-        },
-    )
-
-
 def type_system_protocol_connect_session_proof() -> Entity:
     """§3.8 `system/protocol/connect/session-proof` — a §9.5 core-floor type.
 
@@ -7648,7 +7628,6 @@ ALL_TYPE_DEFINITIONS = [
     type_system_protocol_error,
     type_system_protocol_connect_hello,
     type_system_protocol_connect_authenticate,
-    type_system_protocol_connect_renew,
     type_system_protocol_connect_session_proof,
     type_system_protocol_resource_target,
     type_system_protocol_execute,

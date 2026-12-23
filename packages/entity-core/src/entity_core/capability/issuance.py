@@ -95,6 +95,77 @@ def record_issuance(
     return h
 
 
+class IssuedRootsUnreadableError(StorageError):
+    """A record could not be judged, so the roots of an identity cannot be named.
+
+    Core `-F` F3: a withdrawal names every root issued to the identity, then
+    revokes each. A naming that skipped a record it could not read would leave
+    that token live **without saying so**, so :func:`issued_roots_for` fails
+    closed instead (go's ``capability.IssuedRootsFor`` does the same).
+    """
+
+
+def issued_roots_for(
+    entity_tree: Any,
+    content_store: Any,
+    grantee: Any,
+    *,
+    now_ms: int,
+    is_revoked: Any,
+) -> list[bytes]:
+    """Every unexpired, unrevoked root whose grantee is ``grantee`` and whose
+    issuance record this peer holds, in record order.
+
+    Core `-F` F3, §6.2 *Withdrawal reaches live connections*: *"an
+    implementation MUST be able to name every unexpired, unrevoked root whose
+    grantee is a given remote identity and whose issuance record it holds, the
+    tokens `authenticate` and `renew` delivered and those `request` minted
+    alike"*. The records are the index: every root is recorded at issuance
+    (§5.1) and its token names its grantee. ``is_revoked`` answers for one
+    hash (a marker names it).
+
+    Raises :class:`IssuedRootsUnreadableError` when a record is not bound to a
+    hash, its token is not in the content store, or the token's grantee or
+    validity interval cannot be read. ⛔ **Never skip one**: a withdrawal that
+    walked past it would report complete with a token still live.
+
+    A root that is not yet valid is named: it becomes live without another
+    mint, so a withdrawal must reach it.
+    """
+    from entity_core.capability.temporal import temporal_validity
+
+    want = normalize_hash(grantee)
+    if want is None:
+        raise IssuedRootsUnreadableError("the grantee to name roots for is not a hash")
+    roots: list[bytes] = []
+    for uri in entity_tree.list_prefix(entity_tree.normalize_uri(ISSUED_ROOT)):
+        h = normalize_hash(entity_tree.get(uri))
+        if h is None:
+            raise IssuedRootsUnreadableError(f"issuance record {uri} is not bound to a hash")
+        token = content_store.get(bytes(h))
+        data = getattr(token, "data", None)
+        if not isinstance(data, dict):
+            raise IssuedRootsUnreadableError(
+                f"the root issuance record {uri} names is not held, or has no data",
+            )
+        their = normalize_hash(data.get("grantee"))
+        if their is None:
+            raise IssuedRootsUnreadableError(f"the root at {uri} names no readable grantee")
+        if not hash_equals(their, want):
+            continue
+        ok, reason = temporal_validity(data, now_ms)
+        if not ok and reason is not None and reason.startswith("malformed"):
+            raise IssuedRootsUnreadableError(
+                f"the validity interval of the root at {uri} is {reason}",
+            )
+        if not ok and reason in ("expired", "empty_interval"):
+            continue
+        if is_revoked(bytes(h)):
+            continue
+        roots.append(bytes(h))
+    return roots
+
+
 #: How often a listening peer sweeps records whose root has ended (go's cadence).
 RECORD_SWEEP_INTERVAL_S = 600
 

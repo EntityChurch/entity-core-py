@@ -1,19 +1,16 @@
-"""-39-B B1: recording a fresh handshake token revokes every live one recorded
-for that identity, in the same step, so one identity holds one live token.
+"""Core `-F` F1: recording a fresh handshake token revokes nothing, so one
+identity may hold several live tokens, and F3 names every one of them.
 
-`PROPOSAL-POST-0.8.3.39-B-ONE-LIVE-HANDSHAKE-TOKEN-IS-KEYED-ON-THE-RECORD-AND-ONCE-SURVIVES-A-CLOCK-THAT-STEPS-BACK`
-DRAFT 2 §1: *"When the granter records a freshly minted handshake token for a
-remote identity (at `authenticate` or `renew`), it revokes (§5.1), in the same
-step, every handshake token it has recorded for that identity that is unexpired
-and unrevoked."* Rows B1-a (concurrent) and B1-b (sequential, which
-`test_p_a_replaced_handshake_token_is_revoked.py` already holds).
+`PROPOSAL-POST-0.8.4-F-A-MINT-REVOKES-NOTHING-AND-A-WITHDRAWAL-REVOKES-EVERY-ROOT-ISSUED-TO-THE-IDENTITY`
+DRAFT 1 withdraws `-39-B` B1 (*"it revokes, in the same step, every handshake
+token it has recorded for that identity"*). An identity can hold several: a mint
+revokes nothing (§4.2), and a withdrawal names every root from the issuance
+records (§6.2, :meth:`Peer.issued_roots_for`).
 
-⛔ **What go measured** (go `-27-f`): go left 7 live tokens from 16 concurrent
-authenticates and rust 2 from 6, because two sessions read the same prior from
-the slot. py passed only because its span had no ``await`` in it, and nothing
-enforced that. It is now one plain ``def``, ``Peer._record_handshake_token``,
-and the gate below holds it there. ``write_session`` also dropped the emit's
-status, so a refused slot write delivered a token the slot did not name.
+⛔ **This file asserted the inverse**: one live token per identity, with the
+record step kept a plain ``def`` so two sessions could not read one prior. With
+nothing revoked at the mint there is no prior to race on, and the rows are
+inverted rather than deleted.
 """
 
 from __future__ import annotations
@@ -70,17 +67,30 @@ def _slot(peer: Peer, identity_hash: bytes) -> bytes | None:
     return None if cached is None else cached[0].compute_hash()
 
 
-class TestTheRecordStepIsOneStep:
-    """The enforcement point: what makes B1 hold at py is structural."""
+class TestTheRecordStepRevokesNothing:
+    """The enforcement point for F1 at py: the one record step every mint site
+    calls writes no marker, and no mint site writes the slot around it."""
 
-    def test_the_record_step_is_not_a_coroutine(self) -> None:
-        assert not inspect.iscoroutinefunction(Peer._record_handshake_token), (
-            "an await in the record step lets two sessions read one prior (B1)"
+    def test_the_record_step_writes_no_marker(self) -> None:
+        tree = ast.parse(PEER_PY.read_text())
+        step = next(
+            fn for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef) and fn.name == "_record_handshake_token"
         )
+        called = {
+            getattr(n.func, "attr", None) or getattr(n.func, "id", None)
+            for n in ast.walk(step) if isinstance(n, ast.Call)
+        }
+        assert "write_revocation_marker" not in called, "a mint revokes nothing (-F F1)"
+
+    def test_the_replace_revoke_is_gone(self) -> None:
+        text = PEER_PY.read_text()
+        assert "_revoke_replaced_handshake_token" not in text
+        assert "def _replaced_handshake_token" not in text
 
     def test_no_mint_site_writes_the_slot_itself(self) -> None:
-        """Every revoke-and-write of the granter's slot goes through the one
-        step. A site that calls either half directly has reopened the race."""
+        """Every write of the granter's slot goes through the one step, which
+        also takes back the fresh record when the write is refused."""
         tree = ast.parse(PEER_PY.read_text())
         offenders: list[str] = []
         for fn in ast.walk(tree):
@@ -92,8 +102,6 @@ class TestTheRecordStepIsOneStep:
                 if not isinstance(node, ast.Call):
                     continue
                 name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
-                if name == "_revoke_replaced_handshake_token":
-                    offenders.append(f"{fn.name}:{node.lineno} revokes directly")
                 if name == "write_session" and any(
                     k.arg == "minted_capability" for k in node.keywords
                 ):
@@ -102,43 +110,38 @@ class TestTheRecordStepIsOneStep:
 
 
 class TestInterleavedMints:
-    """Two sessions read the same prior and both mint fresh. Whichever records
-    second revokes the first, because the step re-reads the slot."""
+    """Two sessions read the same prior and both mint fresh. All three stay
+    live, and the slot names whichever recorded last (the reuse index)."""
 
     @pytest.mark.parametrize("order", [(0, 1), (1, 0)])
-    def test_two_mints_from_one_prior_leave_one_live(self, order) -> None:
+    def test_two_mints_from_one_prior_leave_all_live(self, order) -> None:
         peer = _peer()
         remote = Keypair.generate()
         identity = create_identity_entity(remote)
         ih = identity.compute_hash()
         prior, _, _ = create_capability_token(peer.keypair, identity, _grants(0))
-        peer.content_store.put(prior)
+        peer._record_issuance(prior)
         write_session(
             peer.emit_pathway, peer.content_store, peer.entity_tree,
             remote_peer_id=remote.peer_id, remote_identity_hash=ih,
             minted_capability=(prior, []),
         )
-        # Both decided "fresh" against the same prior before either recorded.
         tokens = [create_capability_token(peer.keypair, identity, _grants(i))[0] for i in (1, 2)]
+        for t in tokens:
+            peer._record_issuance(t)
         for i in order:
             peer._record_handshake_token(
                 ih, tokens[i], remote_peer_id=remote.peer_id, remote_public_key=None,
             )
-        live = [t for t in [prior, *tokens] if not peer._capability_hash_is_revoked(t.compute_hash())]
-        assert len(live) == 1
-        assert live[0].compute_hash() == tokens[order[-1]].compute_hash()
-        assert _slot(peer, ih) == live[0].compute_hash()
+        everything = [t.compute_hash() for t in (prior, *tokens)]
+        assert not any(peer._capability_hash_is_revoked(h) for h in everything)
+        assert set(peer.issued_roots_for(ih)) == set(everything)
+        assert _slot(peer, ih) == tokens[order[-1]].compute_hash()
 
 
 class TestARefusedSlotWriteDeliversNothing:
-    """"In the same step" is both or neither (arch `-29-h` K-29b-2, go `-29-c`
-    §2): a mint whose slot write or revocation fails leaves the granter as it
-    was — the replaced token live, no fresh record bound, nothing delivered.
-
-    ⛔ This row asserted the opposite: py revoked the replaced token FIRST and
-    gave the fresh one a marker on a refused slot write, so a refused `renew`
-    changed the remote's authority and left a fresh record bound.
-    """
+    """A mint whose slot write is refused leaves the granter as it was: the
+    earlier token live, no fresh record bound, nothing delivered."""
 
     def _granter_with_a_live_token(self):
         from entity_core.capability.issuance import holds_issuance_record
@@ -184,28 +187,33 @@ class TestARefusedSlotWriteDeliversNothing:
             )
         self._left_as_it_was(peer, ih, prior, fresh)
 
-    def test_a_failed_revocation_leaves_the_granter_as_it_was(self, monkeypatch) -> None:
-        """The revocation is the LAST write, so its failure puts the slot back."""
+    def test_a_mint_attempts_no_revocation(self, monkeypatch) -> None:
+        """Inverted: this row failed the marker write and expected the mint to
+        fail. No marker is attempted now, so the mint lands and the earlier
+        token stays live with its record."""
         from entity_core.capability import revocation
+        from entity_core.capability.issuance import holds_issuance_record
 
         peer, remote, ih, prior, fresh = self._granter_with_a_live_token()
 
         def failing(*_a, **_k):
-            raise revocation.RevocationMarkerError("the marker did not land")
+            raise AssertionError("a mint wrote a revocation marker")
 
         monkeypatch.setattr(revocation, "write_revocation_marker", failing)
-        with pytest.raises(revocation.RevocationMarkerError):
-            peer._record_handshake_token(
-                ih, fresh, remote_peer_id=remote.peer_id, remote_public_key=None,
-            )
-        self._left_as_it_was(peer, ih, prior, fresh)
+        peer._record_handshake_token(
+            ih, fresh, remote_peer_id=remote.peer_id, remote_public_key=None,
+        )
+        assert _slot(peer, ih) == fresh.compute_hash()
+        assert not peer._capability_hash_is_revoked(prior.compute_hash())
+        assert holds_issuance_record(peer.entity_tree, prior.compute_hash())
 
 
 class TestB1aOverTheWire:
     @pytest.mark.asyncio
-    async def test_concurrent_authenticates_leave_one_live_token(self) -> None:
-        """B1-a: one identity, several sessions, authenticate concurrently at a
-        granter that mints fresh. At most one delivered token is honored."""
+    async def test_concurrent_authenticates_leave_every_token_live_and_named(self) -> None:
+        """Inverted B1-a: one identity, several sessions, authenticate
+        concurrently at a granter that mints fresh. Every delivered token is
+        honored, and F3 names each one."""
         server = _peer(_FreshEveryCall())
         await server.start("127.0.0.1", 0)
         port = server._server.sockets[0].getsockname()[1]
@@ -217,10 +225,9 @@ class TestB1aOverTheWire:
             )))
             delivered = {bytes(normalize_hash(c.capability["content_hash"])) for c in conns}
             assert len(delivered) > 1, "the policy did not force fresh mints"
-            live = [h for h in delivered if not server._capability_hash_is_revoked(h)]
-            assert len(live) == 1, f"{len(live)} live handshake tokens for one identity"
+            assert not any(server._capability_hash_is_revoked(h) for h in delivered)
             ih = create_identity_entity(client).compute_hash()
-            assert _slot(server, ih) == live[0]
+            assert delivered <= set(server.issued_roots_for(ih))
         finally:
             for c in conns:
                 c.close()

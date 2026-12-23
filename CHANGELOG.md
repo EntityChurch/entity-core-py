@@ -38,18 +38,21 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4**, plus three post-0.8.4 core proposals built ahead of their fold: **`-E`**
-DRAFT 2 with Amendment 1 (E1, E3, E6, E7; E2 needed no change here; E8's vector set has not been published yet),
-**`-A`** DRAFT 1's R4 and R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
+_Protocol: Entity Core Protocol **0.8.4**, plus four post-0.8.4 core proposals built ahead of their fold: **`-F`**
+DRAFT 1 (F1, F3; F2, F4 and F5 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
+here; E1 and its Amendment 1 are withdrawn; E8's vector set has not been published yet), **`-A`** DRAFT 1's R4 and
+R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
 
-- **`system/protocol/connect:renew` is signed.** Its params are a `system/protocol/connect/renew` entity naming the
-  handshake token it replaces (`replaces`), and it carries a session proof with `role: "renew"` over this session.
-  The old empty-params `renew` is now refused `400 invalid_request`. A caller renews with `Connection.renew()`, which
-  builds the request and adopts the token it returns.
-- **A `renew` always returns a newly minted token**, and the token it replaces is revoked. Adopt the returned token.
-  A `renew` naming a token that has been revoked is refused `403 capability_revoked`: open a new session instead.
+- **A newly minted handshake token no longer revokes the earlier one.** A token delivered at `authenticate`, at
+  `system/protocol/connect:renew`, or with the grant this peer sends when it dials stays valid until it expires or is
+  revoked, whatever is minted for the same identity afterwards. A second connection no longer ends the first, a
+  `renew` on one connection reaches no other, and handlers and policy entries a peer registered or configured under
+  an earlier token keep working. **To withdraw a peer completely, change its policy entry first, then revoke every
+  token `Peer.issued_roots_for(identity_hash)` returns.**
+- **A handler registered under a token keeps working when that token's issuance record is dropped**; revoking the
+  token still ends it. Policy entries already behaved this way.
 - **`system/capability:request` and `:delegate` refuse a token that would be born expired** (`ttl_ms: 0`, a negative
   `ttl_ms`, or a ceiling already in the past): `403 capability_expired`, and nothing is minted or stored.
 - **`system/type:validate` reads `type_name`**, not `type_path`. A request still sending `type_path` is validated
@@ -62,16 +65,18 @@ DRAFT 2 with Amendment 1 (E1, E3, E6, E7; E2 needed no change here; E8's vector 
 - **A signature under a key type this implementation does not verify is refused `400 unsupported_key_type`**, both
   for a request's author and for a delegation link's granter. It was `401` or `403`.
 
+`system/protocol/connect:renew` is unchanged from 0.11.0: it takes empty params and needs no signature.
+
 ### Fixed
 
 - **A capability created in the future is now judged not-yet-valid before anything else** about its time bounds.
   When its interval was also empty or already over, it was answered `capability_expired`.
-- **Replacing a handshake token now always revokes the previous one**, even when the token this peer holds from the
-  same identity has expired. A replacement could leave two live tokens for one identity.
 
 ### Added
 
-- The floor type `system/protocol/connect/renew`, published at `system/type/system/protocol/connect/renew`.
+- `Peer.issued_roots_for(identity_hash)`: every unexpired, unrevoked root token this peer issued to an identity,
+  from its issuance records, whichever operation minted it. It raises `IssuedRootsUnreadableError` rather than skip a
+  record it cannot read, so a withdrawal never reports complete with a token still live.
 
 ## [0.11.0] — 2026-12-03
 

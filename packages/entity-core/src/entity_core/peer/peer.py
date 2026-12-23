@@ -185,7 +185,6 @@ from entity_core.peer.session import Session
 from entity_core.peer.session_entity import (
     SessionWriteRefusedError,
     read_minted_capability,
-    read_minted_capability_hash,
     write_session,
 )
 from entity_core.primitives import Uint
@@ -1961,13 +1960,22 @@ class Peer:
                 return None, "permission_denied"
             # ⛔ `-41-C` F9 (DRAFT 5): the check re-reads every fact about the
             # kept chain that can change after the mint — still held, EVERY
-            # link's revocation (above), EVERY link's interval, and the root's
-            # issuance record (§5.5 *Root trust*). This read the `minted_under`
-            # link's own interval only and no issuance record, so a grant
-            # minted under a token whose ancestor had expired, or whose root's
-            # record was dropped, kept dispatching. Signatures and linkage are
-            # named by content hash and cannot change; they are not re-read.
-            from entity_core.capability.issuance import holds_issuance_record
+            # link's revocation (above), EVERY link's interval. This read the
+            # `minted_under` link's own interval only, so a grant minted under
+            # a token whose ancestor had expired kept dispatching. Signatures
+            # and linkage are named by content hash and cannot change; they
+            # are not re-read.
+            #
+            # ⚠ **The root's issuance record is NOT read** (§5.1: *"A stored
+            # entry carrying `minted_under` (§6.2) does not read its root's
+            # record"*; arch `-07-a` §6, and `-F` §5: *"a drop ends the
+            # token; a `revoke` ends both"*). §6.7 item 5 lists the record
+            # among what this check re-reads, and that clause contradicts
+            # §5.1 (SA-PY-150). This site read it while
+            # `policy_entry_is_live` did not, so py held both readings; after
+            # `-F` a peer SHOULD drop handshake-token records first, and on
+            # §6.7's reading each drop would end every handler registered
+            # under that token.
             from entity_core.capability.revocation import resolve_chain_links
 
             links = resolve_chain_links(
@@ -1990,17 +1998,6 @@ class Peer:
                         "rule 3; F9 `permission_denied`)", handler_pattern,
                     )
                     return None, "permission_denied"
-            root = links[-1]
-            if not holds_issuance_record(
-                self.entity_tree,
-                root.get("content_hash") or Entity.from_dict(root).compute_hash(),
-            ):
-                logger.warning(
-                    "Handler grant for %s: no issuance record of the root it "
-                    "was minted under (§5.5; F9 `permission_denied`)",
-                    handler_pattern,
-                )
-                return None, "permission_denied"
 
         return grant_entity.data, None
 
@@ -5111,6 +5108,27 @@ class Peer:
 
         return record_issuance(self.emit_pathway, token)
 
+    def issued_roots_for(self, identity_hash: bytes) -> list[bytes]:
+        """Every live root this peer issued to ``identity_hash`` (core `-F` F3).
+
+        The tokens `authenticate`, `renew` and the dialer's grant delivered and
+        those `request` minted alike, named from the issuance records. A peer
+        operator withdrawing an identity writes its policy entry first, then
+        `revoke`s every hash this returns (§6.2 *Withdrawal reaches live
+        connections*): a `revoke` before the write can be undone by a renewal
+        that mints from the old entry.
+
+        Raises :class:`~entity_core.capability.issuance.IssuedRootsUnreadableError`
+        rather than skip a record it cannot judge.
+        """
+        from entity_core.capability.issuance import issued_roots_for
+
+        return issued_roots_for(
+            self.entity_tree, self.content_store, identity_hash,
+            now_ms=int(time.time() * 1000),
+            is_revoked=self._capability_hash_is_revoked,
+        )
+
     def _capability_hash_is_revoked(self, link_hash: bytes) -> bool:
         """Does a marker or the bounded cache name ``link_hash``? (S-7, rev 9)
 
@@ -5834,31 +5852,27 @@ class Peer:
                     )
 
                 if minted_fresh:
-                    # -P §4.2 [MUST]: the token this mint replaces is revoked
-                    # as the new one is recorded, so CAP-4's withdrawal finds
-                    # every live token by naming one. A marker that cannot be
+                    # -F F1, §4.2 [MUST]: a mint revokes nothing. The slot
+                    # names the new token for reuse; every earlier token of
+                    # the identity stays as it was. A slot that cannot be
                     # written fails the mint: nothing is delivered.
-                    from entity_core.capability.revocation import RevocationMarkerError
-
                     try:
                         self._record_handshake_token(
                             remote_identity_hash, cap_entity,
                             remote_peer_id=remote_peer_id,
                             remote_public_key=conn_state.connect.remote_public_key_bytes,
                         )
-                    except (RevocationMarkerError, SessionWriteRefusedError) as exc:
+                    except SessionWriteRefusedError as exc:
                         logger.warning(
-                            "authenticate: the token this mint replaces could "
-                            "not be revoked or the new one recorded, so nothing "
-                            "is delivered: %s", exc,
+                            "authenticate: the new handshake token could not "
+                            "be recorded, so nothing is delivered: %s", exc,
                         )
                         await self._send_locked(
                             writer, conn_state,
                             Envelope(root=ExecuteResponse.error(
                                 request_id=request_id,
                                 message=(
-                                    "the handshake token this mint replaces "
-                                    "could not be revoked, or the new one "
+                                    "the new handshake token could not be "
                                     "recorded (§4.2)"
                                 ),
                             ).to_entity()),
@@ -6625,14 +6639,12 @@ class Peer:
         # hands out in both directions.
         grants = self.assemble_inbound_grants(who, grantee_hash) or []
         lifetime = self.handshake_lifetime_for(grantee_hash, who)
-        # -P §4.2, at the DIALING end: *"a token the dialing peer delivers
+        # §4.2, at the DIALING end: *"a token the dialing peer delivers
         # to the peer it dials is a handshake token that peer holds."* So
         # it shares the remote's one slot with the authenticate mint and
-        # the same reuse rule. ⛔ This minted fresh on every dial and
-        # recorded the token in no slot, so a withdrawal could find none
-        # of them (go `7439b93b` found the same at its dialer). Reuse is
-        # load-bearing: without it each dial would revoke the token a
-        # reverse-direction session to the same remote is using.
+        # the same reuse rule. Every token it mints is recorded at issuance
+        # (§5.1), so a withdrawal names it by grantee (-F F3,
+        # :meth:`issued_roots_for`); the slot is only the reuse index.
         held = (
             self._reusable_handshake_token(
                 grantee_hash, grants, active_hash_format, lifetime,
@@ -6667,9 +6679,9 @@ class Peer:
                 self._record_issuance(stored)
                 minted = stored
         if minted is not None:
-            # -P: revoke what this mint replaces, then the slot names the
-            # new token. A marker that does not land raises, and the arm
-            # below sends nothing.
+            # -F F1: the slot names the new token and nothing is revoked,
+            # at the dialing end as at the accepting one. A refused slot
+            # write raises, and the arm below sends nothing.
             self._record_handshake_token(
                 grantee_hash, minted,
                 remote_peer_id=who,
@@ -7037,170 +7049,98 @@ class Peer:
         conn_state: PeerConnectionState,
         writer: asyncio.StreamWriter,
         request_id: str,
-        request_hash: bytes | None,
-        params: Any,
-        included: Any,
+        request_hash: bytes | None = None,
     ) -> None:
-        """`connect:renew` on this established session `[MUST]` — signed, by
-        core `-E` E1 with Amendment 1.
+        """S-6 — `connect:renew` on this established session `[MUST]`.
 
-        It carries no `author` and no `capability` (§4.2a): the authority is
-        the session's, and a renewal that needed a live capability would be
-        unreachable by the holder whose capability has expired. **What it
-        carries instead is a session proof**, because its mint revokes the
-        identity's earlier handshake token on every session (§4.2), and an
-        unsigned operation on one session must have no effect beyond it
-        (§4.0).
+        > *"It returns what the authenticate exchange would deliver now … It
+        > needs neither `author` nor `capability`: it is the session's own
+        > (S-12)."*
 
-        The refusals, in order — each a different question:
+        Served here, beside `ping` and **ahead of capability verification**,
+        for the reason S-12 gives: the session itself is the authority, and a
+        renewal that required a live capability would be unreachable by the
+        one holder that needs it — the one whose capability has expired.
 
-        0. **§4.10 (h)'s rate bound**, which *"`connect:renew` counts
-           against"* → `429 rate_limited`. First, because it is an admission
-           bound: the point of counting a renewal is to not do the work.
-        1. **§4.7 step 4, Structure** — the params are a
-           `system/protocol/connect/renew` whose `replaces` is a
-           `system/hash` → else `400 invalid_request`, **before any proof
-           step** (Amendment 1 ruling 3). The pre-E1 empty params land here.
-        2. **§4.6 step 1, session binding** — exactly one proof; `role`
-           `"renew"`; `peer_id` the session's peer; `binding` and `channel`
-           this session's; `declarations` the params' hash → else `401
-           authentication_failed`.
-        3. **§4.6 step 2, proof of possession** under the session's peer's
-           key → else `401 authentication_failed`.
-        4. **§4.6 step 3, the token replaced** — `replaces` is the token this
-           peer last delivered to the identity (`ZERO_HASH` when none), and
-           no marker revokes it → else `403 capability_revoked`. **An expired
-           `replaces` passes**: expiry is what `renew` is for.
-        5. **the policy** — the §4.4 assembly is empty → `403`, the answer
-           the handshake gives, because a withdrawal is a policy change.
-        6. **the mint** — every candidate hash already revoked → the
-           `ConnectError` from `_mint_unrevoked`.
+        Two refusals, in this order, and each is a different question:
 
-        **A refused `renew` changes nothing** and leaves the session
-        established. **A served one always mints** (Amendment 1 ruling 1),
-        and recording it revokes the token it replaces (§4.2).
+        1. **the policy** — the §4.4 assembly is empty → `403`, the same
+           answer the handshake gives, because *"withdrawal is a policy
+           change"* and an empty assembly is what a withdrawal looks like
+           from here.
+        2. **the mint** — every candidate hash is already revoked → the
+           `ConnectError` from `_mint_unrevoked`, surfaced as its own status.
 
-        ⛔ **Step 4 and the record are one step**: nothing between them
-        awaits, so two renewals naming one token resolve to one mint and one
-        `403` — the same reason ``_record_handshake_token`` is a plain
-        ``def``. go holds a per-identity lock for it; py holds no await.
+        ⚠ **A third refusal stood first and is GONE** (revision 12): a key
+        revoked or denied here was `401 peer_revoked`, which S-9 named for
+        this surface in terms. S-9 is withdrawn, so a renewal is never
+        refused on account of the caller's key — only on what policy grants
+        it, which is refusal 1.
+
+        ⭐ **And a third refusal is now FIRST: §4.10 (h)'s rate bound**,
+        which *"`connect:renew` counts against"*. This docstring read *"the
+        handshake-rate bound is unbuilt at this seat, so the sentence has
+        nothing to count against yet — the line to come back to when S-1
+        lands"*. S-1 landed in this same change, and coming back to it is
+        what this is: a bound built at the accept path alone would have left
+        renewal as the one door an **authenticated** caller can flood
+        through without limit, which is the case the sentence exists for.
         """
-        from entity_core.handlers.connect import (
-            ConnectError,
-            handle_connect_renew,
-            renew_declarations,
-            renew_replaces,
-        )
+        from entity_core.handlers.connect import ConnectError, handle_connect_renew
         from entity_core.protocol.auth import create_peer_entity
-        from entity_core.protocol.session_proof import ROLE_RENEW, verify_session_proof
-        from entity_core.utils.ecf import ZERO_HASH, hash_equals
 
-        async def refuse(status: int, code: str, message: str) -> None:
-            response = ExecuteResponse(
+        session = conn_state.session
+        if session is None:  # pragma: no cover - established path only
+            # §4.7 step 3's code, since `connection_sequence_error` is
+            # retired. Unreachable: `renew` is dispatched from the
+            # established boundary, so a `None` session here is a defect in
+            # this peer's own state keeping rather than anything the caller
+            # did — which is why the message says so instead of describing
+            # the request.
+            response = ExecuteResponse.conflict(
                 request_id=request_id,
-                status=Uint(status),
-                result={"code": code, "message": message},
+                message=(
+                    "connect:renew needs an established session, and this "
+                    "connection holds none — a local state defect"
+                ),
+                code="connection_already_established",
             )
             await self._send_locked(
                 writer, conn_state, Envelope(root=response.to_entity()),
                 request_hash=request_hash,
             )
-
-        session = conn_state.session
-        if session is None:  # pragma: no cover - established path only
-            # §4.7 step 3's code. Unreachable: `renew` is dispatched from the
-            # established boundary, so a `None` session here is a defect in
-            # this peer's own state keeping, and the message says so.
-            await refuse(
-                409, "connection_already_established",
-                "connect:renew needs an established session, and this "
-                "connection holds none — a local state defect",
-            )
             return
 
-        # 0 — §4.10 (h). Renewal is the one connect operation an established
-        # caller can repeat without limit, so the bound that does not count
-        # it is the bound an authenticated peer walks around.
+        # ⭐ **§4.10 (h) counts `renew`, and this is the refusal it names.**
+        # *"`connect:renew` counts against it and is refused 429
+        # `rate_limited` past it."* It is taken FIRST, ahead of both refusals
+        # below, because it is an admission bound: the point of counting a
+        # renewal is to not do the work, and the policy assembly and the mint
+        # are the work. Renewal is also the one connect operation an
+        # established caller can repeat without limit, so the bound that does
+        # not count it is the bound an authenticated peer walks around.
         source = _handshake_source(conn_state.observed_address)
         if not self._handshake_rate_admit(source):
-            await refuse(
-                429, "rate_limited",
-                "`connect:renew` counts against the handshake rate bound "
-                "(§4.10 (h)) and this source is past it",
+            response = ExecuteResponse(
+                request_id=request_id,
+                status=Uint(429),
+                result={
+                    "code": "rate_limited",
+                    "message": (
+                        "`connect:renew` counts against the handshake rate "
+                        "bound (§4.10 (h)) and this source is past it"
+                    ),
+                },
             )
-            return
-
-        # 1 — §4.7 step 4, before the proof (Amendment 1 ruling 3).
-        replaces = renew_replaces(params)
-        if replaces is None:
-            await refuse(
-                400, "invalid_request",
-                "renew's params are not a system/protocol/connect/renew whose "
-                "`replaces` is a system/hash (§4.7 step 4, core -E E1)",
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
         remote_peer_id = session.remote_peer_id
         identity_hash = bytes(session.remote_identity_hash or b"")
-        active_format = conn_state.connect.active_hash_format
 
-        # The grantee is the identity this session authenticated. §4.5a item
-        # 1a pins a `system/peer`'s hash to the floor whatever the active
-        # format, so this is the entity the handshake named.
-        from entity_core.crypto.identity import (
-            KEY_TYPE_BYTE_TO_ENTITY_DATA,
-            decode_peer_id,
-        )
-
-        key_type = "ed25519"
-        try:
-            kt_byte, _ht, _digest = decode_peer_id(remote_peer_id)
-            key_type = KEY_TYPE_BYTE_TO_ENTITY_DATA.get(kt_byte, "ed25519")
-        except Exception:  # noqa: BLE001 - a malformed peer-id is not fatal here
-            pass
-        grantee_identity = create_peer_entity(session.remote_public_key, key_type)
-
-        # 2 and 3 — §4.6 steps 1–2, the predicate the handshake's two proofs
-        # run, under the session's active format (Amendment 1 ruling 2).
-        proof_defect = verify_session_proof(
-            included,
-            expected_role=ROLE_RENEW,
-            expected_peer_id=remote_peer_id,
-            expected_binding=conn_state.connect.binding,
-            expected_channel=conn_state.connect.channel,
-            expected_declarations=renew_declarations(params, active_format),
-            public_key=session.remote_public_key,
-            key_type=key_type,
-            proof_format=active_format,
-        )
-        if proof_defect is not None:
-            await refuse(
-                401, "authentication_failed",
-                f"{proof_defect} (§4.6 steps 1–2, core -E E1)",
-            )
-            return
-
-        # ⛔ NO AWAIT FROM HERE UNTIL THE RECORD IS WRITTEN — step 4 and the
-        # record are one step (see the docstring).
-        #
-        # 4 — §4.6 step 3: the last-delivered record, read whatever the
-        # token's expiry, and never the issuance record (§5.1 lets that go).
-        last = read_minted_capability_hash(
-            self.content_store, self.entity_tree, identity_hash,
-        ) if identity_hash else None
-        expected = last if last is not None else ZERO_HASH
-        if not hash_equals(replaces, expected) or (
-            last is not None and self._capability_hash_is_revoked(last)
-        ):
-            await refuse(
-                403, "capability_revoked",
-                "renew's `replaces` is not the handshake token this peer last "
-                "delivered to the renewer, or a marker revokes it (§4.6 step "
-                "3, core -E E1)",
-            )
-            return
-
-        # 5 — the policy.
         grants = self.assemble_inbound_grants(remote_peer_id, identity_hash)
         if not grants:
             response = ExecuteResponse.forbidden(
@@ -7217,131 +7157,107 @@ class Peer:
             )
             return
 
-        # S-7 rev 10 — the same lifetime lookup the handshake runs.
-        lifetime = self.handshake_lifetime_for(identity_hash, remote_peer_id)
+        # The grantee is the identity this session authenticated. §4.5a item
+        # 1a pins a `system/peer`'s hash to the floor whatever the
+        # connection's active format, so the reconstruction here is the same
+        # entity the handshake named — and `Session` computes
+        # `remote_identity_hash` from exactly this constructor, so a mismatch
+        # would be a bug in one of two places rather than a wire variant.
+        from entity_core.crypto.identity import (
+            KEY_TYPE_BYTE_TO_ENTITY_DATA,
+            decode_peer_id,
+        )
+
+        key_type = "ed25519"
         try:
-            response, out_included, cap_entity = handle_connect_renew(
+            kt_byte, _ht, _digest = decode_peer_id(remote_peer_id)
+            key_type = KEY_TYPE_BYTE_TO_ENTITY_DATA.get(kt_byte, "ed25519")
+        except Exception:  # noqa: BLE001 - a malformed peer-id is not fatal here
+            pass
+        grantee_identity = create_peer_entity(
+            session.remote_public_key, key_type,
+        )
+
+        # S-7 rev 10 — the same lookup the handshake runs. A renewal that
+        # re-read a fixed default would quietly undo the scoping for every
+        # long-lived client of a key the operator named.
+        lifetime = self.handshake_lifetime_for(identity_hash, remote_peer_id)
+        # §4.2's reuse rule, the one authenticate and the §6.5 (b) dialer run:
+        # renew *"returns what the authenticate exchange would deliver now"*.
+        # §4.2: a granter MAY return a token it already delivered.
+        held = self._reusable_handshake_token(
+            identity_hash, grants, conn_state.connect.active_hash_format,
+            lifetime,
+        )
+        try:
+            response, included, cap_entity = handle_connect_renew(
                 self.keypair,
                 grantee_identity,
                 grants,
-                active_format=active_format,
+                active_format=conn_state.connect.active_hash_format,
                 expires_in_ms=lifetime,
                 # S-8 / go's T-1: stamped by `F`, the clock validity is
-                # judged on.
+                # judged on — the whole point of renewal through a stepped
+                # seam is that the token it mints is valid on that clock.
                 now_ms=int(time.time() * 1000),
                 hash_is_revoked=self._capability_hash_is_revoked,
                 record_issuance=self._record_issuance,
+                held=held,
             )
         except ConnectError as exc:
-            await refuse(
-                getattr(exc, "status", 403) or 403,
-                getattr(exc, "code", "capability_revoked"),
-                str(exc),
+            response = ExecuteResponse(
+                request_id=request_id,
+                status=Uint(getattr(exc, "status", 403) or 403),
+                result={
+                    "code": getattr(exc, "code", "capability_revoked"),
+                    "message": str(exc),
+                },
+            )
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
 
         response.request_id = request_id
-        # §4.2 [MUST], as -39-B B1 keys it: recording a fresh token revokes,
-        # in the same step, every live one recorded for the identity.
-        from entity_core.capability.revocation import RevocationMarkerError
-
+        # -F F1, §4.2 [MUST]: a mint revokes nothing, and a renewal never
+        # implies revocation (§5.1).
         try:
-            self._record_handshake_token(
-                identity_hash, cap_entity,
-                remote_peer_id=remote_peer_id,
-                remote_public_key=session.remote_public_key,
+            # R6 / §9.1 R6-a — the granter side records what it minted, so
+            # the next handshake's R3a lookup finds the token the holder is
+            # actually using. A held token is already what the slot names.
+            if held is None:
+                self._record_handshake_token(
+                    identity_hash, cap_entity,
+                    remote_peer_id=remote_peer_id,
+                    remote_public_key=session.remote_public_key,
+                )
+        except SessionWriteRefusedError as exc:
+            response = ExecuteResponse(
+                request_id=request_id,
+                status=Uint(getattr(exc, "status", 500) or 500),
+                result={
+                    "code": getattr(exc, "code", "internal_error"),
+                    "message": (
+                        f"the renewed token could not be recorded, so none "
+                        f"is delivered (§4.2): {exc}"
+                    ),
+                },
             )
-        except (RevocationMarkerError, SessionWriteRefusedError) as exc:
-            await refuse(
-                getattr(exc, "status", 500) or 500,
-                getattr(exc, "code", "internal_error"),
-                f"the token this renewal replaces could not be revoked, or "
-                f"the new one recorded, so none is delivered (§4.2): {exc}",
+            await self._send_locked(
+                writer, conn_state, Envelope(root=response.to_entity()),
+                request_hash=request_hash,
             )
             return
         await self._send_locked(
             writer, conn_state,
-            Envelope(root=response.to_entity(), included=out_included),
+            Envelope(root=response.to_entity(), included=included),
             request_hash=request_hash,
         )
-        logger.debug("[connect] renew -> fresh grant for %s", remote_peer_id[:8])
-
-    def _revoke_replaced_handshake_token(
-        self, remote_identity_hash: bytes | None, new_token_hash: bytes,
-    ) -> bytes | None:
-        """-P §4.2: revoke the handshake token a fresh mint replaces.
-
-        > *"When the authenticate exchange or `connect:renew` delivers a
-        > freshly minted token to a remote identity to which this granter
-        > previously delivered one that is unexpired and unrevoked, the
-        > granter revokes the previous token (§5.1) when it records the new
-        > one. So a granter holds at most one live handshake token per remote
-        > identity. This holds at both ends of a handshake."*
-
-        The previous token is the one the remote's session slot names
-        (`minted_capability`), which every handshake mint at this peer —
-        dialed or dialing — records into. Called before the slot is
-        overwritten. Returns the hash revoked, or ``None``.
-
-        ⛔ **Until -P the slot was simply overwritten** (`write_session`), so a
-        replaced token stayed live — indefinitely, when its policy entry set
-        no `ttl_ms` — and CAP-4's withdrawal, which names *the* token
-        delivered to a remote, could not find it.
-
-        Raises :class:`RevocationMarkerError` when the marker does not land:
-        the caller fails the mint rather than deliver a second live token.
-        """
-        from entity_core.capability.revocation import write_revocation_marker
-
-        previous_hash = self._replaced_handshake_token(
-            remote_identity_hash, new_token_hash,
-        )
-        if previous_hash is None or not remote_identity_hash:
-            return None
-        write_revocation_marker(
-            self.emit_pathway, previous_hash,
-            emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
-        )
         logger.debug(
-            "[-P] revoked the handshake token %s replaced for %s",
-            previous_hash.hex()[:16], remote_identity_hash.hex()[:16],
+            "[connect] renew -> %s grant for %s",
+            "held" if held is not None else "fresh", remote_peer_id[:8],
         )
-        return previous_hash
-
-    def _replaced_handshake_token(
-        self, remote_identity_hash: bytes | None, new_token_hash: bytes,
-    ) -> bytes | None:
-        """The live handshake token a fresh mint for this identity replaces,
-        as the slot names it now — or ``None``. Reads only; writes nothing."""
-        from entity_core.capability.temporal import temporal_validity
-        from entity_core.utils.ecf import hash_equals
-
-        if not remote_identity_hash:
-            return None
-        # ⛔ **Read the slot's hash, not ``read_minted_capability``**, which
-        # answers ``None`` once the session's ``expires_at`` passes — and that
-        # is the expiry of whichever token was written LAST, held or minted.
-        # So a live minted token behind an expired held one was never
-        # revoked, and the granter held two live handshake tokens for one
-        # identity. The token's own validity is judged below.
-        previous_hash = read_minted_capability_hash(
-            self.content_store, self.entity_tree, remote_identity_hash,
-        )
-        if previous_hash is None:
-            return None
-        previous = self.content_store.get(previous_hash)
-        if previous is None:
-            return None
-        if hash_equals(previous_hash, new_token_hash):
-            return None
-        if self._capability_hash_is_revoked(previous_hash):
-            return None
-        ok, reason = temporal_validity(previous.data or {}, int(time.time() * 1000))
-        if not ok and reason in ("expired", "empty_interval"):
-            # An ended token is already outside every withdrawal; a marker
-            # would only be a record nobody reads.
-            return None
-        return previous_hash
 
     def _record_handshake_token(
         self,
@@ -7351,56 +7267,37 @@ class Peer:
         remote_peer_id: str,
         remote_public_key: bytes | None,
     ) -> None:
-        """-39-B B1: record a freshly minted handshake token, in one step.
+        """Record a freshly minted handshake token in the remote's slot.
 
-        > *"When the granter records a freshly minted handshake token for a
-        > remote identity (at `authenticate` or `renew`), it revokes (§5.1),
-        > in the same step, every handshake token it has recorded for that
-        > identity that is unexpired and unrevoked."*
+        Core `-F` F1, §4.2: *"**A mint revokes nothing `[MUST]`.** A token
+        minted for an identity, at `authenticate` or `renew`, leaves every
+        earlier token of that identity as it was: the granter neither revokes
+        one nor drops its record because it minted another."* So this writes
+        the slot and nothing else.
 
-        The slot (`minted_capability`) is the record every handshake mint
-        here writes, so it names the one live token, and revoking what it
-        names *now* is revoking every one recorded. Then the slot names the
-        new token. Every fresh mint at this peer (authenticate, renew, the
-        dialer's grant) records through here and nowhere else.
+        The slot (`minted_capability`) is an index for §4.2's reuse and names
+        the **latest** token, not every live one (`EXTENSION-NETWORK` §6.6 as
+        corrected with `-F`). Every root this peer issued to the identity is
+        named from the issuance records instead: :meth:`issued_roots_for`.
+        Every fresh mint here (authenticate, renew, the dialer's grant)
+        records through this method.
 
-        ⛔ **This is a plain ``def`` ON PURPOSE, and it must stay one.** The
-        read of the slot, the marker and the slot write are one step only
-        because nothing can run between them on the event loop. An ``await``
-        in here would let two sessions read the same prior and leave two live
-        tokens, which is the race go measured at go and rust (`-27-f`). go
-        holds a per-identity lock; py holds no await.
-        ``test_b1_one_live_handshake_token`` fails if this becomes a coroutine
-        or if a mint site writes the slot itself.
+        ⛔ **This revoked the token the slot named before** (`-P`, re-keyed by
+        `-39-B` B1), and that revoke is what `-F` withdraws: it let a `renew`
+        on one session end the token another session was using (§4.0), and
+        ended every handler and policy entry registered or configured under
+        the old token at each re-mint (`-F` §1 C2).
+        ``test_p_a_replaced_handshake_token_is_revoked`` and
+        ``test_b1_one_live_handshake_token`` assert the inverse now.
 
-        Raises :class:`RevocationMarkerError` or :class:`SessionWriteRefusedError`;
-        the caller delivers nothing, and the granter is left as it was.
-
-        ⭐ **"In the same step" is both or neither** (arch `-29-h` K-29b-2,
-        relayed in go `-29-c` §2; core §4.2). If the slot write or the
-        revocation fails, no fresh record stays bound and no earlier token is
-        revoked. ⛔ **This revoked the replaced token FIRST**, so a refused
-        slot write left the remote's live token revoked (a refused `renew`
-        changed the remote's authority), and the fresh token's issuance
-        record stayed bound — a recorded, unexpired, unrevoked token is one
-        the granter MAY return later; it got a marker instead. Now: read the
-        replaced token, snapshot the slot, write the slot, revoke the replaced
-        token LAST, and put the snapshot back on any failure.
+        Raises :class:`SessionWriteRefusedError`; the caller delivers nothing,
+        and the fresh token's issuance record is removed, so a token that was
+        never delivered is not left recorded.
         """
         from entity_core.capability.issuance import issuance_record_path
-        from entity_core.capability.revocation import write_revocation_marker
-        from entity_core.peer.session_entity import session_path
 
         tree = self.entity_tree
-        token_hash = token.compute_hash()
-        replaced = self._replaced_handshake_token(remote_identity_hash, token_hash)
-        slot_uri = (
-            tree.normalize_uri(session_path(remote_identity_hash))
-            if remote_identity_hash else None
-        )
-        slot_before = tree.get(slot_uri) if slot_uri is not None else None
-        record_uri = tree.normalize_uri(issuance_record_path(token_hash))
-
+        record_uri = tree.normalize_uri(issuance_record_path(token.compute_hash()))
         try:
             write_session(
                 self.emit_pathway,
@@ -7411,24 +7308,7 @@ class Peer:
                 remote_public_key=remote_public_key,
                 minted_capability=(token, []),
             )
-            if replaced is not None:
-                write_revocation_marker(
-                    self.emit_pathway, replaced,
-                    emit_ctx=EmitContext.bootstrap(),
-                    revoked_at=int(time.time() * 1000),
-                )
-                logger.debug(
-                    "[-P] revoked the handshake token %s replaced for %s",
-                    replaced.hex()[:16], (remote_identity_hash or b"").hex()[:16],
-                )
         except BaseException:
-            # Put back what this mint wrote: the slot as it stood, and no
-            # record of the token that was never delivered.
-            if slot_uri is not None:
-                if slot_before is None:
-                    tree.remove(slot_uri)
-                else:
-                    tree.set(slot_uri, slot_before)
             if tree.get(record_uri) is not None:
                 tree.remove(record_uri)
             raise
@@ -8905,7 +8785,6 @@ class Peer:
             if operation == "renew":
                 await self._serve_connect_renew(
                     conn_state, writer, request_id, request_hash,
-                    params, envelope.included,
                 )
                 return
             # ⛔ **The `401 invalid_nonce` arm for a second `authenticate`

@@ -59,8 +59,8 @@ from entity_handlers.handlers import HANDLERS_HANDLER_PATTERN, handlers_handler
 
 
 def _record_issued(peer, token) -> None:
-    """This peer minted ``token``, so it holds its issuance record (-K) —
-    which `-41-C` F9's dispatch check re-reads at the root."""
+    """This peer minted ``token``, so it holds its issuance record (-K), as a
+    root this peer issued does. Dispatch does not read it (§5.1, SA-PY-150)."""
     from entity_core.capability.issuance import record_issuance
     from entity_core.storage.emit import EmitContext
 
@@ -613,16 +613,65 @@ def test_f9_an_expired_ancestor_refuses_the_grant() -> None:
     assert peer._get_handler_grant("app/f9") is None
 
 
-def test_f9_a_dropped_root_issuance_record_refuses_the_grant() -> None:
-    """The root's issuance record (§5.5 *Root trust*) is re-read at dispatch.
+def test_a_dropped_root_issuance_record_leaves_the_grant_dispatching() -> None:
+    """§5.1: *"A stored entry carrying `minted_under` (§6.2) does not read its
+    root's record."* A drop ends the root at this peer; a `revoke` ends both
+    (arch `-07-a` §6, core `-F` §5).
 
-    Mutation-red: drop the `holds_issuance_record` arm and this dispatches.
+    ⛔ **Inverted.** This row was ``test_f9_a_dropped_root_issuance_record_
+    refuses_the_grant``, built from §6.7 item 5, which lists the record among
+    what the check re-reads. The two sentences contradict (SA-PY-150), and
+    py's policy entries already took §5.1's reading. Control: a revoked root
+    refuses the grant.
     """
     from entity_core.capability.issuance import issuance_record_path
+    from entity_core.capability.revocation import write_revocation_marker
 
     peer, root = _f9_peer_with_grant_under(_two_link_chain)
     assert peer._get_handler_grant("app/f9") is not None, "control"
     peer.entity_tree.remove(
         peer.entity_tree.normalize_uri(issuance_record_path(root.compute_hash())),
     )
+    assert peer._get_handler_grant("app/f9") is not None, "a dropped record ended the grant"
+    write_revocation_marker(
+        peer.emit_pathway, root.compute_hash(),
+        emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
+    )
     assert peer._get_handler_grant("app/f9") is None
+
+
+def test_both_minted_under_readers_agree_on_a_dropped_root_record() -> None:
+    """SA-PY-150's enforcement point: the two readers of `minted_under` answer
+    a dropped root record the same way, and a `revoke` the same way.
+
+    py had built §6.7 item 5's reading at handler-grant dispatch and §5.1's at
+    a policy entry, so a dropped handshake-token record ended the handlers
+    registered under it and left the entries configured under it. A reader
+    that reads the record again at one site fails here.
+    """
+    from entity_core.capability.issuance import issuance_record_path
+    from entity_core.capability.record_lifetime import policy_entry_is_live
+    from entity_core.capability.revocation import write_revocation_marker
+
+    peer, root = _f9_peer_with_grant_under(_two_link_chain)
+    tree = peer.entity_tree
+    grant = peer.content_store.get(bytes(tree.get(tree.normalize_uri("system/capability/grants/app/f9"))))
+    leaf_hash = grant.data["minted_under"]
+    entry = {"grants": [g.to_dict() for g in _NARROW], "minted_under": leaf_hash}
+
+    def both() -> tuple[bool, bool]:
+        return (
+            peer._get_handler_grant("app/f9") is not None,
+            policy_entry_is_live(entry, peer.entity_tree, peer.content_store),
+        )
+
+    assert both() == (True, True), "control"
+    peer.entity_tree.remove(
+        peer.entity_tree.normalize_uri(issuance_record_path(root.compute_hash())),
+    )
+    assert both() == (True, True), "a dropped root record ended one reader and not the other"
+    write_revocation_marker(
+        peer.emit_pathway, root.compute_hash(),
+        emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
+    )
+    assert both() == (False, False)

@@ -1,19 +1,16 @@
-"""-P: a token a new mint replaces is revoked, so withdrawal can name what is
-outstanding.
+"""Core `-F` F1: a mint revokes nothing, so an earlier handshake token stays live.
 
-`PROPOSAL-POST-0.8.3.33-P-A-TOKEN-A-NEW-MINT-REPLACES-IS-REVOKED-SO-WITHDRAWAL-CAN-NAME-WHAT-IS-OUTSTANDING`
-DRAFT 2 §4.2 `[MUST]`: *"When the authenticate exchange or `connect:renew`
-delivers a freshly minted token to a remote identity to which this granter
-previously delivered one that is unexpired and unrevoked, the granter revokes
-the previous token (§5.1) when it records the new one … This holds at both
-ends of a handshake."* §5's rows, with the refusal code DRAFT 2 corrects to:
-`403 capability_revoked`.
+`PROPOSAL-POST-0.8.4-F-A-MINT-REVOKES-NOTHING-AND-A-WITHDRAWAL-REVOKES-EVERY-ROOT-ISSUED-TO-THE-IDENTITY`
+DRAFT 1 §4.2 `[MUST]`: *"A token minted for an identity, at `authenticate` or
+`renew`, leaves every earlier token of that identity as it was: the granter
+neither revokes one nor drops its record because it minted another. This holds
+at both ends of a handshake."* §6's rows F-1 to F-5.
 
-⛔ **What this peer did.** `write_session` overwrote the slot (`minted_capability`)
-on every fresh mint, so the replaced token stayed live — indefinitely, when its
-policy entry set no `ttl_ms` — and a CAP-4 withdrawal, which names *the* token
-delivered to a remote, could not find it. The dialing end minted a fresh
-reciprocal grant on every rendezvous dial and recorded it in no slot at all.
+⛔ **This file asserted the inverse** (`-P` §4.2, folded at `0.8.3.38`): a
+replaced token was refused `403 capability_revoked`. `-F` withdraws that rule:
+a `renew` on one session ended the token another session was using (§4.0), and
+every handler and policy entry registered or configured under the old token
+ended at each re-mint (`-F` §1 C2). The rows are inverted, not deleted.
 """
 
 from __future__ import annotations
@@ -23,16 +20,23 @@ import time
 import pytest
 
 from entity_core.capability.grant import Grant, create_capability_token
-from entity_core.capability.revocation import marker_exists
+from entity_core.capability.issuance import holds_issuance_record
+from entity_core.capability.revocation import marker_exists, write_revocation_marker
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
-from entity_core.peer.session_entity import read_minted_capability, write_session
+from entity_core.peer.session_entity import read_minted_capability
 from entity_core.protocol.auth import create_identity_entity
+from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import normalize_hash
 
 WIDE = [Grant.create(handlers=["system/tree"], operations=["get", "put"], resources=["*"])]
 NARROW = [Grant.create(handlers=["system/tree"], operations=["get"], resources=["*"])]
+#: R may also `request` a root, for F-5's third kind of root.
+REQUESTING = [
+    *NARROW,
+    Grant.create(handlers=["system/capability"], operations=["request"], resources=["*"]),
+]
 
 
 class _Policy:
@@ -74,6 +78,16 @@ def _hash_of(cap: dict) -> bytes:
     return bytes(normalize_hash(cap["content_hash"]))
 
 
+async def _renew(conn: Connection, server_peer_id: str):
+    """The bare `renew` of `0.8.4.9`: unsigned, empty params (`-E` Am. 2)."""
+    return await conn.execute(
+        uri=f"entity://{server_peer_id}/system/protocol/connect",
+        operation="renew",
+        params={"type": "primitive/any", "data": {}},
+        authenticated=False,
+    )
+
+
 @pytest.fixture
 async def granter():
     policy = _Policy(WIDE)
@@ -87,9 +101,9 @@ async def granter():
 
 class TestTheDialedEnd:
     @pytest.mark.asyncio
-    async def test_a_replaced_token_is_refused_capability_revoked(self, granter) -> None:
-        """§5 row 1: authenticate as R and keep T1; change R's policy entry;
-        reconnect and receive T2; present T1 on a fresh session."""
+    async def test_a_scope_change_leaves_the_earlier_token_live(self, granter) -> None:
+        """F-1: authenticate as R and keep T1; change R's policy entry;
+        reconnect and receive T2 ≠ T1; present T1 on a fresh session."""
         server, policy = granter
         client = Keypair.generate()
         first = await Connection.connect("127.0.0.1", _port(server), client)
@@ -101,9 +115,10 @@ class TestTheDialedEnd:
         second = await Connection.connect("127.0.0.1", _port(server), client)
         try:
             assert _hash_of(second.capability) != _hash_of(t1), "scope changed, so T2 is fresh"
-            assert _pair(await _get(second, server.peer_id, t1, t1_chain)) == (
-                403, "capability_revoked",
+            assert _pair(await _get(second, server.peer_id, t1, t1_chain))[0] == 404, (
+                "the mint of T2 ended T1"
             )
+            assert not marker_exists(server.entity_tree, _hash_of(t1))
             # Control: T2 is accepted.
             assert _pair(await _get(second, server.peer_id))[0] == 404
         finally:
@@ -111,8 +126,7 @@ class TestTheDialedEnd:
 
     @pytest.mark.asyncio
     async def test_an_unchanged_policy_reuses_and_revokes_nothing(self, granter) -> None:
-        """§4.2's reuse is what keeps the rule from revoking a live session's
-        token on every reconnect."""
+        """§4.2's reuse: an unchanged policy hands back the token delivered."""
         server, _policy = granter
         client = Keypair.generate()
         first = await Connection.connect("127.0.0.1", _port(server), client)
@@ -126,73 +140,151 @@ class TestTheDialedEnd:
             second.close()
 
     @pytest.mark.asyncio
-    async def test_a_renewal_revokes_what_it_replaces(self, granter) -> None:
-        """A renewal that mints fresh — the scope changed — revokes the token
-        it replaces."""
+    async def test_a_renewal_leaves_the_earlier_token_live(self, granter) -> None:
+        """F-2: R holds T1; R's entry changes, so each mint is fresh; `renew`
+        delivers T2; the entry changes again and a fresh `authenticate`
+        delivers T3; T1 is accepted after each, and its record is held (F1's
+        *drops no record*: a dropped record would refuse it)."""
         server, policy = granter
-        conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
+        client = Keypair.generate()
+        conn = await Connection.connect("127.0.0.1", _port(server), client)
         try:
             t1, t1_chain = conn.capability, conn.capability_chain
             policy.grants = NARROW
-            renewed = await conn.renew(timeout=5.0)
+            renewed = await _renew(conn, server.peer_id)
             assert int(renewed.status) == 200, renewed.result
             t2_hash = bytes(renewed.result["data"]["token"])
             assert t2_hash != _hash_of(t1)
-            assert _pair(await _get(conn, server.peer_id, t1, t1_chain)) == (
-                403, "capability_revoked",
-            )
+            assert _pair(await _get(conn, server.peer_id, t1, t1_chain))[0] == 404
+            assert holds_issuance_record(server.entity_tree, _hash_of(t1))
+
+            policy.grants = WIDE
+            again = await Connection.connect("127.0.0.1", _port(server), client)
+            try:
+                t3_hash = _hash_of(again.capability)
+                assert t3_hash not in (_hash_of(t1), t2_hash), "T3 is fresh"
+                assert _pair(await _get(again, server.peer_id, t1, t1_chain))[0] == 404
+                assert holds_issuance_record(server.entity_tree, _hash_of(t1))
+            finally:
+                again.close()
         finally:
             conn.close()
 
     @pytest.mark.asyncio
-    async def test_a_renewal_under_unchanged_policy_mints_and_revokes(self, granter) -> None:
-        """A `renew` always mints (core `-E` Amendment 1 ruling 1), so under
-        unchanged policy too the token it names is revoked.
+    async def test_a_renew_on_one_session_reaches_no_other(self, granter) -> None:
+        """F-3, §4.0's invariant: R holds s1 and s2 with T1 in use on s1; R's
+        entry changes; `renew` on s2 mints fresh; a request under T1 on s1 is
+        accepted."""
+        server, policy = granter
+        client = Keypair.generate()
+        s1 = await Connection.connect("127.0.0.1", _port(server), client)
+        s2 = await Connection.connect("127.0.0.1", _port(server), client)
+        try:
+            t1 = s1.capability
+            policy.grants = NARROW
+            renewed = await _renew(s2, server.peer_id)
+            assert int(renewed.status) == 200, renewed.result
+            assert bytes(renewed.result["data"]["token"]) != _hash_of(t1)
+            assert _pair(await _get(s1, server.peer_id))[0] == 404, (
+                "a renew on s2 ended the token s1 is using"
+            )
+        finally:
+            s1.close()
+            s2.close()
 
-        ⛔ **This row asserted the opposite** — the held token handed back and
-        nothing revoked — because an UNSIGNED renew that minted fresh revoked a
-        token its holder was still using (validator pass 7b,
-        ``xsubd_an_owner_rooted_token_delivers_under_default_grants``). A signed
-        renew is the holder's own act naming the token it replaces, and the
-        same renew presented twice must not be served twice."""
+    @pytest.mark.asyncio
+    async def test_a_renewal_under_unchanged_policy_revokes_nothing(self, granter) -> None:
+        """Renew hands back what authenticate would (§4.2's reuse: a granter
+        MAY return a token it already delivered), so no record accumulates
+        for a renewal that changes nothing."""
         server, _policy = granter
         conn = await Connection.connect("127.0.0.1", _port(server), Keypair.generate())
         try:
             t1 = conn.capability
-            renewed = await conn.renew(timeout=5.0)
+            renewed = await _renew(conn, server.peer_id)
             assert int(renewed.status) == 200, renewed.result
-            assert bytes(renewed.result["data"]["token"]) != _hash_of(t1)
-            assert marker_exists(server.entity_tree, _hash_of(t1))
+            assert bytes(renewed.result["data"]["token"]) == _hash_of(t1)
+            assert not marker_exists(server.entity_tree, _hash_of(t1))
+            assert _pair(await _get(conn, server.peer_id))[0] == 404
         finally:
             conn.close()
 
-    def test_an_expired_replaced_token_takes_no_marker(self) -> None:
-        """An ended token is outside every withdrawal already."""
+    def test_recording_a_fresh_token_writes_no_marker_and_drops_no_record(self) -> None:
+        """F1 at the one record step every mint site calls: the earlier
+        token keeps its record and takes no marker; the slot names the new
+        one, for reuse."""
         peer = PeerBuilder().with_keypair(Keypair.generate()).with_all_handlers().build()
         remote = Keypair.generate()
-        remote_identity = create_identity_entity(remote)
-        expired, _, _ = create_capability_token(
-            peer.keypair, remote_identity, NARROW,
-            expires_in_ms=1, now_ms=int(time.time() * 1000) - 60_000,
-        )
-        peer.content_store.put(expired)
-        write_session(
-            peer.emit_pathway, peer.content_store, peer.entity_tree,
-            remote_peer_id=remote.peer_id,
-            remote_identity_hash=remote_identity.compute_hash(),
-            minted_capability=(expired, []),
-        )
-        fresh, _, _ = create_capability_token(peer.keypair, remote_identity, WIDE)
-        assert peer._revoke_replaced_handshake_token(
-            remote_identity.compute_hash(), fresh.compute_hash(),
-        ) is None
-        assert not marker_exists(peer.entity_tree, expired.compute_hash())
+        identity = create_identity_entity(remote)
+        ih = identity.compute_hash()
+        earlier, _, _ = create_capability_token(peer.keypair, identity, NARROW)
+        peer._record_issuance(earlier)
+        peer._record_handshake_token(ih, earlier, remote_peer_id=remote.peer_id, remote_public_key=None)
+        fresh, _, _ = create_capability_token(peer.keypair, identity, WIDE)
+        peer._record_issuance(fresh)
+        peer._record_handshake_token(ih, fresh, remote_peer_id=remote.peer_id, remote_public_key=None)
+
+        assert not marker_exists(peer.entity_tree, earlier.compute_hash())
+        assert holds_issuance_record(peer.entity_tree, earlier.compute_hash())
+        cached = read_minted_capability(peer.content_store, peer.entity_tree, ih)
+        assert cached is not None and cached[0].compute_hash() == fresh.compute_hash()
+
+
+class TestWithdrawalReachesEveryRoot:
+    """F-5, F3: every root issued to R is named from the issuance records and
+    a withdrawal revokes each. Here, three kinds: `authenticate`'s, a fresh
+    `renew`'s and `request`'s. The delegated child and the handler `register`ed
+    under T1 are go's gate rows (`withdrawal_reaches_every_root`)."""
+
+    @pytest.mark.asyncio
+    async def test_each_kind_of_root_is_named_then_revoked(self, granter) -> None:
+        server, policy = granter
+        policy.grants = REQUESTING
+        client = Keypair.generate()
+        ih = create_identity_entity(client).compute_hash()
+        conn = await Connection.connect("127.0.0.1", _port(server), client)
+        try:
+            t1, t1_chain = conn.capability, conn.capability_chain
+            policy.grants = [*REQUESTING, *WIDE]  # changed, so renew is fresh
+            renewed = await _renew(conn, server.peer_id)
+            assert int(renewed.status) == 200, renewed.result
+            t2_hash = bytes(renewed.result["data"]["token"])
+            t2 = renewed.envelope_included[t2_hash]
+            t2_chain = [e for h, e in renewed.envelope_included.items() if bytes(h) != t2_hash]
+
+            requested = await conn.execute(
+                f"/{server.peer_id}/system/capability", "request",
+                {"grants": [g.to_dict() for g in NARROW]},
+                capability_override=t1, capability_chain_override=t1_chain,
+            )
+            assert int(requested.status) == 200, requested.result
+            t3_hash = bytes(requested.result["data"]["token"])
+            t3 = requested.envelope_included[t3_hash]
+            t3_chain = [e for h, e in requested.envelope_included.items() if bytes(h) != t3_hash]
+
+            roots = server.issued_roots_for(ih)
+            for h in (_hash_of(t1), t2_hash, t3_hash):
+                assert h in roots, "a root issued to R is not named"
+
+            # The policy write, then `revoke` of every root named (F3's order).
+            policy.grants = []
+            for h in roots:
+                write_revocation_marker(
+                    server.emit_pathway, h,
+                    emit_ctx=EmitContext.bootstrap(), revoked_at=int(time.time() * 1000),
+                )
+            for cap, chain in ((t1, t1_chain), (t2, t2_chain), (t3, t3_chain)):
+                assert _pair(await _get(conn, server.peer_id, cap, chain)) == (
+                    403, "capability_revoked",
+                )
+            assert server.issued_roots_for(ih) == []
+        finally:
+            conn.close()
 
 
 class TestTheDialingEnd:
-    """§5 row 2: *"dial twice under a changed policy, present the first token,
-    `403 capability_revoked`"* — at the §6.5 (b) reciprocal grant, the one
-    token this peer delivers to the peer it dials."""
+    """F-4: dial twice under a changed policy; the first token stays live, at
+    the §6.5 (b) reciprocal grant this peer delivers to the peer it dials."""
 
     async def _established(self, dialer_policy: _Policy):
         dialer_kp, acceptor_kp = Keypair.generate(), Keypair.generate()
@@ -228,7 +320,7 @@ class TestTheDialingEnd:
             await acceptor.stop()
 
     @pytest.mark.asyncio
-    async def test_a_replaced_reciprocal_grant_is_revoked(self) -> None:
+    async def test_a_replaced_reciprocal_grant_stays_live(self) -> None:
         policy = _Policy(WIDE)
         dialer, acceptor, conn, grantee = await self._established(policy)
         try:
@@ -237,10 +329,12 @@ class TestTheDialingEnd:
             await dialer._send_reciprocal_grant(conn)
             second = self._slot(dialer, grantee)
             assert second != first
-            assert dialer._capability_hash_is_revoked(first), (
-                "the dialer's replaced reciprocal grant stayed live"
+            assert not dialer._capability_hash_is_revoked(first), (
+                "the dialer's re-mint ended its earlier reciprocal grant"
             )
+            assert holds_issuance_record(dialer.entity_tree, first)
             assert not dialer._capability_hash_is_revoked(second)
+            assert {first, second} <= set(dialer.issued_roots_for(grantee))
         finally:
             await dialer.stop()
             await acceptor.stop()

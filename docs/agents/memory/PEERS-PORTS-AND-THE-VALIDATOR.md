@@ -10,6 +10,17 @@ Nine instances of one class: a fixed port held by something that is not the peer
 
 ---
 
+- ⛔ **`~/.cache/scratch/` IS SHARED BY EVERY SEAT ON THIS BOX. FREEZE GO'S TREE INTO `~/.cache/scratch/py/`, OR ITS
+  `../` RESOLVES INTO SOMEONE ELSE'S FILES.**
+  *2026-12-07, the `-F` measurement. Enforcement point: none mechanical. The candidate is the same make target the
+  entry below names, copying into a private directory.*
+  The copy was at `~/.cache/scratch/go-frozen`. 23 s into the SHA-256 run, another seat created
+  `~/.cache/scratch/entity-core-protocol` and `entity-system-architecture`, symlinks to the **live** sibling trees.
+  `validate-complete.sh` tests `[ -d ../entity-core-protocol/specs ]`, so passes 0 and 0b were *"not present"* at
+  SHA-256 and ran, against live trees, at SHA-384. Those two are static and measure no peer, so nothing cited moved,
+  but the two runs differed in what they ran, and a census that reads the spec could have read a moving one.
+  **Check `ls -la ~/.cache/scratch/` for sibling-named entries before a run, and put the copy one level down.**
+
 - ⛔ **RUN `validate-complete.sh` FROM A `tar` COPY OF GO'S TREE, NEVER IN `../entity-core-go`. GO MAY BE EDITING THE
   VALIDATOR WHILE YOU MEASURE.**
   *2026-11-25. Enforcement point: none mechanical. The candidate is a make target that copies go's tree into `/tmp` and

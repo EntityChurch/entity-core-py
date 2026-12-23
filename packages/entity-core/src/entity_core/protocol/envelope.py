@@ -66,9 +66,8 @@ class Envelope:
 
         ⚠ **arch's stated reason for the rule is false, and that is F122** —
         *"no request meets it honestly, since every request carries its author's
-        signature in `included`"*. `ping` and an unauthored read have no author
-        and so nothing to carry; this peer sends both. (`renew` was the third
-        until core `-E` E1 made it carry a session proof.) The **rule**
+        signature in `included`"*. `renew`, `ping` and an unauthored read have no
+        author and so nothing to carry; this peer sends all three. The **rule**
         is right and uniform (one value, one encoding — ECF's own principle
         applied to the wrapper); only the reason needed replacing, and go carries
         that to arch as Q-4.

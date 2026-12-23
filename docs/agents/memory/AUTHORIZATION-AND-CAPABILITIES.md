@@ -10,15 +10,28 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
-- ⛔ **A READER THAT HIDES AN EXPIRED RECORD CANNOT ANSWER "WHAT DID I LAST DELIVER". READ THE STORED HASH.**
-  *2026-12-06, core `-E` E1 step 3 and the B1 revoke. Enforcement point:
-  `tests/integration/test_s6_connect_renew.py::test_an_expired_unrevoked_replaces_is_renewed`.*
-  `read_minted_capability` returns `None` once the session record's `expires_at` passes — and that `expires_at` is
-  **whichever token was written last, held or minted**. Built on it, `renew`'s step 3 would read *"delivered none"*
-  for exactly the token `renew` exists to replace, and `_replaced_handshake_token` (B1) skipped a live minted token
-  sitting behind an expired held one, leaving two live tokens for one identity. Both now read
-  `read_minted_capability_hash`, which is ungated, and judge the token's own validity themselves. **A lookup that
-  answers "is this reusable?" is not a lookup that answers "what is recorded?": pick by the question.**
+- ⛔ **ONE SPEC CONTRADICTION CAN BE BUILT BOTH WAYS AT ONE SEAT, ONE READING PER SITE. WHEN A RULE SAYS "A STORED
+  ENTRY CARRYING X", FIND EVERY READER OF X AND MAKE THEM READ THE SAME FACTS.**
+  *2026-12-07, go `-07-b` R-07b-5, SA-PY-150. Enforcement point:
+  `tests/unit/test_s15_mints_are_bounded_by_the_caller.py::test_both_minted_under_readers_agree_on_a_dropped_root_record`
+  (red with the record read put back at dispatch).*
+  §5.1 says a `minted_under` entry does not read its root's issuance record; §6.7 item 5 says the provenance check
+  does. py had built **both**: `Peer._get_handler_grant` read the record (from `-41-C` F9, cited to §6.7) and
+  `record_lifetime.policy_entry_is_live` did not (from `-K`, cited to §5.1). Each site was right about the sentence
+  it cited, each had its own tests, and no wire input could tell them apart, because py never drops a live root's
+  record. go asked *"which reading did you build"* and the honest answer was *"both"*. **A question about one field
+  is a grep for every reader of that field**, not a look at the reader you remember. The fix was §5.1's reading at
+  both sites, on arch `-07-a` §6.
+
+- ⚠ **THE SESSION SLOT IS A REUSE INDEX, NOT A RECORD OF WHAT WAS DELIVERED. NAME TOKENS FROM THE ISSUANCE RECORDS.**
+  *2026-12-06, revised 2026-12-07 for core `-F`. Enforcement point:
+  `tests/integration/test_b1_one_live_handshake_token.py::TestB1aOverTheWire` and `tests/unit/test_issuance.py`.*
+  `read_minted_capability` returns `None` once the session record's `expires_at` passes, and that `expires_at` is
+  whichever token was written **last**. Built on it, E1's `renew` step 3 read *"delivered none"* for the token it
+  existed to replace, and B1's revoke missed a live token behind an expired one. Both are gone with `-F`: E1 was
+  withdrawn, and a mint revokes nothing. The lesson outlived its instances: **"what may I hand back?" (the slot,
+  gated on expiry) and "what is outstanding?" (`issued_roots_for`, over the records) are different questions**, and
+  the slot never answered the second. Under `-F` an identity holds many live tokens and the slot names one.
 
 - ⛔ **A REFUSAL FOLDED INTO A WEAKER ONE IS INVISIBLE UNTIL AN INPUT FAILS BOTH. ORDER-ONLY DEFECTS NEED DOUBLE-FAILURE ROWS.**
   *2026-12-06, core `-E` E6 and `0.8.4.3` `-C` row 21. Enforcement point: `tests/unit/test_e6_validity_order.py`

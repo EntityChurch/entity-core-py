@@ -121,9 +121,8 @@ def build_reentry_grant_envelope(
     """Mint the reciprocal capability and wrap it in its carriage frame.
 
     ``held`` is a ``(capability, granter identity, signature)`` this peer
-    already delivered to the same grantee and may reuse (-P: *"a granter
-    holds at most one live handshake token per remote identity"*, at both
-    ends of a handshake). Given, it is wrapped as it is and nothing is minted.
+    already delivered to the same grantee and may reuse (§4.2, at both ends
+    of a handshake). Given, it is wrapped as it is and nothing is minted.
 
     ``grantee_identity`` MUST be the acceptor's identity entity **as the
     acceptor authored it** — the grantee is its *content hash*, what the

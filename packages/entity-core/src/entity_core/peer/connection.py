@@ -223,10 +223,6 @@ class Connection:
     #: side**, to decide whether a request this connection authors has to
     #: carry its own `expires_at` (see :meth:`execute`).
     channel: str = DEFAULT_CHANNEL
-    #: The session's binding value (`h` for `ecs`), which a `renew`'s session
-    #: proof binds (core `-E` E1), so a captured `renew` is valid on this
-    #: session only.
-    binding: bytes = b""
     #: ⭐ **§3a: *"A caller SHOULD count the responses it discards. It is the
     #: only sign that someone on the path is writing them."***
     #:
@@ -634,45 +630,6 @@ class Connection:
         )
         self._inbound_tasks.add(task)
         task.add_done_callback(self._inbound_tasks.discard)
-
-    async def renew(self, *, timeout: float | None = None) -> ExecuteResponse:
-        """`connect:renew` on this session, signed (core `-E` E1), and adopted.
-
-        Names the token this connection holds from the granter as `replaces`
-        (``ZERO_HASH`` when it holds none), authored under the session's
-        active format with a `role: "renew"` proof over this session's
-        binding. On a `200` the delivered token and its chain become this
-        connection's capability: the granter revoked the one it replaced
-        (§4.2), so a caller that kept presenting it would be refused.
-        """
-        from entity_core.handlers.connect import create_connect_renew_execute
-        from entity_core.utils.ecf import ZERO_HASH
-
-        held = (self.capability or {}).get("content_hash")
-        execute, included = create_connect_renew_execute(
-            self.keypair,
-            self.binding,
-            channel=self.channel,
-            replaces=bytes(held) if held else ZERO_HASH,
-            algorithm=self.active_hash_format,
-        )
-        call = self.execute(
-            uri=execute.uri,
-            operation="renew",
-            params=execute.params,
-            authenticated=False,
-            included=included,
-        )
-        response = await (asyncio.wait_for(call, timeout) if timeout else call)
-        if int(response.status) == 200 and isinstance(response.result, dict):
-            token_hash = (response.result.get("data") or {}).get("token")
-            carried = (response.envelope_included or {})
-            if isinstance(token_hash, (bytes, bytearray)) and bytes(token_hash) in carried:
-                self.capability = carried[bytes(token_hash)]
-                self.capability_chain = [
-                    ent for h, ent in carried.items() if bytes(h) != bytes(token_hash)
-                ]
-        return response
 
     async def _maybe_serve_keepalive_ping(self, env: Envelope) -> bool:
         """Answer an inbound §5.1 connect `ping`; return whether we did.
@@ -1435,7 +1392,6 @@ class Connection:
                 stream, stream, session, keypair, capability, capability_chain,
                 active_hash_format=active_format,
                 channel=channel_name,
-                binding=bytes(binding),
                 established_via_rendezvous_key=established_via_rendezvous_key,
                 remote_identity=remote_identity,
                 envelope_ingest=envelope_ingest,

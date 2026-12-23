@@ -31,9 +31,33 @@ deleting the thing.**
 
 ---
 
+## SA-PY-150 — §5.1 and §6.7 item 5 disagree on whether a `minted_under` grant reads its root's issuance record
+
+**Status:** routed with our `-F` report to go (R-07b-5), which carries one report to arch. **Built §5.1's reading at
+both sites**, on arch `-07-a` §6.
+
+**The text** (`ENTITY-CORE-PROTOCOL` `0.8.4.9`). §5.1 *Issuance records*: *"A stored entry carrying `minted_under`
+(§6.2) does not read its root's record."* §6.7 item 5 *Provenance* (`0.8.3.42`, `-41-C` F9): what the check re-reads
+includes *"the root's issuance record (§5.5 *Root trust*)"*. For a handler grant the two answer the same input
+oppositely: a dropped root record ends the handler under §6.7, and leaves it under §5.1.
+
+**What py had built: both, one per site.** Handler-grant dispatch (`Peer._get_handler_grant`) read the record, from
+F9; a policy entry (`record_lifetime.policy_entry_is_live`) read revocation and validity only. So at py a dropped
+handshake-token record ended the handlers registered under it and left the entries configured under it. Nothing at py
+drops a live root's record today (the sweep drops only past `expires_at + S`, when the interval read refuses anyway),
+so no wire answer differed, but `-F` makes it matter: records accumulate per fresh mint, and §5.1 asks a bounded peer
+to drop handshake tokens first.
+
+**What py does now.** §5.1's reading at both sites, which is arch's: *"A drop ends the root at that peer; a `revoke`
+ends both"* (arch `-07-a` §6; `-F` §5 relies on it). go built the same (`capability.CheckParentLink`).
+
+**Proposed edit.** Strike *", and the root's issuance record (§5.5 *Root trust*)"* from §6.7 item 5. go proposes the
+same clause.
+
 ## SA-PY-149 — core `-E` Amendment 1 ruling 2: a `renew` authored under a supported format that is not the active one
 
-**Status:** open, routed with our report to go for the round before the 41 (`-E` E1). Built the strict way.
+**Status:** ✅ **moot** — `-E` E1 and its Amendment 1 are withdrawn (`-E` Amendment 2; arch `-07-a` §0), and py
+un-built them. `renew` carries no params to judge a format on. Kept for the record.
 
 **The text.** `-E` Amendment 1 ruling 2: *"the session's active format (§4.5a item 1)"* for a `renew`'s params, proof
 and signature; *"`declarations` is the params' content hash as authored."* It says what a sender does. It does not say

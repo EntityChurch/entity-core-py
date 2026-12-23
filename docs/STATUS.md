@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-06 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: the post-0.8.4 core round_
+_Updated: 2026-12-07 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: the post-0.8.4 core round_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-06 at `6972 passed, 81 skipped in 204.31s`, exit 0.** The
+measured 2026-12-07 at `6968 passed, 81 skipped in 192.96s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,15 +48,21 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## The post-0.8.4 core round: `renew` is signed, and six smaller rules (2026-12-06, latest)
+## The post-0.8.4 core round: a new token revokes nothing, and six smaller rules (2026-12-07, latest)
 
-Built ahead of their adoption into the specification, from three post-0.8.4 core proposals; the protocol text moves
+Built ahead of their adoption into the specification, from four post-0.8.4 core proposals; the protocol text moves
 once two implementations agree. Each change is listed with what a caller must do in `CHANGELOG.md` under
 `[Unreleased]`.
 
-- **`connect:renew` is signed.** It names the token it replaces and carries a session proof bound to this session, so
-  a renewal captured on one session cannot be presented on another, and the same renewal cannot be served twice. It
-  always returns a newly minted token. `Connection.renew()` sends one and adopts the result.
+- **A newly minted handshake token revokes nothing.** One identity may hold several live tokens: a second connection
+  no longer ends the first, a `renew` on one connection has no effect on another, and what a peer registered or
+  configured under an earlier token keeps working. To withdraw a peer, an operator changes its policy entry, then
+  revokes every token `Peer.issued_roots_for` names for it: every root this peer issued to that identity, found
+  through its issuance records, whichever operation minted it.
+- **`connect:renew` stays as 0.8.4 has it**: empty params, no signature. A signed `renew` was built in the previous
+  step of this round and has been withdrawn with the rule it protected.
+- **A handler registered under a token survives that token's issuance record being dropped**, as a policy entry
+  already did; revoking the token ends both.
 - **A capability's time bounds are judged in one order:** created in the future first, then an empty interval, then
   not yet started, then expired.
 - **`request` and `delegate` refuse a token that would be born expired**, and store nothing.
@@ -65,13 +71,12 @@ once two implementations agree. Each change is listed with what a caller must do
 - **A signature under a key type this implementation does not verify is `400 unsupported_key_type`**, at a request's
   author and at a delegation link's granter.
 - **`system/type:validate` reads `type_name`.**
-- **A replaced handshake token is now always revoked**, including when this peer's own token from the same identity
-  has expired; before, one identity could hold two live tokens.
 - **Measured with the Go implementation's cross-implementation validator**, at the round's oracle, at both
-  content-hash formats: exit 0 on every pass that ran. All-surfaces pass:
-  **`1970 · 1948 P · 21 W · 0 F · 1 S @ sha256:3bbf1783…79e1`** (the check-set digest), identical at SHA-256 and
-  SHA-384. The one skip is the declared §3.3 row (`SA-PY-36`). Not run: the passes that need the protocol repository
-  beside the validator, and `tls13`.
+  content-hash formats: exit 0 on every pass that measures this peer. All-surfaces pass:
+  **`1964 · 1943 P · 20 W · 0 F · 1 S @ sha256:c04b2288…7c1e`** (the check-set digest) at SHA-256, and
+  `1964 · 1942 P · 21 W · 0 F · 1 S` on the same check set at SHA-384, whose extra warning is a timing row. Every row
+  this round adds passes at both, including on the `plain` binding. The one skip is the declared §3.3 row
+  (`SA-PY-36`). Not run: `tls13`, which this peer does not have.
 
 ## Entity Core Protocol 0.8.4: conformance sign-off, and 0.11.0 released (2026-12-03)
 

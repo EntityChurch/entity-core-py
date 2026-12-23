@@ -23,6 +23,10 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
   were careful and correct about the text they cited, which is what made them persuasive. **When a ruling lands
   against a defended exemption, replace the defence with a `⛔ this was …` note that names the ruling**, or the next
   reader re-argues the old text against the new rule.
+  ⭐ **And the reversal can be reversed the next day** (2026-12-07, core `-F` / `-E` Amendment 2): `renew`'s reuse
+  came back when E1 was withdrawn. It cost one conflict-free `git revert`, verified alone in a scratch
+  worktree, **because E1 had gone in as one commit naming its ruling.** Build a ruled row as one commit that names
+  it: a withdrawal is then a revert, not an archaeology.
 
 - ⚠ **A PACKET'S CENSUS OF OUR ERROR CODES IS A READING OF OUR BEHAVIOUR. CHECK IT AGAINST THE FUNCTION BEFORE IT
   BECOMES THE COHORT'S RECORD.**

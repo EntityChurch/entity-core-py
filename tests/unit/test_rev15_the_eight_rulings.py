@@ -81,8 +81,8 @@ _CONFIGURE_POLICY = [Grant.create(
 
 
 def _record_issued(peer, token) -> None:
-    """This peer minted ``token``, so it holds its issuance record (-K) —
-    which `-41-C` F9's dispatch check re-reads at the root."""
+    """This peer minted ``token``, so it holds its issuance record (-K), as a
+    root this peer issued does. Dispatch does not read it (§5.1, SA-PY-150)."""
     from entity_core.capability.issuance import record_issuance
     from entity_core.storage.emit import EmitContext
 

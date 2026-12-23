@@ -324,6 +324,26 @@ class TestTheFailOpenAtEverySite:
         assert _path_allows(present, "data/x") is True
         assert _path_allows(missing, "data/x") is False
 
+    @pytest.mark.parametrize("peers,listed", [
+        (["not-a-peer"], False),       # unreadable, and matches nothing either
+        (["*", "not-a-peer"], False),  # matches via `*`, refused as UNREADABLE
+        (["*"], True),                 # control: the same grant, readable
+    ])
+    def test_a_listing_omits_a_child_only_an_unreadable_peers_grant_covers(
+        self, peers, listed,
+    ):
+        """Arch `-06-k` row 30 (`0.8.4.3`): *"an unreadable `peers` value
+        satisfies no authority check, listings included"*. Rust's shape (rust
+        `-07-a` §3): grant A covers `app/*` except `app/secret`; grant B covers
+        `app/secret` with an unreadable `peers`. Rust's listing path never
+        read `peers`; this pins that py's does, since every listing filters
+        through `check_path_permission`."""
+        a = _grant(resources=_scope(["app/*"], exclude=["app/secret"]))
+        b = _grant(resources=_scope(["app/secret"]), peers=_scope(peers))
+        cap = _cap(a, b)
+        assert _path_allows(cap, "app/x") is True
+        assert _path_allows(cap, "app/secret") is listed
+
     def test_find_matching_grant_refuses(self):
         """It answers *"which grant authorized this"*, so it decides authority.
 

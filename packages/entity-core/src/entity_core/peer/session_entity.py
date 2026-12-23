@@ -162,33 +162,6 @@ def read_minted_capability(
     return _resolve_cap_pointer(content_store, session, "minted_capability")
 
 
-def read_minted_capability_hash(
-    content_store: ContentStore,
-    entity_tree: EntityTree,
-    remote_identity_hash: bytes,
-) -> bytes | None:
-    """The hash of the handshake token this granter last delivered to the
-    identity, **whatever its expiry** — or ``None`` when it delivered none.
-
-    Core `-E` E1: *"The granter keeps, for each remote identity, the content
-    hash of the handshake token it last delivered, until a fresh mint for that
-    identity replaces it `[MUST]`."* `renew`'s step 3 reads it after the token
-    has expired, which is the case `renew` exists for.
-
-    ⛔ **:func:`read_minted_capability` cannot serve that read.** It returns
-    ``None`` once the session's ``expires_at`` has passed, and that
-    ``expires_at`` is whichever token was written last, held or minted. Read
-    through it, an expired token looks like *"delivered none"*, so the honest
-    `renew` naming it is refused and a `ZERO_HASH` renew is served.
-    """
-    session = read_session(content_store, entity_tree, remote_identity_hash)
-    if session is None:
-        return None
-    field = session.data.get("minted_capability") or {}
-    cap_hash = field.get("hash") if isinstance(field, dict) else None
-    return bytes(cap_hash) if isinstance(cap_hash, (bytes, bytearray)) else None
-
-
 def read_held_capability(
     content_store: "ContentStore",
     entity_tree: "EntityTree",
