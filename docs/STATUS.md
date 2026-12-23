@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-03 · public: 0.10.0 (Entity Core Protocol 0.8.2) · next: 0.11.0 (Entity Core Protocol 0.8.4)_
+_Updated: 2026-12-06 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: the post-0.8.4 core round_
 
 ## Where it is
 
@@ -37,19 +37,43 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-03 from a fresh clone at `6941 passed, 81 skipped in 240.70s`, exit 0.** The
+measured 2026-12-06 at `6972 passed, 81 skipped in 204.31s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
-The current public release is **0.10.0**, which implements Entity Core Protocol 0.8.2. The next
-release is **0.11.0**, which implements **0.8.4** and is breaking at the wire: a 0.10.0 peer
-cannot connect to it (see `CHANGELOG.md`). The release number is this package set's own and is
+The current public release is **0.11.0**, which implements Entity Core Protocol **0.8.4** and is
+breaking at the wire: a 0.10.0 peer cannot connect to it (see `CHANGELOG.md`). The release number is this package set's own and is
 deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why. This is
 **not a 1.0 API commitment.** The canonical build/test path needs only `make` + `podman`
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## Entity Core Protocol 0.8.4: conformance sign-off, and 0.11.0 prepared (2026-12-03, latest)
+## The post-0.8.4 core round: `renew` is signed, and six smaller rules (2026-12-06, latest)
+
+Built ahead of their adoption into the specification, from three post-0.8.4 core proposals; the protocol text moves
+once two implementations agree. Each change is listed with what a caller must do in `CHANGELOG.md` under
+`[Unreleased]`.
+
+- **`connect:renew` is signed.** It names the token it replaces and carries a session proof bound to this session, so
+  a renewal captured on one session cannot be presented on another, and the same renewal cannot be served twice. It
+  always returns a newly minted token. `Connection.renew()` sends one and adopts the result.
+- **A capability's time bounds are judged in one order:** created in the future first, then an empty interval, then
+  not yet started, then expired.
+- **`request` and `delegate` refuse a token that would be born expired**, and store nothing.
+- **Tree listings show deletion-marker bindings** like any other binding; deletion is `put` with `null`.
+- **A single resource target ending in `/` is refused** by every operation that requires a resource.
+- **A signature under a key type this implementation does not verify is `400 unsupported_key_type`**, at a request's
+  author and at a delegation link's granter.
+- **`system/type:validate` reads `type_name`.**
+- **A replaced handshake token is now always revoked**, including when this peer's own token from the same identity
+  has expired; before, one identity could hold two live tokens.
+- **Measured with the Go implementation's cross-implementation validator**, at the round's oracle, at both
+  content-hash formats: exit 0 on every pass that ran. All-surfaces pass:
+  **`1970 · 1948 P · 21 W · 0 F · 1 S @ sha256:3bbf1783…79e1`** (the check-set digest), identical at SHA-256 and
+  SHA-384. The one skip is the declared §3.3 row (`SA-PY-36`). Not run: the passes that need the protocol repository
+  beside the validator, and `tls13`.
+
+## Entity Core Protocol 0.8.4: conformance sign-off, and 0.11.0 released (2026-12-03)
 
 - **This implementation conforms to Entity Core Protocol 0.8.4**, the text whose
   `ENTITY-CORE-PROTOCOL.md` has sha256
@@ -64,9 +88,8 @@ on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev n
 - **A refused session ends within 12 s of the connection being accepted**, even if the other end
   stops reading. Before a session is established, only the first `authenticate` is answered,
   and a refused one is followed by `CLOSE`.
-- **0.11.0 is prepared:** every `pyproject.toml` moves to 0.11.0, the changelog entry is cut
-  with its breaking summary, and the files the release removes are listed in
-  `.release-removals`. The tag is not created yet.
+- **0.11.0 is released** as `v0.11.0`: every `pyproject.toml` moved to 0.11.0, the changelog entry
+  carries its breaking summary, and the files the release removes are listed in `.release-removals`.
 
 ## A hash read returns the hash itself, overlapping `maintain-peer` calls agree, and three handshake defects are fixed (2026-12-01)
 

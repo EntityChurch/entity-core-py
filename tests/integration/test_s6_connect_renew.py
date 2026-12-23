@@ -1,52 +1,57 @@
-"""S-6 — capabilities are renewed on the live session (`connect:renew`), K-8.
+"""`connect:renew` — S-6's renewal on the live session, signed since core `-E` E1.
 
-> *"New operation `system/protocol/connect:renew`. On an established session
-> only (before: **409 `connection_sequence_error`**). It needs neither
-> `author` nor `capability`: it is the session's own (S-12). It returns what
-> the authenticate exchange would deliver now, and counts against §4.10(h)."*
+> *"`renew` is proved as `authenticate` is `[MUST]`. Its params are a
+> `system/protocol/connect/renew` entity and its `included` carries the
+> sender's `system/peer`, one `session-proof` with `role: "renew"`, and the
+> signature over it."* (core `PROPOSAL-POST-0.8.4-E` DRAFT 2 §1, with
+> Amendment 1 §12.)
 
-.. rubric:: Why this landed in revision 10 and not revision 1
+.. rubric:: Why it is signed now
 
-S-6 has been in the proposal since revision 1 with the build order putting it
-last, and that was defensible while nothing expired: a holder whose
-capability died could reconnect. **Revision 9 made every handshake mint
-expire**, and reconnecting is not a remedy for one case in particular — a
-caller that has stepped the declared clock seam past its own token's
-lifetime, because re-handshaking on a stepped clock mints a token that is not
-valid on the corrected one. We filed that as `SA-PY-84`; revision 10 ruled
-**S-6 builds with S-7** — *"S-7 makes a stranger's authority expire, and
-renewal is how a live holder keeps it"* — and a seat with S-7 and no S-6 is
-conformant only *"in the interim"*.
+A `renew` mints a handshake token, and a fresh handshake token revokes every
+earlier one the identity holds (§4.2) — on every session, not just this one.
+Unsigned, one session's `renew` ended what the identity held everywhere,
+which §4.0's *"a `connect` operation has no effect beyond its own session"*
+forbids. The proof's `binding` makes a `renew` valid on its own session only,
+and `replaces` makes it single-use.
 
-.. rubric:: What these rows drive, and where the rest of K-8 is
+.. rubric:: What changed in these rows, and why each flip is right
 
-K-8: *"`connect:renew` returns a fresh grant; before establishment `409
-connection_sequence_error`; after a policy write withdrawing a scope plus
-`revoke`, renew does not return it; after `revoke` alone, renew returns a
-**new** token (rev 4); expired → `403 capability_expired`; not yet valid →
-`403 capability_not_yet_valid`; renew from a revoked key → `401
-peer_revoked`."*
+* **A `renew` always mints** (Amendment 1 ruling 1). These rows used to
+  assert the held token came back under unchanged policy (§4.2's reuse); that
+  *MAY* is now `authenticate`'s only, or the same `renew` would pass step 3
+  twice.
+* **A `renew` naming a revoked token is `403 capability_revoked`.** K-8 rev 4
+  had *"after `revoke` alone, renew returns a new token"*; step 3 refuses
+  revocation, so the holder re-establishes instead, and the new session's
+  `authenticate` mints.
 
-The state arm is in `test_connect_error_table_4_7.py`, with §4.7's other
-rows, because that is where the set that decides it lives. The two validity
-codes are a property of the **chain walk** and are driven in
-`tests/unit/test_rev7_s8_validity.py`; they are not renewal's to re-prove.
-Everything else is here, over a socket — a renewal is a wire answer with an
-`included` the caller has to be able to adopt, and an in-process assertion
-about the mint cannot see whether the token reached the response.
+The rows `-E` §9 owes are all here, over a socket: signed and accepted, an
+expired unrevoked `replaces` accepted, a second presentation refused, a
+`ZERO_HASH` renewal after delivery refused, a reflected or foreign-session
+proof refused, and Amendment 1's order — params that are not a `renew` are
+`400` **before** a bad proof can answer `401`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
 from entity_core.crypto.identity import Keypair
+from entity_core.handlers.connect import RENEW_TYPE, create_connect_renew_execute
 from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
-from entity_core.protocol.auth import create_identity_entity
+from entity_core.protocol.auth import (
+    create_identity_entity,
+    create_peer_entity,
+    create_signature_entity,
+)
 from entity_core.protocol.entity import Entity
+from entity_core.protocol.session_proof import PROOF_TYPE
+from entity_core.utils.ecf import ZERO_HASH
 
 # ⚠ **19371 is `test_rev9_carried_deliver_token.py`'s.** A duplicated port
 # between two modules in one suite is a flake that only appears under
@@ -77,134 +82,147 @@ async def _connect(keypair: Keypair | None = None) -> Connection:
     )
 
 
-async def _renew(peer, conn: Connection):
-    """`connect:renew`, carrying **neither author nor capability** (S-12).
+async def _renew(conn: Connection):
+    """The session's own signed `renew`, adopted on a `200` (``Connection.renew``)."""
+    return await conn.renew(timeout=5.0)
 
-    ``authenticated=False`` is the assertion, not a shortcut: the renewal has
-    to work for the holder whose capability has expired, so a surface that
-    needed one would be unreachable exactly when it is needed.
-    """
+
+async def _send_renew(conn: Connection, params: dict, included: list[dict]):
+    """A `renew` built by hand: whatever params and `included` the row needs."""
     return await asyncio.wait_for(
         conn.execute(
-            uri=f"entity://{peer.keypair.peer_id}/system/protocol/connect",
+            uri="system/protocol/connect",
             operation="renew",
-            params={"type": "primitive/any", "data": {}},
+            params=params,
             authenticated=False,
+            included=included,
         ),
         timeout=5.0,
     )
 
 
-def _adopt(response) -> tuple[Entity, list[dict]]:
-    """``(token, chain)`` — what a holder has to take out of a renewal.
+def _honest_parts(conn: Connection, replaces: bytes | None = None):
+    """``(params, included)`` of the session's honest `renew`."""
+    held = conn.capability["content_hash"]
+    execute, included = create_connect_renew_execute(
+        conn.keypair,
+        conn.binding,
+        channel=conn.channel,
+        replaces=bytes(held) if replaces is None else replaces,
+        algorithm=conn.active_hash_format,
+    )
+    return execute.params, included
 
-    The chain is the rest of the response's `included`: the granter identity
-    and the signature over the token. A caller that reads only the token
-    cannot present a verifiable chain, which is what go's own client does
-    (`Renew` adopts the whole included map), so the row that uses the token
-    has to adopt the same way or it measures the wrong thing.
+
+def _proof_over(
+    conn: Connection,
+    params: dict,
+    *,
+    role: str = "renew",
+    binding: bytes | None = None,
+) -> list[dict]:
+    """A proof over ``params`` with one member changed, signed honestly.
+
+    Built here rather than by ``build_session_proof``, which refuses a role
+    it does not know — the row has to be able to send one.
     """
-    token = _token_from(response)
-    token_hash = token.compute_hash()
-    chain = [
-        ent for h, ent in (response.envelope_included or {}).items()
-        if bytes(h) != token_hash
-    ]
-    return token, chain
+    fmt = conn.active_hash_format
+    params_hash = Entity(
+        type=params["type"], data=params["data"], hash_algorithm=fmt,
+    ).compute_hash()
+    proof = Entity(
+        type=PROOF_TYPE,
+        data={
+            "role": role,
+            "peer_id": conn.keypair.peer_id,
+            "binding": bytes(conn.binding if binding is None else binding),
+            "channel": conn.channel,
+            "declarations": params_hash,
+        },
+        hash_algorithm=fmt,
+    )
+    identity = create_peer_entity(conn.keypair.public_key_bytes(), conn.keypair.key_type)
+    sig = create_signature_entity(
+        conn.keypair, proof.compute_hash(), identity.compute_hash(), algorithm=fmt,
+    )
+    return [identity.to_dict(), proof.to_dict(), sig.to_dict()]
 
 
-def _adopt_on(conn: Connection, response) -> tuple[Entity, list[dict]]:
-    """Adopt the renewal ON the connection, as a holder must.
-
-    -P §4.2: *"When … `connect:renew` delivers a freshly minted token … the
-    granter revokes the previous token when it records the new one."* So the
-    token the connection was using is revoked by the renewal, and a holder
-    that keeps presenting it is refused `capability_revoked`.
-    """
-    token, chain = _adopt(response)
-    conn.capability = token.to_dict(include_hash=True)
-    conn.capability_chain = chain
-    return token, chain
+def _code(response) -> tuple[int, str | None]:
+    result = response.result or {}
+    return int(response.status), (result.get("data") or {}).get("code")
 
 
 def _token_from(response) -> Entity:
-    """The renewed token, read out of the response's `included`.
-
-    The grant result names a hash; a caller that cannot resolve it cannot
-    adopt the token, so *"renew's grant names a token its response does not
-    carry"* is a failure of the operation and not of the caller.
-    """
+    """The renewed token, read out of the response's `included`."""
     assert response.result["type"] == "system/capability/grant", response.result
     token_hash = response.result["data"].get("token")
-    assert isinstance(token_hash, (bytes, bytearray)) and token_hash, (
-        response.result
-    )
-    included = response.envelope_included or {}
-    carried = included.get(bytes(token_hash))
+    assert isinstance(token_hash, (bytes, bytearray)) and token_hash, response.result
+    carried = (response.envelope_included or {}).get(bytes(token_hash))
     assert carried is not None, (
         "renew's grant names a token its response does not carry, so the "
-        f"holder cannot adopt it: {sorted(h.hex()[:12] for h in included)}"
+        "holder cannot adopt it"
     )
     entity, _ = Entity.from_wire_dict(carried)
-    assert entity.compute_hash() == bytes(token_hash), (
-        "the carried token does not rehash to the hash the grant names"
-    )
+    assert entity.compute_hash() == bytes(token_hash)
     return entity
 
 
+async def _read_under(peer, conn: Connection, token: dict | None = None, chain=None):
+    """An ordinary request under ``token`` (the connection's own by default)."""
+    return await asyncio.wait_for(
+        conn.execute(
+            uri=f"entity://{peer.keypair.peer_id}/system/tree",
+            operation="get",
+            params={"type": "primitive/any", "data": {"path": "system/type/system/peer"}},
+            resource={"targets": ["system/type/system/peer"]},
+            capability_override=token,
+            capability_chain_override=chain,
+        ),
+        timeout=5.0,
+    )
+
+
+async def _control(conn: Connection) -> None:
+    """Every refusal row's last step: the honest `renew` is still `200`.
+
+    A refused `renew` changes nothing and leaves the session established.
+    """
+    response = await _renew(conn)
+    assert response.status == 200, (
+        f"after the refusal the session's honest renew answered "
+        f"{response.status} {response.result} — a refused renew changes nothing"
+    )
+
+
 # ---------------------------------------------------------------------------
-# K-8 — renew returns the current grant, and the holder can use it
+# Accepted
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_renew_returns_the_current_usable_grant(peer):
-    """The positive control, and it is two claims, not one.
+async def test_a_signed_renew_mints_a_fresh_token_and_revokes_the_one_it_replaces(peer):
+    """`renew_signed_accepted`, and both halves of what it delivers.
 
-    *"It returns what the authenticate exchange would deliver now."* Under
-    unchanged policy that is the **held** token — §4.2's reuse rule, the one
-    authenticate runs — and it must be **authority**, which only a request
-    made under it can show.
-
-    ⛔ **This row asserted the opposite** (*"each renewal mints"*), reading
-    K-8's *"after `revoke` alone, renew returns a new token"* as *"never a
-    reuse"*. The reuse rule refuses a revoked token, so K-8 is held by
-    `test_revoke_alone_does_not_withdraw_the_scope_renew_mints` without it.
-    Under -P a fresh mint revokes what it replaces, so a renewal that always
-    minted revoked the token its holder was using, and every delegation
-    rooted at it (validator pass 7b). go reuses here.
+    Fresh (Amendment 1 ruling 1), usable, and the token it replaces is
+    revoked (§4.2), so the holder has to adopt the new one.
     """
     conn = await _connect()
     try:
-        original = bytes(conn.capability["content_hash"])
-
-        response = await _renew(peer, conn)
+        original, original_chain = conn.capability, conn.capability_chain
+        response = await _renew(conn)
         assert response.status == 200, f"{response.status}: {response.result}"
-        token, chain = _adopt(response)
-        assert token.compute_hash() == original, (
-            "renew minted fresh under unchanged policy; authenticate would "
-            "hand back the held token (§4.2), and -P then revokes the one "
-            "the holder is using"
+        token = _token_from(response)
+        assert token.compute_hash() != bytes(original["content_hash"]), (
+            "renew handed back the token it names as replaced: the same renew "
+            "would then pass step 3 again (Amendment 1 ruling 1)"
         )
-
-        # It is authority: drive an ordinary request under it.
-        used = await asyncio.wait_for(
-            conn.execute(
-                uri=f"entity://{peer.keypair.peer_id}/system/tree",
-                operation="get",
-                params={
-                    "type": "primitive/any",
-                    "data": {"path": "system/type/system/peer"},
-                },
-                resource={"targets": ["system/type/system/peer"]},
-                capability_override=token.to_dict(),
-                capability_chain_override=chain,
-            ),
-            timeout=5.0,
+        assert (await _read_under(peer, conn)).status == 200, (
+            "the renewed token, adopted, authorized nothing"
         )
-        assert used.status == 200, (
-            f"the renewed token authorized nothing: {used.status} "
-            f"{used.result}"
+        refused = await _read_under(peer, conn, original, original_chain)
+        assert _code(refused) == (403, "capability_revoked"), (
+            f"the replaced token still authorizes: {refused.status} {refused.result}"
         )
     finally:
         conn.close()
@@ -216,96 +234,44 @@ async def test_renew_mints_the_lifetime_policy_gives_this_key(peer):
     """**A handshake or `renew` mint's lifetime is its policy entry's `ttl_ms`
     — and with no entry, there is none** (S-6).
 
-    > *"A token the handshake or `renew` mints under a policy entry —
-    > `default` included — carries that entry's `ttl_ms`; absent, no
-    > `expires_at`."*
-
-    A renewal that read a fixed default instead would quietly undo the
-    operator's scoping for every long-lived client — which is the population
-    renewal exists for, so the divergence would be invisible to a short test
-    and permanent in a deployment. That is why the lookup is the same one at
-    both surfaces.
-
-    ⚠ **The stranger arm is inverted from revision 10.** S-7 rev 9/10 made
-    *every* mint for a key no policy entry names carry `expires_at`, so this
-    row asserted the opposite of what it asserts now. Revision 12 deletes the
-    floor's forced expiry: there is no longer a stranger/named-key
-    distinction, only *"is there an entry, and does it set `ttl_ms`"*.
+    A renewal that read a fixed default would quietly undo the operator's
+    scoping for every long-lived client — the population renewal exists for.
     """
     keypair = Keypair.generate()
     conn = await _connect(keypair)
-    # The operator writes policy on its own session: under -P each renewal
-    # revokes the token it replaces, so the renewing key's connection holds
-    # only what its policy entry now grants.
     operator = await _connect()
     try:
-        unnamed, _ = _adopt_on(conn, await _renew(peer, conn))
-        assert unnamed.data.get("expires_at") is None, (
-            "a key no policy entry names was renewed into a token with a "
-            "forced `expires_at`: the floor is minted as landed §4.4 says, "
-            f"and nothing forces a lifetime on it: {unnamed.data}"
-        )
+        unnamed = _token_from(await _renew(conn))
+        assert unnamed.data.get("expires_at") is None, unnamed.data
         assert "created_at" in unnamed.data
 
-        # Name the key, with no `ttl_ms`: its authority is durable here.
         identity_hash = create_identity_entity(keypair).compute_hash()
         pattern = identity_hash.hex()
-        configured = await asyncio.wait_for(
-            operator.execute(
-                uri=f"entity://{peer.keypair.peer_id}/system/capability",
-                operation="configure",
-                params={
-                    "type": "system/capability/policy-entry",
-                    "data": {
-                        "peer_pattern": pattern,
-                        "grants": [{
-                            "handlers": {"include": ["system/tree"]},
-                            "resources": {"include": ["/*/*"]},
-                            "operations": {"include": ["get"]},
-                        }],
-                    },
-                },
-                resource={"targets": [f"system/capability/policy/{pattern}"]},
-            ),
-            timeout=5.0,
-        )
-        assert configured.status == 200, configured.result
 
-        named = _token_from(await _renew(peer, conn))
-        assert named.data.get("expires_at") is None, (
-            "a key the operator named by a policy entry with no `ttl_ms` "
-            "renewed into a token that still expires: its lifetime is the "
-            f"entry's, and none when the entry sets none: {named.data}"
-        )
+        async def configure(entry: dict) -> None:
+            configured = await asyncio.wait_for(
+                operator.execute(
+                    uri=f"entity://{peer.keypair.peer_id}/system/capability",
+                    operation="configure",
+                    params={"type": "system/capability/policy-entry", "data": entry},
+                    resource={"targets": [f"system/capability/policy/{pattern}"]},
+                ),
+                timeout=5.0,
+            )
+            assert configured.status == 200, configured.result
 
-        # And with a `ttl_ms`, the entry's value is the lifetime.
-        configured = await asyncio.wait_for(
-            operator.execute(
-                uri=f"entity://{peer.keypair.peer_id}/system/capability",
-                operation="configure",
-                params={
-                    "type": "system/capability/policy-entry",
-                    "data": {
-                        "peer_pattern": pattern,
-                        "ttl_ms": 7_200_000,
-                        "grants": [{
-                            "handlers": {"include": ["system/tree"]},
-                            "resources": {"include": ["/*/*"]},
-                            "operations": {"include": ["get"]},
-                        }],
-                    },
-                },
-                resource={"targets": [f"system/capability/policy/{pattern}"]},
-            ),
-            timeout=5.0,
-        )
-        assert configured.status == 200, configured.result
+        grants = [{
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": ["/*/*"]},
+            "operations": {"include": ["get"]},
+        }]
+        await configure({"peer_pattern": pattern, "grants": grants})
+        named = _token_from(await _renew(conn))
+        assert named.data.get("expires_at") is None, named.data
 
-        bounded = _token_from(await _renew(peer, conn))
-        assert (
-            bounded.data["expires_at"] - bounded.data["created_at"]
-            == 7_200_000
-        ), bounded.data
+        await configure({"peer_pattern": pattern, "ttl_ms": 7_200_000, "grants": grants})
+        bounded = _token_from(await _renew(conn))
+        assert bounded.data["expires_at"] - bounded.data["created_at"] == 7_200_000
     finally:
         for c in (conn, operator):
             c.close()
@@ -313,82 +279,276 @@ async def test_renew_mints_the_lifetime_policy_gives_this_key(peer):
 
 
 @pytest.mark.asyncio
-async def test_revoke_alone_does_not_withdraw_the_scope_renew_mints(peer):
-    """Rev 4's correction, and the half that is easy to get backwards.
+async def test_an_expired_unrevoked_replaces_is_renewed(peer):
+    """`renew_expired_replaces_accepted`: expiry is what `renew` is for.
 
-    *"`revoke` alone withdraws the tokens it names and nothing else: the next
-    renewal mints a new token from unchanged policy, because policy is the
-    authority and a token is its instance."* Revision 3 required a peer to
-    **not** re-mint a revoked scope until policy changed, which needed
-    durable per-identity state nothing declared and was undefined for floor
-    grants; it was deleted.
-
-    So this row asserts a *positive*: the revoked token dies, and renewal
-    still works. A peer that answered 403 here would be implementing the
-    deleted rule.
+    Step 3 refuses revocation and nothing else, and it reads the
+    last-delivered record, which outlives the token's expiry — a reader gated
+    on expiry would see *"delivered none"* here and refuse.
     """
-    conn = await _connect()
+    keypair = Keypair.generate()
+    operator = await _connect()
+    pattern = create_identity_entity(keypair).compute_hash().hex()
     try:
-        first, first_chain = _adopt_on(conn, await _renew(peer, conn))
-
-        revoke = await asyncio.wait_for(
-            conn.execute(
+        configured = await asyncio.wait_for(
+            operator.execute(
                 uri=f"entity://{peer.keypair.peer_id}/system/capability",
-                operation="revoke",
+                operation="configure",
                 params={
-                    "type": "system/capability/revoke-request",
-                    "data": {"token": first.compute_hash(), "reason": "k8"},
+                    "type": "system/capability/policy-entry",
+                    "data": {
+                        "peer_pattern": pattern,
+                        "ttl_ms": 1_000,
+                        "grants": [{
+                            "handlers": {"include": ["system/tree"]},
+                            "resources": {"include": ["/*/*"]},
+                            "operations": {"include": ["get"]},
+                        }],
+                    },
                 },
-                included=[first.to_dict(), *first_chain],
+                resource={"targets": [f"system/capability/policy/{pattern}"]},
             ),
             timeout=5.0,
         )
-        assert revoke.status == 200, f"{revoke.status}: {revoke.result}"
+        assert configured.status == 200, configured.result
+    finally:
+        operator.close()
+        await operator.wait_closed()
 
-        again = await _renew(peer, conn)
-        assert again.status == 200, (
-            f"renewal after a bare `revoke` was refused: {again.status} "
-            f"{again.result} — revision 3's sticky withdrawal is deleted"
-        )
-        second, second_chain = _adopt(again)
-        assert second.compute_hash() != first.compute_hash(), (
-            "renewal handed back the token just revoked"
-        )
-
-        used = await asyncio.wait_for(
-            conn.execute(
-                uri=f"entity://{peer.keypair.peer_id}/system/tree",
-                operation="get",
-                params={
-                    "type": "primitive/any",
-                    "data": {"path": "system/type/system/peer"},
-                },
-                resource={"targets": ["system/type/system/peer"]},
-                capability_override=second.to_dict(),
-                capability_chain_override=second_chain,
-            ),
-            timeout=5.0,
-        )
-        assert used.status == 200, (
-            f"the re-minted token authorized nothing: {used.status} "
-            f"{used.result}"
+    conn = await _connect(keypair)
+    try:
+        expires_at = conn.capability["data"]["expires_at"]
+        wait = expires_at / 1000 - time.time() + 0.25
+        assert wait < 5, f"the token expires {wait:.1f}s out under ttl_ms 1000"
+        if wait > 0:
+            await asyncio.sleep(wait)
+        response = await _renew(conn)
+        assert response.status == 200, (
+            f"a renew naming the delivered token past its expires_at, "
+            f"unrevoked, answered {response.status} {response.result}"
         )
     finally:
         conn.close()
         await conn.wait_closed()
 
 
+# ---------------------------------------------------------------------------
+# Step 3 — the token replaced
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_served_renew_presented_again_is_403_revoked(peer):
+    """`renew_second_presentation_403_revoked`: `replaces` makes it single-use."""
+    conn = await _connect()
+    try:
+        params, included = _honest_parts(conn)
+        first = await _send_renew(conn, params, included)
+        assert first.status == 200, first.result
+        again = await _send_renew(conn, params, included)
+        assert _code(again) == (403, "capability_revoked"), again.result
+        conn.capability = (first.envelope_included or {})[
+            bytes(first.result["data"]["token"])
+        ]
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_zero_hash_after_a_delivery_is_403_revoked(peer):
+    """`renew_zero_hash_after_delivery_403_revoked`.
+
+    The authenticate delivered a token, so *"none delivered"* is false.
+    """
+    conn = await _connect()
+    try:
+        params, included = _honest_parts(conn, replaces=ZERO_HASH)
+        refused = await _send_renew(conn, params, included)
+        assert _code(refused) == (403, "capability_revoked"), refused.result
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_renew_naming_a_revoked_token_is_403_and_a_new_session_mints(peer):
+    """Step 3 refuses revocation, so a bare `revoke` ends renewal of that token.
+
+    ⛔ **This row asserted the opposite** (K-8 rev 4: *"after `revoke` alone,
+    renew returns a new token"*). Under E1 the remedy is the one `-E` names
+    for a token another session replaced: re-establish. The new session's
+    `authenticate` mints, because §4.2's reuse refuses a revoked token, and
+    its renew is served.
+    """
+    keypair = Keypair.generate()
+    conn = await _connect(keypair)
+    try:
+        held, chain = conn.capability, conn.capability_chain
+        revoke = await asyncio.wait_for(
+            conn.execute(
+                uri=f"entity://{peer.keypair.peer_id}/system/capability",
+                operation="revoke",
+                params={
+                    "type": "system/capability/revoke-request",
+                    "data": {"token": bytes(held["content_hash"]), "reason": "k8"},
+                },
+                included=[held, *chain],
+            ),
+            timeout=5.0,
+        )
+        assert revoke.status == 200, f"{revoke.status}: {revoke.result}"
+        refused = await _renew(conn)
+        assert _code(refused) == (403, "capability_revoked"), refused.result
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+    again = await _connect(keypair)
+    try:
+        assert again.capability["content_hash"] != held["content_hash"]
+        assert (await _renew(again)).status == 200
+    finally:
+        again.close()
+        await again.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# Steps 1–2 — the proof
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["initiator", "responder", "authenticate"])
+async def test_a_proof_whose_role_is_not_renew_is_401(peer, role):
+    """`renew_proof_role_not_renew_401`: `role` keeps a renew proof from being
+    read as an authenticate proof, and the reverse."""
+    conn = await _connect()
+    try:
+        params, _ = _honest_parts(conn)
+        refused = await _send_renew(conn, params, _proof_over(conn, params, role=role))
+        assert _code(refused) == (401, "authentication_failed"), refused.result
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_proof_over_another_sessions_binding_is_401(peer):
+    """`renew_proof_other_session_binding_401`: a captured `renew` is valid on
+    its own session only."""
+    conn = await _connect()
+    other = await _connect()
+    try:
+        assert other.binding != conn.binding
+        params, _ = _honest_parts(conn)
+        refused = await _send_renew(
+            conn, params, _proof_over(conn, params, binding=other.binding),
+        )
+        assert _code(refused) == (401, "authentication_failed"), refused.result
+        await _control(conn)
+    finally:
+        for c in (conn, other):
+            c.close()
+            await c.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_typed_renew_with_no_proof_is_401(peer):
+    """`renew_unsigned_401`, its first arm: the params pass step 4, the proof
+    is absent."""
+    conn = await _connect()
+    try:
+        params, _ = _honest_parts(conn)
+        refused = await _send_renew(conn, params, [])
+        assert _code(refused) == (401, "authentication_failed"), refused.result
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_a_proof_whose_declarations_is_not_the_params_hash_is_401(peer):
+    """Step 1's `declarations` clause: the proof covers the params it travels
+    with, so it cannot be moved onto another `replaces`."""
+    conn = await _connect()
+    try:
+        params, _ = _honest_parts(conn)
+        _, other_included = _honest_parts(conn, replaces=ZERO_HASH)
+        refused = await _send_renew(conn, params, other_included)
+        assert _code(refused) == (401, "authentication_failed"), refused.result
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+# ---------------------------------------------------------------------------
+# §4.7 step 4 — the params, before the proof (Amendment 1 ruling 3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_pre_e1_renew_is_400_invalid_request(peer):
+    """The old empty `primitive/any` params, no proof → `400`, not `401`."""
+    conn = await _connect()
+    try:
+        refused = await _send_renew(conn, {"type": "primitive/any", "data": {}}, [])
+        assert _code(refused) == (400, "invalid_request"), refused.result
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_params_not_a_renew_are_400_before_a_bad_proof_is_401(peer):
+    """The order check: wrong-typed params **and** a wrong-role proof.
+
+    §4.7 step 4 judges the params before §4.6's proof steps, so a peer that
+    checked the proof first answers `401` here and fails.
+    """
+    conn = await _connect()
+    try:
+        params = {"type": "primitive/any", "data": {}}
+        refused = await _send_renew(
+            conn, params, _proof_over(conn, params, role="initiator"),
+        )
+        assert _code(refused) == (400, "invalid_request"), refused.result
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [{}, {"replaces": 5}, {"replaces": b""}, {"replaces": b"\x00" * 32}],
+    ids=["absent", "not-bytes", "empty", "short-zero-run"],
+)
+async def test_a_replaces_that_is_not_a_system_hash_is_400(peer, data):
+    """`replaces` absent or not a `system/hash` → `400 invalid_request`, under
+    an honest proof over the params. Only `ZERO_HASH`'s one spelling is the
+    zero hash (`0.8.3.41` -A Z1); a shorter run of zeros is not."""
+    conn = await _connect()
+    try:
+        params = Entity(
+            type=RENEW_TYPE, data=data, hash_algorithm=conn.active_hash_format,
+        ).to_dict()
+        refused = await _send_renew(conn, params, _proof_over(conn, params))
+        assert _code(refused) == (400, "invalid_request"), refused.result
+        await _control(conn)
+    finally:
+        conn.close()
+        await conn.wait_closed()
+
+
 # ⚠ **`test_renew_from_a_revoked_key_is_401_peer_revoked` is GONE**
-# (revision 12). S-9 named this surface in terms — *"a `connect:renew` from
-# it is 401 `peer_revoked`"* — and the 401/403 pair was deliberate: at
-# `authenticate` and `renew` there is no authorization question yet, so a
-# revoked key failed *authentication*, while a request authored by one was
-# `403 peer_revoked`. Same code, different status, and the status told a
-# caller which remedy it needed.
-#
-# S-9 is withdrawn (§0.4): **a stolen identity key is that identity**, and to
-# whoever dials its `peer_id` the thief *is* that peer until each
-# counterparty's operator withdraws what its policy and tokens grant. So a
-# renewal is never refused on account of the caller's key — only on what
-# policy grants it, which `test_revoke_alone_does_not_withdraw_the_scope_
-# renew_mints` above covers.
+# (revision 12). S-9 is withdrawn (§0.4): **a stolen identity key is that
+# identity**, so a renewal is never refused on account of the caller's key —
+# only on what policy grants it and on the token it names.

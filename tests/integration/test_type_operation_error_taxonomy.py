@@ -151,7 +151,7 @@ class TestSection2TheOutcomeIsThePayloadNotAnError:
             peer,
             "validate",
             {"entity": {"type": "system/type", "data": {"name": "x"}},
-             "type_path": "no/such/type"},
+             "type_name": "no/such/type"},
         )
         assert result["status"] == 200, (
             "§2: a peer that returns 400 for `valid: false` has made the "

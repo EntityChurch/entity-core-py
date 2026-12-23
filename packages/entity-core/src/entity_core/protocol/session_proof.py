@@ -81,6 +81,7 @@ from entity_core.utils.ecf import ALG_ECFV1_SHA256
 __all__ = [
     "PROOF_TYPE",
     "ROLE_INITIATOR",
+    "ROLE_RENEW",
     "ROLE_RESPONDER",
     "SessionProofParts",
     "build_session_proof",
@@ -91,6 +92,9 @@ __all__ = [
 PROOF_TYPE = "system/protocol/connect/session-proof"
 ROLE_INITIATOR = "initiator"
 ROLE_RESPONDER = "responder"
+#: core `-E` E1: `connect:renew` is proved as `authenticate` is, under its own
+#: role, so a renew proof is never read as an authenticate proof or the reverse.
+ROLE_RENEW = "renew"
 
 # ⭐ **THE SWITCH IS FLIPPED AND `_absence_refused` IS GONE** (0.8.3.27
 # §3.8/§4.6, folded; go's relay §1 item 1). It held channel DRAFT 4's *emit
@@ -138,6 +142,8 @@ def build_session_proof(
     binding: bytes,
     channel: str,
     declarations: bytes,
+    *,
+    algorithm: int = ALG_ECFV1_SHA256,
 ) -> SessionProofParts:
     """Build and sign a session proof for this end of this channel.
 
@@ -158,9 +164,14 @@ def build_session_proof(
     and item 1a pins the identity entity to the floor on every connection
     anyway. A proof authored under a negotiated non-floor format would be
     unverifiable by the end that has not finished negotiating.
+
+    ⭐ **Except a `renew`'s** (core `-E` Amendment 1 ruling 2): it crosses on
+    an established session, so its proof and signature are authored under the
+    session's active format, passed as ``algorithm``. The identity stays the
+    floor's (item 1a) whatever ``algorithm`` is.
     """
-    if role not in (ROLE_INITIATOR, ROLE_RESPONDER):
-        raise ValueError(f"role {role!r} is not initiator or responder")
+    if role not in (ROLE_INITIATOR, ROLE_RESPONDER, ROLE_RENEW):
+        raise ValueError(f"role {role!r} is not initiator, responder or renew")
     proof = Entity(
         type=PROOF_TYPE,
         data={
@@ -172,14 +183,14 @@ def build_session_proof(
             # K-2 (channel §3, DRAFT 3): the declaration it travels with.
             "declarations": bytes(declarations),
         },
-        hash_algorithm=ALG_ECFV1_SHA256,
+        hash_algorithm=algorithm,
     )
     identity = create_peer_entity(keypair.public_key_bytes(), keypair.key_type)
     signature = create_signature_entity(
         keypair,
         proof.compute_hash(),
         identity.compute_hash(),
-        algorithm=ALG_ECFV1_SHA256,
+        algorithm=algorithm,
     )
     return SessionProofParts(proof=proof, identity=identity, signature=signature)
 
@@ -231,8 +242,13 @@ def verify_session_proof(
     expected_declarations: bytes,
     public_key: bytes,
     key_type: str,
+    proof_format: int = ALG_ECFV1_SHA256,
 ) -> str | None:
     """§4.6 steps 1–2 over a received proof. ``None`` when it verifies.
+
+    ``proof_format`` is the format the proof's hash — the signature's target
+    — is recomputed under: the floor for the handshake's two proofs, the
+    session's active format for a `renew`'s (core `-E` Amendment 1).
 
     The returned string is a *reason*, for a log and for a message — never a
     code. Both callers already know their code, and they differ: the
@@ -340,7 +356,7 @@ def verify_session_proof(
             "frame (K-2)"
         )
 
-    rebuilt = Entity(type=PROOF_TYPE, data=data, hash_algorithm=ALG_ECFV1_SHA256)
+    rebuilt = Entity(type=PROOF_TYPE, data=data, hash_algorithm=proof_format)
     proof_hash = rebuilt.compute_hash()
     identity = create_peer_entity(public_key, key_type)
     identity_hash = identity.compute_hash()

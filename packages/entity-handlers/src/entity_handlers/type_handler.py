@@ -420,16 +420,31 @@ async def _op_validate(
             "system/type:validate requires `entity` (a `{type, data}` dict)",
         )
 
-    # §8.3: `type_path` is optional; when absent the validator uses
-    # `entity.type`. The field is named `type_path` but typed as a
-    # type name — Strategy 1 resolves the name via the
-    # `system/type/{name}` path convention.
-    type_name = body.get("type_path") or entity.get("type")
+    # Core §3.10 as `-38-D` D1 writes it: *"`type_name` absent means the
+    # entity's own type `[MUST]`. With `type_name` and `entity.type` both
+    # absent, the answer is `400 invalid_request`."* Strategy 1 resolves the
+    # name through the `system/type/{name}` path convention.
+    #
+    # ⛔ **The member was `type_path`** (`EXTENSION-TYPE` §8.3). D1 renames it
+    # on the wire, and a sender that still writes `type_path` is now validated
+    # against the entity's own type — the member is unknown, and ignored.
+    # A present `type_name` that is not a type name is the request's shape,
+    # not a fall-through to `entity.type`.
+    if body.get("type_name") is not None:
+        type_name = body["type_name"]
+        if not isinstance(type_name, str) or not type_name:
+            return _error(
+                400,
+                "invalid_request",
+                "system/type:validate `type_name` is not a system/type/name",
+            )
+    else:
+        type_name = entity.get("type")
     if not isinstance(type_name, str) or not type_name:
         return _error(
             400,
             "invalid_request",
-            "system/type:validate requires either params.type_path or entity.type",
+            "system/type:validate requires either params.type_name or entity.type",
         )
 
     type_def = _resolve_type(type_name, ctx)

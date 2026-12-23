@@ -1486,6 +1486,60 @@ def handle_connect_authenticate(
     )
 
 
+#: core `-E` E1: `connect:renew`'s params type, beside `authenticate`'s (§3.8).
+RENEW_TYPE = "system/protocol/connect/renew"
+
+
+def renew_replaces(params: Any) -> bytes | None:
+    """§4.7 step 4 (Structure) over a `renew`'s params: its `replaces`, or ``None``.
+
+    Core `-E` Amendment 1 ruling 3: *"params whose entity `type` is not
+    `system/protocol/connect/renew`, or whose `replaces` is absent or not a
+    `system/hash`, are **400 `invalid_request`**"*, judged **before** the
+    proof steps. Returns ``ZERO_HASH`` itself when the params name it, so the
+    caller compares one value with the last-delivered record.
+
+    A `replaces` under a format this peer does not run is refused here too:
+    it could never equal a token this peer delivered, and go judges it the
+    same way (``renewReplaces``, its ``hash.FromBytes`` failing).
+    """
+    from entity_core.utils.ecf import HASH_OK, ZERO_HASH, hash_form, is_zero_hash
+
+    if not isinstance(params, dict) or params.get("type") != RENEW_TYPE:
+        return None
+    data = params.get("data")
+    if not isinstance(data, dict):
+        return None
+    replaces = data.get("replaces")
+    if is_zero_hash(replaces):
+        return ZERO_HASH
+    if not isinstance(replaces, (bytes, bytearray)) or hash_form(replaces) != HASH_OK:
+        return None
+    return bytes(replaces)
+
+
+def renew_declarations(params: dict[str, Any], active_format: int) -> bytes:
+    """The content hash a `renew` proof's `declarations` must name.
+
+    **Recomputed from the received `{type, data}`**, never read off
+    ``params["content_hash"]`` (§5.2 validate-before-trust, as K-2's
+    `authenticate` arm does), and under the session's **active** format:
+    Amendment 1 ruling 2 says the params are authored under it, so params
+    authored under another format are named by no proof this accepts.
+
+    ⚠ go recomputes under the format the params carry
+    (``renewDeclarationsHold``), so a `renew` authored under a supported
+    format other than the active one is `200` there and `401` here. Logged as
+    `SA-PY-149` and routed, not settled locally.
+    """
+    data = params.get("data")
+    return Entity(
+        type=RENEW_TYPE,
+        data=data if isinstance(data, dict) else {},
+        hash_algorithm=active_format,
+    ).compute_hash()
+
+
 def handle_connect_renew(
     local_keypair: Keypair,
     grantee_identity: _Entity,
@@ -1496,59 +1550,27 @@ def handle_connect_renew(
     now_ms: int,
     hash_is_revoked: Callable[[bytes], bool] | None = None,
     record_issuance: Callable[[_Entity], Any],
-    held: tuple[_Entity, _Entity, _Entity] | None = None,
 ) -> tuple[ExecuteResponse, list[dict[str, Any]], _Entity]:
-    """S-6 — `connect:renew` on an established session `[MUST]`.
+    """S-6 — the mint `connect:renew` delivers, once §4.6's three steps pass.
 
-    > *"New operation `system/protocol/connect:renew`. On an established
-    > session only (before: **409 `connection_sequence_error`**). It needs
-    > neither `author` nor `capability`: it is the session's own (S-12). It
-    > returns what the authenticate exchange would deliver now."*
+    Returns ``(response, included, capability_entity)``. The caller owns
+    everything this cannot see: the session, the rate bound, the params'
+    structure, the proof (steps 1–2), the token replaced (step 3), and the
+    §4.4 assembly.
 
-    Returns ``(response, included, capability_entity)``. The caller owns the
-    state questions it cannot see from here — whether the session is
-    established, whether the key is revoked — and the §4.4 assembly, which
-    is the peer's.
+    ⭐ **A `renew` always mints `[MUST]`** (core `-E` Amendment 1 ruling 1):
+    §4.2's *"MAY return a previously minted token"* is `authenticate`'s only.
+    A held token handed back would leave `replaces` the last-delivered token,
+    so the same `renew` would pass step 3 again, and two conformant granters
+    would answer its second presentation `200` and `403`.
 
-    .. rubric:: Why this landed now, and why it was ours to ask for
-
-    S-6 has been in the proposal since revision 1 and the build order put it
-    last. Revision 9 then made every handshake mint expire, which turned
-    *"no refresh path"* from a convenience gap into the thing a long-lived
-    client has instead of authority: we filed it as `SA-PY-84`, and revision
-    10 ruled **S-6 builds with S-7** — *"S-7 makes a stranger's authority
-    expire, and renewal is how a live holder keeps it."* A seat with S-7 and
-    no S-6 is conformant in the interim and its clients' remedy is to
-    reconnect; that remedy is exactly what a harness stepping the declared
-    clock seam past its own token's lifetime cannot use, because
-    re-handshaking on a stepped clock mints a token that is not valid on the
-    corrected one.
-
-    .. rubric:: It hands back what authenticate would, reuse included
-
-    ``held`` is the slot's token when §4.2's reuse rule lets the granter hand
-    it back — the caller runs the same `_reusable_handshake_token` the
-    authenticate exchange and the §6.5 (b) dialer run — and then nothing is
-    minted or recorded. Otherwise it mints fresh from the assembly the caller
-    just ran, so a scope the operator removed is simply not in what it
-    returns.
-
-    ⛔ **This minted fresh on every call**, reading K-8's *"after `revoke`
-    alone, renew returns a **new** token"* as *"never a reuse"*. The reuse
-    rule already refuses a revoked token, so K-8 never needed that, and
-    under -P it cost a live holder its token: every renewal from unchanged
-    policy replaced, and so revoked, the token the holder was still using,
-    and every delegation rooted at it died with it (validator pass 7b,
-    ``xsubd_an_owner_rooted_token_delivers_under_default_grants``; go reuses
-    here through one ``issueConnectionGrant``). Past half its lifetime the
-    rule refuses the token too, which is how a renewal still extends a
-    holder's authority (S-7).
+    ⛔ **This handed back the held token under unchanged policy** (validator
+    pass 7b, ``xsubd_an_owner_rooted_token_delivers_under_default_grants``),
+    because an unsigned `renew` minting fresh revoked, under -P, a token its
+    holder was still using. A signed `renew` is the holder's own act naming
+    the token it replaces, so that revocation is what it asked for, and the
+    reuse is gone.
     """
-    if held is not None:
-        capability_entity, granter_identity, cap_signature = held
-        return _renew_response(
-            capability_entity, granter_identity, grantee_identity, cap_signature,
-        )
     capability_entity, granter_identity, cap_signature = _mint_unrevoked(
         local_keypair,
         grantee_identity,
@@ -1572,7 +1594,7 @@ def _renew_response(
     grantee_identity: _Entity,
     cap_signature: _Entity,
 ) -> tuple[ExecuteResponse, list[dict[str, Any]], _Entity]:
-    """`connect:renew`'s grant result and its ``included``, minted or held."""
+    """`connect:renew`'s grant result and its ``included``."""
     grant_result = Entity(
         type="system/capability/grant",
         data={"token": capability_entity.compute_hash()},
@@ -1701,6 +1723,45 @@ def create_connect_authenticate_execute(
             if h is None or bytes(h) not in seen:
                 included.append(entity_dict)
     return execute, included
+
+
+def create_connect_renew_execute(
+    keypair: Keypair,
+    binding: bytes,
+    *,
+    channel: str,
+    replaces: bytes,
+    algorithm: int = ALG_ECFV1_SHA256,
+) -> tuple[Execute, list[dict[str, Any]]]:
+    """A signed `connect:renew` (core `-E` E1, with Amendment 1).
+
+    > *"Its params are a `system/protocol/connect/renew` entity and its
+    > `included` carries the sender's `system/peer`, one `session-proof` with
+    > `role: "renew"`, and the signature over it."*
+
+    ``replaces`` is the handshake token this peer holds from the granter, or
+    ``ZERO_HASH`` when it holds none. ``algorithm`` is the session's active
+    format: the params, the proof and the signature are authored under it
+    (Amendment 1 ruling 2), and the carried identity stays the floor's.
+    Returns the EXECUTE (no `author`, no `capability`, §4.2a) and the three
+    entities for `envelope.included`.
+    """
+    from entity_core.protocol.session_proof import ROLE_RENEW, build_session_proof
+
+    params = Entity(
+        type=RENEW_TYPE,
+        data={"replaces": bytes(replaces)},
+        hash_algorithm=algorithm,
+    )
+    proof = build_session_proof(
+        keypair, ROLE_RENEW, binding, channel, params.compute_hash(),
+        algorithm=algorithm,
+    )
+    execute = Execute.create(
+        uri=CONNECT_URI, operation="renew", params=params.to_dict(),
+    )
+    execute.hash_algorithm = algorithm
+    return execute, proof.included()
 
 
 def verify_connect_authenticate_response(

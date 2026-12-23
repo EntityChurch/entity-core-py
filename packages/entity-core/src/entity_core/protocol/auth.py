@@ -553,7 +553,25 @@ def verify_request_integrity(
     # signer, does not verify) were only ever distinguishable once a
     # lookup had committed to one candidate.
     # ------------------------------------------------------------------
-    from entity_core.protocol.signature_binding import signature_verifies
+    from entity_core.protocol.signature_binding import (
+        key_type_unverifiable,
+        signature_verifies,
+    )
+
+    # ⭐ **A key type this peer cannot verify is `400 unsupported_key_type`,
+    # not a failed signature** (§7.3, §1.5; `0.8.4.3`'s `-C` row 21). ⛔ It
+    # answered `401 authentication_failed`: no candidate verified, because
+    # none could. The remedy differs — a key this peer verifies, not a fresh
+    # signature — and the code is what tells the caller which.
+    if key_type_unverifiable(identity_dict):
+        return VerificationResult(
+            valid=False,
+            error=(
+                "the request's `author` names a key type this peer does not "
+                "verify (§7.3, §1.5)"
+            ),
+            error_code="unsupported_key_type",
+        )
 
     def _identity_for(signer: bytes) -> dict[str, Any] | None:
         if hash_equals(signer, author_hash):

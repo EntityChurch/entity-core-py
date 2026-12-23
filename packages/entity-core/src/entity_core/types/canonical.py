@@ -41,6 +41,8 @@ CORE_TYPE_PATHS: list[str] = [
     "system/protocol/envelope",
     "system/protocol/connect/hello",
     "system/protocol/connect/authenticate",
+    # core `-E` E1: `renew` is signed, and its params have a floor type.
+    "system/protocol/connect/renew",
     # ⭐ **§3.8's third connection type, and it was in neither list.** The
     # session proof is the entity the whole handshake's authentication rests
     # on; it was published nowhere, so a counterparty resolving it got a

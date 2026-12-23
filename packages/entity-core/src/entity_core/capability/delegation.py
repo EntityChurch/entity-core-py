@@ -1131,6 +1131,26 @@ def verify_capability_chain(
                         chain_depth=depth,
                     )
 
+                # ⭐ `0.8.4.3`'s `-C` rows 4 and 21, as go relays them: a
+                # granter key type this peer cannot verify is `400
+                # unsupported_key_type` (§7.3, §1.5) — it folded into the
+                # refusal below — and a granter signature that does not verify
+                # is the walker's unannotated DENY, `403 capability_denied`,
+                # which the refusal below already is.
+                from entity_core.protocol.signature_binding import (
+                    key_type_unverifiable,
+                )
+
+                if key_type_unverifiable(granter_identity):
+                    return DelegationResult(
+                        valid=False,
+                        error=(
+                            f"The granter's key type is one this peer does "
+                            f"not verify (depth {depth}; §7.3, §1.5)"
+                        ),
+                        chain_depth=depth,
+                        error_code="unsupported_key_type",
+                    )
                 if not _any_signature_verifies(
                     current_hash,
                     granter_hash,
@@ -1161,22 +1181,66 @@ def verify_capability_chain(
         # 403 capability_denied. A subcode would move it to 401, which is the
         # authentication half and not what a malformed bound means.
         ok, reason = temporal_validity(current_data, now)
-        if not ok:
-            if reason and reason.startswith("malformed:"):
-                field = reason.split(":", 1)[1]
-                # Malformed is **not** a validity verdict and is never
-                # deferred: a token that cannot be decoded is a wire-shape
-                # refusal, and deferring it would mean matching a scope
-                # against fields no conformant peer could have encoded.
+        if not ok and reason and reason.startswith("malformed:"):
+            field = reason.split(":", 1)[1]
+            # Malformed is **not** a validity verdict and is never
+            # deferred: a token that cannot be decoded is a wire-shape
+            # refusal, and deferring it would mean matching a scope
+            # against fields no conformant peer could have encoded.
+            return DelegationResult(
+                valid=False,
+                error=(
+                    f"Capability {field} is not a uint64 timestamp "
+                    f"(depth {depth}) — malformed per CAP-6a; a token that "
+                    f"cannot be decoded is refused, not read as absent"
+                ),
+                chain_depth=depth,
+            )
+        # **A future-dated link is `403 capability_not_yet_valid`** (rev 7
+        # G-2): `created_at` later than `F + S`. It is the predicate's own
+        # not-yet-valid inequality applied to `created_at` — the same
+        # comparison — and the link becomes acceptable as `F` advances, which
+        # is what that code tells a caller and `capability_denied` does not.
+        #
+        # ⛔ **This check did not exist here at all**, and a comment two
+        # hundred lines down in `check_caveats` asserted it did (*"the
+        # separate future-dating refusal in `validate_delegation`"*). Nothing
+        # refused a future-dated link outside a `max_delegation_ttl` caveat,
+        # so go measured a link stamped ten minutes ahead admitted `200`
+        # (`validity_future_dated_link_not_yet_valid`). The clamp in
+        # `check_caveats` is the *other* half and neither alone is enough:
+        # that one measures a slightly-future stamp correctly, this one
+        # refuses it outright.
+        #
+        # ⭐ **And it is tested FIRST, before the interval** (core `-E` E6):
+        # *"a `created_at` later than `now + S` is `capability_not_yet_valid`,
+        # whatever its `not_before`; then an empty interval is
+        # `capability_expired`; then below `start − S`; then at or past `end +
+        # S`."* ⛔ It ran AFTER `temporal_validity`'s verdict, so a future-dated
+        # link with an empty or expired interval answered `capability_expired`
+        # — go's defect too (`CapabilityValidity`, fixed in its `841dd826`).
+        created_at_value = current_data.get("created_at")
+        if (
+            isinstance(created_at_value, int)
+            and not isinstance(created_at_value, bool)
+            and created_at_value > now + DEFAULT_SKEW_MS
+        ):
+            future_error = (
+                f"Capability is future-dated (depth {depth}): created_at "
+                f"{created_at_value} is later than F + S = "
+                f"{now + DEFAULT_SKEW_MS} (rev 7 G-2)"
+            )
+            if not defer_validity:
                 return DelegationResult(
                     valid=False,
-                    error=(
-                        f"Capability {field} is not a uint64 timestamp "
-                        f"(depth {depth}) — malformed per CAP-6a; a token that "
-                        f"cannot be decoded is refused, not read as absent"
-                    ),
+                    error=future_error,
                     chain_depth=depth,
+                    error_code="capability_not_yet_valid",
                 )
+            if deferred_error is None:
+                deferred_error = future_error
+                deferred_error_code = "capability_not_yet_valid"
+        elif not ok:
             # S-6/S-8: **expiry and not-yet-valid have their own codes.**
             #
             # Both answered `403 capability_denied`, which is the code of a
@@ -1201,9 +1265,9 @@ def verify_capability_chain(
             #   as for an expired one, a new token, so it takes the same
             #   code. go measured ours: `validity_empty_interval_expired`.
             # * **a future-dated link** (`created_at` later than `F + S`) is
-            #   `403 capability_not_yet_valid` (G-2), and is checked below
-            #   rather than here because `temporal_validity` judges
-            #   `not_before`, not `created_at`.
+            #   `403 capability_not_yet_valid` (G-2), and is checked above,
+            #   first, because `temporal_validity` judges `not_before`, not
+            #   `created_at`, and E6 puts the `created_at` test first.
             if reason == "expired":
                 verdict_error = f"Capability expired (depth {depth})"
                 verdict_code = "capability_expired"
@@ -1228,42 +1292,6 @@ def verify_capability_chain(
             if deferred_error is None:
                 deferred_error, deferred_error_code = verdict_error, verdict_code
 
-        # **A future-dated link is `403 capability_not_yet_valid`** (rev 7
-        # G-2): `created_at` later than `F + S`. It is the predicate's own
-        # not-yet-valid inequality applied to `created_at` — the same
-        # comparison — and the link becomes acceptable as `F` advances, which
-        # is what that code tells a caller and `capability_denied` does not.
-        #
-        # ⛔ **This check did not exist here at all**, and a comment two
-        # hundred lines down in `check_caveats` asserted it did (*"the
-        # separate future-dating refusal in `validate_delegation`"*). Nothing
-        # refused a future-dated link outside a `max_delegation_ttl` caveat,
-        # so go measured a link stamped ten minutes ahead admitted `200`
-        # (`validity_future_dated_link_not_yet_valid`). The clamp in
-        # `check_caveats` is the *other* half and neither alone is enough:
-        # that one measures a slightly-future stamp correctly, this one
-        # refuses it outright.
-        created_at_value = current_data.get("created_at")
-        if (
-            isinstance(created_at_value, int)
-            and not isinstance(created_at_value, bool)
-            and created_at_value > now + DEFAULT_SKEW_MS
-        ):
-            future_error = (
-                f"Capability is future-dated (depth {depth}): created_at "
-                f"{created_at_value} is later than F + S = "
-                f"{now + DEFAULT_SKEW_MS} (rev 7 G-2)"
-            )
-            if not defer_validity:
-                return DelegationResult(
-                    valid=False,
-                    error=future_error,
-                    chain_depth=depth,
-                    error_code="capability_not_yet_valid",
-                )
-            if deferred_error is None:
-                deferred_error = future_error
-                deferred_error_code = "capability_not_yet_valid"
 
         if depth == last_index:
             # Root level. M6 — the root granter must "be" the local peer.

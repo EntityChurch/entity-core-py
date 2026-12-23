@@ -72,13 +72,13 @@ def _seed_type(peer, type_entity: Entity) -> None:
     )
 
 
-async def _validate(peer, entity: dict, type_path: str | None = None) -> dict:
+async def _validate(peer, entity: dict, type_name: str | None = None) -> dict:
     handler = peer.handlers.find_handler("system/type")
     assert handler is not None, "system/type handler not registered on peer"
     ctx = _make_ctx(peer)
     body = {"entity": entity}
-    if type_path is not None:
-        body["type_path"] = type_path
+    if type_name is not None:
+        body["type_name"] = type_name
     response = await handler("system/type", "validate", {"data": body}, ctx)
     assert response["status"] == 200, response
     assert response["result"]["type"] == "system/type/validate-result"
@@ -111,7 +111,7 @@ class TestEnvelope:
     async def test_missing_type_lookup_target_returns_400(self, peer):
         handler = peer.handlers.find_handler("system/type")
         ctx = _make_ctx(peer)
-        # entity has no type and no type_path provided → no resolution target.
+        # entity has no type and no type_name provided → no resolution target.
         r = await handler(
             "system/type", "validate",
             {"data": {"entity": {"data": {}}}}, ctx,
@@ -198,10 +198,10 @@ class TestStructural:
         assert "not found" in v["reason"]
 
     @pytest.mark.asyncio
-    async def test_explicit_type_path_overrides_entity_type(self, peer):
-        """§8.3: when type_path is present it wins. Entity.type may
-        disagree (e.g. an entity stored under a different type before
-        the new type definition existed)."""
+    async def test_explicit_type_name_overrides_entity_type(self, peer):
+        """Core §3.10 (`-38-D` D1): when `type_name` is present it wins.
+        Entity.type may disagree (e.g. an entity stored under a different
+        type before the new type definition existed)."""
         _seed_type(peer, Entity(type="system/type", data={
             "name": "app/user",
             "fields": {"name": {"type_ref": "primitive/string"}},
@@ -209,9 +209,39 @@ class TestStructural:
         r = await _validate(
             peer,
             {"type": "app/different", "data": {"name": "alice"}},
-            type_path="app/user",
+            type_name="app/user",
         )
         assert r["valid"] is True
+
+    @pytest.mark.asyncio
+    async def test_the_old_type_path_member_is_unknown_and_ignored(self, peer):
+        """D1 renames the member on the wire: a sender still writing
+        `type_path` is validated against the entity's own type (§2.10)."""
+        _seed_type(peer, Entity(type="system/type", data={
+            "name": "app/user",
+            "fields": {"name": {"type_ref": "primitive/string"}},
+        }))
+        handler = peer.handlers.find_handler("system/type")
+        r = await handler(
+            "system/type", "validate",
+            {"data": {"entity": {"type": "app/never-bound", "data": {}},
+                      "type_path": "app/user"}},
+            _make_ctx(peer),
+        )
+        assert r["status"] == 200, r
+        assert r["result"]["data"]["valid"] is False
+        assert r["result"]["data"]["violations"][0]["field"] == "type"
+
+    @pytest.mark.asyncio
+    async def test_a_type_name_that_is_not_a_name_is_400(self, peer):
+        handler = peer.handlers.find_handler("system/type")
+        r = await handler(
+            "system/type", "validate",
+            {"data": {"entity": {"type": "app/x", "data": {}}, "type_name": 5}},
+            _make_ctx(peer),
+        )
+        assert r["status"] == 400, r
+        assert r["result"]["data"]["code"] == "invalid_request", r
 
 
 # ---------------------------------------------------------------------------

@@ -1230,19 +1230,21 @@ class TestExtensionTypeV11:
         assert "system/type/constraint/validate-request" in names
         assert "system/type/constraint/validate-result" in names
 
-    def test_validate_request_uses_optional_type_path(self):
-        """Per §8.3: `type_path` is optional; when absent the validator
-        uses `entity.type`. The v1.0-shaped `type_name` field is
-        explicitly removed (no-legacy)."""
+    def test_validate_request_uses_optional_type_name(self):
+        """Core §3.10 as `-38-D` D1 writes it: `type_name`, optional, a
+        `system/type/name`; absent, the validator uses `entity.type`.
+
+        ⛔ This row once asserted the opposite — `EXTENSION-TYPE` §8.3's
+        `type_path`, with `type_name` *"explicitly removed"*. D1 makes the
+        core's block the home and renames the member back."""
         entity = next(
             e for e in get_all_type_entities()
             if e.data["name"] == "system/type/validate-request"
         )
         fields = entity.data["fields"]
-        assert "entity" in fields
-        assert "type_path" in fields
-        assert fields["type_path"].get("optional") is True
-        assert "type_name" not in fields
+        assert fields["entity"] == {"type_ref": "core/entity"}
+        assert fields["type_name"] == {"type_ref": "system/type/name", "optional": True}
+        assert "type_path" not in fields
 
     def test_validate_result_uses_violations_and_unevaluated_fields(self):
         """Per §8.4: `violations` (typed list) + `unevaluated_fields`;

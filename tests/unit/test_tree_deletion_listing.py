@@ -1,13 +1,15 @@
-"""v7.72 §9.5a CORE-TREE-DELETE-1: tree:list omits deletion-marker children.
+"""Core `-E` E3: the live tree is type-blind, so a deletion marker is listed.
 
-A direct child whose binding IS a system/deletion-marker is filtered from
-the listing (O(1) format-relative hash test, no store I/O):
+> *"A live deletion is `tree:put(path, null)` (§6.3). The tree layer
+> interprets no entity type: a `system/deletion-marker` put at a path is an
+> ordinary binding, so `get` returns it, listings show it."*
 
-  - marker-bound leaf with NO nested children → drops entirely.
-  - marker-bound path that STILL has nested children → stays as a
-    directory-only entry (children visible, the marker-bound leaf hidden:
-    hash suppressed to None).
-  - a normal binding is unaffected.
+⛔ **These rows asserted the opposite** — v7.72 §9.5a's CORE-TREE-DELETE-1 as
+it then read: a marker-bound leaf dropped from the listing, a marker-bound
+directory listed with its hash suppressed, and `count` taken after the filter.
+The filter made `get` and `list` disagree about one path and kept one live
+entry per deleted path forever; `-E` E3 removes it and re-targets the row to
+null deletion, which ``test_unbind_emits_a_deleted_change_event`` holds.
 """
 
 from __future__ import annotations
@@ -83,38 +85,36 @@ async def _list(emit_pathway, tree_registry, prefix):
 
 
 @pytest.mark.asyncio
-async def test_marker_leaf_dropped(emit_pathway, tree_registry):
-    """A marker-bound leaf with no children disappears from the listing."""
+async def test_a_marker_bound_leaf_is_listed(emit_pathway, tree_registry):
+    """A marker put at a path is an ordinary binding: listed, with its hash."""
     emit_pathway.emit("app/keep", Entity.from_dict({"type": "test/blob", "data": {"v": 1}}))
     _bind_marker(emit_pathway, "app/gone")
 
     entries = await _list(emit_pathway, tree_registry, "app/")
     assert "keep" in entries
-    assert "gone" not in entries
+    assert entries["gone"]["hash"] == deletion_marker_hash()
 
 
 @pytest.mark.asyncio
-async def test_marker_with_children_stays_as_directory(emit_pathway, tree_registry):
-    """A marker-bound path that still has nested children stays as a
-    directory-only entry: visible, has_children True, hash suppressed."""
+async def test_a_marker_bound_directory_keeps_its_hash(emit_pathway, tree_registry):
+    """A marker-bound path with nested children lists both facts."""
     _bind_marker(emit_pathway, "app/dir")
     emit_pathway.emit("app/dir/child", Entity.from_dict({"type": "test/blob", "data": {"v": 2}}))
 
     entries = await _list(emit_pathway, tree_registry, "app/")
-    assert "dir" in entries
     assert entries["dir"]["has_children"] is True
-    assert entries["dir"]["hash"] is None
+    assert entries["dir"]["hash"] == deletion_marker_hash()
 
 
 @pytest.mark.asyncio
-async def test_count_reflects_filtered_set(emit_pathway, tree_registry):
-    """The listing count is taken after the marker filter, not before."""
+async def test_count_includes_a_marker_binding(emit_pathway, tree_registry):
+    """`count` is the bound set, markers included: no type is filtered."""
     emit_pathway.emit("app/keep", Entity.from_dict({"type": "test/blob", "data": {"v": 1}}))
     _bind_marker(emit_pathway, "app/gone")
 
     ctx = _ctx(emit_pathway, tree_registry, "app/")
     result = await tree_handler("system/tree", "get", {"data": {}}, ctx)
-    assert result["result"]["data"]["count"] == 1
+    assert result["result"]["data"]["count"] == 2
 
 
 @pytest.mark.asyncio

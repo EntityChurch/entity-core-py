@@ -14,6 +14,16 @@ Every entry here is one law: **a routed report's claims about *our* repo are hea
 
 ---
 
+- ⚠ **A RULING CAN REVERSE AN EXEMPTION WE ARGUED FOR IN A COMMENT. DELETE THE ARGUMENT WITH THE CODE.**
+  *2026-12-06, core `-E` Amendment 1 ruling 1 and `-A` R8. Enforcement point: none mechanical; the rows that held
+  the old answer now assert the new one (`test_s6_connect_renew.py`, `test_capability_handler.py::test_cap6_*`).*
+  Two answers here were defended in long `⛔ … does NOT belong here` comments: `renew` handing back the held token
+  (to protect validator pass 7b), and `request` minting a born-empty token (rule 2 *"says it of every other mint"*).
+  One round reversed both — `renew` always mints; `request` and `delegate` refuse an empty interval. The comments
+  were careful and correct about the text they cited, which is what made them persuasive. **When a ruling lands
+  against a defended exemption, replace the defence with a `⛔ this was …` note that names the ruling**, or the next
+  reader re-argues the old text against the new rule.
+
 - ⚠ **A PACKET'S CENSUS OF OUR ERROR CODES IS A READING OF OUR BEHAVIOUR. CHECK IT AGAINST THE FUNCTION BEFORE IT
   BECOMES THE COHORT'S RECORD.**
   *2026-11-26, go `-25-za` §2 / `-25-z` §3.3. Enforcement point: none mechanical; `_check_replay`

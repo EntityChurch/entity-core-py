@@ -32,7 +32,6 @@ from entity_core.protocol.framing import (
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
 from entity_core.storage.entity_tree import EntityTree
-from entity_core.types.deletion_marker import is_deletion_marker
 from entity_core.utils.ecf import (
     Hash,
     UnsupportedContentHashFormatError,
@@ -445,18 +444,14 @@ def _handle_tree_listing(
             "has_children": has_children,
         }
 
-    # V7 §6.3 + v7.72 §9.5a CORE-TREE-DELETE-1: a direct child bound to a
-    # system/deletion-marker is omitted from the listing. O(1) format-relative
-    # hash test, no store I/O. A marker-bound leaf with no nested children
-    # drops entirely; one that still has nested children stays as a
-    # directory-only entry (its binding indicator suppressed). Filter runs
-    # before pagination so count reflects the live (non-tombstoned) set.
-    for child_name in list(entries.keys()):
-        info = entries[child_name]
-        if is_deletion_marker(info["hash"]):
-            info["hash"] = None
-            if not info["has_children"]:
-                del entries[child_name]
+    # ⛔ **A listing filter on `system/deletion-marker` stood here, and it is
+    # GONE** (core `-E` E3: the live tree is type-blind). It omitted a
+    # marker-bound child, so `get` and `list` disagreed about one path, a
+    # deleted path kept a live entry forever, and the writer and a remote saw
+    # one delete two ways. Its citations named nothing about markers. A marker
+    # put at a path is an ordinary binding, listed like any other; live
+    # deletion is `put(path, null)` (§6.3). Markers mean *deleted* only inside
+    # version tries (`revision.py`), where a merge reads them.
 
     # §6.3's listing filter — every entry checked individually against the
     # CALLER's capability, and the check runs BEFORE `count` is taken and

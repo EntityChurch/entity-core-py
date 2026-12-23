@@ -10,6 +10,26 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
 
 ---
 
+- ⛔ **A READER THAT HIDES AN EXPIRED RECORD CANNOT ANSWER "WHAT DID I LAST DELIVER". READ THE STORED HASH.**
+  *2026-12-06, core `-E` E1 step 3 and the B1 revoke. Enforcement point:
+  `tests/integration/test_s6_connect_renew.py::test_an_expired_unrevoked_replaces_is_renewed`.*
+  `read_minted_capability` returns `None` once the session record's `expires_at` passes — and that `expires_at` is
+  **whichever token was written last, held or minted**. Built on it, `renew`'s step 3 would read *"delivered none"*
+  for exactly the token `renew` exists to replace, and `_replaced_handshake_token` (B1) skipped a live minted token
+  sitting behind an expired held one, leaving two live tokens for one identity. Both now read
+  `read_minted_capability_hash`, which is ungated, and judge the token's own validity themselves. **A lookup that
+  answers "is this reusable?" is not a lookup that answers "what is recorded?": pick by the question.**
+
+- ⛔ **A REFUSAL FOLDED INTO A WEAKER ONE IS INVISIBLE UNTIL AN INPUT FAILS BOTH. ORDER-ONLY DEFECTS NEED DOUBLE-FAILURE ROWS.**
+  *2026-12-06, core `-E` E6 and `0.8.4.3` `-C` row 21. Enforcement point: `tests/unit/test_e6_validity_order.py`
+  (`future+empty`, `future+expired` red on the old code) and `tests/unit/test_chain_step_codes_c4_c21.py`.*
+  Two at once, and go had both: the `created_at > F + S` test ran **after** `temporal_validity`'s interval verdict,
+  so a future-dated link with an empty interval answered `capability_expired`; and an unverifiable key type at the
+  author or a link granter fell through to *"no signature verifies"* (`401`/`403`) instead of `400
+  unsupported_key_type`. Every single-defect input answered right in both cases. The `authenticate` step-order fix
+  (`3 → 0 → 3 → 1 → 2`) was the same shape. **When a rule names an order, write a row for each adjacent pair that
+  fails both tests at once — that is the only input that tells one order from another.**
+
 - ⛔ **A PER-MEMBER REFUSAL INSIDE A LOOP THAT EXITS EARLY ANSWERS BY LIST ORDER. TEST EVERY MEMBER BEFORE YOU COUNT.**
   *2026-11-30, `-41-B` G4-a (h), `99e0b1f`. Enforcement point:
   `tests/unit/test_g4a_h_every_listed_signer_is_tested.py` (signer first and last; `last` red on the old code).*

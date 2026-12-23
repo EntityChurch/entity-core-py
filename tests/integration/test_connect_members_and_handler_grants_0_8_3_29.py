@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.connect import CONNECT_URI
+from entity_core.handlers.connect import CONNECT_URI, create_connect_renew_execute
 from entity_core.peer.builder import PeerBuilder
 from entity_core.protocol.auth import (
     create_identity_entity,
@@ -81,20 +81,34 @@ def _connect_frame(
     *,
     operation: str,
     carrying: dict[str, Any] | None = None,
+    binding: bytes | None = None,
 ) -> Envelope:
-    """A connect EXECUTE, optionally carrying members §4.7 forbids."""
+    """A connect EXECUTE, optionally carrying members §4.7 forbids.
+
+    A `renew` is the session's honest signed one (core `-E` E1), which needs
+    the session's ``binding``: its params and proof, plus ``carrying``.
+    """
     identity = create_identity_entity(author)
     identity_hash = identity.compute_hash()
+    params = Entity(type="primitive/any", data={}).to_dict(include_hash=True)
+    renew_included: list[dict[str, Any]] | None = None
+    if operation == "renew":
+        assert binding is not None, "a signed renew needs the session's binding"
+        renew, renew_included = create_connect_renew_execute(
+            author, binding, channel="ecs",
+            replaces=bytes(capability["content_hash"]),
+        )
+        params = renew.params
     data: dict[str, Any] = {
         "request_id": f"connect-{operation}",
         "uri": f"entity://{peer.peer_id}/{CONNECT_URI}",
         "operation": operation,
-        "params": Entity(
-            type="primitive/any", data={},
-        ).to_dict(include_hash=True),
+        "params": params,
     }
     data.update(carrying or {})
     root = Entity(type=Execute.TYPE, data=data)
+    if renew_included is not None:
+        return Envelope(root=root.to_dict(include_hash=True), included=renew_included)
     signature = create_signature_entity(
         author, target_hash=root.compute_hash(),
         signer_identity_hash=identity_hash,
@@ -166,6 +180,7 @@ class TestAConnectExecuteCarriesNoneOfTheFive:
             pair = await _send(session, _connect_frame(
                 server_peer, kp, cap,
                 operation=operation, carrying={"once": True},
+                binding=session.binding,
             ))
             assert pair == (200, ""), pair
         finally:

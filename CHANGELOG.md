@@ -38,7 +38,40 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-Nothing yet.
+_Protocol: Entity Core Protocol **0.8.4**, plus three post-0.8.4 core proposals built ahead of their fold: **`-E`**
+DRAFT 2 with Amendment 1 (E1, E3, E6, E7; E2 needed no change here; E8's vector set has not been published yet),
+**`-A`** DRAFT 1's R4 and R8, and **`POST-0.8.3.38-D`** D1–D3. Wire identifier `entity-core/1.0`._
+
+### Changed in ways that can break an existing caller
+
+- **`system/protocol/connect:renew` is signed.** Its params are a `system/protocol/connect/renew` entity naming the
+  handshake token it replaces (`replaces`), and it carries a session proof with `role: "renew"` over this session.
+  The old empty-params `renew` is now refused `400 invalid_request`. A caller renews with `Connection.renew()`, which
+  builds the request and adopts the token it returns.
+- **A `renew` always returns a newly minted token**, and the token it replaces is revoked. Adopt the returned token.
+  A `renew` naming a token that has been revoked is refused `403 capability_revoked`: open a new session instead.
+- **`system/capability:request` and `:delegate` refuse a token that would be born expired** (`ttl_ms: 0`, a negative
+  `ttl_ms`, or a ceiling already in the past): `403 capability_expired`, and nothing is minted or stored.
+- **`system/type:validate` reads `type_name`**, not `type_path`. A request still sending `type_path` is validated
+  against the entity's own `type`.
+- **Tree listings show paths bound to a `system/deletion-marker`**, like any other binding. To delete a path, put
+  `null` at it.
+- **A write whose single resource target ends in `/` is refused `400 malformed_resource`** (`system/tree:put`,
+  handler `register`/`unregister`, and every other operation that requires a resource). A `/` at the end names a
+  listing; `system/tree:get` still lists there.
+- **A signature under a key type this implementation does not verify is refused `400 unsupported_key_type`**, both
+  for a request's author and for a delegation link's granter. It was `401` or `403`.
+
+### Fixed
+
+- **A capability created in the future is now judged not-yet-valid before anything else** about its time bounds.
+  When its interval was also empty or already over, it was answered `capability_expired`.
+- **Replacing a handshake token now always revokes the previous one**, even when the token this peer holds from the
+  same identity has expired. A replacement could leave two live tokens for one identity.
+
+### Added
+
+- The floor type `system/protocol/connect/renew`, published at `system/type/system/protocol/connect/renew`.
 
 ## [0.11.0] — 2026-12-03
 

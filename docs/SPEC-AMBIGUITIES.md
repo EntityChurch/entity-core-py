@@ -31,6 +31,25 @@ deleting the thing.**
 
 ---
 
+## SA-PY-149 — core `-E` Amendment 1 ruling 2: a `renew` authored under a supported format that is not the active one
+
+**Status:** open, routed with our report to go for the round before the 41 (`-E` E1). Built the strict way.
+
+**The text.** `-E` Amendment 1 ruling 2: *"the session's active format (§4.5a item 1)"* for a `renew`'s params, proof
+and signature; *"`declarations` is the params' content hash as authored."* It says what a sender does. It does not say
+what a granter answers when the params and proof arrive authored under a **supported** format that is not the session's
+active one, or at which step.
+
+**What the two builds do.** go (`renewDeclarationsHold`, `proofSignedBy`) recomputes each hash under the format the
+entity **carries**, so such a `renew` is served `200`. py recomputes the params' hash and the proof's hash under the
+session's **active** format (`renew_declarations`, `verify_session_proof(proof_format=…)`), so it fails step 1 or 2:
+`401 authentication_failed`. Every input go's oracle sends is under the active format, so the two agree on all of
+them; they split only on this one.
+
+**Proposed edit.** One sentence after ruling 2: either *"a `renew` authored under another format fails step 1
+(`401`)"* — §4.5a item 1 is already a MUST on the sender — or *"is judged under the format it carries"*. We would
+take the first; either is one line at each seat.
+
 ## SA-PY-148 — the deferred proposal's D-5: a caller that meets `too_large` "says why", and nothing names how
 
 **Status:** open, routed with our reply to go `ROUTING-2026-11-26-b-…` (P-26b-2). Built with a code of ours.

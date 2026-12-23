@@ -693,6 +693,20 @@ def _no_ceiling_cap() -> dict[str, object]:
     return cap
 
 
+async def _request_with_ttl(peer, ttl_ms: int, *, caller_cap=None) -> dict:
+    """`request` with `ttl_ms`; the handler's whole answer."""
+    requested = [{
+        "handlers": {"include": ["system/tree"]},
+        "resources": {"include": ["app/*"]},
+        "operations": {"include": ["get"]},
+    }]
+    ctx = _ctx(peer, caller_cap=caller_cap or _no_ceiling_cap())
+    return await capability_handler(
+        CAPABILITY_HANDLER_PATTERN, "request",
+        {"data": {"grants": requested, "ttl_ms": ttl_ms}}, ctx,
+    )
+
+
 async def _mint_with_ttl(peer, ttl_ms: int, *, caller_cap=None):
     """Mint via `request` with `ttl_ms`, returning the token entity dict."""
     requested = [{
@@ -736,7 +750,8 @@ async def test_cap6_the_minted_expiry_is_always_uint64_decodable(peer) -> None:
     """
     import cbor2
 
-    for ttl in (0, 1_000, UINT64_MAX - 10, UINT64_MAX, 1 << 70):
+    # `ttl_ms: 0` is not here: it mints nothing (core -A R8), see below.
+    for ttl in (1_000, UINT64_MAX - 10, UINT64_MAX, 1 << 70):
         token = await _mint_with_ttl(peer, ttl)
         expires = token["data"].get("expires_at")
         if expires is None:
@@ -751,18 +766,21 @@ async def test_cap6_the_minted_expiry_is_always_uint64_decodable(peer) -> None:
 
 
 @pytest.mark.asyncio
-async def test_cap6_ttl_zero_expires_immediately_rather_than_never(peer) -> None:
-    """`ttl_ms: 0` is a real expiry at mint time, not an absent one.
+async def test_cap6_ttl_zero_is_an_empty_interval_and_mints_nothing(peer) -> None:
+    """`ttl_ms: 0` defines an empty interval, and `request` refuses it.
 
-    The distinction matters: absent means *never expires*, so collapsing zero
-    into the overflow branch would hand back an immortal token for the request
-    that asked for the shortest possible life.
+    Core `-A` R8: *"`request` is a mint, and §6.2 rule 2 binds it too"* — `403
+    capability_expired`, nothing stored. §5.6's *"`ttl_ms == 0` means expire
+    immediately, not 'no bound'"* still holds, and is why the answer is not an
+    immortal token: `0` is a defined bound, and the bound it defines is empty.
+
+    ⛔ **This row asserted a born-empty token was minted**, reading rule 2 as
+    every mint's but `request`'s. R8 rules that reading out.
     """
-    token = await _mint_with_ttl(peer, 0)
-
-    expires = token["data"].get("expires_at")
-    assert isinstance(expires, int)
-    assert 0 < expires <= UINT64_MAX
+    result = await _request_with_ttl(peer, 0)
+    assert result["status"] == 403, result
+    assert result["result"]["data"]["code"] == "capability_expired", result
+    assert "envelope_included" not in result or not result["envelope_included"]
 
 
 @pytest.mark.asyncio
@@ -775,7 +793,8 @@ async def test_cap6_an_overflowing_ttl_does_not_erase_a_finite_ceiling(peer) -> 
     ttl **widen** authority past the caller's own expiry — a worse bug than
     the one being fixed, and one this shape of fix invites.
     """
-    ceiling = 1_700_000_000_000
+    # In the future: a past ceiling would be an empty interval, refused (R8).
+    ceiling = _now_ms_upper_bound() + 3_600_000
     capped = {**_full_access_cap(), "expires_at": ceiling}
 
     token = await _mint_with_ttl(peer, UINT64_MAX - 10, caller_cap=capped)
@@ -784,20 +803,18 @@ async def test_cap6_an_overflowing_ttl_does_not_erase_a_finite_ceiling(peer) -> 
 
 
 @pytest.mark.asyncio
-async def test_cap6_a_hugely_negative_ttl_expires_now_rather_than_never(peer) -> None:
+async def test_cap6_a_hugely_negative_ttl_is_refused_rather_than_never_expiring(peer) -> None:
     """Underflow is deliberately **not** symmetric with overflow.
 
-    A sum below zero is equally unrepresentable as a uint64, but "absent" here
-    would mean *never expires* — turning a nonsense request into an immortal
-    token. It clamps to an already-expired value instead: a `ttl_ms` may never
+    A sum below zero is as unrepresentable as one above uint64 max, but
+    *"absent"* here would mean *never expires*, turning a nonsense request into
+    an immortal token. It clamps to an already-past expiry, which is an empty
+    interval, so `request` refuses it (core `-A` R8): a `ttl_ms` may never
     widen authority, in either direction.
     """
-    token = await _mint_with_ttl(peer, -(1 << 70))
-
-    expires = token["data"].get("expires_at")
-    assert expires is not None, "underflow must not mint an unexpiring token"
-    assert 0 <= expires <= UINT64_MAX
-    assert expires <= _now_ms_upper_bound()
+    result = await _request_with_ttl(peer, -(1 << 70))
+    assert result["status"] == 403, result
+    assert result["result"]["data"]["code"] == "capability_expired", result
 
 
 def _now_ms_upper_bound() -> int:
@@ -850,6 +867,32 @@ async def test_cap6_delegate_is_the_second_mint_site_and_has_the_same_rule(peer)
     assert child["data"]["expires_at"] == parent_expiry, (
         "an overflowing delegate ttl must leave the parent's ceiling intact"
     )
+
+
+@pytest.mark.asyncio
+async def test_r8_delegate_refuses_an_empty_interval(peer) -> None:
+    """Core `-A` R8, as arch `-06-q` confirms: rule 2 binds `delegate` too.
+
+    `ttl_ms: 0` on a live parent → `403 capability_expired`, no child minted.
+    """
+    parent_grants = [{
+        "handlers": {"include": ["system/tree"]},
+        "resources": {"include": ["app/*"]},
+        "operations": {"include": ["get"]},
+    }]
+    mint = await capability_handler(
+        CAPABILITY_HANDLER_PATTERN, "request",
+        {"data": {"grants": parent_grants, "ttl_ms": 3_600_000}}, _ctx(peer),
+    )
+    parent_hash = mint["result"]["data"]["token"]
+    parent_dict = mint["envelope_included"][parent_hash]
+    result = await capability_handler(
+        CAPABILITY_HANDLER_PATTERN, "delegate",
+        {"data": {"parent": parent_hash, "grants": parent_grants, "ttl_ms": 0}},
+        _ctx(peer, included={parent_hash: parent_dict}),
+    )
+    assert result["status"] == 403, result
+    assert result["result"]["data"]["code"] == "capability_expired", result
 
 
 # ---------------------------------------------------------------------------

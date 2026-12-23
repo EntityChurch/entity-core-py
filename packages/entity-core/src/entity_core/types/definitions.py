@@ -782,6 +782,26 @@ def type_system_protocol_connect_authenticate() -> Entity:
     )
 
 
+def type_system_protocol_connect_renew() -> Entity:
+    """core `-E` E1 `system/protocol/connect/renew`, beside `authenticate`'s.
+
+    > ``replaces: {type_ref: "system/hash"}`` — *"the handshake token this
+    > renew replaces: the one the granter last delivered to this identity, or
+    > ZERO_HASH (§1.2) when it has delivered none."*
+
+    A floor type: the unconditional floor is 55 with it (`-E` E2a).
+    """
+    return Entity(
+        type="system/type",
+        data={
+            "name": "system/protocol/connect/renew",
+            "fields": {
+                "replaces": {"type_ref": "system/hash"},
+            },
+        },
+    )
+
+
 def type_system_protocol_connect_session_proof() -> Entity:
     """§3.8 `system/protocol/connect/session-proof` — a §9.5 core-floor type.
 
@@ -1273,12 +1293,13 @@ def type_system_tree_config() -> Entity:
 
 
 def type_system_type_validate_request() -> Entity:
-    """Type for `system/type:validate` request params.
+    """Type for `system/type:validate` request params — core §3.10's block,
+    as core `-38-D` D1 writes it.
 
-    Per EXTENSION-TYPE v1.1 §8.3. The `type_path` field is optional;
-    when absent the validator uses `entity.type`. The field is named
-    `type_path` but typed as `system/type/name` per the spec — a name
-    here resolves to a path via the chosen resolution strategy (§1.5).
+    `type_name` is optional; absent, the validator uses `entity.type`, and
+    both absent is `400 invalid_request`. ⛔ It was `type_path`
+    (`EXTENSION-TYPE` §8.3), a name typed as `system/type/name` under a path's
+    name; D1 renames it on the wire.
     """
     return Entity(
         type="system/type",
@@ -1286,7 +1307,7 @@ def type_system_type_validate_request() -> Entity:
             "name": "system/type/validate-request",
             "fields": {
                 "entity": {"type_ref": "core/entity"},
-                "type_path": {"type_ref": "system/type/name", "optional": True},
+                "type_name": {"type_ref": "system/type/name", "optional": True},
             },
         },
     )
@@ -7627,6 +7648,7 @@ ALL_TYPE_DEFINITIONS = [
     type_system_protocol_error,
     type_system_protocol_connect_hello,
     type_system_protocol_connect_authenticate,
+    type_system_protocol_connect_renew,
     type_system_protocol_connect_session_proof,
     type_system_protocol_resource_target,
     type_system_protocol_execute,

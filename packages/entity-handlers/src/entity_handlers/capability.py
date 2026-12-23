@@ -868,21 +868,25 @@ async def _handle_request(
         if req_expiry is not None:
             expires_at = req_expiry if expires_at is None else min(expires_at, req_expiry)
 
-    # ⛔ **Rule 2's born-empty refusal does NOT belong here, and putting it
-    # here is the contradiction go found and withdrew in one day.**
+    # ⭐ **Rule 2's born-empty refusal binds `request` too** (core `-A` R8):
+    # *"`request` is a mint, and §6.2 rule 2 binds it too"* — `403
+    # capability_expired`, nothing stored. *"A peer never stores a grant that
+    # is already empty"*, and `request` mints a root this peer signs and keeps
+    # the issuance record of, so an empty one is exactly a stored empty grant.
     #
-    # *Mints at a caller's request* opens *"`request` says so above (step 3),
-    # and this paragraph says it of **every other mint**"* — so rule 2
-    # governs `register`, `configure` and the extension mints, and `request`
-    # is governed by §5.6's CAP-6, which **describes `ttl_ms: 0` minting a
-    # token that expires immediately.** The two never meet.
-    #
-    # ⚠ This was built here first and four `test_cap6_*` integration rows
-    # went red, which is what the CAP-6 arithmetic exists to hold: a request
-    # for a zero or negative or overflowing lifetime is answered with a token
-    # whose interval the verifier then refuses, **not** with a refusal to
-    # mint. See `_handle_register` / `_handle_configure` for rule 2's real
-    # home.
+    # ⛔ **This refusal was withdrawn from here once**, reading *Mints at a
+    # caller's request*'s *"and this paragraph says it of every other mint"*
+    # as exempting `request`, and four CAP-6 rows held the born-empty mint.
+    # R8 rules that sentence the other way. §5.6's *"`ttl_ms == 0` means
+    # expire immediately, not 'no bound'"* stands: `0` is a defined bound, and
+    # the bound it defines is empty.
+    if expires_at is not None and expires_at <= now:
+        return _error(
+            403, "capability_expired",
+            f"the token would expire at {expires_at}, not later than its "
+            f"created_at {now} — an empty interval (§6.2 Mints at a caller's "
+            f"request, rule 2; core -A R8); nothing is stored",
+        )
 
     token, signature = _mint_token(
         keypair=ctx.keypair,
@@ -1000,6 +1004,18 @@ async def _handle_delegate(
         req_expiry = _bounded_expiry(now, ttl_ms)
         if req_expiry is not None:
             expires_at = req_expiry if expires_at is None else min(expires_at, req_expiry)
+
+    # ⭐ **Rule 2 binds `delegate` as every other mint** (§6.2, confirmed in
+    # arch `-06-q`): a child whose `expires_at` is not later than its
+    # `created_at` — `ttl_ms: 0`, or a parent already past its end — is `403
+    # capability_expired`, and no child is minted. ⛔ This minted it.
+    if expires_at is not None and expires_at <= now:
+        return _error(
+            403, "capability_expired",
+            f"the delegated token would expire at {expires_at}, not later "
+            f"than its created_at {now} — an empty interval (§6.2 Mints at a "
+            f"caller's request, rule 2; core -A R8); nothing is minted",
+        )
 
     token, signature = _mint_token(
         keypair=ctx.keypair,

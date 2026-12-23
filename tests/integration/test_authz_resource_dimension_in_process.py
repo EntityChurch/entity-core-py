@@ -154,7 +154,11 @@ class TestInProcessDispatch:
             f"a handler's own (optional) secondary check stands between a "
             f"sub-dispatch and any path on the peer"
         )
+        # core `-A` R4 `[MUST]`: a capability that covers the handler and the
+        # operation but not the resource is `403 capability_denied`, never a
+        # masking `404` — it can already call the handler and be answered.
         assert result.status == 403
+        assert result.code == "capability_denied", (result.code, result.error)
 
 
 class TestTheWirePathAgrees:

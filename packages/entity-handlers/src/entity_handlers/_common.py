@@ -211,6 +211,17 @@ def require_single_resource_target(
             "`invalid_path`: the target is structurally fine and is simply "
             "not usable as *this* operation's subject.",
         )
+    # ⭐ core `-E` E7: *"or ends in `/`, which names a listing and never a
+    # binding (§1.4)"*. The text named only the pattern case, so a trailing
+    # `/` was undecided at every resource-requiring operation. `tree:get` is
+    # not one — absent, it lists the root, and a trailing `/` is how a listing
+    # is asked for — and it does not come through here.
+    if first.endswith("/"):
+        return None, _refuse(
+            "malformed_resource",
+            f"{what}, and a CONCRETE path — {first!r} ends in `/`, which "
+            "names a listing and never a binding (§3.3, §1.4; core -E E7).",
+        )
     return first, None
 
 

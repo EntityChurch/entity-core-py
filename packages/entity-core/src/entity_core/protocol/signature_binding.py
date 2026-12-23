@@ -76,6 +76,7 @@ VERIFIABLE_KEY_TYPE_BYTES: tuple[int, ...] = (0x01, 0x02)
 
 __all__ = [
     "VERIFIABLE_KEY_TYPE_BYTES",
+    "key_type_unverifiable",
     "KeepOutcome",
     "keep_signature",
     "pointer_candidate",
@@ -229,6 +230,29 @@ def _key_of(identity: Any) -> tuple[bytes, int] | None:
     except ValueError:
         return None
     return bytes(public_key), key_type_byte
+
+
+def key_type_unverifiable(identity: Any) -> bool:
+    """Does this `system/peer` name a key type this peer cannot verify?
+
+    §7.3: a peer *"refuses one wherever it must verify with `400
+    unsupported_key_type` (§1.5)"* — a key type outside
+    :data:`VERIFIABLE_KEY_TYPE_BYTES`, allocated or not. ``False`` for an
+    identity whose key type is verifiable, and for one too malformed to name a
+    key type at all: that is a missing identity, not a key-type fact.
+    """
+    from entity_core.crypto.identity import key_type_byte_from_entity_data
+
+    if not isinstance(identity, dict):
+        return False
+    data = identity.get("data") if "data" in identity else identity
+    if not isinstance(data, dict) or "key_type" not in data:
+        return False
+    try:
+        key_type_byte = key_type_byte_from_entity_data(data["key_type"])
+    except Exception:  # noqa: BLE001 — an unknown key type is unverifiable
+        return True
+    return key_type_byte not in VERIFIABLE_KEY_TYPE_BYTES
 
 
 def signed_by(
