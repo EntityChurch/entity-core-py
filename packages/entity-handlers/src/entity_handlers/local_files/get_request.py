@@ -2,7 +2,7 @@
 
 `EXTENSION-CONTENT` §4.2's handler convention, as `DOMAIN-LOCAL-FILES` v1.6
 DRAFT 4 §3.2 adopts it (items 1-3) and §3.5 writes it out, with step 1 of
-§4.4 as `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` DRAFT 2 R2 (§2.2) rules it:
+`EXTENSION-CONTENT` 3.9 §4.4 (folded) as the rule:
 
 * **The resource is the file's tree path**, and dispatch has already checked
   the caller's capability on it with operation ``get-request``.
@@ -65,7 +65,7 @@ def _named_params(ctx: HandlerContext, blob_hash: bytes) -> tuple[Any, Any]:
 
     The named blob's own pair when this peer holds that blob — a file a
     content-mode ``write`` landed from a blob of another pair is recorded at
-    that pair (chunk-size proposal C4) — and the producer's otherwise. Only the
+    that pair (LOCAL-FILES 1.6 §5.5) — and the producer's otherwise. Only the
     PAIR is read from the named blob; whether the path holds it is still
     decided against the disk.
     """
@@ -84,7 +84,7 @@ def _index(
     """Read and chunk the file at ``(chunking, chunk_size)``, persist the blob
     and its chunks, record it, and return its hash. Binds nothing.
 
-    ``None`` when the file cannot be chunked at that pair (C3): then no record
+    ``None`` when the file cannot be chunked at that pair (CONTENT 3.9 §3.3): then no record
     at that pair can name the blob the caller asked for.
     """
     try:
@@ -174,7 +174,7 @@ async def handle_get_request(
 
     root = find_root_mapping(ext.roots, tree_path)
     if root is None:
-        return error_response(404, "no_root_mapping", f"no root mapping for path: {tree_path}")
+        return error_response(404, "root_mapping_not_found", f"no root mapping for path: {tree_path}")
     try:
         fs_path, relative_path = resolve_fs_path(root, tree_path)
     except PermissionError as exc:
@@ -194,7 +194,7 @@ async def handle_get_request(
             f"get-request: target is a symlink (leaf-symlink rejected): {relative_path}",
         )
 
-    # §4.4 step 1, R2: the HANDLER's record for this path — never the binding.
+    # CONTENT 3.9 §4.4 step 1: the HANDLER's record for this path — never the binding.
     chunking, chunk_size = _named_params(ctx, blob_hash)
     store = ctx.emit_pathway.content_store
     try:

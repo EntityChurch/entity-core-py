@@ -39,7 +39,7 @@ from entity_core.protocol.envelope import Envelope
 from entity_core.protocol.signature_binding import signature_verifies
 from entity_core.storage.emit import EmitContext
 from entity_core.utils.ecf import hash_equals, normalize_hash
-from entity_handlers.inbox import CARRIED_TYPE
+from entity_handlers.inbox import CARRIED_TYPE, RECEIVE_ANSWER_TYPE
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +277,7 @@ async def admit_carried(params: dict[str, Any], ctx: HandlerContext) -> dict[str
     return {
         "status": 202,
         "result": {
-            "type": "system/inbox/receive-result",
+            "type": RECEIVE_ANSWER_TYPE,
             "data": {"admitted": True},
         },
     }

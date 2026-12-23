@@ -151,7 +151,8 @@ class EntityClient:
         """This client, with every dispatch marked ``open_connection_only``.
 
         For a pass a timer starts, which must not open connections
-        (post-0.8.4 core -I; NETWORK §10.4). Every operation through the
+        (arch's open-only SDK draft S1, `SDK-OPERATIONS` §4.1.4 on fold).
+        Every operation through the
         returned client, and every sub-dispatch it causes on this peer — an
         extension's remote leg included — is carried by a session already
         open to its target, or raises :class:`~entity_sdk.errors.NoOpenConnection`.

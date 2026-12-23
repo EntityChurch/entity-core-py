@@ -422,3 +422,14 @@
   errors into one type, and the code is what tells a caller which remedy it needs. `_raw` now passes
   `code` and `error` as the fallback, and a `(status, code)` map picks the class before the status
   map does.
+
+- ⚠ **A CATCH-ALL HANDLER CAN SERVE A REGISTERED HANDLER'S PATH, AND THEN THAT HANDLER'S GRANT IS NEVER READ.**
+  *2026-12-10, conformance finding 7. Enforcement point:
+  `tests/integration/test_a_registered_handler_under_a_revoked_token_is_403_before_501.py`, including its check that no
+  built-in manifest loses the shorter-prefix handler that runs it.*
+  `Peer._resolve_handler` found the registered `local/cnf-{n}` with no body and fell through to the `*` storage
+  handler, which answered `501` under its own pattern, so a handler grant whose `minted_under` was revoked answered as
+  an unsupported operation. **The order was not wrong; the resolution was.** A pattern with a grant bound at it is
+  installed, and resolves there (`_handler_is_installed`). Still open: a handler with a declared scope and no grant is
+  served by `*` (`501` where §6.8 item 1 says `403`), held as a strict xfail because closing it changes what
+  `system/signaling` answers on a non-node peer.

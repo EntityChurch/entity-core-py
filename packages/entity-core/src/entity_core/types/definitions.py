@@ -4961,8 +4961,8 @@ def type_system_content_blob() -> Entity:
     complete deterministic configuration (0 = fixed-size, 1 = FastCDC/NC2,
     2..255 reserved, 256+ custom); `chunks` is the ordered list of chunk
     entity hashes, and `sizes[i]` the byte length of the chunk `chunks[i]`
-    names (required: `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` R1, so a
-    reader can seek) — both covered by the blob's own entity hash.
+    names (required by CONTENT 3.9 §2.1, so a reader can seek) — both
+    covered by the blob's own entity hash.
 
     The blob carries NO semantic metadata (content type, filename, etc.) —
     those belong on the referencing entity (§5.1) or, for the public /

@@ -45,7 +45,7 @@ from entity_handlers.continuation import (
     _handle_resume,
     _resource_bound_reason,
 )
-from tests.continuation_caps import host_dispatch_cap
+from tests.continuation_caps import host_dispatch_cap, identity_hash
 from entity_core.protocol.bounds import (
     BUDGET_EXHAUSTED_MESSAGE,
     TTL_EXHAUSTED_MESSAGE,
@@ -401,6 +401,9 @@ class TestResumeRootsChainDepth:
                 "params": {},
                 "reason": "chain_depth_exceeded",
                 "chain_id": "chain-run",
+                # §2.4 requires it, and a resume refuses an entry without it
+                # (CONTINUATION resume draft Am. 1 §9.2).
+                "original_author": identity_hash(Keypair.generate()),
                 "suspended_at": 1,
             },
         )

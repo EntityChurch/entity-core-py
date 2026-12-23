@@ -246,7 +246,7 @@ class DispatchOutboundHandler:
         # the presented arm, so it is checked with the triple below.
         ancestors_supplied = "reentry_ancestors" in data
         ancestors_raw = data.get("reentry_ancestors")
-        # post-0.8.4 -I I1: the handler adds the mark to its one sub-request.
+        # SDK open-only S1: the handler adds the mark to its one sub-request.
         # The mark is local and never on the wire, so this scaffold is the
         # only door a check set has to it (go's `open_connection_only` rows
         # drive it here and count dials at their counterpart). Only `true`
@@ -429,7 +429,9 @@ def _relay_outbound_refusal(result: Any, arm: str) -> dict[str, Any] | None:
             f"(§1.4 PD-2): {result.error or ''}".strip(),
         )
     if result.status == 503 and result.code == "no_open_connection":
-        # post-0.8.4 -I I2: relayed, not wrapped, for the reason the 403 is.
+        # SDK open-only S2 (`SDK-OPERATIONS` §12.6): relayed, not wrapped,
+        # for the reason the 403 is. *"A handler that receives it decides
+        # what it answers"*; this scaffold answers it as itself.
         # A `502` here would read as *"reached, and failed"*, and the answer
         # is that no attempt to reach the target was made.
         return _error(

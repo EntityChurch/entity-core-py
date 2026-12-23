@@ -26,6 +26,13 @@ CAVEAT-MINT-5   three links, the middle ``{max_delegation_depth: 2}``: the
 CAVEAT-MINT-6   ``configure`` for X under a leaf ``{max_delegation_depth:
                 2}``, then X's handshake token carries ``1``; control: under
                 ``{no_delegation: true}``, ``grants: []`` is written
+CAVEAT-MINT-7   Amendment 1 §10.4: ``configure`` for X with ``grants: []``
+                under ``{no_delegation: true}``, then X's handshake token
+                carries ``max_delegation_depth: 0`` and the floor alone;
+                control: no entry, no caveats
+CAVEAT-MINT-8   Amendment 1 §10.3: under ``{max_delegation_ttl: 60000}``,
+                ``register``'s stored grant and X's handshake token are
+                clamped, ``configure``'s entry is not; control: neither
 ==============  ============================================================
 
 Plus two this seat owes from entity-core-go's build lessons: the handshake
@@ -48,6 +55,7 @@ from entity_core.peer import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.protocol.auth import create_identity_entity, create_signature_entity
 from entity_core.protocol.entity import Entity
+from entity_core.utils.ecf import ecf_encode
 
 TOKEN = "system/capability/token"
 
@@ -137,9 +145,11 @@ class _Rig:
         return out
 
     async def call(self, links: list[dict[str, Any]], uri: str, op: str,
-                   params: dict[str, Any] | None = None):
+                   params: dict[str, Any] | None = None,
+                   resource: dict[str, Any] | None = None):
         resp = await self.conn.execute(
             f"entity://{self.server.peer_id}/{uri}", op, params,
+            resource=resource,
             capability_override=links[0],
             capability_chain_override=self.chain_for(*links),
         )
@@ -554,3 +564,170 @@ class TestTheDialersGrantCarriesTheDepth:
         finally:
             await dialer.stop()
             await acceptor.stop()
+
+
+# ---------------------------------------------------------------------------
+# CAVEAT-MINT-7 and -8 — core -N Amendment 1, §10.4 and §10.3
+# ---------------------------------------------------------------------------
+
+
+def _grant_keys(grants: list[dict[str, Any]]) -> set[bytes]:
+    """A token's grants as a set, compared by their ECF bytes."""
+    return {ecf_encode(g) for g in grants}
+
+
+class TestCaveatMint7:
+    """``-N`` Amendment 1 §10.4: a handshake under an entry whose
+    ``minted_under`` chain denies a child carries ``max_delegation_depth: 0``.
+    The entry is the withdrawal form (``grants: []``), the only one
+    ``configure`` admits under a denying chain (N-e), so X's token holds the
+    floor alone, restricted with it. go's row:
+    ``capability.caveat_mint_handshake_under_a_denying_chain_carries_depth_zero``.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_token_carries_depth_zero_and_the_floor_alone(self) -> None:
+        async with _Rig() as rig:
+            # Control: a handshake with no entry for the key carries no
+            # caveats, so the 0 below is the entry's chain and nothing else.
+            floor = (await _connect_as(rig, Keypair.generate())).capability
+            assert _carried(floor) is None
+
+            x = Keypair.generate()
+            leaf = rig.child(rig.root, delegation_caveats={"no_delegation": True})
+            status, code, path = await _configure(rig, [leaf, rig.root], x, [])
+            assert status == 200, code
+            assert _bound(rig, path)
+            token = (await _connect_as(rig, x)).capability
+            assert _carried(token) == {"max_delegation_depth": 0}, (
+                "a chain that denies outright yields no more than one with no "
+                "hops left (-N Am. 1 §10.4)"
+            )
+            grants = token["data"]["grants"]
+            assert grants, "the floor rides in the same token, never dropped (§4.4)"
+            assert _grant_keys(grants) <= _grant_keys(floor["data"]["grants"]), (
+                "an entry with grants: [] adds nothing to the floor"
+            )
+
+
+def _register_body(pattern: str) -> dict[str, Any]:
+    return {
+        "pattern": pattern,
+        "manifest": {
+            "name": "caveat-mint-8",
+            "pattern": pattern,
+            "operations": {"ping": {"input_type": "system/protocol/ack"}},
+        },
+        "requested_scope": [{
+            "handlers": {"include": ["system/tree"]},
+            "resources": {"include": ["system/type/*"]},
+            "operations": {"include": ["get"]},
+        }],
+    }
+
+
+_TTL = 60_000
+
+
+class TestCaveatMint8:
+    """``-N`` Amendment 1 §10.3: *"The clamp binds what is held: a token, and a
+    handler's grant. A policy entry is not held."* Under a leaf carrying
+    ``{max_delegation_ttl: 60000}`` and expiring a day later, ``register``'s
+    stored grant and X's handshake token each end within 60000 of their own
+    ``created_at``; the policy entry ``configure`` writes is not clamped.
+    Control: the same leaf without caveats clamps neither. go's row:
+    ``capability.caveat_mint_ttl_clamp_binds_what_is_held_never_the_entry``.
+    """
+
+    async def _arm(self, rig: _Rig, caveats: dict[str, Any] | None):
+        day = _now() + 86_400_000
+        extra: dict[str, Any] = {"expires_at": day}
+        if caveats is not None:
+            extra["delegation_caveats"] = caveats
+        leaf = rig.child(rig.root, **extra)
+
+        pattern = f"app/caveat-mint-8-{caveats is not None}-{time.time_ns()}"
+        status, code, _ = await rig.call(
+            [leaf, rig.root], "system/handler", "register", _register_body(pattern),
+            resource={"targets": [f"system/handler/{pattern}"]},
+        )
+        assert status == 200, code
+        tree = rig.server.entity_tree
+        grant_hash = tree.get(tree.normalize_uri(f"system/capability/grants/{pattern}"))
+        assert grant_hash is not None, "register stored no grant"
+        grant = rig.server.content_store.get(grant_hash).data
+
+        x = Keypair.generate()
+        status, code, path = await _configure(rig, [leaf, rig.root], x, _ENTRY_GRANTS)
+        assert status == 200, code
+        answered = _now()
+        entry = rig.server.content_store.get(tree.get(tree.normalize_uri(path))).data
+        token = (await _connect_as(rig, x)).capability["data"]
+        return grant, entry, answered, token
+
+    @pytest.mark.asyncio
+    async def test_the_grant_and_the_token_are_clamped_and_the_entry_is_not(self) -> None:
+        async with _Rig() as rig:
+            grant, entry, answered, token = await self._arm(
+                rig, {"max_delegation_ttl": _TTL},
+            )
+            assert grant.get("expires_at") is not None
+            assert grant["expires_at"] <= grant["created_at"] + _TTL, (
+                "① the handler's grant is held, so the clamp binds it"
+            )
+            assert entry.get("expires_at") is None or entry["expires_at"] > answered + _TTL, (
+                "② a policy entry is held by no one; it is bounded by its "
+                "expires_at (rule 2), never by the clamp"
+            )
+            assert token.get("expires_at") is not None
+            assert token["expires_at"] <= token["created_at"] + _TTL, (
+                "② X's handshake token is clamped at its own mint (§4.4)"
+            )
+
+    @pytest.mark.asyncio
+    async def test_an_unrepresentable_bound_drops_out_and_the_token_is_reused(self) -> None:
+        """R-A5, ``-N`` Amendment 1 §10.3: *"A ``created_at +
+        max_delegation_ttl`` that is not representable is a term of §5.6's
+        minimum, and drops out."* go's defect 3 (``-10-b`` §5): with
+        ``max_delegation_ttl`` 2^64−1 and no ``ttl_ms``, its token expired
+        before its own ``created_at``. Here the token carries no
+        ``expires_at``, and — because the term dropped out rather than
+        surviving as a lifetime no ``expires_at`` can carry — the next
+        handshake reuses it instead of minting afresh and revoking the
+        token the holder is using (B1)."""
+        async with _Rig() as rig:
+            x = Keypair.generate()
+            leaf = rig.child(rig.root, delegation_caveats={"max_delegation_ttl": (1 << 64) - 1})
+            status, code, _path = await _configure(rig, [leaf, rig.root], x, _ENTRY_GRANTS)
+            assert status == 200, code
+            first = (await _connect_as(rig, x)).capability
+            assert "expires_at" not in first["data"], first["data"]
+            second = (await _connect_as(rig, x)).capability
+            assert second["content_hash"] == first["content_hash"], (
+                "the handshake minted afresh because the dropped term still "
+                "reached the reuse rule as a lifetime"
+            )
+            assert not rig.server._capability_hash_is_revoked(first["content_hash"])
+
+    @pytest.mark.asyncio
+    async def test_request_step_4_drops_an_unrepresentable_ttl_term(self) -> None:
+        """R-A5 at ``request``: step 4's fourth term drops out as its others
+        do. Under a leaf with no ``expires_at``, no ``ttl_ms`` and
+        ``max_delegation_ttl`` 2^64−1, the token has no ``expires_at`` — never
+        a wrapped one, a saturated one, or a bignum."""
+        async with _Rig() as rig:
+            leaf = rig.child(rig.root, delegation_caveats={"max_delegation_ttl": (1 << 64) - 1})
+            status, code, token, _sig = await rig.request([leaf, rig.root])
+            assert status == 200, code
+            assert "expires_at" not in token["data"], token["data"]
+
+    @pytest.mark.asyncio
+    async def test_control_without_caveats_neither_is_clamped(self) -> None:
+        async with _Rig() as rig:
+            grant, _entry, _answered, token = await self._arm(rig, None)
+            assert grant.get("expires_at") is None or (
+                grant["expires_at"] > grant["created_at"] + _TTL
+            )
+            assert token.get("expires_at") is None or (
+                token["expires_at"] > token["created_at"] + _TTL
+            )

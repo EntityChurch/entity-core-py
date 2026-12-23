@@ -147,7 +147,8 @@ class HandlerUndeclared(EntityError):
 class NoOpenConnection(EntityError):  # noqa: N818 — named as its siblings are (§12.3)
     """503 ``no_open_connection`` — a marked dispatch found no open session.
 
-    post-0.8.4 core -I: a dispatch marked ``open_connection_only`` (a pass a
+    `SDK-OPERATIONS` §12.6 (arch's open-only SDK draft S2; it was core `-I`
+    until 0.8.4.15): a dispatch marked ``open_connection_only`` (a pass a
     timer started) reached a peer it holds no session with, and began none.
     Nothing was sent. It is a fact about this peer's connections, not about
     the target, so it is not a retry signal: the pass runs again when a

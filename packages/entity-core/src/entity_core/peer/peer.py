@@ -370,7 +370,7 @@ class _Unreachable:
 class _NoOpenConnection:
     """*"No session is open to the target, and none may be begun."*
 
-    post-0.8.4 -I I1: the outcome of a dispatch marked ``open_connection_only``
+    SDK open-only S1: the outcome of a dispatch marked ``open_connection_only``
     that found no session to carry it. It is neither :class:`_Unreachable`
     (no attempt to reach the target was made) nor a credential.
     """
@@ -379,13 +379,20 @@ class _NoOpenConnection:
 class NoOpenConnectionError(ConnectionError):
     """No open session to the peer, and the dispatch may not begin one.
 
-    post-0.8.4 -I I1: raised where a dispatch marked ``open_connection_only``
-    would otherwise dial. Answered on the wire as ``503 no_open_connection``.
+    SDK open-only S1: raised where a dispatch marked ``open_connection_only``
+    would otherwise dial. Answered to the code that called as ``503
+    no_open_connection`` (`SDK-OPERATIONS` §12.6).
     """
 
 
 def _no_open_connection(uri: str) -> ExecuteResult:
-    """``503 no_open_connection`` (post-0.8.4 -I I2; core §6.12, §3.3).
+    """``503 no_open_connection`` (SDK open-only S2, `SDK-OPERATIONS` §12.6).
+
+    **Where it lives now.** Core 0.8.4.15 removed the mark (`-O`) and NETWORK
+    1.26 its rung; py keeps the mode as its own, and arch's open-only SDK draft
+    (`PROPOSAL-SDK-AN-OPEN-ONLY-EXECUTE-BEGINS-NO-SESSION-FOR-ANYTHING-IT-CAUSES-AND-NEVER-REACHES-THE-WIRE`,
+    DRAFT 1) gives it its home: S1 is `SDK-OPERATIONS` §4.1.4, and S2's
+    `503 no_open_connection` is §12.6's, the SDK's code and not the core's.
 
     Its own code, and not ``connection_broken`` or ``bad_gateway``: no frame
     was sent and no attempt to reach the target was made, and a caller that
@@ -396,7 +403,8 @@ def _no_open_connection(uri: str) -> ExecuteResult:
         status=503, code="no_open_connection",
         error=(
             f"no session is open to the peer named by {uri}, and this dispatch "
-            f"is marked open_connection_only, so none was begun (core §6.8)"
+            f"is marked open_connection_only, so none was begun "
+            f"(SDK-OPERATIONS §12.6)"
         ),
     )
 
@@ -408,7 +416,8 @@ def _send_failed(uri: str, cause: BaseException | None) -> ExecuteResult:
     ``connection_broken``: the transport closed under the request, so the
     target may have admitted it and the outcome is unknown (§6.11(c)). Marked
     or not, the code is the same, and nothing resends the request: a caller
-    resends only as a new request (core 0.8.4.12 §6.8, NETWORK 1.25 §10.4).
+    resends only as a new request (core §6.11(c), §6.12; SDK open-only S1's
+    failed-send clause, draft §6 row SDK-OPEN-ONLY-5).
 
     A ``RuntimeError`` is this peer refusing to send at all (no capability to
     present), before any frame, and keeps §3.3's upstream default.
@@ -1140,9 +1149,17 @@ class ReentryChannel:
 
             deliver_to_spec = DeliverySpec.from_dict(result_delivery["deliver_to"])
             deliver_token_hash = result_delivery["token"].get("content_hash")
+        # Core §4.2a, the sending half on this road (keystone K-09c-3): over a
+        # binding that is not secure this request is unprotected and carries
+        # its own `expires_at`. The rule is shared with the dialed road.
+        from entity_core.peer import connection as _connection
+
         execute = Execute.create(
             uri, operation, params, resource=resource_target, bounds=bounds,
             deliver_to=deliver_to_spec, deliver_token=deliver_token_hash,
+            expires_at=_connection.unprotected_request_deadline(
+                self.conn_state.connect.channel,
+            ),
         )
         auth_request = create_authenticated_request(
             self.keypair,
@@ -1575,7 +1592,7 @@ class Peer:
                 grant below is not used. ``ceiling_pattern`` names the handler
                 whose own grant confines what may be sent (§6.8).
 
-                ``open_connection_only`` (post-0.8.4 -I I1): an extension
+                ``open_connection_only`` (SDK open-only S1): an extension
                 starting a pass that may not dial — a timer's — marks it here.
                 """
                 if presenting is not None:
@@ -2276,6 +2293,23 @@ class Peer:
                 return [dict(g) for g in declared if isinstance(g, dict)]
         return []
 
+    def _handler_is_installed(self, handler_pattern: str) -> bool:
+        """A handler §6.8's grant validation reads: a grant entity is bound at
+        its grant path, which `register` always writes (§6.2, empty or not).
+        Such a handler with no body is §6.1's *No runnable body* at its own
+        pattern, and is never served by a shorter-prefix fallback
+        (:meth:`_resolve_handler`). Read from the tree.
+
+        ⚠ A declared grant scope with NO grant is not counted, though §6.8
+        item 1 refuses it: this peer writes a manifest for every standard
+        handler, `system/signaling` included, whether or not it runs that
+        handler, and such a manifest declares a scope and holds no grant. It
+        falls through as it did; see ``test_no_built_in_manifest_loses_its_
+        wildcard_body``."""
+        tree = self.entity_tree
+        grant_uri = tree.normalize_uri(f"system/capability/grants/{handler_pattern}")
+        return bool(tree.get(grant_uri))
+
     def _handler_declares_grant_scope(self, handler_pattern: str) -> bool:
         """Does the stored handler declare a non-empty **grant** scope?
 
@@ -2374,7 +2408,24 @@ class Peer:
             # answered 501 for forty live rows, which is the measurement that
             # scoped this rule: *"no runnable body"* means nothing runnable
             # resolves at all, not *"no body bound at this exact pattern"*.
-            fallback = self.handlers.find_handler_info(path)
+            #
+            # ⛔ **But never for a handler that holds a grant** (conformance
+            # finding 7: `CORE-MINTED-UNDER-REVOKED-REGISTER-1` arm n,
+            # `CORE-EXISTENCE-LEVEL2-1` arm pd). That is an INSTALLED handler
+            # — `register` wrote its grant — not a manifest whose
+            # implementation is a wildcard, and §6.8 *Dispatch-time grant
+            # validation* is about ITS grant: *"A grant carrying
+            # `minted_under` is checked …: the capability it names is valid
+            # and unrevoked"*, and *"A grant that is present and fails any
+            # check is refused 403 `permission_denied`"*. The fallback served
+            # it under the fallback's own pattern, so its grant was never read
+            # and the fallback's `501` for an operation it lacks came first,
+            # where §6.1 orders *No runnable body* after *"the handler-grant
+            # validation (§6.5)"*.
+            fallback = (
+                None if self._handler_is_installed(pattern)
+                else self.handlers.find_handler_info(path)
+            )
             if fallback is not None:
                 return fallback
             # Nothing runnable anywhere, and §6.6's walk DID resolve a
@@ -2467,7 +2518,7 @@ class Peer:
         (which is the responder-side handshake op and cannot dial — Go
         spec-issue 4, converged on cohort-wide).
 
-        ``open_connection_only`` (post-0.8.4 -I I1): connected already, by a
+        ``open_connection_only`` (SDK open-only S1): connected already, by a
         pooled session or one the peer opened to us, or
         :class:`NoOpenConnectionError` — nothing is dialed.
         """
@@ -3213,7 +3264,7 @@ class Peer:
             dispatch_capability_chain: full authority chain for the above
                 (collect_chain_bundle output) → dispatched envelope
                 `included` per §4.3. Ignored unless the entity is set.
-            open_connection_only: post-0.8.4 -I I1 and NETWORK §10 step 1a —
+            open_connection_only: SDK open-only S1 (NETWORK §10 step 1 only) —
                 carried by a session already open to the target, either
                 direction, or ``503 no_open_connection``. See
                 :meth:`_remote_execute_open_only`.
@@ -3315,7 +3366,7 @@ class Peer:
                 # the no-clobber guard). This is the seam that both observes
                 # the send error and holds peer_id (seam rule); the RELAY
                 # terminal-hop below MUST NOT demote (ruling E). The mark does
-                # not change what this observation means (NETWORK §10.4).
+                # not change what this observation means (SDK open-only S1).
                 self._remote_pool.demote_on_transport_error(peer_id, conn, e)
                 logger.warning("Remote execute to %s failed: %s", peer_id[:16], e)
                 nonlocal transport_error
@@ -3385,9 +3436,15 @@ class Peer:
         via_inbound: Callable[[ReentryChannel], Awaitable[ExecuteResult]],
         transport_error_of: Callable[[], BaseException | None],
     ) -> ExecuteResult:
-        """NETWORK §10 step 1a: a marked dispatch takes rung 1 or nothing.
+        """SDK open-only S1: a marked dispatch takes NETWORK §10 step 1 or nothing.
 
-        post-0.8.4 -I I1 and arch's `open_connection_only` proposal (N1–N3):
+        Core 0.8.4.15 removed the mark (`-O`) and NETWORK 1.26 its rung; py
+        keeps the mode as its own, and arch's open-only SDK draft
+        (`PROPOSAL-SDK-AN-OPEN-ONLY-EXECUTE-BEGINS-NO-SESSION-FOR-ANYTHING-IT-CAUSES-AND-NEVER-REACHES-THE-WIRE`,
+        DRAFT 1) gives it its home: S1 is `SDK-OPERATIONS` §4.1.4, and S2's
+        `503 no_open_connection` is §12.6's, the SDK's code and not the core's.
+        Built first against core `-I` I1 and NETWORK 1.25's §10 step 1a
+        (N1–N3), both since removed; what it does is unchanged:
 
         1. **An open session this peer dialed** — pooled, its transport not
            ended (:meth:`RemoteConnectionPool.open_connection`). An
@@ -3403,13 +3460,13 @@ class Peer:
         A transport error on rung 1's send is still the seam's demotion —
         ``via_pool`` has demoted and evicted before it returns ``None`` — and
         it answers the transport's code, ``connection_broken`` or
-        ``recv_timeout``, as an unmarked send does (core 0.8.4.12 §6.8,
-        NETWORK 1.25 §10.4; arch `-08-n` §2). ⛔ **There is no second pass
-        through step 1a.** This made one until 2026-12-08: it answered
+        ``recv_timeout``, as an unmarked send does (core §6.11(c), §6.12; S1's
+        *"A failed send"* clause, draft §6 row SDK-OPEN-ONLY-5). ⛔ **There is
+        no second pass through rung 1.** This made one until 2026-12-08: it answered
         ``503 no_open_connection``, whose *"no frame was sent"* is false once a
         send failed, or it sent the request again over an accepted session, so
         a request the target may have admitted ran twice. The caller's resend
-        is a new marked dispatch, which reaches step 1a and still dials nothing.
+        is a new marked dispatch, which reaches rung 1 and still dials nothing.
         """
         conn = self._remote_pool.open_connection(peer_id)
         if conn is not None:
@@ -3423,7 +3480,7 @@ class Peer:
             return await via_inbound(reentry)
         logger.debug(
             "[dispatch:open-only] no open session to %s; nothing dialed "
-            "(post-0.8.4 -I, NETWORK §10.4)", peer_id[:16],
+            "(SDK open-only S1)", peer_id[:16],
         )
         return _no_open_connection(uri)
 
@@ -3477,7 +3534,7 @@ class Peer:
             return False
 
         if open_connection_only:
-            # post-0.8.4 -I I1: a terminal hop under the mark uses an open
+            # SDK open-only S1: a terminal hop under the mark uses an open
             # session or none — unreachable, and the Mode-S fallback owns it.
             conn = self._remote_pool.open_connection(destination)
             if conn is None:
@@ -6760,6 +6817,17 @@ class Peer:
             endpoint.session.remote_public_key
         )
         conn_state.connect.active_hash_format = endpoint.active_hash_format
+        # ⛔ **The binding this connection was DIALED over, or §4.2a fails open
+        # here.** `ConnectState.channel` defaults to `ecs`, and this state is
+        # built fresh rather than by the handshake that knows the binding, so
+        # until this line every connection this peer dialed — `plain`
+        # included — was judged secure by `_request_is_unprotected`: an
+        # authored request from the session's peer with no `expires_at`
+        # was served `200` where core §4.2a says `400 invalid_request`. The
+        # same class as the dead `PeerConnectionState.channel` field above:
+        # a default that is the common case, read in place of the fact.
+        # Found by keystone's K-09c-3 reentry row, driven py to py.
+        conn_state.connect.channel = endpoint.channel
         # ONE lock per wire, shared with Connection.execute (see
         # Connection.get_write_lock) — two locks over one writer is a
         # byte-interleaving bug that only shows under concurrency.
@@ -7725,9 +7793,14 @@ class Peer:
         *,
         target_peer: str,
         self_certifying: bool = False,
+        peer_root: bool = False,
     ) -> RegisteredHandler | _DispatchDenied:
         """Resolve the handler for `path` (V7 §6.6) and check that
         `caller_capability` permits `operation` on the matched handler scope.
+
+        ``peer_root``: the dispatch the peer itself makes, presenting nothing
+        — §6.8 row 3, *"no check"*. Resolution still runs; the scope check
+        does not, since an absent capability would refuse every handler.
 
         Args:
             path: The **handler-relative** path (`system/tree`) — handlers
@@ -7749,7 +7822,12 @@ class Peer:
 
         registered = self._resolve_handler(path)
         if registered is None:
-            return _DispatchDenied(404, f"No handler for path: {path}")
+            # §3.3's 404 row, spelled once here for every road that resolves
+            # (the wire, a handler's sub-dispatch, a presented dispatch):
+            # never a domain `not_found` (go `-09-j` section 3.1 item 3).
+            return _DispatchDenied(
+                404, f"No handler for path: {path}", code="handler_not_found",
+            )
 
         # ⭐ **S-7 case (b) needs no capability, so the four-dimension scope
         # check does not run on it.**
@@ -7772,7 +7850,7 @@ class Peer:
         # The bypass is narrow by construction: `self_certifying` is set only
         # from `verify_request`'s own case-(b) verdict, which required the
         # author to be a granter on a chain rooted at this peer.
-        if not self_certifying and not check_handler_scope(
+        if not (self_certifying or peer_root) and not check_handler_scope(
             caller_capability, registered.pattern, operation, self.peer_id,
             target_peer=target_peer,
             # S-13: resolved, never `None`, at every dispatch site.
@@ -8063,7 +8141,7 @@ class Peer:
     ):
         """Connect to the target and return the grant it minted for us.
 
-        Under post-0.8.4 -I's ``open_connection_only`` it connects to nothing:
+        Under the SDK open-only mode (S1) it connects to nothing:
         the grant of an open pooled session, else ``None`` if an accepted
         session is live, else :class:`_NoOpenConnection`.
 
@@ -8604,7 +8682,6 @@ class Peer:
         seed_author_identity_hash: bytes | None,
         seed_included: dict[bytes, dict[str, Any]] | None = None,
         reentry: ReentryChannel | None = None,
-        seed_origin: DispatchOrigin = DispatchOrigin.REQUEST,
         seed_open_connection_only: bool = False,
     ) -> Callable[..., Any]:
         """Build the `_execute_dispatcher` closure handed to a HandlerContext.
@@ -8624,13 +8701,19 @@ class Peer:
         caller passes its own ``included`` to bundle (e.g. the subscription
         engine attaching an ``include_payload`` entity).
 
-        Core -C Amendment 1: the dispatch **origin** propagates the same way.
-        A sub-dispatch to complete the peer's own act stays the peer's own; one
-        serving a caller stays the caller's. A sub-dispatch that re-roots at a
-        presented ``propagated_caller_capability`` serves that capability, so
-        it is a caller's request (go ``makeLocalExecute``'s ``childOrigin``).
+        ⛔ **The dispatch origin does NOT propagate: every sub-dispatch this
+        closure makes is ``REQUEST``** — core ``-C`` Amendment 7, section
+        13.1 (A-64-1 (1)): *"The peer's own act is the dispatch the peer
+        makes. Every sub-dispatch beneath it is made by a handler, and runs
+        under §5.2 state (b), the dispatching handler's authority, as any
+        other sub-dispatch does."* §6.8: the authority is selected *"never by
+        who initiated the chain"*. Until 2026-12-10 the origin was seeded down
+        the chain, so a handler the peer started (a timer, a hook, work at
+        startup) sub-dispatched with no check at all. A chain the peer starts
+        that then fails because a handler's grant does not cover what it
+        touches is a finding about that grant, never a reason to propagate.
 
-        Core -I I1: the ``open_connection_only`` mark of the context this
+        SDK open-only S1: the ``open_connection_only`` mark of the context this
         closure serves is ORed into every sub-dispatch it makes. A caller may
         add the mark; no argument removes it.
         """
@@ -8686,11 +8769,8 @@ class Peer:
                 result_delivery=result_delivery,
                 presenting=presenting,
                 open_connection_only=seed_open_connection_only or open_connection_only,
-                origin=(
-                    seed_origin
-                    if capability_absent(propagated_caller_capability)
-                    else DispatchOrigin.REQUEST
-                ),
+                # -C Am. 7 section 13.1: never the peer's own act.
+                origin=DispatchOrigin.REQUEST,
             )
 
         return execute_dispatcher
@@ -10696,6 +10776,12 @@ class Peer:
                 extract_handler_path(uri), operation, ceiling,
                 target_peer=self.peer_id,
             )
+            # Resolution precedes the ceiling's scope check (§5.2's order):
+            # no handler is §3.3's 404 row, not the ceiling refusing. The one
+            # 404 resolution gives is `handler_not_found`, spelled here so the
+            # 404 census reads it.
+            if isinstance(resolved, _DispatchDenied) and resolved.status == 404:
+                return _refused(404, "handler_not_found", resolved.message)
             denied = (
                 resolved.message if isinstance(resolved, _DispatchDenied)
                 else None
@@ -10817,7 +10903,7 @@ class Peer:
                 ``caller_capability`` is then only the ceiling on what the
                 deliverer may send, and may be empty. See
                 :meth:`_dispatch_presenting`.
-            open_connection_only: Core -I I1 — this dispatch, and every
+            open_connection_only: SDK open-only S1 — this dispatch, and every
                 sub-dispatch it causes here, begins no session: a remote
                 target is reached over a session already open to it, or the
                 answer is ``503 no_open_connection``. Never on the wire.
@@ -10838,14 +10924,23 @@ class Peer:
 
         # ⛔ **No principal, and not the peer's own act: no authority** — core
         # -C Amendment 1 / H-13 (go `makeLocalExecute`). The principal is the
-        # capability the child would see (`propagated_caller_capability`, else
-        # the dispatch authority). With neither, and the dispatch not marked
-        # the peer's own, nothing it causes runs — locally or outbound — so it
-        # is refused here, before routing and before any handler.
+        # dispatch authority (the capability the dispatching handler supplied,
+        # else its grant: §5.2 state (b)), else a principal the dispatch serves
+        # (`propagated_caller_capability`: a delivery under an empty ceiling).
+        # With neither, and the dispatch not the peer's own, nothing it causes
+        # runs — locally or outbound — so it is refused here, before routing
+        # and before any handler: §5.2 state (c), *"a sub-dispatch whose parent
+        # holds no handler grant and for which no explicit capability was
+        # supplied. This MUST deny (403)"*.
+        #
+        # ⚠ The authority is read FIRST (-C Am. 7 section 13.1): beneath a
+        # peer-root dispatch the initiator propagates as `{}` and the
+        # dispatching handler's grant is the whole authority, so reading the
+        # propagated value first refused every such sub-dispatch.
         principal = (
-            propagated_caller_capability
-            if propagated_caller_capability is not None
-            else caller_capability
+            caller_capability
+            if not capability_absent(caller_capability)
+            else propagated_caller_capability
         )
         if capability_absent(principal) and origin != DispatchOrigin.PEER:
             return ExecuteResult(
@@ -10953,7 +11048,7 @@ class Peer:
                         **({"open_connection_only": True} if open_connection_only else {}),
                     )
                     if isinstance(credential, _NoOpenConnection):
-                        # post-0.8.4 -I I1: the credential rides the session
+                        # SDK open-only S1: the credential rides the session
                         # that would carry the dispatch, and under the mark
                         # none may be begun. Nothing was dialed.
                         return _no_open_connection(uri)
@@ -11096,9 +11191,24 @@ class Peer:
         logger.debug("[dispatch:internal] uri=%s op=%s params=[%s]",
                     uri, operation, ", ".join(list((params or {}).keys())[:5]))
 
+        # ⭐ **A peer-root dispatch is judged by "no check"** — §6.8's row
+        # table, row 3 (*"a **peer-root** dispatch — the peer acting as tree
+        # owner"*). It is the dispatch the peer itself makes: marked the
+        # peer's own, presenting no capability and propagating none. The
+        # handler's own grant is still validated below (§6.5); the scope
+        # checks are not run, because an absent capability would refuse every
+        # handler and turn row 3's "no check" into a 403 (go `-10-b` section 3
+        # item 1 found its own peer-root dispatch refused so).
+        peer_root = (
+            origin == DispatchOrigin.PEER
+            and capability_absent(caller_capability)
+            and capability_absent(propagated_caller_capability)
+        )
+
         # Steps 1-2: resolve handler (V7 §6.6) + handler-scope check (shared).
         resolved = self._resolve_for_dispatch(
             path, operation, caller_capability, target_peer=target_peer,
+            peer_root=peer_root,
         )
         if isinstance(resolved, _DispatchDenied):
             logger.debug(
@@ -11135,7 +11245,7 @@ class Peer:
         # the sharp end: §6.2 assigns the authorization of the install path to
         # this check and the handler performs none, so a sub-dispatch could
         # install a handler at any pattern its own grant did not name.
-        if resource_targets:
+        if resource_targets and not peer_root:
             from entity_core.capability.checking import (
                 NEVER_MATCH,
                 check_resource_scope,
@@ -11257,9 +11367,12 @@ class Peer:
         # `propagated_caller_capability_hash`, which no check reads
         # (`tests/unit/test_row64_no_check_reads_the_propagated_capability.py`).
         #
-        # The peer's own act stays the peer's own down the chain (§6.8 row 3,
-        # no check): no initiator and marked `PEER` → the child presents none
-        # too, as its parent did.
+        # The peer's own act is the ROOT only (-C Am. 7 section 13.1): no
+        # initiator and marked `PEER` → the handler the peer dispatched to
+        # presents none (§6.8 row 3, no check). Only the peer's own direct
+        # call reaches here marked `PEER` — the closure marks every
+        # sub-dispatch `REQUEST` — so beneath the root each child is handed
+        # its dispatching handler's authority, as any sub-dispatch is.
         attribution_capability = (
             propagated_caller_capability
             if propagated_caller_capability is not None
@@ -11323,7 +11436,6 @@ class Peer:
             effective_author_identity_hash,
             sub_included,
             reentry=reentry,
-            seed_origin=origin,
             seed_open_connection_only=open_connection_only,
         )
 
@@ -11357,7 +11469,7 @@ class Peer:
             # False, so the marker tags only the one advance the delivery
             # mechanism initiated, never the continuation's onward dispatches.
             reactive_trigger=reactive_trigger,
-            # post-0.8.4 -I I1: inherited, unlike the marker above.
+            # SDK open-only S1: inherited, unlike the marker above.
             open_connection_only=open_connection_only,
             caller_capability_hash=caller_cap_hash,
             caller_capability_granter_peer_id=caller_cap_granter_frame,  # V7 §PR-8
@@ -11367,7 +11479,7 @@ class Peer:
             _execute_dispatcher=execute_dispatcher,
             keypair=self.keypair,
             included=sub_included,
-            # A marked context's terminal hop dials nothing (post-0.8.4 -I).
+            # A marked context's terminal hop dials nothing (SDK open-only S1).
             relay_send=(
                 functools.partial(self._relay_deliver_inner, open_connection_only=True)
                 if open_connection_only else self._relay_deliver_inner

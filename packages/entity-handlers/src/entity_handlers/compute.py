@@ -3200,14 +3200,23 @@ def _capture_scope_in_flight(scope: Scope, ctx: EvalContext) -> tuple[bytes | No
     within the same evaluation (N6; the cross-peer path is §2.3 N7, deferred).
 
     **It also returns the environment in flight** — what a closure over it
-    restores within this evaluation (§4.8, road-and-memo R1 *the road is
-    kept*): an entity-kind binding as the value that was bound — a closure as
-    this very object, so it keeps its road or its lack of one — and a
-    value-kind binding as it is stored, which carries no road. Nothing is read
-    back from the store. Two captures with one hash are one stored entity and
-    two environments in flight (§2.4).
+    restores within this evaluation: **every binding as it was bound, values
+    included** (§4.8 *the road is kept*, as road-and-memo Am. 1 §9.1 restates
+    it; R-C2). The very value bound, of either kind: a closure keeps its road
+    or its lack of one, and so does a closure a record or an array holds
+    (``construct`` and an array place one by hash in the STORED encoding, N1).
+    Nothing is read back from the store, and nothing is decoded again from
+    the stored encoding.
+
+    ⛔ An entity-kind binding that was not itself a closure, and every
+    value-kind binding, were restored from what was STORED: a closure in a
+    captured record or array came back as its bare ``system/hash``, and
+    applying it answered ``type_mismatch`` (CX-17b). For a plain value the
+    two readings are one value (§9.1: compute integers carry no signedness).
+    Two captures with one hash are one stored entity and two environments in
+    flight (§2.4). What is stored is unchanged.
     """
-    in_flight = Scope()
+    in_flight = Scope(scope.bindings)
     if scope.is_empty():
         return None, in_flight
 
@@ -3223,7 +3232,6 @@ def _capture_scope_in_flight(scope: Scope, ctx: EvalContext) -> tuple[bytes | No
             ent_hash = ctx.content_store.put(bare)
             ctx.mark_created(ent_hash)
             bindings[name] = {"kind": "entity", "entity_hash": ent_hash}
-            in_flight.set(name, value if value.type == "compute/closure" else bare)
         elif isinstance(value, list):
             # An ARRAY-valued binding is the same crossing as the branch above,
             # and it was unencodable until v3.24 gave the evaluator arrays of
@@ -3234,18 +3242,17 @@ def _capture_scope_in_flight(scope: Scope, ctx: EvalContext) -> tuple[bytes | No
             #
             # So the α rule the `Entity` branch already states applies
             # element-wise: an entity ELEMENT is stored and referenced by its
-            # bare `system/hash`, exactly as an entity FIELD is. Read-back then
-            # follows §2.3's rule for a materialized bare value — `index`
+            # bare `system/hash`, exactly as an entity FIELD is. A read-back of
+            # the STORED scope (a closure this evaluation did not capture)
+            # then follows §2.3's rule for a materialized bare value — `index`
             # yields the hash, and the caller follows it with
             # `compute/lookup/hash` — rather than auto-resolving by shape,
-            # which N3 forbids.
+            # which N3 forbids. Within this evaluation the array is restored
+            # as bound, its closures with their roads (Am. 1 §9.1, R-C2).
             bindings[name] = {"kind": "value", "value": _materialize_bare(value, ctx)}
         else:
             bindings[name] = {"kind": "value", "value": value}
 
-    for name, binding in bindings.items():
-        if binding["kind"] == "value":
-            in_flight.set(name, binding["value"])
     scope_entity = Entity(type="compute/scope", data={"bindings": bindings})
     h = ctx.content_store.put(scope_entity)
     ctx.mark_created(h)
@@ -3998,16 +4005,7 @@ def _pinned_entity_native_body(
     ep = handler_ctx.emit_pathway
     bound = bound_expression(ep.entity_tree, expression_path)
     if bound is None:
-        return {
-            "status": 501,
-            "result": {"type": "system/protocol/error", "data": {
-                "code": "unsupported_operation",
-                "message": (
-                    f"No runnable body: nothing is bound at expression_path "
-                    f"{expression_path} (§6.1)"
-                ),
-            }},
-        }
+        return _no_runnable_body(f"nothing is bound at expression_path {expression_path}")
     pattern = handler_ctx.handler_pattern
     recorded = (
         recorded_expression(ep.content_store, ep.entity_tree, pattern)
@@ -4026,6 +4024,18 @@ def _pinned_entity_native_body(
             }},
         }
     return bound
+
+
+def _no_runnable_body(why: str) -> dict[str, Any]:
+    """Core §6.1 *No runnable body*: ``501 unsupported_operation``, a
+    dispatch refusal (``system/protocol/error``), never an evaluation error."""
+    return {
+        "status": 501,
+        "result": {"type": "system/protocol/error", "data": {
+            "code": "unsupported_operation",
+            "message": f"No runnable body: {why} (§6.1)",
+        }},
+    }
 
 
 def _entity_native_error(status: int, code: str, message: str) -> dict[str, Any]:
@@ -5556,23 +5566,25 @@ class ComputeExtension(Extension):
           - compute/error → {status: 200, result: <error entity>}  (F10: error-as-value)
           - any other value → {status: 200, result: <value>}
         """
+        # ⭐ Core §6.1 *No runnable body* `[MUST]`: a handler whose
+        # *"`expression_path` names no entity; or its expression is of a kind
+        # this peer cannot evaluate — answers 501 `unsupported_operation`"*.
+        # These answered `404 not_found` and `400 invalid_expression`, which
+        # blame the caller for a body it never sent (go `-09-j` section 3.1
+        # item 2). `eval` and `install`, where the caller does send the
+        # expression, keep `400`.
         ep = handler_ctx.emit_pathway
         h = expression_hash if expression_hash is not None else ep.entity_tree.get(expression_path)
-        if h is None:
-            return _entity_native_error(
-                404, ERR_NOT_FOUND, f"No expression at path: {expression_path}",
-            )
-
-        expression = ep.content_store.get(h)
+        expression = ep.content_store.get(h) if h is not None else None
         if expression is None:
-            return _entity_native_error(
-                404, ERR_NOT_FOUND, f"No expression at path: {expression_path}",
+            return _no_runnable_body(
+                f"expression_path {expression_path} names no entity this peer holds",
             )
 
         if not is_compute_expression(expression):
-            return _entity_native_error(
-                400, ERR_INVALID_EXPRESSION,
-                f"Entity at expression_path is not a compute expression: {expression_path}",
+            return _no_runnable_body(
+                f"the expression at {expression_path} is a {expression.type!r}, "
+                f"not a kind this peer evaluates",
             )
 
         bounds_budget = None

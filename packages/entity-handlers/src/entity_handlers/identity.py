@@ -51,7 +51,7 @@ from typing import Any
 
 from entity_core.capability.nonce import draw_nonce, terms_of
 from entity_core.capability.issuance import holds_issuance_record, record_issuance
-from entity_core.capability.delegation import mint_within_presented
+from entity_core.capability.delegation import MintCarry, mint_within_presented
 from entity_core.capability.revocation import (
     REVOCATIONS_ROOT,
     marker_exists,
@@ -2808,38 +2808,70 @@ def _emit_signed_cap(
     return cap_hash
 
 
-def _controller_cap_caveats(
-    ctx: HandlerContext, link: bytes | None,
-) -> dict[str, Any] | None:
-    """The ``delegation_caveats`` a controller cap minted under a record whose
-    `minted_under` is ``link`` carries — core ``-N`` rule 4, through
-    :func:`~entity_core.capability.delegation.chain_of`: the record is the
-    stored authority, so the cap sits where a child of the caller's leaf
-    would, and carries the depth that remains. ``None`` for the peer's own
-    act (no link: it imposes none) and for a chain with no depth in force.
+def _controller_cap_carry(
+    ctx: HandlerContext, link: bytes | None, created_at: int,
+) -> MintCarry | None:
+    """What core ``-N`` rule 4 gives a controller cap minted under a record
+    whose `minted_under` is ``link``, through
+    :func:`~entity_core.capability.delegation.chain_of`: the record is not
+    held (``-N`` Am. 1 §10.2), so the cap stands where a child of the caller's
+    leaf would. It carries the depth that remains (:meth:`MintCarry.caveats`)
+    and lives within the chain's least ``max_delegation_ttl``
+    (:meth:`MintCarry.clamp_expiry`): a controller cap is held by the
+    controller, so the clamp binds it (§10.3, §10.5; A-64-1 (4)). ``None`` for
+    the peer's own act (no link: it imposes none).
 
-    A chain that does not resolve, or that denies, carries
-    ``max_delegation_depth: 0`` — used and not delegated, fail closed (the
-    reading entity-core-go's ``recordCarry`` took). ``configure`` refused a
-    non-empty record under a denying chain, so only a chain lost since
-    reaches it.
-
-    ⚠ **The lifetime clamp within the chain's least ``max_delegation_ttl`` is
-    NOT applied here**, as entity-core-go's is not: §7.9 rule 4's reuse
-    compares a cap's terms, and a clamp relative to the mint time makes every
-    re-apply a new cap. Owed, and routed with the ``-N`` build.
+    A chain that does not resolve carries ``max_delegation_depth: 0`` and no
+    ttl; one that denies carries ``0`` and still takes the ttl — used and not
+    delegated, fail closed, as a handshake under a denying entry does (§10.4;
+    entity-core-go's ``recordCarry``). ``configure`` refused a non-empty
+    record under a denying chain, so only a chain lost since reaches it.
     """
     if link is None:
         return None
     under = request_entity(ctx, bytes(link))
     if under is None:
-        return {"max_delegation_depth": 0}
-    carry = mint_carry_under(
-        ctx, under.to_dict(include_hash=True), int(time.time() * 1000),
-    )
+        return MintCarry(depth=0)
+    carry = mint_carry_under(ctx, under.to_dict(include_hash=True), created_at)
     if carry.denied is not None:
-        return {"max_delegation_depth": 0}
-    return carry.caveats()
+        return MintCarry(depth=0, ttl=carry.ttl)
+    return carry
+
+
+def _controller_cap_expiry_at(
+    created_at: int, ceiling: int | None, carry: MintCarry | None,
+) -> int | None:
+    """A controller cap's ``expires_at`` at a mint at ``created_at``: no later
+    than ``ceiling`` (the record and the holders' roads, §7.10) and, under a
+    ``max_delegation_ttl``, no later than ``created_at`` plus it (``-N``
+    rule 4; an unrepresentable sum drops out, §10.3)."""
+    return ceiling if carry is None else carry.clamp_expiry(created_at, ceiling)
+
+
+def _controller_cap_within_its_own_bound(
+    cap_data: dict[str, Any], ceiling: int | None, carry: MintCarry | None,
+    now_ms: int,
+) -> bool:
+    """Is a granted controller cap *"still within its own bound"* (``-N``
+    Amendment 1 §10.5), so that reuse hands it back unchanged?
+
+    Read as entity-core-go reads it (``-10-b`` §3 item 2(a)): not expired, and
+    its ``expires_at`` **equal** to what the mint rule gives at its own
+    ``created_at`` under today's ceiling and chain. Equality, not ``≤``: a cap
+    minted under a shorter ceiling — a certificate since renewed (§7.10) —
+    must not be handed back in place of the longer-lived cap a mint would
+    give, and a cap minted before the clamp bound it must not outlive the
+    clamp. Reuse never re-clamps: the bound is the cap's own, computed at its
+    own ``created_at``, never at this call's clock. The marker and the
+    issuance record are the caller's checks.
+    """
+    created_at = cap_data.get("created_at")
+    if not isinstance(created_at, int) or isinstance(created_at, bool):
+        return False
+    expires_at = cap_data.get("expires_at")
+    if expires_at != _controller_cap_expiry_at(created_at, ceiling, carry):
+        return False
+    return expires_at is None or expires_at > now_ms
 
 
 def _issue_local_peer_to_controller_cap(
@@ -2877,12 +2909,13 @@ def _issue_local_peer_to_controller_cap(
     granter_hash = granter_identity.compute_hash()
     tree = ctx.emit_pathway.entity_tree
     granted = _list_granted_caps(ctx.emit_pathway)
-    caveats = _controller_cap_caveats(ctx, link)
+    # One clock read for the carry, the reuse test and the mint.
+    now_ms = int(time.time() * 1000)
+    carry = _controller_cap_carry(ctx, link, now_ms)
+    caveats = carry.caveats() if carry is not None else None
     terms: dict[str, Any] = {
         "grants": grants, "granter": granter_hash, "grantee": controller_hash,
     }
-    if expires_at is not None:
-        terms["expires_at"] = expires_at
     # -N rule 4: the carried depth is a term — a cap minted before the record's
     # chain was read this way is not "the cap already granted".
     if caveats is not None:
@@ -2891,14 +2924,26 @@ def _issue_local_peer_to_controller_cap(
     # reading, offered in `-09-g` §2). Without this every repeat of one
     # configure — the startup ceremony's own act above all, which no link or
     # expiry ever ends — leaves one more live cap in the index.
+    #
+    # ⭐ **`-N` Amendment 1 §10.5: "the same terms" are the terms the caller
+    # sets — grants, grantee, link — and a cap still within its own clamped
+    # bound is reused, never re-clamped.** `expires_at` is therefore not
+    # compared as a term: under a `max_delegation_ttl` it is relative to the
+    # mint time, so every re-apply would mint anew. It is compared against the
+    # cap's OWN bound instead (:func:`_controller_cap_within_its_own_bound`).
     for g in granted:
         # -K Amendment 3: a term comparison ignores the nonce as well as the
         # mint time — both are the minter's, neither is a term.
         same = terms_of(g.cap.data)
+        same.pop("expires_at", None)
         # -K §5.1: and only while its issuance record is held — a cap this
         # peer no longer honors is not "the cap already granted".
         if (
-            g.link == link and same == terms and not marker_exists(tree, g.cap_hash)
+            g.link == link and same == terms
+            and _controller_cap_within_its_own_bound(
+                g.cap.data, expires_at, carry, now_ms,
+            )
+            and not marker_exists(tree, g.cap_hash)
             and holds_issuance_record(tree, g.cap_hash)
         ):
             ctx.emit_pathway.emit(
@@ -2907,8 +2952,11 @@ def _issue_local_peer_to_controller_cap(
             )
             return g.cap_hash
     granted_under = {g.cap_hash: g.link for g in granted}
-    created_at = int(time.time() * 1000)
+    created_at = now_ms
     while True:
+        # The clamp is relative to THIS attempt's `created_at`, so a stepped
+        # mint is still exactly within its own bound and reusable later.
+        cap_expires = _controller_cap_expiry_at(created_at, expires_at, carry)
         cap_data: dict[str, Any] = {
             "grants": grants,
             "granter": granter_hash,
@@ -2919,8 +2967,8 @@ def _issue_local_peer_to_controller_cap(
             # until IDENTITY takes the -K fold (§12.2's companion edit).
             "nonce": draw_nonce(),
         }
-        if expires_at is not None:
-            cap_data["expires_at"] = expires_at
+        if cap_expires is not None:
+            cap_data["expires_at"] = cap_expires
         if caveats is not None:
             cap_data["delegation_caveats"] = caveats
         cap_entity = Entity(type="system/capability/token", data=cap_data)
@@ -4390,7 +4438,7 @@ async def handle_configure(
         # that forbids a child refuses `403 capability_denied`. Empty
         # `controller_grants` pass nothing on and are never refused (N-e). The
         # caps minted under the record carry the depth that remains, read
-        # through its `minted_under` (:func:`_controller_cap_caveats`).
+        # through its `minted_under` (:func:`_controller_cap_carry`).
         carry = mint_carry_under(ctx, None, int(time.time() * 1000))
         if carry.denied is not None:
             return _error(403, "capability_denied", f"configure: {carry.denied}")

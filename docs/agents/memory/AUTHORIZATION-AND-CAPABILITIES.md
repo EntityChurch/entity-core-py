@@ -2046,3 +2046,21 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   one and it tells you.** Same pass: compute's `_installation_entry` read `COMPUTE_HANDLER_MANIFEST`'s literal,
   which a re-registration or `without_type_registration()` makes disagree with what `install` was decided
   under; it reads the resolver now (`test_compute_installation_entry_reads_the_stored_declarations.py`).
+
+- ⚠ **A TERM THAT DROPS OUT MUST DROP OUT BEFORE EVERY READER OF IT, NOT ONLY THE ENCODER.**
+  *2026-12-10, `-N` Am. 1 R-A5. Enforcement point:
+  `tests/integration/test_n_caveat_mint_rows.py::TestCaveatMint8::test_an_unrepresentable_bound_drops_out_and_the_token_is_reused`.*
+  Under a chain whose `max_delegation_ttl` is 2^64−1 and no `ttl_ms`, `create_capability_token` rightly omitted the
+  unrepresentable `expires_at`, but `_handshake_token_is_reusable` still read the raw lifetime, so a token with no
+  expiry was never "reusable": every reconnect minted a new one and B1 revoked the token in use, with its delegations.
+  go's twin of the defect wrapped the arithmetic instead; the cause at both was a bound computed in one place and
+  re-derived in another. **Compute a dropped term once (`handshake_terms`) and hand the result to every reader.**
+
+- ⚠ **STATE BUILT BESIDE A HANDSHAKE MUST TAKE THE HANDSHAKE'S FACTS. A DEFAULT THAT IS THE COMMON CASE READS AS THE
+  FACT.** *2026-12-10, keystone K-09c-3. Second instance (the first was the dead `PeerConnectionState.channel` field),
+  so a candidate discipline. Enforcement point: `tests/integration/test_reentry_over_plain_signs_expires_at_4_2a.py`;
+  the candidate gate is every `PeerConnectionState()` construction setting `connect.channel`.*
+  `Peer._attach_dialed_connection` built the serving state for a session this peer dialed without the binding, so
+  `ConnectState.channel` kept its `"ecs"` default and `_request_is_unprotected` judged every dialed session secure.
+  Over `plain`, a request with no `expires_at` from the other end was served `200` where core §4.2a says `400`. Every
+  test of the refusal used an accepted session, which is built with the binding.

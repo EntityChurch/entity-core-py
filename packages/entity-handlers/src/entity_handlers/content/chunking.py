@@ -3,8 +3,7 @@ per EXTENSION-CONTENT v3.9: §2.1 (the blob, with ``sizes``), §3.3 (verify),
 §3.4 (reassemble), §3.6 (FastCDC, via :mod:`entity_handlers.content.fastcdc`)
 and §3.8 (``chunks_covering``).
 
-**One producer.** v3.9 (`PROPOSAL-ONE-CHUNKER-FOR-ALL-CONTENT-…` OC1/OC2,
-shipped as one cutover with `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` R1):
+**One producer.** CONTENT 3.9 §1.3 (and §2.1 for `sizes`, both one cutover):
 every blob this peer writes is the content's **canonical blob**, FastCDC/NC2
 at the one 1 MiB target, carrying each chunk's length in ``sizes``.
 :func:`build_blob` and :func:`build_blob_streaming` take no chunking
@@ -13,7 +12,7 @@ parameters, so no caller can choose another pair. Fixed-size production and
 
 **One recompute.** A reader that compares bytes with a received blob by
 chunking them again must reproduce the blob's *declared* pair, which is the
-sender's claim (chunk-size proposal C2-C4). :func:`recompute_blob` is that
+sender's claim (CONTENT 3.9 §3.3). :func:`recompute_blob` is that
 reader's tool, and the only place §3.2's fixed-size algorithm survives.
 
 Pure-ish: the builders return entity objects without touching any content
@@ -112,7 +111,7 @@ def _blob_entity(
 ) -> Entity:
     """Construct a ``system/content/blob`` entity per §2.1 (v3.9). `chunks` is
     a flat list of `system/hash` byte strings; ``sizes[i]`` is the byte length
-    of the chunk ``chunks[i]`` names (R1).
+    of the chunk ``chunks[i]`` names (§2.1).
     """
     return Entity(
         type=BLOB_TYPE,
@@ -160,11 +159,11 @@ def _build(pieces: Iterable[bytes], *, chunking: int, chunk_size: int) -> BlobBu
 
 
 def build_blob(data: bytes) -> BlobBuildResult:
-    """The producer: ``data``'s **canonical blob** (v3.9 §1.3, OC1).
+    """The producer: ``data``'s **canonical blob** (CONTENT 3.9 §1.3).
 
     FastCDC/NC2 (§3.6) at :data:`CHUNK_SIZE`, whatever the content's size,
     kind or handler, so the same bytes are the same blob whoever wrote them.
-    Empty content is a blob with no chunks (OC4): ``chunks: []``, ``sizes: []``.
+    Empty content is a blob with no chunks (§1.3, §2.1): ``chunks: []``, ``sizes: []``.
     """
     return _build(
         fastcdc.chunks_of(data, CHUNK_SIZE),
@@ -181,23 +180,23 @@ def _fixed_pieces(data: bytes, chunk_size: int) -> Iterator[bytes]:
 def recompute_blob(data: bytes, *, chunking: Any, chunk_size: Any) -> BlobBuildResult:
     """Chunk ``data`` again at a received blob's **declared** pair, to compare.
 
-    For a reader only (chunk-size proposal C2-C4; v3.9 §3.2's lead sentence):
+    For a reader only (CONTENT 3.9 §3.3; §3.2's lead sentence):
     LOCAL-FILES §5.5's circuit breaker and the bound record's unchanged-bytes
     check. Never a producer: what it returns is the blob the claim describes,
     not this peer's blob of ``data``.
 
-    Raises ``ValueError`` for a pair it cannot chunk at (C1: fixed-size needs
+    Raises ``ValueError`` for a pair it cannot chunk at (§3.2, §3.6.2: fixed-size needs
     ``chunk_size >= 1``, FastCDC ``4 <= target_size < 2**62``, and any other
-    ``chunking`` is unknown here). The caller answers *differs* (C3).
+    ``chunking`` is unknown here). The caller answers *differs* (§3.3).
     """
     if isinstance(chunking, bool) or chunking not in (CHUNKING_FIXED_SIZE, CHUNKING_FASTCDC_NC2):
         raise ValueError(f"cannot chunk at chunking {chunking!r} (only 0 and 1 are defined)")
     if chunking == CHUNKING_FIXED_SIZE:
-        # C1, before any input is read: 0 never advances the offset.
+        # §3.2, before any input is read: 0 never advances the offset.
         if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
             raise ValueError(f"fixed-size chunk_size {chunk_size!r} is below 1 (CONTENT §3.2)")
         return _build(_fixed_pieces(data, chunk_size), chunking=chunking, chunk_size=chunk_size)
-    # C1, before any input is read: empty input never reaches the derivation.
+    # §3.6.2 Domain, before any input is read: empty input never reaches the derivation.
     fastcdc.check_target_size(chunk_size)
     return _build(fastcdc.chunks_of(data, chunk_size), chunking=chunking, chunk_size=chunk_size)
 
@@ -214,7 +213,7 @@ def persist(result: BlobBuildResult, store: ContentStore) -> Hash:
 
 
 # -----------------------------------------------------------------------------
-# Well-formedness (§2.1 v3.9, R1)
+# Well-formedness (CONTENT 3.9 §2.1)
 # -----------------------------------------------------------------------------
 
 
@@ -229,7 +228,7 @@ def blob_defect(data: Mapping[str, Any] | None) -> str | None:
     is at least 1, ``sum(sizes) == total_size``, and a fixed-size blob's every
     non-final size equals its ``chunk_size``. **A blob without ``sizes`` is not
     a v3.9 blob.** A consumer MUST NOT use a malformed blob for chunk selection
-    or reassembly. ``chunk_size`` is otherwise never read: it is a claim (C2).
+    or reassembly. ``chunk_size`` is otherwise never read: it is a claim (§3.3).
     """
     if not isinstance(data, Mapping):
         return "the blob has no data"
@@ -237,7 +236,7 @@ def blob_defect(data: Mapping[str, Any] | None) -> str | None:
     if not isinstance(chunks, list):
         return "`chunks` is not a list"
     if not isinstance(sizes, list):
-        return "the blob carries no `sizes` (v3.9 R1: required)"
+        return "the blob carries no `sizes` (CONTENT §2.1: required)"
     if len(sizes) != len(chunks):
         return f"{len(sizes)} sizes for {len(chunks)} chunks"
     if not all(_is_uint(s) and s >= 1 for s in sizes):
@@ -276,7 +275,7 @@ class ContentVerificationError(Exception):
 def verify_content(blob: Entity, store: ContentStore) -> None:
     """Run the §3.3 verification gate: the blob is well-formed (v3.9 §2.1),
     every chunk is present, is a chunk, and is exactly ``sizes[i]`` bytes
-    (``size_mismatch``, R1's per-chunk check). With a well-formed blob the
+    (``size_mismatch``, §2.1's per-chunk check). With a well-formed blob the
     per-chunk check also gives the total and refuses an empty chunk.
 
     Per-chunk entity-hash verification is the receiver's responsibility
@@ -325,7 +324,7 @@ def chunks_covering(blob: Entity, offset: int, length: int) -> list[tuple[int, i
 
     A zero-length range, or one starting at or past the end, selects none; a
     range past the end is clamped. Offsets come from ``sizes``, which the blob
-    hash covers (R1), so they are the only range a reader can trust. The
+    hash covers (§2.1, §3.8), so they are the only range a reader can trust. The
     reader then checks each chunk it receives against ``sizes[i]``.
 
     Raises :class:`ContentReassemblyError` (``malformed_blob``, an internal
@@ -358,7 +357,7 @@ def _readable_blob(blob_hash: Hash, store: ContentStore) -> Entity:
         raise ContentReassemblyError(
             f"hash resolves to non-blob entity (type={blob.type})"
         )
-    # v3.9 R1: a consumer MUST NOT use a malformed blob for reassembly.
+    # CONTENT 3.9 §2.1: a consumer MUST NOT use a malformed blob for reassembly.
     if blob_defect(blob.data) is not None:
         raise ContentReassemblyError("malformed_blob")
     return blob
@@ -372,7 +371,7 @@ def _payloads(blob: Entity, store: ContentStore) -> Iterator[bytes]:
         if chunk.type != CHUNK_TYPE:
             raise ContentReassemblyError("not_a_chunk", missing_hash=chunk_hash)
         payload = chunk.data.get("payload")
-        # R1: every chunk is the length `sizes` names, checked as it is used.
+        # §2.1: every chunk is the length `sizes` names, checked as it is used.
         if not isinstance(payload, (bytes, bytearray)) or len(payload) != size:
             raise ContentReassemblyError("size_mismatch", missing_hash=chunk_hash)
         yield bytes(payload)

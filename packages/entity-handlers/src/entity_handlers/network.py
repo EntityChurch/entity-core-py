@@ -183,7 +183,7 @@ def _delay_ms(backoff: dict[str, Any] | None, k: int) -> int:
 
 
 def _no_open_connection(peer_id: str) -> dict[str, Any]:
-    """``503 no_open_connection`` (post-0.8.4 -I I2; NETWORK §10.4).
+    """``503 no_open_connection`` (SDK open-only S2, `SDK-OPERATIONS` §12.6).
 
     A dispatch marked ``open_connection_only`` found no session open to
     ``peer_id`` and began none. Not a failed connect: no attempt was made, so
@@ -192,7 +192,7 @@ def _no_open_connection(peer_id: str) -> dict[str, Any]:
     return error_response(
         503, "no_open_connection",
         f"no session is open to {peer_id[:16]}, and this dispatch is marked "
-        f"open_connection_only, so none was begun (NETWORK §10.4)",
+        f"open_connection_only, so none was begun (SDK-OPERATIONS §12.6)",
     )
 
 
@@ -543,7 +543,7 @@ class NetworkExtension(Extension):
                 peer_id, open_connection_only=ctx.open_connection_only,
             )
         except NoOpenConnectionError:
-            # post-0.8.4 -I I1, NETWORK §10.4: under the mark nothing was
+            # SDK open-only S1/S2: under the mark nothing was
             # dialed and nothing was observed, so nothing is installed, armed
             # or written — the refusal is not a failed connect. Reading (a) of
             # SA-PY-152: a marked pass cannot declare a kept link.
@@ -1070,7 +1070,7 @@ class NetworkExtension(Extension):
                 peer_id, open_connection_only=ctx.open_connection_only,
             )
         except NoOpenConnectionError:
-            # post-0.8.4 -I I1: no backoff is armed for a refusal.
+            # SDK open-only S2: no backoff is armed for a refusal.
             return _no_open_connection(peer_id)
         except Exception as e:
             # Schedule the paced retry, then surface 502 — the advancing

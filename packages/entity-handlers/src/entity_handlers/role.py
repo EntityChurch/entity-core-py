@@ -101,8 +101,10 @@ import copy
 from typing import Any
 
 from entity_core.capability.checking import NEVER_MATCH
+from entity_core.capability.delegation import MintCarry
 from entity_core.capability.nonce import draw_nonce
 from entity_core.capability.revocation import write_revocation_marker
+from entity_core.capability.temporal import UINT64_MAX
 from entity_core.crypto.identity import Keypair
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer.extensions import Extension, ExtensionContext
@@ -113,6 +115,10 @@ from entity_core.protocol.auth import (
 from entity_core.protocol.entity import Entity
 from entity_core.protocol.signature_binding import keep_signature
 from entity_core.storage.emit import ChangeEvent, ChangeKind, EmitContext, EmitPathway
+from entity_handlers._chain_proof import mint_carry_under
+from entity_handlers._common import (
+    at_a_callers_request,
+)
 from entity_handlers._common import (
     error_response as _error,
 )
@@ -251,6 +257,12 @@ def _role_metadata_ttl(role_def: Entity | None) -> int | None:
 
     Per §5.3 item 3: a role MAY declare a default lifetime via
     `metadata.ttl`. Returns the integer TTL or None.
+
+    ⚠ **A duration is a ``primitive/uint``** (§5.3: *"`role.ttl` is a
+    duration"*). A negative value is no duration, so it is no term at all —
+    as entity-core-go reads it (its decode into a uint fails, and the term is
+    absent). Read as a duration it would mint a token that expired before it
+    was created.
     """
     if role_def is None:
         return None
@@ -258,7 +270,7 @@ def _role_metadata_ttl(role_def: Entity | None) -> int | None:
     if not isinstance(md, dict):
         return None
     ttl = md.get("ttl")
-    if isinstance(ttl, int) and not isinstance(ttl, bool):
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and 0 <= ttl <= UINT64_MAX:
         return ttl
     return None
 
@@ -304,12 +316,59 @@ def _effective_expires_at(
     adding `now_ms` (default: current time). Items 1 (parent) and 4
     (caller) are already absolute. Returns None when all sources are
     undefined (the cap inherits no expiry).
+
+    ⛔ **An unrepresentable ``now + role.ttl`` is DROPPED** (§5.3: *"If that
+    conversion is not representable, the term is absent from the
+    minimum"*; core ``-N`` Amendment 1 §10.3, R-A5). It was carried at
+    Python's arbitrary precision, which encodes as a CBOR bignum no uint64
+    peer can decode.
     """
     role_absolute: int | None = None
     if role_ttl is not None:
         base = now_ms if now_ms is not None else _now_ms()
-        role_absolute = base + role_ttl
+        if base + role_ttl <= UINT64_MAX:
+            role_absolute = base + role_ttl
     return _min_defined(parent_expires, role_absolute, caller_expires)
+
+
+def _role_mint_carry(ctx: HandlerContext, created_at: int) -> MintCarry | None:
+    """Core ``-N`` rule 4 at a role-derived mint.
+
+    ⭐ **A role-derived token is a root minted at the caller's request**
+    (ROLE §5.1, §5.3 item 4, RL2), **so it stands where `request`'s token
+    stands: a child of the caller's presented leaf** (``-N`` Amendment 1
+    §10.5, *"Who asked decides where a mint stands"*; R-A6). So rule 4 reads
+    the caller's chain, never the role handler's grant, which bounds the
+    token's lifetime only (§5.3 item 1), never its position.
+
+    Returns the :class:`MintCarry` — ``denied`` where a delegation caveat of
+    that chain forbids the mint (the caller answers ``403
+    capability_denied``, before RL2), else the depth that remains and the ttl
+    that clamps — or ``None`` for the peer's own act, which presents nothing
+    and imposes none.
+    """
+    if not at_a_callers_request(ctx):
+        return None
+    return mint_carry_under(ctx, None, created_at)
+
+
+def _role_mint_expiry(
+    carry: MintCarry | None,
+    created_at: int,
+    *,
+    parent_expires: int | None,
+    role_ttl: int | None,
+    caller_expires: int | None,
+) -> int | None:
+    """A role-derived token's ``expires_at`` at a mint at ``created_at``:
+    §5.3's ``MIN_DEFINED`` (:func:`_effective_expires_at`), then clamped
+    within the least ``max_delegation_ttl`` of the caller's chain (``-N``
+    rule 4; an overflowing bound drops out, Amendment 1 §10.3)."""
+    expires = _effective_expires_at(
+        parent_expires=parent_expires, role_ttl=role_ttl,
+        caller_expires=caller_expires, now_ms=created_at,
+    )
+    return expires if carry is None else carry.clamp_expiry(created_at, expires)
 
 
 # =============================================================================
@@ -749,6 +808,8 @@ def _issue_role_derived_token(
     parent_hash: bytes | None,
     expires_at: int | None,
     operation: str,
+    created_at: int | None = None,
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> bytes:
     """HandlerContext wrapper around `_issue_role_derived_token_pathway`.
 
@@ -772,6 +833,8 @@ def _issue_role_derived_token(
         parent_hash=parent_hash,
         expires_at=expires_at,
         emit_ctx=EmitContext.from_handler_grant(ctx, operation),
+        created_at=created_at,
+        delegation_caveats=delegation_caveats,
     )
 
 
@@ -822,8 +885,19 @@ def _re_derive_role_internal(
     parent_cap_expires_at: int | None = None,
     caller_expires_at: int | None = None,
     caller_frame: str | None = None,
+    carry: MintCarry | None = None,
 ) -> dict[str, Any]:
     """Per-assignee ordered re-derive (issue-first).
+
+    ``carry`` is core ``-N`` rule 4 for the caller whose request this cascade
+    serves (:func:`_role_mint_carry`): every T_new is a root minted at that
+    caller's request, so a child of its presented leaf (``-N`` Amendment 1
+    §10.5). Each T_new carries the depth that remains and lives within the
+    chain's least ``max_delegation_ttl``. Where the chain denies a child, no
+    assignee is re-issued and each keeps T_old, reported in
+    ``skipped_grantees`` as an RL2 failure is (§5.5) — the ``define``
+    cascade's case; ``re-derive`` refuses such a caller up front. ``None``:
+    the peer's own act, which imposes none.
 
     For every assignment `system/role/{context}/assignment/{peer_id_hex}/{role_name}`:
 
@@ -889,12 +963,14 @@ def _re_derive_role_internal(
     # deterministic and avoids drift across the (typically tight) loop.
     role_ttl = _role_metadata_ttl(role_def)
     cascade_now = _now_ms()
-    effective_expires = _effective_expires_at(
+    effective_expires = _role_mint_expiry(
+        carry, cascade_now,
         parent_expires=parent_cap_expires_at,
         role_ttl=role_ttl,
         caller_expires=caller_expires_at,
-        now_ms=cascade_now,
     )
+    carried = carry.caveats() if carry is not None else None
+    denied = carry is not None and carry.denied is not None
 
     # Build the caller-cap shape once (with caller_expires_at folded in)
     # for is_attenuated; constructed via _as_capability_dict to handle
@@ -935,6 +1011,15 @@ def _re_derive_role_internal(
             for g in role_grants
         ]
 
+        # Core -N rule 4 (Amendment 1 §10.5): a chain that forbids the
+        # caller a child refuses every mint; the assignee keeps T_old.
+        if denied and derived_grants:
+            try:
+                skipped_grantees.append(bytes.fromhex(assignee_peer_id_hex))
+            except ValueError:
+                pass
+            continue
+
         # Per-assignee RL2 (SI-15) using v1.7 §4.3 step 5 hypothetical-cap
         # form: synthesize a cap with derived_grants + effective expiry
         # and check is_attenuated against the caller's cap. Templates
@@ -974,6 +1059,8 @@ def _re_derive_role_internal(
             parent_hash=None,
             expires_at=effective_expires,
             emit_ctx=emit_ctx_handler,
+            created_at=cascade_now,
+            delegation_caveats=carried,
         )
         new_tokens.append(new_hash)
 
@@ -1053,6 +1140,8 @@ def _issue_role_derived_token_pathway(
     parent_hash: bytes | None,
     expires_at: int | None,
     emit_ctx: EmitContext,
+    created_at: int | None = None,
+    delegation_caveats: dict[str, Any] | None = None,
 ) -> bytes:
     """Pure-pathway version of `_issue_role_derived_token`.
 
@@ -1069,7 +1158,9 @@ def _issue_role_derived_token_pathway(
         "grants": derived_grants,
         "granter": granter_hash,
         "grantee": grantee_hash,
-        "created_at": _now_ms(),
+        # The mint time; a caller that bounded the lifetime relative to it
+        # (`-N` rule 4's clamp, `role.ttl`) passes the instant it used.
+        "created_at": created_at if created_at is not None else _now_ms(),
         # -K Amendment 4: a child this peer delegates at runtime from a
         # configured root, with fields fixed by the parent, re-mints the same
         # bytes after a restart without this — a revoked child live again.
@@ -1079,6 +1170,10 @@ def _issue_role_derived_token_pathway(
         cap_data["parent"] = parent_hash
     if expires_at is not None:
         cap_data["expires_at"] = expires_at
+    # Core -N rule 4: the depth a mint at the caller's request leaves
+    # (`_role_mint_carry`); absent where no caveat of its chain restricts.
+    if delegation_caveats is not None:
+        cap_data["delegation_caveats"] = delegation_caveats
 
     cap_entity = Entity(type="system/capability/token", data=cap_data)
     cap_hash = cap_entity.compute_hash()
@@ -1362,6 +1457,11 @@ async def _handle_define(
     # RoleExtension's mutation observer detects the same write and
     # short-circuits when it sees `handler_pattern == ROLE_HANDLER_PATTERN`
     # in the change context to avoid double-cascading.
+    #
+    # Core -N rule 4 (Amendment 1 §10.5): the cascade re-issues at the
+    # definer's request. Where the definer's chain forbids a child, the
+    # definition is still written — it is not a mint — and every assignee
+    # keeps T_old, as for an RL2 failure mid-cascade (§5.5).
     cascade = _re_derive_role_internal(
         ctx.emit_pathway,
         ctx.keypair,
@@ -1374,6 +1474,7 @@ async def _handle_define(
         local_peer_id_for_attenuation=ctx.local_peer_id,
         caller_frame=_caller_frame(ctx),
         operation=_OP_DEFINE,
+        carry=_role_mint_carry(ctx, _now_ms()),
     )
 
     return _ok(
@@ -1470,12 +1571,27 @@ async def _handle_assign(
             "Cannot assign role to a peer in the context's exclusion subtree",
         )
 
-    # Step 4c: v1.7 §5.3 — compute the cap's effective `expires_at` as
-    # MIN_DEFINED(parent.expires_at, now+role.ttl, caller.expires_at).
-    # This is used both for the RL2 hypothetical (so V7 §5.6 strict
-    # nil-vs-finite is checked at issue-time) AND for the issued cap
-    # itself (so the minted cap doesn't outlive its sources).
-    effective_expires = _effective_expires_at(
+    # Step 4c — ⭐ core `-N` rule 4 (Amendment 1 §10.5, R-A6): the
+    # role-derived token is a root minted at the caller's request, so it is
+    # judged as a delegation from the caller's presented leaf, BEFORE RL2
+    # (rule 1). A caveat of that chain that forbids a child —
+    # `no_delegation`, an exhausted `max_delegation_depth`, a caveat not
+    # understood — refuses `403 capability_denied` and nothing is written.
+    # Otherwise the token carries the depth that remains and lives within
+    # the chain's least `max_delegation_ttl`. One clock read: `now` is the
+    # token's `created_at` and the origin of every relative bound.
+    now = _now_ms()
+    carry = _role_mint_carry(ctx, now)
+    if carry is not None and carry.denied is not None and derived_grants:
+        return _error(403, "capability_denied", f"assign: {carry.denied}")
+
+    # Step 4d: v1.7 §5.3 — compute the cap's effective `expires_at` as
+    # MIN_DEFINED(parent.expires_at, now+role.ttl, caller.expires_at),
+    # clamped by -N rule 4. This is used both for the RL2 hypothetical (so
+    # V7 §5.6 strict nil-vs-finite is checked at issue-time) AND for the
+    # issued cap itself (so the minted cap doesn't outlive its sources).
+    effective_expires = _role_mint_expiry(
+        carry, now,
         parent_expires=_parent_cap_expires(ctx),
         role_ttl=_role_metadata_ttl(role_def),
         caller_expires=_caller_cap_expires(ctx),
@@ -1528,6 +1644,8 @@ async def _handle_assign(
         parent_hash=None,
         expires_at=effective_expires,
         operation=_OP_ASSIGN,
+        created_at=now,
+        delegation_caveats=carry.caveats() if carry is not None else None,
     )
 
     # Step 8: linkage entity (per SI-5 §2.4) at the sibling
@@ -1876,6 +1994,19 @@ async def _handle_re_derive(
     # `skipped_grantees`. Aborting cascade-wide would leave earlier
     # ordered-write pairs half-applied (some assignees with no T_old
     # AND no T_new) — a security regression.
+    #
+    # ⭐ **Core -N rule 4 (Amendment 1 §10.5): every T_new is a root minted at
+    # THIS caller's request, a child of its presented leaf** — the
+    # re-deriver's, since the assigner's chain is not kept (ROLE's rule-3
+    # gap). Where that chain forbids a child, every mint would be refused by
+    # a property of the request, not of any assignee, so the op is refused
+    # `403 capability_denied` before the cascade touches anything. §5.5's
+    # skip-and-continue is for a per-assignee RL2 failure, which can leave
+    # earlier T_new issued; this refusal cannot. Role grants are never empty,
+    # so N-e does not arise.
+    carry = _role_mint_carry(ctx, _now_ms())
+    if carry is not None and carry.denied is not None:
+        return _error(403, "capability_denied", f"re-derive: {carry.denied}")
     cascade = _re_derive_role_internal(
         ctx.emit_pathway,
         ctx.keypair,
@@ -1888,6 +2019,7 @@ async def _handle_re_derive(
         local_peer_id_for_attenuation=ctx.local_peer_id,
         caller_frame=_caller_frame(ctx),
         operation=_OP_RE_DERIVE,
+        carry=carry,
     )
     return _ok(
         "system/role/re-derive-result",

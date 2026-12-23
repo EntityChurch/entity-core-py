@@ -87,6 +87,7 @@ def _cap(
     parent: bytes | None = None,
     created_at: int | None = None,
     expires_at: int | None = None,
+    caveats: dict | None = None,
 ) -> tuple[Entity, Entity]:
     """A capability signed by its granter, ``signer``."""
     data: dict = {
@@ -99,6 +100,8 @@ def _cap(
         data["parent"] = parent
     if expires_at is not None:
         data["expires_at"] = expires_at
+    if caveats is not None:
+        data["delegation_caveats"] = caveats
     cap = Entity(type="system/capability/token", data=data)
     sig = create_signature_entity(signer, cap.compute_hash(), _id_hash(signer))
     issuer = _PEERS.get(signer.peer_id)
@@ -148,14 +151,16 @@ def _installer_cap(host: Keypair, installer: Keypair, extra: list[dict] | None =
 
 
 def _legit_chain(host: Keypair, installer: Keypair, *, root_expires_at: int | None = None,
-                 leaf_expires_at: int | None = None, leaf_grantee: bytes | None = None):
+                 leaf_expires_at: int | None = None, leaf_grantee: bytes | None = None,
+                 leaf_caveats: dict | None = None):
     """§4.2's local shape: rooted at the host, the installer in-chain as the
     leaf granter, granted to the host that will dispatch it."""
     grant = _tree_put_grant(host.peer_id)
     root, root_sig = _cap(host, grantee=_id_hash(installer), grants=[grant],
                           expires_at=root_expires_at)
     leaf, leaf_sig = _cap(installer, grantee=leaf_grantee or _id_hash(host), grants=[grant],
-                          parent=root.compute_hash(), expires_at=leaf_expires_at)
+                          parent=root.compute_hash(), expires_at=leaf_expires_at,
+                          caveats=leaf_caveats)
     return root, root_sig, leaf, leaf_sig
 
 
@@ -605,11 +610,15 @@ def _receive_grant(resource: str) -> dict:
 class TestTheResultDeliverTokenIsBounded:
 
     async def _install_with_deliver_to(self, deliver_uri: str, presented_extra: list[dict],
-                                       *, presented_granter: Keypair | None = None):
+                                       *, presented_granter: Keypair | None = None,
+                                       presented_caveats: dict | None = None,
+                                       leaf_caveats: dict | None = None):
         peer, host = _peer()
         installer = Keypair.generate()
-        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer)
+        root, root_sig, leaf, leaf_sig = _legit_chain(host, installer, leaf_caveats=leaf_caveats)
         presented = _installer_cap(host, installer, presented_extra)
+        if presented_caveats is not None:
+            presented["delegation_caveats"] = presented_caveats
         if presented_granter is not None:
             # X's leaf: its bare patterns name X's namespace, so the install
             # grant names ours absolutely or the install itself is refused.
@@ -674,16 +683,62 @@ class TestTheResultDeliverTokenIsBounded:
         assert not _bound(peer, path)
 
     @pytest.mark.asyncio
-    async def test_x12_arm_b_a_foreign_leaf_covers_its_own_namespace(self):
-        """X-12 arm B: the same leaf covers a ``deliver_to`` in X's namespace."""
+    async def test_x12_arm_b_a_foreign_leaf_covering_its_own_namespace_mints_nothing_there(self):
+        """X-12 arm B's input: X's leaf covers a ``deliver_to`` in X's
+        namespace — and that inbox is not this host's, so no token this host
+        can mint is one X's inbox accepts. CONTINUATION resume draft Am. 1
+        §9.1: ``400 missing_deliver_token``, nothing stored, *"before Bounded
+        by the installer reads the caller's authority"*. Red before §9.1:
+        the bound admitted it and the continuation was stored (``200``), one
+        that could never deliver."""
         foreign = Keypair.generate()
         peer, host, _, _, path, res = await self._install_with_deliver_to(
             f"entity://{foreign.peer_id}/system/inbox/t8-x",
             [_receive_grant("system/inbox/*")],
             presented_granter=foreign,
         )
-        assert res.status == 200, (res.status, res.code, res.error)
-        assert _bound(peer, path)
+        assert res.status == 400, (res.status, res.code, res.error)
+        assert res.code == "missing_deliver_token", res.code
+        assert not _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_install_deliver_1_another_peers_inbox_under_authority_over_every_path(self):
+        """INSTALL-DELIVER-1 (CONTINUATION resume draft Am. 1 §9.1, §9.6): an
+        install of a forward continuation whose ``deliver_to`` names an inbox
+        on another peer, the installer's capability covering every path:
+        ``400 missing_deliver_token``, nothing stored. Control:
+        :meth:`test_a_deliver_to_within_the_installer_installs`. Red before
+        §9.1: ``403 scope_exceeds_authority`` from the installer bound."""
+        other = Keypair.generate()
+        peer, _, _, _, path, res = await self._install_with_deliver_to(
+            f"entity://{other.peer_id}/system/inbox/t8-x",
+            [_receive_grant("/*/*")],
+        )
+        assert res.status == 400, (res.status, res.code, res.error)
+        assert res.code == "missing_deliver_token", res.code
+        assert not _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_install_deliver_1_is_judged_before_the_dispatch_capability(self):
+        """Judged on the request's own bytes, *"before anything is stored"*:
+        a foreign ``deliver_to`` beside a ``dispatch_capability`` the request
+        does not carry is still ``400 missing_deliver_token``, not ``404
+        dispatch_capability_not_found``."""
+        peer, host = _peer()
+        installer = Keypair.generate()
+        other = Keypair.generate()
+        presented = _installer_cap(host, installer, [_receive_grant("/*/*")])
+        path = "system/continuation/t8/deliver-uncarried"
+        res = await _install(
+            peer, installer, presented, path,
+            _forward(b"\x00" + b"\x11" * 32,
+                     deliver_to={"uri": f"entity://{other.peer_id}/system/inbox/x",
+                                 "operation": "receive"}),
+            {},
+        )
+        assert res.status == 400, (res.status, res.code, res.error)
+        assert res.code == "missing_deliver_token", res.code
+        assert not _bound(peer, path)
 
     @pytest.mark.asyncio
     async def test_the_delivery_runs_under_a_one_path_token_with_an_expiry(self):
@@ -723,6 +778,63 @@ class TestTheResultDeliverTokenIsBounded:
         }], token
         assert isinstance(token.get("expires_at"), int), token
         assert token["expires_at"] > _now(), token
+        assert "delegation_caveats" not in token, token
+
+    @pytest.mark.asyncio
+    async def test_a_deliver_to_under_an_installer_leaf_forbidding_a_child_is_capability_denied(
+        self,
+    ):
+        """Core `-N` rule 4, ahead of rule 1: §3.6a's *Bounded by the
+        installer* is rules 1–4 (`-N` Am. 1 §10.5, §10.7), and the token
+        would stand as a child of the installer's presented leaf, which
+        carries `no_delegation` — `403 capability_denied`, nothing stored.
+        Control: :meth:`test_a_deliver_to_within_the_installer_installs`.
+        Red before: installed (`200`)."""
+        peer, _, _, _, path, res = await self._install_with_deliver_to(
+            "system/inbox/t8-mine", [_receive_grant("system/inbox/t8-mine")],
+            presented_caveats={"no_delegation": True},
+        )
+        assert res.status == 403, (res.status, res.code, res.error)
+        assert res.code == "capability_denied", res.code
+        assert not _bound(peer, path)
+
+    @pytest.mark.asyncio
+    async def test_at_an_advance_the_token_is_a_child_of_the_dispatch_capability(self):
+        """go's reading (e) of `-N` rule 4 at an advance (go `-10-b` §3 item
+        2): the installer's presented capability is not kept, so the mint is
+        judged under the continuation's `dispatch_capability` — §3.6b's
+        *"caller capability of the advance context"* — and the token carries
+        the `max_delegation_depth` that remains below it. Red before: the
+        token carried no `delegation_caveats`."""
+        peer, host, installer, presented, path, res = await self._install_with_deliver_to(
+            "system/inbox/t8-mine", [_receive_grant("system/inbox/t8-mine")],
+            leaf_caveats={"max_delegation_depth": 2, "max_delegation_ttl": 60_000},
+        )
+        assert res.status == 200, (res.status, res.code, res.error)
+
+        seen: list[tuple[str, dict]] = []
+        orig = peer._dispatch_local_execute
+
+        async def _spy(uri, operation, params, capability, *a, **k):
+            seen.append((operation, capability))
+            return await orig(uri, operation, params, capability, *a, **k)
+
+        peer._dispatch_local_execute = _spy
+        try:
+            adv = await orig(
+                "system/continuation", "advance", {"data": {}},
+                presented, None, None, [path],
+                propagated_caller_capability=_trigger_cap(peer),
+                reactive_trigger=True,
+            )
+        finally:
+            peer._dispatch_local_execute = orig
+        assert adv.status == 200, (adv.status, adv.code, adv.error)
+        receives = [cap for (op, cap) in seen if op == "receive"]
+        assert receives, f"no delivery was dispatched: {seen}"
+        token = receives[0]
+        assert token.get("delegation_caveats") == {"max_delegation_depth": 1}, token
+        assert token["expires_at"] <= token["created_at"] + 60_000, token
 
 
 class TestTheMintStopsAtTheWindow:

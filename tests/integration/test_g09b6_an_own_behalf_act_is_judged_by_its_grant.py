@@ -109,9 +109,7 @@ async def _own_behalf(
             handler_grant=grant, caller_capability={},
             origin=DispatchOrigin.PEER, emit_pathway=peer.emit_pathway,
             keypair=peer.keypair,
-            _execute_dispatcher=peer._make_execute_dispatcher(
-                {}, None, None, seed_origin=DispatchOrigin.PEER,
-            ),
+            _execute_dispatcher=peer._make_execute_dispatcher({}, None, None),
         )
         result = await ctx.execute_with_capability(
             uri, op, {"data": data}, resource_targets=resource_targets,

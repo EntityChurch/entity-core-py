@@ -543,6 +543,10 @@ async def test_resume_runs_on_the_resumers_capability() -> None:
             "params": {"data": {}},
             "suspended_at": _NOW - 10,
             "reason": "bounds_exceeded",
+            # §2.4 requires both, and a resume refuses an entry without them
+            # (CONTINUATION resume draft Am. 1 §9.2).
+            "chain_id": "s1-chain",
+            "original_author": create_identity_entity(kp).compute_hash(),
         },
     )
     store.put(suspended)

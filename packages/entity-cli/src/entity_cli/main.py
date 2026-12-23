@@ -295,11 +295,36 @@ def _load_keypair(identity_name: str) -> Keypair:
         return Keypair.generate()
 
 
+def _dial_identity(peer_id: str | None) -> dict[str, Any]:
+    """The identity half of a dial: named, or an explicit discovery dial.
+
+    Core §4.7: *"A dial by address alone is a discovery dial … An
+    implementation never makes one implicitly; on one, it sends nothing after
+    the exchange until its caller has accepted the received `peer_id`."* With
+    ``--peer-id`` the dial is named. Without it the CLI makes the discovery
+    dial's decision itself, trust on first use, and says so on stderr with the
+    identity it accepted, so the operator can pin it next time.
+    """
+    if peer_id:
+        return {"expected_peer_id": peer_id}
+
+    def _accept_on_first_use(remote_peer_id: str) -> bool:
+        print(
+            f"Discovery dial: accepting peer {remote_peer_id} on first use "
+            f"(pass --peer-id {remote_peer_id} to name it)",
+            file=sys.stderr,
+        )
+        return True
+
+    return {"accept_identity": _accept_on_first_use}
+
+
 @asynccontextmanager
 async def open_connection(
     host: str,
     port: int,
     identity: str = "framework-admin",
+    peer_id: str | None = None,
 ) -> AsyncIterator[tuple[Connection, str]]:
     """Connect to a peer, yield (conn, remote_peer_id), auto-close.
 
@@ -308,7 +333,9 @@ async def open_connection(
     :func:`open_client` instead.
     """
     keypair = _load_keypair(identity)
-    conn = await Connection.connect(host, port, keypair)
+    conn = await Connection.connect(
+        host, port, keypair, **_dial_identity(peer_id)
+    )
     try:
         yield conn, conn.session.remote_peer_id
     finally:
@@ -321,6 +348,7 @@ async def open_client(
     host: str,
     port: int,
     identity: str = "framework-admin",
+    peer_id: str | None = None,
 ) -> AsyncIterator[EntityClient]:
     """Connect to a peer and yield a ready :class:`EntityClient`.
 
@@ -328,7 +356,9 @@ async def open_client(
     argument like ``ls host:port/docs/`` means — *their* ``docs/``.
     """
     keypair = _load_keypair(identity)
-    conn = await Connection.connect(host, port, keypair)
+    conn = await Connection.connect(
+        host, port, keypair, **_dial_identity(peer_id)
+    )
     try:
         yield client_for_connection(conn)
     finally:
@@ -379,7 +409,7 @@ async def cmd_ls(args: argparse.Namespace) -> None:
     if path and not path.endswith("/"):
         path += "/"
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             entries = await client.list(path)
         except EntityError as exc:
@@ -402,7 +432,7 @@ async def cmd_cat(args: argparse.Namespace) -> None:
     # cat reads an entity, so no trailing slash
     path = path.rstrip("/")
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             entity = await _read_entity(client, path)
         except EntityError as exc:
@@ -416,7 +446,7 @@ async def cmd_info(args: argparse.Namespace) -> None:
     """Show entity metadata only (type, hash, refs)."""
     host, port, path = parse_target(args.target)
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             entity = await _read_entity(client, path)
         except EntityError as exc:
@@ -430,7 +460,7 @@ async def cmd_get(args: argparse.Namespace) -> None:
     """Get raw entity in CBOR diagnostic notation (machine-readable)."""
     host, port, path = parse_target(args.target)
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             entity = await _read_entity(client, path)
         except EntityError as exc:
@@ -450,7 +480,7 @@ async def cmd_put(args: argparse.Namespace) -> None:
         print(f"Invalid JSON for --data: {e}", file=sys.stderr)
         sys.exit(1)
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             content_hash = await client.put(path, args.type, data)
         except EntityError as exc:
@@ -498,7 +528,7 @@ async def cmd_registry_issue_binding(args: argparse.Namespace) -> None:
         (f"system/signature/{bh.hex()}", sig),                            # invariant pointer (V7 §5.2)
         (f"system/registry/binding/by-name/{name}", binding),             # by-name index (§2.2)
     ]
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         for path, entity in artifacts:
             try:
                 await client.put(path, entity.type, entity.data)
@@ -526,7 +556,7 @@ async def cmd_registry_set_policy(args: argparse.Namespace) -> None:
         name_constraints=args.name_constraints,
         default_ttl=args.default_ttl,
     )
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         remote_peer = client.local_peer_id
         try:
             stored = await set_issuer_policy(client, policy)
@@ -549,7 +579,7 @@ async def cmd_registry_register(args: argparse.Namespace) -> None:
     keypair = _load_keypair(args.identity)
     transports = json.loads(args.transports) if args.transports else []
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             result = await register(
                 client,
@@ -575,7 +605,7 @@ async def cmd_rm(args: argparse.Namespace) -> None:
     """Remove a tree entry."""
     host, port, path = parse_target(args.target)
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             await client.remove(path)
         except EntityError as exc:
@@ -591,7 +621,7 @@ async def cmd_tree(args: argparse.Namespace) -> None:
     if path and not path.endswith("/"):
         path += "/"
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         lines = [f"{client.local_peer_id}:/{path}"]
         try:
             await _tree_walk(client, path, lines, prefix="")
@@ -674,7 +704,7 @@ async def cmd_exec(args: argparse.Namespace) -> None:
             print(f"Invalid JSON for params: {e}", file=sys.stderr)
             sys.exit(1)
 
-    async with open_client(host, port, args.identity) as client:
+    async with open_client(host, port, args.identity, args.peer_id) as client:
         try:
             result = await client.execute(path, args.operation, params or None)
         except EntityError as exc:
@@ -1444,7 +1474,9 @@ async def cmd_connect(args: argparse.Namespace) -> None:
         keypair = Keypair.generate()
 
     try:
-        conn = await Connection.connect(host, port, keypair)
+        conn = await Connection.connect(
+            host, port, keypair, **_dial_identity(args.peer_id)
+        )
         print(f"Connected to {conn.session.remote_peer_id}")
 
         if conn.capability is None:
@@ -1499,7 +1531,9 @@ async def cmd_compare_types(args: argparse.Namespace) -> None:
         keypair = Keypair.generate()
 
     try:
-        conn = await Connection.connect(host, port, keypair)
+        conn = await Connection.connect(
+            host, port, keypair, **_dial_identity(args.peer_id)
+        )
         remote_peer_id = conn.session.remote_peer_id
 
         print(f"Comparing types with peer: {remote_peer_id[:20]}...")
@@ -1613,13 +1647,25 @@ def cmd_wire_conformance(args: argparse.Namespace) -> None:
 # Argument parser & main
 # ---------------------------------------------------------------------------
 
+def _add_peer_id_arg(parser: argparse.ArgumentParser) -> None:
+    """Add --peer-id: name the peer being dialed (core §4.7)."""
+    parser.add_argument(
+        "--peer-id",
+        default=None,
+        help="The peer_id expected at the address. Without it the dial is a "
+             "discovery dial, and the identity it reaches is accepted on first "
+             "use and printed",
+    )
+
+
 def _add_identity_arg(parser: argparse.ArgumentParser) -> None:
-    """Add the common --identity/-i argument to a subparser."""
+    """Add the common --identity/-i and --peer-id arguments to a subparser."""
     parser.add_argument(
         "--identity", "-i",
         default="framework-admin",
         help="Identity name from ~/.entity/identities/ (default: 'framework-admin')",
     )
+    _add_peer_id_arg(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2211,6 +2257,7 @@ def build_parser() -> argparse.ArgumentParser:
     # --- connect command (legacy, kept for backward compat) ---
     connect_parser = subparsers.add_parser("connect", help=argparse.SUPPRESS)
     connect_parser.add_argument("address", help="Address to connect to (host:port)")
+    _add_peer_id_arg(connect_parser)
     connect_parser.add_argument(
         "--identity", "-i",
         default="framework-admin",
@@ -2234,6 +2281,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compare type schemas with another peer",
     )
     compare_parser.add_argument("address", help="Address to connect to (host:port)")
+    _add_peer_id_arg(compare_parser)
     compare_parser.add_argument(
         "--identity", "-i",
         default="framework-admin",

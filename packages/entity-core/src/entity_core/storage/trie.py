@@ -20,10 +20,11 @@ and each ``Entry`` is discriminated by its CBOR major type at decode:
 - CBOR bytes  → ``Link`` 33-byte ``system/hash`` of a sub-node entity.
 
 Routing uses 5-bit slices of ``SHA-256(UTF-8-bytes(relative_key))``, the key
-exactly as bound: no normalization, no case-folding (arch
-``PROPOSAL-A-TRIE-KEY-IS-ROUTED-BY-ITS-OWN-BYTES-AND-NO-PEER-NORMALIZES-IT``),
-MSB-first per byte. The first 5 bits select the level-0 position; bits 5-9 (spanning bytes
-0 and 1) select level-1; etc.
+exactly as bound: no normalization, no case-folding (EXTENSION-TREE 4.19
+§3.1, §3.4.2, §3.7.1, §12.1), MSB-first per byte. The first 5 bits select
+the level-0 position; bits 5-9 (spanning bytes 0 and 1) select level-1; etc.
+A bucket is sorted bytewise over each key as bound (§3.1's bucket-sort
+invariant).
 
 Parameters are pinned in spec (MUST NOT be exposed per-tree)::
 

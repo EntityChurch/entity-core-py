@@ -2064,3 +2064,11 @@ in this session. `cp <file> /tmp/x.bak` first, mutate, then `cp` back.
   ⛔ **The defect itself: asyncio's `close()` FLUSHES.** With bytes unsent, it waits for them. So a deadline that
   calls `close()` cannot end a write the counterparty never reads. Use `SessionStream.end_now()`, which closes and
   then aborts if anything is still buffered.
+
+- ⚠ **A FIXTURE THAT DIALS WITH THE PEER'S OWN KEY CANNOT SEE A DEFECT ABOUT WHO AUTHORED SOMETHING.**
+  *2026-12-10, CONTINUATION §9.3 (SA-PY-166). Enforcement point: RESUME-AUTHOR-1 on the wire with a separate client key,
+  in `tests/integration/test_continuation_resume_is_judged_before_it_consumes.py`.*
+  Arch ruled py's reading of `original_author` right, and the code was still wrong: the depth brake took the author
+  from the current hop, which from the second hop on is the host (§3.6b). The `wire` fixture connects with the peer's
+  own key, so "the host" and "who began the chain" were the same identity in every test. **Any row about an author, an
+  owner or a principal needs a caller whose key is not the peer's.**

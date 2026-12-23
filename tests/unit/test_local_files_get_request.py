@@ -1,8 +1,6 @@
 """``local/files:get-request`` serves only what the request's RESOURCE holds.
 
-`EXTENSION-CONTENT` v3.9 §4.4 step 1 as `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-
-SIZES-SO-A-READER-CAN-SEEK-AND-A-HANDLER-SERVES-ONLY-WHAT-THE-REQUEST-NAMES`
-DRAFT 2 R2 (§2.2) states it, in `DOMAIN-LOCAL-FILES` v1.6 DRAFT 4 §3.2 / §3.5's
+`EXTENSION-CONTENT` 3.9 §4.4 step 1 states it, in `DOMAIN-LOCAL-FILES` v1.6 DRAFT 4 §3.2 / §3.5's
 shape. go's row `local_files.get_request_serves_only_what_the_resource_references`
 (CT-SCOPE) drives three arms, each one row here:
 

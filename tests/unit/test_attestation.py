@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from entity_core.crypto.identity import Keypair
-from entity_core.handlers.context import HandlerContext
+from entity_core.handlers.context import DispatchOrigin, HandlerContext
 from entity_core.protocol.auth import (
     create_identity_entity,
     create_signature_entity,
@@ -1133,6 +1133,10 @@ class TestSupersedeHandler:
         )
 
         ctx.handler.resource_targets = ["test/attestation/v1"]
+        # The peer's own act reads what it holds. A caller's `previous_hash`
+        # is admitted by supplied or readable only (core §6.8):
+        # `test_attestation_supersede_admits_previous_hash.py`.
+        ctx.handler.origin = DispatchOrigin.PEER
         params = {"data": {
             "previous_hash": original.compute_hash(),
             "properties": {"kind": "x", "v": 1},

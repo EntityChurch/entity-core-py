@@ -83,23 +83,31 @@ def _effective_fields(
     Cycle and missing-parent are treated as "stop walking" rather
     than fatal errors here (the spec doesn't gate analysis ops on
     parent-resolution success).
+
+    ⛔ **The seen-set is keyed on the name each parent is LOOKED UP by**
+    (NATIVE-TYPE-SYSTEM §6.2's cycle detection; go `-10-b` §5 item 1). It was
+    keyed on each definition's own ``data.name``, which a stored definition
+    need not carry as text, so a cycle of two such definitions never ended —
+    and this walk is synchronous, so neither did the peer's event loop. The
+    name a parent is resolved by is always text, and a store holds finitely
+    many, so the walk ends.
     """
-    visited: set[str] = set()
     fields: dict[str, dict[str, Any]] = {}
 
-    chain: list[dict[str, Any]] = []
+    chain: list[dict[str, Any]] = [type_def]
+    own = type_def.get("name")
+    visited: set[str] = {own} if isinstance(own, str) else set()
     cursor: dict[str, Any] | None = type_def
     while cursor is not None:
-        name = cursor.get("name")
-        if isinstance(name, str):
-            if name in visited:
-                break
-            visited.add(name)
-        chain.append(cursor)
         parent_name = cursor.get("extends")
         if not isinstance(parent_name, str) or not parent_name:
             break
+        if parent_name in visited:
+            break
+        visited.add(parent_name)
         cursor = resolve(parent_name)
+        if cursor is not None:
+            chain.append(cursor)
 
     # parents → child so child overrides win.
     for link in reversed(chain):

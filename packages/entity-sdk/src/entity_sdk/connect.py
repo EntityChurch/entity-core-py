@@ -36,7 +36,7 @@ frame. The SDK cannot weaken it and does not need to re-implement it.
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from entity_core.sdk import ConnectionDispatcher
@@ -74,6 +74,7 @@ async def connect(
     keypair: Any,
     *,
     expected_peer_id: str | None = None,
+    accept_identity: Callable[[str], Any] | None = None,
     local_peer_id: str | None = None,
 ) -> AsyncIterator[EntityClient]:
     """Dial ``host:port``, complete the handshake, yield a ready client (§7.1).
@@ -87,10 +88,21 @@ async def connect(
     close semantics — leaving that to the caller is how sockets leak in a CLI
     that exits down an error path.
 
+    **A dial names a peer, or the caller decides** (§7.1 step 3, core §4.7):
+    *"A dial by address alone is a discovery dial: nothing is sent until the
+    caller accepts the received peer_id"*, and core §4.7 adds that *"an
+    implementation never makes one implicitly."* So exactly one of the two
+    identity arguments is required, and a call with neither raises
+    ``ValueError`` before anything is dialed.
+
     Args:
-        expected_peer_id: Pin the remote identity. When supplied, a handshake
-            with a peer whose id differs fails rather than proceeding — worth
-            passing whenever the caller knows who it expects to reach.
+        expected_peer_id: A named dial. A responder whose identity is not this
+            one is refused on its first frame, before ``authenticate`` is sent.
+        accept_identity: A discovery dial. Called with the responder's
+            ``peer_id`` after its first frame verifies and before
+            ``authenticate`` is sent; a falsy answer ends the dial. Accepting
+            every identity is the caller's decision to make (trust on first
+            use); it is never this function's default.
 
     Errors surface as ``entity_core`` transport/handshake exceptions rather
     than §12 status exceptions: §12 is the *dispatched-operation* error model,
@@ -98,8 +110,17 @@ async def connect(
     """
     from entity_core.peer.connection import Connection
 
+    if (expected_peer_id is None) == (accept_identity is None):
+        raise ValueError(
+            "connect needs exactly one of expected_peer_id (a named dial) or "
+            "accept_identity (a discovery dial): a dial by address alone is a "
+            "discovery dial, and one is never made implicitly "
+            "(SDK-OPERATIONS §7.1 step 3, core §4.7)"
+        )
     connection = await Connection.connect(
-        host, port, keypair, expected_peer_id=expected_peer_id
+        host, port, keypair,
+        expected_peer_id=expected_peer_id,
+        accept_identity=accept_identity,
     )
     try:
         yield client_for_connection(connection, local_peer_id=local_peer_id)

@@ -31,10 +31,177 @@ deleting the thing.**
 
 ---
 
+## SA-PY-180 — undefined 404 codes this peer answers, beyond B-507's two
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch). Found by the new 404 census (`tests/integration/test_undeclared_404_code_census.py`).
+
+**The text.** Each operation's own section and Appendix A. None names these.
+
+**Why it matters.** A code no spec defines is one a client cannot key on, and go's census found the same class at go.
+py answers: `assignment_not_found` (ROLE `delegate`, §5.6 step 2 names no code), `continuation_not_found` (CONTINUATION
+advance, a bound hash whose bytes are not held), `entity_missing` (core §6.3 `tree:get` of a binding whose bytes are
+not held), `no_versions` (REVISION `fetch-entities` with no head; §4.4.19 spells the same condition `no_local_state` at
+`fetch-diff`), `parent_not_found` (capability `delegate`; the spelling is REVISION's), `attestation_not_found` at
+ATTESTATION `verify` (§6.4 defines no 404), and `not_found` at NETWORK's session lookup and the system handler's `get`.
+
+**What we do meanwhile.** Unchanged, each held by the census's ledger so a new one is a check.
+
+**Proposed edit.** Name a code at each site, or say which defined code it is. `no_versions` → `no_local_state` looks
+like the obvious one.
+
+## SA-PY-179 — INBOX §3.2: what entity `receive` answers
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+
+**The text.** INBOX §3.1 declares `receive` with no output type; §3.2 answers `{status: 200}`. Core §3.3: a `200`
+carries a `result` entity.
+
+**Why it matters.** go answers `system/inbox/receive-result`, which no spec defines; py answered it too until this
+round. Two peers keyed on an undefined type agree by accident.
+
+**What we do meanwhile.** The same members, typed `primitive/any`, as CONTINUATION `advance` is; the manifest declares
+no output type.
+
+**Proposed edit.** One sentence in §3.2 naming the answer's type, and whether a carried admission's deposit (`202`,
+§7.1) carries one.
+
+## SA-PY-178 — CONTINUATION resume Am. 1 with `-N` rule 4: install judges one chain, the advance mints under another
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+
+**The text.** `-N` Am. 1 §10.5 rule 4 at the result `deliver_token`. At `install` the token is minted at the
+installer's request, so rule 4 reads the installer's presented leaf. At an advance the installer's leaf is not kept, so
+it reads the `dispatch_capability` (§3.6b, go's reading (e), which py shares).
+
+**Why it matters.** A `dispatch_capability` carrying `no_delegation` passes `install`, and then every delivery is lost
+(a lost marker, `capability_denied`). The caller learns nothing at the operation that could have refused it.
+
+**What we do meanwhile.** Accept the gap.
+
+**Proposed edit.** Either `install` also judges rule 4 against the `dispatch_capability`, or the continuation keeps the
+installer's caveats.
+
+## SA-PY-177 — CONTINUATION Am. 1 §9.3: "as the chain carries it" has no carrier across peers
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+
+**The text.** *"`original_author` is the author of the request that began the chain, as the chain carries it."*
+`system/bounds` carries `chain_id` and `chain_depth`, and no author.
+
+**Why it matters.** Within one peer the author can be remembered. On a peer the chain crosses into, the first author
+seen is the previous host, because §3.6b makes the host the author of an advance's onward dispatch.
+
+**What we do meanwhile.** Each peer records the first author it sees per `chain_id` (bounded), and `resume` seeds it
+from the suspended entry.
+
+**Proposed edit.** Say that `original_author` is per peer, or name the carrier (a `bounds` member).
+
+## SA-PY-176 — `-M` Am. 2 §10.3: does the entity's own type's `extends` chain share the 64 with its members
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+
+**The text.** *"A level is one step of resolution or descent: an `extends` link followed, or a `type_ref` followed
+into a nested value."*
+
+**Why it matters.** One count along one path (64 own links plus one nested record is 65, refused) and a separate 64
+per walk answer the same input two ways, and §9.5's MUST is that two validators agree. Every VIOLATION-FIELD row's
+outer type has no `extends`, so no row tells them apart.
+
+**What we do meanwhile.** One count along one path from the entity's own type, as go does.
+
+**Proposed edit.** *"counted along one path from the entity's own type"*, or a row whose own type has a chain.
+
+## SA-PY-175 — `SDK-OPERATIONS` §12: a transport `503` has no class
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch). Found checking the open-only SDK draft.
+
+**The text.** §12.1 lists `503` only as *handler undeclared*. Core §6.12's `503 connection_broken` and `recv_timeout`
+are the codes the open-only draft's S1 says a failed send answers, and S2 says `no_open_connection` is surfaced
+*"distinctly from every failure"*.
+
+**Why it matters.** The failures S1 produces surface as `HandlerUndeclared`, which says the opposite of what happened.
+
+**What we do meanwhile.** `HandlerUndeclared`, status and code preserved.
+
+**Proposed edit.** A §12 class for a transport refusal (`503` with core §6.12's codes).
+
+## SA-PY-174 — the open-only SDK draft's row 4 cannot be driven through §4.1's `execute`
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+
+**The text.** Draft §6 row 4 drives an open-only `execute` with `deliver_to`. `SDK-OPERATIONS` §4.1 is
+`execute(target, operation, params?)`, with no `deliver_to`.
+
+**Why it matters.** At py the clause is reachable only through a handler's own delivery, so the row as worded has no
+SDK input.
+
+**What we do meanwhile.** Row 4 pinned through the handler road.
+
+**Proposed edit.** Add `deliver_to` to §4.1, or re-word the row to a handler-made delivery.
+
+## SA-PY-173 — ROLE §5.5: a caller's chain that denies, against the cascade
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch). Joins go's `-10-b` §3 item 2 (b) and (c).
+
+**The text.** §5.5's skip-and-continue covers per-assignee RL2 failures. `-N` rule 4 makes `re-derive` and `define`'s
+cascade a mint at the caller's request.
+
+**Why it matters.** Wire-visible: `403` up front or `200` with `skipped_grantees`. Neither is in ROLE's text. Also
+unsaid: what a negative or non-integer `metadata.ttl` is (§5.3 calls it *a duration*).
+
+**What we do meanwhile.** go's reading: `re-derive` under a denying chain is `403 capability_denied` up front; `define`
+writes the definition and its cascade skips every assignee, who keeps `T_old`. A `ttl` that is not a uint is ignored.
+
+**Proposed edit.** State both in §5.5, and the `ttl` type in §5.3.
+
+## SA-PY-172 — `-N` rule 2 after rule 4's clamp: `max_delegation_ttl: 0` at an extension mint
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+
+**The text.** Rule 2: a peer never stores a token whose `expires_at` is not after its `created_at`. Rule 4's clamp
+under `max_delegation_ttl: 0` gives `expires_at == created_at`.
+
+**Why it matters.** `register` refuses (`403 capability_expired`); IDENTITY's controller-cap mint and ROLE `assign`
+mint the empty token. Three readings in one peer.
+
+**What we do meanwhile.** As above.
+
+**Proposed edit.** Say whether rule 2 binds after the clamp at a holder's mint, and whether it refuses or omits.
+
+## SA-PY-171 — ROLE §5.6 `delegate` under `-N` rule 4
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch).
+
+**The text.** `delegate` checks the new cap is attenuated from the delegator's role cap. Role-derived caps now carry
+`delegation_caveats` (rule 4).
+
+**Why it matters.** `delegate` never reads those caveats, so it answers `200` and mints a child that chain verification
+refuses at use. Which leaf rule 4 reads here, the caller's presented one or the role cap that is the §5.5 `parent`, is
+unsaid.
+
+**What we do meanwhile.** Neither is read. Not changed this round.
+
+**Proposed edit.** Name the leaf, and refuse at `delegate`.
+
+## SA-PY-170 — COMPUTE road draft Am. 1 §9.2: is `reached_readable` "read by this evaluation" or "bound where the principal may get"
+
+**Status:** open. Routed 2026-12-10 in py's `-10-a` (to go, arch). A one-line confirmation, not a change.
+
+**The text.** §9.2: `admitted(h) = supplied or created_by_evaluation or reached_readable`. Landed §4.2: *"reached
+through a tree path the principal may get"*.
+
+**Why it matters.** Read as any gettable path, it is a search, which `-L` Am. 1 says admission never is. Read as a path
+this evaluation read, a binding at a readable path the evaluation never touched is not admitted.
+
+**What we do meanwhile.** A `kind: "entity"` binding is admitted only if this evaluation read it; a compute-typed
+environment also loads through resolution tier 3. §9.5 says *"all: nothing for §9.2"*, so this may already be the
+reading.
+
+**Proposed edit.** Confirm, or say which.
+
 ## SA-PY-169 — `DOMAIN-LOCAL-FILES`: the landed root-mapping code is not the one any peer answers, and §3.5's read would write
 
-**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go). Found building
-`local/files:get-request`.
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-n-entity-core-go-CONTENT-3-9-AND-TREE-4-19-ARE-FOLDED-CITE-THE-FOLDED-SECTIONS-THE-CONTENT-READINGS-ARE-RULED-AND-THE-SECURITY-BATCH-READINGS-COME-NEXT` G-09n-2 and §2: the landed spelling `root_mapping_not_found` stands, and go and py move (py at all five sites); serving binds nothing, which the read-through draft (now targeting LOCAL-FILES 1.7) says at its next amendment. py already bound nothing.
 
 **The text.** v1.5 Appendix A names `404 root_mapping_not_found`, and the v1.6 draft's §3.5 pseudocode agrees. v1.6
 §3.5 serves a file not yet indexed by calling §4.1's `index_file`, and §4.1's index binds the path.
@@ -51,7 +218,7 @@ binding the path"*.
 
 ## SA-PY-168 — CONTENT v3.9: §4.3's inline threshold is justified by `MIN_CHUNK_SIZE`, which C2 removes
 
-**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch). Found building C2.
+**Status:** **ruled 2026-12-09** — arch `ROUTING-2026-12-09-n-entity-core-go-CONTENT-3-9-AND-TREE-4-19-ARE-FOLDED-CITE-THE-FOLDED-SECTIONS-THE-CONTENT-READINGS-ARE-RULED-AND-THE-SECURITY-BATCH-READINGS-COME-NEXT` §2: `INLINE_THRESHOLD` is its own constant in the folded `EXTENSION-CONTENT` 3.9. py already stated it on its own; nothing moved.
 
 **The text.** C2 §3 removes `MIN_CHUNK_SIZE` from §10.1. §4.3 justifies its 64 KiB inline threshold by it
 (*"alignment with `MIN_CHUNK_SIZE` (§10.1) … the alignment is intentional"*), and the A7 history row says the same. C2's
@@ -65,8 +232,7 @@ changes do not touch §4.3.
 
 ## SA-PY-167 — core `-N`: the draft says two things about a handler grant's caveats, and three mints are unsaid
 
-**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go, formalization). Found
-building `-N`. Items 2 and 4 are go's R-A1 and its controller-cap note, reached independently.
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-q-entity-core-go-THE-SECURITY-BATCH-READINGS-ARE-RULED-A-PEER-S-OWN-ACT-ENDS-AT-THE-ROOT-A-ROAD-SURVIVES-A-RECORD-AND-A-FOREIGN-DELIVER-TO-IS-400` §2, now `-N` Amendment 1 §10: §4 governs and §2 item 6 is amended (1); a handshake under a denying chain carries depth 0 (2, R-A1); `register` with an empty scope under a denying chain carries nothing (3); **the ttl clamp applies to IDENTITY controller caps** (4, A-64-1 (4)), and IDENTITY's *"the same terms"* is amended to mean the terms the caller sets, so a cap within its own bound is reused and never re-clamped. Item 4 moved here, reading *"within its own bound"* as go does: unmarked, unexpired, `expires_at` equal to the clamp at its own `created_at`.
 
 **The text.** §2 item 6: the handler grant *"carries the restrictions in its `delegation_caveats`"*. §4's `register`
 and the Requirement: it *"carries none of its own"* and is bounded through `minted_under`.
@@ -85,8 +251,7 @@ caps are clamped.
 
 ## SA-PY-166 — CONTINUATION §2.4: whose `original_author` a suspension written at `advance` names
 
-**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go, rust). Found writing
-the depth brake's suspended record, which wrote none.
+**Status:** **ruled 2026-12-09, built** — arch `ROUTING-2026-12-09-q-entity-core-go-THE-SECURITY-BATCH-READINGS-ARE-RULED-A-PEER-S-OWN-ACT-ENDS-AT-THE-ROOT-A-ROAD-SURVIVES-A-RECORD-AND-A-FOREIGN-DELIVER-TO-IS-400` §4, now CONTINUATION resume draft Am. 1 §9.3: `original_author` is the author of the request that began the chain, carried with it; every writer of a suspended entry writes every §2.4 member. Arch found py's reading right, **but py's code was not**: "the propagated author" is, from the second hop on, the host (§3.6b makes the host the author of an advance's onward dispatch), so a chain begun by X was suspended under this peer's identity. The test fixture dialed with the peer's own key and could not see it. Fixed (a per-peer record of each chain's first author, seeded again at `resume`). What carries the author across peers is unsaid: a new filing.
 
 **The text.** §2.4: `original_author`, *"who initiated the chain"*, required.
 
@@ -99,7 +264,7 @@ and the installer. Read on disk, rust writes neither `original_author` nor `susp
 
 ## SA-PY-165 — CONTINUATION resume R4: a `deliver_to` that cannot be minted for has two codes in the cohort
 
-**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go). Joins go's R-N4.
+**Status:** **ruled 2026-12-09 against py, built** — arch `ROUTING-2026-12-09-q-entity-core-go-THE-SECURITY-BATCH-READINGS-ARE-RULED-A-PEER-S-OWN-ACT-ENDS-AT-THE-ROOT-A-ROAD-SURVIVES-A-RECORD-AND-A-FOREIGN-DELIVER-TO-IS-400` §4, now CONTINUATION resume draft Am. 1 §9.1: `400 missing_deliver_token`, judged before anything is read, consumed or stored, at `resume` and at `install`. A foreign inbox is a property of the request, not of the caller's capability, so a caller holding `*` passed py's subset test. Moved; an install whose `deliver_to` sat in a foreign leaf's namespace had been answered `200` and stored.
 
 **The text.** Resume DRAFT 1 R4: the `deliver_token` is minted from the resumer's presented capability before the
 delete; *beyond it* is `403 scope_exceeds_authority`.
@@ -115,7 +280,7 @@ the minting host's, not a receiver's.
 
 ## SA-PY-164 — COMPUTE road-and-memo R1: does a closure keep its road through `construct` and `field`
 
-**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go, rust). Found building R1.
+**Status:** **ruled 2026-12-09 in py's reading, and built further** — arch `ROUTING-2026-12-09-q-entity-core-go-THE-SECURITY-BATCH-READINGS-ARE-RULED-A-PEER-S-OWN-ACT-ENDS-AT-THE-ROOT-A-ROAD-SURVIVES-A-RECORD-AND-A-FOREIGN-DELIVER-TO-IS-400` §1, now COMPUTE road draft Am. 1 §9: the road is kept through `construct` and `field`, as through `let` and capture; and (R-C2) every captured binding is restored as bound, values included. CX-17 already held here. **CX-17b did not**: a closure in a record or array that a closure's environment captured came back as its stored encoding. Fixed.
 
 **The text.** R1: *"the evaluator keeps each value's road through `let` and capture"*. `compute/construct` and
 `compute/field` are not named.
@@ -129,7 +294,7 @@ py, which keeps the in-flight value, and with none at go, which strips the road 
 
 ## SA-PY-163 — `-C` Amendment 6 row 64: "the dispatching handler's grant" leaves out the capability it supplied
 
-**Status:** open, routed 2026-12-09 in py's `-09-c` (to arch, cc go). Joins go's R-A4.
+**Status:** **ruled 2026-12-09 in py's wording** — arch `ROUTING-2026-12-09-q-entity-core-go-THE-SECURITY-BATCH-READINGS-ARE-RULED-A-PEER-S-OWN-ACT-ENDS-AT-THE-ROOT-A-ROAD-SURVIVES-A-RECORD-AND-A-FOREIGN-DELIVER-TO-IS-400` §2 A-64-1 (2), now `-C` Amendment 7 §13: *"the capability the dispatching handler supplied, else its grant"*. py already did this; nothing moved.
 
 **The text.** Row 64's proposed §6.2 sentence: a sub-dispatch's checks run under *"the dispatching handler's grant
 (§5.2, state (b))"*. §5.2 (c): *"for which no explicit capability was supplied"*.

@@ -1356,6 +1356,51 @@ async def _handle_create(
     )
 
 
+def _admit_previous(ctx: HandlerContext, h: bytes) -> Entity | None:
+    """The entity ``supersede``'s ``previous_hash`` names, when this request
+    may read it; ``None`` (answered as not held) otherwise.
+
+    Core §6.8, *A hash the request names*: admitted only when
+
+    1. **supplied** — its bytes arrived in this request's ``included``, under
+       the hash this peer computes (never the caller's key); or
+    2. **readable** — bound at a path the request names, and a ``get`` of that
+       path by the principal passes in ``system/tree``'s frame. The one path
+       ``supersede`` names is its resource target; the peer never searches for
+       another path the hash happens to be bound at.
+
+    That the content store holds it admits it for no one. The peer's own act
+    (no capability, the dispatch marked the peer's, core -C Am. 1) is not
+    judged by the rule and reads what it holds.
+    """
+    from entity_core.capability.checking import check_path_permission
+    from entity_core.handlers.context import constraint_keys_declared, peer_own_act
+
+    store = ctx.emit_pathway.content_store
+    if peer_own_act(ctx):
+        return store.get(h)
+    supplied = ctx.resolve_supplied(h)
+    if supplied is not None:
+        return supplied
+    targets = ctx.resource_targets or []
+    if len(targets) != 1 or not isinstance(targets[0], str):
+        return None
+    path = targets[0]
+    # The principal is checked before the binding is read, so a refused path
+    # is refused whether or not anything is bound there.
+    if not check_path_permission(
+        ctx.caller_capability, "get", path, ctx.local_peer_id,
+        handler_pattern="system/tree",
+        granter_peer_id=ctx.caller_capability_granter_peer_id,
+        declared_constraint_keys=constraint_keys_declared(ctx, "system/tree"),
+    ):
+        return None
+    tree = ctx.emit_pathway.entity_tree
+    if tree.get(tree.normalize_uri(path)) != h:
+        return None
+    return store.get(h)
+
+
 async def _handle_supersede(
     ctx: HandlerContext, params: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1366,8 +1411,15 @@ async def _handle_supersede(
     if previous_hash is None:
         return _error(400, "invalid_params", "previous_hash is required")
 
-    prev = ctx.emit_pathway.content_store.get(previous_hash)
+    # `previous_hash` is a hash the caller names: admitted by supplied or
+    # readable, and an inadmissible one answers exactly as one not held (core
+    # §6.8, *A hash the request names*). An admitted entity that is not an
+    # attestation gets the same answer; the caller supplied it or may read it,
+    # so saying so discloses nothing.
+    prev = _admit_previous(ctx, previous_hash)
     if prev is None or prev.type != ATTESTATION_TYPE:
+        # ⚠ `previous_not_found` is UNDEFINED: EXTENSION-ATTESTATION §6.2 names
+        # no code for it. Filed (B-507); kept until the amendment names one.
         return _error(404, "previous_not_found", "previous attestation not found")
 
     properties = data.get("properties")

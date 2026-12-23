@@ -123,6 +123,7 @@ from entity_handlers._chain_proof import (
     effect_at,
     hold_until_bound,
     is_pre_bind,
+    mint_carry_under,
     persist_chain_proof,
     register_reliance_once,
     release_chain_proof,
@@ -605,6 +606,18 @@ async def _handle_install(
                 "invalid_completion_deadline_ms",
                 "completion_deadline_ms must be a positive integer (milliseconds)",
             )
+
+    # CONTINUATION resume draft Am. 1 §9.1 (INSTALL-DELIVER-1): a
+    # `deliver_to` on an inbox this peer does not own has no token this peer
+    # can mint at an advance, so it is `400 missing_deliver_token` here, on
+    # the request's own bytes — before anything is stored, and before
+    # *Bounded by the installer* (step 4c) reads the installer's authority.
+    # It was `403 scope_exceeds_authority` from that bound, or — for a
+    # foreign leaf covering its own namespace (X-12 arm B) — installed, a
+    # continuation that could never deliver.
+    foreign = _deliver_to_is_the_hosts(ctx, params.get("deliver_to"))
+    if foreign is not None:
+        return foreign
 
     # Step 4: admit dispatch_capability and run the §3.1a in-chain check.
     #
@@ -1097,6 +1110,10 @@ def _step6_chain_context(ctx: HandlerContext) -> HandlerContext:
     """
     chain_id = ctx.chain_id or f"chain-{secrets.token_hex(8)}"
     ctx.chain_id = chain_id
+    # CONTINUATION resume draft Am. 1 §9.3: the chain carries who began it.
+    # The first advance this peer sees on a chain records its author; every
+    # later hop — authored by this host (§3.6b) — keeps it.
+    _note_chain_author(ctx, chain_id)
 
     # §5 increment: read the inherited depth BEFORE mutating. Absence roots at
     # 0 (a fresh external trigger); presence means a causal advancement.
@@ -1139,11 +1156,94 @@ def _chain_depth_exceeded(ctx: HandlerContext) -> bool:
     return depth > DEFAULT_MAX_CHAIN_DEPTH
 
 
+#: How many chains' authors a peer remembers (:class:`_ChainAuthors`). A chain
+#: is begun per standing-continuation firing, so the record is bounded; an
+#: evicted chain falls back to the hop's own author.
+CHAIN_AUTHOR_MEMORY = 4096
+
+
+class _ChainAuthors:
+    """Per-peer record of who began each chain this peer advanced on —
+    CONTINUATION resume draft Am. 1 §9.3: *"`original_author` is the author
+    of the request that began the chain, as the chain carries it: never the
+    handler that writes the suspension, and the peer itself only when the
+    peer's own act began the chain."*
+
+    ⛔ **Why a record and not the hop's author.** An advance's onward dispatch
+    is authored by this host (§3.6b, :func:`_advance_authority`), so from the
+    second hop of a chain on, the author a context propagates is this peer.
+    The depth brake fires many hops in, so it named this peer as the chain's
+    author for a chain a caller began (RESUME-AUTHOR-1). ``system/bounds``
+    carries ``chain_id`` and ``chain_depth`` and no author, so the chain
+    carries its author here, keyed on its ``chain_id``. Keyed off
+    ``emit_pathway`` identity, as :class:`_JoinSweepState` is."""
+
+    __slots__ = ("authors",)
+
+    def __init__(self) -> None:
+        from collections import OrderedDict
+
+        self.authors: OrderedDict[str, bytes] = OrderedDict()
+
+    def note(self, chain_id: str, author: bytes) -> None:
+        if chain_id in self.authors:
+            self.authors.move_to_end(chain_id)
+            return
+        self.authors[chain_id] = author
+        while len(self.authors) > CHAIN_AUTHOR_MEMORY:
+            self.authors.popitem(last=False)
+
+    def get(self, chain_id: str) -> bytes | None:
+        return self.authors.get(chain_id)
+
+
+_chain_authors: weakref.WeakKeyDictionary[Any, _ChainAuthors] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _chain_authors_for(ctx: HandlerContext) -> _ChainAuthors | None:
+    emit_pathway = ctx.emit_pathway
+    if emit_pathway is None:
+        return None
+    state = _chain_authors.get(emit_pathway)
+    if state is None:
+        state = _ChainAuthors()
+        _chain_authors[emit_pathway] = state
+    return state
+
+
+def _note_chain_author(
+    ctx: HandlerContext, chain_id: str, author: bytes | None = None,
+) -> None:
+    """Record ``author`` — else this context's (:func:`_hop_author`) — as
+    who began ``chain_id``, unless the chain already names one."""
+    state = _chain_authors_for(ctx)
+    if state is None:
+        return
+    who = author if author is not None else _hop_author(ctx)
+    if who is not None:
+        state.note(chain_id, who)
+
+
 def _chain_author(ctx: HandlerContext) -> bytes | None:
-    """The `system/peer` hash of whoever initiated the chain this context runs
-    on (§2.4 `original_author`): the author it propagates, else the session's
-    identity, else this host's. ``None`` only for a context with none of the
-    three."""
+    """The `system/peer` hash of whoever began the chain this context runs on
+    (§2.4 `original_author`; the resume draft's Am. 1 §9.3): the author the
+    chain carries (:class:`_ChainAuthors`), else this hop's
+    (:func:`_hop_author`). ``None`` only for a context with neither."""
+    state = _chain_authors_for(ctx) if ctx.chain_id else None
+    if state is not None:
+        carried = state.get(ctx.chain_id)
+        if carried is not None:
+            return carried
+    return _hop_author(ctx)
+
+
+def _hop_author(ctx: HandlerContext) -> bytes | None:
+    """The `system/peer` hash of whoever authored this hop: the author it
+    propagates, else the session's identity, else this host's — an advance
+    nobody sent is the peer's own act. ``None`` only for a context with none
+    of the three."""
     if ctx.author_identity_hash is not None:
         return ctx.author_identity_hash
     if ctx.remote_identity_hash is not None:
@@ -3140,10 +3240,28 @@ def _mint_result_deliver_token(
     if grant is None:
         return None
     now = now_ms if now_ms is not None else int(time.time() * 1000)
+    # Core `-N` rule 4 (§6.2 *Mints at a caller's request*, §5.7
+    # `mint_caveats`; `-N` Am. 1 §10.5, §10.7): the token is a child of the
+    # capability the mint is judged under — `window`: the resumer's at a
+    # resume (§3.7), the continuation's `dispatch_capability` at an advance
+    # (§3.6b: *"the caller capability of the advance context"*). A caveat of
+    # its chain that forbids a child mints nothing; otherwise the token
+    # carries the `max_delegation_depth` that remains and lives within the
+    # least `max_delegation_ttl` in force. No window — the peer's own act —
+    # imposes nothing.
+    carry = None
+    if isinstance(window.data, dict) and window.data:
+        carry = mint_carry_under(ctx, window.to_dict(), now)
+        if carry.denied is not None:
+            return None
     end = now + RESULT_DELIVER_TOKEN_LIFETIME_MS
     window_end = _dispatch_window_end(ctx, window)
     if window_end is not None and window_end < end:
         end = window_end
+    if carry is not None:
+        clamped = carry.clamp_expiry(now, end)
+        if clamped is not None:
+            end = clamped
     if end <= now:
         return None
     from entity_core.capability.nonce import draw_nonce
@@ -3153,6 +3271,9 @@ def _mint_result_deliver_token(
         "grants": [grant], "created_at": now, "expires_at": end,
         "nonce": draw_nonce(),
     }
+    caveats = carry.caveats() if carry is not None else None
+    if caveats is not None:
+        data["delegation_caveats"] = caveats
     if ctx.keypair is not None:
         from entity_core.protocol.auth import create_identity_entity
 
@@ -3263,6 +3384,52 @@ def _servicing_delivery(
     }
 
 
+def _deliver_to_is_the_hosts(
+    ctx: HandlerContext, deliver_to_data: Any,
+) -> dict[str, Any] | None:
+    """§3.6a's premise, as a check — ``400 missing_deliver_token``, or ``None``.
+
+    CONTINUATION resume draft Am. 1 §9.1, §9.5: the host mints a result
+    deliver_token *"from its own authority over an inbox it owns"*, so a
+    ``deliver_to`` whose ``uri`` is not in this peer's namespace has no token
+    this peer can produce, and is refused ``400 missing_deliver_token``
+    (``EXTENSION-INBOX`` §2.3) wherever a ``deliver_to`` is taken for a later
+    mint — ``install`` (§3.2) and ``resume`` (§3.7) — **before anything is
+    read, stored or consumed, and before *Bounded by the installer* reads the
+    caller's authority.** No capability makes it mintable: a caller whose
+    authority covers every path still asks for a token the receiver refuses.
+
+    A property of the request, so it is judged on the request's own bytes. A
+    peer-relative ``uri`` is in this peer's namespace (core §1.4); one that
+    names no peer at all is in nobody's, and is refused with it. A
+    ``deliver_to`` with no string ``uri`` is not judged here: its type is the
+    caller's refusal (``invalid_params`` at resume, ``invalid_continuation``
+    at install).
+
+    ⛔ **This was `403 scope_exceeds_authority`** (SA-PY-165), from the
+    *Bounded by the installer* subset test — so a resumer holding ``*``
+    passed it, and only the mint then refused; at a path holding no entry the
+    answer was ``404``; and an install stored a continuation that could never
+    deliver.
+    """
+    from entity_core.capability.checking import extract_peer
+
+    if not isinstance(deliver_to_data, dict):
+        return None
+    uri = deliver_to_data.get("uri")
+    if not isinstance(uri, str) or not uri:
+        return None
+    if extract_peer(uri, ctx.local_peer_id) == ctx.local_peer_id:
+        return None
+    return _error_response(
+        400, "missing_deliver_token",
+        f"deliver_to {uri!r} is not an inbox this peer owns, so no "
+        f"deliver_token this peer can mint authorizes the delivery; only that "
+        f"inbox's owner can (EXTENSION-CONTINUATION §3.6a, the resume draft's "
+        f"Am. 1 §9.1; EXTENSION-INBOX §2.3)",
+    )
+
+
 def _bound_deliver_to_by_installer(
     ctx: HandlerContext, deliver_to_data: Any,
     *,
@@ -3308,6 +3475,27 @@ def _bound_deliver_to_by_installer(
             f"deliver_to {deliver_to_data['uri']!r} names no handler this peer "
             f"serves, so the deliver_token it would mint cannot be bounded "
             f"(§3.6a)",
+        )
+    # ⭐ Core `-N` rule 4, ahead of rule 1 (§6.2 *Mints at a caller's
+    # request*; `-N` Am. 1 §10.5: *"A mint at a caller's request stands as a
+    # child of the caller's presented leaf, whichever handler makes it"*, and
+    # §10.7: rule 4 at a result delivery token minted at a caller's request).
+    # The token is minted because this caller asked, so it is judged as a
+    # delegation from the caller's leaf: `no_delegation`, an exhausted
+    # `max_delegation_depth` or a caveat not understood anywhere on the chain
+    # refuses it `403 capability_denied`. The token always carries one grant,
+    # so the empty-grants exemption (N-e) never applies. What it carries —
+    # the depth that remains, the ttl clamp — is the mint's
+    # (:func:`_mint_result_deliver_token`). ⛔ The bound read rule 1 only, so
+    # a leaf that forbade delegation had this peer mint a caveat-free child
+    # of it on request.
+    carry = mint_carry_under(ctx, None, int(time.time() * 1000))
+    if carry.denied is not None:
+        return _error_response(
+            403, "capability_denied",
+            f"deliver_to {deliver_to_data['uri']!r}: the deliver_token minted "
+            f"for it would stand as a child of the {requester}'s capability, "
+            f"and {carry.denied}",
         )
     bound = mint_within_presented(
         [grant], presented, ctx.local_peer_id,
@@ -3843,7 +4031,9 @@ async def _handle_resume(
     orders it:
     - The suspended path is the ONE effective resource target (§5.2)
     - Judge the request against ``system/continuation/resume-request``,
-      through every type it names: ``400 invalid_params`` (R1)
+      through every type it names: ``400 invalid_params`` (R1); a
+      ``deliver_to`` on another peer's inbox: ``400 missing_deliver_token``
+      (Am. 1 §9.1, §9.5)
     - Read it: absent → 404 ``not_found``; not suspended → 400 ``not_suspended``
     - Reconstruct the suspended request — its target, operation, resource and
       params — under ``params.bounds`` member by member over the peer
@@ -3860,17 +4050,6 @@ async def _handle_resume(
     Returns:
         The resumed dispatch's own response (§3.7 ``return dispatch(…)``).
     """
-    # The resumed dispatch runs on the resumer's capability (below), and
-    # `execute_with_capability` reads an absent one as the HANDLER's grant. A
-    # resume that presents none and is not the peer's own act therefore ran
-    # under this handler's whole-store grant: the confused deputy the
-    # resumer's capability exists to close, one branch over. Refused before
-    # the suspended state is read or consumed (core -C Amendment 1; rust found
-    # its twin, rust `-09-b` §2 item 3).
-    refusal = caller_authority_refusal(ctx, "resume")
-    if refusal is not None:
-        return refusal
-
     # §3.7 step 1: the suspended path, the ONE effective resource target.
     suspended_path, refusal = _suspended_path(ctx, "resume")
     if refusal is not None:
@@ -3886,6 +4065,27 @@ async def _handle_resume(
     malformed = _judge_resume_request(params, ctx)
     if malformed is not None:
         return malformed
+    # Step 2, with the resume draft Am. 1 §9.5's check: a `deliver_to` on an
+    # inbox this host does not own has no token this host can mint (§9.1) —
+    # `400 missing_deliver_token`, a property of the request, judged here:
+    # before the entry is read (a path holding no entry answers it too, never
+    # `404`) and before the resumer's authority is (below, and step 6).
+    foreign = _deliver_to_is_the_hosts(ctx, params.get("deliver_to"))
+    if foreign is not None:
+        return foreign
+
+    # The resumed dispatch runs on the resumer's capability (below), and
+    # `execute_with_capability` reads an absent one as the HANDLER's grant. A
+    # resume that presents none and is not the peer's own act therefore ran
+    # under this handler's whole-store grant: the confused deputy the
+    # resumer's capability exists to close, one branch over. Refused before
+    # the suspended state is read or consumed (core -C Amendment 1; rust found
+    # its twin, rust `-09-b` §2 item 3) — and after the request is judged,
+    # whose answer depends on no authority (Am. 1 §9.1: *"before Bounded by
+    # the installer reads the caller's authority"*).
+    refusal = caller_authority_refusal(ctx, "resume")
+    if refusal is not None:
+        return refusal
 
     # §3.7 step 3: read the suspended entry.
     resolved = _read_suspended(ctx, suspended_path)
@@ -3893,6 +4093,22 @@ async def _handle_resume(
         return resolved
     full_uri, suspended_entity = resolved
     suspended_data = suspended_entity.data
+    # CONTINUATION resume draft Am. 1 §9.2 (R-N3): *"An entry whose data does
+    # not satisfy §2.4's type, a missing `chain_id`, `original_author` or
+    # `suspended_at` included, is `400 not_suspended`"* — judged here, before
+    # anything is built or deleted, so the entry stays bound. `chain_id` is
+    # identity, not a bound (core §3.11): with none, the resumed dispatch
+    # would run on a chain the work never had, and only a `tree:put` writer
+    # can produce such an entry (§1.1). ⛔ Only the type NAME was tested, so an
+    # entry with no `chain_id` was dispatched on no chain at all.
+    not_of_its_type = _suspended_type_violation(suspended_data, ctx)
+    if not_of_its_type is not None:
+        return _error_response(
+            400, "not_suspended",
+            f"the entry at {suspended_path} is not a "
+            f"{CONTINUATION_SUSPENDED_TYPE}: {not_of_its_type} (§2.4; the "
+            f"resume draft's Am. 1 §9.2)",
+        )
 
     # §3.7 step 4: build the EXECUTE from the suspended state.
     target = suspended_data.get("target")
@@ -3927,6 +4143,13 @@ async def _handle_resume(
     # The depth restarts; the chain does not.
     resumed_bounds.chain_depth = 0
     ctx.bounds = resumed_bounds
+    # The chain carries who began it (Am. 1 §9.3), and the resumed dispatch
+    # is that chain: a re-suspension downstream names the same author, not
+    # the resumer.
+    if resumed_bounds.chain_id is not None:
+        _note_chain_author(
+            ctx, resumed_bounds.chain_id, suspended_data.get("original_author"),
+        )
     # Both carriers name the chain, as `_step6_chain_context` seeds them: the
     # child context's `chain_id` is read from here, `bounds.chain_id` by the
     # wire and the marker binders, and they MUST agree.
@@ -4119,6 +4342,22 @@ def _read_suspended(
     return full_uri, suspended
 
 
+def _suspended_type_violation(data: Any, ctx: HandlerContext) -> str | None:
+    """Why a suspended entry's ``data`` is not §2.4's type, or ``None``.
+
+    CONTINUATION resume draft Am. 1 §9.2's step-3 test,
+    ``matches_type(suspended.data, "system/continuation/suspended")``: every
+    required member present with its declared type, through every type it
+    names, by this peer's own ``validate`` descent — the type this peer
+    publishes, and nothing else.
+    """
+    from entity_handlers.type_handler import value_type_violation
+
+    if not isinstance(data, dict):
+        return "its data is not a map"
+    return value_type_violation(data, CONTINUATION_SUSPENDED_TYPE, ctx)
+
+
 def _judge_resume_request(
     params: Any, ctx: HandlerContext,
 ) -> dict[str, Any] | None:
@@ -4178,19 +4417,17 @@ def _mint_resume_delivery(
     host, under a token granted to this host (``host_token``).
 
     When no token can be minted the resume is refused here, with the
-    suspended entry still bound (R1: every refusal precedes the delete):
+    suspended entry still bound (R1; Am. 1 §9.4: *"Every refusal the mint can
+    give precedes the delete"*):
 
-    - ``deliver_to`` names another peer's inbox → **403
-      `scope_exceeds_authority`**. §3.6a mints *"from its own authority over
-      the inbox it owns"*; authority over another peer's inbox is not this
-      host's to grant, so the mint exceeds what it may sign for anyone.
     - the dispatch window has closed → **403 `capability_expired`** (core
       §6.2 *Mints at a caller's request* rule 2: a mint whose `expires_at`
       would not be later than its `created_at` is refused).
     - otherwise → **403 `scope_exceeds_authority`**.
-    """
-    from entity_core.capability.checking import extract_peer
 
+    A ``deliver_to`` on another peer's inbox never reaches here: step 2
+    refused it ``400 missing_deliver_token`` (Am. 1 §9.1).
+    """
     delivery = _servicing_delivery(ctx, deliver_to_data, window, target)
     if delivery is not None:
         return delivery, None, None
@@ -4198,13 +4435,6 @@ def _mint_resume_delivery(
     token = _mint_result_deliver_token(ctx, deliver_to, window)
     if token is not None:
         return None, token, None
-    if extract_peer(deliver_to.uri, ctx.local_peer_id) != ctx.local_peer_id:
-        return None, None, _error_response(
-            403, "scope_exceeds_authority",
-            f"deliver_to {deliver_to.uri!r} is another peer's inbox: this peer "
-            f"mints a result deliver_token only over its own (§3.6a), so the "
-            f"resumed dispatch could carry none (§3.7)",
-        )
     window_end = _dispatch_window_end(ctx, window)
     if window_end is not None and window_end <= int(time.time() * 1000):
         return None, None, _error_response(

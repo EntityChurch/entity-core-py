@@ -30,7 +30,7 @@ from entity_core.protocol.entity import Entity
 from entity_core.protocol.framing import MAX_MESSAGE_SIZE
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.emit import EmitContext
-from entity_core.utils.ecf import Hash
+from entity_core.utils.ecf import HASH_MALFORMED, Hash, hash_form
 
 # v1.3 §3.2 L1 bytes-mode ceiling. Tracks the framing layer's
 # negotiated frame max so the constraint stays consistent if the wire
@@ -503,7 +503,7 @@ def _unchanged_bytes(
     ``blob_hash`` is the bytes' blob at the local default. The bound blob's
     own parameters are tried only when they differ from it, and only when
     this peer holds that blob; a recompute that cannot run answers *changed*
-    (chunk-size proposal C3), so the bind goes ahead.
+    (CONTENT 3.9 §3.3), so the bind goes ahead.
     """
     tree = ctx.emit_pathway.entity_tree
     bound_hash = tree.get(tree.normalize_uri(tree_path))
@@ -586,7 +586,7 @@ async def handle_read(
     root = find_root_mapping(ext.roots, tree_path)
     if root is None:
         return error_response(
-            404, "no_root_mapping", f"no root mapping for path: {tree_path}"
+            404, "root_mapping_not_found", f"no root mapping for path: {tree_path}"
         )
 
     try:
@@ -756,7 +756,7 @@ async def handle_write(
     root = find_root_mapping(ext.roots, tree_path)
     if root is None:
         return error_response(
-            404, "no_root_mapping", f"no root mapping for path: {tree_path}"
+            404, "root_mapping_not_found", f"no root mapping for path: {tree_path}"
         )
     if root.read_only:
         return error_response(
@@ -770,25 +770,31 @@ async def handle_write(
 
     raw_bytes_in = params.get("bytes")
     content_ref = params.get("content")
-    # §4.3: presence, not non-emptiness. A zero-byte write is an empty file,
-    # and its blob is the one with no chunks (CONTENT v3.9 OC4); `len > 0`
-    # refused it as `missing_input` (the v1.2 pseudocode's 3-of-3 bug).
-    has_bytes = isinstance(raw_bytes_in, (bytes, bytearray))
-    has_content = isinstance(content_ref, (bytes, bytearray)) and len(content_ref) > 0
+    # §4.3: presence, not non-emptiness, for BOTH members. A zero value is a
+    # present value (core §1.3), and null is absent: a zero-byte write is an
+    # empty file, whose blob is the one with no chunks (CONTENT 3.9 §3.6), and
+    # an empty `content` is present — then judged, below, as the `system/hash`
+    # it is not. `len > 0` on either member read a present value as absent.
+    has_bytes = raw_bytes_in is not None
+    has_content = content_ref is not None
 
-    # v1.2 §3.2 input-mode invariant: exactly one of bytes / content.
+    # §3.2 presence rule and Appendix A (v1.4): the condition is the code,
+    # never a label inside an `invalid_params` message.
     if has_bytes and has_content:
         return error_response(
-            400,
-            "invalid_params",
-            "exactly one of bytes / content must be set (ambiguous_input)",
+            400, "ambiguous_input", "specify bytes or content, not both",
         )
     if not has_bytes and not has_content:
-        return error_response(
-            400,
-            "invalid_params",
-            "exactly one of bytes / content must be set (missing_input)",
-        )
+        return error_response(400, "missing_input", "specify bytes or content")
+
+    # Present, then judged by its type (§3.2): `params.data` is the handler's
+    # to judge (core §5.2), so a member of the wrong type is `invalid_params`.
+    # A `content` that does not decode as a hash names nothing to be held or
+    # not, so it is never answered `404 content_not_found`.
+    if has_bytes and not isinstance(raw_bytes_in, (bytes, bytearray)):
+        return error_response(400, "invalid_params", "`bytes` is not a byte string")
+    if has_content and hash_form(content_ref) == HASH_MALFORMED:
+        return error_response(400, "invalid_params", "`content` is not a system/hash")
 
     # v1.3 §3.2 L1: bytes-mode is bounded by the negotiated frame
     # max (~16 MiB on TCP). Transport already rejects oversized
@@ -830,7 +836,7 @@ async def handle_write(
             blob_entity.data.get("chunks"), list,
         ):
             return error_response(400, "invalid_params", "`content` does not name a blob")
-        # CONTENT v3.9 R1: a malformed blob is never reassembled — no
+        # CONTENT 3.9 §2.1: a malformed blob is never reassembled — no
         # `sizes`, a size missing or zero, a wrong sum. Refused before
         # anything persists or lands (CT-SIZES).
         defect = blob_defect(blob_entity.data)
@@ -850,7 +856,7 @@ async def handle_write(
                 return error_response(400, "invalid_params", "the blob lists a non-chunk")
             payload = chunk.data.get("payload")
             if not isinstance(payload, (bytes, bytearray)) or len(payload) != size:
-                # R1: every chunk is the length `sizes` names.
+                # §2.1: every chunk is the length `sizes` names.
                 return error_response(
                     400, "invalid_params",
                     "a chunk is not the length the blob's `sizes` names (CONTENT §2.1)",
@@ -955,7 +961,7 @@ async def handle_list(
     root = find_root_mapping(ext.roots, tree_path)
     if root is None:
         return error_response(
-            404, "no_root_mapping", f"no root mapping for path: {tree_path}"
+            404, "root_mapping_not_found", f"no root mapping for path: {tree_path}"
         )
 
     try:
@@ -1055,7 +1061,7 @@ async def handle_delete(
     root = find_root_mapping(ext.roots, tree_path)
     if root is None:
         return error_response(
-            404, "no_root_mapping", f"no root mapping for path: {tree_path}"
+            404, "root_mapping_not_found", f"no root mapping for path: {tree_path}"
         )
     if root.read_only:
         return error_response(

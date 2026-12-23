@@ -281,9 +281,11 @@ class HandlerContext:
     resource_targets: list[str] | None = None
     handler_pattern: str | None = None
     # Core -C Amendment 1: whose act this dispatch is. Default REQUEST, so an
-    # unmarked context with no capability has no authority (fail closed). The
-    # dispatcher carries it into a sub-dispatch; a context built by hand states
-    # it (`tests/unit/test_dispatch_origin.py` gates that).
+    # unmarked context with no capability has no authority (fail closed).
+    # `PEER` marks the ROOT only: the dispatcher marks every sub-dispatch
+    # `REQUEST` (core -C Amendment 7 section 13.1, the peer's own act ends at
+    # the root). A context built by hand states it
+    # (`tests/unit/test_dispatch_origin.py` gates that).
     origin: DispatchOrigin = DispatchOrigin.REQUEST
     # ⚠ **Four fields stood here and are GONE** (revisions 12/13):
     # `case_b_kind` and `case_b_root_grantee` (S-7 case (b) — whether a
@@ -318,11 +320,13 @@ class HandlerContext:
     # reactive → own `dispatch_capability`, delivery-reachability the gate;
     # administrative → the caller must hold `advance` on the path.
     reactive_trigger: bool = False
-    #: post-0.8.4 -I I1 (`PROPOSAL-POST-0.8.4-I` DRAFT 1; §6.8 *Context
-    #: propagation*): **a dispatch that may not begin a session.** While set,
+    #: The SDK open-only mode (arch's open-only SDK draft S1, to fold as
+    #: `SDK-OPERATIONS` §4.1.4; it was core `-I` until 0.8.4.15 removed it):
+    #: **a dispatch that may not begin a session.** While set,
     #: an outbound dispatch made under this context is carried by a session
     #: already established with its target, in either direction, or it fails
-    #: ``503 no_open_connection``; it never dials. Set where a dispatch starts
+    #: ``503 no_open_connection`` (S2, `SDK-OPERATIONS` §12.6); it never
+    #: dials. Set where a dispatch starts
     #: on this peer (:meth:`marked_open_connection_only`), or added to one
     #: sub-request (``execute(..., open_connection_only=True)``).
     #:
@@ -498,7 +502,7 @@ class HandlerContext:
                 engine bundling an `include_payload` entity. When None, the
                 dispatcher propagates this context's own `included` so a
                 downstream continuation still resolves bundled hash-refs.
-            open_connection_only: post-0.8.4 -I I1 — add the mark to this one
+            open_connection_only: SDK open-only S1 — add the mark to this one
                 sub-request. ``False`` does not clear a mark this context
                 already carries; nothing can.
 
@@ -618,7 +622,7 @@ class HandlerContext:
         )
 
     def _open_connection_only_kwarg(self, add: bool) -> dict[str, bool]:
-        """post-0.8.4 -I I1: the mark this context passes to the dispatcher.
+        """SDK open-only S1: the mark this context passes to the dispatcher.
 
         This context's mark ORed with the one a handler adds; never cleared.
         Passed only when set, so a dispatcher that predates it (test doubles
@@ -629,13 +633,13 @@ class HandlerContext:
         ) else {}
 
     def marked_open_connection_only(self) -> HandlerContext:
-        """This context, marked ``open_connection_only`` (core -I I1).
+        """This context, marked ``open_connection_only`` (SDK open-only S1).
 
         The entry point for whoever starts a dispatch on this peer — a host's
         timer-driven pass. Every dispatch made through the returned context,
         and every sub-dispatch those cause here, is carried by a session
-        already open to its target or fails ``503 no_open_connection``.
-        Marking only ever narrows: there is no inverse.
+        already open to its target or fails ``503 no_open_connection``
+        (`SDK-OPERATIONS` §12.6). Marking only ever narrows: there is no inverse.
         """
         from dataclasses import replace
 
@@ -796,7 +800,8 @@ class HandlerContext:
             # Only when set: a dispatcher that predates it (test doubles
             # included) is called exactly as before.
             **({"presenting": presenting} if presenting is not None else {}),
-            # post-0.8.4 -I I1: a delivery this handler makes is its sub-request.
+            # SDK open-only S1: *"so does the delivery of the call's own
+            # result to its `deliver_to`"* (draft §6 row SDK-OPEN-ONLY-4).
             **self._open_connection_only_kwarg(False),
         )
 

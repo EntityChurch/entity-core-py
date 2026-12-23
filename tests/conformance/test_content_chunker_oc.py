@@ -1,8 +1,7 @@
 """The chunker check set, OC-1…OC-8, driven through py's PRODUCER.
 
-`PROPOSAL-ONE-CHUNKER-FOR-ALL-CONTENT-SO-THE-SAME-BYTES-ARE-ONE-BLOB-WHOEVER-
-WROTE-THEM` DRAFT 1 + Amendment 1 §4, shipped as one cutover with
-`PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` R1 (CONTENT v3.9). The pins are
+`EXTENSION-CONTENT` 3.9 §1.3 (one producer, FastCDC at 1 MiB), §2.1 (`sizes`)
+and §3.6.5 (the conformance surfaces), folded as one cutover. The pins are
 go's case table (`cmd/internal/validate/content_chunker_oc.go`, relayed in go
 `ROUTING-2026-12-09-g` §2.1), copied here as literals: **the fold waits on two
 code bases that share no chunker source agreeing on OC-6 and OC-7 byte offset
@@ -318,7 +317,7 @@ def test_oc_8_the_same_bytes_are_one_blob_through_every_road_of_one_peer(env, pr
     assert _blob_of(env, r)[0] == h1
     again = asyncio.run(_exec(env, "read", target=landed))
     assert _blob_of(env, again)[0] == h1
-    # Each chunk the blob names is the length `sizes` says (R1).
+    # Each chunk the blob names is the length `sizes` says (§2.1).
     store = env.pathway.content_store
     assert [len(store.get(c).data["payload"]) for c in blob["chunks"]] == blob["sizes"]
 
@@ -378,7 +377,7 @@ def _fetch_chunks(env, path: str, blob_hash: bytes, blob: dict) -> dict[bytes, d
 def test_oc_8_get_request_serves_each_chunk_at_its_size_and_they_reassemble(env, produced, inputs):
     """go `content_chunker_oc.go` row OC-8, its get-request half: the chunks of
     the blob the write road made, fetched through `local/files:get-request` at
-    that path, are each the length `sizes` names (R1) and reassemble to the
+    that path, are each the length `sizes` names (§2.1) and reassemble to the
     input; carried in a content-mode write, they land the same bytes."""
     data = inputs["OC-8"]
     h1, blob = produced["OC-8"]

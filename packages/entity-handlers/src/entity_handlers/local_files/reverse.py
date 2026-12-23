@@ -309,7 +309,7 @@ def _reverse_write(
         # next subscription event after the blob lands will refire.
         return
     if blob_defect(blob_entity.data) is not None:
-        # CONTENT v3.9 R1: a malformed blob is never reassembled onto disk.
+        # CONTENT 3.9 §2.1: a malformed blob is never reassembled onto disk.
         return
     if not all(store.get(c) is not None for c in blob_entity.data.get("chunks") or []):
         # A chunk the writer could not have placed admits nothing, even
@@ -317,10 +317,11 @@ def _reverse_write(
         return
     # Loop-prevention §5.3: if the on-disk content would hash to the
     # same blob (chunked at the incoming blob's OWN `chunking` and
-    # `chunk_size`, §5.5 and chunk-size proposal C4), the write is a no-op.
+    # `chunk_size`, LOCAL-FILES 1.6 §5.5), the write is a no-op.
     # Equal chunk hashes are equal bytes, so *equal* certifies itself.
     #
-    # ⛔ C3: both values are the sender's claim, and a recompute that cannot
+    # ⛔ LOCAL-FILES 1.6 §5.3 and CONTENT 3.9 §3.3: both values are the
+    # sender's claim, and a recompute that cannot
     # chunk at them answers *differs* — the write goes ahead. This caught
     # OSError alone, so a `chunk_size: 0` blob raised ValueError out of
     # `build_fastcdc`, the listener logged it, and the person's file never
@@ -371,7 +372,7 @@ def _reverse_write(
                             chunking=incoming_chunking,
                         )
                     except (ValueError, TypeError):
-                        # C3: cannot chunk at the claim → *differs*. Not
+                        # §5.3: cannot chunk at the claim → *differs*. Not
                         # cached: the cache holds a hash at the local
                         # default parameters only by coincidence.
                         current = None

@@ -298,7 +298,8 @@ class RemoteConnectionPool:
     def open_connection(self, peer_id: str) -> RemoteEndpoint | None:
         """The pooled connection to ``peer_id`` if it is open; never dials.
 
-        post-0.8.4 -I and NETWORK §10.4: a dispatch marked
+        SDK open-only S1 (*"carried by a session the kernel already holds
+        with the target, opened by either end"*): a dispatch marked
         ``open_connection_only`` is carried by a session already established,
         and does not await an establishment another dispatch started (§10.3
         obligation 5) — so an in-flight dial in ``_dials`` is not consulted. A

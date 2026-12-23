@@ -131,7 +131,7 @@ def peer():
     )
 
 
-async def _dispatch(peer, handler, operation, data, resource_targets=None):
+async def _dispatch(peer, handler, operation, data, resource_targets=None, included=None):
     return await peer._dispatch_local_execute(
         handler, operation, {"data": data},
         {"grants": [{
@@ -139,7 +139,7 @@ async def _dispatch(peer, handler, operation, data, resource_targets=None):
             "operations": {"include": ["*"]},
             "resources": {"include": ["/*/*"]},
         }]},
-        None, None, resource_targets=resource_targets,
+        None, None, resource_targets=resource_targets, included=included,
     )
 
 
@@ -570,12 +570,14 @@ class TestTheOrderIsNotStated:
             "attested": b"\x00" + b"\x02" * 32,
             "properties": {"kind": "assertion"},
         })
-        peer.content_store.put(prior)
-
+        # Supplied, so it is admitted with no resource to read it at (core
+        # §6.8). Held in the store alone it admits for no caller, and the
+        # answer would be the not-held one before `create` is reached.
+        h = prior.compute_hash()
         result = await _dispatch(peer, "system/attestation", "supersede", {
-            "previous_hash": prior.compute_hash(),
+            "previous_hash": h,
             "properties": {"kind": "assertion"},
-        })
+        }, included={h: {"type": prior.type, "data": prior.data, "content_hash": h}})
         assert _code(result) == "path_required", (
             f"supersede reached neither the check nor a resource: "
             f"{result.status} {result.result}"

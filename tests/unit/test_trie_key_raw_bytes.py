@@ -1,11 +1,12 @@
 """A trie key is routed, stored and compared by its own bytes (TK-1..TK-4).
 
-arch `PROPOSAL-A-TRIE-KEY-IS-ROUTED-BY-ITS-OWN-BYTES-AND-NO-PEER-NORMALIZES-IT`
-DRAFT 1, K1: the routing input is ``UTF-8-bytes(relative_key)``, the key exactly
-as bound. py applied NFC (``canonical_normalize``), go and rust apply nothing,
-so a key holding a decomposed character gave py a different root.
+`EXTENSION-TREE` 4.19 §3.1 (also §3.4.2, §3.7.1, §12.1): the routing input is
+``UTF-8-bytes(relative_key)``, the key exactly as bound, and a bucket is sorted
+bytewise over the key as bound. py applied NFC (``canonical_normalize``), go
+and rust apply nothing, so a key holding a decomposed character gave py a
+different root.
 
-The expected roots here are built from the proposal's formula directly, a
+The expected roots here are built from §3.1's formula directly, a
 node at the position ``SHA-256(UTF-8-bytes(key))`` selects, never from
 ``hash_bytes_of``, so a regression in the routing helper cannot pass them.
 """

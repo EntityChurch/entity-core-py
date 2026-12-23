@@ -127,8 +127,8 @@ class StatCache:
         ⛔ **Only under the parameters it was computed at.** The entry held a
         bare hash, so a FastCDC hash cached by a local `write` was compared
         against an incoming fixed-size blob of the same bytes, read as
-        *differs*, and the file was rewritten (go's CS-6 row, chunk-size
-        proposal C4). Under other parameters this is a miss, and the caller
+        *differs*, and the file was rewritten (go's CS-6 row; LOCAL-FILES 1.6
+        §5.5). Under other parameters this is a miss, and the caller
         rechunks at the blob's own.
 
         Implements the Git racy-clean rule: all stat fields must match

@@ -131,15 +131,15 @@ def _deputy(peer, *, caller: dict[str, Any], grant: dict[str, Any]) -> HandlerCo
 
 
 def _peers_own(peer, *, grant: dict[str, Any]) -> HandlerContext:
-    """A handler running as the peer's own act: no capability, marked PEER."""
+    """A handler running as the peer's own act — what a peer-root dispatch
+    reached: no capability, marked PEER. Its sub-dispatches are not the
+    peer's own (core -C Amendment 7 section 13.1)."""
     return HandlerContext(
         local_peer_id=peer.peer_id, remote_peer_id=peer.peer_id,
         handler_grant=grant, caller_capability={},
         origin=DispatchOrigin.PEER, emit_pathway=peer.emit_pathway,
         keypair=peer.keypair,
-        _execute_dispatcher=peer._make_execute_dispatcher(
-            {}, None, None, seed_origin=DispatchOrigin.PEER,
-        ),
+        _execute_dispatcher=peer._make_execute_dispatcher({}, None, None),
     )
 
 
@@ -321,16 +321,26 @@ class TestTheChildContext:
         assert EmitContext.from_handler_context(ctx, "put").caller_capability is None
 
     @pytest.mark.asyncio
-    async def test_the_peers_own_act_stays_the_peers_own_down_the_chain(self, peer):
+    async def test_beneath_the_peers_own_act_each_child_is_handed_its_parents_grant(
+        self, peer,
+    ):
+        """Core ``-C`` Amendment 7, section 13.1: *"The peer's own act is the
+        dispatch the peer makes. Every sub-dispatch beneath it is made by a
+        handler, and runs under §5.2 state (b)"*. Until 2026-12-10 the peer's
+        own act was carried down the chain and both contexts here presented
+        nothing (``test_c_am7_row64_the_peers_own_act_ends_at_the_root.py``
+        holds the arm)."""
         grant = _token(peer, _entry("app/spy/*", "*", "*"))
         result = await _peers_own(peer, grant=grant).execute(
             f"entity://{peer.peer_id}/app/spy/outer", "nest", {},
         )
         assert result.status == 200, result
         assert len(SPIED) == 2
+        child, grandchild = SPIED
+        assert child.caller_capability == grant
+        assert grandchild.caller_capability == child.handler_grant
         for ctx in SPIED:
-            assert ctx.caller_capability == {}
-            assert ctx.peer_own_act()
+            assert not ctx.peer_own_act()
 
 
 # ---------------------------------------------------------------------------
@@ -341,12 +351,16 @@ class TestTheChildContext:
 class TestRow63:
     @pytest.mark.asyncio
     async def test_the_peers_own_revoke_passes_the_path_check(self, peer):
-        """The handler acting as the peer's own act holds `revoke` at the
-        handler scope and nothing over the marker: §6.8 row 3, *"no check"*."""
+        """The peer's own ``revoke``, made directly: §6.8 row 3, *"no
+        check"*. Core ``-C`` Amendment 7 section 13.3 names this row 64 arm
+        (c)'s control: only the dispatch the peer makes is its own act. Until
+        2026-12-10 this row made the revoke as a sub-dispatch beneath a
+        handler running as the peer's own act, which is now arm (c)'s
+        ``403``."""
         token = b"\x00" + b"\x63" * 32
-        grant = _token(peer, _entry(CAPABILITY_HANDLER_PATTERN, "revoke", "app/only/*"))
-        result = await _peers_own(peer, grant=grant).execute(
-            _cap_uri(peer), "revoke", {"data": {"token": token}},
+        result = await peer._dispatch_local_execute(
+            _cap_uri(peer), "revoke", {"data": {"token": token}}, {}, None, None,
+            origin=DispatchOrigin.PEER,
         )
         assert result.status == 200, result
         assert _bound(peer, f"system/capability/revocations/{token.hex()}") is not None

@@ -50,6 +50,19 @@ _ONE_OF_KIND = "system/type/constraint/one-of"
 _NOT_ONE_OF_KIND = "system/type/constraint/not-one-of"
 _TYPE_PATTERN_KIND = "system/type/constraint/type-pattern"
 
+#: The levels `system/type:validate` descends, exactly: NATIVE-TYPE-SYSTEM
+#: §15.3's *"RECOMMENDED maximum of 64 levels"*, which core `-M` Amendment 2
+#: §10.3 makes a MUST for `validate` (provisional: *"Build 64"*). *"A level is
+#: one step of resolution or descent: an `extends` link followed, or a
+#: `type_ref` followed into a nested value."* One number for every walk
+#: `validate` runs — this one and `type_handler`'s.
+MAX_VALIDATE_LEVELS = 64
+
+
+def _at_extends(reason: str) -> dict[str, Any]:
+    """A narrowing walk's failure located at `extends` (`-M` Am. 2 §10.2)."""
+    return {"field": "extends", "kind": "structural", "reason": reason}
+
 
 # ---------------------------------------------------------------------------
 # Public entry point
@@ -81,6 +94,23 @@ def verify_narrowing(
     # set must be narrowed, not just the direct parent's, because
     # §6.3 says constraint sets only grow through `extends` and the
     # child can't remove a constraint introduced by *any* ancestor.
+    #
+    # ⭐ **A parent the walk cannot resolve, a chain that cycles, or one longer
+    # than `validate`'s levels is a `structural` violation naming `extends`**
+    # (core `-M` Am. 2 §10.2, R-M3): *"the failure is located at the top-level
+    # member `extends`. (f)'s `fields` is for a narrowing violation, which
+    # needs a parent that resolves."* Each link followed is a level, the
+    # subject's own first (§10.3), and past :data:`MAX_VALIDATE_LEVELS` the
+    # chain is not satisfied.
+    #
+    # ⛔ **Both returned NOTHING**, on the reading that `validate`'s
+    # effective-fields walk reports them. It does not: that walk runs over the
+    # validated ENTITY's type — ``system/type`` — and never over the subject's
+    # own `extends`, so a definition whose parent the peer does not hold was
+    # `valid: true` (VIOLATION-FIELD-5).
+    #
+    # The walk is a loop with a seen-set and a bound, never recursion: a stored
+    # cycle ended go's peer here (go `-10-b` §5 item 1).
     visited: set[str] = set()
     name = child_def.get("name")
     if isinstance(name, str):
@@ -89,16 +119,26 @@ def verify_narrowing(
     child_fields = _safe_fields(child_def)
 
     cursor_name = parent_name
+    levels = 0
     while cursor_name:
+        levels += 1
+        if levels > MAX_VALIDATE_LEVELS:
+            out.append(_at_extends(
+                f"the extends chain needs more than {MAX_VALIDATE_LEVELS} levels "
+                f"(NATIVE-TYPE-SYSTEM §15.3, core -M Am. 2 §10.3)"
+            ))
+            return out
         if cursor_name in visited:
-            # Cycle — surfaced separately by effective-fields walk; emit
-            # nothing here so we don't double-report.
+            out.append(_at_extends(
+                f"the extends chain cycles at {cursor_name} (NATIVE-TYPE-SYSTEM §6.2)"
+            ))
             return out
         visited.add(cursor_name)
         parent = resolve_type(cursor_name)
         if parent is None:
-            # Parent not resolvable — surfaced separately by
-            # effective-fields walk; don't double-report.
+            out.append(_at_extends(
+                f"extends parent not resolvable: system/type/{cursor_name}"
+            ))
             return out
 
         parent_fields = _safe_fields(parent)

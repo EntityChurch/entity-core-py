@@ -25,8 +25,9 @@ the top; the shared predicate's rows live in
 .. rubric:: Mutation-verified (2026-11-23), each fix reverted alone
 
 - dispatcher refusal off → ``TestTheDispatcher::…refused_before_the_handler``;
-  child seed origin forced REQUEST → ``…stays_its_own``; re-root inherits the
-  seed → ``…re_rooted…is_a_callers``.
+  (the child seed origin is REQUEST by construction since core -C Am. 7
+  section 13.1; ``…beneath_the_peers_own_act_is_not_its_own`` holds it); a
+  re-rooted sub-dispatch → ``…re_rooted…is_a_callers``.
 - ``at_a_callers_request`` back to absence → 19 rows across five files.
 - subscription own-act / entry refusal → ``TestSubscription`` (+ the gate).
 - revision ``_scoped`` back to ``_presents_capability`` → ``TestRevisionReaders``.
@@ -176,7 +177,7 @@ class TestThePredicate:
 
 
 # ---------------------------------------------------------------------------
-# The dispatcher: refused before the handler; the origin propagates
+# The dispatcher: refused before the handler; the origin is the root's alone
 # ---------------------------------------------------------------------------
 
 PROBE = "probe/origin"
@@ -220,12 +221,13 @@ def rig():
     return peer, probe
 
 
-def _dispatch(peer, uri: str, op: str, *, origin: DispatchOrigin | None, principal=None):
+def _dispatch(peer, uri: str, op: str, *, origin: DispatchOrigin | None, principal=None,
+              authority: Any = OPEN):
     kwargs: dict[str, Any] = {"propagated_caller_capability": {} if principal is None else principal}
     if origin is not None:
         kwargs["origin"] = origin
     return _run(peer._dispatch_local_execute(
-        uri, op, {}, OPEN, None, None, ["app/x"], **kwargs,
+        uri, op, {}, authority, None, None, ["app/x"], **kwargs,
     ))
 
 
@@ -234,11 +236,26 @@ class TestTheDispatcher:
     def test_no_principal_not_the_peers_own_is_refused_before_the_handler(
         self, rig, origin,
     ) -> None:
+        """§5.2 state (c): no authority supplied, none propagated, not the
+        peer's own act → ``403``, before the handler."""
         peer, probe = rig
-        r = _dispatch(peer, PROBE, "poke", origin=origin)
+        r = _dispatch(peer, PROBE, "poke", origin=origin, authority={})
         assert r.status == 403, r
         assert r.code == "capability_denied"
         assert probe.seen == [], "the handler ran"
+
+    @pytest.mark.parametrize("origin", [None, REQUEST])
+    def test_a_grant_is_the_authority_with_no_principal_propagated(
+        self, rig, origin,
+    ) -> None:
+        """§5.2 state (b): the dispatching handler's grant is the authority,
+        whatever propagated. Core ``-C`` Am. 7 section 13.1: this is every
+        sub-dispatch beneath a peer-root dispatch, where the initiator
+        propagates as nothing."""
+        peer, probe = rig
+        r = _dispatch(peer, PROBE, "poke", origin=origin)
+        assert r.status == 200, r
+        assert probe.seen == [(REQUEST, OPEN)]
 
     def test_no_principal_on_the_peers_own_act_runs(self, rig) -> None:
         peer, probe = rig
@@ -246,10 +263,14 @@ class TestTheDispatcher:
         assert r.status == 200, r
         assert probe.seen == [(PEER, {})]
 
-    def test_a_sub_dispatch_completing_the_peers_own_act_stays_its_own(self, rig) -> None:
+    def test_a_sub_dispatch_beneath_the_peers_own_act_is_not_its_own(self, rig) -> None:
+        """Core ``-C`` Am. 7 section 13.1: *"The peer's own act is the
+        dispatch the peer makes. Every sub-dispatch beneath it is made by a
+        handler, and runs under §5.2 state (b)"* — here, the capability the
+        relay supplied."""
         peer, probe = rig
         assert _dispatch(peer, RELAY, "relay", origin=PEER).status == 200
-        assert probe.seen == [(PEER, {})]
+        assert probe.seen == [(REQUEST, OPEN)]
 
     def test_a_sub_dispatch_re_rooted_at_a_presented_capability_is_a_callers(self, rig) -> None:
         peer, probe = rig

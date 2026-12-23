@@ -58,6 +58,30 @@ class TestTheContextCarriesTheMark:
         asyncio.run(run())
         assert rec.marks == [True, True]
 
+    @pytest.mark.parametrize("marked", [True, False])
+    def test_a_result_delivery_to_deliver_to_inherits_it(self, marked):
+        """arch's open-only SDK draft §6 row SDK-OPEN-ONLY-4, at py's one road.
+
+        S1: *"Every sub-dispatch inherits it, at any depth, and so does the
+        delivery of the call's own result to its `deliver_to`."* py's SDK
+        `execute` takes no `deliver_to`, so the kernel delivers a result only
+        where a handler calls :meth:`HandlerContext.deliver_async`. Under a
+        marked context that delivery carries the mark; unmarked, it carries
+        none.
+        """
+        from entity_core.protocol.delivery import DeliverySpec
+
+        rec = _Recorder()
+        ctx = _ctx(rec, marked=marked)
+        asyncio.run(ctx.deliver_async(
+            "r-1", 200, None,
+            deliver_to=DeliverySpec(uri=f"entity://{KP.peer_id}/system/inbox/r"),
+        ))
+        assert rec.marks == [marked], (
+            "the delivery of the call's own result to its deliver_to did not "
+            "inherit the open-only mark (arch's open-only SDK draft, S1)"
+        )
+
     def test_nothing_a_handler_passes_clears_it(self):
         rec = _Recorder()
         ctx = _ctx(rec, marked=True)

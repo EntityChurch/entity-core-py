@@ -50,6 +50,12 @@ CARRIED_TYPE = "system/inbox/carried"
 #: EXTENSION-RELAY §3.1.1's terminal-hop form: the inner envelope, rooted at a
 #: `system/inbox/carried`, deposited as the receive's content.
 ENVELOPE_TYPE = "system/envelope"
+#: What `receive` answers with. EXTENSION-INBOX §3.1 declares `receive` with
+#: an `input_type` and no `output_type`, and §3.2 answers `{status: 200}`, so
+#: there is no `-result` type to answer: the map rides untyped, as
+#: CONTINUATION's `advance` does. This was `system/inbox/receive-result`,
+#: which no spec defines.
+RECEIVE_ANSWER_TYPE = "primitive/any"
 
 
 async def _advance_continuation_if_present(
@@ -181,7 +187,7 @@ async def inbox_handler(
     # never filed as content. Judged on the params ENTITY's type, which the
     # `data` extraction below discards.
     if (
-        operation in ("receive", "deliver")
+        operation == "receive"
         and isinstance(params, dict)
         and params.get("type") in (CARRIED_TYPE, ENVELOPE_TYPE)
     ):
@@ -196,10 +202,9 @@ async def inbox_handler(
     # type carries its meaning (§3.1), so it is never re-wrapped.
     message_type = params.get("type") if isinstance(params, dict) else None
 
+    # §3.1 / §7.2: `receive` is the one operation. `deliver`, its pre-v7.8
+    # name, is not an alias: no spec defines it.
     if operation == "receive":
-        return await _handle_receive(path, params_data, ctx, message_type)
-    # Legacy support: allow "deliver" as alias for "receive"
-    elif operation == "deliver":
         return await _handle_receive(path, params_data, ctx, message_type)
     else:
         return {
@@ -319,7 +324,7 @@ async def _handle_receive(
             return {
                 "status": 200,
                 "result": {
-                    "type": "system/inbox/receive-result",
+                    "type": RECEIVE_ANSWER_TYPE,
                     "data": {
                         "stored_at": storage_path,
                         "hash": content_hash,
@@ -337,7 +342,7 @@ async def _handle_receive(
     return {
         "status": 200,
         "result": {
-            "type": "system/inbox/receive-result",
+            "type": RECEIVE_ANSWER_TYPE,
             "data": {
                 "stored_at": storage_path,
                 "hash": content_hash,
@@ -432,7 +437,7 @@ async def _handle_notification(
     return {
         "status": 200,
         "result": {
-            "type": "system/inbox/receive-result",
+            "type": RECEIVE_ANSWER_TYPE,
             "data": response_data,
         },
     }

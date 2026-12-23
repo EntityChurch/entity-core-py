@@ -47,17 +47,73 @@ one and never dials*; 0.8.4.13 folded **`-J`** (*an entity-native handler runs t
 **`-K`** (*a caveat binds delegation from its carrier, the chain step runs its passes in one order*), `-C` Amendment 4
 and `-38-B` Amendment 1, with `EXTENSION-COMPUTE` 3.41 (*code that arrives as data runs with no authority*, *the
 content-store allowance is `true`*); 0.8.4.14 folded **`-L`** (*the code names what the peer cannot do*); 0.8.4.15 removed `-I` from the core (*when a
-host dials is the host's*), and this peer keeps that mode as its own (below). This peer built each before its fold. Also built, ahead of their fold: core **`-M`** DRAFT 1 with Amendment 1 (*what a reader
-verifies with travels to it, and two results are named*), core **`-N`** DRAFT 1 (*a mint at a caller's request passes
-on no more than the capability could*), `-C` Amendment 5 rows 59 and 60 and Amendment 6 rows 63 and 64, the `EXTENSION-COMPUTE` draft *a closure's
-authority follows its road, never its bytes, and a memo never crosses an authority*, the `EXTENSION-CONTINUATION` draft
-*a resume is judged before it consumes, keeps its chain and mints its delivery token*, **`EXTENSION-CONTENT` v3.9** (the
+host dials is the host's*), and this peer keeps that mode as its own (below). This peer built each before its fold. Also built, ahead of their fold: core **`-M`** DRAFT 1 with Amendments 1 and 2 (*what a reader
+verifies with travels to it, and two results are named*), core **`-N`** DRAFT 1 with Amendment 1 (*a mint at a caller's request passes
+on no more than the capability could*), `-C` Amendment 5 rows 59 and 60, Amendment 6 row 63 and Amendment 7 row 64, the `EXTENSION-COMPUTE` draft *a closure's
+authority follows its road, never its bytes, and a memo never crosses an authority* with its Amendment 1, the `EXTENSION-CONTINUATION` draft
+*a resume is judged before it consumes, keeps its chain and mints its delivery token* with its Amendment 1, **`EXTENSION-CONTENT` v3.9** (the
 drafts *the blob carries its chunk sizes* DRAFT 2, *one chunker for all content* DRAFT 1 with Amendment 1, and *a chunk
 size is the sender's claim*), the `EXTENSION-TREE` draft *a trie key is routed by its own bytes*, `local/files:get-request`
 from the `DOMAIN-LOCAL-FILES` v1.6 draft, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree
 read. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
+
+- **Security: only the dispatch the peer itself makes is the peer's own act.** A handler the peer started (a timer, a
+  hook, startup work) is checked on every sub-dispatch under the capability it supplies, else its own grant; it ran
+  with no check. A handler whose grant does not cover what it touches now gets `403 capability_denied`: widen that
+  handler's grant. A dispatch the peer makes as its own act, presenting no capability, is no longer refused `403`.
+- **A handler registered under a capability that has since been revoked answers `403 permission_denied`.** The `*`
+  storage handler served it instead and answered `501 unsupported_operation`, so the revocation was never read.
+- **An entity-native handler whose recorded body is not an expression this peer evaluates, or names an entity it does
+  not hold, answers `501 unsupported_operation`.** It answered `400 invalid_expression` and `404 not_found`. `eval`
+  keeps `400`.
+- **A dispatch to a path with no handler answers `404 handler_not_found` on every road**; under a deliverer's ceiling
+  it answered `403 capability_denied`.
+- **`local/files` answers a path under no root mapping `404 root_mapping_not_found`** at every operation, as
+  `DOMAIN-LOCAL-FILES` Appendix A spells it; it answered `no_root_mapping`.
+- **`local/files:write` answers `400 ambiguous_input` when both `bytes` and `content` are present and
+  `400 missing_input` when neither is**; both were `400 invalid_params`. Presence means not null, so an empty `content`
+  is present (`{bytes, content: b""}` wrote the file). A present member of the wrong type is `400 invalid_params`.
+- **Security: `system/attestation:supersede` admits `previous_hash` only if the request carries it in `included`, or
+  it is bound at the request's resource and the caller may `get` it there**; otherwise it answers exactly as for an
+  attestation not held, so `supersede` no longer reveals which attestations this peer holds. Carry the attestation you
+  supersede if you cannot read it at the resource.
+- **`system/inbox:receive` answers an untyped map (`primitive/any`)** with the same members; it named
+  `system/inbox/receive-result`, which no specification defines. The pre-v7.8 operation name `deliver` is no longer
+  accepted (`501 unsupported_operation`): use `receive`.
+- **`entity_sdk.connect` takes exactly one of `expected_peer_id` or `accept_identity`**, and raises `ValueError`
+  before dialing when given neither or both. A dial by address alone is a discovery dial, and one is never made
+  implicitly (core §4.7, `SDK-OPERATIONS` §7.1 step 3). Pass the peer you mean to reach, or a predicate that decides
+  on the identity the address answered with. **The CLI takes `--peer-id`** on every command that dials; without it the
+  dial is a discovery dial, accepted on first use, and the accepted `peer_id` is printed to stderr.
+- **`system/continuation:install` and `resume` refuse a `deliver_to` naming another peer's inbox with
+  `400 missing_deliver_token`**, judged before anything is read, stored or consumed, and before the caller's authority
+  is checked. It was `403 scope_exceeds_authority`, and an install whose `deliver_to` sat in a foreign capability's own
+  namespace was answered `200` and stored. To have a result reach another peer, deliver it to your own inbox on this
+  peer and forward it from there.
+- **`resume` refuses an entry that is not a valid `system/continuation/suspended`** (no `chain_id`,
+  `original_author`, `suspended_at` or `reason`, or one of the wrong type) with `400 not_suspended`, and leaves it
+  bound. `abandon` still removes such an entry. Whoever writes suspended entries directly must write every member.
+- **A result `deliver_token` is bounded by the delegation caveats of the capability it is minted under**: the
+  installer's or resumer's at `install` and `resume`, the continuation's `dispatch_capability` at an advance. A chain
+  that forbids a child answers `403 capability_denied` at `install` and `resume` (before anything is consumed) and makes
+  no delivery at an advance; otherwise the token carries the remaining `max_delegation_depth` and expires within the
+  least `max_delegation_ttl`.
+- **`system/role:assign` and `re-derive` are judged as a delegation from the caller's presented capability.** A chain
+  that forbids delegation (`no_delegation`, an exhausted `max_delegation_depth`, a caveat not understood) is
+  `403 capability_denied` before the scope check, and nothing is written. Role-derived tokens carry the
+  `max_delegation_depth` that remains and expire within the chain's least `max_delegation_ttl`. `define` under such a
+  chain writes the definition and re-issues no token: existing assignees keep theirs and are reported as skipped.
+- **IDENTITY controller capabilities expire no later than `created_at` plus the least `max_delegation_ttl`** in the
+  configuring capability's chain. A held cap is reused only while it is unmarked, unexpired, and its `expires_at` is
+  exactly what that rule gives at its own `created_at`; otherwise a fresh one is minted. Controllers configured under a
+  ttl-caveated capability should expect their caps to renew within that ttl.
+- **`system/type:validate` descends exactly 64 levels**, a level being one `extends` link followed or one step into a
+  nested record; array elements, map keys and values and union variants cost nothing. A value needing more is
+  `valid: false`, `field` the top-level member (`""` for the entity's own type). Deep `array_of` values failed from about
+  34 nested records, and a chain of exactly 64 `extends` links failed. **A `system/type` whose `extends` names a type
+  not held, cycles, or runs past 64 links is `valid: false`, `field: "extends"`**; it was reported valid.
 
 - **`system/tree:put` answers the hash now bound at the path**, as a `system/hash` entity whose `data` is the written
   entity's content hash, or `ZERO_HASH` after a removal. It answered a `system/tree/put-result` map (`path`, `hash`,
@@ -72,8 +128,8 @@ read. Wire identifier `entity-core/1.0`._
   also at a path holding nothing, where it answered `404`; a mistyped bound was dispatched. The resumed dispatch runs on
   the suspended entry's `chain_id`, with each absent `bounds` member taking this peer's default. The `deliver_to` token is
   minted from the resumer's capability **before** the entry is deleted: a window already closed is
-  `403 capability_expired`, and an inbox the resumer cannot mint for is `403 scope_exceeds_authority`, with the entry
-  still bound. The entry was deleted and the resumer answered `202` for a delivery that could not be made.
+  `403 capability_expired`, and an inbox on this peer the resumer cannot mint for is `403 scope_exceeds_authority`, with
+  the entry still bound (another peer's inbox is `400 missing_deliver_token`, below). The entry was deleted and the resumer answered `202` for a delivery that could not be made.
 - **`system/continuation:advance` answers its `{advanced, …}` map as `primitive/any`**, and the manifest declares no
   output type for it. It named `system/continuation/advance-result`, a type no specification defines.
 - **CONTENT v3.9: a blob carries `sizes`, and every producer writes FastCDC at 1 MiB.** The `system/content/blob` type
@@ -242,6 +298,26 @@ read. Wire identifier `entity-core/1.0`._
 `system/protocol/connect:renew` is unchanged from 0.11.0: it takes empty params and needs no signature.
 
 ### Fixed
+
+- **Security: on a connection this peer dialed over `plain`, a request from the other end with no `expires_at` was
+  served.** It is refused `400 invalid_request`, as on connections this peer accepted (core §4.2a). And a request this
+  peer sends back over a session the other peer opened now carries `expires_at` over `plain`; every conformant receiver
+  refused it before.
+- **`compare`, `compatible`, `converge` and `reconcile` on `system/type` no longer hang the peer** when stored type
+  definitions without a text `name` extend each other in a cycle. The walk did not end, and it held the event loop.
+- **A handshake under a capability chain whose `max_delegation_ttl` is too large to add to the current time** mints a
+  token with no `expires_at`, and reuses it on reconnect. Each reconnect minted a new token and revoked the one in use,
+  with every delegation rooted at it.
+- **A role whose `metadata.ttl` overflows when added to the current time** no longer mints an `expires_at` other peers
+  cannot decode; the term is ignored. A negative `metadata.ttl` is ignored rather than minting an expired token.
+- **A closure stored in a record or an array that a closure's environment captured keeps its authority** when taken
+  out and applied. It came back as a bare `system/hash`, and `compute/apply` answered `type_mismatch`. Stored
+  `compute/scope` entities and their hashes are unchanged.
+- **A depth-limit suspension records as `original_author` whoever began the chain.** From the second hop on it
+  recorded this peer.
+- **A caller accepts a `503 session_closing` signed by the session's peer** that names its request, also when the
+  request was addressed to another peer through that session. It was discarded and the call waited out its deadline.
+  Treat it as not admitted, and resend under a new `request_id`.
 
 - **An in-process sub-dispatch is checked under its own authority, never the capability its caller presented.** The
   child's checks read the capability the dispatching handler supplied, else that handler's grant; the caller's

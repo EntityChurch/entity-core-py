@@ -216,9 +216,9 @@ INBOX_HANDLER_MANIFEST = build_handler_manifest(
     name="inbox",
     pattern="system/inbox",
     operations={
+        # §3.1: `receive: {input_type: "primitive/any"}` — no output type.
         "receive": {
             "input_type": "primitive/any",
-            "output_type": "system/inbox/receive-result",
         },
     },
     # EXTENSION-INBOX §3.1: *"The inbox handler's manifest declares `put` on

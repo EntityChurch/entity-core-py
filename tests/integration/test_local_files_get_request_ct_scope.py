@@ -2,8 +2,7 @@
 
 go `cmd/internal/validate/local_files_content_v39.go`, row
 `get_request_serves_only_what_the_resource_references`
-(`EXTENSION-CONTENT` v3.9 §4.4 step 1, `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-
-SIZES-…` DRAFT 2 R2 §2.2). The unit rows in
+(`EXTENSION-CONTENT` 3.9 §4.4 step 1). The unit rows in
 `tests/unit/test_local_files_get_request.py` call the handler with a context
 built by hand, so they cannot see two things only the wire shows:
 

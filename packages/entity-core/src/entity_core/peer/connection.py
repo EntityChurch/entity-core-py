@@ -143,6 +143,34 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS: float = 60.0
 _UNPROTECTED_TTL_MS: int = 120_000
 
 
+def unprotected_request_deadline(channel: str) -> int | None:
+    """The `expires_at` this peer signs on a request it authors over ``channel``.
+
+    Core §4.2a: *"A request whose `author` is the session's peer, on a session
+    whose binding is secure [...] needs no `expires_at`. Every other authored
+    request is *unprotected* [...] An unprotected request MUST carry
+    `expires_at`, and is refused without one, `400 invalid_request`."* A
+    request this peer authors and sends on its own session is the session
+    peer's at the receiver, so only the binding decides: ``None`` over a
+    secure binding, else a deadline `_UNPROTECTED_TTL_MS` from now.
+
+    ⭐ **One function for every road that authors on a session**, the dialed
+    one (:meth:`Connection.execute`) and the accepted one
+    (``ReentryChannel.execute``, core §6.11(b)). The accepted road authored
+    no `expires_at` on any binding until keystone's K-09c-3 asked for a row
+    that reads it: the dialed road had been fixed alone, and nothing shared
+    the rule between the two.
+    """
+    from entity_core.channel import SECURE_BINDINGS
+
+    if channel in SECURE_BINDINGS:
+        return None
+    # §4.2a leaves the window to the author. `S` is the receiver's skew
+    # allowance and is added on its side, so this is a plain deadline, not a
+    # deadline minus a guess about the peer.
+    return int(time.time() * 1000) + _UNPROTECTED_TTL_MS
+
+
 def _ingest_handshake_envelope(
     sink: Callable[[Envelope], None] | None, envelope: Envelope,
 ) -> None:
@@ -412,15 +440,9 @@ class Connection:
         # only by our own suite and by a py-A multi-peer pass. *"Our own
         # writer's behaviour under a counterparty's load"* is the seam the
         # session round named, and this is another member of it.
-        unprotected_deadline: int | None = None
-        if authenticated:
-            from entity_core.channel import SECURE_BINDINGS
-
-            if self.channel not in SECURE_BINDINGS:
-                # §4.2a leaves the window to the author. `S` is the receiver's
-                # skew allowance and is added on its side, so this is a plain
-                # deadline, not a deadline minus a guess about the peer.
-                unprotected_deadline = int(time.time() * 1000) + _UNPROTECTED_TTL_MS
+        unprotected_deadline: int | None = (
+            unprotected_request_deadline(self.channel) if authenticated else None
+        )
 
         execute = Execute.create(
             uri, operation, params,

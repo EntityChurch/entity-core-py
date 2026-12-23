@@ -437,6 +437,19 @@ def _verify_under_carried(
     return ResponseVerdict.SIGNATURE
 
 
+def _is_session_closing(data: dict[str, Any]) -> bool:
+    """Is this response the drain's `503 session_closing` (core §4.0)?
+
+    Read off the response's own `status` and its error's `code`; the
+    signature check that follows decides whether the session's peer said it.
+    """
+    if data.get("status") != 503:
+        return False
+    result = data.get("result")
+    error = result.get("data") if isinstance(result, dict) else None
+    return isinstance(error, dict) and error.get("code") == "session_closing"
+
+
 def accept_response(
     pending: MutableMapping[str, PendingCall],
     envelope: Envelope,
@@ -475,6 +488,19 @@ def accept_response(
     answered by that peer, so the session's key decides nothing about it:
     a response the session's peer signed itself is discarded, and the
     response verifies under a carried identity that derives to `audience`.
+
+    **Except the drain's `503 session_closing`, which verifies under the
+    session's key whatever the `audience`** (`-M` Am. 2 §10.1, R-M1): *"A
+    refusal judged before member types, the drain's `503 session_closing`
+    among them, is the session's peer's own, and M2 does not bind it."* A
+    carrier that is closing refuses the carried request before reading it
+    (core §4.0, §5.2); no peer `audience` names judged anything. It is the one
+    such refusal that names its request (§3.3) — the others carry no
+    `request` and are discarded as :attr:`ResponseVerdict.UNNAMED` — and
+    §3.3's `request` test still applies to it. ⛔ **It was verified under a
+    carried identity deriving to `audience` and discarded**, so the caller
+    waited out its deadline holding *"not admitted, send it again"* (§4.2a) —
+    go's defect 4 (go `-10-b` §2 item 2), in this peer too.
     """
     from entity_core.crypto.identity import peer_id_from_identity_entity
 
@@ -488,7 +514,11 @@ def accept_response(
         peer_id_from_identity_entity(responder_identity)
         if isinstance(responder_identity, dict) else None
     )
-    if call.audience is None or call.audience == session_peer_id:
+    if (
+        call.audience is None
+        or call.audience == session_peer_id
+        or _is_session_closing(data)
+    ):
         verdict = verify_response(
             envelope,
             responder_identity=responder_identity,

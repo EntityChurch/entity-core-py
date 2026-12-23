@@ -43,6 +43,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from entity_core.capability.temporal import UINT64_MAX
 from entity_core.storage.content_store import ContentStore
 from entity_core.storage.entity_tree import EntityTree
 
@@ -573,11 +574,33 @@ def handshake_terms(
 
     carry = _entry_carry(match, content_store, now_ms)
     if carry is None:
-        return HandshakeTerms(lifetime_ms=lifetime, delegation_caveats=None)
+        return HandshakeTerms(
+            lifetime_ms=_representable(now_ms, lifetime), delegation_caveats=None,
+        )
     return HandshakeTerms(
-        lifetime_ms=carry.clamp_lifetime(lifetime),
+        lifetime_ms=_representable(now_ms, carry.clamp_lifetime(lifetime)),
         delegation_caveats=carry.caveats(),
     )
+
+
+def _representable(now_ms: int, lifetime_ms: int | None) -> int | None:
+    """``lifetime_ms``, or ``None`` where ``now_ms + lifetime_ms`` is not a
+    ``primitive/uint``.
+
+    ⛔ **R-A5, core ``-N`` Amendment 1 §10.3: an unrepresentable bound DROPS
+    OUT** (*"a term of §5.6's minimum, and drops out (§5.6 rule 3)"*). The
+    lifetime here is the least of its terms, so it is unrepresentable only
+    when every defined term is, and then none bounds the token: the answer
+    is *no lifetime*. Handing the sum on instead left the mint to omit
+    ``expires_at`` while the reuse rule still read a lifetime, so a token
+    with none was never reused and every reconnect minted afresh and revoked
+    the token the holder was using (B1). entity-core-go's own form of this
+    defect (``-10-b`` §5 item 3) wrapped instead: ``max_delegation_ttl``
+    2^64−1 minted a token expiring before its own ``created_at``.
+    """
+    if lifetime_ms is None or now_ms + lifetime_ms <= UINT64_MAX:
+        return lifetime_ms
+    return None
 
 
 def _entry_carry(

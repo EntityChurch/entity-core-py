@@ -1,16 +1,14 @@
 """Blob + chunk construction, well-formedness, verification, selection and
 reassembly per EXTENSION-CONTENT v3.9.
 
-v3.9 is one cutover of two drafts, so every blob hash changes once:
+v3.9 is one cutover, so every blob hash changes once:
 
-* `PROPOSAL-ONE-CHUNKER-FOR-ALL-CONTENT-SO-THE-SAME-BYTES-ARE-ONE-BLOB-WHOEVER-
-  WROTE-THEM` (OC1-OC4): the producer writes FastCDC/NC2 at 1 MiB and nothing
-  else; empty content is a blob with no chunks. Fixed-size survives only as
-  the reader's recompute at a declared pair (§3.2's lead sentence).
-* `PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-SO-A-READER-CAN-SEEK-AND-A-
-  HANDLER-SERVES-ONLY-WHAT-THE-REQUEST-NAMES` R1: the blob carries ``sizes``;
-  a malformed blob is never selected from or reassembled (CT-SIZES), and §3.8
-  ``chunks_covering`` selects by it (CT-RANGE).
+* §1.3: the producer writes FastCDC/NC2 at 1 MiB and nothing else; empty
+  content is a blob with no chunks. Fixed-size survives only as the reader's
+  recompute at a declared pair (§3.2's lead sentence).
+* §2.1: the blob carries ``sizes``; a malformed blob is never selected from or
+  reassembled (CT-SIZES), and §3.8 ``chunks_covering`` selects by it
+  (CT-RANGE).
 
 The byte-for-byte chunker rows (OC-1…OC-8) are
 ``tests/conformance/test_content_chunker_oc.py``.
@@ -76,7 +74,7 @@ def _stored(blob: Entity, chunks: list[Entity]) -> ContentStore:
 
 
 # -----------------------------------------------------------------------------
-# The producer (OC1, OC4, R1)
+# The producer (CONTENT 3.9 §1.3, §2.1)
 # -----------------------------------------------------------------------------
 
 
@@ -87,7 +85,7 @@ class TestTheProducer:
         assert result.blob.data["chunk_size"] == CHUNK_SIZE == 1048576
 
     def test_it_takes_no_chunking_parameters(self):
-        """OC1: no caller can choose another pair: the producer has no knob."""
+        """§1.3: no caller can choose another pair: the producer has no knob."""
         assert list(inspect.signature(build_blob).parameters) == ["data"]
         assert list(inspect.signature(build_blob_streaming).parameters) == ["blocks", "store"]
         with pytest.raises(TypeError):
@@ -108,7 +106,7 @@ class TestTheProducer:
         }
 
     def test_empty_content_is_a_blob_with_no_chunks(self):
-        """OC4: `total_size: 0`, `chunks: []`, `sizes: []`."""
+        """§1.3, §2.1: `total_size: 0`, `chunks: []`, `sizes: []`."""
         result = build_blob(b"")
         assert result.blob.data == {
             "total_size": 0, "chunk_size": CHUNK_SIZE, "chunking": CHUNKING_FASTCDC_NC2,
@@ -162,7 +160,7 @@ class TestStreamingIngest:
 
 
 # -----------------------------------------------------------------------------
-# The reader's recompute at a declared pair (chunk-size proposal C2-C4)
+# The reader's recompute at a declared pair (CONTENT 3.9 §3.3; LOCAL-FILES 1.6 §5.5)
 # -----------------------------------------------------------------------------
 
 
@@ -202,7 +200,7 @@ class TestRecomputeAtADeclaredPair:
 
 
 # -----------------------------------------------------------------------------
-# Well-formedness (R1, CT-SIZES)
+# Well-formedness (§2.1, CT-SIZES)
 # -----------------------------------------------------------------------------
 
 
@@ -237,7 +235,7 @@ class TestWellFormed:
         assert "fixed-size" in blob_defect(bad.data)
 
     def test_a_fastcdc_blobs_sizes_are_not_held_to_chunk_size(self):
-        """C2: `chunk_size` is a claim; only a fixed-size blob binds sizes to it."""
+        """§3.3: `chunk_size` is a claim; only a fixed-size blob binds sizes to it."""
         blob, _ = _blob([b"abc", b"defgh"], chunk_size=0)
         assert blob_defect(blob.data) is None
 
@@ -261,7 +259,7 @@ class TestVerification:
         assert ei.value.chunk_hash == blob.data["chunks"][1]
 
     def test_a_chunk_of_another_length_than_its_size(self):
-        """R1's per-chunk check: the sum is right and each length is wrong."""
+        """§2.1's per-chunk check: the sum is right and each length is wrong."""
         blob, chunks = _blob([b"A" * 10, b"B" * 4], sizes=[4, 10])
         with pytest.raises(ContentVerificationError) as ei:
             verify_content(blob, _stored(blob, chunks))
@@ -287,7 +285,7 @@ class TestVerification:
 
 
 # -----------------------------------------------------------------------------
-# Reassembly (§3.4) — a malformed blob is never reassembled (R1)
+# Reassembly (§3.4) — a malformed blob is never reassembled (§2.1)
 # -----------------------------------------------------------------------------
 
 
@@ -378,7 +376,7 @@ class TestConstants:
         assert chunking.CHUNK_SIZE == 1048576
 
     def test_min_and_max_chunk_size_left_10_1(self):
-        """C2 §3: `MIN_CHUNK_SIZE` and `MAX_CHUNK_SIZE` leave §10.1."""
+        """CONTENT 3.9 §10.1: `MIN_CHUNK_SIZE` and `MAX_CHUNK_SIZE` leave it."""
         for gone in ("MIN_CHUNK_SIZE", "MAX_CHUNK_SIZE", "DEFAULT_CHUNK_SIZE",
                      "build_fixed_size", "build_fastcdc"):
             assert not hasattr(chunking, gone), gone
@@ -391,8 +389,8 @@ class TestConstants:
 
 
 class TestAChunkerRefusesWhatItCannotCompute:
-    """Chunk-size proposal C1/C2 (`PROPOSAL-A-CHUNK-SIZE-IS-THE-SENDER-S-CLAIM-…`,
-    DRAFT 1). Each chunker has a stated domain and refuses outside it,
+    """`EXTENSION-CONTENT` 3.9 §3.2, §3.6.2 (*Domain*) and §3.3 (the pair is
+    a claim). Each chunker has a stated domain and refuses outside it,
     promptly: CS-1 (FastCDC), CS-2 (fixed-size). The producer never meets
     either: only a recompute at a claimed pair does. CS-5: a blob declaring a
     size outside the domain still reassembles."""

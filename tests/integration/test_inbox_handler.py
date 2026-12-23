@@ -100,8 +100,11 @@ class TestInboxHandler:
         assert entity.data["result"]["code"] == "not_found"
 
     @pytest.mark.asyncio
-    async def test_legacy_deliver_operation(self, setup_context):
-        """Legacy deliver operation works as alias for receive."""
+    async def test_deliver_is_not_an_inbox_operation(self, setup_context):
+        """INBOX §3.1 and §7.2 name one operation, `receive`. `deliver` was the
+        v7.8 rename's old name, kept as an alias no spec defines; it is an
+        operation this handler does not implement, `501 unsupported_operation`,
+        and nothing is stored."""
         emit_pathway, ctx = setup_context
 
         params = {
@@ -114,13 +117,15 @@ class TestInboxHandler:
 
         response = await inbox_handler(
             "system/inbox/legacy-test",
-            "deliver",  # Legacy operation name
+            "deliver",
             params,
             ctx,
         )
 
-        assert response["status"] == 200
-        assert "stored_at" in response["result"]["data"]
+        assert response["status"] == 501, response
+        assert response["result"]["data"]["code"] == "unsupported_operation"
+        prefix = emit_pathway.entity_tree.normalize_uri("system/inbox/legacy-test")
+        assert list(emit_pathway.entity_tree.list_prefix(prefix)) == []
 
     @pytest.mark.asyncio
     async def test_receive_stores_notification(self, setup_context):
@@ -209,7 +214,8 @@ class TestInboxHandler:
         # Should succeed - any entity is valid
         assert response["status"] == 200
         result = response["result"]
-        assert result["type"] == "system/inbox/receive-result"
+        # INBOX §3.1 declares no output type, so the answer is no invented one.
+        assert result["type"] == "primitive/any"
         assert "stored_at" in result["data"]
 
     @pytest.mark.asyncio

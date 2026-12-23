@@ -62,7 +62,7 @@ def _derive_gear_table() -> tuple[int, ...]:
 GEAR_TABLE: tuple[int, ...] = _derive_gear_table()
 
 
-#: CONTENT §3.6.2's domain (chunk-size proposal C1): ``bits >= NC`` needs
+#: CONTENT 3.9 §3.6.2's *Domain*: ``bits >= NC`` needs
 #: ``target_size >= 4``, and ``mask_s = (1 << (bits + NC)) - 1`` stays inside
 #: 64 bits for ``bits <= 61``, which is every ``target_size < 2**62``.
 TARGET_SIZE_MIN: int = 4
@@ -70,7 +70,7 @@ TARGET_SIZE_LIMIT: int = 1 << 62
 
 
 def check_target_size(target_size: int) -> None:
-    """Refuse a ``target_size`` outside §3.6.2's domain (C1) with ``ValueError``.
+    """Refuse a ``target_size`` outside §3.6.2's domain with ``ValueError``.
 
     A blob's ``chunk_size`` is another peer's claim, and a chunker handed one it
     cannot compute at has no defined output. Below 4, ``bits - NC`` is negative;

@@ -1,10 +1,10 @@
 """CONTENT v3.9 at the file bridge, the rows go drives over the wire.
 
-* **OC-2's road** (`PROPOSAL-ONE-CHUNKER-…` OC4): a zero-byte bytes-mode
+* **OC-2's road** (`EXTENSION-CONTENT` 3.9 §1.3, §2.1): a zero-byte bytes-mode
   `write` is an empty file whose blob has no chunks. LOCAL-FILES §4.3 tests
   `bytes` for presence, not non-emptiness; py tested `len > 0` and answered
   `400 missing_input`, so go's OC-2 could never reach py's producer.
-* **CT-SIZES** (`PROPOSAL-THE-BLOB-CARRIES-ITS-CHUNK-SIZES-…` R1, §4): a
+* **CT-SIZES** (`EXTENSION-CONTENT` 3.9 §2.1 *Well-formed*, Appendix A): a
   content-mode `write` carrying a blob with no sizes, a size missing, a wrong
   sum, a zero size, or a chunk of another length than its size is refused and
   lands no file; the same chunks under a well-formed blob land. go's row:
@@ -81,8 +81,7 @@ def test_a_zero_byte_write_is_an_empty_file_whose_blob_has_no_chunks(tmp_path):
 def test_neither_member_is_still_missing_input(tmp_path):
     env = _make_env(tmp_path)
     r = asyncio.run(_exec(env, "write", target=f"{env.prefix}x.bin", params={}))
-    assert (r["status"], r["result"]["data"]["code"]) == (400, "invalid_params")
-    assert "missing_input" in r["result"]["data"]["message"]
+    assert (r["status"], r["result"]["data"]["code"]) == (400, "missing_input")
 
 
 # -----------------------------------------------------------------------------

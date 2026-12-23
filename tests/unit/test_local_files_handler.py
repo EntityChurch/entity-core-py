@@ -16,7 +16,8 @@ Covers the five §10.5 cross-impl gates + spec MUSTs:
    * Bytes-mode write writes to disk + tree, sets ``written=true``,
      and round-trips through read.
    * Content-mode (dedup) write preserves the input blob hash.
-   * Two-mode invariant: both / neither → 400 ``invalid_params``.
+   * Two-mode invariant (v1.4 §3.2): both → 400 ``ambiguous_input``,
+     neither → 400 ``missing_input``.
    * Write under a read-only root → 403 ``read_only_root``.
 5. **Cross-handler blob-hash convergence (§10.5 gate 1).** A blob built
    via the shared content substrate matches what ``local/files:read``
@@ -247,11 +248,31 @@ def test_read_missing_file_returns_404(tmp_path):
     assert resp["result"]["data"]["code"] == "file_not_found"
 
 
-def test_read_no_root_mapping_returns_404(tmp_path):
+_NO_ROOT_OPERATIONS = [
+    pytest.param("read", {}, id="read"),
+    pytest.param("list", {}, id="list"),
+    pytest.param("write", {"bytes": b"x"}, id="write"),
+    pytest.param("delete", {}, id="delete"),
+    # Well-formed, so the request's own shape is not what refuses it.
+    pytest.param(
+        "get-request",
+        {"type": "local/files/get-request",
+         "data": {"blob_hash": b"\x00" + b"\x11" * 32, "hashes": [b"\x00" + b"\x22" * 32]}},
+        id="get-request",
+    ),
+]
+
+
+@pytest.mark.parametrize(("operation", "params"), _NO_ROOT_OPERATIONS)
+def test_a_path_under_no_root_mapping_is_404_root_mapping_not_found(tmp_path, operation, params):
+    """`DOMAIN-LOCAL-FILES` Appendix A, `(any)` row: one condition, one code, at
+    every operation. Through v1.3 the miss was `no_root_mapping` at four sites
+    and `root_mapping_not_found` at a fifth; v1.4 spells it the corpus's
+    `{noun}_not_found` way. go's rows read the code, so the old spelling was a
+    defined condition answered in an undefined code."""
     env = _make_env(tmp_path)
-    resp = _run(_exec(env, "read", target="local/files/unknown/x"))
-    assert resp["status"] == 404
-    assert resp["result"]["data"]["code"] == "no_root_mapping"
+    resp = _run(_exec(env, operation, target="local/files/unknown/x", params=params))
+    assert (resp["status"], resp["result"]["data"]["code"]) == (404, "root_mapping_not_found"), resp
 
 
 # -----------------------------------------------------------------------------
@@ -297,20 +318,29 @@ def test_write_content_mode_preserves_blob_hash(tmp_path):
     assert (Path(env.fs_root) / "b.txt").read_bytes() == body
 
 
-def test_write_both_modes_set_returns_400(tmp_path):
+_SOME_HASH = b"\x00" + b"\x11" * 32
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({"bytes": b"a", "content": _SOME_HASH}, id="both non-empty"),
+        # Presence, not non-emptiness (§4.3): a zero value is a present value
+        # (core §1.3), so each of these is BOTH set, never one.
+        pytest.param({"bytes": b"", "content": _SOME_HASH}, id="empty bytes and a hash"),
+        pytest.param({"bytes": b"a", "content": b""}, id="bytes and an empty content"),
+        pytest.param({"bytes": b"", "content": b""}, id="both empty"),
+    ],
+)
+def test_write_both_modes_set_is_400_ambiguous_input(tmp_path, params):
+    """`DOMAIN-LOCAL-FILES` v1.4 §3.2 presence rule and Appendix A: both set is
+    `400 ambiguous_input`, the code — through v1.3 the discriminator was a
+    label inside an `invalid_params` message, which a caller cannot branch on.
+    go's row: `local_files.write_rejects_both_set`."""
     env = _make_env(tmp_path)
-    body = b"a"
-    bogus_hash = b"\x00" + b"\x11" * 32
-    resp = _run(
-        _exec(
-            env,
-            "write",
-            target=f"{env.prefix}x.txt",
-            params={"bytes": body, "content": bogus_hash},
-        )
-    )
-    assert resp["status"] == 400
-    assert resp["result"]["data"]["code"] == "invalid_params"
+    resp = _run(_exec(env, "write", target=f"{env.prefix}x.txt", params=params))
+    assert (resp["status"], resp["result"]["data"]["code"]) == (400, "ambiguous_input"), resp
+    assert not (Path(env.fs_root) / "x.txt").exists()
 
 
 def test_write_oversized_bytes_mode_returns_graceful_400(tmp_path):
@@ -334,11 +364,49 @@ def test_write_oversized_bytes_mode_returns_graceful_400(tmp_path):
     assert "frame ceiling" in resp["result"]["data"]["message"]
 
 
-def test_write_neither_mode_set_returns_400(tmp_path):
+@pytest.mark.parametrize(
+    "params",
+    [
+        pytest.param({}, id="neither member"),
+        # Absent and null are one thing for application logic (core §1.3).
+        pytest.param({"bytes": None, "content": None}, id="both null"),
+        pytest.param({"create_dirs": True}, id="only create_dirs"),
+    ],
+)
+def test_write_neither_mode_set_is_400_missing_input(tmp_path, params):
+    """`DOMAIN-LOCAL-FILES` v1.4 §3.2 and Appendix A: neither set is
+    `400 missing_input`. go's row: `local_files.write_rejects_neither_set`."""
     env = _make_env(tmp_path)
-    resp = _run(_exec(env, "write", target=f"{env.prefix}x.txt", params={}))
-    assert resp["status"] == 400
-    assert resp["result"]["data"]["code"] == "invalid_params"
+    resp = _run(_exec(env, "write", target=f"{env.prefix}x.txt", params=params))
+    assert (resp["status"], resp["result"]["data"]["code"]) == (400, "missing_input"), resp
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"", id="an empty byte string"),
+        pytest.param(b"\x00\x11", id="a truncated digest"),
+        pytest.param("not a hash", id="text"),
+        pytest.param(7, id="an integer"),
+    ],
+)
+def test_a_present_content_that_is_not_a_hash_is_400_invalid_params(tmp_path, content):
+    """A present `content` is judged by what the field says it is, never read
+    as absent (core §1.3: a zero value is a present value). §3.2 types it
+    `system/hash`; one that does not decode is not a value of that type, and
+    `params.data` is the handler's to judge (core §5.2) — `400 invalid_params`,
+    never `missing_input` (it is present) and never `404 content_not_found` (it
+    names no hash to be held or not)."""
+    env = _make_env(tmp_path)
+    resp = _run(_exec(env, "write", target=f"{env.prefix}x.txt", params={"content": content}))
+    assert (resp["status"], resp["result"]["data"]["code"]) == (400, "invalid_params"), resp
+
+
+def test_a_present_bytes_that_is_not_bytes_is_400_invalid_params(tmp_path):
+    """`bytes` is `primitive/bytes`; text there is present and the wrong type."""
+    env = _make_env(tmp_path)
+    resp = _run(_exec(env, "write", target=f"{env.prefix}x.txt", params={"bytes": "text"}))
+    assert (resp["status"], resp["result"]["data"]["code"]) == (400, "invalid_params"), resp
 
 
 def test_write_content_mode_missing_blob_returns_404(tmp_path):
@@ -952,7 +1020,7 @@ def test_stat_cache_skips_rechunk_on_match(tmp_path):
         from entity_handlers.local_files import reverse as _reverse_mod
 
         # The recompute chunks through `recompute_blob` at the blob's own
-        # `chunking` and `chunk_size` (chunk-size proposal C4).
+        # `chunking` and `chunk_size` (LOCAL-FILES 1.6 §5.5).
         fastcdc_calls: list[int] = []
         real_build = _reverse_mod.recompute_blob
 

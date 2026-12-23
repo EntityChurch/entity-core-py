@@ -1,7 +1,8 @@
-"""⛔ Chunk-size proposal C3/C4 at the reverse write (CS-3, CS-4, CS-6).
+"""⛔ A chunk-size pair is the sender's claim, at the reverse write (CS-3, CS-4, CS-6).
 
-`PROPOSAL-A-CHUNK-SIZE-IS-THE-SENDER-S-CLAIM-A-CHUNKER-REFUSES-WHAT-IT-CANNOT-
-COMPUTE-AND-A-RECOMPUTE-THAT-CANNOT-RUN-ANSWERS-DIFFERS` (DRAFT 1); go
+`DOMAIN-LOCAL-FILES` 1.6 §5.3 (a recompute that cannot run answers *differs*,
+and the write goes ahead) and §5.5 (the recompute uses the incoming blob's
+pair), with `EXTENSION-CONTENT` 3.9 §3.3 (the pair is the author's claim); go
 `ROUTING-2026-11-25-o-entity-core-rust-entity-core-py-what-m-i-a-and-the-chunk-size-ruling-ask-of-each-kernel`
 §2, *"py: CS-3 first"*.
 
@@ -47,7 +48,7 @@ def _claiming(body: bytes, *, chunk_size: int, chunking_id: int = CHUNKING_FASTC
 
 def _fixed(body: bytes, chunk_size: int):
     """A sender's fixed-size blob of ``body``: what another peer may claim.
-    No producer here writes one (CONTENT v3.9 OC2); a reader meets it."""
+    No producer here writes one (CONTENT 3.9 §1.3, §3.2); a reader meets it."""
     return recompute_blob(body, chunking=CHUNKING_FIXED_SIZE, chunk_size=chunk_size)
 
 
@@ -75,15 +76,15 @@ def test_cs_3_a_chunk_size_0_blob_of_different_bytes_is_written(tmp_path):
              included=_supplied(blob, *chunks))
         assert await _wait_for(lambda: path.read_bytes() == new, ticks=50), (
             "the reverse write was dropped: a recompute that cannot chunk "
-            "must answer differs (C3)"
+            "must answer differs (LOCAL-FILES 1.6 §5.3)"
         )
     asyncio.run(go())
 
 
 def test_cs_3_also_for_an_unknown_chunking(tmp_path):
-    """Guards the C4 path, not the old defect: before C4 the recompute ignored
-    `chunking`, so this row was green by accident. With C4, `chunking: 256`
-    reaches `recompute_blob`, which cannot chunk, and C3 must answer differs."""
+    """Guards the §5.5 path, not the old defect: before it the recompute ignored
+    `chunking`, so this row was green by accident. Under §5.5, `chunking: 256`
+    reaches `recompute_blob`, which cannot chunk, and §5.3 must answer differs."""
     async def go():
         env = _make_env(tmp_path)
         path = _seed(env, "x.txt", b"old\n")
@@ -109,7 +110,7 @@ def test_cs_4_control_a_chunk_size_0_blob_of_the_same_bytes_leaves_them(tmp_path
 
 
 def test_cs_6_a_fixed_size_blob_of_the_files_bytes_is_skipped(tmp_path):
-    """C4: recompute with the blob's `chunking`. Under FastCDC the blob
+    """§5.5: recompute with the blob's `chunking`. Under FastCDC the blob
     entity differs (its `chunking` field does) and the file was rewritten."""
     async def go():
         env = _make_env(tmp_path)

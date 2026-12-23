@@ -12,8 +12,9 @@ type extending one, §5.5.2) by its value, a record type by descending
 into it, ``array_of`` / ``map_of`` element by element, ``union_of`` by
 matching a variant (§7.3.1). A failure inside a member is reported under
 that top-level member's name (core §3.10, core -M M3), and one inside no
-member under ``""`` (-M Am. 1 §9.5 (e)). A type the walk cannot resolve, or
-resolve within NATIVE-TYPE-SYSTEM §15.3's depth, fails closed (§9.5 (b)).
+member under ``""`` (-M Am. 1 §9.5 (e)). A type the walk cannot resolve fails
+closed (§9.5 (b)), and so does a value whose validation needs more than 64
+levels, counted as -M Am. 2 §10.3 counts them (``_too_deep``).
 Generic resolution (§6.6) is not built: a ``type_param`` member is reported
 in ``unevaluated_fields`` rather than judged.
 
@@ -39,7 +40,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from entity_core.conformance.strict import MAX_RECEIVE_NESTING_DEPTH
 from entity_core.types.registry import get_type_entity
 from entity_handlers._common import error_response as _error
 from entity_handlers.type_analysis import (
@@ -54,7 +54,7 @@ from entity_handlers.type_analysis import (
     op_converge,
     op_reconcile,
 )
-from entity_handlers.type_narrowing import verify_narrowing
+from entity_handlers.type_narrowing import MAX_VALIDATE_LEVELS, verify_narrowing
 
 if TYPE_CHECKING:
     from entity_core.handlers.context import HandlerContext
@@ -525,7 +525,11 @@ async def _op_validate(
 
     # Phase 1: structural validation. Required fields present, and every
     # member of its declared type, descending into it (core §3.10, -M M3).
-    structural, unchecked = _structural_check(entity_data, fields, ctx)
+    # The count runs along one path from the entity's own type (core -M Am. 2
+    # §10.3): its `extends` links are levels its members' descent starts at.
+    structural, unchecked = _structural_check(
+        entity_data, fields, descent, shape.links,
+    )
     violations.extend(structural)
     unevaluated.update(f"fields.{name}" for name in unchecked)
 
@@ -599,25 +603,15 @@ def _effective_fields(
     """
     fields: dict[str, dict[str, Any]] = {}
     unevaluated: set[str] = set()
-    visited: set[str] = set()
+    own = type_data.get("name")
+    # Keyed on the name each parent is LOOKED UP by, which is always text: a
+    # stored definition's own `data.name` need not be (see
+    # `type_analysis._effective_fields`, where keying on it never ended).
+    visited: set[str] = {own} if isinstance(own, str) else set()
 
     chain: list[dict[str, Any]] = []
     cursor: dict[str, Any] | None = type_data
     while cursor is not None:
-        # NATIVE-TYPE-SYSTEM §15.3's resolution depth, failed closed (core
-        # -M Am. 1 §9.5 (a)): a chain the walk did not finish was not shown
-        # to hold.
-        if len(chain) >= _MAX_TYPE_DEPTH:
-            return (
-                fields, unevaluated,
-                f"extends chain deeper than {_MAX_TYPE_DEPTH}",
-            )
-        name = cursor.get("name")
-        if isinstance(name, str):
-            if name in visited:
-                return fields, unevaluated, f"extends cycle detected at {name}"
-            visited.add(name)
-
         chain.append(cursor)
 
         # Surface any unknown top-level keys on this link of the
@@ -629,6 +623,15 @@ def _effective_fields(
         parent_name = cursor.get("extends")
         if not isinstance(parent_name, str) or not parent_name:
             break
+        # Each link followed is a level (core -M Am. 2 §10.3), and past
+        # MAX_VALIDATE_LEVELS the chain is not satisfied: a chain the walk did
+        # not finish was not shown to hold. ⛔ This stopped one link short —
+        # the 64th link followed already failed.
+        if len(chain) > MAX_VALIDATE_LEVELS:
+            return fields, unevaluated, _too_deep()
+        if parent_name in visited:
+            return fields, unevaluated, f"extends cycle detected at {parent_name}"
+        visited.add(parent_name)
         cursor = _resolve_type(parent_name, ctx)
         if cursor is None:
             return (
@@ -676,25 +679,31 @@ _PRIMITIVES = frozenset({
     "primitive/any",
 })
 
-#: The descent's bound, counted in nesting levels of the VALUE (a record's
-#: members, an array's elements and a map's values are one level below it),
-#: never in type references: a value is finite, so a self-referential record
-#: type is walked exactly as deep as the value goes and no further. Set to the
-#: §4.10(d) receive bound, which a member of a received entity's `data` sits
-#: several levels inside, so it binds only on a locally built value.
+#: ⭐ **`validate` descends exactly MAX_VALIDATE_LEVELS (64) levels, counted
+#: as core `-M` Amendment 2 §10.3 counts them**, and past them the value is not
+#: satisfied: *"A level is one step of resolution or descent: an `extends` link
+#: followed, or a `type_ref` followed into a nested value. A value whose
+#: validation needs more is not satisfied: `valid` is `false`, and `field` is
+#: the top-level member it was under."* The count runs along one path from the
+#: entity's own type. An `array_of` element, a `map_of` key or value and a
+#: `union_of` variant are not levels: each is the same value's shape, not a
+#: type followed into a nested one.
 #:
-#: ⭐ **A member it cuts off FAILS, closed** (core -M Am. 1 §9.5 (a)/(b):
-#: descent is bounded by NATIVE-TYPE-SYSTEM §15.3, and *"`valid: true` there
-#: would claim a check nobody ran"*). ⛔ It was reported in
-#: ``unevaluated_fields`` with ``valid`` unmoved, which is `valid: true` for a
-#: value nobody checked to the bottom — the answer go's validator does not
-#: give for the same input.
-_MAX_VALUE_DEPTH = MAX_RECEIVE_NESTING_DEPTH
-
-#: NATIVE-TYPE-SYSTEM §15.3's RECOMMENDED resolution depth, for an `extends`
-#: chain: *"Implementations SHOULD limit resolution depth to a RECOMMENDED
-#: maximum of 64 levels."* Past it the type does not resolve, and fails closed.
-_MAX_TYPE_DEPTH = 64
+#: ⛔ **This counted nesting levels of the VALUE** — every array element and
+#: every record's members one level below it, bound at the §4.10(d) receive
+#: bound — which is go's defect 5 (go `-10-b` §2 item 3) in this peer too: a
+#: type nesting itself through `array_of` spent two per record, so 34 of its
+#: records failed closed where §10.3 admits 64. And the `extends` walks stopped
+#: one link short of 64.
+#:
+#: What still bounds this walk's Python stack is the value: it recurses only
+#: where the value nests, and a received value nests no deeper than §4.10(d)'s
+#: bound on its frame (`MAX_RECEIVE_NESTING_DEPTH`).
+def _too_deep() -> str:
+    return (
+        f"validation goes deeper than {MAX_VALIDATE_LEVELS} levels "
+        f"(NATIVE-TYPE-SYSTEM §15.3, core -M Am. 2 §10.3)"
+    )
 
 
 class _Unchecked:
@@ -714,12 +723,15 @@ class _Shape:
     """What a ``type_ref`` names, as far as a value's shape is concerned.
 
     Exactly one of the three is set: the primitive the value is validated as,
-    the record's effective fields, or why the name does not resolve.
+    the record's effective fields, or why the name does not resolve. ``links``
+    is the `extends` links followed to reach it, each a level (core `-M` Am. 2
+    §10.3) — the link to a primitive among them.
     """
 
     primitive: str | None = None
     fields: dict[str, dict[str, Any]] | None = None
     unresolved: str | None = None
+    links: int = 0
 
 
 class _Descent:
@@ -738,12 +750,14 @@ class _Descent:
     chain, does not resolve. A member whose declared type cannot be resolved
     was not shown to be of it.
 
+    **So does one that needs more than MAX_VALIDATE_LEVELS levels** (core
+    `-M` Am. 2 §10.3; :func:`_too_deep`). ``level`` is the levels spent on the
+    path so far.
+
     **Only this validator's own gap is :data:`_UNCHECKED`** — reported in
     ``unevaluated_fields`` (*"fields the validator could not interpret"*,
     core §3.10) with ``valid`` unmoved: a ``type_param``, because §6.6's
-    ``resolve_generic`` is not built here. A value nested past
-    :data:`_MAX_VALUE_DEPTH` was one too, and now fails closed (-M Am. 1
-    §9.5: descent is bounded by §15.3, and a bound is not a pass).
+    ``resolve_generic`` is not built here.
     """
 
     def __init__(self, ctx: HandlerContext) -> None:
@@ -766,21 +780,22 @@ class _Descent:
             return _Shape(unresolved=f"type definition not found: system/type/{name}")
         # §5.5.2 / §5.5.3: an extends chain reaching a primitive makes this
         # type that primitive, whatever `fields` it declares. §6.2: the chain
-        # is walked with a visited set, and a cycle fails closed.
+        # is walked with a visited set, and a cycle fails closed. Each link
+        # followed is a level (-M Am. 2 §10.3), the link to the primitive too.
         visited = {name}
         cursor = type_def
+        links = 0
         while True:
             parent = cursor.get("extends")
             if not isinstance(parent, str) or not parent:
                 break
+            links += 1
+            if links > MAX_VALIDATE_LEVELS:
+                return _Shape(unresolved=_too_deep())
             if parent in _PRIMITIVES:
-                return _Shape(primitive=parent)
+                return _Shape(primitive=parent, links=links)
             if parent in visited:
                 return _Shape(unresolved=f"extends cycle detected at {parent}")
-            if len(visited) >= _MAX_TYPE_DEPTH:
-                return _Shape(
-                    unresolved=f"extends chain deeper than {_MAX_TYPE_DEPTH}",
-                )
             visited.add(parent)
             nxt = _resolve_type(parent, self._ctx)
             if nxt is None:
@@ -793,13 +808,16 @@ class _Descent:
             return _Shape(unresolved=error)
         # §2.8: a named type that is not a primitive is a "bare value record"
         # — a map — even when it declares no fields.
-        return _Shape(fields=fields)
+        return _Shape(fields=fields, links=links)
 
     # -- §7.3 validate_value --------------------------------------------
 
-    def value(self, value: Any, spec: Any, depth: int) -> _Verdict:
-        if depth > _MAX_VALUE_DEPTH:
-            return f"value nests deeper than {_MAX_VALUE_DEPTH}"
+    def value(self, value: Any, spec: Any, level: int) -> _Verdict:
+        """``value`` against ``spec``, ``level`` levels down the path.
+
+        `array_of`, `map_of` and `union_of` spend no level (-M Am. 2 §10.3):
+        an element, a key, a value and a variant are judged at the level of
+        the member that holds them."""
         if not isinstance(spec, dict):
             return "field-spec is not a map"
 
@@ -807,38 +825,31 @@ class _Descent:
             if not isinstance(value, list):
                 return "expected array (field has array_of)"
             return _first(
-                (f"element {i}", self.value(el, spec["array_of"], depth + 1))
+                (f"element {i}", self.value(el, spec["array_of"], level))
                 for i, el in enumerate(value)
             )
 
         if "map_of" in spec:
             if not isinstance(value, dict):
                 return "expected map (field has map_of)"
+            # NATIVE-TYPE-SYSTEM §7.3's key arm, `primitive/string` when no
+            # `key_type` is declared: -M Am. 2 §10.4, *"`map_of` (its keys and
+            # its values)"* — the key type is part of the declared type.
             key_spec = {"type_ref": spec.get("key_type", "primitive/string")}
             return _first(
                 pair
                 for k, v in value.items()
                 for pair in (
-                    (f"key {k!r}", self.value(k, key_spec, depth + 1)),
-                    (f"value at {k!r}", self.value(v, spec["map_of"], depth + 1)),
+                    (f"key {k!r}", self.value(k, key_spec, level)),
+                    (f"value at {k!r}", self.value(v, spec["map_of"], level)),
                 )
             )
 
         if "union_of" in spec:
-            return self._union(value, spec["union_of"], depth)
+            return self._union(value, spec["union_of"], level)
 
         if "type_ref" in spec:
-            ref = spec["type_ref"]
-            if not isinstance(ref, str):
-                return "type_ref is not a type name"
-            shape = self.shape(ref)
-            if shape.primitive is not None:
-                return _primitive_check(shape.primitive, value)
-            if shape.fields is None:
-                return f"declared type {ref} does not resolve ({shape.unresolved})"
-            if not isinstance(value, dict):
-                return f"declared {ref}, a record type, and the value is not a map"
-            return self.members(value, shape.fields, depth + 1)
+            return self._type_ref(value, spec["type_ref"], level)
 
         if "type_param" in spec:
             # §7.3 makes a `type_param` reaching validation an error, because
@@ -850,7 +861,28 @@ class _Descent:
         # of the five primary members.
         return "field-spec declares none of type_ref, array_of, map_of, union_of, type_param"
 
-    def _union(self, value: Any, variants: Any, depth: int) -> _Verdict:
+    def _type_ref(self, value: Any, ref: Any, level: int) -> _Verdict:
+        """A `type_ref`: each `extends` link followed is a level, and so is the
+        descent into a record's value (-M Am. 2 §10.3). A primitive's value is
+        not nested, so validating it spends none."""
+        if not isinstance(ref, str):
+            return "type_ref is not a type name"
+        shape = self.shape(ref)
+        if shape.unresolved is not None:
+            return f"declared type {ref} does not resolve ({shape.unresolved})"
+        level += shape.links
+        if level > MAX_VALIDATE_LEVELS:
+            return f"declared {ref}: {_too_deep()}"
+        if shape.primitive is not None:
+            return _primitive_check(shape.primitive, value)
+        level += 1
+        if level > MAX_VALIDATE_LEVELS:
+            return f"declared {ref}: {_too_deep()}"
+        if not isinstance(value, dict) or shape.fields is None:
+            return f"declared {ref}, a record type, and the value is not a map"
+        return self.members(value, shape.fields, level)
+
+    def _union(self, value: Any, variants: Any, level: int) -> _Verdict:
         """§7.3.1: the value is of the union's type when it is of ANY
         variant's. Undecided — no variant matched and one could not be
         judged — is :data:`_UNCHECKED`, not a failure."""
@@ -858,7 +890,7 @@ class _Descent:
             return "union_of declares no variants"
         undecided = False
         for variant in variants:
-            verdict = self.value(value, variant, depth)
+            verdict = self.value(value, variant, level)
             if verdict is None:
                 return None
             if isinstance(verdict, _Unchecked):
@@ -871,11 +903,11 @@ class _Descent:
         self,
         data: dict[str, Any],
         fields: dict[str, dict[str, Any]],
-        depth: int,
+        level: int,
     ) -> _Verdict:
         """A record's members: §7.2's presence rule, then each by its spec."""
         return _first(
-            (f"member {name}", self.member(data, name, fields[name], depth))
+            (f"member {name}", self.member(data, name, fields[name], level))
             for name in fields
         )
 
@@ -884,7 +916,7 @@ class _Descent:
         data: dict[str, Any],
         name: str,
         spec: dict[str, Any],
-        depth: int,
+        level: int,
     ) -> _Verdict:
         optional = spec.get("optional") is True
         if name not in data:
@@ -899,7 +931,7 @@ class _Descent:
         # moved here, because M3 does not ask it to be).
         if value is None and optional and ("array_of" in spec or "map_of" in spec):
             return None
-        return self.value(value, spec, depth)
+        return self.value(value, spec, level)
 
 
 def _first(verdicts: Iterable[tuple[str, _Verdict]]) -> _Verdict:
@@ -918,12 +950,14 @@ def _first(verdicts: Iterable[tuple[str, _Verdict]]) -> _Verdict:
 def _structural_check(
     entity_data: dict[str, Any],
     fields: dict[str, dict[str, Any]],
-    ctx: HandlerContext,
+    descent: _Descent,
+    level: int,
 ) -> tuple[list[_Violation], list[str]]:
     """Required-field presence, and every member of its declared type.
 
     Returns ``(violations, unchecked)`` — ``unchecked`` names the top-level
-    members the walk could not judge (:class:`_Descent`).
+    members the walk could not judge (:class:`_Descent`). ``level`` is the
+    `extends` links the entity's own type spent (-M Am. 2 §10.3).
 
     **`field` is the TOP-LEVEL member** (core §3.10 as -M M3 states it):
     *"`field` names the member of the entity's `data` whose check failed —
@@ -931,11 +965,10 @@ def _structural_check(
     top-level member not of its declared type, so one violation per failing
     member, never a dotted path — a `map_of` key may itself contain a `.`.
     """
-    descent = _Descent(ctx)
     out: list[_Violation] = []
     unchecked: list[str] = []
     for fname in fields:
-        verdict = descent.member(entity_data, fname, fields[fname], 0)
+        verdict = descent.member(entity_data, fname, fields[fname], level)
         if isinstance(verdict, _Unchecked):
             unchecked.append(fname)
         elif verdict is not None:

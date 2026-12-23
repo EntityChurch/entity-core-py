@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-09 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
+_Updated: 2026-12-10 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.15 (suite 1.4), `EXTENSION-CONTENT` v3.9 and `EXTENSION-COMPUTE` 3.41, with core `-M` and `-N` and the COMPUTE and CONTINUATION drafts ahead of their fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-09 at `7707 passed, 81 skipped, 2 xfailed in 192.82s`, exit 0.** The
+measured 2026-12-10 at `7921 passed, 81 skipped, 4 xfailed in 210.25s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,33 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## Content v3.9, a sub-dispatch checked under its own authority, and a mint that passes on no more than it holds (2026-12-09, latest)
+## The peer's own act ends at its own dispatch, a resume delivers only where it may, and a dial names its peer (2026-12-10, latest)
+
+The rulings on the security batch's readings, built with the amendments that carry them: core `-C` Amendment 7, `-M`
+Amendment 2 and `-N` Amendment 1, and Amendment 1 of the COMPUTE and CONTINUATION drafts. Each change is listed with
+what a caller must do in `CHANGELOG.md` under `[Unreleased]`.
+
+- **Security: only the dispatch the peer itself makes is the peer's own act.** A handler the peer started (a timer, a
+  hook, startup work) is checked under its own grant, or the capability it supplies, on everything it dispatches.
+- **Security: on a connection this peer dialed over `plain`, a request with no `expires_at` was served**; it is refused,
+  as on connections this peer accepted. Requests this peer sends back over a session another peer opened now carry one.
+- **Security: `system/attestation:supersede` no longer reveals which attestations this peer holds.**
+- **A handler registered under a revoked capability answers `403`**; the catch-all storage handler answered `501` in
+  its place, and the revocation was never read.
+- **A resume or install that would deliver to another peer's inbox is `400 missing_deliver_token`**, judged before
+  anything is consumed; a resume takes only a well-formed suspended entry; a result's delivery token carries the
+  caller's delegation limits; and a suspension names whoever began the chain.
+- **`system/role` and IDENTITY controller capabilities pass on no more than the caller's capability could.**
+- **`system/type:validate` counts 64 levels as specified**, and names `extends` when a definition's parent does not
+  resolve. Type comparison no longer hangs the peer on a cycle of unnamed types.
+- **A closure inside a captured record or array keeps its authority**, as one bound directly does.
+- **The SDK's `connect` and the CLI name the peer they dial**, or decide on the identity that answered and say so.
+- **Measured with the Go implementation's cross-implementation validator**: every row this round adds or moves passes. Pass 1 at SHA-256
+  **`2062 · 2043 P · 17 W · 0 F · 2 S @ sha256:ff20a00f…26ae`**: one skip is the declared §3.3 row (`SA-PY-36`); the other is
+  a new row whose control cannot be built at a peer with a catch-all storage handler, reported to the validator's
+  maintainers. Every other pass that runs for this peer exits 0.
+
+## Content v3.9, a sub-dispatch checked under its own authority, and a mint that passes on no more than it holds (2026-12-09)
 
 Entity Core Protocol 0.8.4.15 with `EXTENSION-CONTENT` v3.9 built ahead of its fold, the core proposals `-M` (with its
 Amendment 1) and `-N`, and the COMPUTE and CONTINUATION drafts. Each change is listed with what a caller must do in

@@ -201,7 +201,9 @@ class TestEntityNativeDispatch:
         assert result["result"]["data"]["code"] == "not_found"
 
     @pytest.mark.asyncio
-    async def test_missing_expression_path_404(self, setup):
+    async def test_an_expression_path_naming_no_entity_is_501(self, setup):
+        """Core §6.1 *No runnable body*: *"its `expression_path` names no
+        entity"* → 501 `unsupported_operation` (was 404 `not_found`)."""
         ext, cs, et, ep, keypair = setup
         ctx = _handler_ctx(ep, keypair.peer_id)
 
@@ -211,10 +213,14 @@ class TestEntityNativeDispatch:
             eval_capability=WILDCARD_CAP,
             handler_ctx=ctx,
         )
-        assert result["status"] == 404
+        assert result["status"] == 501
+        assert result["result"]["data"]["code"] == "unsupported_operation"
 
     @pytest.mark.asyncio
-    async def test_non_compute_entity_at_expression_path_400(self, setup):
+    async def test_non_compute_entity_at_expression_path_is_501(self, setup):
+        """Core §6.1 *No runnable body*: *"its expression is of a kind this
+        peer cannot evaluate"* → 501 `unsupported_operation`, never 400
+        `invalid_expression` — the caller sent no expression."""
         ext, cs, et, ep, keypair = setup
         not_compute = Entity(type="app/data", data={"x": 1})
         et.set("app/foo/expr", _store(cs, not_compute))
@@ -227,8 +233,9 @@ class TestEntityNativeDispatch:
             eval_capability=WILDCARD_CAP,
             handler_ctx=ctx,
         )
-        assert result["status"] == 400
-        assert result["result"]["data"]["code"] == "invalid_expression"
+        assert result["status"] == 501
+        assert result["result"]["type"] == "system/protocol/error"
+        assert result["result"]["data"]["code"] == "unsupported_operation"
 
 
 # ============================================================================
