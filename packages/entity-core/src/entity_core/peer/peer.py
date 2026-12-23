@@ -11,9 +11,10 @@ Connect uses EXECUTE messages for handshake.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -329,6 +330,41 @@ class _Unreachable:
     """
 
     error: BaseException
+
+
+@dataclass(frozen=True)
+class _NoOpenConnection:
+    """*"No session is open to the target, and none may be begun."*
+
+    post-0.8.4 -I I1: the outcome of a dispatch marked ``open_connection_only``
+    that found no session to carry it. It is neither :class:`_Unreachable`
+    (no attempt to reach the target was made) nor a credential.
+    """
+
+
+class NoOpenConnectionError(ConnectionError):
+    """No open session to the peer, and the dispatch may not begin one.
+
+    post-0.8.4 -I I1: raised where a dispatch marked ``open_connection_only``
+    would otherwise dial. Answered on the wire as ``503 no_open_connection``.
+    """
+
+
+def _no_open_connection(uri: str) -> ExecuteResult:
+    """``503 no_open_connection`` (post-0.8.4 -I I2; core §6.12, §3.3).
+
+    Its own code, and not ``connection_broken`` or ``bad_gateway``: no frame
+    was sent and no attempt to reach the target was made, and a caller that
+    retries on the one or reconnects on the other would dial — the act the
+    mark forbids.
+    """
+    return ExecuteResult(
+        status=503, code="no_open_connection",
+        error=(
+            f"no session is open to the peer named by {uri}, and this dispatch "
+            f"is marked open_connection_only, so none was begun (core §6.8)"
+        ),
+    )
 
 
 def _pre_establishment_refusal(
@@ -1425,6 +1461,7 @@ class Peer:
                 reactive_trigger: bool = False,
                 presenting: dict[str, Any] | None = None,
                 ceiling_pattern: str | None = None,
+                open_connection_only: bool = False,
             ) -> ExecuteResult:
                 """Execute a request from an extension using system grant.
 
@@ -1446,6 +1483,9 @@ class Peer:
                 credential, checked where it arrives, and the full-access
                 grant below is not used. ``ceiling_pattern`` names the handler
                 whose own grant confines what may be sent (§6.8).
+
+                ``open_connection_only`` (post-0.8.4 -I I1): an extension
+                starting a pass that may not dial — a timer's — marks it here.
                 """
                 if presenting is not None:
                     ceiling: dict[str, Any] = {}
@@ -1465,6 +1505,7 @@ class Peer:
                         reactive_trigger=reactive_trigger,
                         origin=DispatchOrigin.REQUEST,
                         presenting=presenting,
+                        open_connection_only=open_connection_only,
                     )
                 # Use full access grant for extension operations
                 system_grant = {
@@ -1489,6 +1530,7 @@ class Peer:
                     included=included,
                     reactive_trigger=reactive_trigger,
                     origin=DispatchOrigin.REQUEST,
+                    open_connection_only=open_connection_only,
                 )
 
             for ext_config in state.extensions:
@@ -2311,7 +2353,9 @@ class Peer:
         )
         return None
 
-    async def ensure_connected(self, peer_id: str) -> None:
+    async def ensure_connected(
+        self, peer_id: str, *, open_connection_only: bool = False,
+    ) -> None:
         """Connect-if-needed seam (EXTENSION-NETWORK §4.1 step 1).
 
         Reuses the pooled outbound binding when one exists, else resolves
@@ -2325,7 +2369,18 @@ class Peer:
         instead of the pseudocode's ``system/protocol/connect hello``
         (which is the responder-side handshake op and cannot dial — Go
         spec-issue 4, converged on cohort-wide).
+
+        ``open_connection_only`` (post-0.8.4 -I I1): connected already, by a
+        pooled session or one the peer opened to us, or
+        :class:`NoOpenConnectionError` — nothing is dialed.
         """
+        if open_connection_only:
+            if (
+                self._remote_pool.open_connection(peer_id) is None
+                and self._inbound_for_reentry(peer_id) is None
+            ):
+                raise NoOpenConnectionError(peer_id)
+            return
         await self._remote_pool.get_connection(peer_id)
 
     def evict_remote_connection(self, peer_id: str) -> bool:
@@ -3040,6 +3095,7 @@ class Peer:
         included: dict[bytes, dict[str, Any]] | None = None,
         reentry: ReentryChannel | None = None,
         result_delivery: dict[str, Any] | None = None,
+        open_connection_only: bool = False,
     ) -> ExecuteResult:
         """Execute an operation on a remote peer.
 
@@ -3060,6 +3116,10 @@ class Peer:
             dispatch_capability_chain: full authority chain for the above
                 (collect_chain_bundle output) → dispatched envelope
                 `included` per §4.3. Ignored unless the entity is set.
+            open_connection_only: post-0.8.4 -I I1 and NETWORK §10 step 1a —
+                carried by a session already open to the target, either
+                direction, or ``503 no_open_connection``. See
+                :meth:`_remote_execute_open_only`.
 
         Returns:
             ExecuteResult with status and result/error.
@@ -3092,6 +3152,100 @@ class Peer:
         # dispatch stays byte-identical (bounds dropped).
         wire_bounds = _wire_bounds_for_dispatch(bounds)
 
+        async def via_inbound(channel: ReentryChannel) -> ExecuteResult:
+            """Originate over an accepted inbound connection (§6.11 (b))."""
+            # EXTENSION-SIGNALING §6.5 (b) "Delivery + timing": on a
+            # symmetric rendezvous establishment our originating
+            # authority IS the reciprocal grant, and it lands ≈1 round
+            # trip after the channel opens. Originating inside that
+            # window would dispatch under the cap we minted for THEM —
+            # `grantee != author`, a guaranteed 401. So gate on
+            # grant-received, bounded: on expiry we fall through and let
+            # the dispatch fail closed rather than block. A counterpart
+            # that never adopts the grant therefore degrades to
+            # one-directional, not to a hang.
+            #
+            # Only on a rendezvous establishment: a dial-by-address
+            # acceptor is asymmetric, expects no grant, and must not pay
+            # the wait.
+            await self._await_reciprocal_grant(channel.conn_state, peer_id)
+            try:
+                response = await channel.execute(
+                    uri, operation, params,
+                    capability=dispatch_capability_entity,
+                    capability_chain=dispatch_capability_chain,
+                    resource_targets=resource_targets,
+                    bounds=wire_bounds,
+                    included=list(included.values()) if included else None,
+                    result_delivery=result_delivery,
+                )
+            except Exception as re:
+                logger.warning(
+                    "Reentry execute to %s failed: %s", peer_id[:16], re,
+                )
+                # Y-1: **a `502` carries `bad_gateway`.** These three
+                # sites answered a bare status with a prose message and no
+                # code, so a caller keying on `code` saw `None` and could
+                # not tell an upstream failure from any other 502 — which
+                # is what Y-1's row exists for: *"this peer, acting for
+                # the caller, got no usable answer."*
+                #
+                # ⚠ `network_error` is **not a wire code** (go `-06-c`
+                # §1): an upstream failure answered on the wire is a
+                # `502`. The string here is the §3.3 default, not a
+                # synonym for the exception we caught.
+                return ExecuteResult(
+                    status=502, code="bad_gateway",
+                    error=f"Reentry execute failed: {re}",
+                )
+            return _remote_execute_result(response)
+
+        async def via_pool(conn: Any) -> ExecuteResult | None:
+            """Send over a pooled outbound connection.
+
+            ``None`` is a transport error on a connection believed active,
+            already demoted and evicted (Amendment 12 §A1): the caller decides
+            what the redispatch may do.
+            """
+            try:
+                response = await conn.execute(
+                    uri, operation, params, resource=resource,
+                    capability_override=dispatch_capability_entity,
+                    capability_chain_override=dispatch_capability_chain,
+                    bounds=wire_bounds,
+                    # V7 §3.3 v7.51: forward the request envelope's included to the
+                    # wire — a dispatcher routing locally-originated entities to a
+                    # remote peer MUST NOT drop them.
+                    included=list(included.values()) if included else None,
+                    deliver_to=(result_delivery or {}).get("deliver_to"),
+                    deliver_token_entity=(result_delivery or {}).get("token"),
+                    deliver_token_chain=(result_delivery or {}).get("chain"),
+                )
+            except Exception as e:
+                # Amendment 12 §A1: transport error on a connection believed
+                # active — the §10-step-1 direct-dispatch seam. Evict the dead
+                # conn AND demote peer liveness to `suspect` (idempotent under
+                # the no-clobber guard). This is the seam that both observes
+                # the send error and holds peer_id (seam rule); the RELAY
+                # terminal-hop below MUST NOT demote (ruling E). The mark does
+                # not change what this observation means (NETWORK §10.4).
+                self._remote_pool.demote_on_transport_error(peer_id, conn, e)
+                logger.warning("Remote execute to %s failed: %s", peer_id[:16], e)
+                nonlocal transport_error
+                transport_error = e
+                return None
+            # §5.4 adaptive suppression: a successful exchange counts as
+            # liveness — keepalive pings are skipped while active.
+            self._remote_pool.note_activity(peer_id)
+            return _remote_execute_result(response)
+
+        transport_error: BaseException | None = None
+
+        if open_connection_only:
+            return await self._remote_execute_open_only(
+                uri, peer_id, reentry, via_pool, via_inbound,
+            )
+
         # Resolve a dialable outbound connection. Pool first: a peer reachable
         # via a transport profile (incl. a genuinely bidirectional one that
         # also dialed us) keeps its pooled outbound path unchanged.
@@ -3116,51 +3270,7 @@ class Peer:
                     "[dispatch:reentry] no outbound route to %s; "
                     "originating over inbound connection", peer_id[:16],
                 )
-                # EXTENSION-SIGNALING §6.5 (b) "Delivery + timing": on a
-                # symmetric rendezvous establishment our originating
-                # authority IS the reciprocal grant, and it lands ≈1 round
-                # trip after the channel opens. Originating inside that
-                # window would dispatch under the cap we minted for THEM —
-                # `grantee != author`, a guaranteed 401. So gate on
-                # grant-received, bounded: on expiry we fall through and let
-                # the dispatch fail closed rather than block. A counterpart
-                # that never adopts the grant therefore degrades to
-                # one-directional, not to a hang.
-                #
-                # Only on a rendezvous establishment: a dial-by-address
-                # acceptor is asymmetric, expects no grant, and must not pay
-                # the wait.
-                await self._await_reciprocal_grant(reentry.conn_state, peer_id)
-                try:
-                    response = await reentry.execute(
-                        uri, operation, params,
-                        capability=dispatch_capability_entity,
-                        capability_chain=dispatch_capability_chain,
-                        resource_targets=resource_targets,
-                        bounds=wire_bounds,
-                        included=list(included.values()) if included else None,
-                        result_delivery=result_delivery,
-                    )
-                except Exception as re:
-                    logger.warning(
-                        "Reentry execute to %s failed: %s", peer_id[:16], re,
-                    )
-                    # Y-1: **a `502` carries `bad_gateway`.** These three
-                    # sites answered a bare status with a prose message and no
-                    # code, so a caller keying on `code` saw `None` and could
-                    # not tell an upstream failure from any other 502 — which
-                    # is what Y-1's row exists for: *"this peer, acting for
-                    # the caller, got no usable answer."*
-                    #
-                    # ⚠ `network_error` is **not a wire code** (go `-06-c`
-                    # §1): an upstream failure answered on the wire is a
-                    # `502`. The string here is the §3.3 default, not a
-                    # synonym for the exception we caught.
-                    return ExecuteResult(
-                        status=502, code="bad_gateway",
-                        error=f"Reentry execute failed: {re}",
-                    )
-                return _remote_execute_result(response)
+                return await via_inbound(reentry)
             logger.warning(
                 "Remote execute to %s failed (no route): %s", peer_id[:16], e,
             )
@@ -3170,40 +3280,65 @@ class Peer:
                 error=f"Remote execute failed: {e}",
             )
 
-        try:
-            response = await conn.execute(
-                uri, operation, params, resource=resource,
-                capability_override=dispatch_capability_entity,
-                capability_chain_override=dispatch_capability_chain,
-                bounds=wire_bounds,
-                # V7 §3.3 v7.51: forward the request envelope's included to the
-                # wire — a dispatcher routing locally-originated entities to a
-                # remote peer MUST NOT drop them.
-                included=list(included.values()) if included else None,
-                deliver_to=(result_delivery or {}).get("deliver_to"),
-                deliver_token_entity=(result_delivery or {}).get("token"),
-                deliver_token_chain=(result_delivery or {}).get("chain"),
-            )
-            # §5.4 adaptive suppression: a successful exchange counts as
-            # liveness — keepalive pings are skipped while active.
-            self._remote_pool.note_activity(peer_id)
-            return _remote_execute_result(response)
-        except Exception as e:
-            # Amendment 12 §A1: transport error on a connection believed
-            # active — the §10-step-1 direct-dispatch seam. Evict the dead
-            # conn AND demote peer liveness to `suspect` (idempotent under
-            # the no-clobber guard). This is the seam that both observes
-            # the send error and holds peer_id (seam rule); the RELAY
-            # terminal-hop below MUST NOT demote (ruling E).
-            self._remote_pool.demote_on_transport_error(peer_id, conn, e)
-            logger.warning("Remote execute to %s failed: %s", peer_id[:16], e)
-            # Y-1: `502` default code — see the note at the reentry site.
-            return ExecuteResult(
-                status=502, code="bad_gateway",
-                error=f"Remote execute failed: {e}",
-            )
+        result = await via_pool(conn)
+        if result is not None:
+            return result
+        # Y-1: `502` default code — see the note at the reentry site.
+        return ExecuteResult(
+            status=502, code="bad_gateway",
+            error=f"Remote execute failed: {transport_error}",
+        )
 
-    async def _relay_deliver_inner(self, destination: str, inner_entity: Any) -> bool:
+    async def _remote_execute_open_only(
+        self,
+        uri: str,
+        peer_id: str,
+        reentry: ReentryChannel | None,
+        via_pool: Callable[[Any], Awaitable[ExecuteResult | None]],
+        via_inbound: Callable[[ReentryChannel], Awaitable[ExecuteResult]],
+    ) -> ExecuteResult:
+        """NETWORK §10 step 1a: a marked dispatch takes rung 1 or nothing.
+
+        post-0.8.4 -I I1 and arch's `open_connection_only` proposal (N1–N3):
+
+        1. **An open session this peer dialed** — pooled, its transport not
+           ended (:meth:`RemoteConnectionPool.open_connection`). An
+           establishment another dispatch has in flight is not awaited.
+        2. **Else a full-duplex session the target opened to us** — the
+           inbound connection this dispatch descends from, or any live one
+           accepted from the target. Under the mark this is a MUST, not
+           §6.5.1b's MAY: the only alternative is a refusal.
+        3. **Else ``503 no_open_connection``**, which writes no peer status,
+           evicts nothing and opens no failure episode (N3): no send was
+           attempted, so nothing about the target was observed.
+
+        A transport error on rung 1's send is still the seam's demotion —
+        ``via_pool`` has demoted and evicted before it returns ``None`` — and
+        the redispatch keeps the mark: it runs step 1a once more, which can
+        only find the accepted session or refuse. It never dials.
+        """
+        conn = self._remote_pool.open_connection(peer_id)
+        if conn is not None:
+            result = await via_pool(conn)
+            if result is not None:
+                return result
+            logger.debug(
+                "[dispatch:open-only] the session to %s failed under the send "
+                "and was demoted; the redispatch keeps the mark", peer_id[:16],
+            )
+        if reentry is None or peer_id != reentry.remote_peer_id:
+            reentry = self._inbound_for_reentry(peer_id)
+        if reentry is not None and peer_id == reentry.remote_peer_id:
+            return await via_inbound(reentry)
+        logger.debug(
+            "[dispatch:open-only] no open session to %s; nothing dialed "
+            "(post-0.8.4 -I, NETWORK §10.4)", peer_id[:16],
+        )
+        return _no_open_connection(uri)
+
+    async def _relay_deliver_inner(
+        self, destination: str, inner_entity: Any, *, open_connection_only: bool = False,
+    ) -> bool:
         """EXTENSION-RELAY §3.1.1 terminal-hop delivery hookpoint — raw-frame.
 
         Push the source's *original inner-envelope bytes* to ``destination`` as
@@ -3250,12 +3385,19 @@ class Peer:
         if not frame:
             return False
 
-        try:
-            conn = await self._remote_pool.get_connection(destination)
-        except Exception:
-            # Unreachable (no live session + no dialable transport profile) →
-            # caller does the §6.2.1 Mode-S fallback.
-            return False
+        if open_connection_only:
+            # post-0.8.4 -I I1: a terminal hop under the mark uses an open
+            # session or none — unreachable, and the Mode-S fallback owns it.
+            conn = self._remote_pool.open_connection(destination)
+            if conn is None:
+                return False
+        else:
+            try:
+                conn = await self._remote_pool.get_connection(destination)
+            except Exception:
+                # Unreachable (no live session + no dialable transport
+                # profile) → caller does the §6.2.1 Mode-S fallback.
+                return False
         send_raw = getattr(conn, "send_raw_frame", None)
         if send_raw is None:
             # Transport with no raw-frame primitive — treat as unreachable for
@@ -7715,9 +7857,16 @@ class Peer:
         return True
 
     async def _target_minted_credential(
-        self, uri: str,
-    ) -> tuple[dict[str, Any], list[dict[str, Any]] | None] | None | _Unreachable:
+        self, uri: str, *, open_connection_only: bool = False,
+    ) -> (
+        tuple[dict[str, Any], list[dict[str, Any]] | None]
+        | None | _Unreachable | _NoOpenConnection
+    ):
         """Connect to the target and return the grant it minted for us.
+
+        Under post-0.8.4 -I's ``open_connection_only`` it connects to nothing:
+        the grant of an open pooled session, else ``None`` if an accepted
+        session is live, else :class:`_NoOpenConnection`.
 
         §6.9a.2 / DRAFT 2 §5 — the `authenticate` response's grant, which the
         target minted and which names this peer. It is PD-2's presented
@@ -7752,7 +7901,13 @@ class Peer:
         if target_peer == self.peer_id:
             return None
         try:
-            endpoint = await self._remote_pool.get_connection(target_peer)
+            if open_connection_only:
+                open_endpoint = self._remote_pool.open_connection(target_peer)
+                if open_endpoint is None:
+                    raise NoOpenConnectionError(target_peer)
+                endpoint = open_endpoint
+            else:
+                endpoint = await self._remote_pool.get_connection(target_peer)
         except Exception as e:
             # ⛔ **UNREACHABLE MEANS *NO ROUTE*, NOT *THE POOL COULD NOT
             # DIAL*, AND ASKING THE POOL ALONE IS THE SAME ERROR C-4 CORRECTS
@@ -7786,6 +7941,8 @@ class Peer:
                     "no credential", target_peer[:16],
                 )
                 return None
+            if isinstance(e, NoOpenConnectionError):
+                return _NoOpenConnection()
             logger.debug(
                 "[dispatch:outbound] %s could not be reached to receive its "
                 "grant: %s", target_peer[:16], e,
@@ -8249,6 +8406,7 @@ class Peer:
         seed_included: dict[bytes, dict[str, Any]] | None = None,
         reentry: ReentryChannel | None = None,
         seed_origin: DispatchOrigin = DispatchOrigin.REQUEST,
+        seed_open_connection_only: bool = False,
     ) -> Callable[..., Any]:
         """Build the `_execute_dispatcher` closure handed to a HandlerContext.
 
@@ -8269,6 +8427,10 @@ class Peer:
         serving a caller stays the caller's. A sub-dispatch that re-roots at a
         presented ``propagated_caller_capability`` serves that capability, so
         it is a caller's request (go ``makeLocalExecute``'s ``childOrigin``).
+
+        Core -I I1: the ``open_connection_only`` mark of the context this
+        closure serves is ORed into every sub-dispatch it makes. A caller may
+        add the mark; no argument removes it.
         """
 
         async def execute_dispatcher(
@@ -8289,6 +8451,7 @@ class Peer:
             reactive_trigger: bool = False,
             result_delivery: dict[str, Any] | None = None,
             presenting: dict[str, Any] | None = None,
+            open_connection_only: bool = False,
         ) -> ExecuteResult:
             return await self._dispatch_local_execute(
                 uri,
@@ -8320,6 +8483,7 @@ class Peer:
                 reactive_trigger=reactive_trigger,
                 result_delivery=result_delivery,
                 presenting=presenting,
+                open_connection_only=seed_open_connection_only or open_connection_only,
                 origin=(
                     seed_origin
                     if capability_absent(propagated_caller_capability)
@@ -10156,6 +10320,7 @@ class Peer:
         included: dict[bytes, dict[str, Any]] | None = None,
         reentry: ReentryChannel | None = None,
         reactive_trigger: bool = False,
+        open_connection_only: bool = False,
     ) -> ExecuteResult:
         """A dispatch a peer makes FOR a principal, under that principal's
         credential, checked where it arrives (deliver-token DRAFT 2 §2.4).
@@ -10279,6 +10444,7 @@ class Peer:
                 uri, operation, params, resource_targets,
                 dispatch_capability_entity=presenting,
                 dispatch_capability_chain=bundle,
+                open_connection_only=open_connection_only,
                 bounds=bounds,
                 included=included,
                 reentry=reentry,
@@ -10296,6 +10462,7 @@ class Peer:
                 included=included,
                 reentry=reentry,
                 origin=DispatchOrigin.REQUEST,
+                open_connection_only=open_connection_only,
             )
 
         if ceiling and not capability_absent(ceiling):
@@ -10375,6 +10542,7 @@ class Peer:
             reentry=reentry,
             reactive_trigger=reactive_trigger,
             origin=DispatchOrigin.REQUEST,
+            open_connection_only=open_connection_only,
         )
 
     async def _dispatch_local_execute(
@@ -10398,6 +10566,7 @@ class Peer:
         result_delivery: dict[str, Any] | None = None,
         origin: DispatchOrigin = DispatchOrigin.REQUEST,
         presenting: dict[str, Any] | None = None,
+        open_connection_only: bool = False,
     ) -> ExecuteResult:
         """Dispatch an internal execute request to handlers.
 
@@ -10432,6 +10601,10 @@ class Peer:
                 ``caller_capability`` is then only the ceiling on what the
                 deliverer may send, and may be empty. See
                 :meth:`_dispatch_presenting`.
+            open_connection_only: Core -I I1 — this dispatch, and every
+                sub-dispatch it causes here, begins no session: a remote
+                target is reached over a session already open to it, or the
+                answer is ``503 no_open_connection``. Never on the wire.
 
         Returns:
             ExecuteResult with status and result/error.
@@ -10444,6 +10617,7 @@ class Peer:
                 bounds, chain_id, resource_targets,
                 included=included, reentry=reentry,
                 reactive_trigger=reactive_trigger,
+                open_connection_only=open_connection_only,
             )
 
         # ⛔ **No principal, and not the peer's own act: no authority** — core
@@ -10557,7 +10731,16 @@ class Peer:
                     # peers of its choosing. Refusing those without a dial is
                     # the same answer reached without the reach, which is not
                     # what the ruling forbids.
-                    credential = await self._target_minted_credential(uri)
+                    credential = await self._target_minted_credential(
+                        uri,
+                        # Only when set: an unmarked call is made as before.
+                        **({"open_connection_only": True} if open_connection_only else {}),
+                    )
+                    if isinstance(credential, _NoOpenConnection):
+                        # post-0.8.4 -I I1: the credential rides the session
+                        # that would carry the dispatch, and under the mark
+                        # none may be begun. Nothing was dialed.
+                        return _no_open_connection(uri)
                     if isinstance(credential, _Unreachable):
                         # ⭐ **C-4: A CONNECT THAT FAILS ENDS BEFORE THE GATE
                         # — UNREACHABLE, NEVER `403`.** arch
@@ -10682,6 +10865,7 @@ class Peer:
                 # caller and has no dialable route.
                 reentry=reentry,
                 result_delivery=result_delivery,
+                open_connection_only=open_connection_only,
             )
 
         # Extract handler-relative path from URI or absolute path
@@ -10871,6 +11055,7 @@ class Peer:
             sub_included,
             reentry=reentry,
             seed_origin=origin,
+            seed_open_connection_only=open_connection_only,
         )
 
         # Create context for handler with its own grant
@@ -10899,6 +11084,8 @@ class Peer:
             # False, so the marker tags only the one advance the delivery
             # mechanism initiated, never the continuation's onward dispatches.
             reactive_trigger=reactive_trigger,
+            # post-0.8.4 -I I1: inherited, unlike the marker above.
+            open_connection_only=open_connection_only,
             caller_capability_hash=caller_cap_hash,
             caller_capability_granter_peer_id=caller_cap_granter_frame,  # V7 §PR-8
             remote_identity_hash=effective_author_identity_hash,
@@ -10907,7 +11094,11 @@ class Peer:
             _execute_dispatcher=execute_dispatcher,
             keypair=self.keypair,
             included=sub_included,
-            relay_send=self._relay_deliver_inner,
+            # A marked context's terminal hop dials nothing (post-0.8.4 -I).
+            relay_send=(
+                functools.partial(self._relay_deliver_inner, open_connection_only=True)
+                if open_connection_only else self._relay_deliver_inner
+            ),
             admit_carried=self._admit_carried,  # EXTENSION-INBOX §3.2a step 5
             # A sub-dispatch of a wire request answers on the same connection.
             active_hash_format=(

@@ -18,13 +18,14 @@ Construction:
 from entity_core.peer.builder import PeerBuilder
 from entity_core.peer.connection import Connection
 from entity_core.peer.extensions import Extension, ExtensionContext
-from entity_core.peer.peer import Peer
+from entity_core.peer.peer import NoOpenConnectionError, Peer
 from entity_core.peer.remote import RemoteConnectionPool
 
 __all__ = [
     "Connection",
     "Extension",
     "ExtensionContext",
+    "NoOpenConnectionError",
     "Peer",
     "PeerBuilder",
     "RemoteConnectionPool",

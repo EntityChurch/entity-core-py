@@ -2001,3 +2001,13 @@ V7 §5.2's four dimensions, §6.3's path check, scope canonicalization, resource
   ⚠ **Same round: `write_session` dropped the emit's status**, so a refused slot write delivered a token the slot (the
   index a withdrawal names) did not name. It raises `SessionWriteRefusedError` now. A write whose result is ignored is
   a write that is assumed to have landed.
+
+- **AN ALLOWANCE WIDENS ACCESS, SO ONLY `true` CARRIES IT.** *2026-12-08, CR-4 at the 0.8.4.10
+  fold; go `-08-b` §2. Enforcement point:
+  `tests/integration/test_compute_a_reactive_re_evaluation_verifies_its_installation.py::test_cr_4_only_the_value_true_carries_the_allowance`.*
+  Compute read `allowances.content_store_access` with `bool(...)`, so `1`, `"yes"` or `[True]` let an
+  evaluation resolve any hash in the store. A field that *narrows* can fail open on a loose read
+  only by being ignored; one that *widens* fails open on any truthy value. **Searched every
+  `allowances` reader:** query compares `scope == "content_store"` exactly and delegation compares
+  allowances by byte equality, so this was the one instance. 3.40 names no value; the reading is
+  shared with go and routed.

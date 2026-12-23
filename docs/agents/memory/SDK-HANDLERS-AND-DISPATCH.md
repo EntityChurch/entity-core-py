@@ -380,3 +380,29 @@
   (`capability-policy`, `inbox`, `held-capability`): an unlisted kind and a missed one are
   indistinguishable from that file, and the one with no sweeper is a row so the next person to
   write one finds the retention waiting rather than discovering it.
+
+- ⭐ **A LOCAL-ONLY DISPATCH MARK IS A CONTEXT FIELD, ORed TWICE — NEVER A `ContextVar`.**
+  *2026-12-08, post-0.8.4 core `-I` (`open_connection_only`). Enforcement point:
+  `tests/unit/test_open_connection_only_post_0_8_4_i.py` (`TestTheContextCarriesTheMark`) and the
+  live rows in `tests/integration/test_open_connection_only_post_0_8_4_i.py`, each red under its
+  mutation.*
+  A `ContextVar` reaches every sub-dispatch with no plumbing, and that is the defect: asyncio copies
+  the context into every task a handler spawns, so a subscription delivery or a continuation firing
+  later — which `-I` §2 item 4 says *starts its own context* — would inherit a mark that is not
+  theirs. So the mark is `HandlerContext.open_connection_only`, threaded through
+  `_dispatch_local_execute` and read at every dial site (`_remote_execute`, the PD-2 credential
+  fetch, RELAY's terminal hop, `ensure_connected`). It is ORed in **twice** — the dispatcher closure
+  carries its context's mark, and every `execute*` passes the field — because a context copied with
+  `dataclasses.replace` keeps the old closure, and a mark carried only by the closure would be lost
+  on the copy. **Count the dial sites before you trust the guard:** the PD-2 credential fetch dials
+  *before* `_remote_execute`, and a guard only there leaves it open (the sub-dispatch row stayed
+  green with `_remote_execute`'s guard mutated away, because the fetch's own guard held it).
+
+- **AN IN-PROCESS REFUSAL'S CODE NEVER REACHED AN SDK CALLER.** *2026-12-08. Enforcement point:
+  `tests/unit/test_open_connection_only_post_0_8_4_i.py::TestTheSdkSurface::test_an_in_process_refusal_reaches_the_caller_with_its_code`.*
+  `EntityClient._raw` built its §12 exception from `response.result` alone, and an in-process
+  refusal carries its code in `ExecuteResult.code` with no result body, so a local client raised the
+  right status with `code=None` (and every `503` as `HandlerUndeclared`). §12.3 forbids collapsing
+  errors into one type, and the code is what tells a caller which remedy it needs. `_raw` now passes
+  `code` and `error` as the fallback, and a `(status, code)` map picks the class before the status
+  map does.

@@ -295,6 +295,21 @@ class RemoteConnectionPool:
             pending.add_done_callback(_done)
         return await asyncio.shield(pending)
 
+    def open_connection(self, peer_id: str) -> RemoteEndpoint | None:
+        """The pooled connection to ``peer_id`` if it is open; never dials.
+
+        post-0.8.4 -I and NETWORK §10.4: a dispatch marked
+        ``open_connection_only`` is carried by a session already established,
+        and does not await an establishment another dispatch started (§10.3
+        obligation 5) — so an in-flight dial in ``_dials`` is not consulted. A
+        binding whose transport has already ended (``is_closed``) is not open,
+        and it is left where it is: the refusal evicts nothing.
+        """
+        endpoint = self._connections.get(peer_id)
+        if endpoint is None or endpoint.is_closed:
+            return None
+        return endpoint
+
     async def _dial(
         self, peer_id: str, established_via_rendezvous_key: bool,
     ) -> RemoteEndpoint:

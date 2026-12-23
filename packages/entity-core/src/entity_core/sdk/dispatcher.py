@@ -106,6 +106,15 @@ class HandlerContextDispatcher:
     def __init__(self, ctx: HandlerContext) -> None:
         self._ctx = ctx
 
+    def marked_open_connection_only(self) -> HandlerContextDispatcher:
+        """This adapter over its context marked ``open_connection_only``.
+
+        post-0.8.4 core -I I1 — see :meth:`HandlerContext.marked_open_connection_only`.
+        :class:`ConnectionDispatcher` has no counterpart: the mark is never on
+        the wire.
+        """
+        return HandlerContextDispatcher(self._ctx.marked_open_connection_only())
+
     async def execute(self, request: ExecuteRequest) -> ExecuteResult:
         if request.capability is not None:
             # ⛔ **§6.8 Capability validity: an override is verified before it

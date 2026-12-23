@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from entity_core.capability.grant import Grant, create_capability_token, create_connect_grants
 from entity_core.crypto.identity import Keypair
 from entity_core.peer import PeerBuilder
@@ -115,6 +117,34 @@ def test_f_14_b_the_same_entity_at_a_policy_path_is_unjudged() -> None:
     assert any("system/capability/policy/someone" in why for why in named.unjudged)
 
 
+@pytest.mark.parametrize("data", ["a string", [1, 2], 7, None])
+def test_f_14_d_an_entity_whose_data_is_not_a_map_at_a_home_is_unjudged(data) -> None:
+    """(d), ruled at the 0.8.4.10 fold (arch `-08-i` §1 row 4): an entity at an
+    authority home whose ``data`` is not a map is **unjudged**, so the naming
+    is incomplete. *"A withdrawal's completeness does not rest on the decoder
+    being right."*
+
+    Mutation-red: read non-map data as naming no root (go's reading before
+    `490b08aa`) and the naming reports itself complete.
+    """
+    peer, r, t1 = _r_holds_t1()
+    _store(peer, "system/capability/policy/someone", Entity(type="app/note", data=data))
+    named = peer.issued_roots_for(r.compute_hash())
+    assert t1 in named.roots
+    assert not named.complete
+    assert any("system/capability/policy/someone" in why for why in named.unjudged)
+
+
+def test_f_14_d_control_the_entity_removed_the_naming_is_complete() -> None:
+    peer, r, t1 = _r_holds_t1()
+    path = "system/capability/policy/someone"
+    _store(peer, path, Entity(type="app/note", data="a string"))
+    peer.entity_tree.remove(peer.entity_tree.normalize_uri(path))
+    named = peer.issued_roots_for(r.compute_hash())
+    assert t1 in named.roots
+    assert named.complete, named.unjudged
+
+
 def test_f14_another_peers_namespace_is_not_read() -> None:
     """F-14 (a) for a synced copy: an entry under another peer's namespace,
     even at its authority home, is no authority a reader here honors."""
@@ -137,6 +167,32 @@ def test_f14_an_authority_entry_not_held_is_unjudged() -> None:
     named = peer.issued_roots_for(r.compute_hash())
     assert not named.complete
     assert t1 in named.roots
+
+
+def test_f_14_c_a_naming_after_an_entrys_bytes_return_names_its_root() -> None:
+    """(c), `-F` Am. 6 §15.6 (F18): *"an entry repaired or removed is judged by
+    running the naming again."* An authority entry resting on T2 — whose own
+    record this peer does not hold, so the entry is the only way to T2 — is
+    bound to bytes not held: unjudged, T2 not named. The bytes return: a fresh
+    naming names T2 and is complete.
+
+    Mutation-red: cache the first naming and the second still omits T2.
+    """
+    peer, r, t1 = _r_holds_t1()
+    t2, _, _ = create_capability_token(peer.keypair, r, _GRANTS)
+    peer.content_store.put(t2)  # held, and never recorded
+    entry = Entity(type="app/grant", data={"minted_under": t2.compute_hash()})
+    path = peer.entity_tree.normalize_uri("system/capability/grants/app/held-later")
+    peer.entity_tree.set(path, entry.compute_hash())
+
+    first = peer.issued_roots_for(r.compute_hash())
+    assert not first.complete
+    assert t2.compute_hash() not in first.roots
+
+    peer.content_store.put(entry)
+    again = peer.issued_roots_for(r.compute_hash())
+    assert again.complete, again.unjudged
+    assert t2.compute_hash() in again.roots and t1 in again.roots
 
 
 # ---------------------------------------------------------------------------

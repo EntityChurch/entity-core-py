@@ -67,6 +67,7 @@ from entity_sdk.errors import (
     Conflict,
     EntityError,
     HandlerUndeclared,
+    NoOpenConnection,
     InternalError,
     NotFound,
     NotSupported,
@@ -220,6 +221,7 @@ __all__ = [
     "InternalError",
     "NotSupported",
     "HandlerUndeclared",
+    "NoOpenConnection",
     "error_for_status",
     "raise_for_status",
 ]

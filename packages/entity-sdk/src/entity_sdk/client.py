@@ -32,6 +32,8 @@ Three normative details worth knowing before editing this file:
 
 from __future__ import annotations
 
+import copy
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -144,6 +146,34 @@ class EntityClient:
             emit_pathway=peer.emit_pathway,
             peer=peer,
         )
+
+    def open_connection_only(self) -> EntityClient:
+        """This client, with every dispatch marked ``open_connection_only``.
+
+        For a pass a timer starts, which must not open connections
+        (post-0.8.4 core -I; NETWORK §10.4). Every operation through the
+        returned client, and every sub-dispatch it causes on this peer — an
+        extension's remote leg included — is carried by a session already
+        open to its target, or raises :class:`~entity_sdk.errors.NoOpenConnection`.
+        The client it was made from is unchanged.
+
+        Local-only, by construction like :attr:`store`: the mark is a fact
+        about this peer's connections and is never on the wire, so a client
+        over a ``Connection`` has nothing to mark.
+
+        Raises:
+            RuntimeError: if this client's dispatcher cannot carry the mark.
+        """
+        marked = getattr(self._dispatcher, "marked_open_connection_only", None)
+        if marked is None:
+            raise RuntimeError(
+                "open_connection_only is a mark on this peer's own dispatch "
+                "context and never crosses a wire (core §6.8); this client "
+                "has no local dispatch context to mark."
+            )
+        clone = copy.copy(self)
+        clone._dispatcher = marked()
+        return clone
 
     @property
     def local_peer_id(self) -> str:
@@ -284,7 +314,9 @@ class EntityClient:
             )
         )
         raise_for_status(
-            response.status, response.result, path=path, operation=operation
+            response.status, response.result, path=path, operation=operation,
+            code=getattr(response, "code", None),
+            message=getattr(response, "error", None),
         )
         return response.result
 

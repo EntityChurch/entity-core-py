@@ -69,6 +69,7 @@ from entity_core.crypto.identity import derive_peer_from_peer_id
 from entity_core.handlers.context import HandlerContext
 from entity_core.peer import liveness
 from entity_core.peer.extensions import Extension, ExtensionContext
+from entity_core.peer.peer import NoOpenConnectionError
 from entity_core.protocol.auth import (
     compute_peer_identity_hash,
     create_identity_entity,
@@ -179,6 +180,20 @@ def _delay_ms(backoff: dict[str, Any] | None, k: int) -> int:
                 break
             ms *= 2
     return min(ms, max_ms)
+
+
+def _no_open_connection(peer_id: str) -> dict[str, Any]:
+    """``503 no_open_connection`` (post-0.8.4 -I I2; NETWORK §10.4).
+
+    A dispatch marked ``open_connection_only`` found no session open to
+    ``peer_id`` and began none. Not a failed connect: no attempt was made, so
+    it writes no status and arms no retry.
+    """
+    return error_response(
+        503, "no_open_connection",
+        f"no session is open to {peer_id[:16]}, and this dispatch is marked "
+        f"open_connection_only, so none was begun (NETWORK §10.4)",
+    )
 
 
 @dataclass(frozen=True)
@@ -511,7 +526,15 @@ class NetworkExtension(Extension):
         # bounded dial, and each then answers from its outcome.
         connect_error: Exception | None = None
         try:
-            await peer.ensure_connected(peer_id)
+            await peer.ensure_connected(
+                peer_id, open_connection_only=ctx.open_connection_only,
+            )
+        except NoOpenConnectionError:
+            # post-0.8.4 -I I1, NETWORK §10.4: under the mark nothing was
+            # dialed and nothing was observed, so nothing is installed, armed
+            # or written — the refusal is not a failed connect. Reading (a) of
+            # SA-PY-152: a marked pass cannot declare a kept link.
+            return _no_open_connection(peer_id)
         except Exception as e:  # noqa: BLE001 - answered below, under the gate
             connect_error = e
 
@@ -1030,7 +1053,12 @@ class NetworkExtension(Extension):
             return ok_response("primitive/any", {"outcome": "already-connected"})
 
         try:
-            await peer.ensure_connected(peer_id)
+            await peer.ensure_connected(
+                peer_id, open_connection_only=ctx.open_connection_only,
+            )
+        except NoOpenConnectionError:
+            # post-0.8.4 -I I1: no backoff is armed for a refusal.
+            return _no_open_connection(peer_id)
         except Exception as e:
             # Schedule the paced retry, then surface 502 — the advancing
             # continuation has no on_error, so this binds the §3.10

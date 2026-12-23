@@ -36,6 +36,7 @@ __all__ = [
     "InternalError",
     "NotSupported",
     "HandlerUndeclared",
+    "NoOpenConnection",
     "error_for_status",
     "raise_for_status",
 ]
@@ -143,6 +144,23 @@ class HandlerUndeclared(EntityError):
     """
 
 
+class NoOpenConnection(EntityError):  # noqa: N818 — named as its siblings are (§12.3)
+    """503 ``no_open_connection`` — a marked dispatch found no open session.
+
+    post-0.8.4 core -I: a dispatch marked ``open_connection_only`` (a pass a
+    timer started) reached a peer it holds no session with, and began none.
+    Nothing was sent. It is a fact about this peer's connections, not about
+    the target, so it is not a retry signal: the pass runs again when a
+    session opens.
+    """
+
+
+#: A 503's class is chosen by its code where the code says more than the
+#: status (§12.3: the SDK MUST NOT collapse errors into one type).
+_BY_STATUS_AND_CODE: dict[tuple[int, str], type[EntityError]] = {
+    (503, "no_open_connection"): NoOpenConnection,
+}
+
 _BY_STATUS: dict[int, type[EntityError]] = {
     400: BadRequest,
     403: AuthorizationError,
@@ -189,10 +207,20 @@ def error_for_status(
     *,
     path: str | None = None,
     operation: str | None = None,
+    code: str | None = None,
+    message: str | None = None,
 ) -> EntityError:
-    """Build the typed exception for ``status`` without raising it."""
-    code, message = _unwrap_error_entity(result)
-    cls = _BY_STATUS.get(status, EntityError)
+    """Build the typed exception for ``status`` without raising it.
+
+    ``code`` and ``message`` are used when ``result`` carries none — an
+    in-process refusal carries its code beside the result, not inside it.
+    """
+    result_code, result_message = _unwrap_error_entity(result)
+    code = result_code or code
+    message = result_message or message
+    cls = _BY_STATUS_AND_CODE.get((status, code or ""))
+    if cls is None:
+        cls = _BY_STATUS.get(status, EntityError)
     return cls(status, code, message, path=path, operation=operation)
 
 
@@ -202,6 +230,8 @@ def raise_for_status(
     *,
     path: str | None = None,
     operation: str | None = None,
+    code: str | None = None,
+    message: str | None = None,
 ) -> None:
     """Raise the typed exception for a non-success ``status``.
 
@@ -218,4 +248,6 @@ def raise_for_status(
     """
     if 200 <= status < 300:
         return
-    raise error_for_status(status, result, path=path, operation=operation)
+    raise error_for_status(
+        status, result, path=path, operation=operation, code=code, message=message,
+    )

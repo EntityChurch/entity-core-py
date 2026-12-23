@@ -2973,9 +2973,15 @@ def _load_scope(env_hash: bytes | None, ctx: EvalContext) -> Scope | dict[str, A
 # ---------------------------------------------------------------------------
 
 def _entry_has_content_store_access(entry: dict[str, Any]) -> bool:
-    """``allowances.content_store_access`` on one grant ENTRY (§4.2 tier 0)."""
+    """``allowances.content_store_access`` on one grant ENTRY (§4.2 tier 0).
+
+    **Only the value ``true`` carries it.** An allowance widens access, so a
+    value that is merely truthy (``1``, ``"yes"``) carries nothing. This read
+    ``bool(...)``; go reads ``true`` only (`-08-b` §2), and 3.40 names no
+    value, so the two kernels now read the same and the reading is routed.
+    """
     allowances = entry.get("allowances")
-    return isinstance(allowances, dict) and bool(allowances.get("content_store_access"))
+    return isinstance(allowances, dict) and allowances.get("content_store_access") is True
 
 
 def _dispatch_matched_compute_entry(

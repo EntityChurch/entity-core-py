@@ -286,3 +286,117 @@ async def test_g_7_control_the_limits_exchanged_exhaust_the_budget() -> None:
     written = rig.read(data["result_path"])
     assert written is not None
     assert written.data == {"code": ERR_BUDGET_EXHAUSTED}, written.data
+
+
+# ---------------------------------------------------------------------------
+# CR-3, CR-4 — arch `-08-i` §1 rows 5 and 6, folded at EXTENSION-COMPUTE 3.40
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_cr_3_a_store_read_that_fails_freezes_nothing(monkeypatch) -> None:
+    """*"A refusal freezes; a failed read does not."* The store fails the
+    installation token's read: the re-evaluation does not run, writes nothing,
+    and the subgraph stays ``active``. The store recovers, and the next change
+    is verified and written.
+
+    Mutation-red: treat the exception as *not held* and the subgraph freezes
+    with ``installation_grant_invalid``.
+    """
+    rig = _Rig()
+    _reads_app_data(rig)
+    t = rig.token(_WIDE)
+    data = await rig.install(t)
+    result_key = rig.tree.normalize_uri(data["result_path"])
+    before = rig.tree.get(result_key)
+
+    real_get = rig.store.get
+
+    def failing_get(h, *args, **kwargs):
+        if h == t.compute_hash():
+            raise OSError("the store did not answer")
+        return real_get(h, *args, **kwargs)
+
+    monkeypatch.setattr(rig.store, "get", failing_get)
+    rig.emit("app/data", _value(2))
+    assert rig.tree.get(result_key) == before, "a failed read wrote to the result path"
+    assert rig.subgraph(data).data["status"] == "active"
+
+    monkeypatch.setattr(rig.store, "get", real_get)
+    rig.emit("app/data", _value(3))
+    written = rig.read(data["result_path"])
+    assert written is not None and written.type != "compute/error", written
+    assert rig.tree.get(result_key) != before
+
+
+def _cr4_token(rig: _Rig, *, matched_allows: bool, value: Any = True) -> Entity:
+    """A: `system/compute` on `app/*`; B: the same on `other/*`. Exactly one of
+    them carries ``content_store_access`` — A when ``matched_allows``."""
+    def compute_entry(resources: list[str], allows: bool) -> Grant:
+        entry: dict[str, Any] = {
+            "handlers": {"include": ["system/compute"]},
+            "operations": {"include": ["*"]},
+            "resources": {"include": resources},
+        }
+        if allows:
+            entry["allowances"] = {"content_store_access": value}
+        return Grant.from_dict(entry)
+
+    return rig.token([
+        compute_entry(["app/*"], matched_allows),
+        compute_entry(["other/*"], not matched_allows),
+        Grant.create(handlers=["system/tree"], operations=["get", "put"], resources=["app/*"]),
+    ])
+
+
+async def _cr4_reads_a_non_compute_hash(rig: _Rig, token: Entity) -> Entity | None:
+    """Go's route to CR-4's input (`-08-b` §2.1): ``install`` refuses a
+    hint-less ``lookup/hash`` at every kernel, so the installed expression
+    reads ``app/data`` and the one bound at the same path afterwards looks up
+    a non-compute hash. A re-evaluation reads the expression bound at its root
+    when it runs (§7.2)."""
+    _reads_app_data(rig)
+    data = await rig.install(token)
+    note = Entity(type="app/note", data={"text": "behind the allowance"})
+    rig.store.put(note)
+    rig.emit("app/expr", Entity(type="compute/lookup/hash", data={"hash": note.compute_hash()}))
+    rig.emit("app/data", _value(2))
+    return rig.read(data["result_path"])
+
+
+@pytest.mark.asyncio
+async def test_cr_4_the_allowance_is_the_authorizing_entrys() -> None:
+    """``content_store_access`` on the entry ``install`` matched: the
+    re-evaluation resolves a non-compute hash.
+
+    Mutation-red: read the allowance from no entry, or from another, and the
+    lookup is an error.
+    """
+    rig = _Rig()
+    written = await _cr4_reads_a_non_compute_hash(rig, _cr4_token(rig, matched_allows=True))
+    assert written is not None
+    assert written.type != "compute/error", written.data
+
+
+@pytest.mark.asyncio
+async def test_cr_4_control_another_entrys_allowance_carries_nothing() -> None:
+    rig = _Rig()
+    written = await _cr4_reads_a_non_compute_hash(rig, _cr4_token(rig, matched_allows=False))
+    assert written is not None
+    assert written.type == "compute/error", written
+
+
+@pytest.mark.parametrize("value", [1, "yes", [True]])
+@pytest.mark.asyncio
+async def test_cr_4_only_the_value_true_carries_the_allowance(value) -> None:
+    """A truthy value that is not ``true`` carries nothing: the allowance
+    widens access, and go reads ``true`` only (`-08-b` §2).
+
+    Mutation-red: read ``bool(...)`` again and the lookup resolves.
+    """
+    rig = _Rig()
+    written = await _cr4_reads_a_non_compute_hash(
+        rig, _cr4_token(rig, matched_allows=True, value=value),
+    )
+    assert written is not None
+    assert written.type == "compute/error", written

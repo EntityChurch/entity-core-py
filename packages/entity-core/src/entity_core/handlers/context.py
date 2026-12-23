@@ -287,6 +287,27 @@ class HandlerContext:
     # reactive → own `dispatch_capability`, delivery-reachability the gate;
     # administrative → the caller must hold `advance` on the path.
     reactive_trigger: bool = False
+    #: post-0.8.4 -I I1 (`PROPOSAL-POST-0.8.4-I` DRAFT 1; §6.8 *Context
+    #: propagation*): **a dispatch that may not begin a session.** While set,
+    #: an outbound dispatch made under this context is carried by a session
+    #: already established with its target, in either direction, or it fails
+    #: ``503 no_open_connection``; it never dials. Set where a dispatch starts
+    #: on this peer (:meth:`marked_open_connection_only`), or added to one
+    #: sub-request (``execute(..., open_connection_only=True)``).
+    #:
+    #: ⛔ **Inherited by every sub-dispatch, and nothing removes it** `[MUST]`
+    #: — *"a pass is many dispatches and a restriction one child could drop
+    #: restricts none of them."* So it is ORed in twice: the dispatcher
+    #: closure carries its context's mark, and every ``execute*`` passes this
+    #: field, so a context copied and re-marked still marks its children.
+    #:
+    #: ⛔ **Never on the wire.** An inbound EXECUTE starts a context without
+    #: it, so the sessions a remote peer opens to serve the request are its
+    #: own. It is a context field like the handler grant, NOT a ``bounds``
+    #: field like ``chain_id``, which travels. And unlike ``reactive_trigger``
+    #: it is not per-dispatch: a continuation or subscription firing later is
+    #: not a sub-request of the marked dispatch and starts its own context.
+    open_connection_only: bool = False
     # V7 §3.3 (v7.51) request-side envelope-`included` preservation: the
     # request envelope's `included` map (hash -> entity dict) that arrived
     # with this EXECUTE, preserved across dispatch surfaces and propagated to
@@ -418,6 +439,7 @@ class HandlerContext:
         included: dict[bytes, dict[str, Any]] | None = None,
         *,
         reactive_trigger: bool = False,
+        open_connection_only: bool = False,
     ) -> ExecuteResult:
         """Execute operation using handler's own grant.
 
@@ -435,6 +457,9 @@ class HandlerContext:
                 engine bundling an `include_payload` entity. When None, the
                 dispatcher propagates this context's own `included` so a
                 downstream continuation still resolves bundled hash-refs.
+            open_connection_only: post-0.8.4 -I I1 — add the mark to this one
+                sub-request. ``False`` does not clear a mark this context
+                already carries; nothing can.
 
         Returns:
             ExecuteResult with status, result, and optional error.
@@ -462,6 +487,7 @@ class HandlerContext:
             # than requiring the delivering caller to hold advance-cap on the
             # continuation's path. Explicit, per-dispatch, never inferred.
             reactive_trigger=reactive_trigger,
+            **self._open_connection_only_kwarg(open_connection_only),
         )
 
     async def execute_with_capability(
@@ -479,6 +505,7 @@ class HandlerContext:
         dispatch_capability_chain: list[dict[str, Any]] | None = None,
         result_delivery: dict[str, Any] | None = None,
         included: dict[bytes, dict[str, Any]] | None = None,
+        open_connection_only: bool = False,
     ) -> ExecuteResult:
         """Execute operation using a specific stored capability.
 
@@ -543,7 +570,32 @@ class HandlerContext:
             # included) is called exactly as before.
             **({"result_delivery": result_delivery} if result_delivery else {}),
             **({"included": included} if included is not None else {}),
+            **self._open_connection_only_kwarg(open_connection_only),
         )
+
+    def _open_connection_only_kwarg(self, add: bool) -> dict[str, bool]:
+        """post-0.8.4 -I I1: the mark this context passes to the dispatcher.
+
+        This context's mark ORed with the one a handler adds; never cleared.
+        Passed only when set, so a dispatcher that predates it (test doubles
+        included) is called exactly as before.
+        """
+        return {"open_connection_only": True} if (
+            self.open_connection_only or add
+        ) else {}
+
+    def marked_open_connection_only(self) -> HandlerContext:
+        """This context, marked ``open_connection_only`` (core -I I1).
+
+        The entry point for whoever starts a dispatch on this peer — a host's
+        timer-driven pass. Every dispatch made through the returned context,
+        and every sub-dispatch those cause here, is carried by a session
+        already open to its target or fails ``503 no_open_connection``.
+        Marking only ever narrows: there is no inverse.
+        """
+        from dataclasses import replace
+
+        return replace(self, open_connection_only=True)
 
     async def deliver_async(
         self,
@@ -700,6 +752,8 @@ class HandlerContext:
             # Only when set: a dispatcher that predates it (test doubles
             # included) is called exactly as before.
             **({"presenting": presenting} if presenting is not None else {}),
+            # post-0.8.4 -I I1: a delivery this handler makes is its sub-request.
+            **self._open_connection_only_kwarg(False),
         )
 
     def peer_own_act(self) -> bool:

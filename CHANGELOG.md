@@ -38,16 +38,14 @@ for added surface or a breaking change, and the patch for fixes.
 
 ## [Unreleased]
 
-_Protocol: Entity Core Protocol **0.8.4**, plus six post-0.8.4 core proposals built ahead of their fold: **`-H`**
-DRAFT 1 with Amendments 1 and 2 (H1, as an exact type compare, at the chain step, the creator check and every reader
-of a stored chain; H2 needed no change here), **`-F`**
-DRAFT 1 with Amendments 1 to 5 (F1, F3 as widened, F6, F8, F9, F10, F12, F14; F11 as F14 restates it; F2, F4, F5, F7,
-F13, F15, F16 and F17 needed no change here, and Amendment 4 none), **`-G`** DRAFT 1 with Amendments 1 to 3 (G1, G4
-as restated, the reactive budget; G2 and G3 are text only), **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no change
-here; E1 and its Amendment 1 are withdrawn; E8's vector set has not been published yet), **`-A`** DRAFT 1's R4 and
-R8, and **`POST-0.8.3.38-D`** D1–D3. Also the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the
-authority it runs under*, and the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read. Wire
-identifier `entity-core/1.0`._
+_Protocol: Entity Core Protocol **0.8.4.10**, which folds the post-0.8.4 core proposals **`-F`** (Amendments 1 to 6),
+**`-G`** (1 to 3) and **`-H`** (1 and 2) and the `EXTENSION-COMPUTE` correction *a reactive re-evaluation verifies the
+authority it runs under* (`EXTENSION-COMPUTE` 3.40); this peer built each of them before the fold, and the folded text
+moved nothing here. Also built, ahead of their fold: **`-E`** DRAFT 2 with Amendment 2 (E3, E6, E7; E2 needed no
+change here; E1 and its Amendment 1 are withdrawn; E8's vector set has not been published yet), **`-A`** DRAFT 1's R4
+and R8, **`POST-0.8.3.38-D`** D1–D3, the `EXTENSION-QUERY` ruling that a query's per-result read is a tree read, and
+**post-0.8.4 `-I`** DRAFT 1 with `EXTENSION-NETWORK`'s *a dispatch marked `open_connection_only` takes rung one and
+never dials* DRAFT 1. Wire identifier `entity-core/1.0`._
 
 ### Changed in ways that can break an existing caller
 
@@ -129,6 +127,10 @@ identifier `entity-core/1.0`._
 
 ### Fixed
 
+- **`allowances.content_store_access` is carried only by the value `true`.** A grant entry whose value was merely
+  truthy (`1`, `"yes"`, a non-empty list) let a compute evaluation resolve any hash in the content store. An allowance
+  widens access, so anything other than `true` now carries nothing; a grant that relied on another value must say
+  `true`.
 - **A capability created in the future is now judged not-yet-valid before anything else** about its time bounds.
   When its interval was also empty or already over, it was answered `capability_expired`.
 - **A policy entry checks every link of the capability it was configured under**, as a registered handler's grant
@@ -136,6 +138,17 @@ identifier `entity-core/1.0`._
 
 ### Added
 
+- **A dispatch that may not open a connection** (post-0.8.4 `-I`; `EXTENSION-NETWORK` §10.4). A dispatch marked
+  `open_connection_only` reaches a remote peer only over a session that is already open, in either direction —
+  including one the other peer opened to this one — and otherwise fails `503 no_open_connection` without dialing,
+  writing a peer status or arming a retry. Every sub-dispatch it causes on this peer carries the mark, an
+  extension's remote leg included; it is never sent, so a peer serving a marked request opens connections as it
+  otherwise would. It is meant for work a timer starts. Set it with `EntityClient.open_connection_only()`, which
+  returns a marked copy of a local client, `HandlerContext.marked_open_connection_only()`, or
+  `execute(..., open_connection_only=True)` from a handler; nothing removes it. A marked `system/network:maintain-peer`
+  with no open session is refused the same way and installs nothing.
+- `entity_sdk.NoOpenConnection`, the error a marked dispatch with no open session raises, and
+  `entity_core.peer.NoOpenConnectionError`, which `Peer.ensure_connected(..., open_connection_only=True)` raises.
 - `Peer.issued_roots_for(identity_hash)`: every unrevoked root token this peer issued to an identity, whichever
   operation minted it, **expired ones included** — a clock that steps back makes an expired token valid again, so a
   withdrawal revokes it too. It reads the issuance records and also the authority this peer stores that rests on a

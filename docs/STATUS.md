@@ -1,6 +1,6 @@
 # entity-core-py — status
 
-_Updated: 2026-12-08 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: the post-0.8.4 core round_
+_Updated: 2026-12-08 · public: 0.11.0 (Entity Core Protocol 0.8.4) · in progress: 0.8.4.10, and post-0.8.4 `-I` ahead of its fold_
 
 ## Where it is
 
@@ -37,7 +37,7 @@ dispatching to pattern strings rather than importing them.
   `list-identities`), holding no protocol knowledge of its own.
 
 Maturity: reasonably mature for a research preview. A broad suite backs it — **`make test`
-measured 2026-12-08 at `7079 passed, 81 skipped in 209.03s`, exit 0.** The
+measured 2026-12-08 at `7111 passed, 81 skipped in 218.99s`, exit 0.** The
 skips are expected: `tests/interop/` needs a live peer from another implementation, rows that
 asserted the withdrawn live `http` surface skip rather than pass falsely, and three
 `tests/conformance/` rows read vectors from a sibling checkout the container cannot see.
@@ -48,7 +48,31 @@ deliberately **not** the protocol version; see the top of `CHANGELOG.md` for why
 on the host (a pinned `Dockerfile` carries the exact Python + `uv`); local dev needs
 **Python 3.12** (`.python-version` pins it) and `uv`.
 
-## A revoked compute installation stops, a query reads each result as a tree read, and a withdrawal names what it can (2026-12-08, latest)
+## A dispatch that may not open a connection, and Entity Core Protocol 0.8.4.10 (2026-12-08, latest)
+
+Built ahead of its adoption into the specification, from the post-0.8.4 core proposal `-I` and its `EXTENSION-NETWORK`
+companion; the protocol text moves once two implementations agree. Each change is listed with what a caller must do in
+`CHANGELOG.md` under `[Unreleased]`.
+
+- **A dispatch can be marked so that it opens no connection.** Work a timer starts, such as keeping a folder in sync,
+  must not dial every peer it reads from each time it wakes. A marked dispatch reaches a remote peer only over a
+  session already open in either direction, including one that peer opened to this one, and otherwise fails
+  `503 no_open_connection`. It dials nothing, writes no peer status and arms no retry. Every sub-dispatch it causes
+  here carries the mark, an extension's remote leg included, and the mark is never sent, so a peer serving a marked
+  request is not restricted by it. Start one with `EntityClient.open_connection_only()`.
+- **A failed send under the mark is still a failure.** The peer is marked `suspect` as for any dispatch, and the retry
+  that follows uses only an open session, so it refuses rather than dials.
+- **`allowances.content_store_access` is carried only by the value `true`.** Any other value let a compute evaluation
+  resolve any hash in the content store.
+- **Entity Core Protocol 0.8.4.10** adopts the post-0.8.4 rules this implementation built over the last week
+  (`-F`, `-G`, `-H` and the compute correction). Nothing here changed for the adopted text; three of its rulings are
+  now each held by a test.
+- **Measured with the Go implementation's cross-implementation validator** at SHA-256, with the new rule's checks
+  turned on: exit 0 on every pass that measures this peer. All-surfaces pass: **`1974 · 1951 P · 22 W · 0 F · 1 S @
+  sha256:5209093b…cab0`** (the check-set digest), the check set the Go implementation reports. Both checks for the new
+  rule pass, over TCP and over the `plain` binding. The one skip is the declared §3.3 row (`SA-PY-36`).
+
+## A revoked compute installation stops, a query reads each result as a tree read, and a withdrawal names what it can (2026-12-08)
 
 The last step of the post-0.8.4 core round before its rules are adopted into the specification. Each change is listed
 with what a caller must do in `CHANGELOG.md` under `[Unreleased]`.

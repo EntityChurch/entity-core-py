@@ -37,6 +37,7 @@ the same reason.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import pathlib
 
@@ -55,13 +56,24 @@ _VECTORS = (
 )
 
 
+#: The set `-E` E8 names, by its digest (go `-08-b` §3.1 item 2). The replay
+#: is of THAT set, not of whatever file sits at the path: a changed file fails
+#: here rather than replaying silently.
+_E8_SHA256 = "9039a18e24a9e549966259c2d77cefcb524b0782b0427bb8c3f8a20d028bf3a6"
+
+
 def _load() -> dict:
     if not _VECTORS.exists():
         pytest.skip(
             f"the cohort's session vectors are not on this host "
             f"({_VECTORS}); a missing oracle is a skip, never a pass",
         )
-    return json.loads(_VECTORS.read_text())
+    raw = _VECTORS.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    assert digest == _E8_SHA256, (
+        f"{_VECTORS} is not the set -E E8 names: sha256 {digest}, want {_E8_SHA256}"
+    )
+    return json.loads(raw)
 
 
 @pytest.fixture(scope="module")

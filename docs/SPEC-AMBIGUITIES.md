@@ -31,6 +31,34 @@ deleting the thing.**
 
 ---
 
+## SA-PY-152 — post-0.8.4 `-I`: what a marked `maintain-peer` with no open session does is not said, and two readings fit
+
+**Status:** routed with our `-I` report to go and arch. **Built at py** as reading (a), on the proposal's own words.
+
+**The text.** core `-I` I1: *"an outbound dispatch made under the context MUST NOT begin a session (§4), or dial a
+transport, to reach its target"*. `EXTENSION-NETWORK` §10.4 (as the NETWORK proposal adds it): the reconnect a kept
+link runs *"is §4.1's, which is the kept link's own policy and not a sub-dispatch of the marked one."* Neither says
+what `system/network:maintain-peer` does when it is itself the marked dispatch and no session is open. It is not an
+outbound EXECUTE, and it exists to begin one.
+
+**Two readings.**
+
+- **(a) Refused.** Its step 1 (§4.1, *connect if needed*) begins a session, which the mark forbids. It answers
+  `503 no_open_connection`, installs no graph and writes no status. A timer's pass cannot leave behind a kept link
+  that dials later. go's floor (`Connect` refuses under the mark) answers the same way, but go's packet does not
+  state it as a reading.
+- **(b) Declared, not dialed.** It installs the relationship and its reconnect graph and dials nothing now. Its later
+  reconnects are the kept link's own policy, which §10.4 already places outside the mark.
+
+**What py does now.** (a): `_handle_maintain_peer` passes the mark to `Peer.ensure_connected`, and a refusal returns
+`503 no_open_connection` before anything is installed. Row: `TestMaintainPeerUnderTheMark` in
+`tests/integration/test_open_connection_only_post_0_8_4_i.py`.
+
+**Proposed edit.** NETWORK §10.4, after *"…not a sub-dispatch of the marked one"*: *"A `maintain-peer` made under the
+mark with no open session to its peer is refused `503 no_open_connection` and installs nothing: declaring a kept link
+is a person's act, and a pass started without one cannot make it."* (a) is the reading that keeps a timer's pass from
+creating dials it then does not own.
+
 ## SA-PY-151 — core `-G`: a handler that selects its own grant entry is a check that decides from a grant, and `-G` does not name it
 
 **Status:** routed with our `-G` report to go and arch (go `-07-f` R-07f-5). **Built at py** (`6eb8ca2`), on the two

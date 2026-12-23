@@ -121,6 +121,9 @@ DEFINED = {
     "too_many_connections": "core §4.10(c)",
     "recv_timeout": "core §6.12",
     "connection_broken": "core §6.12",
+    # post-0.8.4 -I I2 (DRAFT 1, built ahead of its fold): a dispatch marked
+    # `open_connection_only` found no open session and began none.
+    "no_open_connection": "core §6.12, §3.3 503 row (post-0.8.4 -I I2)",
     "discovery_scan_overflow": "EXTENSION-DISCOVERY §3.1",
     "hash_mismatch": "EXTENSION-TREE §9 put row / core CORE-TREE-PUT-CAS-1",
     "signature_invalid": "EXTENSION-REGISTRY §6a.9 status table",

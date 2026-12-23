@@ -246,6 +246,12 @@ class DispatchOutboundHandler:
         # the presented arm, so it is checked with the triple below.
         ancestors_supplied = "reentry_ancestors" in data
         ancestors_raw = data.get("reentry_ancestors")
+        # post-0.8.4 -I I1: the handler adds the mark to its one sub-request.
+        # The mark is local and never on the wire, so this scaffold is the
+        # only door a check set has to it (go's `open_connection_only` rows
+        # drive it here and count dials at their counterpart). Only `true`
+        # marks; anything else leaves the dispatch as it was.
+        open_only = data.get("open_connection_only") is True
 
         if not target or not op:
             return _error(
@@ -300,7 +306,9 @@ class DispatchOutboundHandler:
             # check is what refuses it. Routed to the cohort so all three
             # seats drive the same input rather than three different ones.
             outbound_params = Entity(type="primitive/any", data=value).to_dict()
-            result = await ctx.execute(target, op, outbound_params)
+            result = await ctx.execute(
+                target, op, outbound_params, open_connection_only=open_only,
+            )
             refused = _relay_outbound_refusal(result, "ambient")
             if refused is not None:
                 return refused
@@ -358,6 +366,7 @@ class DispatchOutboundHandler:
             outbound_params,
             dispatch_capability_entity=cap,
             dispatch_capability_chain=chain,
+            open_connection_only=open_only,
         )
         refused = _relay_outbound_refusal(result, "reentry")
         if refused is not None:
@@ -418,6 +427,15 @@ def _relay_outbound_refusal(result: Any, arm: str) -> dict[str, Any] | None:
             403, "capability_denied",
             f"{arm} outbound sub-dispatch refused before leaving the peer "
             f"(§1.4 PD-2): {result.error or ''}".strip(),
+        )
+    if result.status == 503 and result.code == "no_open_connection":
+        # post-0.8.4 -I I2: relayed, not wrapped, for the reason the 403 is.
+        # A `502` here would read as *"reached, and failed"*, and the answer
+        # is that no attempt to reach the target was made.
+        return _error(
+            503, "no_open_connection",
+            f"{arm} outbound sub-dispatch marked open_connection_only found "
+            f"no open session: {result.error or ''}".strip(),
         )
     if not result.ok:
         return _error(
